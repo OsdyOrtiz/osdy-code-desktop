@@ -475,7 +475,8 @@ impl Workspace {
             )
     }
 
-    /// One title-bar button for Configuration, Profiles and Providers: lit
+    /// One title-bar button for Configuration, Profiles, Providers and the
+    /// update check: lit
     /// while one is open, with a description and shortcut for each entry
     /// where applicable.
     pub(super) fn render_screens_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -532,6 +533,16 @@ impl Workspace {
                                 crate::shared::i18n::t("Sign-in and API keys"),
                                 "",
                                 |this, window, cx| this.open_providers(window, cx),
+                            ))
+                            .item(entry(
+                                IconName::RefreshCw,
+                                crate::shared::i18n::t("Check for updates"),
+                                crate::shared::i18n::t("App, Gentle Shell and Engram"),
+                                "",
+                                |this, window, cx| {
+                                    this.open_app_updates(window, cx);
+                                    crate::features::app_update::check(true, cx);
+                                },
                             ))
                     })
                     .on_open_change(|open, window, cx| {

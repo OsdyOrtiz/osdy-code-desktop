@@ -37,6 +37,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Resume a past session" => "Retomar una sesión anterior",
         "Providers" => "Proveedores",
         "Sign-in and API keys" => "Inicio de sesión y claves de API",
+        "App, Gentle Shell and Engram" => "App, Gentle Shell y Engram",
         "No agents in this workspace yet" => "Todavía no hay agentes en este espacio de trabajo",
         "Open agent" => "Abrir agente",
         "Agent tab" => "Pestaña de agente",
