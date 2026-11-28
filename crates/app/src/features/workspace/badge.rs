@@ -86,18 +86,18 @@ pub(super) fn initials(name: &str, words: usize) -> String {
 }
 
 /// The small square badge of the title bar's workspace chip and the tree
-/// navigators.
-pub(super) fn workspace_avatar(mark: &Mark) -> Div {
+/// navigators, `scale` times its 18 px size (the sidebar's is larger).
+pub(super) fn workspace_avatar(mark: &Mark, scale: f32) -> Div {
     let color = mark.hue();
     div()
-        .size(rems(18. / 16.))
+        .size(rems(18. * scale / 16.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(rems(5. / 16.))
+        .rounded(rems(5. * scale / 16.))
         .bg(color.opacity(0.18))
-        .child(mark.glyph(10.5, 1, color))
+        .child(mark.glyph(10.5 * scale, 1, color))
 }
 
 impl Workspace {

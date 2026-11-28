@@ -129,7 +129,7 @@ impl Workspace {
                     );
                 }),
             )
-            .child(workspace_avatar(&Mark::of(self.space())))
+            .child(workspace_avatar(&Mark::of(self.space()), 1.))
             .map(|chip| {
                 if self.renaming_workspace(self.current, WorkspaceMenuSource::Chip) {
                     chip.child(

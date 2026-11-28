@@ -22,7 +22,8 @@ impl Workspace {
             let row = h_flex()
                 .id(("compact-workspace", index))
                 .relative()
-                .size(rems(34. / 16.))
+                // 10 % larger than a session button (34 px); it still fits the rail.
+                .size(rems(37.4 / 16.))
                 .flex_none()
                 .justify_center()
                 .rounded_md()
@@ -56,7 +57,7 @@ impl Workspace {
                         );
                     }),
                 )
-                .child(space.mark.glyph(13., 2, color))
+                .child(space.mark.glyph(14.3, 2, color))
                 .children(
                     space
                         .dot()

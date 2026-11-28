@@ -1,6 +1,6 @@
 //! The sidebar's pieces, measured like the Files sidebar: a 40 px header,
-//! the compact search field, 26 px rows, section labels, and the Agent /
-//! Terminal tiles at the bottom.
+//! the compact search field, 26 px rows (workspace rows 10 % taller),
+//! section labels, and the Agent / Terminal tiles at the bottom.
 
 use super::super::badge::workspace_avatar;
 use super::super::menu::WorkspaceMenuSource;
@@ -8,6 +8,9 @@ use super::*;
 
 /// A row, as tall as a Files tree row.
 pub(super) const ROW: f32 = 26.;
+/// How much larger a workspace's own row is than a tab row: its height,
+/// badge and text.
+const SPACE_SCALE: f32 = 1.1;
 /// A tab row's indent under its workspace row: the chevron and its gap, so
 /// the tab's icon lines up with the workspace's badge.
 pub(super) const INDENT: f32 = 22.;
@@ -286,7 +289,7 @@ impl Workspace {
             .collect()
     }
 
-    /// A workspace as a 26 px row: `chevron` (open or closed) when it
+    /// A workspace as a row 10 % larger than a tab's: `chevron` (open or closed) when it
     /// folds, its badge, name, activity dot and tab count. A right-click
     /// opens its menu. The chevron only folds the group; the name selects
     /// the workspace with one click. Dragging a row reorders workspaces.
@@ -305,7 +308,7 @@ impl Workspace {
             .relative()
             .flex_none()
             .w_full()
-            .h(rems(ROW / 16.))
+            .h(rems(ROW * SPACE_SCALE / 16.))
             .pl(rems(4. / 16.))
             .pr_2()
             .gap_1p5()
@@ -334,7 +337,7 @@ impl Workspace {
                     h_flex()
                         .id(("workspace-chevron", index))
                         .flex_none()
-                        .h(rems(ROW / 16.))
+                        .h(rems(ROW * SPACE_SCALE / 16.))
                         .px_1()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -369,7 +372,7 @@ impl Workspace {
                             }))
                         },
                     )
-                    .child(workspace_avatar(&space.mark))
+                    .child(workspace_avatar(&space.mark, SPACE_SCALE))
                     .map(|d| {
                         if self.renaming_workspace(index, WorkspaceMenuSource::SidebarRow) {
                             d.child(self.workspace_rename_input(cx))
@@ -379,7 +382,7 @@ impl Workspace {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(rems(12.5 / 16.))
+                                    .text_size(rems(12.5 * SPACE_SCALE / 16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if space.current { ui::fg() } else { ui::muted() })
                                     .child(space.name.clone()),
@@ -392,7 +395,7 @@ impl Workspace {
                         div()
                             .flex_none()
                             .font_family(ui::mono())
-                            .text_size(ui::code_rems(10.5))
+                            .text_size(ui::code_rems(10.5 * SPACE_SCALE))
                             .text_color(ui::faint())
                             .child(space.tabs.to_string()),
                     ),
