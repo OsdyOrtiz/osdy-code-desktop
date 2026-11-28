@@ -304,6 +304,9 @@ struct Space {
     last_active: u64,
     tabs: Vec<Tab>,
     active: usize,
+    /// The id of the tab shown before the active one: closing the active tab
+    /// goes back to it. Not saved; it only lives while the app runs.
+    previous: Option<usize>,
     /// The badge's chosen icon and color.
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
@@ -318,6 +321,7 @@ impl Space {
             last_active: workspaces::now(),
             tabs: Vec::new(),
             active: 0,
+            previous: None,
             badge: Badge::default(),
             sidebar_expanded: true,
         }
@@ -543,6 +547,7 @@ impl Workspace {
                     last_active: w.last_active,
                     tabs: Vec::new(),
                     active: 0,
+                    previous: None,
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
                 }

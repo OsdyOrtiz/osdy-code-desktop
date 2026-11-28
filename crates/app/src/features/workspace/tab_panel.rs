@@ -795,8 +795,26 @@ fn transfer_tab(spaces: &mut [Space], from: usize, to: usize, id: usize) -> Opti
     Some(insert)
 }
 
-/// Keep the selected tab after removal, or select its neighbour if it closed.
+/// Remember the shown tab before `index` replaces it.
+pub(super) fn record_previous(space: &mut Space, index: usize) {
+    if index != space.active
+        && let Some(shown) = space.tabs.get(space.active)
+    {
+        space.previous = Some(shown.id);
+    }
+}
+
+/// Keep the selected tab after removal. If the selected tab closed, go back
+/// to the one shown before it, or else to its neighbour.
 pub(super) fn after_removal(space: &mut Space, index: usize) {
+    if index == space.active
+        && let Some(previous) = space
+            .previous
+            .and_then(|id| space.tabs.iter().position(|t| t.id == id))
+    {
+        space.active = previous;
+        return;
+    }
     let active = space.active - usize::from(index < space.active);
     space.active = active.min(space.tabs.len().saturating_sub(1));
 }
@@ -806,7 +824,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Space, Tab, TabState, after_removal, move_by, pin_tabs, pruned_selection,
+        Space, Tab, TabState, after_removal, move_by, pin_tabs, pruned_selection, record_previous,
         remap_selection_space, reorder_keeping_active, toggle_pin,
     };
     use crate::features::workspaces::{SavedPane, SavedTab};
@@ -997,6 +1015,59 @@ mod tests {
     };
 
     use crate::features::workspace::Overlay;
+
+    /// Showing another tab remembers the one shown before; showing the same
+    /// tab again changes nothing.
+    #[test]
+    fn showing_another_tab_remembers_the_previous_one() {
+        let mut space = space_with("a", &[1, 2, 3]);
+        record_previous(&mut space, 2);
+        assert_eq!(space.previous, Some(1));
+        space.active = 2;
+        record_previous(&mut space, 2);
+        assert_eq!(space.previous, Some(1));
+    }
+
+    /// Closing the shown tab goes back to the tab shown before it, wherever
+    /// it sits (tab 1 → new tab 3 → close it → tab 1, not tab 2).
+    #[test]
+    fn closing_the_shown_tab_returns_to_the_previous_one() {
+        let mut space = space_with("a", &[1, 2, 3]);
+        space.active = 2;
+        space.previous = Some(1);
+        space.tabs.remove(2);
+        after_removal(&mut space, 2);
+        assert_eq!(space.active, 0);
+    }
+
+    /// With no previous tab, or one already closed, its neighbour is shown
+    /// as before.
+    #[test]
+    fn closing_the_shown_tab_without_a_previous_one_shows_its_neighbour() {
+        let mut space = space_with("a", &[1, 2, 3]);
+        space.active = 1;
+        space.tabs.remove(1);
+        after_removal(&mut space, 1);
+        assert_eq!(space.active, 1);
+
+        let mut space = space_with("a", &[1, 2, 3]);
+        space.active = 2;
+        space.previous = Some(9);
+        space.tabs.remove(2);
+        after_removal(&mut space, 2);
+        assert_eq!(space.active, 1);
+    }
+
+    /// Closing a tab that isn't shown keeps the shown one.
+    #[test]
+    fn closing_another_tab_keeps_the_shown_one() {
+        let mut space = space_with("a", &[1, 2, 3]);
+        space.active = 2;
+        space.previous = Some(1);
+        space.tabs.remove(0);
+        after_removal(&mut space, 0);
+        assert_eq!(space.active, 1);
+    }
 
     fn space_with(name: &str, ids: &[usize]) -> Space {
         let mut space = Space::new(name.into(), std::env::temp_dir());

@@ -788,9 +788,12 @@ impl Workspace {
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let space_index = self.current;
         let space = self.space_mut();
-        space.active = index.min(space.tabs.len().saturating_sub(1));
+        let index = index.min(space.tabs.len().saturating_sub(1));
+        tab_panel::record_previous(space, index);
+        space.active = index;
         // A tab that restores nothing (its file is gone) is dropped and the
-        // next one takes its place, so the shown tab is always built.
+        // tab shown before it (else the next one) takes its place, so the
+        // shown tab is always built.
         loop {
             let active = self.spaces[space_index].active;
             if !self.spaces[space_index]
