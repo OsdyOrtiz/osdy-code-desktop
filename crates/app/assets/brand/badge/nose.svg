@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 384 384">
+  <defs>
+    <clipPath id="badge-disc"><circle cx="192" cy="192" r="137"/></clipPath>
+  </defs>
+  <g clip-path="url(#badge-disc)">
+    <g transform="translate(54.06 46.8) scale(0.22)">
+      <path id="nose" transform="translate(0.000000,1254.000000) scale(0.100000,-0.100000)" d="M6120 4034 c-343 -31 -470 -112 -470 -300 0 -110 59 -217 198 -358 243 -248 450 -287 687 -131 87 58 219 188 275 271 141 212 94 402 -116 469 -119 37 -418 63 -574 49z"/>
+    </g>
+  </g>
+</svg>

@@ -16,7 +16,7 @@ pub(super) fn position(phase: f32, bob: f32) -> OrbitPoint {
     // Fade the back arc just outside the disc so even its halo disappears
     // behind the rim. The near arc stays bright, including across the face.
     let visibility = if depth < 0. {
-        // Match the crop in badge.svg (center 192,192; radius 137).
+        // Match the crop in badge/disc.svg (center 192,192; radius 137).
         let rim = (x - 192.).hypot(y - (192. + bob)) - 137.;
         let edge = (rim / 16.).clamp(0., 1.);
         edge * edge * (3. - 2. * edge)

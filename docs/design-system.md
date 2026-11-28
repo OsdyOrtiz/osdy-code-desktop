@@ -283,7 +283,7 @@ Guidelines:
 
 ## Brand
 
-`crates/app/src/shared/banner.rs` shows the Osdy Code brand on the welcome screen and empty session, in every theme. The raccoon badge sits left of the blue and purple wordmark with its cyan underscore. The amber-tuft raccoon comes from [`assets/mascot/osdy-code-mapache-ambar.svg`](../assets/mascot/osdy-code-mapache-ambar.svg). `crates/app/assets/brand/badge.svg` crops it into a circle, and `AppAssets` embeds the rendered PNG, the blink and wink masks, the wordmark text, and the cursor.
+`crates/app/src/shared/banner.rs` shows the Osdy Code brand on the welcome screen and empty session, painted in the active theme's colors; in the default theme (Mapache Neon Tokyo, `themes::is_default()`) it keeps the artwork's own colors. The raccoon badge sits left of the wordmark ("Osdy" in `ui::info()`, "Code" in `ui::purple()`) and its underscore cursor (`ui::warning()`). The amber-tuft raccoon comes from [`assets/mascot/osdy-code-mapache-ambar.svg`](../assets/mascot/osdy-code-mapache-ambar.svg), cropped into a circle and split into one-color layers in `crates/app/assets/brand/badge/` (disc, fur, ears, tuft, cheeks, muzzle, nose, eyes, plus the blink and wink masks). `BADGE_LAYERS` stacks them bottom to top with `svg().text_color(...)`, so each layer takes a palette color; the wordmark is split the same way into `wordmark-osdy.svg` and `wordmark-code.svg`. `AppAssets` embeds every layer.
 
 | API | What it does |
 | --- | --- |

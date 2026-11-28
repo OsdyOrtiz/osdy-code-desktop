@@ -6,6 +6,8 @@ use std::time::Duration;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::shared::{themes, ui};
+
 #[path = "brand/orbit.rs"]
 mod orbit;
 
@@ -78,9 +80,10 @@ pub fn read_config(config_home: &Path) -> BannerConfig {
 }
 
 /// The brand's Tokyo Night palette, the same in every app theme: the
-/// welcome screen is drawn in it so the logo always sits on its own colors.
+/// welcome screen is drawn in it. The banner follows the theme, except the
+/// default one, where it keeps the artwork's own colors.
 /// Blue and violet carry the brand, green marks finished steps and amber is
-/// the small warm accent (the logo's cursor, the step counter).
+/// the small warm accent (the step counter).
 pub mod night {
     use gpui_kit::{Hsla, rgb};
 
@@ -171,14 +174,59 @@ fn badge_bob(progress: f32) -> f32 {
     8. * (2. * std::f32::consts::TAU * progress).sin()
 }
 
-/// Full-color circular badge, static when the caller has reduced motion enabled.
+/// One of `ui`'s palette reads, resolved at paint time so a theme switch repaints.
+type ThemeColor = fn() -> Hsla;
+
+/// The brand's own color in the default theme, the theme's color in any other.
+fn ink(theme: ThemeColor, own: u32) -> Hsla {
+    if themes::is_default() {
+        rgb(own).into()
+    } else {
+        theme()
+    }
+}
+
+/// The raccoon's one-color layers, bottom to top, with the theme color and the
+/// artwork's own color. The disc and nose take the theme's well so the badge
+/// reads as a darker hole.
+const BADGE_LAYERS: [(&str, ThemeColor, u32); 8] = [
+    ("brand/badge/disc.svg", solid_well, 0x15162a),
+    ("brand/badge/blue-fur.svg", ui::info, 0x739bfd),
+    ("brand/badge/inner-ears.svg", ui::faint, 0x71779f),
+    ("brand/badge/amber-tuft.svg", ui::warning, 0xe3aa69),
+    ("brand/badge/brows-and-cheeks.svg", ui::muted, 0xb4c3f8),
+    ("brand/badge/muzzle.svg", ui::fg, 0xc3cef9),
+    ("brand/badge/nose.svg", solid_well, 0x16182b),
+    ("brand/badge/code-eyes.svg", ui::teal, 0x74cbfd),
+];
+
+/// The well without the glass theme's see-through alpha: the nose and the blink
+/// covers must hide what sits under them.
+fn solid_well() -> Hsla {
+    Hsla {
+        a: 1.,
+        ..ui::well()
+    }
+}
+
+/// One tinted layer stretched over its parent.
+fn layer(path: &'static str, color: Hsla) -> impl IntoElement {
+    svg()
+        .path(path)
+        .absolute()
+        .inset_0()
+        .size_full()
+        .text_color(color)
+}
+
+/// Circular badge in the theme's colors, static when the caller has reduced motion enabled.
 pub fn badge(side: f32, still: bool) -> AnyElement {
     let side = px(side);
     let art = move || {
         div()
             .relative()
             .size(side)
-            .child(img("brand/badge.png").id("badge-image").size_full())
+            .children(BADGE_LAYERS.map(|(path, theme, own)| layer(path, ink(theme, own))))
     };
     let badge = div().relative().flex_none().size(side);
     if still {
@@ -191,19 +239,33 @@ pub fn badge(side: f32, still: bool) -> AnyElement {
             move |el, t| {
                 let seconds = t * EYE_PERIOD.as_secs_f32();
                 let bob = badge_bob(t);
-                let mask = |path: &'static str, visible: bool| {
+                // A mask covers the open chevron with the disc and draws the shut eye.
+                let mask = |eye: [&'static str; 2], visible: bool| {
                     div()
                         .absolute()
                         .inset_0()
                         .opacity(if visible { 1. } else { 0. })
-                        .child(img(path).size_full())
+                        .child(layer(eye[0], ink(solid_well, 0x15162a)))
+                        .child(layer(eye[1], ink(ui::teal, 0x74cbfd)))
                 };
                 // Moving their parent keeps the image and eye masks in lockstep.
                 el.child(
                     art()
                         .top(side * (bob / BADGE_CANVAS))
-                        .child(mask("brand/eyes-closed.svg", eyes_closed(seconds)))
-                        .child(mask("brand/eyes-wink.svg", winking(seconds))),
+                        .child(mask(
+                            [
+                                "brand/badge/eyes-closed-cover.svg",
+                                "brand/badge/eyes-closed-line.svg",
+                            ],
+                            eyes_closed(seconds),
+                        ))
+                        .child(mask(
+                            [
+                                "brand/badge/eyes-wink-cover.svg",
+                                "brand/badge/eyes-wink-line.svg",
+                            ],
+                            winking(seconds),
+                        )),
                 )
                 // The comet has a fixed path; only its occlusion follows the disc.
                 .child(orbit_comet(4. * t + 0.18, bob))
@@ -217,8 +279,8 @@ fn orbit_comet(phase: f32, bob: f32) -> impl IntoElement {
         |_, _, _| {},
         move |bounds, _, window, _| {
             let scale = bounds.size.width / BADGE_CANVAS;
-            let purple: Hsla = rgb(0xbb9af7).into();
-            let cyan: Hsla = rgb(0x7dcfff).into();
+            let purple = ink(ui::purple, 0xbb9af7);
+            let cyan = ink(ui::teal, 0x7dcfff);
             for i in (0..=10).rev() {
                 let p = orbit::position(phase - i as f32 * 0.006, bob);
                 if p.visibility == 0. {
@@ -260,6 +322,17 @@ fn orbit_comet(phase: f32, bob: f32) -> impl IntoElement {
 fn wordmark(scale: f32, reveal: f32, still: bool) -> impl IntoElement {
     let width = px(WORDMARK * scale);
     let height = width / WORDMARK_ASPECT;
+    // Each word is a one-color layer on the full wordmark canvas, tinted by the theme.
+    let word = |path: &'static str, color: Hsla| {
+        svg()
+            .path(path)
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(width)
+            .h(height)
+            .text_color(color)
+    };
     let reveal = if still { 1. } else { reveal };
     let edge = cursor_edge(reveal);
     let cursor = div()
@@ -268,7 +341,12 @@ fn wordmark(scale: f32, reveal: f32, still: bool) -> impl IntoElement {
         .left(width * (edge - CURSOR_AT))
         .w(width)
         .h(height)
-        .child(img("brand/cursor.svg").size_full());
+        .child(
+            svg()
+                .path("brand/cursor.svg")
+                .size_full()
+                .text_color(ink(ui::warning, 0xe0af68)),
+        );
     let cursor = if still || reveal < 1. {
         cursor.into_any_element()
     } else {
@@ -298,19 +376,13 @@ fn wordmark(scale: f32, reveal: f32, still: bool) -> impl IntoElement {
                 .w(width * edge)
                 .h(height)
                 .overflow_hidden()
-                .child(
-                    img("brand/wordmark-text.svg")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(width)
-                        .h(height),
-                ),
+                .child(word("brand/wordmark-osdy.svg", ink(ui::info, 0x7aa2f7)))
+                .child(word("brand/wordmark-code.svg", ink(ui::purple, 0xbb9af7))),
         )
         .child(cursor)
 }
 
-/// The full-color brand in every theme. Reduced motion shows the completed,
+/// The brand in the theme's colors, or its own in the default theme. Reduced motion shows the completed,
 /// static art regardless of the caller's reveal progress.
 pub fn banner(config: BannerConfig, scale: f32, reveal: f32) -> impl IntoElement {
     Banner {

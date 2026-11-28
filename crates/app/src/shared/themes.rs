@@ -904,6 +904,8 @@ impl TermColors {
 struct Resolved {
     palette: ui::Palette,
     term: TermColors,
+    /// The active theme is [`DEFAULT_THEME`]: the brand keeps its own colors.
+    is_default: bool,
 }
 
 impl Resolved {
@@ -911,6 +913,8 @@ impl Resolved {
         Self {
             palette: ui::Palette::new(theme, glass),
             term: TermColors::new(theme),
+            // The bundled copy only: an imported theme of the same name tints the brand.
+            is_default: theme.name == DEFAULT_THEME && theme.file.is_none(),
         }
     }
 }
@@ -967,6 +971,11 @@ static ACTIVE: LazyLock<RwLock<Resolved>> = LazyLock::new(|| {
 pub fn palette<R>(read: impl FnOnce(&ui::Palette) -> R) -> R {
     let active = ACTIVE.read().unwrap_or_else(|e| e.into_inner());
     read(&active.palette)
+}
+
+/// Whether the active theme is [`DEFAULT_THEME`].
+pub fn is_default() -> bool {
+    ACTIVE.read().unwrap_or_else(|e| e.into_inner()).is_default
 }
 
 /// Read the active terminal colors.
@@ -1625,6 +1634,34 @@ mod tests {
             pick_default(&catalog, Some("Gone")),
             at("Mapache Neon Tokyo")
         );
+    }
+
+    #[test]
+    fn only_the_default_theme_resolves_as_default() {
+        let themes: Vec<_> = example_themes()
+            .into_iter()
+            .chain(builtin_themes())
+            .collect();
+        let default = themes.iter().find(|t| t.name == DEFAULT_THEME).unwrap();
+        let other = themes.iter().find(|t| t.name != DEFAULT_THEME).unwrap();
+        assert!(Resolved::new(default, Glass::DEFAULT).is_default);
+        assert!(!Resolved::new(other, Glass::DEFAULT).is_default);
+    }
+
+    #[test]
+    fn an_import_named_like_the_bundled_default_still_tints_the_banner() {
+        let path = Path::new("imported.gentletheme");
+        let imported = parse_pi_theme(
+            r##"{"name":"Mapache Neon Tokyo","colors":{"accent":"#d9436a"}}"##,
+            Source::App,
+            Some(path),
+        )
+        .unwrap();
+        let catalog = load_catalog(Vec::new(), vec![imported]);
+        let active = &catalog[pick_default(&catalog, None)];
+
+        assert_eq!(active.file.as_deref(), Some(path));
+        assert!(!Resolved::new(active, Glass::DEFAULT).is_default);
     }
 
     #[test]

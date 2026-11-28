@@ -314,20 +314,60 @@ pub struct AppAssets;
 
 const BRAND: &[(&str, &[u8])] = &[
     (
-        "brand/badge.png",
-        include_bytes!("../../assets/brand/badge.png"),
+        "brand/badge/disc.svg",
+        include_bytes!("../../assets/brand/badge/disc.svg"),
     ),
     (
-        "brand/eyes-closed.svg",
-        include_bytes!("../../assets/brand/eyes-closed.svg"),
+        "brand/badge/blue-fur.svg",
+        include_bytes!("../../assets/brand/badge/blue-fur.svg"),
     ),
     (
-        "brand/eyes-wink.svg",
-        include_bytes!("../../assets/brand/eyes-wink.svg"),
+        "brand/badge/inner-ears.svg",
+        include_bytes!("../../assets/brand/badge/inner-ears.svg"),
     ),
     (
-        "brand/wordmark-text.svg",
-        include_bytes!("../../assets/brand/wordmark-text.svg"),
+        "brand/badge/amber-tuft.svg",
+        include_bytes!("../../assets/brand/badge/amber-tuft.svg"),
+    ),
+    (
+        "brand/badge/brows-and-cheeks.svg",
+        include_bytes!("../../assets/brand/badge/brows-and-cheeks.svg"),
+    ),
+    (
+        "brand/badge/muzzle.svg",
+        include_bytes!("../../assets/brand/badge/muzzle.svg"),
+    ),
+    (
+        "brand/badge/nose.svg",
+        include_bytes!("../../assets/brand/badge/nose.svg"),
+    ),
+    (
+        "brand/badge/code-eyes.svg",
+        include_bytes!("../../assets/brand/badge/code-eyes.svg"),
+    ),
+    (
+        "brand/badge/eyes-closed-cover.svg",
+        include_bytes!("../../assets/brand/badge/eyes-closed-cover.svg"),
+    ),
+    (
+        "brand/badge/eyes-closed-line.svg",
+        include_bytes!("../../assets/brand/badge/eyes-closed-line.svg"),
+    ),
+    (
+        "brand/badge/eyes-wink-cover.svg",
+        include_bytes!("../../assets/brand/badge/eyes-wink-cover.svg"),
+    ),
+    (
+        "brand/badge/eyes-wink-line.svg",
+        include_bytes!("../../assets/brand/badge/eyes-wink-line.svg"),
+    ),
+    (
+        "brand/wordmark-osdy.svg",
+        include_bytes!("../../assets/brand/wordmark-osdy.svg"),
+    ),
+    (
+        "brand/wordmark-code.svg",
+        include_bytes!("../../assets/brand/wordmark-code.svg"),
     ),
     (
         "brand/cursor.svg",
@@ -367,7 +407,6 @@ impl AssetSource for AppAssets {
 
 #[cfg(test)]
 mod tests {
-    use image::ImageFormat;
     use resvg::usvg::{Options, Tree};
 
     use super::*;
@@ -380,26 +419,58 @@ mod tests {
                 .unwrap()
                 .unwrap_or_else(|| panic!("missing {path}"))
         };
-        let badge = image::load_from_memory_with_format(&load("brand/badge.png"), ImageFormat::Png)
-            .unwrap()
-            .into_rgba8();
-        assert_eq!(badge.dimensions(), (768, 768));
-        assert_eq!(badge.get_pixel(0, 0)[3], 0);
-        assert_eq!(badge.get_pixel(384, 384)[3], 255);
-
         let tree = |path| Tree::from_data(&load(path), &Options::default()).unwrap();
-        for path in ["brand/eyes-closed.svg", "brand/eyes-wink.svg"] {
-            let eyes = tree(path);
-            assert_eq!((eyes.size().width(), eyes.size().height()), (384., 384.));
+        // Every badge layer shares the 384 px canvas so the layers stack in place.
+        for (path, _) in BRAND
+            .iter()
+            .filter(|(path, _)| path.starts_with("brand/badge/"))
+        {
+            let layer = tree(path);
+            assert_eq!(
+                (layer.size().width(), layer.size().height()),
+                (384., 384.),
+                "{path}"
+            );
+            assert!(
+                layer.root().abs_bounding_box().width() > 0.,
+                "{path} is empty"
+            );
         }
-        let text = tree("brand/wordmark-text.svg");
+        // The two words share the cursor's canvas so their layers stack in place.
+        let osdy = tree("brand/wordmark-osdy.svg");
+        let code = tree("brand/wordmark-code.svg");
         let cursor = tree("brand/cursor.svg");
-        assert_eq!(text.size(), cursor.size());
-        let text_ink = text.root().abs_bounding_box();
+        assert_eq!(osdy.size(), cursor.size());
+        assert_eq!(code.size(), cursor.size());
+        let code_ink = code.root().abs_bounding_box();
         let cursor_ink = cursor.root().abs_bounding_box();
-        assert!(text_ink.width() > cursor_ink.width());
-        assert!(text_ink.right() < cursor_ink.left());
+        assert!(code_ink.width() > cursor_ink.width());
+        assert!(code_ink.right() < cursor_ink.left());
         assert!(cursor_ink.right() <= cursor.size().width());
+    }
+
+    /// Blinking covers both eyes; winking covers only the left one.
+    #[test]
+    fn eye_layers_rasterize_only_the_intended_strokes() {
+        use resvg::tiny_skia::{Pixmap, Transform};
+
+        let alpha = |path, x: usize, y: usize| {
+            let bytes = AppAssets.load(path).unwrap().unwrap();
+            let tree = Tree::from_data(&bytes, &Options::default()).unwrap();
+            let mut image = Pixmap::new(384, 384).unwrap();
+            resvg::render(&tree, Transform::identity(), &mut image.as_mut());
+            image.data()[4 * (384 * y + x) + 3]
+        };
+
+        for (path, x, y, right_x, right_alpha) in [
+            ("brand/badge/eyes-closed-cover.svg", 134, 213, 249, 255),
+            ("brand/badge/eyes-closed-line.svg", 145, 213, 238, 255),
+            ("brand/badge/eyes-wink-cover.svg", 134, 213, 249, 0),
+            ("brand/badge/eyes-wink-line.svg", 145, 219, 238, 0),
+        ] {
+            assert_eq!(alpha(path, x, y), 255, "{path}: left eye");
+            assert_eq!(alpha(path, right_x, y), right_alpha, "{path}: right eye");
+        }
     }
 
     /// Every icon a workspace badge offers is embedded: the picker draws

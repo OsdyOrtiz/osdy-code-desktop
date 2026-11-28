@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 384 384">
-  <!-- Cover the chevrons on the 384 px canvas from badge.svg. -->
-  <path d="M156 200 L134 213 L156 226 M227 200 L249 213 L227 226"
-        fill="none" stroke="#15162A" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M135 213 H155 M228 213 H248"
-        fill="none" stroke="#74CBFD" stroke-width="7" stroke-linecap="round"/>
-</svg>
