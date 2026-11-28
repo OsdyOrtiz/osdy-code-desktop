@@ -1,6 +1,8 @@
 //! The window's notification center: extensions' informational `notify`
 //! messages (plus a record of warnings and errors, which also toast) collected
-//! from every tab behind a bell in the title bar instead of toasts.
+//! from every tab behind a bell in the title bar instead of toasts, plus the
+//! alerts (a finished turn, a question, a nearly full context, an app update),
+//! the only entries the bell counts.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -33,6 +35,8 @@ pub struct Notice {
     /// Further arrivals of the same message from the same session folded
     /// into this one.
     pub repeats: u32,
+    /// An alert (see [`Notices::alert`]), counted by the bell.
+    pub alert: bool,
 }
 
 /// The session a notice came from: its pane, and the conversation that pane

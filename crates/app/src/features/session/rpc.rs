@@ -959,6 +959,9 @@ impl SessionView {
                 active,
                 cx,
             );
+            cx.emit(SessionEvent::Alert(
+                gentle_core::notifications::Alert::ContextHigh,
+            ));
         }
     }
 

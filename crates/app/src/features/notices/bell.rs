@@ -23,7 +23,7 @@ pub fn bell(
     cx: &App,
 ) -> impl IntoElement {
     let store = store.clone();
-    let unread = store.read(cx).unread();
+    let unread = store.read(cx).unread_alerts();
     Popover::new("notices")
         .anchor(Anchor::TopRight)
         .trigger(BellTrigger {

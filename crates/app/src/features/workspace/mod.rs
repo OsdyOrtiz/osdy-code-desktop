@@ -459,6 +459,9 @@ pub struct Workspace {
     _lifecycle: Vec<Subscription>,
     /// The bell's notification center, shared by every tab.
     notices: Entity<Notices>,
+    /// The app update last announced in the bell, so a recheck of the same
+    /// version does not announce it again.
+    announced_update: Option<String>,
     renaming: Option<TabRename>,
     /// The max-effort surge playing over the window (its run number and when
     /// it started), and the timer that clears it.
@@ -559,7 +562,11 @@ impl Workspace {
             }),
             cx.on_release(|this, cx| this.save_now(cx)),
             // The title-bar update pill follows this app's own update state.
-            cx.observe_global::<crate::features::app_update::AppUpdate>(|_, cx| cx.notify()),
+            // It is also announced once per version in the bell.
+            cx.observe_global::<crate::features::app_update::AppUpdate>(|this, cx| {
+                this.announce_update(cx);
+                cx.notify();
+            }),
             // The water reminder paints over the window while it shows.
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             cx.observe_global::<crate::features::active_break::ActiveBreak>(|_, cx| cx.notify()),
@@ -615,6 +622,7 @@ impl Workspace {
             tab_search_language: crate::shared::i18n::language(),
             save_task: None,
             notices: cx.new(|_| Notices::default()),
+            announced_update: None,
             renaming: None,
             surge: None,
             surge_runs: 0,

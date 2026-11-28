@@ -355,6 +355,7 @@ mod tests {
                     _title_poll: Task::ready(()),
                     _lifecycle: Vec::new(),
                     notices: cx.new(|_| Notices::default()),
+                    announced_update: None,
                     renaming: None,
                     surge: None,
                     surge_runs: 0,

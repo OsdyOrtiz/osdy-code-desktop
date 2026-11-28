@@ -23,7 +23,33 @@ impl Notices {
         origin: Option<Origin>,
         at: Instant,
     ) {
-        let same = |n: &Notice| n.level == level && n.message == message;
+        self.record(level, message, source, origin, at, false);
+    }
+
+    /// Record an alert (a finished turn, a question, a nearly full context,
+    /// an update): what lights the bell's count. Unlike a notice, it always
+    /// arrives unread, a repeat included.
+    pub fn alert(
+        &mut self,
+        level: NoticeLevel,
+        message: String,
+        source: SharedString,
+        origin: Option<Origin>,
+        at: Instant,
+    ) {
+        self.record(level, message, source, origin, at, true);
+    }
+
+    fn record(
+        &mut self,
+        level: NoticeLevel,
+        message: String,
+        source: SharedString,
+        origin: Option<Origin>,
+        at: Instant,
+        alert: bool,
+    ) {
+        let same = |n: &Notice| n.alert == alert && n.level == level && n.message == message;
         let notice = match self
             .items
             .iter()
@@ -34,19 +60,21 @@ impl Notices {
                 old.repeats += 1;
                 old.at = at;
                 old.source = source;
+                old.read &= !alert;
                 old
             }
             None => {
                 self.next_id += 1;
                 Notice {
                     id: self.next_id,
-                    read: self.items.iter().any(|n| same(n) && n.read),
+                    read: !alert && self.items.iter().any(|n| same(n) && n.read),
                     level,
                     message,
                     source,
                     origin,
                     at,
                     repeats: 0,
+                    alert,
                 }
             }
         };
@@ -56,6 +84,12 @@ impl Notices {
 
     pub fn unread(&self) -> usize {
         self.items.iter().filter(|n| !n.read).count()
+    }
+
+    /// Unread alerts: the bell's count. Plain notices are listed but never
+    /// counted.
+    pub fn unread_alerts(&self) -> usize {
+        self.items.iter().filter(|n| n.alert && !n.read).count()
     }
 
     pub fn mark_read(&mut self, id: u64) {
@@ -184,6 +218,50 @@ mod tests {
         // Opening one entry leaves the others unread.
         store.mark_read(id);
         assert_eq!(store.unread(), 2);
+    }
+
+    #[test]
+    fn only_alerts_count_for_the_bell() {
+        let mut store = Notices::default();
+        let t0 = Instant::now();
+        push(&mut store, "started", t0);
+        assert_eq!(store.unread_alerts(), 0);
+        store.alert(
+            NoticeLevel::Info,
+            "Turn finished".into(),
+            "tab".into(),
+            origin(1, 0),
+            t0,
+        );
+        assert_eq!(store.unread_alerts(), 1);
+        assert_eq!(store.unread(), 2);
+        // Read, then the same alert again from the same session: one entry,
+        // unread again.
+        store.mark_all_read();
+        store.alert(
+            NoticeLevel::Info,
+            "Turn finished".into(),
+            "tab".into(),
+            origin(1, 0),
+            t0,
+        );
+        assert_eq!(store.iter().count(), 2);
+        assert_eq!(store.iter().next().unwrap().repeats, 1);
+        assert_eq!(store.unread_alerts(), 1);
+        // Read in one session does not hide it arriving from another.
+        store.mark_all_read();
+        store.alert(
+            NoticeLevel::Info,
+            "Turn finished".into(),
+            "tab".into(),
+            origin(2, 0),
+            t0,
+        );
+        assert_eq!(store.unread_alerts(), 1);
+        // A plain notice with the same text stays apart and never counts.
+        push(&mut store, "Turn finished", t0);
+        assert_eq!(store.iter().count(), 4);
+        assert_eq!(store.unread_alerts(), 1);
     }
 
     #[test]

@@ -54,6 +54,9 @@ pub enum SessionEvent {
         level: NoticeLevel,
         message: String,
     },
+    /// A finished turn, a question or a nearly full context, for the
+    /// notification center's count. Its sound is the tab's own.
+    Alert(gentle_core::notifications::Alert),
     /// Something the window chrome shows may have changed: [`SessionView::title`],
     /// [`SessionView::is_running`], [`SessionView::session_file`],
     /// [`SessionView::conversation`], [`SessionView::cwd`] or

@@ -262,6 +262,26 @@ impl Workspace {
                 });
                 cx.notify();
             }
+            SessionEvent::Alert(alert) => {
+                let source = self.pane_title(id);
+                let origin = notices::Origin {
+                    pane: id,
+                    conversation: session.read(cx).conversation(),
+                };
+                let level = match alert {
+                    gentle_core::notifications::Alert::ContextHigh => {
+                        gentle_core::transcript::NoticeLevel::Warning
+                    }
+                    _ => gentle_core::transcript::NoticeLevel::Info,
+                };
+                let message = crate::shared::i18n::t(alert.label()).to_string();
+                self.notices.update(cx, |store, cx| {
+                    let now = std::time::Instant::now();
+                    store.alert(level, message, source, Some(origin), now);
+                    cx.notify();
+                });
+                cx.notify();
+            }
         }
     }
 

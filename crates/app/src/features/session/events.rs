@@ -181,6 +181,9 @@ impl SessionView {
                     active,
                     cx,
                 );
+                cx.emit(SessionEvent::Alert(
+                    gentle_core::notifications::Alert::TurnEnded,
+                ));
             }
         }
         if effects.settled {
@@ -220,6 +223,9 @@ impl SessionView {
                 window.is_window_active(),
                 cx,
             );
+            cx.emit(SessionEvent::Alert(
+                gentle_core::notifications::Alert::NeedsYou,
+            ));
             self.extension.dialogs.push_back(Dialog {
                 id: request.id,
                 method: request.method,

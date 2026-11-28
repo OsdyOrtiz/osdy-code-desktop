@@ -482,6 +482,34 @@ impl Workspace {
         cx.notify();
     }
 
+    /// An app update now available, listed in the bell once per version.
+    pub(super) fn announce_update(&mut self, cx: &mut Context<Self>) {
+        use crate::features::app_update::{AppUpdate, Status};
+        let Some(Status::Available(release)) =
+            cx.try_global::<AppUpdate>().map(|update| &update.status)
+        else {
+            return;
+        };
+        if self.announced_update.as_ref() == Some(&release.version) {
+            return;
+        }
+        let version = release.version.clone();
+        let message = crate::shared::i18n::t("Osdy Code Desktop {version} is available")
+            .replace("{version}", &version);
+        self.announced_update = Some(version);
+        self.notices.update(cx, |store, cx| {
+            let now = std::time::Instant::now();
+            store.alert(
+                gentle_core::transcript::NoticeLevel::Info,
+                message,
+                "Osdy Code Desktop".into(),
+                None,
+                now,
+            );
+            cx.notify();
+        });
+    }
+
     /// Configuration on its Updates page, for the title-bar update pill.
     pub(super) fn open_app_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
