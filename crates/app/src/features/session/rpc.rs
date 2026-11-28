@@ -858,26 +858,37 @@ impl SessionView {
         self.refresh_commands(cx);
         self.request(json!({"type": "get_messages"}), cx, |this, result, _| {
             // The backend's answer is the conversation: a read of the session
-            // file still on its way stays out, and one shown is replaced
-            // unless it already is that conversation (reloading it would
-            // clear the list and its Markdown for a frame).
+            // file still on its way stays out.
             let shown = std::mem::replace(&mut this.backend.preload, Preload::Off);
             if let Some(data) = this.report(result) {
                 if let Some(messages) = data["messages"].as_array() {
-                    match shown {
-                        Preload::Shown(file) if file == *messages => {}
-                        Preload::Shown(_) if messages.is_empty() => {
-                            // Not the file's conversation after all.
-                            this.transcript.load_messages(&[]);
-                        }
-                        _ => this.apply_messages(messages),
-                    }
+                    this.conversation_answered(shown, messages);
                 }
                 this.backend.startup.messages_answered();
             }
         });
         self.refresh_stats(cx);
         self.refresh_model_default(cx);
+    }
+
+    /// The backend answered `get_messages` with `messages`, while `shown`
+    /// held the session file's conversation, if it did. The same one stays
+    /// as it is (reloading it would clear the list and its Markdown for a
+    /// frame). Another one, or none, replaces it, and the prompt history and
+    /// task list go back to what they were before the file seeded them.
+    pub(super) fn conversation_answered(&mut self, shown: Preload, messages: &[Value]) {
+        match shown {
+            Preload::Shown(file) if file.messages == messages => {}
+            Preload::Shown(file) => {
+                self.prompt_history = file.history;
+                self.todo.apply(file.todo);
+                if messages.is_empty() {
+                    self.transcript.load_messages(&[]);
+                }
+                self.apply_messages(messages);
+            }
+            Preload::Off | Preload::Reading => self.apply_messages(messages),
+        }
     }
 
     /// Replace the transcript with Pi's `messages` (none: leave it). The

@@ -4566,6 +4566,53 @@ fn an_answer_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Tes
     let _ = std::fs::remove_file(&saved);
 }
 
+/// The file's conversation seeds the prompt history and the task list; a
+/// backend that answers with no conversation, or another one, gets neither:
+/// they go back to what they were before the file was shown.
+#[gpui::test]
+fn an_answer_other_than_the_session_file_drops_what_the_file_seeded(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    let file = || {
+        vec![
+            json!({"role": "user", "content": "from the file"}),
+            json!({"role": "assistant", "stopReason": "toolUse", "content": [
+                {"type": "toolCall", "id": "t1", "name": "todo", "arguments": {}},
+            ]}),
+            json!({"role": "toolResult", "toolCallId": "t1", "isError": false,
+                   "content": [{"type": "text", "text": "ok"}],
+                   "details": {"gentleTodo": {"tasks": [{"title": "Ship it", "status": "pending"}]}}}),
+        ]
+    };
+    let preload = |view: &mut SessionView, cx: &mut Context<SessionView>| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(file(), cx);
+        assert_eq!(view.todo.tasks.len(), 1, "the file seeded its tasks");
+        assert_eq!(view.prompt_history.older(""), Some("from the file"));
+        std::mem::replace(&mut view.backend.preload, Preload::Off)
+    };
+
+    view.update(cx, |view, cx| {
+        let shown = preload(view, cx);
+        view.conversation_answered(shown, &[]);
+        assert!(view.transcript.items.is_empty(), "no conversation");
+        assert!(view.todo.tasks.is_empty());
+        assert_eq!(view.prompt_history.older(""), None);
+    });
+
+    view.update(cx, |view, cx| {
+        let shown = preload(view, cx);
+        view.conversation_answered(
+            shown,
+            &[json!({"role": "user", "content": "from the backend"})],
+        );
+        assert_eq!(view.transcript.items.len(), 1);
+        assert!(view.todo.tasks.is_empty());
+        assert_eq!(view.prompt_history.older(""), Some("from the backend"));
+        assert_eq!(view.prompt_history.older("from the backend"), None);
+    });
+}
+
 /// The backend's conversation wins: a file read that lands after its
 /// `get_messages` answer, or after the tab moved to another conversation,
 /// shows nothing.

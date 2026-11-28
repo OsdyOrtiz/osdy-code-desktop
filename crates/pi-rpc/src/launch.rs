@@ -1130,14 +1130,30 @@ fn confirm_base(
 /// `find` on the search PATH; when it finds nothing on a saved login PATH
 /// not yet confirmed, once more on a fresh read of it.
 fn find_on_path<T>(find: impl Fn(&OsString) -> Option<T>) -> Option<T> {
-    find(&search_path()).or_else(|| {
+    let confirm = || {
         let file = LOGIN_PATH_FILE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        confirm_base(&BASE_PATH, file, login_source(), login_path)
-            .then(|| find(&search_path()))
-            .flatten()
+        confirm_base(&BASE_PATH, file, login_source(), login_path);
+    };
+    retry_when_changed(search_path, confirm, find)
+}
+
+/// `find` on `path()`; after a miss, `confirm` (which may read the login
+/// PATH again), then `find` once more if the PATH changed since the miss:
+/// by that read, or by the background one answering in between, which
+/// leaves `confirm` nothing to do.
+fn retry_when_changed<T>(
+    path: impl Fn() -> OsString,
+    confirm: impl FnOnce(),
+    find: impl Fn(&OsString) -> Option<T>,
+) -> Option<T> {
+    let missed = path();
+    find(&missed).or_else(|| {
+        confirm();
+        let now = path();
+        (now != missed).then(|| find(&now)).flatten()
     })
 }
 
@@ -1660,6 +1676,44 @@ mod tests {
         );
         assert!(!confirm(), "a fresh PATH isn't read again");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The background read can answer between a miss on the saved login PATH
+    /// and the fresh read the miss asks for, which then has nothing to do:
+    /// the lookup still runs again on the PATH that changed. An unchanged
+    /// PATH isn't searched twice.
+    #[test]
+    fn a_lookup_retries_on_a_path_refreshed_after_its_miss() {
+        use std::cell::{Cell, RefCell};
+        let path = RefCell::new(OsString::from("/saved/bin"));
+        let looked = Cell::new(0);
+        let found = retry_when_changed(
+            || path.borrow().clone(),
+            || {},
+            |dirs| {
+                looked.set(looked.get() + 1);
+                if dirs == "/fresh/bin" {
+                    return Some("gentle-shell");
+                }
+                // The background read answers right after this miss.
+                *path.borrow_mut() = OsString::from("/fresh/bin");
+                None
+            },
+        );
+        assert_eq!(found, Some("gentle-shell"));
+        assert_eq!(looked.get(), 2);
+
+        looked.set(0);
+        let missing = retry_when_changed(
+            || OsString::from("/fresh/bin"),
+            || {},
+            |_| {
+                looked.set(looked.get() + 1);
+                None::<&str>
+            },
+        );
+        assert_eq!(missing, None);
+        assert_eq!(looked.get(), 1, "an unchanged PATH is searched once");
     }
 
     /// The first launch (or one with a login PATH saved for another shell)

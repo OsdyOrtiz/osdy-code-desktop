@@ -16,7 +16,7 @@ use pi_rpc::desktop_rpc::DesktopMethod;
 
 use super::SessionView;
 use super::state::desktop::permission::Report;
-use super::state::{BackendStatus, Preload};
+use super::state::{BackendStatus, Preload, Preloaded};
 use super::view;
 use super::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport};
 use gentle_core::transcript::{NoticeLevel, Transcript};
@@ -566,8 +566,14 @@ impl SessionView {
         {
             return;
         }
+        let history = self.prompt_history.clone();
+        let todo = self.todo.tasks.clone();
         self.apply_messages(&messages);
-        self.backend.preload = Preload::Shown(messages);
+        self.backend.preload = Preload::Shown(Preloaded {
+            messages,
+            history,
+            todo,
+        });
         self.backend.startup.file_shown();
         cx.notify();
     }
