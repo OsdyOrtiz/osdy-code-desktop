@@ -14,4 +14,5 @@ Generated from the git history by `scripts/credits.sh` (bots left out; `.mailmap
 - lioneljg (@lioneljg)
 - Matías D. (@decode2)
 - Maylo Daring Parra Aguirre (@Mayloparra24)
+- Oscar Sady Gomez Ortiz (@OsdyOrtiz)
 - Reaan (@Reaan06)
