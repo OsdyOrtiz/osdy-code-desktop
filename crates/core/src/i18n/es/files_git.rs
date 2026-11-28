@@ -123,6 +123,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Save ({shortcut})" => "Guardar ({shortcut})",
         "Save ({shortcut}) to write it back." => "Guárdalo ({shortcut}) para volver a crearlo.",
         "Saved" => "Guardado",
+        "View mode" => "Modo de vista",
+        "View mode: {label}" => "Modo de vista: {label}",
         "Shell" => "Terminal",
         "Split" => "Dividido",
         "Starting the download…" => "Iniciando la descarga…",
