@@ -390,7 +390,15 @@ impl SettingsView {
         self._job = cx.spawn(async move |this, cx| {
             let upgrade = cx
                 .background_executor()
-                .spawn(async move { super::services::updates::upgrade_shell(&cwd, channel.args()) })
+                .spawn(async move {
+                    let upgrade = super::services::updates::upgrade_shell(&cwd, channel.args());
+                    // Another version runs now: load it once while the tabs
+                    // keep working on the old one, so they switch to it warm.
+                    if upgrade.running.is_some() && upgrade.running != upgrade.before {
+                        super::services::updates::prewarm_shell(&cwd);
+                    }
+                    upgrade
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let target = target_version;

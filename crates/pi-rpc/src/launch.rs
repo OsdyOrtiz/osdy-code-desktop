@@ -135,6 +135,27 @@ impl LaunchSpec {
         command
     }
 
+    /// Start the RPC backend this spec describes once, with no session and
+    /// its input already closed, and wait (up to `timeout`) for it to exit:
+    /// Pi loads its extensions, then ends at the end of its input. Pi keeps
+    /// their TypeScript transforms (jiti) and compiled code (Node's compile
+    /// cache) in the temporary folder, keyed by file path, so a version just
+    /// installed in a new folder starts its first real session warm. Whether
+    /// it ran to the end; a run past `timeout` is killed.
+    pub fn prewarm(&self, timeout: Duration) -> bool {
+        let mut command = command(&self.program);
+        command
+            .args(&self.args)
+            .arg("--no-session")
+            .current_dir(&self.cwd)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        for (key, value) in &self.env {
+            command.env(key, value);
+        }
+        output_within(&mut command, timeout).is_some_and(|(ran, _)| ran)
+    }
+
     /// gentle-ai installed this Gentle Shell and is what repairs and updates
     /// it (its TUI): `gentle-shell upgrade` and `setup` must not, and its
     /// launcher config is gentle-ai's to write.
@@ -1233,6 +1254,45 @@ mod tests {
         let out = output_within(&mut command, std::time::Duration::from_millis(300));
         assert_eq!(out, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A prewarm starts the backend as a tab would, but with no session and
+    /// its input closed, so a Pi that has loaded ends by itself; one that
+    /// doesn't is stopped at the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn a_prewarm_runs_the_backend_to_its_end_with_no_session_and_closed_input() {
+        let dir = login_dir("prewarm");
+        let log = dir.join("log");
+        let spec = |script: &str| LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                log.to_string_lossy().into_owned(),
+                "--mode".into(),
+                "rpc".into(),
+            ],
+            cwd: dir.clone(),
+            env: vec![("GENTLE_TEST_PREWARM".into(), "yes".into())],
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let backend = spec(
+            r#"log=$1; shift; echo "$* $GENTLE_TEST_PREWARM" > "$log"
+               if read -r line; then echo input >> "$log"; else echo closed >> "$log"; fi"#,
+        );
+        assert!(backend.prewarm(Duration::from_secs(10)));
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "--mode rpc --no-session yes\nclosed\n"
+        );
+
+        let started = std::time::Instant::now();
+        assert!(!spec("sleep 30").prewarm(Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
