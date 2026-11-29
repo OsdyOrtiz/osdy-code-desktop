@@ -216,7 +216,7 @@ impl SessionView {
         let fallback = chip.fallback_line.map(t);
         let status_line = chip.status_line;
         let weak_accounts = weak.clone();
-        let body = move || {
+        let body = move |_: &mut Window, _: &mut Context<PopoverState>| {
             let mut items: Vec<AnyElement> = rows
                 .iter()
                 .map(|row| {

@@ -12,7 +12,7 @@ use gpui_kit::*;
 
 use super::{TINY, clock};
 use crate::features::codex_accounts;
-use crate::features::session::agents::{JobRow, JobTail, job_row};
+use crate::features::session::agents::{AgentsTab, JobRow, JobTail, job_row};
 use crate::features::session::{SessionEvent, SessionView};
 use crate::shared::{kisses, ui};
 use gentle_core::tools;
@@ -236,7 +236,11 @@ impl SessionView {
             // conversation instead (see `render_todo_island`).
             .children(self.render_widget_chips(collapse, cx))
             .when(self.helpers_visible(), |this| {
-                this.child(self.render_helpers_chip(cx))
+                this.child(
+                    div()
+                        .debug_selector(|| "helpers-chip".into())
+                        .child(self.render_helpers_chip(cx)),
+                )
             })
             .children(
                 self.extension
@@ -331,7 +335,7 @@ impl SessionView {
             ChipPopoverOptions::new("jobs", IconName::Activity, color, label)
                 .title(t("Background jobs"))
                 .count(format!("{running}/{total}")),
-            move || {
+            move |_, _| {
                 rows.iter()
                     .map(|(row, tail)| job_row(row, cancel, tail.clone(), &weak))
                     .collect()
@@ -377,7 +381,7 @@ impl SessionView {
                             gentle_core::text::first_line(key, 18),
                         )
                         .title(key),
-                        move || {
+                        move |_, _| {
                             lines
                                 .iter()
                                 .map(|line| {
@@ -416,6 +420,7 @@ impl SessionView {
                     .take(20)
                     .map(|agent| {
                         (
+                            agent.id.clone(),
                             agent.agent.clone(),
                             agent.status.clone(),
                             crate::features::session::agents::status_color(&agent.status),
@@ -440,6 +445,7 @@ impl SessionView {
                         .map(|task| {
                             let s = &task.summary;
                             (
+                                s.id.clone(),
                                 s.agent.clone(),
                                 s.status.clone(),
                                 crate::features::session::agents::status_color(&s.status),
@@ -489,11 +495,33 @@ impl SessionView {
                     }))
                     .into_any_element()
             })),
-            move || {
+            move |_, cx| {
                 rows.iter()
-                    .map(|(agent, status, color, label, step)| {
+                    .map(|(id, agent, status, color, label, step)| {
                         v_flex()
+                            .id(SharedString::from(format!("helper-row-{id}")))
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("helper-row-{id}")
+                            })
                             .gap_0p5()
+                            .p_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui::surface_hover()))
+                            // A row opens the Agents screen on that helper.
+                            .on_click(cx.listener({
+                                let open_agents = weak.clone();
+                                let id = id.clone();
+                                move |state: &mut PopoverState, _, window, cx| {
+                                    state.dismiss(window, cx);
+                                    let id = id.clone();
+                                    let _ = open_agents.update(cx, |this, cx| {
+                                        this.agents_panel.tab = AgentsTab::Activity;
+                                        this.open_agents(Some(id), cx);
+                                    });
+                                }
+                            }))
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -618,7 +646,7 @@ impl SessionView {
             ChipPopoverOptions::new("last-usage", icon, ui::faint(), label)
                 .title(t("Usage"))
                 .mono(),
-            move || {
+            move |_, _| {
                 rows.iter()
                     .map(|(name, value)| {
                         h_flex()
@@ -788,7 +816,7 @@ impl ChipPopoverOptions {
 /// opens. Every chip (todos, jobs, widgets, usage) shares this look.
 pub(super) fn chip_popover(
     options: ChipPopoverOptions,
-    body: impl Fn() -> Vec<AnyElement> + 'static,
+    body: impl Fn(&mut Window, &mut Context<PopoverState>) -> Vec<AnyElement> + 'static,
 ) -> Popover {
     let ChipPopoverOptions {
         id,
@@ -915,7 +943,7 @@ pub(super) fn chip_popover(
                                 .max_h(rems(380. / 16.))
                                 .overflow_y_scroll()
                                 .gap_1p5()
-                                .children(body()),
+                                .children(body(window, cx)),
                         ),
                 ))
                 .into_any_element()

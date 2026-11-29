@@ -271,6 +271,49 @@ fn the_activity_tab_reads_a_thread_the_widget_did_not_publish(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn a_helper_in_the_agents_chip_opens_its_activity(cx: &mut TestAppContext) {
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |_, cx| cx.notify());
+    click(cx, "helpers-chip");
+    click(cx, "helper-row-agent-1");
+    view.read_with(cx, |view, _| {
+        assert!(view.agents_panel.open);
+        assert!(view.agents_panel.tab == AgentsTab::Activity);
+        assert_eq!(view.agents_panel.selected.as_deref(), Some("agent-1"));
+    });
+    // The card closes behind the window it opened.
+    assert!(!drawn(cx, "helper-row-agent-1"));
+}
+
+#[gpui::test]
+fn the_agents_chip_selects_the_clicked_legacy_task(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let activity = gentle_core::activity::parse(&[json!({
+        "schema": gentle_core::activity::SCHEMA,
+        "summary": {"running": 2},
+        "tasks": [
+            {"summary": {"id": "task-a", "agent": "worker", "status": "running"}},
+            {"summary": {"id": "task-b", "agent": "worker", "status": "running"}},
+        ]
+    })
+    .to_string()])
+    .expect("valid legacy activity");
+    view.update(cx, |view, cx| {
+        assert!(!view.desktop.subagents_ready());
+        view.activity.agents = Some(activity);
+        cx.notify();
+    });
+    click(cx, "helpers-chip");
+    click(cx, "helper-row-task-b");
+    view.read_with(cx, |view, _| {
+        assert!(view.agents_panel.open);
+        assert!(view.agents_panel.tab == AgentsTab::Activity);
+        assert_eq!(view.agents_panel.selected.as_deref(), Some("task-b"));
+    });
+    assert!(!drawn(cx, "helper-row-task-b"));
+}
+
+#[gpui::test]
 fn without_get_subagent_thread_the_activity_tab_keeps_its_empty_state(cx: &mut TestAppContext) {
     let (view, cx) = open(&[], cx);
     view.update(cx, |view, cx| {

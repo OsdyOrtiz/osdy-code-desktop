@@ -219,7 +219,7 @@ impl SessionView {
                 compacting,
                 cx,
             );
-        chip_popover(options, move || {
+        chip_popover(options, move |_, _| {
             let compact = weak.clone();
             let toggle = weak.clone();
             let mut rows = Vec::new();
