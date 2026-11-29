@@ -38,6 +38,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Open in your browser" => "Abrir en tu navegador",
         "Float" => "Separar",
         "Dock to the right" => "Acoplar a la derecha",
+        "Suspended by layout" => "En pausa por falta de espacio",
         "Restore" => "Restaurar",
         "Restore · Esc" => "Restaurar · Esc",
         "Maximize" => "Maximizar",

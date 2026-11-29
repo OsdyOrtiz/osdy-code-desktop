@@ -31,7 +31,16 @@ pub struct DockPriority {
     pub right: Option<Instant>,
     pub browser: Option<Instant>,
     pub devices: Option<Instant>,
+    pub manual_float: Option<Instant>,
     pub browser_minimum: f32,
+}
+
+/// The only dock painted above the workspace when its minimum cannot fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockOverlay {
+    Files,
+    Browser,
+    Devices,
 }
 
 /// Window geometry and preferences, not animated or already clipped widths.
@@ -78,6 +87,7 @@ pub struct WidthAllocation {
     pub right_dock: PanelWidth,
     pub browser: PanelWidth,
     pub devices: PanelWidth,
+    pub overlay: Option<DockOverlay>,
     pub outer_gaps: f32,
     pub chat_width: f32,
 }
@@ -87,7 +97,9 @@ pub struct WidthAllocation {
 /// After the outer gaps, protect compact navigation (when present) and reserve
 /// up to 500 px for chat. With explicit dock priority, admit dock minima in
 /// request order before growing the Browser column. A dock that cannot fit
-/// has zero width but remains requested. Without priority, auxiliary columns
+/// has zero width but remains requested. If the newest explicit request
+/// cannot fit, isolate its overlay unless a newer manual float takes priority.
+/// Without priority, auxiliary columns
 /// share the available space proportionally.
 /// Apply the existing per-sidebar caps, then shrink the right dock to its minimum
 /// before shrinking expanded tabs to theirs. If both minima cannot fit, compact
@@ -116,7 +128,8 @@ pub fn allocate(request: &LayoutRequest) -> WidthAllocation {
     let right_dock = request.right_dock.map_or(PanelWidth::default(), |width| {
         PanelWidth::new(shown_sidebar_width(width, window), gap)
     });
-    let (browser, devices, mut right_dock) = if let Some(priority) = request.dock_priority {
+    let (browser, devices, mut right_dock, overlay) = if let Some(priority) = request.dock_priority
+    {
         prioritize_docks(surplus, browser, devices, right_dock, priority)
     } else {
         let aux_requested = browser.total() + devices.total();
@@ -129,6 +142,7 @@ pub fn allocate(request: &LayoutRequest) -> WidthAllocation {
             PanelWidth::new(browser.width * fraction, browser.gap * fraction),
             PanelWidth::new(devices.width * fraction, devices.gap * fraction),
             right_dock,
+            None,
         )
     };
     let aux_used = browser.total() + devices.total();
@@ -168,6 +182,7 @@ pub fn allocate(request: &LayoutRequest) -> WidthAllocation {
         right_dock,
         browser,
         devices,
+        overlay,
         outer_gaps,
         chat_width: (room - tabs.total() - right_dock.total() - aux_used).max(0.),
     }
@@ -179,31 +194,47 @@ fn prioritize_docks(
     mut devices: PanelWidth,
     mut right: PanelWidth,
     priority: DockPriority,
-) -> (PanelWidth, PanelWidth, PanelWidth) {
+) -> (PanelWidth, PanelWidth, PanelWidth, Option<DockOverlay>) {
     let browser_min = browser.width.min(priority.browser_minimum);
     let mut docks = [
         (
             priority.right,
             right.width.min(SIDEBAR_MIN_WIDTH),
             &mut right,
+            DockOverlay::Files,
         ),
-        (priority.browser, browser_min, &mut browser),
-        (priority.devices, devices.width, &mut devices),
+        (
+            priority.browser,
+            browser_min,
+            &mut browser,
+            DockOverlay::Browser,
+        ),
+        (
+            priority.devices,
+            devices.width,
+            &mut devices,
+            DockOverlay::Devices,
+        ),
     ];
-    docks.sort_by_key(|&(at, _, _)| std::cmp::Reverse(at));
-    for (_, minimum, dock) in docks {
+    docks.sort_by_key(|&(at, _, _, _)| std::cmp::Reverse(at));
+    let mut first = true;
+    for (at, minimum, dock, kind) in docks {
         if dock.width == 0. {
             continue;
         }
         let needed = minimum + dock.gap;
         if needed <= available {
             available -= needed;
+        } else if first && at.is_some() && priority.manual_float <= at {
+            let absent = PanelWidth::default();
+            return (absent, absent, absent, Some(kind));
         } else {
             *dock = PanelWidth::default();
         }
+        first = false;
     }
     browser.width = browser.width.min(browser_min + available);
-    (browser, devices, right)
+    (browser, devices, right, None)
 }
 
 #[cfg(test)]
@@ -400,6 +431,7 @@ mod tests {
             browser: Some(earlier),
             devices: Some(later),
             browser_minimum: 320.,
+            ..DockPriority::default()
         });
         input
     }
@@ -445,6 +477,25 @@ mod tests {
         assert_eq!(latest.browser, PanelWidth::default());
         assert_eq!(latest.devices, PanelWidth::default());
         assert!(latest.right_dock.width >= SIDEBAR_MIN_WIDTH);
+    }
+
+    #[test]
+    fn newest_unfittable_dock_never_leaves_an_older_dock_underneath() {
+        let mut input = competing(950.);
+        let saved = input;
+        let narrow = allocate(&input);
+        assert_eq!(narrow.overlay, Some(DockOverlay::Devices));
+        assert_eq!(narrow.browser, PanelWidth::default());
+        assert_eq!(narrow.right_dock, PanelWidth::default());
+        assert_eq!(narrow.devices, PanelWidth::default());
+        assert!(narrow.chat_width >= CHAT_MIN_WIDTH);
+        assert_eq!(input, saved);
+
+        input.window_width = 2700.;
+        let wide = allocate(&input);
+        assert_eq!(wide.browser, PanelWidth::new(420., 6.));
+        assert_eq!(wide.devices, PanelWidth::new(400., 6.));
+        assert_eq!(wide.right_dock, PanelWidth::new(SIDEBAR_MAX_WIDTH, 6.));
     }
 
     #[test]

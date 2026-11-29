@@ -4,7 +4,8 @@ use super::*;
 use gentle_core::workspaces::{
     SidebarSlide,
     layout::{
-        AuxiliaryDocks, DockPriority, LayoutRequest, TabsNavigator, WidthAllocation, allocate,
+        AuxiliaryDocks, DockOverlay, DockPriority, LayoutRequest, TabsNavigator, WidthAllocation,
+        allocate,
     },
 };
 use std::time::Instant;
@@ -61,6 +62,7 @@ impl Workspace {
         let devices_docked =
             devices.visible() && devices.mode() == crate::shared::floating::Mode::Docked;
         let browser_minimum = crate::shared::floating::MIN_W / scale;
+        let files_request = self.files_sidebar_motion.requested_at;
         allocate(&LayoutRequest {
             window_width: window,
             tabs: self.tabs_sidebar_visible().then_some(TabsNavigator {
@@ -80,16 +82,19 @@ impl Workspace {
                 }),
                 devices: devices_docked.then_some(crate::features::devices::DOCK_WIDTH / scale),
             },
-            dock_priority: (browser.is_some() || devices_docked).then_some(DockPriority {
-                right: self.files_sidebar_motion.requested_at,
-                browser,
-                devices: if devices_docked {
-                    devices.requested_at()
-                } else {
-                    None
+            dock_priority: (browser.is_some() || devices_docked || files_request.is_some()).then(
+                || DockPriority {
+                    right: files_request,
+                    browser,
+                    devices: if devices_docked {
+                        devices.requested_at()
+                    } else {
+                        None
+                    },
+                    manual_float: self.latest_manual_float(cx),
+                    browser_minimum,
                 },
-                browser_minimum,
-            }),
+            ),
         })
     }
 
@@ -99,7 +104,11 @@ impl Workspace {
         motion.suspended = self.sidebar.is_some()
             && self.sidebar_visible
             && absent
-            && (layout.browser.width > 0. || layout.devices.width > 0.);
+            && layout.overlay != Some(DockOverlay::Files)
+            && (motion.requested_at.is_some()
+                || layout.overlay.is_some()
+                || layout.browser.width > 0.
+                || layout.devices.width > 0.);
         if !self.sidebar_visible && absent {
             motion.slide = None;
         }

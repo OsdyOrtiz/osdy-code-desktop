@@ -3,7 +3,7 @@
 use super::*;
 use gentle_core::workspaces::{
     SIDEBAR_MIN_WIDTH,
-    layout::{CHAT_MIN_WIDTH, WidthAllocation},
+    layout::{CHAT_MIN_WIDTH, DockOverlay, WidthAllocation},
 };
 use sidebar_motion::ROW_GAP;
 
@@ -242,12 +242,41 @@ impl Render for Workspace {
             || window.has_active_sheet(cx)
             || cx.has_active_drag()
             || crate::features::browser::popovers_open(cx);
-        self.set_stages_covered(covered, layout, cx);
-        self.sync_web_views(covered, cx);
+        let automatic_overlay = layout.overlay.is_some();
+        let overlay_covered =
+            automatic_overlay && (self.open_menu.is_some() || self.badge_picker.is_some());
+        let browser_overlay = self.apply_dock_placement(covered || overlay_covered, layout, cx);
+        // Native views can't be stacked with GPUI siblings. Conceal the
+        // ones under the overlay without hiding or resetting their tabs.
+        self.sync_web_views(covered || automatic_overlay, cx);
         let devices_docked = layout.devices.width > 0.;
         let devices = self.devices.read(cx);
-        let devices_floating =
-            devices.visible() && devices.mode() == crate::shared::floating::Mode::Floating;
+        let devices_overlay = layout.overlay == Some(DockOverlay::Devices);
+        let devices_floating = !automatic_overlay
+            && devices.visible()
+            && devices.mode() == crate::shared::floating::Mode::Floating;
+        let dock_overlay = match layout.overlay {
+            Some(DockOverlay::Files) => self.sidebar.clone().map(|view| {
+                div()
+                    .w(rems(self.files_sidebar_width / 16.))
+                    .h_full()
+                    .child(sidebar_surface(
+                        Side::Files,
+                        view.cached(StyleRefinement::default().size_full()),
+                    ))
+            }),
+            Some(DockOverlay::Browser) => browser_overlay.map(|view| {
+                let frame = crate::features::browser::opening_frame(cx);
+                div().w(px(frame.w)).h(px(frame.h)).child(view)
+            }),
+            Some(DockOverlay::Devices) => Some(
+                div()
+                    .w(px(crate::features::devices::DOCK_WIDTH))
+                    .h_full()
+                    .child(self.devices.clone()),
+            ),
+            None => None,
+        };
         // Browser cards: floating over the window, or docked in a column at
         // its right, whose divider may be being dragged.
         let floating_stages: Vec<AnyElement> = self
@@ -256,6 +285,9 @@ impl Render for Workspace {
             .filter_map(|stage| stage.element(cx))
             .collect();
         let browser_dock = self.render_browser_dock(layout, scale, cx);
+        if automatic_overlay {
+            self.browser_dock_drag = None;
+        }
         let browser_dock_drag = self.browser_dock_drag_layer(cx);
         // While the surge plays, the window shakes before the rose hatches:
         // the root moves in place and asks for the next frame, so the element
@@ -412,7 +444,7 @@ impl Render for Workspace {
                                     )
                                     .children(crate::features::music::title_button(&self.music, cx))
                                     .children(self.render_devices_button(
-                                        devices_docked || devices_floating,
+                                        devices_docked || devices_floating || devices_overlay,
                                         cx,
                                     ))
                                     .child(self.render_browser_button(cx))
@@ -558,7 +590,25 @@ impl Render for Workspace {
                             .min_w_0()
                             .h_full()
                             .debug_selector(|| "sidebar-adjacent-body".into())
-                            .child(self.render_body(window, cx)),
+                            .child(self.render_body(window, cx))
+                            .when_some(dock_overlay, |body, overlay| {
+                                // Only the card takes hits, never a backdrop.
+                                // The chat row bounds keep tabs and title-bar
+                                // controls outside the overlay.
+                                body.child(
+                                    overlay
+                                        .debug_selector(|| "responsive-dock-overlay".into())
+                                        .absolute()
+                                        .right_0()
+                                        .bottom_0()
+                                        .max_w_full()
+                                        .max_h_full()
+                                        .occlude()
+                                        .rounded_xl()
+                                        .bg(ui::panel())
+                                        .overflow_hidden(),
+                                )
+                            }),
                     )
                     .children(browser_dock)
                     .when(devices_docked, |row| row.child(self.devices.clone()))

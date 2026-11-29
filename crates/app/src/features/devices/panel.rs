@@ -61,6 +61,7 @@ pub struct DevicePanel {
     mode: Mode,
     requested_at: Instant,
     dock_suspended: bool,
+    responsive_overlay: bool,
     card: CardState,
     covered: bool,
     /// The docked column sliding in (`true`) or out, since when. The web
@@ -91,6 +92,7 @@ impl DevicePanel {
             mode: Mode::Docked,
             requested_at: Instant::now(),
             dock_suspended: false,
+            responsive_overlay: false,
             card: CardState::new(FLOAT_FRAME),
             covered: false,
             slide: None,
@@ -140,7 +142,7 @@ impl DevicePanel {
         }
         self.pending.clear();
         self.following.clear();
-        if self.mode == Mode::Docked && !self.dock_suspended {
+        if self.mode == Mode::Docked && !self.dock_suspended && !self.responsive_overlay {
             self.start_slide(false, cx);
             cx.emit(DevicePanelEvent::Layout);
         } else {
@@ -212,6 +214,7 @@ impl DevicePanel {
         self.visible = false;
         self.slide = None;
         self.dock_suspended = false;
+        self.responsive_overlay = false;
         // The web views (and their streams) go; the tabs stay.
         for tab in &mut self.tabs {
             tab.surface = None;
@@ -229,21 +232,40 @@ impl DevicePanel {
         }
     }
 
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
+        self.slide = None;
+        self.responsive_overlay = false;
         self.requested_at = Instant::now();
+        self.apply_cover(cx);
         cx.emit(DevicePanelEvent::Layout);
         cx.notify();
     }
 
     /// Conceal the native viewer while covered or suspended, without dropping it.
-    pub(crate) fn set_placement(&mut self, covered: bool, suspended: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_placement(
+        &mut self,
+        covered: bool,
+        suspended: bool,
+        overlay: bool,
+        cx: &mut Context<Self>,
+    ) {
         if suspended && self.requested_at().is_none() {
             // A closing slide that lost its slot must not paint again on resize.
             self.finish_hide(cx);
             return;
         }
         self.dock_suspended = suspended;
+        if suspended {
+            self.card.end_drag();
+        }
+        if self.responsive_overlay != overlay {
+            self.responsive_overlay = overlay;
+            if overlay {
+                self.slide = None;
+            }
+            cx.notify();
+        }
         self.covered = covered || suspended;
         self.apply_cover(cx);
     }
@@ -746,8 +768,11 @@ impl DevicePanel {
 
 impl Render for DevicePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.visible {
+        if !self.visible || self.dock_suspended {
             return div().into_any_element();
+        }
+        if self.responsive_overlay {
+            return self.render_panel(cx).into_any_element();
         }
         match self.mode {
             // The column's width slides; its content keeps the full width
@@ -769,6 +794,7 @@ impl Render for DevicePanel {
             Mode::Floating => {
                 self.card.fit();
                 let card = ui::island(cx)
+                    .debug_selector(|| "devices-floating-card".into())
                     .absolute()
                     .flex()
                     .flex_col()
@@ -931,7 +957,7 @@ mod tests {
                         panel.open_query(device.name.clone(), cx);
                     }
                     // Simulate a newer dock taking the slot while discovery is pending.
-                    panel.set_placement(false, true, cx);
+                    panel.set_placement(false, true, false, cx);
                     panel.requested_at().unwrap()
                 })
             });
@@ -969,8 +995,8 @@ mod tests {
         cx.update(|cx| {
             panel.update(cx, |panel, cx| {
                 assert_eq!(panel.requested_at(), None);
-                panel.set_placement(false, true, cx);
-                panel.set_placement(false, false, cx);
+                panel.set_placement(false, true, false, cx);
+                panel.set_placement(false, false, false, cx);
                 assert!(!panel.visible());
             });
         });
@@ -983,10 +1009,10 @@ mod tests {
             panel.update(cx, |panel, cx| {
                 panel.toggle(cx);
                 assert!(panel.visible());
-                panel.set_placement(false, true, cx);
+                panel.set_placement(false, true, false, cx);
                 panel.toggle(cx);
                 assert!(!panel.visible());
-                panel.set_placement(false, false, cx);
+                panel.set_placement(false, false, false, cx);
                 assert!(!panel.visible(), "space returning must not reopen the dock");
                 panel.toggle(cx);
                 assert!(panel.visible(), "a new request can reopen the dock");

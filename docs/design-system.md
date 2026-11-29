@@ -332,7 +332,7 @@ Files, Changes and Branches follow the focused agent’s worktree automatically.
 
 ### Dock width and priority
 
-The Files, Browser card, and Devices docks share the window width with the tabs navigator and reserve 500 px for chat when space allows. Files yields width before expanded tabs do. When the docks cannot all fit at their minimum widths, the most recently requested ones get first claim on space. A suspended dock keeps its state and returns when there is room; a dock you closed stays closed. Resizing the window does not change saved widths. Browser tabs and manually floating cards are not part of this budget.
+The Files, Browser card, and Devices docks share the window width with the tabs navigator and reserve 500 px for chat when space allows. Files yields width before expanded tabs do. When the docks cannot all fit at their minimum widths, the most recently requested ones get first claim on space. A suspended dock keeps its state and returns when there is room; a dock you closed stays closed. Resizing the window does not change saved widths. Browser tabs and manually floating cards are not part of this budget. If the newest dock request cannot fit, it appears alone over the right edge of the chat row; the rest of the row stays clickable. A newer manual float takes precedence over that fallback. An older manual float can be temporarily concealed behind an automatic overlay, but it returns as a floating card, not a dock.
 
 ### Overlay screen
 

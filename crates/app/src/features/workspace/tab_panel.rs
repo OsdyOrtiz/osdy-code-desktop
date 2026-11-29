@@ -1927,6 +1927,148 @@ pub(super) mod tests {
         assert!(cx.debug_bounds("workspace-sidebar-search").is_some());
     }
 
+    fn configure_responsive_docks(cx: &mut gpui_kit::App) {
+        crate::features::devices::hub(cx).update(cx, |hub, cx| {
+            let mut prefs = hub.prefs();
+            prefs.enabled = false;
+            hub.set_prefs(prefs, cx);
+        });
+        crate::features::browser::set_card_layout(
+            gentle_core::browser::CardLayout {
+                docked: true,
+                ..Default::default()
+            },
+            false,
+            cx,
+        );
+    }
+
+    struct ClickableChat {
+        focus: gpui_kit::FocusHandle,
+        clicks: usize,
+    }
+
+    impl gpui_kit::Render for ClickableChat {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            use gpui_kit::MouseButton;
+
+            gpui_kit::div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.clicks += 1;
+                        window.focus(&this.focus, cx);
+                    }),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn responsive_overlay_isolates_the_other_docks_and_only_captures_its_card(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, point, px};
+
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        let chat = workspace.update_in(cx, |ws, window, cx| {
+            configure_responsive_docks(cx);
+            ws.activate(0, window, cx);
+            let chat = cx.new(|cx| ClickableChat {
+                focus: cx.focus_handle(),
+                clicks: 0,
+            });
+            let pane_id = ws.focused_pane().unwrap();
+            let pane = ws.panes.get_mut(&pane_id).expect("tab pane");
+            pane.item.view = chat.clone().into();
+            pane.item.focus = chat.read(cx).focus.clone();
+            ws.open_blank_card(window, cx);
+            ws.devices.update(cx, |panel, cx| panel.show(cx));
+            ws.focus_active(window, cx);
+            chat
+        });
+        draw_workspace_row(cx, 1900.);
+        assert!(cx.debug_bounds("browser-dock-toggle").is_some());
+        let pages = |cx: &mut gpui_kit::VisualTestContext| {
+            let (reply, answer) = std::sync::mpsc::channel();
+            workspace.update_in(cx, |ws, window, cx| {
+                ws.browser_request(serde_json::json!({"op": "tabs"}), reply, window, cx);
+            });
+            answer.try_recv().unwrap()
+        };
+        let card = pages(cx);
+        assert_eq!(card["ok"]["tabs"][0]["shown"], true);
+
+        // Devices wins, but its dock minimum doesn't fit. Browser's does fit
+        // on its own; it must not be painted underneath the Devices overlay.
+        draw_workspace_row(cx, 900.);
+        assert!(cx.debug_bounds("browser-dock-toggle").is_none());
+        assert!(cx.debug_bounds("files-slide-surface").is_none());
+        let overlay = cx
+            .debug_bounds("responsive-dock-overlay")
+            .expect("Devices overlay");
+        let row = cx.debug_bounds("sidebar-adjacent-body").unwrap();
+        let tabs = cx.debug_bounds("tabs-slide-row").unwrap();
+        assert!(overlay.left() >= tabs.right());
+        assert!(overlay.size.width < row.size.width);
+        let focused = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, app| chat.read(app).focus.is_focused(window))
+        };
+        assert!(focused(cx), "layout changes must not take keyboard focus");
+        cx.simulate_click(
+            point(row.left() + px(10.), overlay.center().y),
+            Modifiers::none(),
+        );
+        assert_eq!(chat.read_with(cx, |chat, _| chat.clicks), 1);
+        cx.simulate_click(overlay.center(), Modifiers::none());
+        assert_eq!(chat.read_with(cx, |chat, _| chat.clicks), 1);
+        assert!(focused(cx));
+
+        draw_workspace_row(cx, 1900.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_none());
+        assert!(cx.debug_bounds("browser-dock-toggle").is_some());
+        assert!(cx.debug_bounds("files-slide-surface").is_some());
+        assert_eq!(pages(cx), card);
+    }
+
+    #[gpui::test]
+    fn explicit_device_float_survives_competing_overlay_and_resizes(cx: &mut TestAppContext) {
+        use crate::shared::floating::Mode;
+
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        workspace.update_in(cx, |ws, window, cx| {
+            configure_responsive_docks(cx);
+            ws.open_blank_card(window, cx);
+            ws.devices.update(cx, |panel, cx| {
+                panel.show(cx);
+                panel.set_mode(Mode::Floating, cx);
+            });
+        });
+        draw_workspace_row(cx, 1900.);
+        assert!(cx.debug_bounds("devices-floating-card").is_some());
+
+        draw_workspace_row(cx, 780.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_none());
+        assert!(cx.debug_bounds("devices-floating-card").is_some());
+
+        // A newer dock request may temporarily cover the manual float.
+        workspace.update_in(cx, |ws, window, cx| ws.open_blank_card(window, cx));
+        draw_workspace_row(cx, 780.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_some());
+        assert!(cx.debug_bounds("devices-floating-card").is_none());
+
+        draw_workspace_row(cx, 1900.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_none());
+        assert!(cx.debug_bounds("devices-floating-card").is_some());
+        assert_eq!(
+            workspace.read_with(cx, |ws, cx| ws.devices.read(cx).mode()),
+            Mode::Floating
+        );
+    }
+
     #[gpui::test]
     fn workspace_row_drag_respects_the_shared_edge_and_saves_the_clamped_width(
         cx: &mut TestAppContext,

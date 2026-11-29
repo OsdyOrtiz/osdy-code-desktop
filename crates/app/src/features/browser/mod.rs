@@ -522,6 +522,7 @@ pub struct BrowserPanel {
     tab_address: Option<tab::Address>,
     /// A screen covers the window (see [`Self::set_covered`]).
     screen_covered: bool,
+    responsive_suspended: bool,
     /// Docked in the window's right column, or floating over the window.
     mode: Mode,
     requested_at: Instant,
@@ -563,6 +564,7 @@ impl BrowserPanel {
             asking: None,
             tab_address: None,
             screen_covered: false,
+            responsive_suspended: false,
             mode: if card_layout(cx).docked {
                 Mode::Docked
             } else {
@@ -683,6 +685,23 @@ impl BrowserPanel {
     pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
         self.screen_covered = covered;
         self.cover(cx);
+    }
+
+    pub(crate) fn responsive_suspended(&self) -> bool {
+        self.responsive_suspended
+    }
+
+    pub(crate) fn set_card_placement(
+        &mut self,
+        covered: bool,
+        suspended: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.responsive_suspended = suspended;
+        if suspended {
+            self.card.end_drag();
+        }
+        self.set_covered(covered || suspended, cx);
     }
 
     /// The page's native view hides under a screen and under the profile
@@ -825,7 +844,8 @@ impl BrowserPanel {
 
     /// The keyboard is in this card: on the card itself, or in its page.
     pub fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx) || self.surface.read(cx).has_keyboard()
+        !self.responsive_suspended
+            && (self.focus.contains_focused(window, cx) || self.surface.read(cx).has_keyboard())
     }
 
     /// Fill the window (a floating card; a docked one stays in its column).
@@ -1025,6 +1045,7 @@ impl BrowserPanel {
                     .when(card, |row| {
                         row.child(
                             Button::new("browser-dock")
+                                .debug_selector(|| "browser-dock-toggle".into())
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(if docked {

@@ -13,6 +13,7 @@ use crate::features::palette::{BrowserCard, CardCommand};
 use crate::shared::floating;
 use gentle_core::browser::CardLayout;
 use gentle_core::web::same_page;
+use gentle_core::workspaces::layout::{DockOverlay, WidthAllocation};
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::{ActiveTheme as _, Selectable};
 
@@ -42,7 +43,8 @@ impl Stage {
 
     /// The floating card, while shown.
     pub(super) fn element(&self, cx: &App) -> Option<AnyElement> {
-        (self.shown && !self.docked(cx)).then(|| self.panel.clone().into_any_element())
+        (self.shown && !self.docked(cx) && !self.panel.read(cx).responsive_suspended())
+            .then(|| self.panel.clone().into_any_element())
     }
 
     /// The card in the docked column, while shown.
@@ -325,7 +327,7 @@ impl Workspace {
             return;
         };
         if stage.shown == shown {
-            if shown && stage.docked(cx) {
+            if shown && (stage.docked(cx) || stage.panel.read(cx).responsive_suspended()) {
                 stage.panel.update(cx, |panel, _| panel.request_attention());
                 cx.notify();
             }
@@ -678,26 +680,37 @@ impl Workspace {
         cards.chain(tabs).collect()
     }
 
-    /// Suspend unallocated docks without dropping their native web views.
-    /// Screen/dialog coverage is independent of the requested dock placement.
-    pub(super) fn set_stages_covered(
+    /// Hide displaced native views without dropping their contents. Only
+    /// the selected automatic card is mounted over the workspace row.
+    pub(super) fn apply_dock_placement(
         &self,
         covered: bool,
-        layout: gentle_core::workspaces::layout::WidthAllocation,
+        layout: WidthAllocation,
         cx: &mut App,
-    ) {
+    ) -> Option<AnyElement> {
+        let browser_overlay = (layout.overlay == Some(DockOverlay::Browser))
+            .then(|| self.latest_docked_stage(cx))
+            .flatten();
         for stage in self.stages.iter().filter(|stage| stage.shown) {
-            let suspended = stage.docked(cx) && layout.browser.width == 0.;
-            stage
-                .panel
-                .update(cx, |panel, cx| panel.set_covered(covered || suspended, cx));
+            let suspended = if stage.docked(cx) {
+                layout.browser.width == 0. && browser_overlay.is_none_or(|s| s.id != stage.id)
+            } else {
+                layout.overlay.is_some()
+            };
+            stage.panel.update(cx, |panel, cx| {
+                panel.set_card_placement(covered, suspended, cx);
+            });
         }
         self.devices.update(cx, |panel, cx| {
+            let overlay = layout.overlay == Some(DockOverlay::Devices);
             let suspended = panel.visible()
-                && panel.mode() == floating::Mode::Docked
-                && layout.devices.width == 0.;
-            panel.set_placement(covered, suspended, cx);
+                && match panel.mode() {
+                    floating::Mode::Docked => layout.devices.width == 0. && !overlay,
+                    floating::Mode::Floating => layout.overlay.is_some(),
+                };
+            panel.set_placement(covered, suspended, overlay, cx);
         });
+        browser_overlay.and_then(|stage| stage.docked_element(cx))
     }
 
     /// Tell agent panes whether their web views (an expanded HTML surface)
@@ -782,12 +795,32 @@ impl Workspace {
 
     // ── The docked column ───────────────────────────────────────────────────
 
-    pub(super) fn browser_dock_requested_at(&self, cx: &App) -> Option<std::time::Instant> {
+    pub(super) fn latest_manual_float(&self, cx: &App) -> Option<std::time::Instant> {
+        let browser = self
+            .stages
+            .iter()
+            .filter(|stage| stage.shown && !stage.docked(cx))
+            .map(|stage| stage.panel.read(cx).requested_at())
+            .max();
+        let devices = self.devices.read(cx);
+        let device = if devices.visible() && devices.mode() == floating::Mode::Floating {
+            devices.requested_at()
+        } else {
+            None
+        };
+        browser.max(device)
+    }
+
+    fn latest_docked_stage(&self, cx: &App) -> Option<&Stage> {
         self.stages
             .iter()
             .filter(|stage| stage.shown && stage.docked(cx))
+            .max_by_key(|stage| stage.panel.read(cx).requested_at())
+    }
+
+    pub(super) fn browser_dock_requested_at(&self, cx: &App) -> Option<std::time::Instant> {
+        self.latest_docked_stage(cx)
             .map(|stage| stage.panel.read(cx).requested_at())
-            .max()
     }
 
     /// The docked cards share the column width allocated by the workspace.
@@ -880,13 +913,19 @@ impl Workspace {
             .stages
             .iter()
             .map(|stage| {
-                let (title, status) = stage.summary.clone();
+                let (title, mut status) = stage.summary.clone();
+                let panel = stage.panel.read(cx);
+                let suspended = stage.shown && panel.responsive_suspended();
+                if suspended {
+                    status.push_str(" · ");
+                    status.push_str(crate::shared::i18n::t("Suspended by layout"));
+                }
                 TrayRow {
                     id: stage.id,
-                    design: stage.panel.read(cx).is_design(),
+                    design: panel.is_design(),
                     title,
                     status,
-                    color: if stage.shown {
+                    color: if stage.shown && !suspended {
                         ui::accent()
                     } else {
                         ui::faint()
@@ -1293,13 +1332,13 @@ pub(super) mod tests {
 
                 w.devices.update(cx, |panel, cx| panel.show(cx));
                 let suspended = w.sidebar_layout(960., 1., 0., cx);
-                w.set_stages_covered(false, suspended, cx);
+                let _ = w.apply_dock_placement(false, suspended, cx);
                 assert_eq!(suspended.devices.width, 400.);
                 assert!(w.render_browser_dock(suspended, 1., cx).is_none());
                 assert_eq!(w.browser_tabs(cx)[0]["shown"], true);
 
                 let wide = w.sidebar_layout(1600., 1., 0., cx);
-                w.set_stages_covered(false, wide, cx);
+                let _ = w.apply_dock_placement(false, wide, cx);
                 assert_eq!(wide.browser.width, saved.dock_width);
                 assert_eq!(w.stages[0].panel, card);
                 assert!(w.render_browser_dock(wide, 1., cx).is_some());
@@ -1310,7 +1349,7 @@ pub(super) mod tests {
                 assert_eq!(requested.browser.width, narrow.browser.width);
                 w.devices.update(cx, |panel, cx| panel.show(cx));
                 let suspended = w.sidebar_layout(960., 1., 0., cx);
-                w.set_stages_covered(false, suspended, cx);
+                let _ = w.apply_dock_placement(false, suspended, cx);
                 assert!(w.render_browser_dock(suspended, 1., cx).is_none());
                 w.remove_stage(id, window, cx);
                 let wide = w.sidebar_layout(1600., 1., 0., cx);
