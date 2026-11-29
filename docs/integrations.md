@@ -650,7 +650,7 @@ App paths: `dirs::data_dir()/osdy-code-desktop/` (on macOS, `~/Library/Applicati
 
 | File | Owner | Read / write | Module |
 | --- | --- | --- | --- |
-| `<data>/osdy-code-desktop/settings.json` (`theme`, `transparency`, `blur`, `opacity`, `interfaceScale`, `interfaceFont`, `codeFont`, `terminalFont`, `codeFontSize`, `terminalFontSize`, `composerParticles`, `typingEffects`, `onboarding`, `osdyGentle`, `browserProfiles`, `changesGroupByFolder`, `lastTabClose`) | App | R/W | `shared/themes.rs` (`store_path`, `write_key`, `write_glass`, `write_fonts` through `apply_fonts`), `shared/kisses.rs` (`set_typing` for Typing paws & notes, `set_effects` for Typing effects), `features/setup/mod.rs` (`first_run`, `mark_done`), `features/osdy_gentle/` (`osdyGentle`), `features/browser/mod.rs` (`add_named_profile`), `features/files/changes.rs` (`write_group_by_folder`) |
+| `<data>/osdy-code-desktop/settings.json` (`theme`, `transparency`, `blur`, `opacity`, `interfaceScale`, `interfaceFont`, `codeFont`, `terminalFont`, `codeFontSize`, `terminalFontSize`, `composerParticles`, `typingEffects`, `onboarding`, `osdyGentle`, `browserProfiles`, `changesGroupByFolder`, `lastTabClose`, `gitGraphModes`) | App | R/W | `shared/themes.rs` (`store_path`, `write_key`, `write_glass`, `write_fonts` through `apply_fonts`), `shared/kisses.rs` (`set_typing` for Typing paws & notes, `set_effects` for Typing effects), `features/setup/mod.rs` (`first_run`, `mark_done`), `features/osdy_gentle/` (`osdyGentle`), `features/browser/mod.rs` (`add_named_profile`), `features/files/changes.rs` (`write_group_by_folder`), `features/git/mod.rs` (`gitGraphModes`) |
 | `<data>/osdy-code-desktop/workspaces.json` | App | R/W | `features/workspaces/store.rs` |
 | `<data>/osdy-code-desktop/app-update.json` | App | R/W | `features/app_update/cache.rs` |
 | `<data>/osdy-code-desktop/engram-update.json` (`checkedAt`, `latest`, `skipped`) | App | R/W | `features/updates/engram.rs` |
@@ -691,6 +691,8 @@ App paths: `dirs::data_dir()/osdy-code-desktop/` (on macOS, `~/Library/Applicati
 | `<cwd>/.pi/gentle-ai/profile.json`, `<git common>/gentle-ai/profile-pin.json` | Gentle AI | R/W (over RPC: the `pins` store, clone layer written by name; Make default's repo-scoped pin still writes the file) | `profiles/pins.rs` |
 | `*.jsonl` sessions | Pi | R | `sessions/`, `usage/stats.rs` |
 | `~/.cache/gentle-stream/FluidR3_GM.sf2` | gentle-stream (`setup-samples`) | R (exists?) | `setup/music.rs` |
+
+The app stores the last Git History graph mode in `<data>/osdy-code-desktop/settings.json` under `gitGraphModes`, keyed by the resolved repository top-level path. Values are `smart`, `first-parent`, and `full`; absent or unknown values use Smart.
 
 `<agent>` and `<config>` are `pi_rpc::resolve_homes()`. When writing a Gentle Shell file, its exact schema is respected (e.g. `permission-mode.json` rejects extra keys) and it is written atomically (temp file + `rename`), as `shared/gentle_state.rs` and `profiles/files.rs` do.
 
