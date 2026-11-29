@@ -5,7 +5,7 @@ use std::io::{BufRead as _, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Log;
 use crate::shared::i18n::t;
@@ -46,16 +46,49 @@ pub fn go_version(output: &str) -> Option<Version> {
         .and_then(parse_version)
 }
 
-/// A tool's stdout and whether it succeeded, run on the merged PATH; `None`
-/// when it can't start or outlives the deadline (it is killed then).
-pub fn capture(program: &Path, args: &[&str]) -> Option<(bool, String)> {
+/// How long a check gives a tool to answer.
+pub const DEADLINE: Duration = Duration::from_secs(20);
+
+/// How long the first run of a tool just installed may take: before it
+/// starts, the system can scan its new files (an antivirus on a slow
+/// machine), which a later run doesn't wait for.
+pub const FIRST_RUN: Duration = Duration::from_secs(120);
+
+/// How a tool run with a deadline went.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    /// It exited: whether it succeeded, and its stdout.
+    Exited(bool, String),
+    /// It couldn't start.
+    NotStarted,
+    /// It was still running at the deadline (it is killed then).
+    Late,
+}
+
+/// Run a tool on the merged PATH, giving it `deadline` to answer.
+pub fn ask(program: &Path, args: &[&str], deadline: Duration) -> Answer {
     let mut command = pi_rpc::command(program);
     command
         .args(args)
         .env("PATH", pi_rpc::child_path())
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    pi_rpc::output_within(&mut command, Duration::from_secs(20))
+    let started = Instant::now();
+    match pi_rpc::output_within(&mut command, deadline) {
+        Some((ok, out)) => Answer::Exited(ok, out),
+        // `output_within` gives up on a run it started only at the deadline.
+        None if started.elapsed() >= deadline => Answer::Late,
+        None => Answer::NotStarted,
+    }
+}
+
+/// A tool's stdout and whether it succeeded, run on the merged PATH; `None`
+/// when it can't start or outlives `DEADLINE` (it is killed then).
+pub fn capture(program: &Path, args: &[&str]) -> Option<(bool, String)> {
+    match ask(program, args, DEADLINE) {
+        Answer::Exited(ok, out) => Some((ok, out)),
+        Answer::NotStarted | Answer::Late => None,
+    }
 }
 
 /// The trimmed stdout of a successful run.
@@ -254,5 +287,21 @@ mod tests {
             "Windows 10"
         );
         assert_eq!(windows_name(""), "Windows");
+    }
+
+    /// A run past its deadline is late, which a program that can't start or
+    /// one that fails is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_past_its_deadline_is_late() {
+        let deadline = Duration::from_millis(300);
+        let sh = Path::new("/bin/sh");
+        assert_eq!(ask(sh, &["-c", "exec sleep 5"], deadline), Answer::Late);
+        let missing = std::env::temp_dir().join(format!("gs-no-tool-{}", std::process::id()));
+        assert_eq!(ask(&missing, &[], deadline), Answer::NotStarted);
+        assert_eq!(
+            ask(sh, &["-c", "echo 1.0; exit 3"], DEADLINE),
+            Answer::Exited(false, "1.0\n".into())
+        );
     }
 }

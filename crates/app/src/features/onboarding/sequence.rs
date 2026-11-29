@@ -13,7 +13,6 @@ use gpui_kit::*;
 
 use super::OnboardingView;
 use super::checks::{Tone, blocks, is_ok, status_text, tone};
-use super::view::status_label;
 use crate::features::setup::{Check, Need, Status};
 use crate::shared::banner::night;
 use crate::shared::{
@@ -90,7 +89,7 @@ impl OnboardingView {
     }
 
     fn step_of(&self, check: &Check, next: bool) -> Step {
-        if self.installing == Some(check.id) {
+        if self.in_progress(check.id) {
             Step::Installing
         } else if is_ok(check) {
             Step::Done
@@ -202,7 +201,7 @@ impl OnboardingView {
                     .child(if optional {
                         ui::chip(t("Optional"), night::violet())
                     } else {
-                        ui::chip(status_label(&check.status, step == Step::Installing), color)
+                        ui::chip(self.chip_label(check), color)
                     })
                     .child(div().flex_1())
                     .children(self.render_action(check, index, cx)),

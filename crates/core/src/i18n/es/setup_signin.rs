@@ -83,6 +83,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Comprobando Node, Gentle Shell y los demás requisitos…"
         }
         "Installing" => "Instalando",
+        "Checking" => "Comprobando",
         "Missing" => "Falta",
         "Outdated" => "Desactualizado",
         "Failed" => "Falló",
@@ -148,6 +149,13 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Node {version}: se requiere la versión {minimum} o posterior"
         }
         "Node {version} found, but not npm" => "Se encontró Node {version}, pero no npm",
+        "Node {version} found, but npm didn't answer within {deadline}" => {
+            "Se encontró Node {version}, pero npm no respondió en {deadline}"
+        }
+        "Node {version} found, but {path} doesn't run" => {
+            "Se encontró Node {version}, pero no se puede ejecutar {path}"
+        }
+        "{path} didn't answer within {deadline}" => "{path} no respondió en {deadline}",
         "winget isn't available on this system." => "winget no está disponible en este sistema.",
         "Go isn't installed" => "Go no está instalado",
         "Go {version} — needs {minimum} or newer" => {

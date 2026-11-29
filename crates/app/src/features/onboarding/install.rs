@@ -19,6 +19,7 @@ impl OnboardingView {
 
     pub(super) fn apply(&mut self, probe: Probe, cx: &mut Context<Self>) {
         self.checking = false;
+        self.rechecking = None;
         self.platform = Some(probe.platform);
         self.first_run = probe.first_run;
         let mut checks = probe.checks;
@@ -40,7 +41,7 @@ impl OnboardingView {
 
     /// Start the next queued install that is still needed.
     fn next_queued(&mut self, cx: &mut Context<Self>) {
-        if self.installing.is_some() {
+        if self.busy() {
             return;
         }
         while let Some(id) = self.queue.pop_front() {
@@ -57,7 +58,7 @@ impl OnboardingView {
     }
 
     pub(super) fn install_all(&mut self, cx: &mut Context<Self>) {
-        if self.installing.is_some() {
+        if self.busy() {
             return;
         }
         let Some(checks) = &self.checks else { return };
@@ -69,7 +70,7 @@ impl OnboardingView {
     /// Run `setup::install` on the background executor, streaming its output
     /// into the row, then look at the machine again.
     pub(super) fn install(&mut self, id: CheckId, cx: &mut Context<Self>) {
-        if self.installing.is_some() {
+        if self.busy() {
             return;
         }
         self.installing = Some(id);
@@ -109,7 +110,10 @@ impl OnboardingView {
     fn finished(&mut self, id: CheckId, result: Result<(), String>, cx: &mut Context<Self>) {
         self.installing = None;
         match result {
-            Ok(()) => self.announce = true,
+            Ok(()) => {
+                self.announce = true;
+                self.rechecking = Some(id);
+            }
             Err(message) => {
                 self.failure = Some((id, message));
                 self.queue.clear();
