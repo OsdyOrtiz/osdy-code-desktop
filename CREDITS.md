@@ -11,6 +11,7 @@ Generated from the git history by `scripts/credits.sh` (bots left out; `.mailmap
 - Ismael Osuna (@ismaelosuna7824)
 - JaViJeC (@javijec)
 - Josue Rodriguez (@josuerodcat90)
+- Juan Pa´ (@Juanstudy)
 - lioneljg (@lioneljg)
 - Matías D. (@decode2)
 - Maylo Daring Parra Aguirre (@Mayloparra24)
