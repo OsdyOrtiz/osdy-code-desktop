@@ -824,6 +824,7 @@ mod tests {
             pinned,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    browser: None,
                     kind: PaneKind::Terminal,
                     cwd: PathBuf::from("/x"),
                     path: None,

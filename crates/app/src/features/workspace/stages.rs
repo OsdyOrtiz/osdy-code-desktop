@@ -64,6 +64,12 @@ impl Stage {
 }
 
 /// A URL without its scheme, for status lines.
+#[derive(Clone, Copy)]
+enum BrowserPage {
+    Card(u64),
+    Tab(PaneId),
+}
+
 fn address(url: &str) -> String {
     url.trim_start_matches("http://")
         .trim_start_matches("https://")
@@ -157,7 +163,7 @@ impl Workspace {
                 panel.set_name(Some(format!("page-{id}")), cx)
             });
         }
-        let tab = self.tab_label(id, cx);
+        let tab = self.tab_label(BrowserPage::Card(id), cx);
         let Some(prompt) = gentle_core::web::page_request(&tab, panel.read(cx).url(), text) else {
             return;
         };
@@ -472,7 +478,7 @@ impl Workspace {
                             }
                             panel.set_driven(true, cx);
                         });
-                        (id, panel)
+                        (BrowserPage::Card(id), panel)
                     }
                     (None, None) => {
                         let Some(url) = url else {
@@ -490,11 +496,11 @@ impl Workspace {
                         });
                         let id = self.next_stage;
                         self.add_stage(panel.clone(), None, show, window, cx);
-                        (id, panel)
+                        (BrowserPage::Card(id), panel)
                     }
                 };
                 if show {
-                    self.set_stage_shown(id, true, window, cx);
+                    self.show_browser_page(id, window, cx);
                 }
                 let tab = self.tab_label(id, cx);
                 let surface = panel.read(cx).surface().clone();
@@ -516,7 +522,14 @@ impl Workspace {
                 };
                 match other {
                     Op::Close { .. } => {
-                        self.remove_stage(id, window, cx);
+                        match id {
+                            BrowserPage::Card(id) => self.remove_stage(id, window, cx),
+                            BrowserPage::Tab(id) => {
+                                if let Some((space, index)) = self.pane_location(id) {
+                                    self.close_tab_in_space(space, index, window, cx);
+                                }
+                            }
+                        }
                         let _ = reply.send(ok(json!({ "closed": tab })));
                     }
                     Op::Release { .. } => {
@@ -529,7 +542,7 @@ impl Workspace {
                         }
                         // The user picks on a page they can see.
                         if matches!(op, Op::Pick { .. }) {
-                            self.set_stage_shown(id, true, window, cx);
+                            self.show_browser_page(id, window, cx);
                         }
                         let surface = panel.read(cx).surface().clone();
                         let weak = panel.downgrade();
@@ -550,9 +563,24 @@ impl Workspace {
         }
     }
 
-    /// A page by the name it was opened with, or its number in `tabs`.
-    fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
+    fn show_browser_page(
+        &mut self,
+        page: BrowserPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match page {
+            BrowserPage::Card(id) => self.set_stage_shown(id, true, window, cx),
+            BrowserPage::Tab(id) => self.reveal_pane(id, window, cx),
+        }
+    }
+
+    /// A workspace browser tab, or a card by name or number.
+    fn find_stage(&self, tab: &str, cx: &App) -> Option<(BrowserPage, Entity<BrowserPanel>)> {
         let tab = tab.trim();
+        if let Some((id, view)) = self.named_browser_view(tab) {
+            return Some((BrowserPage::Tab(id), view.read(cx).panel().clone()));
+        }
         self.stages
             .iter()
             .find(|stage| stage.panel.read(cx).name() == Some(tab))
@@ -560,11 +588,21 @@ impl Workspace {
                 let n: usize = tab.parse().ok()?;
                 self.stages.get(n.checked_sub(1)?)
             })
-            .map(|stage| (stage.id, stage.panel.clone()))
+            .map(|stage| (BrowserPage::Card(stage.id), stage.panel.clone()))
     }
 
-    /// What `gentle-browser` calls a page: its name, or its number.
-    fn tab_label(&self, id: u64, cx: &App) -> String {
+    fn named_browser_view(&self, name: &str) -> Option<(PaneId, Entity<BrowserView>)> {
+        let id = name.strip_prefix("tab-")?.parse().ok()?;
+        (name == BrowserView::tab_name(id)).then_some(())?;
+        Some((id, self.browser_view(id)?))
+    }
+
+    /// What `gentle-browser` calls a page.
+    fn tab_label(&self, page: BrowserPage, cx: &App) -> String {
+        let id = match page {
+            BrowserPage::Tab(id) => return BrowserView::tab_name(id),
+            BrowserPage::Card(id) => id,
+        };
         let Some(index) = self.stages.iter().position(|stage| stage.id == id) else {
             return String::new();
         };
@@ -572,24 +610,45 @@ impl Workspace {
             .panel
             .read(cx)
             .name()
+            // When a card already used a name now reserved by a live pane,
+            // keep the card addressable by its number instead.
+            .filter(|name| self.named_browser_view(name).is_none())
             .map_or_else(|| (index + 1).to_string(), str::to_string)
     }
 
     fn browser_tabs(&self, cx: &App) -> Vec<serde_json::Value> {
-        self.stages
-            .iter()
-            .map(|stage| {
-                let panel = stage.panel.read(cx);
-                serde_json::json!({
-                    "tab": self.tab_label(stage.id, cx),
-                    "url": panel.url(),
-                    "title": panel.protocol_title(),
-                    "shown": stage.shown,
-                    "driven": panel.is_driven(),
-                    "profile": panel.profile(cx).key(),
-                })
+        let entry = |page, panel: &BrowserPanel, shown| {
+            serde_json::json!({
+                "tab": self.tab_label(page, cx),
+                "url": panel.url(),
+                "title": panel.protocol_title(),
+                "shown": shown,
+                "driven": panel.is_driven(),
+                "profile": panel.profile(cx).key(),
             })
-            .collect()
+        };
+        let cards = self.stages.iter().map(|stage| {
+            entry(
+                BrowserPage::Card(stage.id),
+                stage.panel.read(cx),
+                stage.shown,
+            )
+        });
+        let tabs = self
+            .spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .flat_map(Tab::leaves)
+            .filter_map(|id| {
+                let view = self.browser_view(id)?;
+                let shown = self.tab().is_some_and(|tab| tab.state.contains(&id));
+                Some(entry(
+                    BrowserPage::Tab(id),
+                    view.read(cx).panel().read(cx),
+                    shown,
+                ))
+            });
+        cards.chain(tabs).collect()
     }
 
     /// A screen or dialog opened or closed over the window: web views hide
@@ -615,6 +674,10 @@ impl Workspace {
             .map(|tab| tab.leaves().into_iter().collect())
             .unwrap_or_default();
         for (id, pane) in &self.panes {
+            if let Some(browser) = self.browser_view(*id) {
+                let shown = in_tab.contains(id);
+                browser.update(cx, |view, cx| view.set_shown(shown, covered, cx));
+            }
             if pane.item.kind == PaneKind::Tower
                 && let Ok(tower) = pane.item.view.clone().downcast::<TowerView>()
             {
@@ -1200,6 +1263,186 @@ pub(super) mod tests {
                     assert_eq!(answer, expected, "{language:?}");
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_opens_blank(cx: &mut TestAppContext) {
+        use crate::features::workspace::NewBrowserTab;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| w.on_new_browser_tab(&NewBrowserTab, window, cx));
+            let snapshot = workspace.read(cx).snapshot(cx);
+            let tab = &snapshot.workspaces[0].tabs[0];
+            let panes = tab.layout.leaves();
+            assert_eq!(panes.len(), 1);
+            let saved = serde_json::to_value(&panes[0]).unwrap();
+            assert_eq!(saved["kind"], "browser");
+            assert_eq!(
+                saved["browser"],
+                serde_json::json!({"url": "about:blank", "profile": "shared"})
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_rejects_tiling_and_splitting_without_changing_layout(cx: &mut TestAppContext) {
+        use crate::features::workspace::{NewAgentPane, SplitRight, TilePane};
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| w.open_browser_tab(window, cx));
+            let layout = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            let before = layout(cx);
+            assert_eq!(before.len(), 1);
+            workspace.update(cx, |w, cx| w.on_tile_pane(&TilePane, window, cx));
+            assert_eq!(layout(cx), before);
+            workspace.update(cx, |w, cx| w.on_split_right(&SplitRight, window, cx));
+            assert_eq!(layout(cx), before);
+            workspace.update(cx, |w, cx| w.on_new_agent_pane(&NewAgentPane, window, cx));
+            assert_eq!(layout(cx), before);
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_is_listed_and_addressable_by_pane_id(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| w.open_browser_tab(window, cx));
+            let name = format!("tab-{}", workspace.read(cx).focused_pane().unwrap());
+            let mut request = |op, cx: &mut App| {
+                let (reply, answer) = std::sync::mpsc::channel();
+                workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+                answer.try_recv().expect("request answers synchronously")
+            };
+            assert_eq!(
+                request(json!({"op": "tabs"}), cx),
+                json!({"ok": {"tabs": [{
+                    "tab": name, "url": "about:blank", "title": "about:blank",
+                    "shown": true, "driven": false, "profile": "shared"
+                }]}})
+            );
+            assert_eq!(
+                request(json!({"op": "release", "tab": name}), cx),
+                json!({"ok": {"released": name}})
+            );
+            assert_eq!(
+                request(json!({"op": "close", "tab": name}), cx),
+                json!({"ok": {"closed": name}})
+            );
+            assert_eq!(
+                request(json!({"op": "tabs"}), cx),
+                json!({"ok": {"tabs": []}})
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_sends_previews_to_their_own_tab(cx: &mut TestAppContext) {
+        use crate::features::workspace::{PaneFactories, PaneItem, PaneKind};
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            // The workspace chooses placement; no real file viewer is needed.
+            let factories = PaneFactories {
+                file: Some(std::rc::Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::File,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: std::rc::Rc::new(|_| "Preview".into()),
+                    unsaved: None,
+                })),
+                ..PaneFactories::get(cx)
+            };
+            cx.set_global(factories);
+            workspace.update(cx, |w, cx| w.open_browser_tab(window, cx));
+            let layout = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            let browser = layout(cx)[0].clone();
+            for name in ["first.txt", "second.txt"] {
+                let path = std::env::temp_dir().join(name);
+                workspace.update(cx, |w, cx| w.open_file(path.clone(), window, cx));
+                let tabs = layout(cx);
+                assert_eq!(tabs.len(), 2);
+                assert_eq!(tabs[0], browser);
+                let panes = tabs[1].layout.leaves();
+                assert_eq!(panes.len(), 1);
+                assert_eq!(panes[0].path.as_ref(), Some(&path));
+            }
+            let before = layout(cx);
+            workspace.update(cx, |w, cx| w.split_with_kind(PaneKind::Browser, window, cx));
+            assert_eq!(layout(cx), before);
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_rejects_center_and_edge_drops(cx: &mut TestAppContext) {
+        use crate::features::workspace::DropZone;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            let (first, second) = workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let first = w.focused_pane().unwrap();
+                w.open_browser_tab(window, cx);
+                (first, w.focused_pane().unwrap())
+            });
+            let layout = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            let before = layout(cx);
+            for zone in [DropZone::Center, DropZone::at(0.95, 0.50)] {
+                workspace.update(cx, |w, cx| w.move_pane(first, second, zone, window, cx));
+                assert_eq!(layout(cx), before);
+                assert_eq!(workspace.read(cx).focused_pane(), Some(second));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_restore_repairs_split_layout_and_reopens_whole(cx: &mut TestAppContext) {
+        use crate::features::workspace::{PaneTree, SavedTab, SplitAxis, Tab, TabState};
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            let saved = |url, profile| -> crate::features::workspaces::SavedPane {
+                serde_json::from_value(json!({
+                "kind": "browser", "cwd": std::env::temp_dir(), "browser": {"url": url, "profile": profile}
+            })).unwrap()
+            };
+            let first = saved("https://example.com/", "private");
+            let second = saved("about:blank", "agent");
+            workspace.update(cx, |w, cx| {
+                let id = w.alloc_id();
+                w.space_mut().tabs.push(Tab {
+                    id,
+                    pinned: false,
+                    state: TabState::Unbuilt(SavedTab {
+                        layout: PaneTree::Split {
+                            axis: SplitAxis::Horizontal,
+                            ratio: 0.5,
+                            first: Box::new(PaneTree::Leaf(first.clone())),
+                            second: Box::new(PaneTree::Leaf(second.clone())),
+                        },
+                        focused: 0,
+                        pinned: false,
+                    }),
+                });
+                w.activate(0, window, cx);
+            });
+            let layouts = |cx: &App| {
+                workspace.read(cx).snapshot(cx).workspaces[0]
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.layout.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                layouts(cx),
+                [
+                    PaneTree::Leaf(first.clone()),
+                    PaneTree::Leaf(second.clone())
+                ]
+            );
+            workspace.update(cx, |w, cx| w.close_tab(0, window, cx));
+            assert_eq!(layouts(cx), [PaneTree::Leaf(second.clone())]);
+            workspace.update(cx, |w, cx| w.reopen_closed(window, cx));
+            assert_eq!(layouts(cx), [PaneTree::Leaf(first), PaneTree::Leaf(second)]);
         });
     }
 

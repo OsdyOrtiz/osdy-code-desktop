@@ -73,6 +73,7 @@ impl Workspace {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
             path: pane.path.clone(),
+            browser: self.browser_view(id).map(|view| view.read(cx).snapshot(cx)),
             // A canvas keeps its floating agent's conversation.
             session: match &pane.session {
                 Some(session) => session.read(cx).session_file(),
@@ -184,6 +185,7 @@ mod tests {
 
     fn pane(kind: PaneKind, folder: &str) -> SavedPane {
         SavedPane {
+            browser: None,
             kind,
             cwd: PathBuf::from(folder),
             path: None,

@@ -58,6 +58,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "New terminal tab" => "Nueva pestaña de terminal",
         "New canvas tab" => "Nueva pestaña de lienzo",
         "New browser card" => "Nueva tarjeta de navegador",
+        "New browser tab" => "Nueva pestaña de navegador",
+        "An empty page in this workspace" => "Una página vacía en este espacio de trabajo",
+        "An empty page in this workspace ({shortcut})" => {
+            "Una página vacía en este espacio de trabajo ({shortcut})"
+        }
         "New tower tab" => "Nueva pestaña de Gentle Tower",
         "New workspace" => "Nuevo espacio de trabajo",
         "Delete" => "Eliminar",

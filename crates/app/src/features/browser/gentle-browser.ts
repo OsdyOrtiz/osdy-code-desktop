@@ -1,5 +1,5 @@
 // Osdy Code Desktop: the `browser` tool. Agents drive pages in the app's own
-// browser (the floating cards the user watches) through `gentle-browser`,
+// browser (cards and workspace tabs) through `gentle-browser`,
 // the app's command; a screenshot comes back as an image the conversation
 // shows. Written by the app; edits here are overwritten.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -41,7 +41,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 		description:
 			"Drive a web page in the Osdy Code Desktop browser, where the user watches it. " +
 			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). " +
-			"tabs lists every page. snapshot {tab, text?, root?} is an outline with refs (e12) to act on. " +
+			"tabs lists cards and workspace browser tabs; address a browser tab by its tab-<pane id> name. snapshot {tab, text?, root?} is an outline with refs (e12) to act on. " +
 			"click / hover / focus / check / uncheck {tab, target}; fill {tab, target, text}; type {tab, target?, text}; select {tab, target, text: option}; " +
 			"press {tab, text: keys like Enter or Meta+a}; scroll {tab, target?, dy?}; wait {tab, target, gone?, timeout?}; " +
 			"goto {tab, url}; back / forward / reload / state {tab}; eval {tab, js} (an expression, or statements with return; awaited); " +
@@ -50,7 +50,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			"A link or form that loads a new page answers with that page (navigated: true); a single-page app may change a moment after the answer, so wait for what you expect before reading it.",
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),
-			tab: Type.Optional(Type.String({ description: "The page: the name it was opened with, or its number in tabs" })),
+			tab: Type.Optional(Type.String({ description: "The page identifier from tabs: a card name or number, or tab-<pane id>" })),
 			url: Type.Optional(Type.String()),
 			name: Type.Optional(Type.String({ description: "open: the page's name" })),
 			profile: Type.Optional(Type.String({ description: "open: agent, shared, private, repo:<path>, session:<id>, or a profile name" })),

@@ -133,6 +133,7 @@ fn saved_title_in(pane: &SavedPane, language: gentle_core::i18n::Language) -> Sh
         PaneKind::History => "Git",
         PaneKind::Canvas => "Canvas",
         PaneKind::Tower => "Tower",
+        PaneKind::Browser => "Browser",
     };
     format!(
         "{} · {}",

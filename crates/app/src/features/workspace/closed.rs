@@ -210,6 +210,7 @@ impl Workspace {
             }
         };
         self.spaces[space].tabs[index].state.set_focused(focused);
+        self.normalize_browser_tab(space, index);
         if space != self.current {
             // Select the restored tab before switching so ordinary switching
             // neither builds an unrelated tab nor fills an empty workspace.
@@ -276,6 +277,7 @@ mod tests {
         };
         let saved = |kind, cwd, path| SavedTab {
             layout: PaneTree::Leaf(SavedPane {
+                browser: None,
                 kind,
                 cwd,
                 path,

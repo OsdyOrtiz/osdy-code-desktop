@@ -69,6 +69,20 @@ impl Workspace {
         self.open_tab(PaneKind::Canvas, cwd, None, None, window, cx);
     }
 
+    pub(super) fn on_new_browser_tab(
+        &mut self,
+        _: &NewBrowserTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_browser_tab(window, cx);
+    }
+
+    pub(super) fn open_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root().to_path_buf();
+        self.open_tab(PaneKind::Browser, root, None, None, window, cx);
+    }
+
     pub(super) fn on_new_browser_card(
         &mut self,
         _: &NewBrowserCard,

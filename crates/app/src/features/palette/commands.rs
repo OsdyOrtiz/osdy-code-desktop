@@ -149,6 +149,15 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
         ),
         row(
             IconName::Globe,
+            "New browser tab",
+            &shortcut(
+                "An empty page in this workspace ({shortcut})",
+                ui::platform_shortcut("⌘⌥⇧B", "Ctrl+Alt+Shift+B"),
+            ),
+            PaletteAction::NewBrowserTab,
+        ),
+        row(
+            IconName::Globe,
             "New browser card",
             &shortcut(
                 "An empty page you or the agent can drive ({shortcut})",

@@ -193,6 +193,7 @@ impl Workspace {
         let agent = weak.clone();
         let terminal = weak.clone();
         let canvas = weak.clone();
+        let browser = weak.clone();
         let tower = weak.clone();
         let new_space = weak.clone();
         let delete = weak;
@@ -249,6 +250,16 @@ impl Workspace {
                             this.switch_workspace(index, window, cx);
                             let root = this.space().root.clone();
                             this.open_tab(PaneKind::Canvas, root, None, None, window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(crate::shared::i18n::t("New browser tab"))
+                    .icon(Icon::new(IconName::Globe))
+                    .on_click(move |_, window, cx| {
+                        let _ = browser.update(cx, |this, cx| {
+                            this.switch_workspace(index, window, cx);
+                            this.open_browser_tab(window, cx);
                         });
                     }),
             )

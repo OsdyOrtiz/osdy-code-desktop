@@ -70,6 +70,7 @@ mod worktrees;
 
 use menu::{OpenMenu, WorkspaceRename};
 
+use crate::features::browser::{BrowserTabChanged, BrowserView};
 use crate::features::devices::{DevicePanel, DevicePanelEvent};
 use crate::features::music::{Music, MusicChanged};
 use layout::*;
@@ -81,6 +82,7 @@ actions!(
         NewTab,
         NewTerminalTab,
         NewCanvasTab,
+        NewBrowserTab,
         NewBrowserCard,
         CloseTab,
         NextTab,
@@ -663,6 +665,7 @@ impl Workspace {
         };
         // Restore every workspace's tab list as cheap unbuilt placeholders now,
         // so the sidebar, counts, search and menus see one model everywhere.
+        let can_restore_browser = PaneFactories::get(cx).browser.is_some();
         for (index, (tabs, active)) in restored.into_iter().enumerate() {
             let tabs: Vec<Tab> = tabs
                 .into_iter()
@@ -682,6 +685,18 @@ impl Workspace {
             let space = &mut this.spaces[index];
             space.active = active.min(tabs.len().saturating_sub(1));
             space.tabs = tabs;
+            // Restored browser tabs need their pane IDs for `gentle-browser tabs`
+            // even before selection. Their native views are still lazy.
+            if !can_restore_browser {
+                continue;
+            }
+            for tab in 0..this.spaces[index].tabs.len() {
+                if this.spaces[index].tabs[tab].state.unbuilt().is_some_and(|saved| {
+                    matches!(&saved.layout, PaneTree::Leaf(pane) if pane.kind == PaneKind::Browser)
+                }) {
+                    this.ensure_tab_built(index, tab, window, cx);
+                }
+            }
         }
         let target = match folder {
             Some(folder) => match this.spaces.iter().position(|s| s.root == folder) {

@@ -7,20 +7,41 @@ use super::{
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
+#[test]
+fn browser_tab_saved_pane_round_trips_url_and_profile() {
+    let json = serde_json::json!({
+        "kind": "browser",
+        "cwd": ".",
+        "browser": {"url": "https://example.com/", "profile": "named:work"}
+    });
+    let saved: SavedPane = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), json);
+}
+
+#[test]
+fn browser_tab_saved_pane_reads_legacy_panes_without_browser_payload() {
+    let json = serde_json::json!({"kind": "agent", "cwd": "."});
+    let saved: SavedPane = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), json);
+}
+
 fn sample() -> SavedState {
     let agent = SavedPane {
+        browser: None,
         kind: PaneKind::Agent,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
         session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
     };
     let terminal = SavedPane {
+        browser: None,
         kind: PaneKind::Terminal,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
         session: None,
     };
     let file = SavedPane {
+        browser: None,
         kind: PaneKind::File,
         cwd: PathBuf::from("/tmp/project"),
         path: Some(PathBuf::from("/tmp/project/README.md")),

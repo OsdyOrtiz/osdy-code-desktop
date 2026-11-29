@@ -3,6 +3,75 @@
 use super::*;
 
 impl Workspace {
+    /// A browser must occupy its own tab, whether already there or incoming.
+    fn allows_tiling(kinds: impl IntoIterator<Item = PaneKind>) -> bool {
+        !kinds.into_iter().any(|kind| kind == PaneKind::Browser)
+    }
+
+    pub(super) fn can_tile_current(&self, incoming: Option<PaneKind>) -> bool {
+        let leaves = self.tab().into_iter().flat_map(Tab::leaves);
+        Self::allows_tiling(leaves.filter_map(|id| self.pane_kind(id)).chain(incoming))
+    }
+
+    fn pane_kind(&self, id: PaneId) -> Option<PaneKind> {
+        self.panes.get(&id).map(|pane| pane.item.kind)
+    }
+
+    pub(super) fn can_drop_pane(&self, moving: PaneId, target: PaneId) -> bool {
+        moving != target
+            && Self::allows_tiling(self.pane_kind(target))
+            && self.can_tile_current(self.pane_kind(moving))
+    }
+
+    /// Repair a mixed saved layout without losing any panes. Keep the focused
+    /// group in the original tab; put other groups next to it, with the same pin.
+    pub(super) fn normalize_browser_tab(&mut self, space: usize, index: usize) {
+        let tab = &self.spaces[space].tabs[index];
+        let Some(tree) = tab.built_tree() else { return };
+        let tiled = |id| Self::allows_tiling(self.pane_kind(id));
+        let leaves = tree.leaves();
+        if leaves.len() == 1
+            || Self::allows_tiling(leaves.iter().filter_map(|id| self.pane_kind(*id)))
+        {
+            return;
+        }
+        let mut groups: Vec<_> = leaves
+            .into_iter()
+            .filter(|id| !tiled(*id))
+            .map(PaneTree::Leaf)
+            .collect();
+        groups.extend(tree.filter_map(&mut |id| tiled(*id).then_some(*id)));
+        let focused = tab.focused().unwrap_or_default();
+        let group = groups
+            .iter()
+            .position(|tree| tree.contains(&focused))
+            .unwrap_or(0);
+        let original = groups.remove(group);
+        let focused = if original.contains(&focused) {
+            focused
+        } else {
+            original.leaves()[0]
+        };
+        let pinned = tab.pinned;
+        let extra: Vec<_> = groups
+            .into_iter()
+            .map(|tree| Tab {
+                id: self.alloc_id(),
+                pinned,
+                state: TabState::Built {
+                    focused: tree.leaves()[0],
+                    tree,
+                },
+            })
+            .collect();
+        let space = &mut self.spaces[space];
+        space.tabs[index].state.set_built(original, focused);
+        if space.active > index {
+            space.active += extra.len();
+        }
+        space.tabs.splice(index + 1..index + 1, extra);
+    }
+
     /// Puts a freshly built file, diff or history pane in the current tab: it
     /// replaces the tab's existing pane of the same kind, else splits the
     /// largest pane along its long side, else (no room for two panes) gets
@@ -17,7 +86,11 @@ impl Workspace {
             self.push_pane_tab(new, window, cx);
             return;
         };
-        let kind = self.panes.get(&new).map(|p| p.item.kind);
+        let kind = self.pane_kind(new);
+        if !self.can_tile_current(kind) {
+            self.push_pane_tab(new, window, cx);
+            return;
+        }
         let tree = tab.built_tree().unwrap();
         let preview = tree.leaves().into_iter().find(|id| {
             *id != new
@@ -360,6 +433,7 @@ impl Workspace {
             PaneKind::History => factories.history,
             PaneKind::Canvas => factories.canvas,
             PaneKind::Tower => factories.tower,
+            PaneKind::Browser => factories.browser,
             PaneKind::Agent => None,
         };
         let Some(factory) = factory else {
@@ -373,6 +447,7 @@ impl Workspace {
                                 PaneKind::History => "Git",
                                 PaneKind::Canvas => "Canvas",
                                 PaneKind::Tower => "Tower",
+                                PaneKind::Browser => "Browser",
                                 _ => "Terminal",
                             }),
                         ),
@@ -389,7 +464,15 @@ impl Workspace {
             }
             _ => (None, target),
         };
-        let item = factory(target.clone(), window, cx);
+        let item = factory(
+            if kind == PaneKind::Browser {
+                root.to_path_buf()
+            } else {
+                target.clone()
+            },
+            window,
+            cx,
+        );
         let id = self.alloc_id();
         let (cwd, path) = match kind {
             PaneKind::File => (
@@ -467,8 +550,21 @@ impl Workspace {
                 },
             ));
         }
+        if let Ok(browser) = pane.item.view.clone().downcast::<BrowserView>() {
+            pane._subscriptions.push(cx.subscribe(
+                &browser,
+                |this, _, _: &BrowserTabChanged, cx| {
+                    this.refresh_titles(cx);
+                    this.schedule_save(cx);
+                },
+            ));
+        }
         self.panes.insert(id, pane);
         Some(id)
+    }
+
+    pub(super) fn browser_view(&self, id: PaneId) -> Option<Entity<BrowserView>> {
+        self.panes.get(&id)?.item.view.clone().downcast().ok()
     }
 
     /// The canvas pane `id` shows, if it is one.
@@ -518,7 +614,8 @@ impl Workspace {
             | PaneKind::File
             | PaneKind::History
             | PaneKind::Canvas
-            | PaneKind::Tower => self.new_factory_pane(kind, target, window, cx),
+            | PaneKind::Tower
+            | PaneKind::Browser => self.new_factory_pane(kind, target, window, cx),
         }
     }
 
@@ -555,6 +652,16 @@ impl Workspace {
             PaneKind::Tower => {
                 PaneFactories::get(cx).tower.as_ref()?;
                 self.new_factory_pane_at(PaneKind::Tower, cwd, &root, window, cx)
+            }
+            PaneKind::Browser => {
+                PaneFactories::get(cx).browser.as_ref()?;
+                let id = self.new_factory_pane_at(PaneKind::Browser, cwd, &root, window, cx)?;
+                if let Some(saved) = &saved.browser
+                    && let Some(browser) = self.browser_view(id)
+                {
+                    browser.update(cx, |view, cx| view.restore(saved, cx));
+                }
+                Some(id)
             }
             PaneKind::History => {
                 PaneFactories::get(cx).history.as_ref()?;
@@ -641,6 +748,7 @@ impl Workspace {
         if let Some(tab) = self.spaces[space_index].tabs.get_mut(tab_index) {
             tab.state.set_built(tree, focused);
         }
+        self.normalize_browser_tab(space_index, tab_index);
     }
 
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -706,6 +814,15 @@ impl Workspace {
         origin.reach(self.panes.get(&origin.pane).map(|p| p.conversation))
     }
 
+    pub(super) fn pane_location(&self, pane: PaneId) -> Option<(usize, usize)> {
+        self.spaces.iter().enumerate().find_map(|(space, item)| {
+            item.tabs
+                .iter()
+                .position(|tab| tab.state.contains(&pane))
+                .map(|tab| (space, tab))
+        })
+    }
+
     /// Show the pane wherever it lives: its workspace, its tab, then focus.
     pub(super) fn reveal_pane(
         &mut self,
@@ -713,14 +830,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let found = self.spaces.iter().enumerate().find_map(|(s, space)| {
-            space
-                .tabs
-                .iter()
-                .position(|tab| tab.state.contains(&pane))
-                .map(|t| (s, t))
-        });
-        let Some((space, tab)) = found else {
+        let Some((space, tab)) = self.pane_location(pane) else {
             return;
         };
         if space != self.current {
@@ -742,6 +852,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_tile_current(what.as_ref().map(|(kind, _)| *kind)) {
+            return;
+        }
         let Some(focused) = self.focused_pane() else {
             let root = self.space().root.clone();
             self.open_tab(PaneKind::Agent, root, None, None, window, cx);
@@ -818,6 +931,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_drop_pane(moving, target) {
+            return;
+        }
         let placement = zone.placement().filter(|(axis, _)| {
             self.pane_sizes(window)
                 .into_iter()
@@ -828,9 +944,6 @@ impl Workspace {
             self.swap_panes(moving, target, cx);
             return;
         };
-        if moving == target {
-            return;
-        }
         if let Some(tab) = self.tab_mut()
             && let Some(tree) = tab.built_tree_mut()
         {

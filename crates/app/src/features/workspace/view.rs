@@ -719,12 +719,13 @@ impl Workspace {
                 cx.listener(move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
                     let bounds = event.bounds;
                     let position = event.event.position;
-                    let hint =
-                        (bounds.contains(&position) && event.drag(cx).pane != id).then(|| {
-                            let x = (position.x - bounds.left()) / bounds.size.width;
-                            let y = (position.y - bounds.top()) / bounds.size.height;
-                            (id, DropZone::at(x, y))
-                        });
+                    let hint = (bounds.contains(&position)
+                        && this.can_drop_pane(event.drag(cx).pane, id))
+                    .then(|| {
+                        let x = (position.x - bounds.left()) / bounds.size.width;
+                        let y = (position.y - bounds.top()) / bounds.size.height;
+                        (id, DropZone::at(x, y))
+                    });
                     match hint {
                         Some(hint) if this.drop_hint != Some(hint) => {
                             this.drop_hint = Some(hint);
@@ -878,7 +879,8 @@ pub(super) fn new_tab_menu(
     let item = |icon: IconName, label: &'static str, detail: &'static str, keys: &'static str| {
         PopupMenuItem::element(move |_, _| menu_row(icon, label, detail, keys))
     };
-    let (agent, terminal, canvas, tower) = (weak.clone(), weak.clone(), weak.clone(), weak);
+    let (agent, terminal, canvas, browser, tower) =
+        (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
     menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
         .item(
             item(
@@ -915,6 +917,17 @@ pub(super) fn new_tab_menu(
                 let _ = canvas.update(cx, |this, cx| {
                     this.on_new_canvas_tab(&NewCanvasTab, window, cx)
                 });
+            }),
+        )
+        .item(
+            item(
+                IconName::Globe,
+                crate::shared::i18n::t("New browser tab"),
+                crate::shared::i18n::t("An empty page in this workspace"),
+                ui::platform_shortcut("⌘⌥⇧B", "Ctrl+Alt+Shift+B"),
+            )
+            .on_click(move |_, window, cx| {
+                let _ = browser.update(cx, |this, cx| this.open_browser_tab(window, cx));
             }),
         )
         .item(

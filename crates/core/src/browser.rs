@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// What one `gentle-browser` call asks the app's browser to do. `tab` names
-/// a page by the name it was opened with (or its number).
+/// a card by name or number, or a workspace browser tab by `tab-<pane id>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    /// Open `url` in a card named `name` (or show/navigate the one that has
-    /// that name). `show: false` keeps it out of sight but live.
+    /// Show/navigate the page with `name`, or open `url` in a card.
+    /// `show: false` lets the page run without bringing it into view.
     Open {
         #[serde(default)]
         name: Option<String>,
@@ -492,6 +492,7 @@ gentle-browser: drive a page in the Osdy Code Desktop browser
   gentle-browser eval <tab> <js>          screenshot <tab>      pick <tab>
   gentle-browser --json '<op>'            any op as JSON
 
+Pages: use the identifier reported by tabs: a card name or number, or tab-<pane id>.
 Targets: a snapshot ref (e12), text/<text>, aria/[role/]<name>, xpath/<path>, or CSS.
 Profiles: agent (default for agents), shared, private, repo:<path>, session:<id>, or a name.
 Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";

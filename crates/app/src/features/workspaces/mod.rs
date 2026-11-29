@@ -30,6 +30,14 @@ pub struct SavedPane {
     /// The conversation an agent pane had, resumed when it still exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<SavedBrowser>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedBrowser {
+    pub url: String,
+    pub profile: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

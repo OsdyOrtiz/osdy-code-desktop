@@ -113,6 +113,7 @@ impl Workspace {
             }
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
             PaletteAction::NewCanvasTab => self.on_new_canvas_tab(&NewCanvasTab, window, cx),
+            PaletteAction::NewBrowserTab => self.open_browser_tab(window, cx),
             PaletteAction::NewBrowserCard => self.open_blank_card(window, cx),
             PaletteAction::TilePane => self.tile(None, window, cx),
             PaletteAction::SplitRight => self.split(SplitAxis::Horizontal, None, window, cx),

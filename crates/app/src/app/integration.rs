@@ -9,6 +9,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
+use crate::features::browser::BrowserView;
 use crate::features::canvas::CanvasView;
 use crate::features::files::FileView;
 use crate::features::history::HistoryView;
@@ -132,6 +133,18 @@ pub fn register(cx: &mut App) {
                 unsaved: None,
             }
         });
+    let browser: crate::shared::pane::PaneFactory = Rc::new(|root, window, cx| {
+        let view = cx.new(|cx| BrowserView::new(root, window, cx));
+        let focus = view.focus_handle(cx);
+        let title_view = view.clone();
+        PaneItem {
+            kind: PaneKind::Browser,
+            view: view.into(),
+            focus,
+            title: Rc::new(move |cx| title_view.read(cx).title(cx)),
+            unsaved: None,
+        }
+    });
     cx.set_global(PaneFactories {
         terminal: Some(terminal),
         file: Some(file),
@@ -140,6 +153,7 @@ pub fn register(cx: &mut App) {
         history: Some(history),
         canvas: Some(canvas),
         tower: Some(tower),
+        browser: Some(browser),
     });
 }
 

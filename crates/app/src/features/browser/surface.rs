@@ -77,6 +77,8 @@ pub struct WebSurface {
     popups: Option<(super::Popups, Task<()>)>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
+    /// Browser tabs keep the address reached by native links and redirects.
+    page_loads: Option<(async_channel::Sender<String>, Task<()>)>,
 }
 
 /// The size a page out of sight is laid out at (an agent's parked page).
@@ -99,6 +101,7 @@ impl WebSurface {
             _window_moves: None,
             popups: None,
             escapes: None,
+            page_loads: None,
         }
     }
 
@@ -116,6 +119,30 @@ impl WebSurface {
             }
         });
         self.popups = Some((tx, task));
+    }
+
+    pub(super) fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub(super) fn follow_navigation(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = async_channel::bounded(1);
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(url) = rx.recv().await {
+                if this
+                    .update(cx, |surface, cx| {
+                        if surface.url != url {
+                            surface.url = url;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        self.page_loads = Some((tx, task));
     }
 
     /// Send Esc the page didn't use to `escapes` (the browser card restores
@@ -335,6 +362,7 @@ impl WebSurface {
         let relays = super::Relays {
             popups: self.popups.as_ref().map(|(tx, _)| tx.clone()),
             escapes: self.escapes.clone(),
+            page_loads: self.page_loads.as_ref().map(|(tx, _)| tx.clone()),
         };
         let background = page_background();
         let handle = window.window_handle();
