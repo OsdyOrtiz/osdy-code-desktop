@@ -70,7 +70,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "License" => "Licencia",
         "Fork of" => "Derivado de",
         "Author" => "Autor",
-        "Assistant Manager of Development and Technology Solutions at Leasing Atlántida" => {
+        "Associate Manager of Development and Technology Solutions at Leasing Atlántida" => {
             "Sub Gerente de Desarrollo y Soluciones Tecnológicas en Leasing Atlántida"
         }
         "Website" => "Sitio web",
