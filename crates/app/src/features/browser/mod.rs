@@ -38,6 +38,7 @@ pub mod automation;
 pub mod cli;
 pub mod external;
 pub(in crate::features) mod manual;
+pub(in crate::features) mod manual_editor;
 mod surface;
 mod tab;
 pub use surface::WebSurface;
@@ -984,6 +985,11 @@ impl BrowserPanel {
                             .map(|address| address.agent_button(cx)),
                     )
                     .children(self.tab_address.as_ref().map(tab::Address::manual_button))
+                    .children(
+                        self.tab_address
+                            .as_ref()
+                            .map(tab::Address::edit_manual_button),
+                    )
                     .when(card, |row| {
                         row.child(
                             Button::new("browser-ask")

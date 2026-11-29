@@ -596,6 +596,7 @@ impl Workspace {
                 &browser,
                 window,
                 move |this, _, event: &BrowserTabChanged, window, cx| match event {
+                    BrowserTabChanged::EditManual => this.open_manual_editor(id, window, cx),
                     BrowserTabChanged::Page => {
                         this.refresh_titles(cx);
                         this.schedule_save(cx);

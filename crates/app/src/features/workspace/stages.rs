@@ -554,8 +554,8 @@ impl Workspace {
                             .update_in(cx, |w, window, cx| match inspect(w, window, cx) {
                                 Ok(now) if !strict || now == placement => {
                                     let instruction = instruction.trim().to_owned();
-                                    let id = view.update(cx, |view, _| {
-                                        if strict {
+                                    let id = view.update(cx, |view, cx| {
+                                        let id = if strict {
                                             view.append_manual_step(
                                                 instruction,
                                                 capture.expect("strict capture"),
@@ -570,7 +570,9 @@ impl Workspace {
                                                 &grant,
                                                 conversation,
                                             )
-                                        }
+                                        };
+                                        cx.notify();
+                                        id
                                     });
                                     ok(json!(id))
                                 }
@@ -765,8 +767,9 @@ impl Workspace {
                                             {
                                                 return false;
                                             }
-                                            view.update(cx, |view, _| {
-                                                view.confirm_manual_step(&step_id)
+                                            view.update(cx, |view, cx| {
+                                                view.confirm_manual_step(&step_id);
+                                                cx.notify();
                                             });
                                             true
                                         })
@@ -2153,6 +2156,138 @@ pub(super) mod tests {
                 saved["browser"],
                 serde_json::json!({"url": "about:blank", "profile": "shared"})
             );
+        });
+    }
+
+    #[gpui::test]
+    fn manual_editor_tracks_only_its_tab_and_restores_browser_focus(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use gentle_core::manual::Capture;
+        use gpui_kit::{Focusable as _, KeyBinding, Modifiers, VisualTestContext};
+        use serde_json::json;
+
+        use crate::features::{browser::manual::Fixture, workspace::CloseOverlay};
+        use crate::shared::i18n::t;
+
+        let mut setup = None;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            crate::app::integration::register(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+            window.replace_root(cx, |window, cx| {
+                gpui_kit::base::Root::new(workspace.clone(), window, cx)
+            });
+            workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let other = w.browser_view(w.focused_pane().unwrap()).unwrap();
+                other.update(cx, |browser, _| {
+                    browser.append_pending_capture("Different tab".into(), None, "grant", 1);
+                });
+                w.open_browser_tab(window, cx);
+                let browser = w.browser_view(w.focused_pane().unwrap()).unwrap();
+                let surface = browser.read(cx).panel().read(cx).surface().clone();
+                surface.update(cx, |surface, _| {
+                    surface.manual_fixture = Some(Rc::new(RefCell::new(Fixture {
+                        operations: vec![],
+                        shot: None,
+                        before: serde_json::Value::Null,
+                        after: serde_json::Value::Null,
+                    })));
+                });
+                setup = Some((workspace.clone(), window.window_handle(), browser, surface));
+            });
+        });
+        let (workspace, window, browser, surface) = setup.unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let click = |cx: &mut VisualTestContext, selector| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        };
+        let drawn = |cx: &mut VisualTestContext, label| cx.debug_bounds(label).is_some();
+        const EDIT: &str = "browser-tab-edit-manual";
+        const CLOSE: &str = "manual-editor-close";
+        const STEP: &str = "Open the next page.";
+        let blank = t("No recorded steps yet.");
+        let pending = t("Pending pairing");
+        let confirmed = t("Confirmed pairing");
+
+        cx.run_until_parked();
+        let browser_focus = browser.read_with(&cx, |browser, cx| browser.focus_handle(cx));
+        cx.update(|window, cx| assert!(surface.read(cx).manual_placement(window).is_some()));
+        let generate = cx
+            .debug_bounds("browser-tab-manual")
+            .expect("Generate manual");
+        assert!(cx.debug_bounds(EDIT).expect("Edit manual").left() >= generate.right());
+        click(&mut cx, EDIT);
+        assert!(drawn(&mut cx, blank));
+        assert!(!drawn(&mut cx, "Different tab"));
+        assert!(workspace.read_with(&cx, |w, _| w.overlay.is_some()));
+        cx.update(|window, cx| {
+            assert!(!browser_focus.is_focused(window));
+            assert!(surface.read(cx).manual_placement(window).is_none());
+        });
+
+        // The real capture command requires an uncovered surface. Deliver a
+        // synthetic draft change through the same BrowserView update boundary.
+        let evidence = (
+            Capture {
+                png: vec![], // The read-only list never decodes the image.
+                dimensions: [400, 200],
+                marks: vec![],
+            },
+            serde_json::from_value(json!({
+                "document": "fixture", "url": "https://example.dev/", "scroll": [0., 0.],
+                "viewport": [400., 200., 400., 200., 0., 0., 1., 1.], "revision": 0
+            }))
+            .unwrap(),
+        );
+        let id = browser.update(&mut cx, |browser, cx| {
+            let id = browser.append_pending_capture(STEP.into(), Some(evidence), "grant", 1);
+            cx.notify();
+            id
+        });
+        cx.run_until_parked();
+        assert!(drawn(&mut cx, STEP));
+        assert!(drawn(&mut cx, pending));
+        assert!(!drawn(&mut cx, blank));
+        assert!(!drawn(&mut cx, confirmed));
+
+        browser.update(&mut cx, |browser, cx| {
+            browser.confirm_manual_step(&id);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(drawn(&mut cx, STEP));
+        assert!(drawn(&mut cx, confirmed));
+        assert!(!drawn(&mut cx, pending));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!drawn(&mut cx, CLOSE));
+        cx.update(|window, cx| {
+            assert!(workspace.read(cx).overlay.is_none());
+            assert!(browser_focus.is_focused(window));
+            assert!(surface.read(cx).manual_placement(window).is_some());
+        });
+
+        click(&mut cx, EDIT);
+        assert!(drawn(&mut cx, confirmed));
+        click(&mut cx, CLOSE);
+        assert!(!drawn(&mut cx, CLOSE));
+        cx.update(|window, cx| {
+            assert!(workspace.read(cx).overlay.is_none());
+            assert!(browser_focus.is_focused(window));
         });
     }
 

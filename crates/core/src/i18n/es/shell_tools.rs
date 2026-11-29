@@ -26,6 +26,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Ask the agent to do something on this page" => "Pedirle al agente algo en esta página",
         "paired with this browser tab" => "vinculado a esta pestaña del navegador",
         "Generate manual" => "Generar manual",
+        "Edit manual" => "Editar manual",
+        "No recorded steps yet." => "Todavía no hay pasos registrados.",
+        "Pending pairing" => "Vinculación pendiente",
+        "Confirmed pairing" => "Vinculación confirmada",
         "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay, and an uncertain pairing remains pending. Never replace it with a screenshot taken after the action. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Stop before sending, publishing, or deleting anything." => {
             "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador y únicamente datos de prueba. Si este chat vinculado ofrece capture_step de browser, úsalo antes de cada acción importante con una instrucción clara y un objetivo opcional para resaltar. Pasa el ID del paso como step_id en la siguiente operación click, fill, press, select, check o uncheck. La aplicación guarda la captura original para editarla después; una marca dudosa no impide guardar el paso y, si no se puede vincular con certeza, queda pendiente. Nunca la reemplaces con una captura posterior a la acción. El comando estricto record_step es un atajo opcional. Solo si capture_step no está disponible, toma capturas normales antes de actuar e identifica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la captura. Detente antes de enviar, publicar o eliminar cualquier cosa."
         }
@@ -237,6 +241,22 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use crate::i18n::{Language, tr};
+
+    #[test]
+    fn manual_editor_labels_translate_to_spanish() {
+        for (english, spanish) in [
+            ("Edit manual", "Editar manual"),
+            (
+                "No recorded steps yet.",
+                "Todavía no hay pasos registrados.",
+            ),
+            ("Pending pairing", "Vinculación pendiente"),
+            ("Confirmed pairing", "Vinculación confirmada"),
+        ] {
+            assert_eq!(tr(Language::English, english), english);
+            assert_eq!(tr(Language::Spanish, english), spanish);
+        }
+    }
 
     #[test]
     fn shell_tools_translate_menu_and_browser_text_without_changing_english() {

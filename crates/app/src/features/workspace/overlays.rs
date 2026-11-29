@@ -408,6 +408,27 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn open_manual_editor(
+        &mut self,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::browser::manual_editor::{ManualEditor, ManualEditorEvent};
+
+        let Some(browser) = self.browser_view(id) else {
+            return;
+        };
+        let view = cx.new(|cx| ManualEditor::new(&browser, cx));
+        let subscription =
+            cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                ManualEditorEvent::Close => this.close_overlay(window, cx),
+            });
+        window.focus(&view.read(cx).focus_handle(cx), cx);
+        self.overlay = Some((Overlay::ManualEditor(view), subscription));
+        cx.notify();
+    }
+
     pub(super) fn open_codex_accounts(
         &mut self,
         pane: PaneId,

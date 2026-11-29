@@ -124,6 +124,7 @@ pub enum WorkspaceEvent {
 
 /// A window-level screen drawn over the active tab.
 enum Overlay {
+    ManualEditor(Entity<crate::features::browser::manual_editor::ManualEditor>),
     Providers(Entity<ProvidersView>),
     Sessions(Entity<SessionsView>),
     Palette(Entity<PaletteView>),

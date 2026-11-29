@@ -17,6 +17,7 @@ pub enum BrowserTabChanged {
     Page,
     AgentStarted(Entity<SessionView>),
     AgentEnded,
+    EditManual,
 }
 
 struct PendingCapture {
@@ -170,7 +171,6 @@ impl BrowserView {
         self.manual_draft.confirm_step(id);
     }
 
-    #[cfg(all(test, unix))]
     pub(in crate::features) fn manual_draft(&self) -> &Draft {
         &self.manual_draft
     }
@@ -436,6 +436,19 @@ impl Address {
             .label(t("Generate manual"))
             .on_click(move |_, window, cx| {
                 let _ = owner.update(cx, |view, cx| view.draft_manual_prompt(window, cx));
+            })
+    }
+
+    pub(super) fn edit_manual_button(&self) -> impl IntoElement {
+        let owner = self.owner.clone();
+        Button::new("browser-tab-edit-manual")
+            .debug_selector(|| "browser-tab-edit-manual".into())
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Pencil))
+            .label(t("Edit manual"))
+            .on_click(move |_, _, cx| {
+                let _ = owner.update(cx, |_, cx| cx.emit(BrowserTabChanged::EditManual));
             })
     }
 
