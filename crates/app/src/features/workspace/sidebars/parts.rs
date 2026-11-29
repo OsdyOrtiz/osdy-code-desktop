@@ -229,7 +229,13 @@ impl Workspace {
             .when(tab.pinned, |d| {
                 d.child(Icon::new(IconName::Pin).xsmall().text_color(ui::faint()))
             })
-            .children(tab_status(tab.light(), false, cx.reduce_motion(), 6.))
+            .children(tab_completion_status(
+                tab.light(),
+                tab.unseen_completion,
+                false,
+                cx.reduce_motion(),
+                6.,
+            ))
             .children(ui::background_marks(tab.background))
             .when(tab.panes > 1, |d| {
                 d.child(

@@ -216,6 +216,7 @@ impl Render for Workspace {
             tab.state.set_focused(inside);
             cx.emit(WorkspaceEvent::ActivePaneChanged);
         }
+        self.acknowledge_completion(window);
         let has_files_sidebar = self.sidebar.is_some();
         let vertical_tabs = self.tabs_sidebar_visible();
         let scale = f32::from(window.rem_size()) / 16.;

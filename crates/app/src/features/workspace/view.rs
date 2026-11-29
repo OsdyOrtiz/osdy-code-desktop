@@ -7,6 +7,22 @@ use super::*;
 use crate::shared::kisses;
 use gpui_kit::component::Selectable as _;
 
+/// A finished turn is tab-only, below intervention and working status.
+pub(super) fn completion_check(light: Option<Light>, unseen: bool) -> Option<Div> {
+    (unseen && !matches!(light, Some(Light::NeedsYou | Light::Working))).then(|| {
+        h_flex()
+            .debug_selector(|| "tab-unseen-completion".into())
+            .size(rems(12. / 16.))
+            .flex_none()
+            .justify_center()
+            .child(
+                Icon::new(IconName::Check)
+                    .xsmall()
+                    .text_color(ui::success()),
+            )
+    })
+}
+
 impl Workspace {
     // ── Rendering ───────────────────────────────────────────────────────────
 
@@ -16,6 +32,14 @@ impl Workspace {
         tab.leaves()
             .iter()
             .any(|id| self.panes.get(id).is_some_and(|p| p.running))
+    }
+
+    pub(super) fn tab_has_unseen_completion(&self, tab: &Tab) -> bool {
+        tab.leaves().iter().any(|id| {
+            self.panes
+                .get(id)
+                .is_some_and(|p| p.unseen_completion.is_some())
+        })
     }
 
     /// What the subagents and jobs of `tab`'s agents run in background.
@@ -272,16 +296,22 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(if let Some(light) = light {
-                                ui::light_dot(light, 7.).into_any_element()
-                            } else if kind == PaneKind::Agent {
-                                kisses::paw(rems(13. / 16.), icon_color).into_any_element()
-                            } else {
-                                Icon::new(kind.icon())
-                                    .small()
-                                    .text_color(icon_color)
-                                    .into_any_element()
-                            }),
+                            .child(
+                                if let Some(check) =
+                                    completion_check(light, self.tab_has_unseen_completion(tab))
+                                {
+                                    check.into_any_element()
+                                } else if let Some(light) = light {
+                                    ui::light_dot(light, 7.).into_any_element()
+                                } else if kind == PaneKind::Agent {
+                                    kisses::paw(rems(13. / 16.), icon_color).into_any_element()
+                                } else {
+                                    Icon::new(kind.icon())
+                                        .small()
+                                        .text_color(icon_color)
+                                        .into_any_element()
+                                },
+                            ),
                     )
                     .child(
                         match self.renaming.as_ref().filter(|r| Some(r.pane) == focused) {
@@ -705,12 +735,14 @@ impl Workspace {
                 gpui_kit::transparent_black()
             })
             .overflow_hidden()
-            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
                 if let Some(tab) = this.tab_mut()
                     && tab.focused() != Some(id)
                     && tab.state.contains(&id)
                 {
                     tab.state.set_focused(id);
+                    // Clicking the transcript need not move keyboard focus.
+                    this.acknowledge_completion(window);
                     cx.emit(WorkspaceEvent::ActivePaneChanged);
                     cx.notify();
                 }

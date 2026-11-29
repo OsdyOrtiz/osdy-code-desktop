@@ -153,6 +153,8 @@ struct Pane {
     /// Which conversation its agent shows (`SessionView::conversation`), so
     /// a notice from an earlier one doesn't open this one.
     conversation: u64,
+    /// Conversation with a finished turn that has not been viewed yet.
+    unseen_completion: Option<u64>,
     /// What the tab bar shows for this pane, kept here so drawing the chrome
     /// never reads the views of tabs that aren't shown (reading an entity
     /// while drawing makes its every notify redraw the window). Agents
@@ -586,6 +588,8 @@ impl Workspace {
             // The water reminder paints over the window while it shows.
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             cx.observe_global::<crate::features::active_break::ActiveBreak>(|_, cx| cx.notify()),
+            // Returning to the active pane can happen without a focus change.
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
             // Keep a multi-stage grid filling the window as it resizes. A
             // lone card keeps whatever size the user gave it.
             cx.observe_window_bounds(window, |this, window, cx| {

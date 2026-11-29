@@ -95,6 +95,7 @@ impl Workspace {
                                     pane.item.kind,
                                     Light::of(pane.needs_you, pane.running, pane.background),
                                     pane.background,
+                                    pane.unseen_completion.is_some(),
                                 ))
                             })
                             .collect(),
@@ -109,12 +110,13 @@ impl Workspace {
                                     pane.kind,
                                     None,
                                     Background::default(),
+                                    false,
                                 )
                             })
                             .collect(),
                     };
                     let tab_id = tab.id;
-                    for (leaf, (pane, title, kind, light, background)) in
+                    for (leaf, (pane, title, kind, light, background, unseen_completion)) in
                         entries.into_iter().enumerate()
                     {
                         number += 1;
@@ -158,7 +160,13 @@ impl Workspace {
                                         .text_color(color)
                                         .child(number.to_string()),
                                 )
-                                .children(tab_status(light, true, cx.reduce_motion(), 5.))
+                                .children(tab_completion_status(
+                                    light,
+                                    unseen_completion,
+                                    true,
+                                    cx.reduce_motion(),
+                                    5.,
+                                ))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(pane) = pane {
                                         this.reveal_pane(pane, window, cx);
@@ -207,7 +215,13 @@ impl Workspace {
                             .text_color(tab.tone())
                             .child(number.to_string()),
                     )
-                    .children(tab_status(tab.light(), true, cx.reduce_motion(), 6.));
+                    .children(tab_completion_status(
+                        tab.light(),
+                        tab.unseen_completion,
+                        true,
+                        cx.reduce_motion(),
+                        6.,
+                    ));
                 list = list.child(self.tab_row_behavior(row, &tab, cx));
             }
             list = list.child(

@@ -260,6 +260,7 @@ impl Workspace {
             path: None,
             session_file: resume,
             conversation: 0,
+            unseen_completion: None,
             title: SharedString::default(),
             running: false,
             needs_you: false,
@@ -322,8 +323,16 @@ impl Workspace {
                 // A new conversation in the pane sets apart the notices of
                 // the last one.
                 let cwd_changed = pane.cwd != *cwd;
-                let changed =
-                    pane.sync_chrome(cx) || pane.conversation != conversation || cwd_changed;
+                let previous_completion = pane.unseen_completion;
+                if pane.session.as_ref() == Some(session) {
+                    // An alert may already have marked the new conversation.
+                    pane.unseen_completion =
+                        previous_completion.filter(|&generation| generation == conversation);
+                }
+                let changed = pane.sync_chrome(cx)
+                    || pane.conversation != conversation
+                    || cwd_changed
+                    || pane.unseen_completion != previous_completion;
                 pane.conversation = conversation;
                 let file_changed = pane.session_file != file;
                 pane.session_file = file;
@@ -421,6 +430,13 @@ impl Workspace {
                     pane: id,
                     conversation: session.read(cx).conversation(),
                 };
+                if *alert == gentle_core::notifications::Alert::TurnEnded
+                    && self.viewed_pane(window) != Some(id)
+                    && let Some(pane) = self.panes.get_mut(&id)
+                    && pane.session.as_ref() == Some(session)
+                {
+                    pane.unseen_completion = Some(origin.conversation);
+                }
                 let level = match alert {
                     gentle_core::notifications::Alert::ContextHigh => {
                         gentle_core::transcript::NoticeLevel::Warning
@@ -552,6 +568,7 @@ impl Workspace {
             path,
             session_file: None,
             conversation: 0,
+            unseen_completion: None,
             title: SharedString::default(),
             running: false,
             needs_you: false,
@@ -622,6 +639,7 @@ impl Workspace {
             path: Some(path),
             session_file: None,
             conversation: 0,
+            unseen_completion: None,
             title: SharedString::default(),
             running: false,
             needs_you: false,
@@ -907,6 +925,23 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// The selected pane is only being viewed in an active, uncovered workspace.
+    fn viewed_pane(&self, window: &Window) -> Option<PaneId> {
+        if window.is_window_active() && self.overlay.is_none() {
+            self.focused_pane()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn acknowledge_completion(&mut self, window: &Window) {
+        if let Some(id) = self.viewed_pane(window)
+            && let Some(pane) = self.panes.get_mut(&id)
+        {
+            pane.unseen_completion = None;
+        }
     }
 
     /// Whether a notice's pane is still open and still shows the session

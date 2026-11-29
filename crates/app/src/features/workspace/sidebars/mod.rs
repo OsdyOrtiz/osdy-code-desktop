@@ -32,6 +32,7 @@ pub(super) struct TabEntry {
     pub pinned: bool,
     pub running: bool,
     pub needs_you: bool,
+    pub unseen_completion: bool,
     /// Subagents and jobs its agents run in background.
     pub background: Background,
     /// Panes tiled in the tab.
@@ -75,6 +76,18 @@ impl TabEntry {
 }
 
 const TAB_TILE_RADIUS: Rems = rems(6. / 16.);
+
+fn tab_completion_status(
+    light: Option<Light>,
+    unseen_completion: bool,
+    compact: bool,
+    reduce_motion: bool,
+    dot_size: f32,
+) -> Option<Div> {
+    super::view::completion_check(light, unseen_completion)
+        .map(|check| check.when(compact, |d| d.absolute().top(px(1.)).right(px(1.))))
+        .or_else(|| tab_status(light, compact, reduce_motion, dot_size))
+}
 
 /// Render the one winning light, without adding a hit target or changing tile size.
 fn tab_status(
@@ -234,6 +247,7 @@ impl Workspace {
                             pinned: tab.pinned,
                             running: false,
                             needs_you: false,
+                            unseen_completion: false,
                             background: Background::default(),
                             panes: saved.layout.len(),
                         }
@@ -257,6 +271,7 @@ impl Workspace {
                             needs_you: leaves
                                 .iter()
                                 .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
+                            unseen_completion: self.tab_has_unseen_completion(tab),
                             background: self.tab_background(tab),
                             panes: leaves.len(),
                         }

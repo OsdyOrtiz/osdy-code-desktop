@@ -1571,6 +1571,7 @@ pub(super) mod tests {
                     path: None,
                     session_file: None,
                     conversation: 0,
+                    unseen_completion: None,
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,
@@ -1606,6 +1607,131 @@ pub(super) mod tests {
             ws.resize_tab_sidebar(900., cx);
             assert_eq!(width(ws, cx), 480.);
         });
+    }
+
+    #[gpui::test]
+    fn workspace_completion_is_only_cleared_by_viewing_its_own_agent(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, point};
+        use pi_rpc::{Incoming, UiMethod, UiRequest};
+        use serde_json::json;
+
+        let (_, workspace) =
+            test_workspace(cx, vec![space_with("A", &[]), space_with("B", &[])], 0);
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+        });
+        let (_, cx) = cx
+            .add_window_view(|window, cx| gpui_kit::base::Root::new(workspace.clone(), window, cx));
+        let (agent, other, session) = workspace.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let mut new_agent = || {
+                let id = ws.new_agent_pane(ws.root().to_path_buf(), None, None, false, window, cx);
+                let session = ws.panes[&id].session.as_ref().unwrap().clone();
+                session.update(cx, |session, _| session.suppress_backend_start());
+                (id, session)
+            };
+            let (agent, session) = new_agent();
+            let (other, _) = new_agent();
+            ws.push_pane_tab(agent, window, cx);
+            ws.tab_mut().unwrap().state.set_built(
+                PaneTree::Split {
+                    axis: super::super::SplitAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(agent)),
+                    second: Box::new(PaneTree::Leaf(other)),
+                },
+                other,
+            );
+            ws.focus_pane(other, window, cx);
+            (agent, other, session)
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        let check = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds("tab-unseen-completion").is_some()
+        };
+        let receive = |batch, cx: &mut gpui_kit::VisualTestContext| {
+            session.update_in(cx, |session, window, cx| {
+                session.receive_for_test(batch, window, cx);
+            });
+        };
+        let finish = |aborted, cx: &mut gpui_kit::VisualTestContext| {
+            receive(
+                vec![
+                    Incoming::Event(json!({"type": "agent_start"})),
+                    Incoming::Event(json!({"type": "agent_settled", "aborted": aborted})),
+                ],
+                cx,
+            );
+        };
+        let focus = |pane, cx: &mut gpui_kit::VisualTestContext| {
+            workspace.update_in(cx, |ws, window, cx| ws.focus_pane(pane, window, cx));
+        };
+        finish(true, cx);
+        assert!(!check(cx), "a stopped turn doesn't show a check");
+        finish(false, cx);
+        assert!(check(cx), "a sibling agent's finished turn shows a check");
+        focus(other, cx);
+        assert!(check(cx), "viewing the other split leaves the check alone");
+
+        workspace.update(cx, |ws, cx| {
+            ws.tab_layout = TabLayout::Vertical;
+            cx.notify();
+        });
+        assert!(check(cx), "the expanded sidebar shows the same check");
+        workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx));
+        assert!(
+            check(cx),
+            "the compact sidebar shows the check for the split"
+        );
+        let check_center = cx.debug_bounds("tab-unseen-completion").unwrap().center();
+        // The test workspace starts at ID 100 and allocates two panes, then their tab.
+        let agent_tile = cx.debug_bounds("compact-pane-103-0").unwrap();
+        let sibling_tile = cx.debug_bounds("compact-pane-103-1").unwrap();
+        assert!(agent_tile.contains(&check_center));
+        assert!(!sibling_tile.contains(&check_center));
+        workspace.update_in(cx, |ws, window, cx| ws.switch_workspace(1, window, cx));
+        assert!(check(cx), "switching workspaces leaves the check alone");
+        workspace.update_in(cx, |ws, window, cx| ws.reveal_pane(agent, window, cx));
+        assert!(!check(cx), "viewing the finished agent clears the check");
+        finish(false, cx);
+        assert!(!check(cx), "an agent already in view doesn't show a check");
+
+        focus(other, cx);
+        finish(false, cx);
+        assert!(check(cx), "the next turn can show another check");
+        let body = cx.debug_bounds("sidebar-adjacent-body").unwrap();
+        cx.simulate_click(
+            point(body.left() + body.size.width / 4., body.center().y),
+            Modifiers::none(),
+        );
+        assert!(
+            !check(cx),
+            "clicking the finished split's body clears its check"
+        );
+
+        focus(other, cx);
+        finish(false, cx);
+        assert!(check(cx));
+        receive(
+            vec![Incoming::Ui(UiRequest {
+                id: "test-confirm".into(),
+                timeout: None,
+                method: UiMethod::Confirm {
+                    title: "Confirm".into(),
+                    message: "Continue?".into(),
+                },
+            })],
+            cx,
+        );
+        assert!(!check(cx), "a request for intervention takes priority");
+        assert!(session.read_with(cx, |session, _| session.needs_you()));
     }
 
     struct TestNavigator(gpui_kit::Entity<Workspace>);

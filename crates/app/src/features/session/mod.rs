@@ -525,6 +525,16 @@ impl SessionView {
     }
 
     #[cfg(test)]
+    pub(crate) fn receive_for_test(
+        &mut self,
+        batch: Vec<pi_rpc::Incoming>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_batch(batch, window, cx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn startup_prompt(&self) -> Option<&str> {
         self.backend.pending_prompt.as_deref()
     }
