@@ -223,10 +223,13 @@ impl Workspace {
                     .when(!tab.shown, |d| {
                         d.invisible().group_hover("sidebar-tab", |s| s.visible())
                     })
+                    // No `.occlude()`: it would stop the row from counting as
+                    // hovered, hiding this button the moment the pointer
+                    // reaches it. Mouse-down (either button) and click stop propagation.
                     .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                    .occlude()
                     .tooltip(move |window, cx| Tooltip::new(close_tip.clone()).build(window, cx))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.close_tab_by_id(id, window, cx);
