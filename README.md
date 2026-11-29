@@ -69,6 +69,8 @@ ocd workspace remove web --force
 
 Named workspaces (each with its own folder and tabs), saved and restored; agents in other workspaces keep running while you switch. A dot on the title bar's workspace chip says an agent in another workspace is working (accent) or needs you (amber) (with vertical tabs, each project row also carries its own dot), and the switcher (⌃⌘K) shows which: "working" or "needs you" on each workspace.
 
+Closing a workspace's last tab (⌘W, the tab's close button or its menu) asks whether to close the workspace too: **Close workspace** removes it and shows the one you used before it, **Keep it open** keeps it as before, and **Don't ask again** remembers the answer. **Configuration → General → Workspaces** changes it later (Ask, Close workspace or Keep it open). With only one workspace nothing is asked and it stays. Files and conversations stay on disk either way.
+
 <details>
 <summary><kbd>More</kbd> <strong>Switching, panes and tiling</strong></summary>
 

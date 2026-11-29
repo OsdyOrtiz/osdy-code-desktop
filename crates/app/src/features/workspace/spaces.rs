@@ -301,10 +301,7 @@ impl Workspace {
         self.close_popups(window, cx);
         self.finish_workspace_rename(false, window, cx);
         if index == self.current {
-            let next = (0..self.spaces.len())
-                .filter(|i| *i != index)
-                .max_by_key(|i| self.spaces[*i].last_active)
-                .unwrap_or(0);
+            let next = self.previous_workspace(index).unwrap_or(0);
             self.switch_workspace(next, window, cx);
         }
         let space = self.spaces.remove(index);
@@ -326,6 +323,14 @@ impl Workspace {
         });
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// The workspace shown last before `index`: where deleting `index`
+    /// switches to. `None` when it is the only one.
+    pub(super) fn previous_workspace(&self, index: usize) -> Option<usize> {
+        (0..self.spaces.len())
+            .filter(|i| *i != index)
+            .max_by_key(|i| self.spaces[*i].last_active)
     }
 
     /// Drag a workspace row in the vertical sidebar to reorder workspaces.

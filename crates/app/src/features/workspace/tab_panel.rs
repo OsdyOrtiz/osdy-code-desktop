@@ -597,14 +597,19 @@ impl Workspace {
             gentle_core::workspaces::active_after_removals(original_len, original_active, &removed);
         self.prune_tab_selection(cx);
         self.announce_close(window, cx);
-        if space == self.current {
-            if self.space().tabs.is_empty() {
-                let root = self.space().root.clone();
-                self.open_tab(PaneKind::Agent, root, None, None, window, cx);
-                self.save_now(cx);
-            } else {
-                self.activate(self.space().active, window, cx);
-            }
+        if self.spaces[space].tabs.is_empty() {
+            // Kept, the shown workspace gets a fresh agent tab.
+            self.after_last_tab(space, window, cx, |this, space, window, cx| {
+                if space == this.current && this.space().tabs.is_empty() {
+                    let root = this.space().root.clone();
+                    this.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                    this.save_now(cx);
+                }
+            });
+            self.schedule_save(cx);
+            cx.notify();
+        } else if space == self.current {
+            self.activate(self.space().active, window, cx);
         } else {
             self.schedule_save(cx);
             cx.notify();
@@ -1006,6 +1011,8 @@ mod tests {
     use std::collections::HashMap;
     use std::rc::Rc;
 
+    use gentle_core::workspaces::LastTabClose;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::input::InputState;
     use gpui_kit::{AppContext as _, Context, Task, TestAppContext, Window, WindowOptions};
 
@@ -1503,6 +1510,71 @@ mod tests {
                 // A stale click must not close the tab that filled its row.
                 ws.close_tab_by_id(4, window, cx);
                 assert_eq!(ids(&ws.spaces[1].tabs), [3, 5]);
+            },
+        );
+    }
+
+    fn choose_last_tab_close(choice: LastTabClose, cx: &mut gpui_kit::App) {
+        cx.set_global(super::super::last_tab::Choice(choice));
+    }
+
+    #[gpui::test]
+    fn closing_the_last_tab_closes_the_workspace_and_shows_the_previous_one(
+        cx: &mut TestAppContext,
+    ) {
+        let mut spaces = vec![
+            space_with("A", &[1]),
+            space_with("B", &[2]),
+            space_with("C", &[3]),
+        ];
+        spaces[1].last_active = 1;
+        spaces[2].last_active = 2;
+        with_workspace(cx, spaces, 0, |ws, window, cx| {
+            choose_last_tab_close(LastTabClose::CloseWorkspace, cx);
+            ws.close_tab_by_id(1, window, cx);
+            let names: Vec<_> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["B", "C"]);
+            assert_eq!(
+                ws.space().name,
+                "C",
+                "the one shown last, not the neighbour"
+            );
+            assert!(!window.has_active_dialog(cx));
+
+            // A workspace that isn't shown closes too; the shown one stays shown.
+            ws.close_tab_by_id(2, window, cx);
+            let names: Vec<_> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["C"]);
+            assert_eq!(ws.space().name, "C");
+
+            // The only workspace always stays.
+            ws.close_tab_by_id(3, window, cx);
+            assert_eq!(ws.spaces.len(), 1);
+            assert!(ws.space().tabs.is_empty());
+            assert!(!window.has_active_dialog(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn closing_the_last_tab_keeps_or_asks_as_chosen(cx: &mut TestAppContext) {
+        with_workspace(
+            cx,
+            vec![space_with("A", &[1, 2]), space_with("B", &[3])],
+            0,
+            |ws, window, cx| {
+                choose_last_tab_close(LastTabClose::KeepOpen, cx);
+                ws.close_tab_by_id(3, window, cx);
+                assert_eq!(ws.spaces.len(), 2);
+                assert!(ws.spaces[1].tabs.is_empty());
+                assert!(!window.has_active_dialog(cx));
+
+                choose_last_tab_close(LastTabClose::Ask, cx);
+                // Not the last tab: nothing to ask.
+                ws.close_tab_by_id(1, window, cx);
+                assert!(!window.has_active_dialog(cx));
+                ws.close_tab_by_id(2, window, cx);
+                assert!(window.has_active_dialog(cx));
+                assert_eq!(ws.spaces.len(), 2, "nothing closes before the answer");
             },
         );
     }

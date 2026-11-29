@@ -29,6 +29,7 @@ pub(super) fn render(
             view.shell_status.status.as_ref(),
         ))
         .child(view.runs_on_section(cx))
+        .child(view.workspaces_section(cx))
         .child(view.diagnostics_section(cx))
         .child(section(IconName::CircleCheck, t("Setup & requirements")).child(view.setup.clone()))
 }

@@ -1292,6 +1292,9 @@ impl Workspace {
             }
             self.schedule_save(cx);
             cx.notify();
+            if self.spaces[space].tabs.is_empty() {
+                self.after_last_tab(space, window, cx, |_, _, _, _| {});
+            }
         }
     }
 
