@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use gentle_core::git::refs::worktree_path_label;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -36,7 +37,7 @@ struct Create {
     existing: Option<String>,
     base: Option<(String, String)>,
     folder: Entity<InputState>,
-    suggested: String,
+    suggested: Option<(PathBuf, String)>,
     prompt: Entity<InputState>,
     _branch_changes: Subscription,
 }
@@ -90,7 +91,7 @@ impl WorktreeView {
                     this.suggest_folder(window, cx);
                 }
             });
-        let detail = cwd.display().to_string().into();
+        let detail = path_label(&cwd.to_string_lossy()).into();
         let job = cx.background_spawn({
             let cwd = cwd.clone();
             async move {
@@ -120,7 +121,7 @@ impl WorktreeView {
                 existing,
                 base: None,
                 folder: cx.new(|cx| InputState::new(window, cx)),
-                suggested: String::new(),
+                suggested: None,
                 prompt: cx.new(|cx| InputState::new(window, cx)),
                 _branch_changes: branch_changes,
             }),
@@ -137,7 +138,7 @@ impl WorktreeView {
             focus: cx.focus_handle(),
             create: None,
             remove: Remove::default(),
-            detail: path.display().to_string().into(),
+            detail: path_label(&path.to_string_lossy()).into(),
             busy: true,
             error: None,
         }
@@ -187,13 +188,12 @@ impl WorktreeView {
         let Some(form) = self.create.as_mut() else {
             return;
         };
-        if form.folder.read(cx).value().as_ref() != form.suggested {
+        if form.folder.read(cx).value().as_ref() != form.suggested_label() {
             return;
         }
         let branch = form.branch(cx);
         // Don't let a submit race use the previous branch's auto-filled path.
-        if !form.suggested.is_empty() {
-            form.suggested.clear();
+        if form.suggested.take().is_some() {
             form.folder
                 .update(cx, |field, cx| field.set_value("", window, cx));
         }
@@ -217,12 +217,12 @@ impl WorktreeView {
             let _ = this.update_in(cx, |this, window, cx| {
                 let form = this.create.as_mut().unwrap();
                 if form.branch(cx) == branch
-                    && form.folder.read(cx).value().as_ref() == form.suggested
+                    && form.folder.read(cx).value().as_ref() == form.suggested_label()
                 {
-                    form.suggested = path.to_string_lossy().into_owned();
-                    form.folder.update(cx, |field, cx| {
-                        field.set_value(form.suggested.clone(), window, cx)
-                    });
+                    let label = path_label(&path.to_string_lossy());
+                    form.suggested = Some((path, label.clone()));
+                    form.folder
+                        .update(cx, |field, cx| field.set_value(label, window, cx));
                 }
             });
         })
@@ -235,14 +235,18 @@ impl WorktreeView {
         }
         if let Some(form) = &self.create {
             let Some((root, _)) = &form.repo else { return };
-            let folder = form.folder.read(cx).value();
+            let input = form.folder.read(cx).value();
+            let folder = match &form.suggested {
+                Some((path, label)) if input.as_ref() == label => path.clone(),
+                _ => PathBuf::from(input.as_ref()),
+            };
             let prompt = form.prompt.read(cx).value();
             cx.emit(WorktreeEvent::Create {
                 root: root.clone(),
                 branch: form.branch(cx),
                 new: form.existing.is_none(),
                 base: form.base.as_ref().map(|(reference, _)| reference.clone()),
-                folder: PathBuf::from(folder.as_ref()),
+                folder,
                 prompt: (!prompt.trim().is_empty()).then(|| prompt.to_string()),
             });
         } else if self.can_remove() {
@@ -444,7 +448,17 @@ impl WorktreeView {
     }
 }
 
+pub(super) fn path_label(path: &str) -> String {
+    worktree_path_label(path, cfg!(windows))
+}
+
 impl Create {
+    fn suggested_label(&self) -> &str {
+        self.suggested
+            .as_ref()
+            .map_or("", |(_, label)| label.as_str())
+    }
+
     fn branch(&self, cx: &App) -> String {
         self.existing
             .clone()
@@ -556,5 +570,67 @@ impl Render for WorktreeView {
                 .child(body)
                 .child(footer),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use gpui_kit::TestAppContext;
+
+    use super::{WorktreeEvent, WorktreeView, git};
+
+    #[gpui_kit::test]
+    fn worktree_destination_displays_native_separators_without_rewriting_the_path(
+        cx: &mut TestAppContext,
+    ) {
+        git::tests::with_linked_repo(|main, linked| {
+            let root = git::toplevel(linked).unwrap();
+            let refs = git::refs_snapshot(&root).unwrap();
+            let original = git::default_worktree_path(&refs.worktrees[0].path, "new-tree");
+            cx.update(gpui_kit::init);
+            let window = cx.add_window(|window, cx| {
+                WorktreeView::create(linked.into(), Some(("new-tree".into(), true)), window, cx)
+            });
+            let view = window.root(cx).unwrap();
+            let observed = Rc::new(RefCell::new(Vec::new()));
+            let folders = observed.clone();
+            let _subscription = cx.update(|cx| {
+                cx.subscribe(&view, move |_, event: &WorktreeEvent, _| {
+                    if let WorktreeEvent::Create { folder, .. } = event {
+                        folders.borrow_mut().push(folder.as_os_str().to_owned());
+                    }
+                })
+            });
+            cx.run_until_parked();
+
+            let label = original.to_str().unwrap();
+            let expected = if cfg!(windows) {
+                label.replace('/', "\\")
+            } else {
+                label.to_owned()
+            };
+            let edited = main.with_file_name("custom");
+            let edited = edited.to_str().unwrap().replace('\\', "/");
+            window
+                .update(cx, |view, window, cx| {
+                    let input = view.create.as_ref().unwrap().folder.clone();
+                    assert_eq!(input.read(cx).value().as_ref(), expected);
+                    view.submit(cx);
+                    input.update(cx, |field, cx| field.set_value(edited.clone(), window, cx));
+                    view.submit(cx);
+                })
+                .unwrap();
+            assert_eq!(
+                *observed.borrow(),
+                [
+                    original.into_os_string(),
+                    PathBuf::from(edited).into_os_string()
+                ]
+            );
+        });
     }
 }

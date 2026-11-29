@@ -210,6 +210,15 @@ pub fn parse_worktree_prune(raw: &str) -> Option<Vec<&str>> {
     Some(entries)
 }
 
+/// The visible spelling of a worktree path, never the path passed to Git.
+pub fn worktree_path_label(path: &str, windows: bool) -> String {
+    if windows && !path.starts_with(r"\\?\") && !path.starts_with(r"\\.\") {
+        path.replace('/', "\\")
+    } else {
+        path.to_owned()
+    }
+}
+
 /// Where a new worktree for `branch` goes: `<repo>.worktrees/<branch>` next
 /// to the main worktree `main`, with the branch's `/` as `-` so it stays one
 /// folder. Outside the repository, so it never shows up in its status. A
@@ -433,6 +442,25 @@ mod tests {
             parse_worktree_prune("Removing other/unknown: reason\n"),
             None
         );
+    }
+
+    #[test]
+    fn worktree_labels_use_native_windows_separators_without_rewriting_namespaces() {
+        for (path, expected) in [
+            (
+                r"C:/code/app.worktrees\topic",
+                r"C:\code\app.worktrees\topic",
+            ),
+            (r"//server/share/app", r"\\server\share\app"),
+            (r"~\code/app", r"~\code\app"),
+            (r"\\?\C:\code/app", r"\\?\C:\code/app"),
+            (r"\\?\UNC\server\share/app", r"\\?\UNC\server\share/app"),
+            (r"\\.\C:\code/app", r"\\.\C:\code/app"),
+        ] {
+            assert_eq!(worktree_path_label(path, true), expected);
+            assert_eq!(worktree_path_label(path, false), path);
+        }
+        assert_eq!(worktree_path_label("/code/app", false), "/code/app");
     }
 
     #[test]

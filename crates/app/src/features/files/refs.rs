@@ -20,6 +20,7 @@ use gpui_kit::*;
 
 use super::Text;
 use crate::features::git::{self, RefEntry, RefsSnapshot, StashAction, Worktree};
+use crate::features::worktrees::path_label;
 use crate::shared::i18n::{language, sync_placeholder, t};
 use crate::shared::ui;
 
@@ -738,8 +739,12 @@ impl RefsView {
             None
         };
         let (prefix, leaf) = ui::split_path(&w.path);
+        let label = path_label(&format!("{prefix}{leaf}"));
         let (path, main, prunable, locked) = (w.path.clone(), w.main, w.prunable, w.locked);
-        let mut tip = format!("{title} · {} · {agents}", w.path.display());
+        let mut tip = format!(
+            "{title} · {} · {agents}",
+            path_label(&w.path.to_string_lossy())
+        );
         if let Some(state) = &w.status {
             let changes = t(if state.changed == 1 {
                 "{count} file changed"
@@ -765,7 +770,7 @@ impl RefsView {
                     .min_w_0()
                     .max_w(relative(0.76))
                     .gap_1()
-                    .child(detail(format!("{prefix}{leaf}")))
+                    .child(detail(label))
                     .when(main, |d| {
                         d.child(ui::chip(t("main"), ui::muted()).flex_none())
                     })
