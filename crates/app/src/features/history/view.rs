@@ -32,6 +32,8 @@ use crate::shared::{
 };
 
 const ROW_HEIGHT: f32 = 30.;
+const DOCK_ROW_HEIGHT: f32 = 28.;
+const DOCK_TIME_WIDTH: f32 = 36.;
 const AUTHOR_WIDTH: f32 = 150.;
 const TIME_WIDTH: f32 = 40.;
 const SHA_WIDTH: f32 = 60.;
@@ -144,7 +146,7 @@ fn ref_chip(text: String, color: Hsla, lead: Option<IconName>, trail: Option<Ico
         .px_1p5()
         .py(px(1.))
         .rounded_md()
-        .text_size(rems(10.5 / 16.))
+        .text_size(rems(ui::SIDEBAR_METADATA_SIZE / 16.))
         .text_color(color)
         .bg(color.opacity(0.12))
         .border_1()
@@ -683,7 +685,105 @@ impl HistoryView {
         )
     }
 
+    fn dock_graph_geometry(&self) -> (LaneLayout, f32, f32) {
+        let count = if self.filtering() {
+            1
+        } else {
+            self.dock_lanes.len()
+        };
+        let (layout, viewport) = LaneLayout::dock(count, self.width.get());
+        (layout, viewport, self.dock_pan.min(layout.width - viewport))
+    }
+
+    fn render_dock_graph_navigation(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.docked() || self.width.get() == 0. || self.filtering() {
+            return None;
+        }
+        let (layout, viewport, pan) = self.dock_graph_geometry();
+        let max_pan = layout.width - viewport;
+        if max_pan <= 0.01 {
+            return None;
+        }
+
+        let count = self.dock_lanes.len();
+        let (first, last) = layout.visible_range(pan, viewport, count);
+        let button =
+            |id: &'static str, icon, hint, direction: f32, disabled, cx: &mut Context<Self>| {
+                div().debug_selector(|| id.into()).child(
+                    Button::new(id)
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(icon))
+                        .disabled(disabled)
+                        .tooltip(hint)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let (layout, viewport, pan) = this.dock_graph_geometry();
+                            this.dock_pan = (pan + direction * layout.pan_step(viewport))
+                                .clamp(0., layout.width - viewport);
+                            cx.notify();
+                        })),
+                )
+            };
+        Some(
+            h_flex()
+                .flex_none()
+                .h(rems(24. / 16.))
+                .px_3()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(rems(ui::SIDEBAR_METADATA_SIZE / 16.))
+                        .text_color(ui::muted())
+                        .child(
+                            t("Graph lanes {first}–{last} / {count}")
+                                .replace("{first}", &first.to_string())
+                                .replace("{last}", &last.to_string())
+                                .replace("{count}", &count.to_string()),
+                        ),
+                )
+                .child(button(
+                    "history-pan-left",
+                    IconName::ChevronLeft,
+                    t("Scroll all graph lanes left"),
+                    -1.,
+                    pan <= 0.01,
+                    cx,
+                ))
+                .child(button(
+                    "history-pan-right",
+                    IconName::ChevronRight,
+                    t("Scroll all graph lanes right"),
+                    1.,
+                    pan >= max_pan - 0.01,
+                    cx,
+                )),
+        )
+    }
+
     fn graph_cell(&self, graph: RowGraph, lanes: &[usize]) -> Div {
+        if self.docked() {
+            let (layout, viewport, pan) = self.dock_graph_geometry();
+            let lane = graph.lane;
+            return div()
+                .relative()
+                .flex_none()
+                .w(px(viewport))
+                .h_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-pan))
+                        .top_0()
+                        .w(px(layout.width))
+                        .h_full()
+                        .debug_selector(|| format!("history-graph-content-{lane}"))
+                        .child(graph.compact(lanes).element(layout)),
+                );
+        }
         let layout = LaneLayout::new(lanes.len(), self.width.get());
         div()
             .relative()
@@ -707,8 +807,9 @@ impl HistoryView {
             .relative()
             .w_full()
             .px_2()
+            .when(self.docked(), |d| d.px_1())
             .child(self.render_row(ix, line, lanes, window, cx))
-            .when(first, |d| {
+            .when(first && !self.docked(), |d| {
                 // UniformList also asks for one row to measure. Only the
                 // actual batch paints, so only it updates the pan width.
                 let measured = self.visible_lanes.clone();
@@ -738,12 +839,14 @@ impl HistoryView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let docked = self.docked();
         let row = h_flex()
             .id(("history-row", ix))
             .w_full()
             .h(rems(ROW_HEIGHT / 16.))
             .pr_3()
             .gap_2()
+            .when(docked, |d| d.h(rems(DOCK_ROW_HEIGHT / 16.)).pr_2().gap_1())
             .rounded_lg();
         match line {
             Line::Uncommitted => {
@@ -755,6 +858,7 @@ impl HistoryView {
                             .min_w_0()
                             .truncate()
                             .text_sm()
+                            .when(docked, |d| d.text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.)))
                             .text_color(ui::faint())
                             .child(t("Uncommitted changes")),
                     )
@@ -777,32 +881,35 @@ impl HistoryView {
                 .hover(|s| s.bg(ui::surface_hover()))
                 .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx)))
                 .child(
-                    self.graph_cell(RowGraph::earlier(), lanes).child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w(px(graph::PAD * 2.))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
+                    self.graph_cell(RowGraph::earlier(), lanes)
+                        .when(!docked, |d| {
+                            d.child(
                                 div()
-                                    .h(rems(18. / 16.))
-                                    .min_w(rems(18. / 16.))
-                                    .px_1()
-                                    .rounded_full()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .w(px(graph::PAD * 2.))
+                                    .h_full()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .bg(ui::info().opacity(0.16))
-                                    .font_family(ui::mono())
-                                    .text_size(ui::code_rems(10.))
-                                    .text_color(ui::info())
-                                    .child(count.to_string()),
-                            ),
-                    ),
+                                    .child(
+                                        div()
+                                            .h(rems(18. / 16.))
+                                            .min_w(rems(18. / 16.))
+                                            .px_1()
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(ui::info().opacity(0.16))
+                                            .font_family(ui::mono())
+                                            .text_size(ui::code_rems(10.))
+                                            .text_color(ui::info())
+                                            .child(count.to_string()),
+                                    ),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -811,8 +918,13 @@ impl HistoryView {
                         .min_w_0()
                         .truncate()
                         .text_sm()
+                        .when(docked, |d| d.text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.)))
                         .text_color(ui::faint())
-                        .child(t("Earlier history")),
+                        .child(if docked {
+                            t("Earlier history ({count})").replace("{count}", &count.to_string())
+                        } else {
+                            t("Earlier history").to_string()
+                        }),
                 )
                 .when(self.loading, |d| {
                     d.child(Spinner::new().xsmall().color(ui::muted()))
@@ -913,10 +1025,11 @@ impl HistoryView {
         let selected = self.selected.as_ref() == Some(&commit.hash);
         let lane_color = graph::lane_color(graph_row.color);
         let fit = self.fit(window);
+        let docked = self.docked();
 
         // Ref chips need room beside the subject: a narrow pane drops them
         // (the hover card still names the branch), others cut long names.
-        let chips = if fit > Fit::Narrow {
+        let chips = if docked || fit > Fit::Narrow {
             let lane = graph_row
                 .lane_tip
                 .then_some(graph_row.branch.as_deref())
@@ -925,7 +1038,13 @@ impl HistoryView {
                 commit,
                 lane,
                 lane_color,
-                if fit == Fit::Wide { 28 } else { 18 },
+                if docked {
+                    usize::MAX
+                } else if fit == Fit::Wide {
+                    28
+                } else {
+                    18
+                },
             )
         } else {
             Vec::new()
@@ -948,6 +1067,43 @@ impl HistoryView {
         };
         let hash = commit.hash.clone();
         let menu = self.commit_menu(i, cx);
+        let subject = div()
+            .flex_1()
+            .min_w(rems(96. / 16.))
+            .debug_selector(|| format!("history-subject-{}", commit.subject))
+            .truncate()
+            .text_sm()
+            .when(docked, |d| {
+                d.min_w_0().text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+            })
+            .text_color(if graph_row.mainline || filtering {
+                ui::fg()
+            } else {
+                ui::muted()
+            })
+            .child(commit.subject.clone());
+        let has_refs = !chips.is_empty();
+        let refs = h_flex()
+            .flex_shrink(1.)
+            .min_w_0()
+            .overflow_hidden()
+            .gap_1p5()
+            .children(chips.into_iter().map(|c| div().flex_none().child(c)));
+        let content = h_flex().flex_1().min_w_0().gap_2();
+        let content = if docked {
+            // Put the subject first and cap the independently scrollable
+            // refs, so neither graph overflow nor long refs push it away.
+            content.gap_1().child(subject).when(has_refs, |d| {
+                d.child(
+                    refs.id(("history-refs", i))
+                        .max_w(relative(0.25))
+                        .whitespace_nowrap()
+                        .overflow_x_scroll(),
+                )
+            })
+        } else {
+            content.when(has_refs, |d| d.child(refs)).child(subject)
+        };
         row.cursor_pointer()
             .when(selected, |d| {
                 d.bg(ui::raised())
@@ -986,43 +1142,14 @@ impl HistoryView {
                         ),
                 )
             })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    // Chips that don't fit are cut, leaving the subject at
-                    // least its minimum width.
-                    .when(!chips.is_empty(), |d| {
-                        d.child(
-                            h_flex()
-                                .flex_shrink(1.)
-                                .min_w_0()
-                                .overflow_hidden()
-                                .gap_1p5()
-                                .children(chips.into_iter().map(|c| div().flex_none().child(c))),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(rems(96. / 16.))
-                            .debug_selector(|| format!("history-subject-{}", commit.subject))
-                            .truncate()
-                            .text_sm()
-                            .text_color(if graph_row.mainline || filtering {
-                                ui::fg()
-                            } else {
-                                ui::muted()
-                            })
-                            .child(commit.subject.clone()),
-                    ),
-            )
-            .when(fit > Fit::Narrow, |d| {
+            .child(content)
+            .when(docked || fit > Fit::Narrow, |d| {
                 d.child(
                     h_flex()
                         .flex_none()
-                        .when(fit == Fit::Wide, |d| d.w(rems(AUTHOR_WIDTH / 16.)))
+                        .when(!docked && fit == Fit::Wide, |d| {
+                            d.w(rems(AUTHOR_WIDTH / 16.))
+                        })
                         .gap_2()
                         .child(avatar(
                             &commit.author,
@@ -1030,7 +1157,7 @@ impl HistoryView {
                             !commit.coauthors.is_empty(),
                             18.,
                         ))
-                        .when(fit == Fit::Wide, |d| {
+                        .when(!docked && fit == Fit::Wide, |d| {
                             d.child(
                                 div()
                                     .min_w_0()
@@ -1045,15 +1172,21 @@ impl HistoryView {
             .child(
                 div()
                     .flex_none()
-                    .w(rems(TIME_WIDTH / 16.))
+                    .w(rems(
+                        if docked { DOCK_TIME_WIDTH } else { TIME_WIDTH } / 16.,
+                    ))
                     .whitespace_nowrap()
                     .text_right()
                     .font_family(ui::mono())
-                    .text_size(ui::code_rems(12.))
+                    .text_size(ui::code_rems(if docked {
+                        ui::SIDEBAR_METADATA_SIZE
+                    } else {
+                        12.
+                    }))
                     .text_color(ui::faint())
                     .child(short_time(self.now_ms, commit.time)),
             )
-            .when(fit == Fit::Wide, |d| {
+            .when(!docked && fit == Fit::Wide, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -1265,23 +1398,14 @@ impl HistoryView {
                 )
                 .into_any_element();
         }
-        let viewport = self.width.get();
-        let graph_width = LaneLayout::new(self.visible_lanes.get(), viewport).width;
-        // Leave room for the subject, row padding, expander and metadata
-        // even when the graph itself is wider than the pane.
-        let message_area = rems(match self.fit(window) {
-            Fit::Wide => 440. / 16.,
-            Fit::Medium => 250. / 16.,
-            Fit::Narrow => 220. / 16.,
-        })
-        .to_pixels(window.rem_size());
-        let row_width = px(viewport).max(px(graph_width) + message_area);
         let list = uniform_list(
             "history-list",
             self.lines.len(),
             cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                 let lanes = if this.filtering() {
                     vec![0]
+                } else if this.docked() {
+                    this.dock_lanes.clone()
                 } else {
                     gentle_core::git::log::visible_lanes(range.clone().filter_map(|ix| {
                         match this.lines[ix] {
@@ -1299,10 +1423,33 @@ impl HistoryView {
         .size_full()
         .py_2()
         .track_scroll(&self.scroll);
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
+        let viewport_shell = div().relative().flex_1().min_h_0();
+        if self.docked() {
+            return viewport_shell
+                .min_w_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .debug_selector(|| "history-rows".into())
+                        .size_full()
+                        .child(list),
+                )
+                .vertical_scrollbar(&self.scroll)
+                .into_any_element();
+        }
+        let viewport = self.width.get();
+        let graph_width = LaneLayout::new(self.visible_lanes.get(), viewport).width;
+        // The full pane reserves room for the subject and metadata even
+        // when the graph is wider than the pane itself.
+        let message_area = rems(match self.fit(window) {
+            Fit::Wide => 440. / 16.,
+            Fit::Medium => 250. / 16.,
+            Fit::Narrow => 220. / 16.,
+        })
+        .to_pixels(window.rem_size());
+        let row_width = px(viewport).max(px(graph_width) + message_area);
+        viewport_shell
             .child(
                 div()
                     .id("history-horizontal-scroll")
@@ -1347,6 +1494,7 @@ impl HistoryView {
                 state(IconName::GitCommitHorizontal, t("No commits here yet."))
             }
             Some(Some(_)) => v_flex()
+                .debug_selector(|| "history-body".into())
                 .flex_1()
                 .min_h_0()
                 .child(self.render_list(window, cx))
@@ -1476,6 +1624,9 @@ impl HistoryView {
                 .child(
                     div()
                         .text_sm()
+                        .when(self.docked(), |d| {
+                            d.text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                        })
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ui::fg())
                         .child(commit.subject.clone()),
@@ -1818,6 +1969,7 @@ impl HistoryView {
         };
         // Inside a pane: separated by space, no line (the chrome has none).
         h_flex()
+            .debug_selector(|| "history-footer".into())
             .flex_none()
             .h(rems(32. / 16.))
             .px_4()
@@ -1845,6 +1997,7 @@ impl Render for HistoryView {
             .relative()
             .size_full()
             .min_h_0()
+            .when(self.docked(), |d| d.min_w_0().overflow_hidden())
             // Measures the pane, so the next frame lays the rows out for it.
             .child(
                 canvas(
@@ -1862,6 +2015,7 @@ impl Render for HistoryView {
             )
             .child(self.render_header(window, cx))
             .children(self.render_toolbar(window, cx))
+            .children(self.render_dock_graph_navigation(cx))
             .children(self.render_prompt(cx))
             .children(self.render_banner(cx))
             .child(self.render_body(window, cx))

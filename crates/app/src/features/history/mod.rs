@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gentle_core::git::activity::{Activity, activity, count_days, local_day};
-use gentle_core::git::log::{VisibleHistory, visible_history};
+use gentle_core::git::log::{VisibleHistory, visible_history, visible_lanes};
 use gentle_core::git::ops::{CommitFile, PullMode};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -97,6 +97,10 @@ pub struct HistoryView {
     now_ms: i64,
     scroll: UniformListScrollHandle,
     pan: ScrollHandle,
+    // Dock lanes use the entire mode's graph rather than a virtualized
+    // batch, so panning and vertical scrolling agree on each column.
+    dock_lanes: Vec<usize>,
+    dock_pan: f32,
     /// Column count from the last painted list batch (not its size probe).
     visible_lanes: Rc<Cell<usize>>,
     /// The pane's width in the last frame: narrow panes drop columns.
@@ -273,6 +277,8 @@ impl HistoryView {
             now_ms: 0,
             scroll: UniformListScrollHandle::new(),
             pan: ScrollHandle::new(),
+            dock_lanes: vec![0],
+            dock_pan: 0.,
             visible_lanes: Rc::new(Cell::new(1)),
             width: Rc::default(),
             focus: cx.focus_handle(),
@@ -444,7 +450,8 @@ impl HistoryView {
         let Some((toplevel, preferred_mode, mut history)) = read else {
             self.history = Some(None);
             self.commits = Rc::new(Vec::new());
-            self.graph = Rc::new(Graph::default());
+            self.set_graph(Graph::default());
+            self.dock_pan = 0.;
             self.folded_counts.clear();
             self.lines = Rc::new(Vec::new());
             self.detail = None;
@@ -501,7 +508,7 @@ impl HistoryView {
             graph,
             counts,
         } = visible_history(&self.commits, mode, &self.expanded_merges);
-        self.graph = Rc::new(graph);
+        self.set_graph(graph);
         self.folded_counts = counts;
 
         let mut lines = Vec::with_capacity(indices.len() + 2);
@@ -523,6 +530,19 @@ impl HistoryView {
             .filter(|l| matches!(l, Line::Commit(..)))
             .count();
         self.lines = Rc::new(lines);
+    }
+
+    fn set_graph(&mut self, graph: Graph) {
+        if self.docked() {
+            // Over the whole graph every passing lane also has a junction
+            // or a node; only unused columns are removed.
+            self.dock_lanes = visible_lanes(graph.rows.iter());
+        }
+        self.graph = Rc::new(graph);
+    }
+
+    fn docked(&self) -> bool {
+        matches!(self.host, Host::Dock(_))
     }
 
     fn filtering(&self) -> bool {
@@ -584,6 +604,7 @@ impl HistoryView {
     fn show(&mut self, scope: Scope, cx: &mut Context<Self>) {
         self.expanded_merges.clear();
         self.scope = scope;
+        self.dock_pan = 0.;
         self.limit = PAGE;
         self.selected = None;
         self.detail = None;

@@ -30,8 +30,19 @@ impl LaneLayout {
         // Reserve most of the measured pane for the subject and metadata.
         let pane_width = if pane_width > 0. { pane_width } else { 480. };
         let preferred = if pane_width < 640. { 9. } else { WIDE_STEP };
+        Self::within_budget(lanes, (pane_width * 0.30).max(PAD * 2.), preferred)
+    }
+
+    /// In the dock, at most a quarter of the width moves with the lanes.
+    /// Keep the same spacing floor as the full pane.
+    pub fn dock(lanes: usize, pane_width: f32) -> (Self, f32) {
+        let budget = pane_width * 0.25;
+        let layout = Self::within_budget(lanes, budget, 9.);
+        (layout, layout.width.min(budget))
+    }
+
+    fn within_budget(lanes: usize, budget: f32, preferred: f32) -> Self {
         let intervals = lanes.saturating_sub(1) as f32;
-        let budget = (pane_width * 0.30).max(PAD * 2.);
         let step = if intervals > 0. {
             ((budget - PAD * 2.) / intervals).clamp(MIN_STEP, preferred)
         } else {
@@ -40,6 +51,17 @@ impl LaneLayout {
         // Once spacing reaches its minimum, pan rather than clip lanes.
         let width = PAD * 2. + step * intervals;
         Self { width, step }
+    }
+
+    pub fn pan_step(self, viewport: f32) -> f32 {
+        // Leave one lane of overlap when moving a whole viewport.
+        ((viewport / self.step).floor() - 1.).max(1.) * self.step
+    }
+
+    pub fn visible_range(self, pan: f32, viewport: f32, count: usize) -> (usize, usize) {
+        let first = ((pan - PAD) / self.step).ceil().max(0.) as usize;
+        let last = ((pan + viewport - PAD) / self.step).floor().max(0.) as usize;
+        (first.min(count - 1) + 1, last.min(count - 1) + 1)
     }
 
     fn x(self, lane: usize) -> f32 {
