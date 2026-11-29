@@ -4,8 +4,15 @@
 //! The running app listens on a loopback TCP port recorded, with a random
 //! token, in `<data dir>/osdy-code-desktop/instance.json` (mode 0600). A
 //! launch that cannot reach a live listener becomes the primary.
+//!
+//! The commands agents run (`gentle-browser`, `gentle-device`, `gentle-open`,
+//! `workspace`) reach the app that started the agent through the record it
+//! names in [`AGENT_ENV`], not through the data folder the agent's own
+//! environment implies: an agent home may have its own (Windows'
+//! `%APPDATA%`).
 
-use std::io::{BufRead, BufReader, Write};
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -67,8 +74,36 @@ pub enum Role {
     Forwarded,
 }
 
-fn record_path() -> Option<PathBuf> {
+/// Set in the environment of every agent this app starts, to this app's
+/// record (`instance.json`).
+pub const AGENT_ENV: &str = "OSDY_CODE_DESKTOP_INSTANCE";
+
+/// This app's record: what its own launch claims, and what its agents get
+/// in [`AGENT_ENV`].
+pub fn record_path() -> Option<PathBuf> {
     crate::shared::data_dir::app().map(|dir| dir.join("instance.json"))
+}
+
+/// The record of the app a command talks to: the data folder the user chose
+/// (`GENTLE_SHELL_GPUI_DATA_DIR`), else the app that started the agent
+/// running it, else this system's.
+fn running_record() -> Option<PathBuf> {
+    reached_record(
+        crate::shared::data_dir::overridden(),
+        std::env::var_os(AGENT_ENV),
+        record_path(),
+    )
+}
+
+fn reached_record(
+    overridden: bool,
+    inherited: Option<OsString>,
+    own: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match inherited {
+        Some(path) if !overridden && !path.is_empty() => Some(PathBuf::from(path)),
+        _ => own,
+    }
 }
 
 /// Hand `request` to a running instance, or become the primary.
@@ -87,16 +122,36 @@ pub fn claim(request: &OpenRequest) -> Role {
 }
 
 /// Hand `request` to the running app; false when none answers. Commands
-/// (`gentle-device`) use it: they never become the app themselves.
+/// (`gentle-device`, `gentle-open`) use it: they never become the app
+/// themselves.
 pub fn send(request: &OpenRequest) -> bool {
-    record_path().is_some_and(|path| forward(&path, request))
+    running_record().is_some_and(|path| forward(&path, request))
+}
+
+/// The running app's address and token, or why they can't be read: a
+/// missing record is told apart from one nothing answers at, since it
+/// usually means the command looks in another data folder than the app.
+fn read_record(path: &Path) -> Result<Record, String> {
+    let unreadable = |error: &dyn std::fmt::Display| {
+        format!(
+            "can't read Osdy Code Desktop's record {}: {error}",
+            path.display()
+        )
+    };
+    let raw = std::fs::read_to_string(path).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => format!(
+            "no Osdy Code Desktop is recorded at {}: it isn't running, or it keeps its data \
+             in another folder (set GENTLE_SHELL_GPUI_DATA_DIR to that folder)",
+            path.display()
+        ),
+        _ => unreadable(&error),
+    })?;
+    serde_json::from_str(&raw).map_err(|error| unreadable(&error))
 }
 
 /// The running app's address and token, if one is recorded.
 fn record(path: &Path) -> Option<Record> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Record>(&raw).ok())
+    read_record(path).ok()
 }
 
 fn forward(path: &Path, request: &OpenRequest) -> bool {
@@ -129,13 +184,23 @@ fn forward(path: &Path, request: &OpenRequest) -> bool {
 /// Hand a `gentle-browser` operation to the running app and wait up to
 /// `timeout` for its answer.
 pub fn browser(op: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
-    let not_running = || "Osdy Code Desktop isn't running".to_string();
-    let record = record_path()
-        .and_then(|path| record(&path))
-        .ok_or_else(not_running)?;
+    let path = running_record().ok_or_else(|| {
+        "this system has no data folder to find Osdy Code Desktop in; \
+         set GENTLE_SHELL_GPUI_DATA_DIR to the app's data folder"
+            .to_string()
+    })?;
+    browser_at(&path, op, timeout)
+}
+
+fn browser_at(
+    path: &Path,
+    op: &serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let record = read_record(path)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
-    let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_millis(400)).map_err(|_| not_running())?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
+        .map_err(|_| "Osdy Code Desktop isn't running".to_string())?;
     let _ = stream.set_read_timeout(Some(timeout));
     let message = Message {
         token: record.token,
@@ -155,7 +220,7 @@ pub fn browser(op: &serde_json::Value, timeout: Duration) -> Result<serde_json::
 
 /// None means no connection was made; an error after connecting must not be retried.
 pub fn workspace(command: &WorkspaceCommand) -> Result<Option<WorkspaceReply>, String> {
-    let Some(path) = record_path() else {
+    let Some(path) = running_record() else {
         return Ok(None);
     };
     workspace_at(&path, command)
@@ -410,5 +475,49 @@ mod tests {
         std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
         assert!(!forward(&path, &request));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn browser_tells_a_missing_record_from_an_app_that_does_not_answer() {
+        let dir =
+            std::env::temp_dir().join(format!("gs-browser-record-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instance.json");
+        let op = serde_json::json!({ "op": "tabs" });
+        let wait = std::time::Duration::from_secs(1);
+
+        let missing = super::browser_at(&path, &op, wait).unwrap_err();
+        assert!(
+            missing.contains("no Osdy Code Desktop is recorded at"),
+            "{missing}"
+        );
+        assert!(missing.contains("GENTLE_SHELL_GPUI_DATA_DIR"), "{missing}");
+
+        std::fs::write(&path, "not json").unwrap();
+        let unreadable = super::browser_at(&path, &op, wait).unwrap_err();
+        assert!(
+            unreadable.starts_with("can't read Osdy Code Desktop's record"),
+            "{unreadable}"
+        );
+
+        std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
+        let silent = super::browser_at(&path, &op, wait).unwrap_err();
+        assert_eq!(silent, "Osdy Code Desktop isn't running");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commands_reach_the_app_that_started_their_agent_unless_told_otherwise() {
+        use super::reached_record;
+        let own = Some(std::path::PathBuf::from("own/instance.json"));
+        let app = Some("app/instance.json".into());
+        assert_eq!(
+            reached_record(false, app.clone(), own.clone()),
+            Some("app/instance.json".into())
+        );
+        // A data folder the user set for the command wins.
+        assert_eq!(reached_record(true, app, own.clone()), own);
+        assert_eq!(reached_record(false, Some("".into()), own.clone()), own);
+        assert_eq!(reached_record(false, None, own.clone()), own);
     }
 }

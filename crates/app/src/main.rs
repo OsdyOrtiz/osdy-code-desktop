@@ -45,6 +45,11 @@ fn main() {
         url: url.clone(),
         device: None,
     };
+    // `gentle-open` run by an agent shows the page in the app that started
+    // the agent, whatever data folder the agent's environment implies.
+    if url.is_some() && instance::send(&request) {
+        return;
+    }
     let requests = match instance::claim(&request) {
         instance::Role::Forwarded => {
             if shared::diagnostics::requested_at_launch() {

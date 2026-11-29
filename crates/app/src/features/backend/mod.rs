@@ -101,6 +101,16 @@ pub fn launch_spec(
             spec.env
                 .push((AGENT_LOCALE_ENV.into(), locale.into_os_string()));
         }
+        // Their commands (`gentle-browser`, …) find this app by its record,
+        // not by the data folder an agent home implies (its own `%APPDATA%`
+        // on Windows). Only programs on this computer reach its loopback
+        // port, so backends don't get it.
+        if let Some(record) = crate::platform::instance::record_path() {
+            spec.env.push((
+                crate::platform::instance::AGENT_ENV.into(),
+                record.into_os_string(),
+            ));
+        }
         return Ok(spec);
     };
     // Files the agent shares with the app while it runs (its canvas) are read
