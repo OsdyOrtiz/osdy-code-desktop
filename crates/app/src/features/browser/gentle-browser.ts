@@ -49,7 +49,10 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			"screenshot {tab} shows you the page; pick {tab} waits for the user to click an element; release {tab} hands it back; close {tab}. " +
 			"Targets: a ref (e12), text/<text>, aria/[role/]<name>, xpath/<path>, or CSS. Take a snapshot after the page changes; refs go stale. " +
 			"A link or form that loads a new page answers with that page (navigated: true); a single-page app may change a moment after the answer, so wait for what you expect before reading it." +
-			(pairedTab ? ` This conversation is paired with browser tab ${pairedTab}; omit tab to act on this page.` : ""),
+			(pairedTab
+				? ` This conversation is paired with browser tab ${pairedTab}, the page the user is looking at: omit tab to act on it, and open {url} without a name loads the URL in it ` +
+					"instead of opening a new card. Don't use gentle-open here: it opens a separate card."
+				: ""),
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),
 			tab: Type.Optional(Type.String({ description: "The page identifier from tabs: a card name or number, or tab-<pane id>" })),
@@ -71,7 +74,8 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			const op: Json = ACTIONS.includes(p.op)
 				? { op: "act", action: p.op, tab, target: p.target, text: p.text, dy: p.dy }
 				: p.op === "open"
-					? { op: "open", url: p.url, name: p.name, profile: p.profile, show: !p.hidden }
+					? // In a browser tab's chat, an unnamed open loads in that tab.
+						{ op: "open", url: p.url, name: p.name ?? (pairedTab || undefined), profile: p.profile, show: !p.hidden }
 					: p.op === "tabs"
 						? { ...p, op: p.op }
 						: { ...p, op: p.op, tab };

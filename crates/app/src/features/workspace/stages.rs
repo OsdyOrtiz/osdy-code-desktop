@@ -1490,6 +1490,32 @@ pub(super) mod tests {
         });
     }
 
+    /// A browser tab's chat: its `open` (named after the tab by the browser
+    /// tool) loads the URL in that tab and opens no floating card.
+    #[gpui::test]
+    fn open_named_after_a_browser_tab_loads_in_that_tab(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let id = w.focused_pane().unwrap();
+                let name = crate::features::browser::BrowserView::tab_name(id);
+                let url = "http://localhost:3000/";
+                let (reply, _answer) = std::sync::mpsc::channel();
+                w.browser_request(
+                    json!({"op": "open", "name": name, "url": url}),
+                    reply,
+                    window,
+                    cx,
+                );
+                assert!(w.stages.is_empty(), "no floating card");
+                let panel = w.browser_view(id).unwrap().read(cx).panel().clone();
+                assert_eq!(panel.read(cx).url(), url);
+            });
+        });
+    }
+
     /// A card an agent named `tab-N` before browser tab N opened keeps that
     /// name: card names win, as before browser tabs existed.
     #[gpui::test]
