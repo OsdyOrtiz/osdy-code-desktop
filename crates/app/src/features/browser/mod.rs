@@ -982,6 +982,7 @@ impl BrowserPanel {
                             .as_ref()
                             .map(|address| address.agent_button(cx)),
                     )
+                    .children(self.tab_address.as_ref().map(tab::Address::manual_button))
                     .when(card, |row| {
                         row.child(
                             Button::new("browser-ask")

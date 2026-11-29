@@ -557,6 +557,8 @@ Only `http://` and `https://` are accepted by `--open-url` and `/web`. The gener
 
 **Browser tab chat** (`browser/tab.rs`): select **Agent** in a workspace browser tab to open a conversation in the pane's folder. The floating card has its own right column so the native page never covers it. Hide gives the page its full width without stopping the agent; select **Agent** again to return to the same conversation. **End this agent** stops it and the next chat starts fresh. Otherwise the workspace saves the conversation and resumes it the next time you open the chat. A browser card still uses the one-line **Ask the agent** field described above.
 
+**Generate manual** is available in workspace browser tabs. It opens or focuses the same paired chat and fills an empty composer with an editable prompt for documenting a workflow in the current tab. It keeps existing draft text intact and never sends a message; review or edit the prompt before sending it yourself.
+
 ### Agents driving pages (`gentle-browser`, the `browser` tool`)
 
 After Tern's `tern browser`: an agent can open a card of its own or drive an existing workspace browser tab.

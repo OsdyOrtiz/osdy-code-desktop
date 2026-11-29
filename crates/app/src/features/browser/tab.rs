@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use gentle_core::web::BLANK_PAGE;
 use gentle_core::web_browsers::is_web_url;
+use gpui_kit::component::input::Position;
 
 use super::*;
 use crate::features::session::SessionView;
@@ -140,6 +141,29 @@ impl BrowserView {
             }
         }
         self.refresh_agent_ui(cx);
+    }
+
+    fn draft_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.agent_shown() {
+            self.toggle_agent(window, cx);
+        } else if let Some(agent) = &self.agent {
+            agent.focus(window, cx);
+        }
+
+        let Some(session) = self.agent_session() else {
+            return;
+        };
+        let composer = session.read(cx).composer();
+        if composer.read(cx).value().is_empty() {
+            composer.update(cx, |composer, cx| {
+                let prompt = t(
+                    "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. For each documented step, write a clear instruction and capture a screenshot highlighting the button or field used. Stop before sending, publishing, or deleting anything.",
+                );
+                composer.set_value(prompt, window, cx);
+                let end = Position::new(0, prompt.encode_utf16().count() as u32);
+                composer.set_cursor_position(end, window, cx);
+            });
+        }
     }
 
     fn end_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -304,6 +328,18 @@ impl Address {
             })
     }
 
+    pub(super) fn manual_button(&self) -> impl IntoElement {
+        let owner = self.owner.clone();
+        Button::new("browser-tab-manual")
+            .debug_selector(|| "browser-tab-manual".into())
+            .ghost()
+            .xsmall()
+            .label(t("Generate manual"))
+            .on_click(move |_, window, cx| {
+                let _ = owner.update(cx, |view, cx| view.draft_manual_prompt(window, cx));
+            })
+    }
+
     pub(super) fn element(&self) -> AnyElement {
         div()
             .flex_1()
@@ -323,9 +359,119 @@ impl Address {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{TestAppContext, VisualTestContext};
+    use gentle_core::i18n::Language;
+    use gpui_kit::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 
-    use super::{BrowserView, FloatingAgent};
+    use super::{BrowserView, FloatingAgent, SessionView};
+    #[cfg(unix)]
+    use crate::features::session::TestBackend;
+    use crate::shared::i18n::with_test_language;
+
+    fn manual_browser(cx: &mut TestAppContext) -> (Entity<BrowserView>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        // Exercise the real lazy creation path, but never launch a backend.
+        let cwd = std::env::temp_dir().join(format!("ocd-missing-manual-{}", std::process::id()));
+        assert!(!cwd.is_dir());
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = BrowserView::new(cwd.clone(), window, cx);
+            view.bind_pane(9, cwd);
+            view
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn click_manual(cx: &mut VisualTestContext) {
+        let at = cx.debug_bounds("browser-tab-manual").unwrap().center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn assert_focused_unsent(session: &Entity<SessionView>, cx: &mut VisualTestContext) {
+        assert!(cx.debug_bounds("browser-tab-chat-card").is_some());
+        session.update_in(cx, |session, window, cx| {
+            let composer = session.composer();
+            assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(session.startup_prompt(), None);
+            assert!(!session.is_running());
+        });
+    }
+
+    #[gpui::test]
+    fn manual_prompt_prefills_an_editable_unsent_draft_in_the_current_tabs_chat(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = manual_browser(cx);
+        assert!(view.read_with(cx, |view, _| view.agent_session()).is_none());
+
+        for (language, expected) in [
+            (
+                Language::English,
+                "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. For each documented step, write a clear instruction and capture a screenshot highlighting the button or field used. Stop before sending, publishing, or deleting anything.",
+            ),
+            (
+                Language::Spanish,
+                "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador y únicamente datos de prueba. Para cada paso documentado, escribe una instrucción clara y toma una captura que resalte el botón o campo utilizado. Detente antes de enviar, publicar o eliminar cualquier cosa.",
+            ),
+        ] {
+            with_test_language(language, || click_manual(cx));
+            let session = view.read_with(cx, |view, _| view.agent_session().unwrap());
+            session.read_with(cx, |session, cx| {
+                let env = session.launch_env(crate::features::genui::mode::mode(cx), cx);
+                assert!(
+                    env.iter()
+                        .any(|(key, value)| key == "GENTLE_BROWSER_TAB" && value == "tab-9")
+                );
+                assert_eq!(session.composer().read(cx).value().as_str(), expected);
+            });
+            assert_focused_unsent(&session, cx);
+            // The real composer accepts keystrokes only once its backend is ready.
+            // The existing fake RPC process uses /bin/sh; the draft checks above
+            // do not depend on it.
+            #[cfg(unix)]
+            {
+                let backend = TestBackend::start(&session, cx);
+                session.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                cx.simulate_keystrokes("backspace");
+                let edited =
+                    session.read_with(cx, |session, cx| session.composer().read(cx).value());
+                backend.stop(&session, cx);
+                assert_eq!(edited.as_str(), expected.strip_suffix('.').unwrap());
+            }
+            view.update_in(cx, BrowserView::end_agent);
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn manual_prompt_keeps_existing_text_and_focuses_the_same_chat(cx: &mut TestAppContext) {
+        let (view, cx) = manual_browser(cx);
+        view.update_in(cx, BrowserView::toggle_agent);
+        let session = view.read_with(cx, |view, _| view.agent_session().unwrap());
+        let composer = session.read_with(cx, |session, _| session.composer());
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_value("  Keep my draft  ", window, cx);
+        });
+        view.update_in(cx, BrowserView::toggle_agent);
+        cx.run_until_parked();
+
+        // The first click reopens a hidden chat; the second must not hide it.
+        for _ in 0..2 {
+            click_manual(cx);
+            assert_eq!(
+                view.read_with(cx, |view, _| view.agent_session()),
+                Some(session.clone())
+            );
+            assert_eq!(
+                composer
+                    .read_with(cx, |composer, _| composer.value())
+                    .as_str(),
+                "  Keep my draft  "
+            );
+            assert_focused_unsent(&session, cx);
+        }
+    }
 
     #[gpui::test]
     fn paired_chat_keeps_the_native_page_column_clear(cx: &mut TestAppContext) {
@@ -360,6 +506,10 @@ mod tests {
             session
         });
         cx.run_until_parked();
+        session.read_with(cx, |session, cx| {
+            assert!(session.composer().read(cx).value().is_empty());
+            assert_eq!(session.startup_prompt(), None);
+        });
         let card = cx.debug_bounds("browser-tab-chat-card").unwrap();
         assert!(page(cx).right() <= card.origin.x);
         assert!(page(cx).size.width < full_width);

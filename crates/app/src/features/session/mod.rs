@@ -30,6 +30,8 @@ mod submit;
 mod view;
 #[cfg(test)]
 mod view_tests;
+#[cfg(all(test, unix))]
+pub(in crate::features) use view_tests::Backend as TestBackend;
 
 pub use agents::{AgentsPanel, AgentsTab};
 pub(crate) use reads::READ_DECIDE_WAIT;

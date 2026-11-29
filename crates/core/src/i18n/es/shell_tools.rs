@@ -25,6 +25,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Take over" => "Tomar el control",
         "Ask the agent to do something on this page" => "Pedirle al agente algo en esta página",
         "paired with this browser tab" => "vinculado a esta pestaña del navegador",
+        "Generate manual" => "Generar manual",
+        "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. For each documented step, write a clear instruction and capture a screenshot highlighting the button or field used. Stop before sending, publishing, or deleting anything." => {
+            "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador y únicamente datos de prueba. Para cada paso documentado, escribe una instrucción clara y toma una captura que resalte el botón o campo utilizado. Detente antes de enviar, publicar o eliminar cualquier cosa."
+        }
         "Ask the agent to do something here · Return sends" => {
             "Pide al agente algo en esta página · Return envía"
         }
@@ -239,6 +243,7 @@ mod tests {
         for (english, spanish) in [
             ("Reopen Closed Pane", "Reabrir panel cerrado"),
             ("Profile name", "Nombre del perfil"),
+            ("Generate manual", "Generar manual"),
             (
                 "The browser could not start: {error}. It needs the Microsoft Edge WebView2 Runtime.",
                 "El navegador no pudo iniciarse: {error}. Necesita Microsoft Edge WebView2 Runtime.",
