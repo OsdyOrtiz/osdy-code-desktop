@@ -607,6 +607,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{day} · {count} tokens" => "{day} · {count} tokens",
         "peak {value}" => "máximo {value}",
         "No usage in this range." => "No hay uso en este período.",
+        "Sort by {column}" => "Ordenar por {column}",
         "Share" => "Porcentaje",
         "Providers" => "Proveedores",
         "Provider" => "Proveedor",

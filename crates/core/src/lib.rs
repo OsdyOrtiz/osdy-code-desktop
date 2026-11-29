@@ -54,6 +54,7 @@ pub mod transcript;
 pub mod typing_effects;
 pub mod typing_kisses;
 pub mod usage;
+pub mod usage_sort;
 pub mod version;
 pub mod web;
 pub mod web_browsers;
