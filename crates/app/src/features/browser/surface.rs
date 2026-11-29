@@ -64,6 +64,10 @@ pub struct WebSurface {
     dock_overlay: Option<BrowserFrame>,
     /// Unclipped layout bounds, also available when GPUI reuses a cached pane.
     layout_bounds: Option<Bounds<Pixels>>,
+    manual_placement_epoch: u64,
+    manual_clipped: bool,
+    #[cfg(all(test, unix))]
+    pub(in crate::features) manual_fixture: Option<Rc<RefCell<super::manual::Fixture>>>,
     /// Not on screen (the card is in the tray, the tab isn't active): no
     /// native view exists, unless it is live.
     hidden: bool,
@@ -100,6 +104,10 @@ impl WebSurface {
             covered: false,
             dock_overlay: None,
             layout_bounds: None,
+            manual_placement_epoch: 0,
+            manual_clipped: true,
+            #[cfg(all(test, unix))]
+            manual_fixture: None,
             hidden: false,
             view: None,
             creating: false,
@@ -182,6 +190,7 @@ impl WebSurface {
     pub fn set_profile(&mut self, profile: Profile, cx: &mut Context<Self>) {
         if self.profile != profile {
             self.profile = profile;
+            self.invalidate_manual_placement();
             self.view = None;
             self._pump = None;
             self.failed = None;
@@ -233,6 +242,47 @@ impl WebSurface {
             }
             None => false,
         }
+    }
+
+    pub(in crate::features) fn manual_placement(
+        &self,
+        window: &Window,
+    ) -> Option<super::manual::Placement> {
+        if self.hidden || self.covered {
+            return None;
+        }
+        #[cfg(all(test, unix))]
+        if self.manual_fixture.is_some() {
+            return Some(super::manual::Placement {
+                epoch: self.manual_placement_epoch,
+                frame: [0., 0., 400., 200.],
+            });
+        }
+        let bounds = self.layout_bounds?;
+        let viewport = window.viewport_size();
+        if self.manual_clipped
+            || bounds.size.width <= px(0.)
+            || bounds.size.height <= px(0.)
+            || bounds.left() < px(0.)
+            || bounds.top() < px(0.)
+            || bounds.right() > viewport.width
+            || bounds.bottom() > viewport.height
+            || exposed_browser_frame(browser_frame(bounds), self.dock_overlay)
+                != Some(browser_frame(bounds))
+        {
+            return None;
+        }
+        let frame = self.view.as_ref()?.manual_frame(window, bounds)?;
+        (frame.iter().all(|v| v.is_finite()) && frame[2] > 0. && frame[3] > 0.).then_some(
+            super::manual::Placement {
+                epoch: self.manual_placement_epoch,
+                frame,
+            },
+        )
+    }
+
+    fn invalidate_manual_placement(&mut self) {
+        self.manual_placement_epoch = self.manual_placement_epoch.wrapping_add(1);
     }
 
     /// A PNG of the page; false when no view runs.
@@ -301,6 +351,7 @@ impl WebSurface {
     pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
         if self.covered != covered {
             self.covered = covered;
+            self.invalidate_manual_placement();
             if covered && let Some(view) = &mut self.view {
                 view.conceal();
             }
@@ -319,6 +370,7 @@ impl WebSurface {
         let overlay = bounds.map(browser_frame);
         if self.dock_overlay != overlay {
             self.dock_overlay = overlay;
+            self.invalidate_manual_placement();
             if let Some(bounds) = self.layout_bounds
                 && self.view.is_some()
                 && !self.covered
@@ -332,6 +384,9 @@ impl WebSurface {
     /// unless an agent drives the page (then it only hides). Showing it again
     /// builds a fresh view on the current URL.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
+        if !self.hidden || self.layout_bounds.is_some() {
+            self.invalidate_manual_placement();
+        }
         self.hidden = true;
         self.layout_bounds = None;
         if self.live {
@@ -357,6 +412,9 @@ impl WebSurface {
     fn place(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
         if self.failed.is_some() || self.creating || self.hidden {
             return;
+        }
+        if self.layout_bounds != Some(bounds) {
+            self.invalidate_manual_placement();
         }
         self.layout_bounds = Some(bounds);
         if let Some(view) = &mut self.view {
@@ -465,7 +523,10 @@ fn browser_frame(bounds: Bounds<Pixels>) -> BrowserFrame {
 impl Render for WebSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self._window_moves.is_none() {
-            self._window_moves = Some(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+            self._window_moves = Some(cx.observe_window_bounds(window, |this, _, cx| {
+                this.invalidate_manual_placement();
+                cx.notify();
+            }));
         }
         let this = cx.entity();
         let note = self.failed.as_ref().map(NativeFailure::render);
@@ -475,7 +536,18 @@ impl Render for WebSurface {
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        this.update(cx, |surface, cx| surface.place(bounds, window, cx));
+                        let clip = window.content_mask().bounds;
+                        let clipped = bounds.left() < clip.left()
+                            || bounds.top() < clip.top()
+                            || bounds.right() > clip.right()
+                            || bounds.bottom() > clip.bottom();
+                        this.update(cx, |surface, cx| {
+                            if surface.manual_clipped != clipped {
+                                surface.manual_clipped = clipped;
+                                surface.invalidate_manual_placement();
+                            }
+                            surface.place(bounds, window, cx);
+                        });
                     },
                     |_, _, _, _| {},
                 )

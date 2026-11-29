@@ -557,6 +557,12 @@ Only `http://` and `https://` are accepted by `--open-url` and `/web`. The gener
 
 **Browser tab chat** (`browser/tab.rs`): select **Agent** in a workspace browser tab to open a conversation in the pane's folder. The floating card has its own right column so the native page never covers it. Hide gives the page its full width without stopping the agent; select **Agent** again to return to the same conversation. **End this agent** stops it and the next chat starts fresh. Otherwise the workspace saves the conversation and resumes it the next time you open the chat. A browser card still uses the one-line **Ask the agent** field described above.
 
+**Generate manual** is available in workspace browser tabs. It opens or focuses the same paired chat and fills an empty composer with an editable prompt for documenting a workflow in the current tab. It keeps existing draft text intact and never sends a message; review or edit the prompt before sending it yourself.
+
+When this tab's chat runs a paired local backend, use `browser` with `op: "record_step"`, an `instruction`, and a stable top-document `target` (for example `#next` or `aria/button/Next`; not `e12`). Omit `tab` to use the pair. Record before leaving a page: recording may scroll to reveal the target but never clicks, fills or submits. Click separately if the workflow calls for it. If the chat does not offer `record_step`, the prompt falls back to ordinary screenshots, which are not added to the editable draft. A denied or covered recording is not a reason to fall back. The result of `record_step` is only a step ID. The owning browser tab keeps the instruction, PNG and editable rectangle in memory; closing the tab discards them. Use synthetic or anonymized test data only. Hidden, clipped, covered or changing viewports and pinch zoom are not supported.
+
+For the paired command-line equivalent, use `gentle-browser record_step <tab> <selector> <instruction>` (quote multi-word arguments; no flags). In-flight captures are rejected if the chat changes conversations. A backend-generation grant travels from the paired local backend's environment to the app through authenticated local IPC, separately from the operation. A tab name is not authority, and the grant does not defend against a process with access to the paired backend's environment.
+
 ### Agents driving pages (`gentle-browser`, the `browser` tool`)
 
 After Tern's `tern browser`: an agent can open a card of its own or drive an existing workspace browser tab.

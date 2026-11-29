@@ -98,6 +98,56 @@ impl NativeView {
         self.placed = Some((bounds, visible));
     }
 
+    /// Actual WKWebView frame on screen; do not trust the placement cache.
+    pub(super) fn manual_frame(
+        &self,
+        window: &Window,
+        expected: Bounds<Pixels>,
+    ) -> Option<[f64; 4]> {
+        use objc2::msg_send;
+        use objc2_app_kit::{NSView, NSWindow};
+        use objc2_foundation::NSRect;
+        use wry::WebViewExtMacOS as _;
+
+        let view = self.webview.webview();
+        // SAFETY: wry's WKWebView and its AppKit host are live on this thread.
+        unsafe {
+            let host = self.host.cast::<NSView>().as_ref();
+            let parent: *const NSView = msg_send![&*view, superview];
+            let native_window: *const NSWindow = msg_send![&*view, window];
+            let native_window = native_window.as_ref()?;
+            let hidden: bool = msg_send![&*view, isHiddenOrHasHiddenAncestor];
+            let visible: bool = msg_send![native_window, isVisible];
+            let minimized: bool = msg_send![native_window, isMiniaturized];
+            if !std::ptr::eq(parent, host) || hidden || !visible || minimized {
+                return None;
+            }
+            let frame: NSRect = msg_send![&*view, frame];
+            let host_bounds: NSRect = msg_send![host, bounds];
+            let flipped: bool = msg_send![host, isFlipped];
+            let x = frame.origin.x - host_bounds.origin.x;
+            let y = if flipped {
+                frame.origin.y - host_bounds.origin.y
+            } else {
+                host_bounds.origin.y + host_bounds.size.height - frame.origin.y - frame.size.height
+            };
+            let actual = [x, y, frame.size.width, frame.size.height];
+            if !super::manual::matching_frame(actual, expected, 1.0) {
+                return None;
+            }
+            let in_window: NSRect =
+                msg_send![host, convertRect: frame, toView: std::ptr::null::<NSView>()];
+            let screen: NSRect = msg_send![native_window, convertRectToScreen: in_window];
+            let scale = f64::from(window.scale_factor());
+            Some([
+                screen.origin.x * scale,
+                screen.origin.y * scale,
+                screen.size.width * scale,
+                screen.size.height * scale,
+            ])
+        }
+    }
+
     pub(super) fn load_url(&self, url: &str) {
         let _ = self.webview.load_url(url);
     }

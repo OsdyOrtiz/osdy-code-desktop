@@ -4262,7 +4262,7 @@ done"#;
 
 /// A tab whose backend is [`FAKE_BACKEND`]; its commands go to `log`.
 #[cfg(unix)]
-struct Backend {
+pub(in crate::features) struct Backend {
     dir: std::path::PathBuf,
     log: std::path::PathBuf,
     incoming: async_channel::Receiver<pi_rpc::Incoming>,
@@ -4270,7 +4270,10 @@ struct Backend {
 
 #[cfg(unix)]
 impl Backend {
-    fn start(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Self {
+    pub(in crate::features) fn start(
+        view: &Entity<SessionView>,
+        cx: &mut VisualTestContext,
+    ) -> Self {
         // The answers come from the process's reader thread.
         cx.executor().allow_parking();
         let nanos = std::time::SystemTime::now()
@@ -4346,7 +4349,7 @@ impl Backend {
     }
 
     /// Stop the process, wait until it has exited and remove its folder.
-    fn stop(self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    pub(in crate::features) fn stop(self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
         let status = view.update(cx, |view, _| {
             std::mem::replace(
                 &mut view.backend.status,

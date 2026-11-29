@@ -84,6 +84,12 @@ pub enum Op {
     Screenshot {
         tab: String,
     },
+    /// Capture a documented step on the live paired workspace browser tab.
+    RecordStep {
+        tab: String,
+        target: String,
+        instruction: String,
+    },
     /// Wait for the user to click an element; the answer is its ref.
     Pick {
         tab: String,
@@ -136,6 +142,7 @@ impl Op {
             | Op::Act { tab, .. }
             | Op::Wait { tab, .. }
             | Op::Screenshot { tab }
+            | Op::RecordStep { tab, .. }
             | Op::Pick { tab }
             | Op::Close { tab }
             | Op::Release { tab } => Some(tab),
@@ -150,6 +157,7 @@ impl Op {
                 | Op::State { .. }
                 | Op::Snapshot { .. }
                 | Op::Screenshot { .. }
+                | Op::RecordStep { .. }
                 | Op::Release { .. }
         )
     }
@@ -491,6 +499,22 @@ impl CardLayout {
 
 // ── The command line ────────────────────────────────────────────────────────
 
+/// The manual operation cannot retain a snapshot ref across a page change.
+pub fn manual_target(instruction: &str, selector: &str) -> Result<Target, &'static str> {
+    if instruction.trim().is_empty() {
+        return Err("record_step needs an instruction");
+    }
+    let target = Target::parse(selector);
+    let stable = match &target {
+        Target::Ref(_) => false,
+        Target::Aria { name, .. } => !name.trim().is_empty(),
+        Target::Text(text) | Target::XPath(text) | Target::Css(text) => !text.trim().is_empty(),
+    };
+    stable
+        .then_some(target)
+        .ok_or("record_step needs a stable target selector")
+}
+
 pub const USAGE: &str = "\
 gentle-browser: drive a page in the Osdy Code Desktop browser
 
@@ -504,6 +528,7 @@ gentle-browser: drive a page in the Osdy Code Desktop browser
   gentle-browser scroll <tab> [<target>] [--dy PX]
   gentle-browser wait <tab> <target> [--gone] [--timeout S]
   gentle-browser eval <tab> <js>          screenshot <tab>      pick <tab>
+  gentle-browser record_step <tab> <selector> <instruction>   (paired local chat only; does not click)
   gentle-browser --json '<op>'            any op as JSON
 
 Pages: use the identifier reported by tabs: a card name or number, or tab-<pane id>.
@@ -538,10 +563,22 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             i += 1;
         }
     }
+    if let (Some(&"record_step"), Some((flag, _))) = (words.first(), flags.first()) {
+        return Err(format!("record_step does not support {flag}"));
+    }
     let flag = |name: &str| flags.iter().find(|(f, _)| *f == name).and_then(|(_, v)| *v);
     let has = |name: &str| flags.iter().any(|(f, _)| *f == name);
     if let Some(json) = flag("--json") {
-        return serde_json::from_str(json).map_err(|e| format!("--json: {e}"));
+        let op = serde_json::from_str(json).map_err(|e| format!("--json: {e}"))?;
+        if let Op::RecordStep {
+            instruction,
+            target,
+            ..
+        } = &op
+        {
+            manual_target(instruction, target)?;
+        }
+        return Ok(op);
     }
     let usage = || USAGE.to_string();
     let word = |n: usize| words.get(n).copied().ok_or_else(usage);
@@ -584,6 +621,16 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
         "close" => Ok(Op::Close { tab: tab()? }),
         "release" => Ok(Op::Release { tab: tab()? }),
         "screenshot" => Ok(Op::Screenshot { tab: tab()? }),
+        "record_step" => {
+            let target = word(2)?.to_string();
+            let instruction = rest(3).ok_or_else(usage)?;
+            manual_target(&instruction, &target)?;
+            Ok(Op::RecordStep {
+                tab: tab()?,
+                target,
+                instruction,
+            })
+        }
         "pick" => Ok(Op::Pick { tab: tab()? }),
         "eval" => Ok(Op::Eval {
             tab: tab()?,
@@ -657,6 +704,77 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn manual_step_requires_an_instruction_and_stable_target() {
+        let operation = json!({"op": "record_step", "tab": "tab-7", "target": "aria/button/Next page", "instruction": "Open the next page."});
+        let via_json = |op: &Value| parse_args(&["--json".into(), op.to_string()]);
+        assert_eq!(
+            serde_json::to_value(via_json(&operation).unwrap()).unwrap(),
+            operation
+        );
+        let argv = [
+            "record_step",
+            "tab-7",
+            "aria/button/Next page",
+            "Open the next page.",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            serde_json::to_value(parse_args(&argv).unwrap()).unwrap(),
+            operation
+        );
+        for target in ["", "  ", "e7", "@e7", "text/", "aria/button/", "xpath/"] {
+            let mut invalid = operation.clone();
+            invalid["target"] = json!(target);
+            assert_eq!(
+                via_json(&invalid).unwrap_err(),
+                "record_step needs a stable target selector"
+            );
+        }
+        let mut invalid = operation;
+        invalid["instruction"] = json!("   ");
+        assert_eq!(
+            via_json(&invalid).unwrap_err(),
+            "record_step needs an instruction"
+        );
+    }
+
+    #[test]
+    fn manual_step_rejects_unsupported_positional_flags() {
+        let argv = [
+            "record_step",
+            "tab-7",
+            "#next",
+            "Open the next page.",
+            "--hidden",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            parse_args(&argv).unwrap_err(),
+            "record_step does not support --hidden"
+        );
+    }
+
+    #[test]
+    fn manual_step_does_not_change_click_or_screenshot() {
+        for (argv, op) in [
+            (
+                args("click tab-7 #next"),
+                json!({"op":"act", "tab":"tab-7", "action":"click", "target":"#next", "text":null, "dy":null}),
+            ),
+            (
+                args("screenshot tab-7"),
+                json!({"op":"screenshot", "tab":"tab-7"}),
+            ),
+        ] {
+            let mut sibling = op.clone();
+            sibling["instruction"] = json!("Not a manual operation");
+            let parsed = parse_args(&["--json".into(), sibling.to_string()]).unwrap();
+            assert_eq!(parse_args(&argv).unwrap(), parsed);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), op);
+        }
     }
 
     #[test]

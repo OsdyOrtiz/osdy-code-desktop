@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 
+use gentle_core::manual::{Capture, Draft};
 use gentle_core::web::BLANK_PAGE;
 use gentle_core::web_browsers::is_web_url;
+use gpui_kit::component::input::Position;
 
 use super::*;
 use crate::features::session::SessionView;
@@ -24,6 +26,7 @@ pub struct BrowserView {
     cwd: PathBuf,
     agent: Option<FloatingAgent>,
     agent_resume: Option<PathBuf>,
+    manual_draft: Draft,
     _observe: Subscription,
 }
 
@@ -61,6 +64,7 @@ impl BrowserView {
             cwd: root,
             agent: None,
             agent_resume: None,
+            manual_draft: Draft::default(),
             _observe: observe,
         }
     }
@@ -87,6 +91,49 @@ impl BrowserView {
 
     pub fn agent_session(&self) -> Option<Entity<SessionView>> {
         self.agent.as_ref().map(|agent| agent.session.clone())
+    }
+
+    pub(in crate::features) fn manual_conversation(
+        &self,
+        pane: PaneId,
+        grant: &str,
+        cx: &App,
+    ) -> Option<u64> {
+        if self.pane_id != Some(pane) {
+            return None;
+        }
+        let session = self.agent_session()?;
+        let session = session.read(cx);
+        session
+            .permits_manual_recording(&Self::tab_name(pane), grant)
+            .then(|| session.conversation())
+    }
+
+    pub(in crate::features) fn append_manual_step(
+        &mut self,
+        instruction: String,
+        capture: Capture,
+    ) -> String {
+        self.manual_draft.append_step(instruction, capture)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::features) fn manual_draft(&self) -> &Draft {
+        &self.manual_draft
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::features) fn test_manual_pair(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SessionView> {
+        let session = self.prepare_agent(window, cx).unwrap();
+        self.agent = Some(FloatingAgent {
+            session: session.clone(),
+            shown: false,
+        });
+        session
     }
 
     pub fn resume_agent(&mut self, path: PathBuf) {
@@ -140,6 +187,29 @@ impl BrowserView {
             }
         }
         self.refresh_agent_ui(cx);
+    }
+
+    fn draft_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.agent_shown() {
+            self.toggle_agent(window, cx);
+        } else if let Some(agent) = &self.agent {
+            agent.focus(window, cx);
+        }
+
+        let Some(session) = self.agent_session() else {
+            return;
+        };
+        let composer = session.read(cx).composer();
+        if composer.read(cx).value().is_empty() {
+            composer.update(cx, |composer, cx| {
+                let prompt = t(
+                    "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. If this paired chat offers browser record_step, use it before changing pages with a clear instruction and a stable selector for each meaningful button or field. It captures the step with a highlight but does not act on the page; any click is separate. Only when this chat does not offer record_step, take ordinary screenshots and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied or covered recording. Stop before sending, publishing, or deleting anything.",
+                );
+                composer.set_value(prompt, window, cx);
+                let end = Position::new(0, prompt.encode_utf16().count() as u32);
+                composer.set_cursor_position(end, window, cx);
+            });
+        }
     }
 
     fn end_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -304,6 +374,18 @@ impl Address {
             })
     }
 
+    pub(super) fn manual_button(&self) -> impl IntoElement {
+        let owner = self.owner.clone();
+        Button::new("browser-tab-manual")
+            .debug_selector(|| "browser-tab-manual".into())
+            .ghost()
+            .xsmall()
+            .label(t("Generate manual"))
+            .on_click(move |_, window, cx| {
+                let _ = owner.update(cx, |view, cx| view.draft_manual_prompt(window, cx));
+            })
+    }
+
     pub(super) fn element(&self) -> AnyElement {
         div()
             .flex_1()
@@ -323,9 +405,119 @@ impl Address {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{TestAppContext, VisualTestContext};
+    use gentle_core::i18n::Language;
+    use gpui_kit::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 
-    use super::{BrowserView, FloatingAgent};
+    use super::{BrowserView, FloatingAgent, SessionView};
+    #[cfg(unix)]
+    use crate::features::session::TestBackend;
+    use crate::shared::i18n::with_test_language;
+
+    fn manual_browser(cx: &mut TestAppContext) -> (Entity<BrowserView>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        // Exercise the real lazy creation path, but never launch a backend.
+        let cwd = std::env::temp_dir().join(format!("ocd-missing-manual-{}", std::process::id()));
+        assert!(!cwd.is_dir());
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = BrowserView::new(cwd.clone(), window, cx);
+            view.bind_pane(9, cwd);
+            view
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn click_manual(cx: &mut VisualTestContext) {
+        let at = cx.debug_bounds("browser-tab-manual").unwrap().center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn assert_focused_unsent(session: &Entity<SessionView>, cx: &mut VisualTestContext) {
+        assert!(cx.debug_bounds("browser-tab-chat-card").is_some());
+        session.update_in(cx, |session, window, cx| {
+            let composer = session.composer();
+            assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(session.startup_prompt(), None);
+            assert!(!session.is_running());
+        });
+    }
+
+    #[gpui::test]
+    fn manual_step_prompt_prefills_an_editable_unsent_draft_in_the_current_tabs_chat(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = manual_browser(cx);
+        assert!(view.read_with(cx, |view, _| view.agent_session()).is_none());
+
+        for (language, expected) in [
+            (
+                Language::English,
+                "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. If this paired chat offers browser record_step, use it before changing pages with a clear instruction and a stable selector for each meaningful button or field. It captures the step with a highlight but does not act on the page; any click is separate. Only when this chat does not offer record_step, take ordinary screenshots and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied or covered recording. Stop before sending, publishing, or deleting anything.",
+            ),
+            (
+                Language::Spanish,
+                "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador y únicamente datos de prueba. Si este chat vinculado ofrece record_step de browser, úsalo antes de cambiar de página con una instrucción clara y un selector estable para cada botón o campo importante. La operación captura el paso con un resaltado, pero no actúa en la página; cualquier clic va por separado. Solo si este chat no ofrece record_step, toma capturas de pantalla normales e indica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la grabación o el objetivo está tapado. Detente antes de enviar, publicar o eliminar cualquier cosa.",
+            ),
+        ] {
+            with_test_language(language, || click_manual(cx));
+            let session = view.read_with(cx, |view, _| view.agent_session().unwrap());
+            session.read_with(cx, |session, cx| {
+                let env = session.launch_env(crate::features::genui::mode::mode(cx), cx);
+                assert!(
+                    env.iter()
+                        .any(|(key, value)| key == "GENTLE_BROWSER_TAB" && value == "tab-9")
+                );
+                assert_eq!(session.composer().read(cx).value().as_str(), expected);
+            });
+            assert_focused_unsent(&session, cx);
+            // The real composer accepts keystrokes only once its backend is ready.
+            // The existing fake RPC process uses /bin/sh; the draft checks above
+            // do not depend on it.
+            #[cfg(unix)]
+            {
+                let backend = TestBackend::start(&session, cx);
+                session.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                cx.simulate_keystrokes("backspace");
+                let edited =
+                    session.read_with(cx, |session, cx| session.composer().read(cx).value());
+                backend.stop(&session, cx);
+                assert_eq!(edited.as_str(), expected.strip_suffix('.').unwrap());
+            }
+            view.update_in(cx, BrowserView::end_agent);
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn manual_prompt_keeps_existing_text_and_focuses_the_same_chat(cx: &mut TestAppContext) {
+        let (view, cx) = manual_browser(cx);
+        view.update_in(cx, BrowserView::toggle_agent);
+        let session = view.read_with(cx, |view, _| view.agent_session().unwrap());
+        let composer = session.read_with(cx, |session, _| session.composer());
+        composer.update_in(cx, |composer, window, cx| {
+            composer.set_value("  Keep my draft  ", window, cx);
+        });
+        view.update_in(cx, BrowserView::toggle_agent);
+        cx.run_until_parked();
+
+        // The first click reopens a hidden chat; the second must not hide it.
+        for _ in 0..2 {
+            click_manual(cx);
+            assert_eq!(
+                view.read_with(cx, |view, _| view.agent_session()),
+                Some(session.clone())
+            );
+            assert_eq!(
+                composer
+                    .read_with(cx, |composer, _| composer.value())
+                    .as_str(),
+                "  Keep my draft  "
+            );
+            assert_focused_unsent(&session, cx);
+        }
+    }
 
     #[gpui::test]
     fn paired_chat_keeps_the_native_page_column_clear(cx: &mut TestAppContext) {
@@ -360,6 +552,10 @@ mod tests {
             session
         });
         cx.run_until_parked();
+        session.read_with(cx, |session, cx| {
+            assert!(session.composer().read(cx).value().is_empty());
+            assert_eq!(session.startup_prompt(), None);
+        });
         let card = cx.debug_bounds("browser-tab-chat-card").unwrap();
         assert!(page(cx).right() <= card.origin.x);
         assert!(page(cx).size.width < full_width);

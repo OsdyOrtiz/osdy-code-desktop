@@ -49,6 +49,9 @@ struct Message {
     /// of "ok".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     browser: Option<serde_json::Value>,
+    /// Transport-only bearer for record_step; never part of the operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_grant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspaceCommand>,
 }
@@ -63,6 +66,7 @@ pub enum Incoming {
     /// A `gentle-browser` operation and where its answer goes.
     Browser {
         op: serde_json::Value,
+        manual_grant: Option<String>,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
     },
 }
@@ -169,6 +173,7 @@ fn forward(path: &Path, request: &OpenRequest) -> bool {
         token: record.token,
         request: request.clone(),
         browser: None,
+        manual_grant: None,
         workspace: None,
     };
     let Ok(mut line) = serde_json::to_vec(&message) else {
@@ -185,18 +190,23 @@ fn forward(path: &Path, request: &OpenRequest) -> bool {
 
 /// Hand a `gentle-browser` operation to the running app and wait up to
 /// `timeout` for its answer.
-pub fn browser(op: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
+pub fn browser(
+    op: &serde_json::Value,
+    manual_grant: Option<String>,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     let path = running_record().ok_or_else(|| {
         "this system has no data folder to find Osdy Code Desktop in; \
          set GENTLE_SHELL_GPUI_DATA_DIR to the app's data folder"
             .to_string()
     })?;
-    browser_at(&path, op, timeout)
+    browser_at(&path, op, manual_grant, timeout)
 }
 
 fn browser_at(
     path: &Path,
     op: &serde_json::Value,
+    manual_grant: Option<String>,
     timeout: Duration,
 ) -> Result<serde_json::Value, String> {
     let record = read_record(path)?;
@@ -208,6 +218,7 @@ fn browser_at(
         token: record.token,
         request: OpenRequest::default(),
         browser: Some(op.clone()),
+        manual_grant,
         workspace: None,
     };
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
@@ -255,6 +266,7 @@ fn workspace_at(path: &Path, command: &WorkspaceCommand) -> Result<Option<Worksp
         token: record.token,
         request: OpenRequest::default(),
         browser: None,
+        manual_grant: None,
         workspace: Some(command.clone()),
     };
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
@@ -337,9 +349,10 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
                     // An operation may wait (for the page, or for the user to
                     // pick an element): answered on a thread of its own.
                     let tx = tx.clone();
+                    let manual_grant = message.manual_grant;
                     let _ = std::thread::Builder::new()
                         .name("browser-op".into())
-                        .spawn(move || answer_browser(stream, op, &tx));
+                        .spawn(move || answer_browser(stream, op, manual_grant, &tx));
                     continue;
                 }
                 let _ = stream.write_all(b"ok\n");
@@ -379,11 +392,19 @@ fn answer_workspace(
 fn answer_browser(
     mut stream: TcpStream,
     op: serde_json::Value,
+    manual_grant: Option<String>,
     tx: &async_channel::Sender<Incoming>,
 ) {
     let (reply, answer) = std::sync::mpsc::channel();
     let wait = gentle_core::browser::answer_within(&op);
-    let answer = if tx.send_blocking(Incoming::Browser { op, reply }).is_err() {
+    let answer = if tx
+        .send_blocking(Incoming::Browser {
+            op,
+            manual_grant,
+            reply,
+        })
+        .is_err()
+    {
         gentle_core::browser::error("closed", "the app is closing")
     } else {
         answer.recv_timeout(wait).unwrap_or_else(|_| {
@@ -488,7 +509,7 @@ mod tests {
         let op = serde_json::json!({ "op": "tabs" });
         let wait = std::time::Duration::from_secs(1);
 
-        let missing = super::browser_at(&path, &op, wait).unwrap_err();
+        let missing = super::browser_at(&path, &op, None, wait).unwrap_err();
         assert!(
             missing.contains("no Osdy Code Desktop is recorded at"),
             "{missing}"
@@ -496,14 +517,14 @@ mod tests {
         assert!(missing.contains("GENTLE_SHELL_GPUI_DATA_DIR"), "{missing}");
 
         std::fs::write(&path, "not json").unwrap();
-        let unreadable = super::browser_at(&path, &op, wait).unwrap_err();
+        let unreadable = super::browser_at(&path, &op, None, wait).unwrap_err();
         assert!(
             unreadable.starts_with("can't read Osdy Code Desktop's record"),
             "{unreadable}"
         );
 
         std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
-        let silent = super::browser_at(&path, &op, wait).unwrap_err();
+        let silent = super::browser_at(&path, &op, None, wait).unwrap_err();
         assert_eq!(silent, "Osdy Code Desktop isn't running");
         std::fs::remove_dir_all(&dir).unwrap();
     }

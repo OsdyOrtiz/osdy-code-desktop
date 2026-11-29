@@ -25,6 +25,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Take over" => "Tomar el control",
         "Ask the agent to do something on this page" => "Pedirle al agente algo en esta página",
         "paired with this browser tab" => "vinculado a esta pestaña del navegador",
+        "Generate manual" => "Generar manual",
+        "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. If this paired chat offers browser record_step, use it before changing pages with a clear instruction and a stable selector for each meaningful button or field. It captures the step with a highlight but does not act on the page; any click is separate. Only when this chat does not offer record_step, take ordinary screenshots and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied or covered recording. Stop before sending, publishing, or deleting anything." => {
+            "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador y únicamente datos de prueba. Si este chat vinculado ofrece record_step de browser, úsalo antes de cambiar de página con una instrucción clara y un selector estable para cada botón o campo importante. La operación captura el paso con un resaltado, pero no actúa en la página; cualquier clic va por separado. Solo si este chat no ofrece record_step, toma capturas de pantalla normales e indica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la grabación o el objetivo está tapado. Detente antes de enviar, publicar o eliminar cualquier cosa."
+        }
         "Ask the agent to do something here · Return sends" => {
             "Pide al agente algo en esta página · Return envía"
         }
@@ -239,6 +243,7 @@ mod tests {
         for (english, spanish) in [
             ("Reopen Closed Pane", "Reabrir panel cerrado"),
             ("Profile name", "Nombre del perfil"),
+            ("Generate manual", "Generar manual"),
             (
                 "The browser could not start: {error}. It needs the Microsoft Edge WebView2 Runtime.",
                 "El navegador no pudo iniciarse: {error}. Necesita Microsoft Edge WebView2 Runtime.",

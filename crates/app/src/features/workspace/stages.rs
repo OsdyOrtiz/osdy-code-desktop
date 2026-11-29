@@ -416,9 +416,21 @@ impl Workspace {
 
     /// Answer a `gentle-browser` operation; the answer goes to `reply`, now
     /// or once the page did it.
+    #[cfg(test)]
     pub fn browser_request(
         &mut self,
         op: serde_json::Value,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser_request_with_grant(op, None, reply, window, cx);
+    }
+
+    pub fn browser_request_with_grant(
+        &mut self,
+        op: serde_json::Value,
+        manual_grant: Option<String>,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -439,6 +451,97 @@ impl Workspace {
             )
         };
         match op {
+            Op::RecordStep {
+                tab,
+                target,
+                instruction,
+            } => {
+                use crate::features::browser::manual;
+                use gentle_core::browser::manual_target;
+
+                let denied = || {
+                    error(
+                        "not_paired",
+                        "record_step requires the live paired browser tab",
+                    )
+                };
+                let Some((grant, pane, view, location, conversation)) =
+                    manual_grant.and_then(|grant| {
+                        let (pane, view) = self.named_browser_view(&tab)?;
+                        let location = self.pane_location(pane)?;
+                        let conversation = view.read(cx).manual_conversation(pane, &grant, cx)?;
+                        Some((grant, pane, view, location, conversation))
+                    })
+                else {
+                    let _ = reply.send(denied());
+                    return;
+                };
+                let target = match manual_target(&instruction, &target) {
+                    Ok(target) => target,
+                    Err(message) => {
+                        let _ = reply.send(error("bad_op", message));
+                        return;
+                    }
+                };
+                let surface = view.read(cx).panel().read(cx).surface().clone();
+                cx.spawn_in(window, async move |workspace, cx| {
+                    let inspect = |w: &Self, window: &mut Window, cx: &mut App| {
+                        if w.pane_location(pane) != Some(location)
+                            || w.browser_view(pane).as_ref() != Some(&view)
+                            || view.read(cx).manual_conversation(pane, &grant, cx)
+                                != Some(conversation)
+                        {
+                            return Err(denied());
+                        }
+                        if w.current != location.0
+                            || w.space().active != location.1
+                            || w.overlay.is_some()
+                            || w.floating_stages(cx) != 0
+                            || window.has_active_dialog(cx)
+                            || window.has_active_sheet(cx)
+                            || cx.has_active_drag()
+                            || crate::features::browser::popovers_open(cx)
+                        {
+                            return Err(manual::hidden());
+                        }
+                        surface
+                            .read(cx)
+                            .manual_placement(window)
+                            .ok_or_else(manual::hidden)
+                    };
+                    let capture = manual::capture(
+                        &surface,
+                        target,
+                        |cx| {
+                            workspace
+                                .update_in(cx, |w, window, cx| inspect(w, window, cx))
+                                .unwrap_or_else(|_| Err(denied()))
+                        },
+                        cx,
+                    )
+                    .await;
+                    let answer = match capture {
+                        Ok((placement, capture)) => workspace
+                            .update_in(cx, |w, window, cx| match inspect(w, window, cx) {
+                                Ok(now) if now == placement => {
+                                    let id = view.update(cx, |view, _| {
+                                        view.append_manual_step(
+                                            instruction.trim().to_owned(),
+                                            capture,
+                                        )
+                                    });
+                                    ok(json!(id))
+                                }
+                                Ok(_) => manual::changed(),
+                                Err(answer) => answer,
+                            })
+                            .unwrap_or_else(|_| denied()),
+                        Err(answer) => answer,
+                    };
+                    let _ = reply.send(answer);
+                })
+                .detach();
+            }
             Op::Tabs => {
                 let _ = reply.send(ok(json!({ "tabs": self.browser_tabs(cx) })));
             }
@@ -1411,6 +1514,242 @@ pub(super) mod tests {
                 }
             }
         });
+    }
+
+    #[gpui::test]
+    fn manual_step_cannot_record_a_card_or_an_unpaired_tab(cx: &mut TestAppContext) {
+        use crate::features::workspace::NewBrowserTab;
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                w.on_new_browser_tab(&NewBrowserTab, window, cx);
+                w.open_blank_card(window, cx);
+                let tabs = w.browser_tabs(cx);
+                let tab = tabs.iter()
+                    .filter_map(|t| t["tab"].as_str())
+                    .find(|name| name.starts_with("tab-"))
+                    .unwrap();
+                let panel = w.stages[0].panel.clone();
+                panel.update(cx, |p, cx| p.set_name(Some(tab.into()), cx));
+                for name in ["1", tab] {
+                    let (reply, answer) = std::sync::mpsc::channel();
+                    w.browser_request(json!({"op":"record_step", "tab":name,
+                        "target":"#next", "instruction":"Open the next page."}), reply, window, cx);
+                    assert_eq!(answer.try_recv().unwrap(),
+                        json!({"error":{"kind":"not_paired","message":"record_step requires the live paired browser tab"}}));
+                }
+                assert!(matches!(w.find_stage(tab, cx), Some((super::BrowserPage::Card(_), _))));
+            });
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn manual_step_appends_only_after_a_valid_capture_of_the_live_pair(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, io::Cursor, rc::Rc};
+
+        use crate::features::{
+            browser::manual::Fixture, session::TestBackend, workspace::NewBrowserTab,
+        };
+        use gentle_core::manual::Rectangle;
+        use gpui_kit::VisualTestContext;
+        use serde_json::json;
+
+        let mut setup = None;
+        let before =
+            json!({"viewport":[200.,100.], "rect":[20.,10.,40.,20.], "view":[200.,100.,0.,80.,2.]});
+        let fixture = Rc::new(RefCell::new(Fixture {
+            operations: vec![],
+            shot: None,
+            before: before.clone(),
+            after: before.clone(),
+        }));
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                w.on_new_browser_tab(&NewBrowserTab, window, cx);
+                let id = w.focused_pane().unwrap();
+                let view = w.browser_view(id).unwrap();
+                let session = view.update(cx, |view, cx| view.test_manual_pair(window, cx));
+                let surface = view.read(cx).panel().read(cx).surface().clone();
+                w.on_new_browser_tab(&NewBrowserTab, window, cx);
+                let other_id = w.focused_pane().unwrap();
+                assert_ne!(id, other_id);
+                w.reveal_pane(id, window, cx);
+                w.open_blank_card(window, cx);
+                let name = crate::features::browser::BrowserView::tab_name(id);
+                let other = crate::features::browser::BrowserView::tab_name(other_id);
+                let card = w.stages[0].panel.clone();
+                card.update(cx, |panel, cx| panel.set_name(Some(name.clone()), cx));
+                w.set_stage_shown(w.stages[0].id, false, window, cx);
+                assert!(matches!(
+                    w.find_stage(&name, cx),
+                    Some((super::BrowserPage::Card(_), _))
+                ));
+                surface.update(cx, |surface, cx| {
+                    surface.show(cx);
+                    surface.manual_fixture = Some(fixture.clone());
+                });
+                setup = Some((
+                    workspace.clone(),
+                    window.window_handle(),
+                    view,
+                    session,
+                    surface,
+                    name,
+                    other,
+                ));
+            });
+        });
+        let (workspace, window, view, session, surface, name, other) = setup.unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let backend = TestBackend::start(&session, &mut cx);
+        let set_grant = |grant, cx: &mut VisualTestContext| {
+            session.read_with(cx, |session, _| session.test_manual_grant(grant));
+        };
+        set_grant("old-grant", &mut cx);
+        set_grant("paired-grant", &mut cx);
+        let request = |tab: &str, grant: &str, cx: &mut VisualTestContext| {
+            let (reply, answer) = std::sync::mpsc::channel();
+            cx.update(|window, cx| {
+                workspace.update(cx, |w, cx| {
+                    w.browser_request_with_grant(
+                        json!({"op":"record_step", "tab":tab, "target":"#next", "instruction":" Open the next page. "}),
+                        Some(grant.into()), reply, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            answer
+        };
+        let steps = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| view.manual_draft().steps().len())
+        };
+        let denied = json!({"error":{"kind":"not_paired","message":"record_step requires the live paired browser tab"}});
+        for (tab, grant) in [
+            (&*name, "old-grant"),
+            (&*name, "forged-grant"),
+            (&*other, "paired-grant"),
+            ("1", "paired-grant"),
+        ] {
+            assert_eq!(request(tab, grant, &mut cx).try_recv().unwrap(), denied);
+        }
+        assert!(fixture.borrow().operations.is_empty());
+        assert_eq!(steps(&cx), 0);
+
+        let png = |width, height| {
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(width, height)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let valid = png(401, 200); // Different backing scale, with one pixel of rounding.
+        let finish = |bytes, cx: &mut VisualTestContext| {
+            let done = fixture.borrow_mut().shot.take().unwrap();
+            done(Ok(bytes));
+            cx.run_until_parked();
+        };
+        let answer = request(&name, "paired-grant", &mut cx);
+        assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert_eq!(steps(&cx), 0);
+        assert_eq!(fixture.borrow().operations, ["manualPrepare", "screenshot"]);
+        finish(valid.clone(), &mut cx);
+        assert_eq!(answer.try_recv().unwrap(), json!({"ok":"step-1"}));
+        assert_eq!(
+            fixture.borrow().operations,
+            ["manualPrepare", "screenshot", "manualRecheck"]
+        );
+        view.read_with(&cx, |view, _| {
+            let [step] = view.manual_draft().steps() else {
+                panic!("expected one complete step")
+            };
+            assert_eq!(step.id, "step-1");
+            assert_eq!(step.instruction, "Open the next page.");
+            assert_eq!(step.capture.png, valid);
+            assert_eq!(step.capture.dimensions, [401, 200]);
+            assert_eq!(
+                step.capture.marks,
+                [Rectangle {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.2,
+                    height: 0.2,
+                }]
+            );
+        });
+
+        for bytes in [b"not a PNG".to_vec(), png(400, 400)] {
+            let answer = request(&name, "paired-grant", &mut cx);
+            finish(bytes, &mut cx);
+            assert_eq!(
+                answer.try_recv().unwrap(),
+                json!({"error":{"kind":"unsupported","message":"The manual screenshot is not a matching viewport PNG"}})
+            );
+            assert_eq!(steps(&cx), 1);
+        }
+
+        fixture.borrow_mut().before["rect"][0] = json!(-1.);
+        fixture.borrow_mut().operations.clear();
+        let answer = request(&name, "paired-grant", &mut cx);
+        assert_eq!(
+            answer.try_recv().unwrap(),
+            json!({"error":{"kind":"unsupported","message":"record_step requires an unobstructed browser viewport"}})
+        );
+        assert_eq!(fixture.borrow().operations, ["manualPrepare"]);
+        assert_eq!(steps(&cx), 1);
+        fixture.borrow_mut().before = before.clone();
+
+        let answer = request(&name, "paired-grant", &mut cx);
+        fixture.borrow_mut().after["view"][3] = json!(81.);
+        finish(valid.clone(), &mut cx);
+        let changed = json!({"error":{"kind":"changed","message":"The page or browser viewport changed during manual capture"}});
+        assert_eq!(answer.try_recv().unwrap(), changed);
+        assert_eq!(steps(&cx), 1);
+        fixture.borrow_mut().after = before;
+
+        let answer = request(&name, "paired-grant", &mut cx);
+        surface.update(&mut cx, |surface, cx| {
+            surface.set_covered(true, cx);
+            surface.set_covered(false, cx);
+        });
+        finish(valid.clone(), &mut cx);
+        assert_eq!(answer.try_recv().unwrap(), changed);
+        assert_eq!(steps(&cx), 1);
+
+        let answer = request(&name, "paired-grant", &mut cx);
+        set_grant("next-grant", &mut cx);
+        finish(valid.clone(), &mut cx);
+        assert_eq!(answer.try_recv().unwrap(), denied);
+        assert_eq!(steps(&cx), 1);
+
+        let answer = request(&name, "next-grant", &mut cx);
+        assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        let conversation = session.read_with(&cx, |session, _| session.conversation());
+        session.update_in(&mut cx, |session, window, cx| {
+            session.new_session(window, cx)
+        });
+        assert_ne!(
+            session.read_with(&cx, |session, _| session.conversation()),
+            conversation
+        );
+        finish(valid.clone(), &mut cx);
+        let stale_conversation = answer.try_recv().unwrap();
+        let steps_after_switch = steps(&cx);
+
+        let answer = request(&name, "next-grant", &mut cx);
+        finish(valid, &mut cx);
+        let current_conversation = answer.try_recv().unwrap();
+        backend.stop(&session, &mut cx);
+        assert_eq!(stale_conversation, denied);
+        assert_eq!(steps_after_switch, 1);
+        assert_eq!(current_conversation, json!({"ok":"step-2"}));
+        assert_eq!(steps(&cx), 2);
+        assert_eq!(
+            request(&name, "next-grant", &mut cx).try_recv().unwrap(),
+            denied
+        );
+        assert_eq!(steps(&cx), 2);
     }
 
     #[gpui::test]

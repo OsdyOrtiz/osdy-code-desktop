@@ -30,6 +30,8 @@ mod submit;
 mod view;
 #[cfg(test)]
 mod view_tests;
+#[cfg(all(test, unix))]
+pub(in crate::features) use view_tests::Backend as TestBackend;
 
 pub use agents::{AgentsPanel, AgentsTab};
 pub(crate) use reads::READ_DECIDE_WAIT;
@@ -159,6 +161,7 @@ pub struct SessionView {
     canvas: Option<PathBuf>,
     /// The browser page this agent was opened beside.
     browser_tab: Option<String>,
+    manual_grant: std::cell::RefCell<Option<String>>,
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
     runs_on: Option<gentle_core::backend::Backend>,
@@ -425,6 +428,7 @@ impl SessionView {
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
             browser_tab: None,
+            manual_grant: Default::default(),
             runs_on: None,
             web_shown: false,
             composer,
