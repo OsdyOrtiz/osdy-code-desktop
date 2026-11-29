@@ -332,6 +332,20 @@ impl Profile {
         }
     }
 
+    /// The profile New profile… makes from `name`, or `None` when the name
+    /// is empty or reads back as another profile ([`Profile::parse`]: a
+    /// builtin such as `Shared`, or a `repo:`/`session:` key), which would
+    /// restore a saved page in the wrong store.
+    pub fn named(name: &str) -> Option<Profile> {
+        let name = name.trim();
+        match Profile::parse(name) {
+            Profile::Named(parsed) if !parsed.is_empty() && parsed == name => {
+                Some(Profile::Named(parsed))
+            }
+            _ => None,
+        }
+    }
+
     /// The text [`Profile::parse`] reads back.
     pub fn key(&self) -> String {
         match self {
@@ -615,6 +629,30 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
 
 #[cfg(test)]
 mod tests {
+    /// New profile… never makes a profile whose name reads back as another
+    /// one (a builtin or a repository/session profile).
+    #[test]
+    fn a_named_profile_never_takes_a_builtin_name() {
+        use super::Profile;
+        assert_eq!(
+            Profile::named(" Work "),
+            Some(Profile::Named("Work".into()))
+        );
+        for taken in [
+            "Shared",
+            "shared",
+            "AGENT",
+            "script",
+            "Private",
+            "incognito",
+            "repo:/x",
+            "session:1",
+            "  ",
+        ] {
+            assert_eq!(Profile::named(taken), None, "{taken}");
+        }
+    }
+
     use super::*;
 
     fn args(line: &str) -> Vec<String> {

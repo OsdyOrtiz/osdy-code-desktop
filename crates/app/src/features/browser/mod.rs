@@ -714,10 +714,13 @@ impl BrowserPanel {
         input.update(cx, |state, cx| state.focus(window, cx));
         let subscription = cx.subscribe_in(&input, window, |this, input, event, _, cx| {
             if let InputEvent::PressEnter { .. } = event {
-                let name = input.read(cx).value().trim().to_string();
-                if !name.is_empty() {
-                    add_named_profile(&name, cx);
-                    this.pick_profile(Profile::Named(name), cx);
+                // A builtin's name (Shared, Agent…) is refused: it would
+                // come back as that profile when the page is restored.
+                if let Some(profile) = Profile::named(&input.read(cx).value()) {
+                    if let Profile::Named(name) = &profile {
+                        add_named_profile(name, cx);
+                    }
+                    this.pick_profile(profile, cx);
                 }
             }
         });
@@ -943,7 +946,11 @@ impl BrowserPanel {
                     .flex_none()
                     .gap_0p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(self.tab_address.as_ref().map(|address| address.agent_button(cx)))
+                    .children(
+                        self.tab_address
+                            .as_ref()
+                            .map(|address| address.agent_button(cx)),
+                    )
                     .when(card, |row| {
                         row.child(
                             Button::new("browser-ask")

@@ -48,69 +48,51 @@ impl FloatingAgent {
                 .child(Icon::new(icon).small())
         };
         v_flex()
-                .id(card_id)
-                // Pointer and wheel stay in the card, off the page under it.
-                .occlude()
-                .overflow_hidden()
-                .rounded(px(14.))
-                .bg(ui::popover_bg())
-                .border_1()
-                .border_color(ui::border_strong().opacity(0.6))
-                .shadow(vec![BoxShadow {
-                    color: ui::backdrop().opacity(0.3),
-                    offset: point(px(0.), px(8.)),
-                    blur_radius: px(24.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .child(Icon::new(IconName::Bot).small().text_color(ui::petal()))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(ui::fg())
-                                .child(t("Agent")),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(ui::muted())
-                                .child(subtitle),
-                        )
-                        .child(
-                            button(
-                                hide_id,
-                                IconName::Minus,
-                                t("Hide (keeps working)"),
-                            )
-                            .on_click(hide),
-                        )
-                        .child(
-                            button(
-                                end_id,
-                                IconName::X,
-                                t("End this agent"),
-                            )
-                            .on_click(end),
-                        ),
-                )
-                // Its live indicators, over it (see `SessionView::live_layer`).
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .child(self.session.clone())
-                        .child(self.session.read(cx).live_layer()),
-                )
-
+            .id(card_id)
+            // Pointer and wheel stay in the card, off the page under it.
+            .occlude()
+            .overflow_hidden()
+            .rounded(px(14.))
+            .bg(ui::popover_bg())
+            .border_1()
+            .border_color(ui::border_strong().opacity(0.6))
+            .shadow(vec![BoxShadow {
+                color: ui::backdrop().opacity(0.3),
+                offset: point(px(0.), px(8.)),
+                blur_radius: px(24.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .child(Icon::new(IconName::Bot).small().text_color(ui::petal()))
+                    .child(div().text_sm().text_color(ui::fg()).child(t("Agent")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(subtitle),
+                    )
+                    .child(
+                        button(hide_id, IconName::Minus, t("Hide (keeps working)")).on_click(hide),
+                    )
+                    .child(button(end_id, IconName::X, t("End this agent")).on_click(end)),
+            )
+            // Its live indicators, over it (see `SessionView::live_layer`).
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.session.clone())
+                    .child(self.session.read(cx).live_layer()),
+            )
     }
 }

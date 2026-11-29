@@ -583,17 +583,32 @@ impl Workspace {
     /// A workspace browser tab, or a card by name or number.
     fn find_stage(&self, tab: &str, cx: &App) -> Option<(BrowserPage, Entity<BrowserPanel>)> {
         let tab = tab.trim();
+        // A card's name wins, as before browser tabs existed, so a card an
+        // agent named `tab-N` keeps it when browser tab N opens.
+        if let Some(stage) = self
+            .stages
+            .iter()
+            .find(|stage| stage.panel.read(cx).name() == Some(tab))
+        {
+            return Some((BrowserPage::Card(stage.id), stage.panel.clone()));
+        }
         if let Some((id, view)) = self.named_browser_view(tab) {
             return Some((BrowserPage::Tab(id), view.read(cx).panel().clone()));
         }
+        let n: usize = tab.parse().ok()?;
+        let stage = self.stages.get(n.checked_sub(1)?)?;
+        Some((BrowserPage::Card(stage.id), stage.panel.clone()))
+    }
+
+    /// Whether `url` is on a design canvas this window shows (same root,
+    /// which holds the canvas's token).
+    pub(super) fn shows_design_canvas(&self, url: &str, cx: &App) -> bool {
         self.stages
             .iter()
-            .find(|stage| stage.panel.read(cx).name() == Some(tab))
-            .or_else(|| {
-                let n: usize = tab.parse().ok()?;
-                self.stages.get(n.checked_sub(1)?)
-            })
-            .map(|stage| (BrowserPage::Card(stage.id), stage.panel.clone()))
+            .map(|stage| stage.panel.read(cx))
+            .filter(|panel| panel.is_design())
+            .filter_map(|panel| gentle_core::web::page_root(panel.url()))
+            .any(|root| url.starts_with(root))
     }
 
     fn named_browser_view(&self, name: &str) -> Option<(PaneId, Entity<BrowserView>)> {
@@ -1448,6 +1463,53 @@ pub(super) mod tests {
             assert_eq!(layouts(cx), [PaneTree::Leaf(second.clone())]);
             workspace.update(cx, |w, cx| w.reopen_closed(window, cx));
             assert_eq!(layouts(cx), [PaneTree::Leaf(first), PaneTree::Leaf(second)]);
+        });
+    }
+
+    /// The design canvas's URL carries its token: a browser tab showing it
+    /// never writes it to the workspaces file.
+    #[gpui::test]
+    fn browser_tab_does_not_save_the_canvas_token(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let id = w.focused_pane().unwrap();
+                let url = "http://127.0.0.1:59156/TestCanvasSecret/d/demo/";
+                let notice = CanvasNotice::Open {
+                    url: url.into(),
+                    refreshed: false,
+                };
+                w.show_design_canvas(notice, id, window, cx);
+                let panel = w.browser_view(id).unwrap().read(cx).panel().clone();
+                panel.update(cx, |p, cx| p.navigate(url.into(), None, cx));
+                let json = serde_json::to_string(&w.snapshot(cx)).unwrap();
+                assert!(!json.contains("TestCanvasSecret"), "{json}");
+                assert!(json.contains("about:blank"), "{json}");
+            });
+        });
+    }
+
+    /// A card an agent named `tab-N` before browser tab N opened keeps that
+    /// name: card names win, as before browser tabs existed.
+    #[gpui::test]
+    fn a_card_keeps_its_name_when_a_browser_tab_opens(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                w.open_blank_card(window, cx);
+                let card = w.stages[0].panel.clone();
+                let name = format!("tab-{}", w.next_id + 1);
+                card.update(cx, |p, cx| p.set_name(Some(name.clone()), cx));
+                w.open_browser_tab(window, cx);
+                assert_eq!(
+                    w.focused_pane()
+                        .map(crate::features::browser::BrowserView::tab_name),
+                    Some(name.clone())
+                );
+                let found = w.find_stage(&name, cx).unwrap().1;
+                assert_eq!(found.entity_id(), card.entity_id());
+            });
         });
     }
 

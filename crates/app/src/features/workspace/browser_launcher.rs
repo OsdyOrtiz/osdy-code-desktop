@@ -14,7 +14,12 @@ impl Workspace {
                     .anchor(Anchor::TopRight)
                     .trigger(BrowserTrigger { open: false })
                     .on_open_change(|open, window, cx| {
-                        crate::features::browser::popover_open("browser-launcher", *open, window, cx);
+                        crate::features::browser::popover_open(
+                            "browser-launcher",
+                            *open,
+                            window,
+                            cx,
+                        );
                     })
                     .w(rems(340. / 16.))
                     .appearance(false)
@@ -221,7 +226,8 @@ mod tests {
 
     impl Render for TitleButton {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            self.0.update(cx, |workspace, cx| workspace.render_browser_button(cx))
+            self.0
+                .update(cx, |workspace, cx| workspace.render_browser_button(cx))
         }
     }
 
@@ -295,7 +301,9 @@ mod tests {
         assert_eq!(shown[1]["tab"], tab);
         assert_eq!(shown[1]["shown"], true);
 
-        workspace.update_in(cx, |workspace, window, cx| workspace.open_browser_tab(window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_browser_tab(window, cx)
+        });
         assert_eq!(pages(&workspace, cx)[1]["shown"], false);
         click(cx, "browser-launcher-button");
         click(cx, "browser-launcher-tab-0");

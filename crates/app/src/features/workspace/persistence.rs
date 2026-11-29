@@ -73,7 +73,14 @@ impl Workspace {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
             path: pane.path.clone(),
-            browser: self.browser_view(id).map(|view| view.read(cx).snapshot(cx)),
+            browser: self.browser_view(id).map(|view| {
+                let mut saved = view.read(cx).snapshot(cx);
+                // The design canvas's URL carries its token: never on disk.
+                if self.shows_design_canvas(&saved.url, cx) {
+                    saved.url = gentle_core::web::BLANK_PAGE.to_string();
+                }
+                saved
+            }),
             // A canvas or browser keeps its floating agent's conversation.
             session: match &pane.session {
                 Some(session) => session.read(cx).session_file(),

@@ -13,8 +13,8 @@ use gentle_core::canvas::agent::{self, Shot};
 use serde_json::{Value, json};
 
 use super::*;
-pub(super) use crate::features::session::floating_agent::{AGENT_W, FloatingAgent};
 use crate::features::session::SessionView;
+pub(super) use crate::features::session::floating_agent::{AGENT_W, FloatingAgent};
 
 /// The variable naming the canvas an agent works on.
 pub const AGENT_ENV: &str = "GENTLE_CANVAS_FILE";
@@ -233,7 +233,11 @@ impl CanvasView {
         Some(
             agent
                 .card(
-                    ["canvas-agent-card", "canvas-agent-hide", "canvas-agent-close"],
+                    [
+                        "canvas-agent-card",
+                        "canvas-agent-hide",
+                        "canvas-agent-close",
+                    ],
                     crate::shared::i18n::t("sees and draws on this canvas"),
                     cx.listener(|this, _, window, cx| this.toggle_agent(window, cx)),
                     cx.listener(|this, _, window, cx| this.close_agent(window, cx)),

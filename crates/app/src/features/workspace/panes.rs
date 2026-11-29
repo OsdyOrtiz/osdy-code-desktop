@@ -278,16 +278,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let subscription = cx.subscribe_in(session, window, move |this, session, event, window, cx| {
-            // A screen can hold a conversation after End. Its events must
-            // not affect the browser pane's next conversation.
-            if let Some(browser) = this.browser_view(id)
-                && browser.read(cx).agent_session().as_ref() != Some(session)
-            {
-                return;
-            }
-            this.on_session_event(id, session, event, window, cx);
-        });
+        let subscription =
+            cx.subscribe_in(session, window, move |this, session, event, window, cx| {
+                // A screen can hold a conversation after End. Its events must
+                // not affect the browser pane's next conversation.
+                if let Some(browser) = this.browser_view(id)
+                    && browser.read(cx).agent_session().as_ref() != Some(session)
+                {
+                    return;
+                }
+                this.on_session_event(id, session, event, window, cx);
+            });
         if let Some(pane) = self.panes.get_mut(&id) {
             pane._subscriptions.push(subscription);
         }

@@ -153,7 +153,10 @@ impl Workspace {
         // The canvas and browser own their floating agents, so those
         // sessions are not in `pane.session`.
         let floating = focused.filter(|id| {
-            matches!(self.pane_kind(*id), Some(PaneKind::Canvas | PaneKind::Browser))
+            matches!(
+                self.pane_kind(*id),
+                Some(PaneKind::Canvas | PaneKind::Browser)
+            )
         });
         let agent = focused
             .and_then(|id| self.panes.get(&id))
@@ -162,7 +165,10 @@ impl Workspace {
                 let id = floating?;
                 self.canvas_view(id)
                     .and_then(|view| view.read(cx).agent_session())
-                    .or_else(|| self.browser_view(id).and_then(|view| view.read(cx).agent_session()))
+                    .or_else(|| {
+                        self.browser_view(id)
+                            .and_then(|view| view.read(cx).agent_session())
+                    })
             })
             .filter(|session| *session.read(cx).cwd() != root);
         if !agent

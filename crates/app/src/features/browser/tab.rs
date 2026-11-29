@@ -217,26 +217,39 @@ impl Render for BrowserView {
             )
             // A native WebSurface draws above GPUI. Reserve a column in
             // layout rather than letting the card overlap the page.
-            .children(self.agent.as_ref().filter(|agent| agent.shown).map(|agent| {
-                div()
-                    .flex_none()
-                    .h_full()
-                    .w(px(AGENT_W + 24.))
-                    .max_w(relative(0.65))
-                    .p_3()
-                    .child(
-                        agent
-                            .card(
-                                ["browser-agent-card", "browser-agent-hide", "browser-agent-end"],
-                                t("paired with this browser tab"),
-                                cx.listener(|this, _, window, cx| this.toggle_agent(window, cx)),
-                                cx.listener(|this, _, window, cx| this.end_agent(window, cx)),
-                                cx,
+            .children(
+                self.agent
+                    .as_ref()
+                    .filter(|agent| agent.shown)
+                    .map(|agent| {
+                        div()
+                            .flex_none()
+                            .h_full()
+                            .w(px(AGENT_W + 24.))
+                            .max_w(relative(0.65))
+                            .p_3()
+                            .child(
+                                agent
+                                    .card(
+                                        [
+                                            "browser-agent-card",
+                                            "browser-agent-hide",
+                                            "browser-agent-end",
+                                        ],
+                                        t("paired with this browser tab"),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.toggle_agent(window, cx)
+                                        }),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.end_agent(window, cx)
+                                        }),
+                                        cx,
+                                    )
+                                    .debug_selector(|| "browser-tab-chat-card".into())
+                                    .size_full(),
                             )
-                            .debug_selector(|| "browser-tab-chat-card".into())
-                            .size_full(),
-                    )
-            }))
+                    }),
+            )
     }
 }
 
@@ -277,7 +290,9 @@ impl Address {
 
     pub(super) fn agent_button(&self, cx: &App) -> impl IntoElement {
         let owner = self.owner.clone();
-        let shown = owner.upgrade().is_some_and(|view| view.read(cx).agent_shown());
+        let shown = owner
+            .upgrade()
+            .is_some_and(|view| view.read(cx).agent_shown());
         Button::new("browser-tab-agent")
             .ghost()
             .xsmall()
@@ -353,11 +368,17 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(page(cx).size.width, full_width);
         assert!(cx.debug_bounds("browser-tab-chat-card").is_none());
-        assert_eq!(view.read_with(cx, |view, _| view.agent_session()), Some(session.clone()));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.agent_session()),
+            Some(session.clone())
+        );
 
         view.update_in(cx, BrowserView::toggle_agent);
         cx.run_until_parked();
-        assert_eq!(view.read_with(cx, |view, _| view.agent_session()), Some(session));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.agent_session()),
+            Some(session)
+        );
         assert!(cx.debug_bounds("browser-tab-chat-card").is_some());
         view.update_in(cx, BrowserView::end_agent);
         cx.run_until_parked();

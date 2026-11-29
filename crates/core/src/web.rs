@@ -94,6 +94,19 @@ pub fn same_page(a: &str, b: &str) -> bool {
     key(a) == key(b)
 }
 
+/// A URL up to and including its first path segment (`http://host:port/seg/`),
+/// where the design canvas keeps its token. `None` without such a segment.
+pub fn page_root(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host_end = rest.find('/')?;
+    let after = &rest[host_end + 1..];
+    let segment_end = after.find('/')?;
+    if segment_end == 0 {
+        return None;
+    }
+    Some(&url[..scheme.len() + 3 + host_end + 1 + segment_end + 1])
+}
+
 /// What a new, empty browser card shows until it is sent somewhere.
 pub const BLANK_PAGE: &str = "about:blank";
 
@@ -118,7 +131,18 @@ pub fn page_request(tab: &str, url: &str, request: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLANK_PAGE, http_url, loopback_url, page_request, same_page};
+    use super::{BLANK_PAGE, http_url, loopback_url, page_request, page_root, same_page};
+
+    #[test]
+    fn a_page_root_ends_after_the_first_path_segment() {
+        assert_eq!(
+            page_root("http://127.0.0.1:59156/Tok3n/d/demo/"),
+            Some("http://127.0.0.1:59156/Tok3n/")
+        );
+        assert_eq!(page_root("http://localhost:3000/"), None);
+        assert_eq!(page_root("http://localhost:3000"), None);
+        assert_eq!(page_root("about:blank"), None);
+    }
 
     #[test]
     fn a_page_request_names_the_card_and_its_page() {
