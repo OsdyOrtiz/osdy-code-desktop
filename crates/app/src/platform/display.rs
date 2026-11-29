@@ -30,10 +30,10 @@ pub fn windowing() -> Option<gpui_kit::WindowingRequest> {
         .wayland_display
         .as_ref()
         .is_some_and(|display| !display.is_empty());
-    (on_wayland && window() == DisplayServer::X11).then(|| {
-        gpui_kit::WindowingRequest::Windowed(gpui_kit::GraphicalEnvironment {
+    (on_wayland && window() == DisplayServer::X11).then_some(gpui_kit::WindowingRequest::Windowed(
+        gpui_kit::GraphicalEnvironment {
             wayland_display: None,
             ..detected
-        })
-    })
+        },
+    ))
 }
