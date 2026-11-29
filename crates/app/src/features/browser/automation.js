@@ -483,6 +483,46 @@
 		return true;
 	}
 
+	function manualCornerInsets(el, width, height) {
+		const dx = Math.min(width / 4, 1), dy = Math.min(height / 4, 1);
+		const original = [[dx, dy], [dx, dy], [dx, dy], [dx, dy]];
+		const style = getComputedStyle(el);
+		const radii = [];
+		for (const value of [style.borderTopLeftRadius, style.borderTopRightRadius,
+			style.borderBottomLeftRadius, style.borderBottomRightRadius]) {
+			const lengths = value?.trim().split(/\s+/);
+			if (!lengths || lengths.length > 2 || lengths.some(length => !/^\d+(?:\.\d+)?px$/.test(length))) return original;
+			const [rx, ry = rx] = lengths.map(length => Number(length.slice(0, -2)));
+			radii.push([rx, ry]);
+		}
+		const [[tlx, tly], [trx, try_], [blx, bly], [brx, bry]] = radii;
+		// CSS scales all radii by the same factor if they overlap along any edge.
+		const scale = Math.min(1, width / (tlx + trx), width / (blx + brx),
+			height / (tly + bly), height / (try_ + bry));
+		if (!(scale > 0)) return original;
+		const adjusted = radii.map(([rx, ry]) => {
+			rx *= scale;
+			ry *= scale;
+			if (dx >= rx || dy >= ry || (1 - dx / rx) ** 2 + (1 - dy / ry) ** 2 <= 1) return [dx, dy];
+			// Move past the ellipse's diagonal by up to one CSS pixel so
+			// fractional viewport coordinates do not land on its edge.
+			return [Math.min(width / 2, rx * (1 - Math.SQRT1_2) + dx),
+				Math.min(height / 2, ry * (1 - Math.SQRT1_2) + dy)];
+		});
+		if (adjusted.every(([x, y]) => x === dx && y === dy)) return original;
+		for (let node = el; node; node = node.parentElement) {
+			const s = node === el ? style : getComputedStyle(node);
+			if (node.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
+				(s.zoom && s.zoom !== "1" && s.zoom !== "normal") || (s.clip && s.clip !== "auto") ||
+				[s.cornerTopLeftShape, s.cornerTopRightShape, s.cornerBottomLeftShape, s.cornerBottomRightShape]
+					.some(value => value && value !== "round") ||
+				[s.transform, s.translate, s.rotate, s.scale, s.perspective, s.offsetPath, s.clipPath, s.webkitClipPath,
+					s.maskImage, s.webkitMaskImage, s.maskBorderSource, s.webkitMaskBoxImageSource]
+					.some(value => value && value !== "none")) return original;
+		}
+		return adjusted;
+	}
+
 	function manualMeasure(id) {
 		if (manual?.id !== id || manual.url !== location.href) {
 			throw fail("changed", "The page changed during manual capture");
@@ -500,9 +540,9 @@
 			el.getClientRects().length !== 1) {
 			throw fail("unsupported", "The target is clipped");
 		}
-		const dx = Math.min(width / 4, 1), dy = Math.min(height / 4, 1);
-		for (const [x, y] of [[left + dx, top + dy], [right - dx, top + dy],
-			[left + dx, bottom - dy], [right - dx, bottom - dy],
+		const [[tlx, tly], [trx, try_], [blx, bly], [brx, bry]] = manualCornerInsets(el, width, height);
+		for (const [x, y] of [[left + tlx, top + tly], [right - trx, top + try_],
+			[left + blx, bottom - bly], [right - brx, bottom - bry],
 			[(left + right) / 2, (top + bottom) / 2]]) {
 			if (!el.contains(document.elementFromPoint(x, y))) {
 				throw fail("unsupported", "The target is covered or clipped");
