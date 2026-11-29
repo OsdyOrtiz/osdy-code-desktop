@@ -24,6 +24,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Design · {slug}" => "Diseño · {slug}",
         "Take over" => "Tomar el control",
         "Ask the agent to do something on this page" => "Pedirle al agente algo en esta página",
+        "paired with this browser tab" => "vinculado a esta pestaña del navegador",
         "Ask the agent to do something here · Return sends" => {
             "Pide al agente algo en esta página · Return envía"
         }

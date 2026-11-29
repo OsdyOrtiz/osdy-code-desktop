@@ -302,6 +302,27 @@ impl SessionView {
         true
     }
 
+    pub(in crate::features) fn launch_env(
+        &self,
+        genui_mode: gentle_core::genui::mode::Mode,
+        cx: &App,
+    ) -> Vec<(String, String)> {
+        // The UI mode and where agents' pages go are chosen at launch.
+        [crate::features::genui::mode::launch_env(genui_mode)]
+            .into_iter()
+            .chain(gentle_core::web_browsers::design_launch_env(
+                crate::features::browser::external::agent_pages(cx),
+                gentle_core::ides::Os::CURRENT,
+                std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            ))
+            .chain(
+                self.browser_tab
+                    .as_ref()
+                    .map(|name| ("GENTLE_BROWSER_TAB".to_string(), name.clone())),
+            )
+            .collect()
+    }
+
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shutdown_backend();
         self.backend.started = true;
@@ -340,19 +361,8 @@ impl SessionView {
         // one starts in Normal.
         let resume = self.backend.pending_session.take();
         let launched = resume.clone();
-        // Agent UI: the extension loads in the app's mode (a change made
-        // while it starts is sent once it is ready).
         let genui_mode = crate::features::genui::mode::mode(cx);
-        // Where agents' pages go, as chosen now: a change applies to the tabs
-        // started (or restarted) after it.
-        let env: Vec<(String, String)> = [crate::features::genui::mode::launch_env(genui_mode)]
-            .into_iter()
-            .chain(gentle_core::web_browsers::design_launch_env(
-                crate::features::browser::external::agent_pages(cx),
-                gentle_core::ides::Os::CURRENT,
-                std::env::var_os("WAYLAND_DISPLAY").as_deref(),
-            ))
-            .collect();
+        let env = self.launch_env(genui_mode, cx);
         let canvas = self.canvas.clone();
         // The backend chosen when the tab first started: a restart resumes
         // its conversation there, wherever new tabs go now.

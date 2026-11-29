@@ -555,6 +555,8 @@ The page stays live while you resize, and the card lifts while you drag it. The 
 
 ### Web apps — Dev servers in the in-app browser
 
+Use the **Browser** globe button beside Music and Devices in the title bar to open a **New browser tab** or **New browser card**. The same menu lists browser tabs in the current workspace and open browser cards, including hidden cards. Select a page to bring it into view.
+
 **New browser tab** (⌘⌥⇧B, Ctrl+Alt+Shift+B off macOS; also in the command palette, app menu and workspace badge menu) opens `about:blank` in the workspace. Enter an HTTP(S) address to browse. The tab remembers its URL and profile; it stays whole when you split other tabs or open file previews.
 
 The in-app browser is not only for Gentle Design. `gentle-open <url>` is a shim installed at startup on the PATH the agents receive, so the model can open any http(s) page from its shell tool; the app forwards it to the running window through the single-instance server and keeps it in the instance tray.

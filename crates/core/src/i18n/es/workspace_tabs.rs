@@ -59,6 +59,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "New canvas tab" => "Nueva pestaña de lienzo",
         "New browser card" => "Nueva tarjeta de navegador",
         "New browser tab" => "Nueva pestaña de navegador",
+        "Browser tabs" => "Pestañas del navegador",
+        "Browser cards" => "Tarjetas del navegador",
         "An empty page in this workspace" => "Una página vacía en este espacio de trabajo",
         "An empty page in this workspace ({shortcut})" => {
             "Una página vacía en este espacio de trabajo ({shortcut})"

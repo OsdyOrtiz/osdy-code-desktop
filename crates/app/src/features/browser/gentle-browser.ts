@@ -35,6 +35,7 @@ function run(op: Json, signal?: AbortSignal): Promise<Json> {
 }
 
 export default function gentleBrowser(pi: ExtensionAPI) {
+	const pairedTab = process.env.GENTLE_BROWSER_TAB;
 	pi.registerTool({
 		name: "browser",
 		label: "Browser",
@@ -47,7 +48,8 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			"goto {tab, url}; back / forward / reload / state {tab}; eval {tab, js} (an expression, or statements with return; awaited); " +
 			"screenshot {tab} shows you the page; pick {tab} waits for the user to click an element; release {tab} hands it back; close {tab}. " +
 			"Targets: a ref (e12), text/<text>, aria/[role/]<name>, xpath/<path>, or CSS. Take a snapshot after the page changes; refs go stale. " +
-			"A link or form that loads a new page answers with that page (navigated: true); a single-page app may change a moment after the answer, so wait for what you expect before reading it.",
+			"A link or form that loads a new page answers with that page (navigated: true); a single-page app may change a moment after the answer, so wait for what you expect before reading it." +
+			(pairedTab ? ` This conversation is paired with browser tab ${pairedTab}; omit tab to act on this page.` : ""),
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),
 			tab: Type.Optional(Type.String({ description: "The page identifier from tabs: a card name or number, or tab-<pane id>" })),
@@ -65,11 +67,14 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			nodes: Type.Optional(Type.Number({ description: "snapshot: most elements to list" })),
 		}),
 		async execute(_id, p, signal) {
+			const tab = p.tab ?? (pairedTab || undefined);
 			const op: Json = ACTIONS.includes(p.op)
-				? { op: "act", action: p.op, tab: p.tab, target: p.target, text: p.text, dy: p.dy }
+				? { op: "act", action: p.op, tab, target: p.target, text: p.text, dy: p.dy }
 				: p.op === "open"
 					? { op: "open", url: p.url, name: p.name, profile: p.profile, show: !p.hidden }
-					: { ...p, op: p.op };
+					: p.op === "tabs"
+						? { ...p, op: p.op }
+						: { ...p, op: p.op, tab };
 			delete op.hidden;
 			const answer = await run(op, signal);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
@@ -79,7 +84,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 				await fs.rm(ok.path, { force: true });
 				return {
 					content: [
-						{ type: "text", text: `Screenshot of ${p.tab} (${ok.width}×${ok.height})` },
+						{ type: "text", text: `Screenshot of ${tab} (${ok.width}×${ok.height})` },
 						{ type: "image", data, mimeType: "image/png" },
 					],
 					details: undefined,

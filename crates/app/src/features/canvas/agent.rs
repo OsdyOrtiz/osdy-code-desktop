@@ -13,10 +13,8 @@ use gentle_core::canvas::agent::{self, Shot};
 use serde_json::{Value, json};
 
 use super::*;
+pub(super) use crate::features::session::floating_agent::{AGENT_W, FloatingAgent};
 use crate::features::session::SessionView;
-use crate::shared::ui;
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 
 /// The variable naming the canvas an agent works on.
 pub const AGENT_ENV: &str = "GENTLE_CANVAS_FILE";
@@ -25,15 +23,6 @@ const SOURCE: &str = include_str!("gentle-canvas.ts");
 const POLL: Duration = Duration::from_millis(200);
 /// The view assumed for a canvas never drawn yet (its tab not shown).
 const UNSEEN_VIEW: (f32, f32) = (1200., 800.);
-/// The floating agent card's width, px.
-pub(super) const AGENT_W: f32 = 420.;
-
-/// The conversation floating over the canvas.
-pub(super) struct FloatingAgent {
-    pub session: Entity<SessionView>,
-    /// Hidden keeps it running; the button shows it again.
-    pub shown: bool,
-}
 
 /// Writes the extension to the app's data folder; its path, or `None` when
 /// it can't be written.
@@ -199,8 +188,7 @@ impl CanvasView {
             }
             Some(agent) => {
                 agent.shown = true;
-                let composer = agent.session.read(cx).composer();
-                composer.update(cx, |c, cx| c.focus(window, cx));
+                agent.focus(window, cx);
             }
             None => {
                 let (cwd, canvas) = (self.cwd.clone(), self.path.clone());
@@ -214,13 +202,13 @@ impl CanvasView {
                     session.ensure_started(window, cx);
                     session
                 });
-                let composer = session.read(cx).composer();
-                composer.update(cx, |c, cx| c.focus(window, cx));
-                cx.emit(CanvasEvent::AgentStarted(session.clone()));
-                self.agent = Some(FloatingAgent {
+                let agent = FloatingAgent {
                     session,
                     shown: true,
-                });
+                };
+                agent.focus(window, cx);
+                cx.emit(CanvasEvent::AgentStarted(agent.session.clone()));
+                self.agent = Some(agent);
             }
         }
         cx.notify();
@@ -242,96 +230,20 @@ impl CanvasView {
     /// The agent's card, floating at the right of the page.
     pub(super) fn agent_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let agent = self.agent.as_ref().filter(|a| a.shown)?;
-        let button = |id: &'static str, icon: IconName, tip: &'static str| {
-            div()
-                .id(id)
-                .size(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .text_color(ui::muted())
-                .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
-                })
-                .child(Icon::new(icon).small())
-        };
         Some(
-            v_flex()
-                .id("canvas-agent-card")
+            agent
+                .card(
+                    ["canvas-agent-card", "canvas-agent-hide", "canvas-agent-close"],
+                    crate::shared::i18n::t("sees and draws on this canvas"),
+                    cx.listener(|this, _, window, cx| this.toggle_agent(window, cx)),
+                    cx.listener(|this, _, window, cx| this.close_agent(window, cx)),
+                    cx,
+                )
                 .absolute()
                 .top_3()
                 .right_3()
                 .bottom(px(84.))
                 .w(px(AGENT_W))
-                // Pointer and wheel stay in the card, off the page under it.
-                .occlude()
-                .overflow_hidden()
-                .rounded(px(14.))
-                .bg(ui::popover_bg())
-                .border_1()
-                .border_color(ui::border_strong().opacity(0.6))
-                .shadow(vec![BoxShadow {
-                    color: ui::backdrop().opacity(0.3),
-                    offset: point(px(0.), px(8.)),
-                    blur_radius: px(24.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .child(Icon::new(IconName::Bot).small().text_color(ui::petal()))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(ui::fg())
-                                .child(crate::shared::i18n::t("Agent")),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(ui::muted())
-                                .child(crate::shared::i18n::t("sees and draws on this canvas")),
-                        )
-                        .child(
-                            button(
-                                "canvas-agent-hide",
-                                IconName::Minus,
-                                crate::shared::i18n::t("Hide (keeps working)"),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_agent(window, cx)),
-                            ),
-                        )
-                        .child(
-                            button(
-                                "canvas-agent-close",
-                                IconName::X,
-                                crate::shared::i18n::t("End this agent"),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.close_agent(window, cx)),
-                            ),
-                        ),
-                )
-                // Its live indicators, over it (see `SessionView::live_layer`).
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .child(agent.session.clone())
-                        .child(agent.session.read(cx).live_layer()),
-                )
                 .into_any_element(),
         )
     }

@@ -6,14 +6,24 @@ use gentle_core::web::BLANK_PAGE;
 use gentle_core::web_browsers::is_web_url;
 
 use super::*;
+use crate::features::session::SessionView;
+use crate::features::session::floating_agent::{AGENT_W, FloatingAgent};
 use crate::features::workspaces::SavedBrowser;
 use crate::shared::pane::PaneId;
 
-pub struct BrowserTabChanged;
+pub enum BrowserTabChanged {
+    Page,
+    AgentStarted(Entity<SessionView>),
+    AgentEnded,
+}
 
 pub struct BrowserView {
     panel: Entity<BrowserPanel>,
     shown: bool,
+    pane_id: Option<PaneId>,
+    cwd: PathBuf,
+    agent: Option<FloatingAgent>,
+    agent_resume: Option<PathBuf>,
     _observe: Subscription,
 }
 
@@ -21,10 +31,11 @@ impl EventEmitter<BrowserTabChanged> for BrowserView {}
 
 impl BrowserView {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let owner = cx.weak_entity();
         let panel = cx.new(|cx| {
             let mut panel = BrowserPanel::new(BLANK_PAGE.into(), None, cx);
             panel.set_repository(Some(root.display().to_string()));
-            panel.tab_address = Some(Address::new(window, cx));
+            panel.tab_address = Some(Address::new(owner, window, cx));
             panel.surface.update(cx, |surface, cx| {
                 surface.follow_navigation(cx);
                 surface.hide(cx);
@@ -40,12 +51,16 @@ impl BrowserView {
             let current = Self::snapshot_panel(panel.read(cx), cx);
             if current != last {
                 last = current;
-                cx.emit(BrowserTabChanged);
+                cx.emit(BrowserTabChanged::Page);
             }
         });
         Self {
             panel,
             shown: false,
+            pane_id: None,
+            cwd: root,
+            agent: None,
+            agent_resume: None,
             _observe: observe,
         }
     }
@@ -56,6 +71,90 @@ impl BrowserView {
 
     pub fn tab_name(id: PaneId) -> String {
         format!("tab-{id}")
+    }
+
+    pub fn bind_pane(&mut self, id: PaneId, cwd: PathBuf) {
+        self.pane_id = Some(id);
+        self.cwd = cwd;
+    }
+
+    pub fn set_cwd(&mut self, cwd: PathBuf) {
+        if self.cwd != cwd {
+            self.cwd = cwd;
+            self.agent_resume = None;
+        }
+    }
+
+    pub fn agent_session(&self) -> Option<Entity<SessionView>> {
+        self.agent.as_ref().map(|agent| agent.session.clone())
+    }
+
+    pub fn resume_agent(&mut self, path: PathBuf) {
+        self.agent_resume = Some(path);
+    }
+
+    fn agent_shown(&self) -> bool {
+        self.agent.as_ref().is_some_and(|agent| agent.shown)
+    }
+
+    fn prepare_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<SessionView>> {
+        let name = Self::tab_name(self.pane_id?);
+        let resume = self.agent_resume.take();
+        let cwd = self.cwd.clone();
+        Some(cx.new(|cx| {
+            let mut session = SessionView::new(cwd, None, window, cx, false);
+            session.set_browser_tab(name);
+            if let Some(path) = resume {
+                session.resume_when_ready(path, cx);
+            }
+            session
+        }))
+    }
+
+    fn toggle_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &mut self.agent {
+            Some(agent) if agent.shown => {
+                agent.shown = false;
+                window.focus(&self.focus_handle(cx), cx);
+            }
+            Some(agent) => {
+                agent.shown = true;
+                agent.focus(window, cx);
+            }
+            None => {
+                let Some(session) = self.prepare_agent(window, cx) else {
+                    return;
+                };
+                let agent = FloatingAgent {
+                    session: session.clone(),
+                    shown: true,
+                };
+                session.update(cx, |session, cx| session.ensure_started(window, cx));
+                agent.focus(window, cx);
+                self.agent = Some(agent);
+                cx.emit(BrowserTabChanged::AgentStarted(session));
+            }
+        }
+        self.refresh_agent_ui(cx);
+    }
+
+    fn end_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(agent) = self.agent.take() {
+            agent.session.read(cx).shutdown_backend();
+            cx.emit(BrowserTabChanged::AgentEnded);
+        }
+        window.focus(&self.focus_handle(cx), cx);
+        self.refresh_agent_ui(cx);
+    }
+
+    fn refresh_agent_ui(&self, cx: &mut Context<Self>) {
+        // The page's header also shows whether the chat is open.
+        self.panel.update(cx, |_, cx| cx.notify());
+        cx.notify();
     }
 
     pub fn panel(&self) -> &Entity<BrowserPanel> {
@@ -104,8 +203,40 @@ impl Focusable for BrowserView {
 }
 
 impl Render for BrowserView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.panel.clone()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .size_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .debug_selector(|| "browser-tab-page-column".into())
+                    .overflow_hidden()
+                    .child(self.panel.clone()),
+            )
+            // A native WebSurface draws above GPUI. Reserve a column in
+            // layout rather than letting the card overlap the page.
+            .children(self.agent.as_ref().filter(|agent| agent.shown).map(|agent| {
+                div()
+                    .flex_none()
+                    .h_full()
+                    .w(px(AGENT_W + 24.))
+                    .max_w(relative(0.65))
+                    .p_3()
+                    .child(
+                        agent
+                            .card(
+                                ["browser-agent-card", "browser-agent-hide", "browser-agent-end"],
+                                t("paired with this browser tab"),
+                                cx.listener(|this, _, window, cx| this.toggle_agent(window, cx)),
+                                cx.listener(|this, _, window, cx| this.end_agent(window, cx)),
+                                cx,
+                            )
+                            .debug_selector(|| "browser-tab-chat-card".into())
+                            .size_full(),
+                    )
+            }))
     }
 }
 
@@ -114,13 +245,18 @@ pub(super) fn allowed_address(url: &str) -> bool {
 }
 
 pub(super) struct Address {
+    owner: WeakEntity<BrowserView>,
     input: Entity<InputState>,
     displayed: String,
     _enter: Subscription,
 }
 
 impl Address {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<BrowserPanel>) -> Self {
+    pub(super) fn new(
+        owner: WeakEntity<BrowserView>,
+        window: &mut Window,
+        cx: &mut Context<BrowserPanel>,
+    ) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
         let enter = cx.subscribe_in(&input, window, |panel, input, event, _, cx| {
             if let InputEvent::PressEnter { .. } = event {
@@ -132,10 +268,25 @@ impl Address {
             }
         });
         Self {
+            owner,
             input,
             displayed: String::new(),
             _enter: enter,
         }
+    }
+
+    pub(super) fn agent_button(&self, cx: &App) -> impl IntoElement {
+        let owner = self.owner.clone();
+        let shown = owner.upgrade().is_some_and(|view| view.read(cx).agent_shown());
+        Button::new("browser-tab-agent")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Bot).when(shown, |icon| icon.text_color(ui::accent())))
+            .label(t("Agent"))
+            .tooltip(t("Ask the agent to do something on this page"))
+            .on_click(move |_, window, cx| {
+                let _ = owner.update(cx, |view, cx| view.toggle_agent(window, cx));
+            })
     }
 
     pub(super) fn element(&self) -> AnyElement {
@@ -152,5 +303,65 @@ impl Address {
             self.input
                 .update(cx, |input, cx| input.set_value(url, window, cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    use super::{BrowserView, FloatingAgent};
+
+    #[gpui::test]
+    fn paired_chat_keeps_the_native_page_column_clear(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cwd = std::env::temp_dir();
+        let (view, cx) = cx.add_window_view(|window, cx| BrowserView::new(cwd.clone(), window, cx));
+        cx.run_until_parked();
+        let page = |cx: &mut VisualTestContext| cx.debug_bounds("browser-tab-page-column").unwrap();
+        let full_width = page(cx).size.width;
+        let session = view.update_in(cx, |view, window, cx| {
+            // A restored pane binds to its new ID before preparing its chat.
+            view.bind_pane(4, cwd.clone());
+            view.bind_pane(9, cwd.clone());
+            let session = view.prepare_agent(window, cx).unwrap();
+            assert_eq!(session.read(cx).cwd(), &cwd);
+            let mode = crate::features::genui::mode::mode(cx);
+            let env = session.read(cx).launch_env(mode, cx);
+            assert_eq!(
+                env.iter()
+                    .filter(|(key, _)| key == "GENTLE_BROWSER_TAB")
+                    .map(|(_, value)| value.as_str())
+                    .collect::<Vec<_>>(),
+                ["tab-9"]
+            );
+            // Draw a real SessionView without launching a real backend.
+            session.update(cx, |session, _| session.suppress_backend_start());
+            view.agent = Some(FloatingAgent {
+                session: session.clone(),
+                shown: false,
+            });
+            view.toggle_agent(window, cx);
+            session
+        });
+        cx.run_until_parked();
+        let card = cx.debug_bounds("browser-tab-chat-card").unwrap();
+        assert!(page(cx).right() <= card.origin.x);
+        assert!(page(cx).size.width < full_width);
+
+        view.update_in(cx, BrowserView::toggle_agent);
+        cx.run_until_parked();
+        assert_eq!(page(cx).size.width, full_width);
+        assert!(cx.debug_bounds("browser-tab-chat-card").is_none());
+        assert_eq!(view.read_with(cx, |view, _| view.agent_session()), Some(session.clone()));
+
+        view.update_in(cx, BrowserView::toggle_agent);
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.agent_session()), Some(session));
+        assert!(cx.debug_bounds("browser-tab-chat-card").is_some());
+        view.update_in(cx, BrowserView::end_agent);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.agent_session()).is_none());
+        assert_eq!(page(cx).size.width, full_width);
     }
 }

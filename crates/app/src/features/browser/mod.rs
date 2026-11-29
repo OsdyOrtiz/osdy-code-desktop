@@ -943,6 +943,7 @@ impl BrowserPanel {
                     .flex_none()
                     .gap_0p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(self.tab_address.as_ref().map(|address| address.agent_button(cx)))
                     .when(card, |row| {
                         row.child(
                             Button::new("browser-ask")

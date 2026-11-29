@@ -378,6 +378,7 @@ impl Render for Workspace {
                                     )
                                     .children(crate::features::music::title_button(&self.music, cx))
                                     .children(self.render_devices_button(cx))
+                                    .child(self.render_browser_button(cx))
                                     .children(self.render_tray(cx))
                                     .child({
                                         let weak = cx.entity().downgrade();

@@ -13,7 +13,7 @@ impl Workspace {
         Self::allows_tiling(leaves.filter_map(|id| self.pane_kind(id)).chain(incoming))
     }
 
-    fn pane_kind(&self, id: PaneId) -> Option<PaneKind> {
+    pub(super) fn pane_kind(&self, id: PaneId) -> Option<PaneKind> {
         self.panes.get(&id).map(|pane| pane.item.kind)
     }
 
@@ -271,8 +271,30 @@ impl Workspace {
         id
     }
 
+    fn subscribe_floating_agent(
+        &mut self,
+        id: PaneId,
+        session: &Entity<SessionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subscription = cx.subscribe_in(session, window, move |this, session, event, window, cx| {
+            // A screen can hold a conversation after End. Its events must
+            // not affect the browser pane's next conversation.
+            if let Some(browser) = this.browser_view(id)
+                && browser.read(cx).agent_session().as_ref() != Some(session)
+            {
+                return;
+            }
+            this.on_session_event(id, session, event, window, cx);
+        });
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane._subscriptions.push(subscription);
+        }
+    }
+
     /// What an agent asks of the window: pane `id` shows it (its own pane, or
-    /// the canvas it floats in).
+    /// the canvas or browser it floats in).
     pub(super) fn on_session_event(
         &mut self,
         id: PaneId,
@@ -533,29 +555,31 @@ impl Workspace {
                 &canvas,
                 window,
                 move |this, _, event: &CanvasEvent, window, cx| match event {
-                    // Its agent's asks go where an agent pane's do, shown
-                    // as this canvas pane.
                     CanvasEvent::AgentStarted(session) => {
-                        let subscription = cx.subscribe_in(
-                            session,
-                            window,
-                            move |this, session, event: &SessionEvent, window, cx| {
-                                this.on_session_event(id, session, event, window, cx)
-                            },
-                        );
-                        if let Some(pane) = this.panes.get_mut(&id) {
-                            pane._subscriptions.push(subscription);
-                        }
+                        this.subscribe_floating_agent(id, session, window, cx);
                     }
                 },
             ));
         }
         if let Ok(browser) = pane.item.view.clone().downcast::<BrowserView>() {
-            pane._subscriptions.push(cx.subscribe(
+            browser.update(cx, |view, _| view.bind_pane(id, pane.cwd.clone()));
+            pane._subscriptions.push(cx.subscribe_in(
                 &browser,
-                |this, _, _: &BrowserTabChanged, cx| {
-                    this.refresh_titles(cx);
-                    this.schedule_save(cx);
+                window,
+                move |this, _, event: &BrowserTabChanged, window, cx| match event {
+                    BrowserTabChanged::Page => {
+                        this.refresh_titles(cx);
+                        this.schedule_save(cx);
+                    }
+                    BrowserTabChanged::AgentStarted(session) => {
+                        this.subscribe_floating_agent(id, session, window, cx);
+                    }
+                    BrowserTabChanged::AgentEnded => {
+                        if let Some(pane) = this.panes.get_mut(&id) {
+                            pane.session_file = None;
+                        }
+                        this.schedule_save(cx);
+                    }
                 },
             ));
         }
@@ -656,10 +680,19 @@ impl Workspace {
             PaneKind::Browser => {
                 PaneFactories::get(cx).browser.as_ref()?;
                 let id = self.new_factory_pane_at(PaneKind::Browser, cwd, &root, window, cx)?;
-                if let Some(saved) = &saved.browser
-                    && let Some(browser) = self.browser_view(id)
-                {
-                    browser.update(cx, |view, cx| view.restore(saved, cx));
+                let resume = saved.session.clone().filter(|p| p.exists());
+                if let Some(pane) = self.panes.get_mut(&id) {
+                    pane.session_file = resume.clone();
+                }
+                if let Some(browser) = self.browser_view(id) {
+                    browser.update(cx, |view, cx| {
+                        if let Some(saved) = &saved.browser {
+                            view.restore(saved, cx);
+                        }
+                        if let Some(resume) = resume {
+                            view.resume_agent(resume);
+                        }
+                    });
                 }
                 Some(id)
             }

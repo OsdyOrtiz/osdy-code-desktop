@@ -21,6 +21,7 @@ mod attachments;
 mod builtins;
 mod events;
 pub mod input_style;
+pub(super) mod floating_agent;
 mod lifecycle;
 mod reads;
 mod rpc;
@@ -147,6 +148,8 @@ pub struct SessionView {
     /// The canvas this agent was opened beside to read and draw on (the
     /// canvas extension's tools act on it).
     canvas: Option<PathBuf>,
+    /// The browser page this agent was opened beside.
+    browser_tab: Option<String>,
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
     runs_on: Option<gentle_core::backend::Backend>,
@@ -405,6 +408,7 @@ impl SessionView {
             genui: Default::default(),
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
+            browser_tab: None,
             runs_on: None,
             web_shown: false,
             composer,
@@ -510,6 +514,11 @@ impl SessionView {
     /// Pairs this agent with a canvas; set before its backend starts.
     pub fn set_canvas(&mut self, path: PathBuf) {
         self.canvas = Some(path);
+    }
+
+    /// Pairs this agent with a browser tab; set before its backend starts.
+    pub fn set_browser_tab(&mut self, name: String) {
+        self.browser_tab = Some(name);
     }
 
     pub fn is_running(&self) -> bool {

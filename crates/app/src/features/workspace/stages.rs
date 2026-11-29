@@ -16,6 +16,11 @@ use gentle_core::web::same_page;
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::{ActiveTheme as _, Selectable};
 
+// The title bar's Browser button: a child of this module so it reuses the
+// private stage operations (showing a card, its summary).
+#[path = "browser_launcher.rs"]
+mod browser_launcher;
+
 /// One web page, shown (floating, or docked in the window's right column) or
 /// kept in the tray.
 pub(super) struct Stage {
@@ -1443,6 +1448,46 @@ pub(super) mod tests {
             assert_eq!(layouts(cx), [PaneTree::Leaf(second.clone())]);
             workspace.update(cx, |w, cx| w.reopen_closed(window, cx));
             assert_eq!(layouts(cx), [PaneTree::Leaf(first), PaneTree::Leaf(second)]);
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_keeps_its_agent_session_on_restore(cx: &mut TestAppContext) {
+        use crate::features::workspace::{PaneTree, SavedPane, SavedTab, Tab, TabState};
+        use serde_json::json;
+
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            // Only the existence of the session path matters here; this test
+            // never opens the chat or reads the path as a session file.
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            let pane: SavedPane = serde_json::from_value(json!({
+                "kind": "browser",
+                "cwd": std::env::temp_dir(),
+                "browser": {"url": "about:blank", "profile": "agent"},
+                "session": path,
+            }))
+            .unwrap();
+            workspace.update(cx, |w, cx| {
+                let id = w.alloc_id();
+                w.space_mut().tabs.push(Tab {
+                    id,
+                    pinned: false,
+                    state: TabState::Unbuilt(SavedTab {
+                        layout: PaneTree::Leaf(pane.clone()),
+                        focused: 0,
+                        pinned: false,
+                    }),
+                });
+                w.activate(0, window, cx);
+            });
+            let snapshot = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            assert_eq!(snapshot(cx)[0].layout, PaneTree::Leaf(pane.clone()));
+            let before = workspace.read(cx).focused_pane().unwrap();
+            workspace.update(cx, |w, cx| w.close_tab(0, window, cx));
+            workspace.update(cx, |w, cx| w.reopen_closed(window, cx));
+            assert_ne!(workspace.read(cx).focused_pane(), Some(before));
+            assert_eq!(snapshot(cx)[0].layout, PaneTree::Leaf(pane));
         });
     }
 

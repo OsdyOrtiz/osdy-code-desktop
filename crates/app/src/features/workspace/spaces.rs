@@ -150,22 +150,26 @@ impl Workspace {
     /// `root`, after a confirmation when the agent would lose a conversation.
     fn move_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.focused_pane();
-        // A canvas's agent floats in it instead of being the pane's.
-        let canvas = focused.and_then(|id| self.canvas_view(id).map(|view| (id, view)));
+        // The canvas and browser own their floating agents, so those
+        // sessions are not in `pane.session`.
+        let floating = focused.filter(|id| {
+            matches!(self.pane_kind(*id), Some(PaneKind::Canvas | PaneKind::Browser))
+        });
         let agent = focused
             .and_then(|id| self.panes.get(&id))
             .and_then(|pane| pane.session.clone())
             .or_else(|| {
-                canvas
-                    .as_ref()
-                    .and_then(|(_, view)| view.read(cx).agent_session())
+                let id = floating?;
+                self.canvas_view(id)
+                    .and_then(|view| view.read(cx).agent_session())
+                    .or_else(|| self.browser_view(id).and_then(|view| view.read(cx).agent_session()))
             })
             .filter(|session| *session.read(cx).cwd() != root);
         if !agent
             .as_ref()
             .is_some_and(|agent| agent.read(cx).has_conversation())
         {
-            self.commit_root(root, agent, canvas, window, cx);
+            self.commit_root(root, agent, floating, window, cx);
             return;
         }
         let folder = ui::split_path(&root).1;
@@ -176,8 +180,7 @@ impl Workspace {
         );
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, agent, canvas, root) =
-                (this.clone(), agent.clone(), canvas.clone(), root.clone());
+            let (this, agent, root) = (this.clone(), agent.clone(), root.clone());
             alert
                 .title(title.clone())
                 .description(description)
@@ -185,28 +188,35 @@ impl Workspace {
                 .cancel_text(crate::shared::i18n::t("Cancel"))
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
-                    let (agent, canvas, root) = (agent.clone(), canvas.clone(), root.clone());
+                    let (agent, root) = (agent.clone(), root.clone());
                     let _ = this.update(cx, |this, cx| {
-                        this.commit_root(root, agent, canvas, window, cx)
+                        this.commit_root(root, agent, floating, window, cx)
                     });
                     true
                 })
         });
     }
 
-    /// Move the sidebar, the focused `canvas` pane (where its agent starts)
-    /// and `agent` to `root`.
+    /// Move the sidebar, the focused pane with a floating chat, and the
+    /// running agent to `root`.
     fn commit_root(
         &mut self,
         root: PathBuf,
         agent: Option<Entity<SessionView>>,
-        canvas: Option<(PaneId, Entity<CanvasView>)>,
+        floating: Option<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((id, view)) = canvas {
-            view.update(cx, |view, _| view.set_cwd(root.clone()));
+        if let Some(id) = floating {
+            if let Some(view) = self.canvas_view(id) {
+                view.update(cx, |view, _| view.set_cwd(root.clone()));
+            } else if let Some(view) = self.browser_view(id) {
+                view.update(cx, |view, _| view.set_cwd(root.clone()));
+            }
             if let Some(pane) = self.panes.get_mut(&id) {
+                if pane.item.kind == PaneKind::Browser && pane.cwd != root {
+                    pane.session_file = None;
+                }
                 pane.cwd = root.clone();
             }
             // Saved even when the sidebar already shows `root`.
