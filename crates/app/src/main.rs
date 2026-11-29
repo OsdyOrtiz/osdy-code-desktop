@@ -47,17 +47,21 @@ fn main() {
     };
     // `gentle-open` run by an agent shows the page in the app that started
     // the agent, whatever data folder the agent's environment implies.
+    let forwarded = || {
+        if shared::diagnostics::requested_at_launch() {
+            eprintln!(
+                "gentle-shell-gpui: already running, so this launch records nothing; \
+                 quit the app and launch it again to record diagnostics"
+            );
+        }
+    };
     if url.is_some() && instance::send(&request) {
+        forwarded();
         return;
     }
     let requests = match instance::claim(&request) {
         instance::Role::Forwarded => {
-            if shared::diagnostics::requested_at_launch() {
-                eprintln!(
-                    "gentle-shell-gpui: already running, so this launch records nothing; \
-                     quit the app and launch it again to record diagnostics"
-                );
-            }
+            forwarded();
             return;
         }
         instance::Role::Primary(requests) => requests,
