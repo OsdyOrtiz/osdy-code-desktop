@@ -71,7 +71,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Fork of" => "Derivado de",
         "Author" => "Autor",
         "Head of Development and Innovation · Full-Stack Developer · AI Software Engineer" => {
-            "Jefe de Desarrollo e Innovación · Full-Stack Developer · AI Software Engineer"
+            "Full-Stack Developer · AI Software Engineer"
         }
         "Website" => "Sitio web",
         "Repository" => "Repositorio",
