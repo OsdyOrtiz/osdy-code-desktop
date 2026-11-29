@@ -1,10 +1,10 @@
-//! Tab placement and sidebar visibility controls for Configuration →
+//! Tab placement, sidebar visibility and live layout preview for Configuration →
 //! Appearance → Panels & tabs. State belongs to the workspace's existing
 //! saved layout; the view forwards changes through `SettingsEvent`.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -18,10 +18,12 @@ impl SettingsView {
     pub(super) fn interface_section(&self, cx: &mut Context<Self>) -> Div {
         let vertical = self.tab_layout == TabLayout::Vertical;
         section(IconName::PanelLeft, t("Panels & tabs"))
+            .debug_selector(|| "settings-panels-and-tabs".into())
             .child(control(
                 t("Tabs"),
                 false,
                 h_flex()
+                    .debug_selector(|| "settings-tab-placement-options".into())
                     .gap_1()
                     .child(
                         Button::new("settings-horizontal-tabs")
@@ -57,7 +59,8 @@ impl SettingsView {
                         cx.listener(move |this, index: &usize, _, cx| {
                             this.select_sidebar_compact(*index == 1, cx)
                         }),
-                    ),
+                    )
+                    .debug_selector(|| "settings-navigator-style-options".into()),
                 ))
             })
             .child(control(
@@ -70,10 +73,16 @@ impl SettingsView {
                     cx.listener(move |this, index: &usize, _, cx| {
                         this.select_files_sidebar(*index == 0, cx)
                     }),
-                ),
+                )
+                .debug_selector(|| "settings-files-options".into()),
             ))
             .child(div().pt_2().text_xs().text_color(ui::faint()).child(t(
                 "Tabs are always visible at the top or on the left. Files always opens on the right.",
+            )))
+            .child(div().pt_2().child(layout_preview(
+                self.tab_layout,
+                self.sidebar_compact,
+                self.files_sidebar,
             )))
     }
 
@@ -103,4 +112,187 @@ impl SettingsView {
         cx.emit(SettingsEvent::FilesSidebarShown(shown));
         cx.notify();
     }
+}
+
+fn preview_line(width: f32) -> Div {
+    div()
+        .w(relative(width))
+        .h(rems(3. / 16.))
+        .rounded_full()
+        .bg(ui::muted().opacity(0.35))
+}
+
+fn preview_icon(icon: IconName) -> Icon {
+    Icon::new(icon).xsmall().text_color(ui::muted())
+}
+
+/// A schematic of the current panel settings, with no input of its own.
+fn layout_preview(tabs: TabLayout, compact: bool, files: bool) -> Div {
+    let horizontal = tabs == TabLayout::Horizontal;
+    v_flex()
+        .debug_selector(|| "settings-layout-preview".into())
+        .w_full()
+        .h(rems(152. / 16.))
+        .min_w_0()
+        .rounded_lg()
+        .bg(ui::well())
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .h(rems(23. / 16.))
+                .flex_none()
+                .px_2()
+                .gap_2()
+                .bg(ui::surface())
+                .child(
+                    h_flex()
+                        .w(rems(44. / 16.))
+                        .gap_1()
+                        .child(preview_icon(IconName::Folder))
+                        .child(preview_line(0.5)),
+                )
+                .when(horizontal, |title| {
+                    title.child(
+                        h_flex()
+                            .debug_selector(|| "layout-preview-horizontal".into())
+                            .gap_1()
+                            .children([ui::raised(), ui::panel()].map(|color| {
+                                div()
+                                    .w(rems(28. / 16.))
+                                    .h(rems(12. / 16.))
+                                    .rounded_sm()
+                                    .bg(color)
+                            }))
+                            .child(preview_icon(IconName::Plus)),
+                    )
+                }),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .gap_1()
+                .p_1()
+                .when(!horizontal, |body| body.child(preview_navigator(compact)))
+                .child(preview_chat())
+                .when(files, |body| body.child(preview_files())),
+        )
+}
+
+fn preview_navigator(compact: bool) -> Div {
+    v_flex()
+        .debug_selector(move || {
+            if compact {
+                "layout-preview-compact".into()
+            } else {
+                "layout-preview-expanded".into()
+            }
+        })
+        .flex_none()
+        .min_w_0()
+        .gap_1()
+        .p_1()
+        .rounded_md()
+        .bg(ui::surface())
+        .overflow_hidden()
+        .when(compact, |nav| nav.w(rems(28. / 16.)).items_center())
+        .when(!compact, |nav| nav.w(relative(0.24)))
+        .children(
+            [
+                IconName::Folder,
+                IconName::Bot,
+                IconName::Bot,
+                IconName::Bot,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, icon)| {
+                h_flex()
+                    .gap_1()
+                    .px_1()
+                    .h(rems(15. / 16.))
+                    .rounded_sm()
+                    .when(index == 1, |row| row.bg(ui::raised()))
+                    .child(preview_icon(icon))
+                    .when(!compact, |row| row.child(preview_line(0.5)))
+            }),
+        )
+}
+
+fn preview_chat() -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .p_1()
+        .rounded_md()
+        .bg(ui::panel())
+        .child(
+            h_flex()
+                .gap_1()
+                .child(preview_icon(IconName::Bot))
+                .child(preview_line(0.4)),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .p_1()
+                .rounded_md()
+                .bg(ui::surface())
+                .children([0.86, 0.64, 0.76].map(preview_line)),
+        )
+        .child(preview_line(0.72))
+        .child(div().flex_1())
+        .child(
+            h_flex()
+                .h(rems(23. / 16.))
+                .gap_1()
+                .px_1()
+                .rounded_md()
+                .bg(ui::surface())
+                .child(div().flex_1().min_w_0().child(preview_line(0.64)))
+                .child(
+                    Icon::new(IconName::ArrowUp)
+                        .xsmall()
+                        .text_color(ui::accent()),
+                ),
+        )
+}
+
+fn preview_files() -> Div {
+    v_flex()
+        .debug_selector(|| "layout-preview-files".into())
+        .w(relative(0.28))
+        .min_w(rems(72. / 16.))
+        .flex_none()
+        .p_1()
+        .gap_1()
+        .rounded_md()
+        .bg(ui::surface())
+        .child(
+            h_flex().gap_0p5().children(
+                [
+                    IconName::Files,
+                    IconName::Diff,
+                    IconName::GitBranch,
+                    IconName::GitGraph,
+                ]
+                .map(preview_icon),
+            ),
+        )
+        .children(
+            [
+                IconName::Folder,
+                IconName::File,
+                IconName::File,
+                IconName::File,
+            ]
+            .map(|icon| {
+                h_flex()
+                    .gap_0p5()
+                    .child(preview_icon(icon))
+                    .child(preview_line(0.45))
+            }),
+        )
 }

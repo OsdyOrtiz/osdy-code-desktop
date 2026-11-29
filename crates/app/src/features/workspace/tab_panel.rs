@@ -1821,6 +1821,112 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn settings_layout_preview_follows_panel_controls(cx: &mut TestAppContext) {
+        use crate::features::settings::{SettingsEvent, SettingsView};
+        use gpui_kit::{Modifiers, point, px};
+
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        cx.update(crate::shared::themes::init);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = workspace.update(cx, |initial, cx| {
+                cx.new(|cx| SettingsView::for_layout_test(workspace.clone(), initial, window, cx))
+            });
+            cx.subscribe(&view, move |_, _, event: &SettingsEvent, _| {
+                let event = match event {
+                    SettingsEvent::TabLayoutChanged(TabLayout::Vertical) => "vertical",
+                    SettingsEvent::TabLayoutChanged(TabLayout::Horizontal) => "horizontal",
+                    SettingsEvent::SidebarCompactChanged(true) => "compact",
+                    SettingsEvent::SidebarCompactChanged(false) => "expanded",
+                    SettingsEvent::FilesSidebarShown(true) => "show files",
+                    SettingsEvent::FilesSidebarShown(false) => "hide files",
+                    _ => return,
+                };
+                seen.borrow_mut().push(event);
+            })
+            .detach();
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+
+        let mut states = Vec::new();
+        let mut record = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            states.push(
+                [
+                    "layout-preview-horizontal",
+                    "layout-preview-expanded",
+                    "layout-preview-compact",
+                    "layout-preview-files",
+                ]
+                .map(|selector| cx.debug_bounds(selector).is_some()),
+            );
+        };
+        record(cx);
+        let section = cx.debug_bounds("settings-panels-and-tabs").unwrap();
+        let preview = cx.debug_bounds("settings-layout-preview");
+        for (options, second) in [
+            ("settings-tab-placement-options", true),
+            ("settings-navigator-style-options", true),
+            ("settings-files-options", false),
+            ("settings-tab-placement-options", false),
+            ("settings-files-options", true),
+            ("settings-tab-placement-options", true),
+            ("settings-navigator-style-options", false),
+        ] {
+            let bounds = cx.debug_bounds(options).expect(options);
+            let x = if second {
+                bounds.right() - px(12.)
+            } else {
+                bounds.left() + px(12.)
+            };
+            cx.simulate_click(point(x, bounds.center().y), Modifiers::none());
+            record(cx);
+        }
+        assert_eq!(
+            *events.borrow(),
+            [
+                "vertical",
+                "compact",
+                "show files",
+                "horizontal",
+                "hide files",
+                "vertical",
+                "expanded"
+            ],
+            "the original controls still emit their layout changes",
+        );
+        assert_eq!(
+            (
+                preview.is_some_and(|preview| {
+                    preview.size.height > px(0.)
+                        && preview.top() >= section.top()
+                        && preview.bottom() <= section.bottom()
+                        && preview.left() >= section.left()
+                        && preview.right() <= section.right()
+                }),
+                states,
+            ),
+            (
+                true,
+                vec![
+                    [true, false, false, false],
+                    [false, true, false, false],
+                    [false, false, true, false],
+                    [false, false, true, true],
+                    [true, false, false, true],
+                    [true, false, false, false],
+                    [false, false, true, false],
+                    [false, true, false, false],
+                ],
+            ),
+            "the miniature is inside Panels & tabs and follows every control on the next draw",
+        );
+    }
+
+    #[gpui::test]
     fn orientation_switch_allocates_exactly_one_tab_list_immediately(cx: &mut TestAppContext) {
         with_workspace(cx, vec![space_with("A", &[1])], 0, |ws, _, cx| {
             for layout in [

@@ -140,6 +140,39 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::build(cwd, workspace, initial, session, window, cx);
+        this.reload(cx);
+        this.refresh_codegraph(cx);
+        this.refresh_maestro(cx);
+        this.refresh_music(cx);
+        this.refresh_tower(cx);
+        this.refresh_devices(cx);
+        this.refresh_browsers(cx);
+        this.refresh_runs_on(cx);
+        this
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_layout_test(
+        workspace: Entity<crate::features::workspace::Workspace>,
+        initial: &crate::features::workspace::Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::build(std::env::temp_dir(), workspace, initial, None, window, cx);
+        this.page = SettingsPage::Appearance;
+        this.snapshot = Some(Snapshot::default());
+        this
+    }
+
+    fn build(
+        cwd: PathBuf,
+        workspace: Entity<crate::features::workspace::Workspace>,
+        initial: &crate::features::workspace::Workspace,
+        session: Option<Entity<crate::features::session::SessionView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // The caller already holds the workspace lease while opening this overlay.
         let (tab_layout, sidebar_compact, files_sidebar) = (
             initial.tab_layout(),
@@ -170,7 +203,7 @@ impl SettingsView {
         let setup_sub = cx.subscribe(&setup, |_, _, event, cx| {
             cx.emit(SettingsEvent::Setup(event.clone()));
         });
-        let mut this = Self {
+        Self {
             cwd,
             tab_layout,
             sidebar_compact,
@@ -214,16 +247,7 @@ impl SettingsView {
             shell_status: shell_status::ShellStatusRead::default(),
             sign_ins: sign_ins::SignIns::default(),
             runs_on: runs_on::RunsOn::new(window, cx),
-        };
-        this.reload(cx);
-        this.refresh_codegraph(cx);
-        this.refresh_maestro(cx);
-        this.refresh_music(cx);
-        this.refresh_tower(cx);
-        this.refresh_devices(cx);
-        this.refresh_browsers(cx);
-        this.refresh_runs_on(cx);
-        this
+        }
     }
 
     /// The workspace changed underneath this screen (title-bar toggles, a
