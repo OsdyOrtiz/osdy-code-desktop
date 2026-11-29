@@ -178,3 +178,39 @@ fn hidden_history_does_not_show_until_the_dock_reopens(cx: &mut TestAppContext) 
     );
     assert_eq!(cx.update(|_, cx| history::test_walks_started(cx)), 2);
 }
+
+/// Switching the dock to another section, hiding the dock and remounting
+/// it on another repository each stop the History walk in flight.
+#[gpui::test]
+fn switching_closing_and_remounting_stop_history(cx: &mut TestAppContext) {
+    let repo = git::branched_repo("dock-cancel").unwrap();
+    let next = git::branched_repo("dock-cancel-next").unwrap();
+    let (dock, cx) = mount(cx, repo.0.clone(), repo.0.join(".git/test-settings.json"));
+    let arm = |cx: &mut VisualTestContext| cx.update(|_, cx| history::hold_next_dock_walk(cx));
+    let started = arm(cx);
+    click(cx, "file-tree-history");
+    let stop = started.try_recv().unwrap();
+    assert!(!stop.is_closed());
+    click(cx, "file-tree-branches");
+    assert!(stop.is_closed());
+
+    let started = arm(cx);
+    click(cx, "file-tree-history");
+    let stop = started.try_recv().unwrap();
+    dock.update_in(cx, |dock, _, cx| {
+        dock.tree.update(cx, |tree, cx| tree.set_visible(false, cx));
+    });
+    assert!(stop.is_closed());
+
+    let started = arm(cx);
+    dock.update_in(cx, |dock, _, cx| {
+        dock.tree.update(cx, |tree, cx| tree.set_visible(true, cx));
+    });
+    cx.run_until_parked();
+    let stop = started.try_recv().unwrap();
+    dock.update_in(cx, |dock, window, cx| {
+        dock.tree = sidebar_tree(next.0.clone(), Some(&dock.tree), true, window, cx);
+        cx.notify();
+    });
+    assert!(stop.is_closed());
+}
