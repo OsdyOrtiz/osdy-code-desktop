@@ -40,6 +40,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "New File" => "Nuevo archivo",
         "New File…" => "Nuevo archivo…",
         "New Folder" => "Nueva carpeta",
+        "New Folder ({shortcut})" => "Nueva carpeta ({shortcut})",
         "New Folder…" => "Nueva carpeta…",
         "No matches" => "No hay coincidencias",
         "Open" => "Abrir",

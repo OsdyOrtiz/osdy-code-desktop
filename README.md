@@ -111,6 +111,8 @@ With the app already running, `ocd` switches the window to that workspace (creat
 
 The explorer starts at the focused pane's folder and lists one folder at a time, folders first, git repositories marked `repo`: ↵ or → enters a folder (↵ on a file opens it), `-`, ← or ⌫ goes to the parent and selects the folder you came from, `~` goes home, and typing filters (start with `.` for dotfiles). Click a segment of the path to jump there. ⌘↵ (Ctrl+↵ elsewhere) opens the selected folder (or the one shown, when a file is selected) as a workspace with an agent tab, the same as `ocd <folder>`; **Open Osdy Code Desktop here** opens the folder shown; ⌥↵ (Alt+↵) also opens a terminal tab there. A folder that already has a workspace switches to it, however it was reached (symlink, `..`, drive-letter case). It is also in ⌘K and the workspace switcher as **Browse folders**.
 
+Click the **New Folder** icon in the explorer toolbar or press ⌘⇧N (Ctrl+Shift+N elsewhere) to name a folder in the directory shown. Press Enter or click **Create** to create it, or press Esc to cancel. Nested names like `parent/child` work too. The explorer shows the new folder in its parent and selects it. If the new folder’s name starts with `.`, the explorer enters it directly because the unfiltered listing hides dot folders. If the name is rejected, the error appears below the field so you can correct it.
+
 </details>
 
 ---

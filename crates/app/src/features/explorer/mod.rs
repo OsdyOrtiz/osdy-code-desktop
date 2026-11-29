@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use gentle_core::explorer::{Entry, visible};
 
+use crate::features::files::ops;
 use crate::shared::i18n::{language, sync_placeholder, t};
 use crate::shared::ui;
 
@@ -37,6 +38,13 @@ pub enum ExplorerEvent {
 
 impl EventEmitter<ExplorerEvent> for ExplorerView {}
 
+struct FolderDraft {
+    input: Entity<InputState>,
+    language: gentle_core::i18n::Language,
+    error: Option<String>,
+    submitting: bool,
+}
+
 pub struct ExplorerView {
     dir: PathBuf,
     entries: Vec<Entry>,
@@ -47,6 +55,7 @@ pub struct ExplorerView {
     selected: usize,
     filter: Entity<InputState>,
     filter_language: gentle_core::i18n::Language,
+    folder_draft: Option<FolderDraft>,
     /// Why `dir` couldn't be listed.
     error: Option<String>,
     scroll: UniformListScrollHandle,
@@ -73,6 +82,7 @@ impl ExplorerView {
             selected: 0,
             filter,
             filter_language: language(),
+            folder_draft: None,
             error: None,
             scroll: UniformListScrollHandle::new(),
             listing: Task::ready(()),
@@ -203,8 +213,109 @@ impl ExplorerView {
         }
     }
 
+    fn can_create_folder(&self) -> bool {
+        self.folder_draft.is_none() && !self.dir.as_os_str().is_empty() && self.error.is_none()
+    }
+
+    fn start_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_create_folder() {
+            return;
+        }
+        // If navigation is pending, keep the directory shown in the toolbar.
+        self.listing = Task::ready(());
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Folder name")));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.folder_draft = Some(FolderDraft {
+            input,
+            language: language(),
+            error: None,
+            submitting: false,
+        });
+        cx.notify();
+    }
+
+    fn cancel_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_draft.as_ref().is_some_and(|d| !d.submitting) {
+            self.end_folder_draft(window, cx);
+        }
+    }
+
+    fn end_folder_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_draft = None;
+        self.filter.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn create_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.folder_draft.as_mut().filter(|draft| !draft.submitting) else {
+            return;
+        };
+        let typed = draft.input.read(cx).value();
+        let dir = self.dir.clone();
+        let path = match ops::new_entry_path(&dir, &typed) {
+            Ok(path) => path,
+            Err(message) => {
+                draft.error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
+        draft.submitting = true;
+        draft.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let created = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { ops::create(&created, true) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.end_folder_draft(window, cx);
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned());
+                    if name.as_ref().is_some_and(|name| name.starts_with('.')) {
+                        // Dot folders aren't shown in the unfiltered listing.
+                        this.load(path, None, window, cx);
+                    } else {
+                        let parent = path.parent().map_or(dir, Path::to_path_buf);
+                        this.load(parent, name, window, cx);
+                    }
+                }
+                Err(error) => {
+                    let reason = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        t("an entry with that name already exists").into()
+                    } else {
+                        error.to_string()
+                    };
+                    if let Some(draft) = &mut this.folder_draft {
+                        draft.submitting = false;
+                        draft.error = Some(gentle_core::i18n::fill(
+                            t("Couldn't create “{name}”: {error}"),
+                            &[("name", typed.trim()), ("error", &reason)],
+                        ));
+                        draft.input.update(cx, |state, cx| state.focus(window, cx));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        if self.folder_draft.is_some() {
+            match keystroke.key.as_str() {
+                "escape" => self.cancel_folder(window, cx),
+                "enter" if !keystroke.modifiers.modified() => self.create_folder(window, cx),
+                "enter" => {}
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         let m = keystroke.modifiers;
         let secondary = if cfg!(target_os = "macos") {
             m.platform
@@ -219,6 +330,7 @@ impl ExplorerView {
                 self.refilter(None, cx);
             }
             "escape" => cx.emit(ExplorerEvent::Close),
+            "n" if secondary && m.shift && !m.alt => self.start_folder(window, cx),
             "enter" if secondary => self.open_agent(cx),
             "enter" if m.alt => self.open_terminal(cx),
             "enter" => self.enter(self.selected, window, cx),
@@ -256,6 +368,7 @@ impl ExplorerView {
             .text_size(px(13.))
             .children(crumbs.into_iter().enumerate().map(|(i, (label, path))| {
                 let current = i == last;
+                let editing = self.folder_draft.is_some();
                 h_flex()
                     .flex_none()
                     .gap_0p5()
@@ -271,12 +384,14 @@ impl ExplorerView {
                             .id(("explorer-crumb", i))
                             .px_1()
                             .rounded_md()
-                            .cursor_pointer()
                             .text_color(if current { ui::fg() } else { ui::muted() })
-                            .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.load(path.clone(), None, window, cx)
-                            }))
+                            .when(!editing, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.load(path.clone(), None, window, cx)
+                                    }))
+                            })
                             .child(label),
                     )
             }))
@@ -303,6 +418,9 @@ impl ExplorerView {
             .when(selected, |d| d.bg(ui::raised()))
             .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if this.folder_draft.is_some() {
+                    return;
+                }
                 this.selected = i;
                 if event.click_count() > 1 {
                     this.enter(i, window, cx);
@@ -332,6 +450,61 @@ impl ExplorerView {
             .when(repo, |d| {
                 d.child(div().text_xs().text_color(ui::muted()).child(t("repo")))
             })
+    }
+
+    fn render_folder_draft(
+        draft: &mut FolderDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        sync_placeholder(&draft.input, "Folder name", &mut draft.language, window, cx);
+        v_flex()
+            .flex_none()
+            .px_4()
+            .py_2()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        ui::field()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Icon::new(IconName::FolderPlus)
+                                    .small()
+                                    .text_color(ui::muted()),
+                            )
+                            .child(Input::new(&draft.input).appearance(false).small()),
+                    )
+                    .child(
+                        Button::new("explorer-create-folder")
+                            .primary()
+                            .small()
+                            .label(t("Create"))
+                            .disabled(draft.submitting)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.create_folder(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("explorer-cancel-folder")
+                            .ghost()
+                            .small()
+                            .label(t("Cancel"))
+                            .disabled(draft.submitting)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.cancel_folder(window, cx)),
+                            ),
+                    ),
+            )
+            .children(draft.error.iter().map(|message| {
+                div()
+                    .debug_selector(|| "explorer-new-folder-error".into())
+                    .text_sm()
+                    .text_color(ui::warning())
+                    .child(message.clone())
+            }))
     }
 }
 
@@ -410,10 +583,26 @@ impl Render for ExplorerView {
             window,
             cx,
         );
-        let (secondary, alt) = if cfg!(target_os = "macos") {
-            ("⌘", "⌥")
+        let (secondary, alt, new_folder_shortcut) = if cfg!(target_os = "macos") {
+            ("⌘", "⌥", "⌘⇧N")
         } else {
-            ("Ctrl", "Alt")
+            ("Ctrl", "Alt", "Ctrl+Shift+N")
+        };
+        let editing = self.folder_draft.is_some();
+        let field = match &mut self.folder_draft {
+            Some(draft) => Self::render_folder_draft(draft, window, cx),
+            None => h_flex()
+                .h(px(44.))
+                .flex_none()
+                .px_4()
+                .gap_3()
+                .child(Icon::new(IconName::Search).text_color(ui::muted()))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(14.))
+                        .child(Input::new(&self.filter).appearance(false)),
+                ),
         };
 
         let panel = v_flex()
@@ -442,15 +631,32 @@ impl Render for ExplorerView {
                             .xsmall()
                             .icon(Icon::new(IconName::ArrowUp))
                             .tooltip(t("Parent folder (-)"))
+                            .disabled(editing)
                             .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx))),
                     )
                     .child(self.render_crumbs(cx))
+                    .child(
+                        Button::new("explorer-new-folder")
+                            .debug_selector(|| "explorer-new-folder".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::FolderPlus))
+                            .tooltip(
+                                t("New Folder ({shortcut})")
+                                    .replace("{shortcut}", new_folder_shortcut),
+                            )
+                            .disabled(!self.can_create_folder())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.start_folder(window, cx)),
+                            ),
+                    )
                     .child(
                         Button::new("explorer-open-agent")
                             .primary()
                             .small()
                             .icon(Icon::new(IconName::Bot))
                             .label(t("Open Osdy Code Desktop here"))
+                            .disabled(editing)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !this.dir.as_os_str().is_empty() {
                                     cx.emit(ExplorerEvent::OpenAgent(this.dir.clone()))
@@ -458,51 +664,39 @@ impl Render for ExplorerView {
                             })),
                     ),
             )
-            .child(
-                h_flex()
-                    .h(px(44.))
-                    .flex_none()
-                    .px_4()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(ui::border())
-                    .child(Icon::new(IconName::Search).text_color(ui::muted()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(14.))
-                            .child(Input::new(&self.filter).appearance(false)),
-                    ),
-            )
+            .child(field.border_b_1().border_color(ui::border()))
             .child(list)
-            .child(
-                h_flex()
-                    .h(px(44.))
-                    .flex_none()
-                    .px_4()
-                    .gap_4()
-                    .border_t_1()
-                    .border_color(ui::border())
-                    .child(hint([ui::kbd("↵")], t("enter")))
-                    .child(hint([ui::kbd("-")], t("parent")))
-                    .child(hint([ui::kbd("~")], t("home")))
-                    .child(hint(
-                        [ui::key_button("explorer-agent", format!("{secondary} ↵"))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_agent(cx)))],
-                        "Osdy Code Desktop",
-                    ))
-                    .child(hint(
-                        [ui::key_button("explorer-terminal", format!("{alt} ↵"))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx)))],
-                        t("terminal"),
-                    ))
-                    .child(div().flex_1())
-                    .child(hint(
-                        [ui::key_button("explorer-close", "esc")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))],
-                        t("close"),
-                    )),
-            );
+            .when(!editing, |panel| {
+                panel.child(
+                    h_flex()
+                        .h(px(44.))
+                        .flex_none()
+                        .px_4()
+                        .gap_4()
+                        .border_t_1()
+                        .border_color(ui::border())
+                        .child(hint([ui::kbd("↵")], t("enter")))
+                        .child(hint([ui::kbd("-")], t("parent")))
+                        .child(hint([ui::kbd("~")], t("home")))
+                        .child(hint(
+                            [ui::key_button("explorer-agent", format!("{secondary} ↵"))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_agent(cx)))],
+                            "Osdy Code Desktop",
+                        ))
+                        .child(hint(
+                            [ui::key_button("explorer-terminal", format!("{alt} ↵"))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx)))],
+                            t("terminal"),
+                        ))
+                        .child(div().flex_1())
+                        .child(hint(
+                            [ui::key_button("explorer-close", "esc").on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)),
+                            )],
+                            t("close"),
+                        )),
+                )
+            });
 
         div()
             .id("explorer-backdrop")
