@@ -84,6 +84,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Installing" => "Instalando",
         "Checking" => "Comprobando",
+        "Checking that node and npm answer (a first run can take a while)…" => {
+            "Comprobando que node y npm respondan (la primera ejecución puede tardar)…"
+        }
+        "Node.js was installed, but its check still says: {why}" => {
+            "Node.js se instaló, pero su comprobación sigue indicando: {why}"
+        }
         "Missing" => "Falta",
         "Outdated" => "Desactualizado",
         "Failed" => "Falló",

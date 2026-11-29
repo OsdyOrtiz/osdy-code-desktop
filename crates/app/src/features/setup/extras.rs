@@ -100,15 +100,16 @@ fn node_status(node: &Path, npm: Option<&Path>, deadline: Duration) -> Result<St
 /// follows finds them warm.
 pub fn verify_node(log: &Log) -> Result<(), String> {
     refresh_paths();
-    log("Checking that node and npm answer (a first run can take a while)…".into());
+    log(t("Checking that node and npm answer (a first run can take a while)…").into());
     match check_node(FIRST_RUN) {
         (Status::Ok(found), _) => {
             log(format!("{found}."));
             Ok(())
         }
-        (Status::Missing(why) | Status::Outdated(why) | Status::Failed(why), _) => Err(format!(
-            "Node.js was installed, but its check still says: {why}"
-        )),
+        (Status::Missing(why) | Status::Outdated(why) | Status::Failed(why), _) => {
+            Err(t("Node.js was installed, but its check still says: {why}")
+                .replace("{why}", &why.to_string()))
+        }
     }
 }
 
