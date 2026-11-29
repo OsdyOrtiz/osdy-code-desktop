@@ -16,18 +16,48 @@ const SPACE_SCALE: f32 = 1.1;
 pub(super) const INDENT: f32 = 22.;
 
 impl Workspace {
+    /// Toggle the navigator between its expanded panel and compact rail.
+    pub(super) fn sidebar_compact_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (icon, tip) = if self.sidebar_compact {
+            (IconName::PanelLeftOpen, t("Expand workspace sidebar"))
+        } else {
+            (IconName::PanelLeftClose, t("Compact workspace sidebar"))
+        };
+        h_flex()
+            .id("workspace-sidebar-compact-toggle")
+            .debug_selector(|| "workspace-sidebar-compact-toggle".into())
+            .size(rems(34. / 16.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(ui::muted())
+            .hover(|d| d.bg(ui::surface_hover()))
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar_compact(cx)))
+            .child(Icon::new(icon))
+    }
+
     /// The search field; it filters the tabs of every workspace.
-    pub(super) fn sidebar_search(&self) -> Div {
-        h_flex().flex_none().px_2().pb_1p5().child(
-            ui::field()
-                .flex_1()
-                .min_w_0()
-                .h(rems(30. / 16.))
-                // The field's own Cut/Copy/Paste menu is the only one.
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(Icon::new(IconName::Search).small().text_color(ui::faint()))
-                .child(Input::new(&self.tab_search).appearance(false).small()),
-        )
+    pub(super) fn sidebar_search(&self, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .flex_none()
+            .px_2()
+            .pb_1p5()
+            .gap_1()
+            .child(self.sidebar_compact_button(cx))
+            .child(
+                ui::field()
+                    .debug_selector(|| "workspace-sidebar-search".into())
+                    .flex_1()
+                    .min_w_0()
+                    .h(rems(30. / 16.))
+                    // The field's own Cut/Copy/Paste menu is the only one.
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(Icon::new(IconName::Search).small().text_color(ui::faint()))
+                    .child(Input::new(&self.tab_search).appearance(false).small()),
+            )
     }
 
     /// Workspace `index`'s tabs that match the search.

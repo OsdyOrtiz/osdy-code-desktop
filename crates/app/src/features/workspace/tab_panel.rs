@@ -1014,7 +1014,10 @@ pub(super) mod tests {
     use gentle_core::workspaces::LastTabClose;
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::input::InputState;
-    use gpui_kit::{AppContext as _, Context, Task, TestAppContext, Window, WindowOptions};
+    use gpui_kit::{
+        AppContext as _, Context, InteractiveElement as _, ParentElement as _, Styled as _, Task,
+        TestAppContext, Window, WindowOptions,
+    };
 
     use super::super::{
         DevicePanel, Invisible, Music, Notices, Pane, PaneFactories, PaneItem, TabLayout,
@@ -1643,6 +1646,112 @@ pub(super) mod tests {
             ws.resize_tab_sidebar(900., cx);
             assert_eq!(width(ws), 480.);
         });
+    }
+
+    struct TestNavigator(gpui_kit::Entity<Workspace>);
+
+    impl gpui_kit::Render for TestNavigator {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            self.0.update(cx, |ws, cx| {
+                let (width, _) =
+                    ws.sidebar_geometry(super::Side::Tabs, 1600., std::time::Instant::now());
+                gpui_kit::div()
+                    .debug_selector(|| "test-navigator".into())
+                    .w(gpui_kit::rems(width / 16.))
+                    .h(gpui_kit::px(400.))
+                    .child(ws.render_tab_sidebar(cx))
+            })
+        }
+    }
+
+    fn test_navigator(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        compact: bool,
+    ) -> (
+        gpui_kit::Entity<Workspace>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        let (_, workspace) = test_workspace(cx, spaces, 0);
+        workspace.update(cx, |ws, _| {
+            ws.tab_layout = TabLayout::Vertical;
+            ws.sidebar_compact = compact;
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+            TestNavigator(workspace.clone())
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    #[gpui::test]
+    fn sidebar_search_button_compacts_and_the_rail_button_expands(cx: &mut TestAppContext) {
+        let (workspace, cx) = test_navigator(cx, vec![space_with("A", &[1])], false);
+        let bounds = |cx: &mut gpui_kit::VisualTestContext, id| {
+            cx.debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing navigator element {id}"))
+        };
+        let toggle = "workspace-sidebar-compact-toggle";
+        let search = "workspace-sidebar-search";
+        let expanded = bounds(cx, "test-navigator");
+        let button = bounds(cx, toggle);
+        let field = bounds(cx, search);
+        assert!(button.right() <= field.left());
+        assert_eq!(button.center().y, field.center().y);
+
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(search).is_none());
+        assert!(bounds(cx, "test-navigator").size.width < expanded.size.width);
+        assert!(workspace.read_with(cx, |ws, _| ws.sidebar_compact()));
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| (ws.tab_layout, ws.tabs_sidebar_hidden)),
+            (TabLayout::Vertical, false)
+        );
+
+        let expand = bounds(cx, toggle);
+        cx.simulate_click(expand.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        assert!(!workspace.read_with(cx, |ws, _| ws.sidebar_compact()));
+        assert_eq!(bounds(cx, "test-navigator").size.width, expanded.size.width);
+        assert_eq!(bounds(cx, search), field);
+    }
+
+    #[gpui::test]
+    fn compact_sidebar_indents_single_sessions_split_panes_and_add_buttons(
+        cx: &mut TestAppContext,
+    ) {
+        let mut first = space_with("A", &[1, 2]);
+        let TabState::Unbuilt(split) = &mut first.tabs[1].state else {
+            unreachable!()
+        };
+        split.layout = PaneTree::Split {
+            axis: super::super::SplitAxis::Horizontal,
+            ratio: 0.5,
+            first: Box::new(split.layout.clone()),
+            second: Box::new(split.layout.clone()),
+        };
+        let (_, cx) = test_navigator(cx, vec![first, space_with("B", &[3])], true);
+        let mut bounds = |id| {
+            cx.debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+        };
+        let rail = bounds("compact-workspaces");
+        let first = bounds("compact-workspace-0");
+        let second = bounds("compact-workspace-1");
+        let session = bounds("compact-tab-1");
+        let add = bounds("compact-add-session-0");
+        assert_eq!(first.left(), second.left());
+        assert_eq!(session.left() - first.left(), gpui_kit::px(8.));
+        for tile in ["compact-pane-2-0", "compact-pane-2-1", "compact-tab-3"] {
+            let tile = bounds(tile);
+            assert_eq!(tile.left(), session.left());
+            assert!(tile.right() <= rail.right());
+        }
+        assert_eq!(add.center().x, session.center().x);
+        assert_eq!(bounds("compact-add-session-1").center().x, add.center().x);
+        assert!(second.top() - add.bottom() > session.top() - first.bottom());
     }
 
     #[gpui::test]

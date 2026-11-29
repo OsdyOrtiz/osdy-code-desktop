@@ -188,6 +188,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "New agent or terminal" => "Nuevo agente o terminal",
         "Expand workspace sidebar" => "Expandir la barra de espacios de trabajo",
+        "Compact workspace sidebar" => "Compactar la barra de espacios de trabajo",
         "No sessions yet" => "Todavía no hay sesiones",
         "No matching workspaces or sessions" => {
             "No hay espacios de trabajo ni sesiones que coincidan"
