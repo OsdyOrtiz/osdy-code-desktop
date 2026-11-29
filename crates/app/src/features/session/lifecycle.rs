@@ -21,6 +21,9 @@ use super::view;
 use super::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
+/// How often a tab waiting for setup looks whether it is done.
+const SETUP_POLL: Duration = Duration::from_millis(500);
+
 /// What a `reload_credentials` answer means for the tab.
 #[derive(Debug, PartialEq, Eq)]
 enum Settled {
@@ -325,6 +328,12 @@ impl SessionView {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::features::onboarding::setup_running(cx) {
+            self.start_after_setup(window, cx);
+            return;
+        }
+        self.backend.after_setup = false;
+        self._after_setup = Task::ready(());
         self.shutdown_backend();
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
@@ -472,6 +481,32 @@ impl SessionView {
                 }
             };
             smol::future::zip(version, events).await;
+        });
+        self.sync_chrome(cx);
+        cx.notify();
+    }
+
+    /// Setup is installing: start once it is done. Gentle Shell's launcher
+    /// sets up a home that isn't set up yet by itself when an agent starts,
+    /// running the installs `gentle-shell setup` is running into the same
+    /// npm folder, and two at once fail (`ENOTEMPTY`). A running backend
+    /// keeps running until then.
+    fn start_after_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.backend.started = true;
+        self.backend.after_setup = true;
+        if !self.backend.is_ready() {
+            self.backend.status = BackendStatus::Starting;
+        }
+        self._after_setup = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SETUP_POLL).await;
+                match this.update(cx, |_, cx| crate::features::onboarding::setup_running(cx)) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => return,
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| this.start(window, cx));
         });
         self.sync_chrome(cx);
         cx.notify();
@@ -932,6 +967,53 @@ mod tests {
             assert!(matches!(view.backend.status, BackendStatus::Ready(_)));
             assert_eq!(view.session_file(), None);
         });
+    }
+
+    /// While setup installs, a tab starts no backend: Gentle Shell's
+    /// launcher would set its home up by itself, the same installs into the
+    /// same npm folder at once. Retried after an install meanwhile, the tab
+    /// waits, and starts once, by itself, when setup is done.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_waits_for_setup_to_start_its_backend(cx: &mut gpui::TestAppContext) {
+        use super::BackendStatus;
+
+        let dir = temp_dir("setup");
+        let program = fake_launcher(&dir, "9.9.9");
+        std::fs::write(dir.join("release"), "").unwrap();
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        // gentle-shell was missing when the tab first started.
+        view.update(cx, |view, _| {
+            view.backend.status = BackendStatus::Failed("not installed".into());
+        });
+        let setup = cx.update(|_, cx| crate::features::onboarding::hold_setup(cx));
+
+        // Retried after the Gentle Shell step, then asked to start again.
+        view.update_in(cx, |view, window, cx| {
+            view.retry_start(window, cx);
+            view.start(window, cx);
+        });
+        cx.executor().advance_clock(super::SETUP_POLL * 3);
+        cx.run_until_parked();
+        assert_eq!(log(&dir), Vec::<String>::new(), "started during setup");
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.backend.status, BackendStatus::Starting));
+            assert!(view.backend.after_setup);
+        });
+
+        drop(setup);
+        cx.executor().advance_clock(super::SETUP_POLL);
+        let started = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.backend.is_ready())
+        });
+        assert!(started, "the tab never started once setup was done");
+        cx.executor().advance_clock(super::SETUP_POLL * 3);
+        cx.run_until_parked();
+        let starts = log(&dir).iter().filter(|line| *line == "rpc").count();
+        assert_eq!(starts, 1, "one backend, started once");
+
         stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }

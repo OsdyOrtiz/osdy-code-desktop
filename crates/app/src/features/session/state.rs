@@ -32,6 +32,8 @@ pub(super) struct Backend {
     pub(super) status: BackendStatus,
     /// The backend was started at least once (tabs start when first shown).
     pub(super) started: bool,
+    /// Its start waits for setup to stop installing.
+    pub(super) after_setup: bool,
     pub(super) version: Option<String>,
     /// Its last stderr lines, shown when it exits.
     pub(super) stderr: VecDeque<String>,
@@ -48,6 +50,7 @@ impl Backend {
         Self {
             status: BackendStatus::Starting,
             started: false,
+            after_setup: false,
             version: None,
             stderr: VecDeque::new(),
             pending_prompt: prompt,

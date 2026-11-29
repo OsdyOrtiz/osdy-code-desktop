@@ -1021,21 +1021,22 @@ impl SessionView {
     fn render_backend_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (title, body): (&str, String) = match &self.backend.status {
             BackendStatus::Starting => {
+                let label = if self.backend.after_setup {
+                    "Waiting for setup to finish…"
+                } else {
+                    "Starting gentle-shell…"
+                };
                 return Some(
                     h_flex()
                         .pt(rems(24. / 16.))
                         .justify_center()
-                        .child(self.live_slots.slot("starting", || {
+                        .child(self.live_slots.slot("starting", move || {
                             h_flex()
                                 .gap_2()
                                 .text_size(rems(13. / 16.))
                                 .text_color(ui::muted())
                                 .child(ui::spinner(Size::Small, ui::accent()))
-                                .child(ui::shimmer(
-                                    t("Starting gentle-shell…"),
-                                    ui::muted(),
-                                    ui::fg(),
-                                ))
+                                .child(ui::shimmer(t(label), ui::muted(), ui::fg()))
                                 .into_any_element()
                         }))
                         .into_any_element(),

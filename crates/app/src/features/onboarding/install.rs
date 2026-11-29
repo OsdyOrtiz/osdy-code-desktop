@@ -4,7 +4,7 @@
 use gpui_kit::*;
 
 use super::checks::{install_plan, is_ok, push_lines, with_registry};
-use super::{OnboardingEvent, OnboardingView, Probe};
+use super::{OnboardingEvent, OnboardingView, Probe, hold_setup};
 use crate::features::setup::{self, CheckId, Fix};
 
 impl OnboardingView {
@@ -36,6 +36,10 @@ impl OnboardingView {
             cx.emit(OnboardingEvent::Installed);
         }
         self.next_queued(cx);
+        if self.installing.is_none() {
+            // The queue is done: agent backends may start now.
+            self.hold = None;
+        }
         cx.notify();
     }
 
@@ -78,8 +82,11 @@ impl OnboardingView {
         self.log.clear();
         self.failure = None;
         let (tx, rx) = async_channel::unbounded::<String>();
+        let hold = self.hold.get_or_insert_with(|| hold_setup(cx)).clone();
         self._job = cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
+                // Until the install returns, even if this screen closes.
+                let _hold = hold;
                 let log = move |line: String| {
                     let _ = tx.send_blocking(line);
                 };

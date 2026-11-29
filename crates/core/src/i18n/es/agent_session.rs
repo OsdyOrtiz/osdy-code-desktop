@@ -387,6 +387,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Sign in to a provider…" => "Iniciar sesión en un proveedor…",
         "Sign in to another provider…" => "Iniciar sesión en otro proveedor…",
         "Starting gentle-shell…" => "Iniciando gentle-shell…",
+        "Waiting for setup to finish…" => "Esperando a que termine la configuración…",
         "Steer the running agent" => "Orientar al agente en marcha",
         "Stop (esc · {shortcut})" => "Detener (esc · {shortcut})",
         "Stop ({shortcut})" => "Detener ({shortcut})",
