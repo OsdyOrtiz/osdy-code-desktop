@@ -1146,19 +1146,30 @@ impl SessionView {
                 error,
             } => {
                 let mut column = v_flex().w_full().gap_3();
-                let has_text = blocks
-                    .iter()
-                    .any(|b| matches!(b, Block::Text(t) if !t.is_empty()));
+                // The answer shows whole once the message ends, not as it
+                // streams in: half-built tables and lists jump around.
+                let has_text = !*streaming
+                    && blocks
+                        .iter()
+                        .any(|b| matches!(b, Block::Text(t) if !t.is_empty()));
+                // While the agent writes, the petal line beside the answer
+                // marks it live (the composer's orbit is the turn's one
+                // moving indicator); when it's done, the line fades and the
+                // text, shown whole at once, fades in along it.
+                let settle = self.answer_settle(ix, *streaming);
+                let text_alpha = settle.map_or(1., |k| k * k * (3. - 2. * k));
                 let mut thinking_live = false;
                 // The answer starts a step away from the thought before it,
                 // so the eye finds where to begin reading.
                 let mut after_thought = false;
                 for (block_ix, block) in blocks.iter().enumerate() {
                     match block {
+                        Block::Text(_) if *streaming => {}
                         Block::Text(text) => {
                             if let Some((state, ..)) = self.markdown.get(&(ix, block_ix)) {
                                 column = column.child(
                                     div()
+                                        .opacity(text_alpha)
                                         .when(std::mem::take(&mut after_thought), |d| {
                                             d.pt(rems(8. / 16.))
                                         })
@@ -1184,7 +1195,7 @@ impl SessionView {
                         _ => {}
                     }
                 }
-                if *streaming && !has_text && !thinking_live {
+                if *streaming && !thinking_live {
                     let since = self.live.turn.map(|t| t.elapsed());
                     column = column.child(working_indicator(
                         &self.live_slots,
@@ -1196,10 +1207,6 @@ impl SessionView {
                 if let Some(error) = error {
                     column = column.child(notice_card(NoticeLevel::Error, error));
                 }
-                // While the agent writes, the petal line beside the answer
-                // marks it live (the composer's orbit is the turn's one
-                // moving indicator); when it's done, the line fades.
-                let settle = self.answer_settle(ix, *streaming);
                 if !*streaming && has_text {
                     column = column
                         .group("assistant")

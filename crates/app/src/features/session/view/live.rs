@@ -57,6 +57,8 @@ pub(in crate::features::session) struct Live {
     /// The rail's last `(offset, thumb top)`, so the thumb only moves the
     /// way the pane did.
     pub(super) rail_thumb: Option<(f32, f32)>,
+    /// The content height the rail is scaled to while a turn runs.
+    pub(super) rail_content: Option<f32>,
     /// Scrolled just now: the rail shows its thumb.
     pub(super) rail_scrolling: bool,
     /// Hides the thumb a moment after the last scroll.

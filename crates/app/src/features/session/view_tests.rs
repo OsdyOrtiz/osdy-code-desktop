@@ -463,6 +463,7 @@ fn segment_cache_evicts_dirty_suffix_and_clears_on_reset(cx: &mut TestAppContext
             json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": first}]}}),
             json!({"type": "tool_execution_start", "toolCallId": "tool", "toolName": "bash", "args": {}}),
             json!({"type": "message_start", "message": {"role": "assistant", "content": [{"type": "text", "text": last}]}}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": last}]}}),
         ];
         view.handle_batch(events.into_iter().map(Incoming::Event).collect(), window, cx);
     });
@@ -572,14 +573,14 @@ fn assistant_code_header_shows_language_and_copy_icon(cx: &mut TestAppContext) {
     ] {
         root.update(cx, |root, cx| {
             root.0.update(cx, |view, cx| {
-                let gentle_core::transcript::Item::Assistant {
-                    blocks, streaming, ..
-                } = view.transcript.items.last_mut().unwrap()
+                let gentle_core::transcript::Item::Assistant { blocks, .. } =
+                    view.transcript.items.last_mut().unwrap()
                 else {
                     panic!("expected assistant")
                 };
                 blocks[0] = gentle_core::transcript::Block::Text(text.into());
-                *streaming = true;
+                // An answer still streaming shows nothing yet; the text
+                // replaced here is a finished one.
                 view.sync_view(cx);
                 cx.notify();
             });
@@ -858,7 +859,7 @@ fn code_card_tilde_language_preview_is_literal_and_copies_full_code(cx: &mut Tes
 }
 
 #[gpui::test]
-fn code_card_folding_follows_streamed_line_boundary(cx: &mut TestAppContext) {
+fn code_card_folding_follows_line_count_changes(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Block, Item};
     use gpui_kit::base::TextSelection;
 
@@ -885,7 +886,7 @@ fn code_card_folding_follows_streamed_line_boundary(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.transcript.items.push(Item::Assistant {
             blocks: vec![Block::Text(format!("```text\n{lines}"))],
-            streaming: true,
+            streaming: false,
             error: None,
         });
         view.sync_view(cx);
@@ -927,10 +928,7 @@ fn code_card_folding_follows_streamed_line_boundary(cx: &mut TestAppContext) {
         });
         selected.contains("line 14").then_some(selected)
     });
-    assert!(
-        selected.is_some(),
-        "streamed line 14 must be visible and selectable"
-    );
+    assert!(selected.is_some(), "line 14 must be visible and selectable");
 }
 
 #[gpui::test]
@@ -1009,7 +1007,7 @@ fn short_code_card_never_offers_folding_for_wrapped_or_blank_lines(cx: &mut Test
 }
 
 #[gpui::test]
-fn incoming_assistant_stream_updates_the_rendered_card(cx: &mut TestAppContext) {
+fn assistant_answer_shows_whole_once_the_message_ends(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Block, Item};
     use pi_rpc::Incoming;
 
@@ -1023,7 +1021,7 @@ fn incoming_assistant_stream_updates_the_rendered_card(cx: &mut TestAppContext) 
             ],
             "intro\n\n```rust\nα",
             true,
-            true,
+            false,
         ),
         (
             vec![
@@ -1031,7 +1029,7 @@ fn incoming_assistant_stream_updates_the_rendered_card(cx: &mut TestAppContext) 
             ],
             "intro\n\n```rust\nα\n```\n\n[link][ref]",
             true,
-            true,
+            false,
         ),
         (
             vec![
