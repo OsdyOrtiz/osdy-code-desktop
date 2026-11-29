@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::shared::i18n::Message;
-use gentle_core::engram::{Observation, encode, parse_observations};
+use gentle_core::engram::{Observation, encode, parse_observations, recent_page};
 
 /// `ENGRAM_URL`, else `ENGRAM_PORT` on loopback, else Engram's default port.
 fn base_url() -> String {
@@ -71,18 +71,28 @@ pub(super) fn current_project(cwd: &std::path::Path) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(super) fn load(project: Option<&str>, query: &str) -> Result<Vec<Observation>, Message> {
+/// The `shown` newest observations for an empty search, else `/search`'s best
+/// matches, and whether Engram holds more to browse. Neither route takes an
+/// offset; `/search` also stops at Engram's result cap, so only the empty
+/// search browses further (by asking again for more).
+pub(super) fn load(
+    project: Option<&str>,
+    query: &str,
+    shown: usize,
+) -> Result<(Vec<Observation>, bool), Message> {
     let scope = match project {
         Some(p) => format!("project={}", encode(p)),
         None => "all_projects=true".into(),
     };
-    let path = if query.trim().is_empty() {
-        format!("/observations/recent?{scope}&limit=60")
+    let recent = query.trim().is_empty();
+    let path = if recent {
+        format!("/observations/recent?{scope}&limit={}", shown + 1)
     } else {
         format!("/search?q={}&{scope}&limit=40", encode(query.trim()))
     };
     match get(&path) {
-        Ok(value) => Ok(parse_observations(value)),
+        Ok(value) if recent => Ok(recent_page(parse_observations(value), shown)),
+        Ok(value) => Ok((parse_observations(value), false)),
         // A project Engram has never seen simply has no memories yet.
         Err(error)
             if project.is_some()
@@ -90,7 +100,7 @@ pub(super) fn load(project: Option<&str>, query: &str) -> Result<Vec<Observation
                     .render_in(gentle_core::i18n::Language::English)
                     .contains("not found") =>
         {
-            Ok(Vec::new())
+            Ok((Vec::new(), false))
         }
         Err(error) => Err(error),
     }

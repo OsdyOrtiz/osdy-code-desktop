@@ -100,6 +100,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Aún no hay recuerdos de este proyecto. el Gentleman guarda aquí decisiones, errores y hallazgos mientras trabajas."
         }
         "No memories match." => "No hay recuerdos que coincidan.",
+        "Load older memories" => "Cargar recuerdos anteriores",
         "{count} revision" => "{count} revisión",
         "{count} revisions" => "{count} revisiones",
         "Memory" => "Memoria",

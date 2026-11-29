@@ -48,6 +48,19 @@ pub fn parse_observations(value: serde_json::Value) -> Vec<Observation> {
     }
 }
 
+/// Observations the Memory screen adds per step while browsing with an
+/// empty search.
+pub const RECENT_PAGE: usize = 60;
+
+/// `/observations/recent` has no offset, so browsing further asks again for
+/// the `shown` newest plus one: the extra row only tells whether Engram holds
+/// more, and is dropped.
+pub fn recent_page(mut items: Vec<Observation>, shown: usize) -> (Vec<Observation>, bool) {
+    let more = items.len() > shown;
+    items.truncate(shown);
+    (items, more)
+}
+
 /// What the Memory screen opens on: a project's memories, and one of them
 /// selected (its detail shown) when known.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,7 +89,7 @@ pub fn status_target(status: &str) -> Option<MemoryTarget> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryTarget, encode, parse_observations, status_target};
+    use super::{MemoryTarget, encode, parse_observations, recent_page, status_target};
 
     #[test]
     fn observations_and_search_results_parse() {
@@ -98,6 +111,23 @@ mod tests {
             (7, "decision", Some("arch/ui"))
         );
         assert!(parse_observations(serde_json::json!({"error": "x"})).is_empty());
+    }
+
+    #[test]
+    fn a_recent_page_shows_what_was_asked_and_knows_if_more_remain() {
+        let rows = |n: i64| -> Vec<_> {
+            parse_observations(serde_json::Value::Array(
+                (1..=n).map(|id| serde_json::json!({ "id": id })).collect(),
+            ))
+        };
+        let ids = |(items, more): (Vec<super::Observation>, bool)| {
+            (items.iter().map(|o| o.id).collect::<Vec<_>>(), more)
+        };
+        // The probe row past the page is not shown, and says there's more.
+        assert_eq!(ids(recent_page(rows(3), 2)), (vec![1, 2], true));
+        // Exactly a page, or less, is the end.
+        assert_eq!(ids(recent_page(rows(2), 2)), (vec![1, 2], false));
+        assert_eq!(ids(recent_page(rows(1), 2)), (vec![1], false));
     }
 
     #[test]
