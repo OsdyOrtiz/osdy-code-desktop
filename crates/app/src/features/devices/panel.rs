@@ -138,6 +138,8 @@ impl DevicePanel {
         if !self.visible || self.slide.is_some_and(|(_, opening)| !opening) {
             return;
         }
+        self.pending.clear();
+        self.following.clear();
         if self.mode == Mode::Docked && !self.dock_suspended {
             self.start_slide(false, cx);
             cx.emit(DevicePanelEvent::Layout);
@@ -220,7 +222,7 @@ impl DevicePanel {
     }
 
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
-        if self.visible && !self.dock_suspended {
+        if self.visible {
             self.hide(cx)
         } else {
             self.show(cx)
@@ -249,6 +251,11 @@ impl DevicePanel {
     /// Show `device` in its tab (a new one, or the one it has), booting it
     /// when it's off.
     pub fn open(&mut self, device: Device, cx: &mut Context<Self>) {
+        self.select_device(device, cx);
+        self.show(cx);
+    }
+
+    fn select_device(&mut self, device: Device, cx: &mut Context<Self>) {
         let index = match self
             .tabs
             .iter()
@@ -269,7 +276,6 @@ impl DevicePanel {
         }
         self.picking = false;
         self.activate(index, cx);
-        self.show(cx);
     }
 
     /// `gentle-device open <query>`: the device with that name or id.
@@ -374,11 +380,12 @@ impl DevicePanel {
                 tab.device = device.clone();
             }
         }
-        // Devices agents asked for by name, now that the list has them.
+        // The requests already showed the panel. Discovery only selects tabs,
+        // without claiming the dock again.
         let pending = std::mem::take(&mut self.pending);
         for query in pending {
             match self.hub.read(cx).find(&query).cloned() {
-                Some(device) => self.open(device, cx),
+                Some(device) => self.select_device(device, cx),
                 None => self.pending.push(query),
             }
         }
@@ -403,7 +410,7 @@ impl DevicePanel {
             }
         });
         for device in found {
-            self.open(device, cx);
+            self.select_device(device, cx);
         }
         // The active tab's viewer, once its device runs and the panel shows.
         let visible = self.visible;
@@ -873,5 +880,132 @@ impl HubNote {
                 )
                 .into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+
+    use super::{Device, DevicePanel, LaunchIntent, Platform, State, hub};
+
+    fn panel(cx: &mut TestAppContext) -> Entity<DevicePanel> {
+        cx.update(|cx| {
+            hub(cx).update(cx, |hub, cx| hub.set_prefs(Default::default(), cx));
+            cx.new(DevicePanel::new)
+        })
+    }
+
+    fn device(id: &str) -> Device {
+        Device {
+            platform: Platform::Android,
+            name: format!("Emulator {id}"),
+            id: id.into(),
+            state: State::Ready,
+            os: None,
+        }
+    }
+
+    fn discover(cx: &mut TestAppContext, device: Device) {
+        cx.update(|cx| {
+            hub(cx).update(cx, |hub, cx| hub.apply_list(Ok((vec![device], vec![])), cx));
+        });
+    }
+
+    #[gpui::test]
+    fn delayed_device_discovery_preserves_dock_priority(cx: &mut TestAppContext) {
+        let panel = panel(cx);
+        for followed in [false, true] {
+            let device = device(if followed { "followed" } else { "named" });
+            let priority = cx.update(|cx| {
+                panel.update(cx, |panel, cx| {
+                    if followed {
+                        panel.follow(
+                            LaunchIntent {
+                                platform: device.platform,
+                                id: Some(device.id.clone()),
+                            },
+                            cx,
+                        );
+                    } else {
+                        panel.open_query(device.name.clone(), cx);
+                    }
+                    // Simulate a newer dock taking the slot while discovery is pending.
+                    panel.set_placement(false, true, cx);
+                    panel.requested_at().unwrap()
+                })
+            });
+            discover(cx, device.clone());
+            cx.update(|cx| {
+                let panel = panel.read(cx);
+                assert_eq!(panel.requested_at(), Some(priority));
+                assert!(panel.visible());
+                assert!(!panel.picking);
+                assert_eq!(panel.tabs[panel.active].device, device);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn delayed_device_discovery_does_not_reverse_a_close(cx: &mut TestAppContext) {
+        let panel = panel(cx);
+        let device = device("closing");
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_query(device.name.clone(), cx);
+                panel.follow(
+                    LaunchIntent {
+                        platform: device.platform,
+                        id: Some(device.id.clone()),
+                    },
+                    cx,
+                );
+                panel.hide(cx);
+                assert_eq!(panel.requested_at(), None);
+                assert!(panel.visible(), "the hide slide is still running");
+            });
+        });
+        discover(cx, device);
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                assert_eq!(panel.requested_at(), None);
+                panel.set_placement(false, true, cx);
+                panel.set_placement(false, false, cx);
+                assert!(!panel.visible());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn toggle_closes_a_suspended_devices_dock(cx: &mut TestAppContext) {
+        let panel = panel(cx);
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.toggle(cx);
+                assert!(panel.visible());
+                panel.set_placement(false, true, cx);
+                panel.toggle(cx);
+                assert!(!panel.visible());
+                panel.set_placement(false, false, cx);
+                assert!(!panel.visible(), "space returning must not reopen the dock");
+                panel.toggle(cx);
+                assert!(panel.visible(), "a new request can reopen the dock");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_known_device_shows_its_tab(cx: &mut TestAppContext) {
+        let panel = panel(cx);
+        let device = device("known");
+        discover(cx, device.clone());
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_query(device.name.clone(), cx);
+                assert!(panel.visible());
+                assert!(!panel.picking);
+                assert_eq!(panel.tabs[panel.active].device, device);
+            });
+        });
     }
 }
