@@ -40,6 +40,7 @@ pub mod pixel_font;
 pub mod preview;
 pub mod profiles;
 pub mod prompt_history;
+pub mod quit;
 pub mod screen;
 pub mod scroll;
 pub mod sessions;

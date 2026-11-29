@@ -59,6 +59,7 @@ mod menu;
 mod overlays;
 mod panes;
 mod persistence;
+mod quit;
 mod render;
 mod sidebar_motion;
 mod sidebars;

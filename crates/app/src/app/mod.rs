@@ -50,7 +50,6 @@ pub fn run(
             crate::features::diagnostics::start(cx);
 
             bind_keys(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_action(|_: &ZoomIn, cx| step_interface_size(interface_size::bigger, cx));
             cx.on_action(|_: &ZoomOut, cx| step_interface_size(interface_size::smaller, cx));
             cx.on_action(|_: &ActualSize, cx| {
@@ -85,9 +84,30 @@ pub fn run(
                     Workspace::new(folder.clone(), prompt.clone(), url.clone(), window, cx)
                 });
                 integration::attach_sidebar(&workspace, window, cx);
+                // Closing the window quits: ask first when work would stop.
+                let closing = workspace.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    closing
+                        .update(cx, |w, cx| w.may_close(window, cx))
+                        .unwrap_or(true)
+                });
                 workspace
             })
             .expect("failed to open the Osdy Code Desktop window");
+            // ⌘Q / Ctrl+Q and the menu's Quit ask first too. A key's action
+            // arrives while the window is busy dispatching it: ask after.
+            let quitting = workspace.downgrade();
+            cx.on_action(move |_: &Quit, cx| {
+                let quitting = quitting.clone();
+                cx.defer(move |cx| {
+                    let asked = handle.update(cx, |_, window, cx| {
+                        quitting.update(cx, |w, cx| w.request_quit(window, cx))
+                    });
+                    if !matches!(asked, Ok(Ok(()))) {
+                        cx.quit();
+                    }
+                });
+            });
             // Requests from later launches: bring this window forward and act on them.
             // Weak, so quitting releases the workspace (and stops its tabs' backends).
             let workspace = workspace.downgrade();

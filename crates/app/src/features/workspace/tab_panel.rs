@@ -1017,8 +1017,8 @@ mod tests {
     use gpui_kit::{AppContext as _, Context, Task, TestAppContext, Window, WindowOptions};
 
     use super::super::{
-        DevicePanel, Invisible, Music, Notices, PaneFactories, PaneItem, TabLayout, TabSelection,
-        Workspace,
+        DevicePanel, Invisible, Music, Notices, Pane, PaneFactories, PaneItem, TabLayout,
+        TabSelection, Workspace,
     };
 
     use crate::features::workspace::Overlay;
@@ -1577,6 +1577,40 @@ mod tests {
                 assert_eq!(ws.spaces.len(), 2, "nothing closes before the answer");
             },
         );
+    }
+
+    /// Quitting closes at once with nothing to lose, and asks otherwise.
+    #[gpui::test]
+    fn quitting_asks_only_when_something_would_be_lost(cx: &mut TestAppContext) {
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            assert!(ws.may_close(window, cx));
+            assert!(!window.has_active_dialog(cx));
+            let item = PaneItem {
+                kind: PaneKind::File,
+                view: cx.new(|_| Invisible).into(),
+                focus: cx.focus_handle(),
+                title: Rc::new(|_| "notes.md".into()),
+                unsaved: Some(Rc::new(|_| true)),
+            };
+            ws.panes.insert(
+                1,
+                Pane {
+                    item,
+                    session: None,
+                    cwd: std::env::temp_dir(),
+                    path: None,
+                    session_file: None,
+                    conversation: 0,
+                    title: "notes.md".into(),
+                    running: false,
+                    needs_you: false,
+                    background: gentle_core::background::Background::default(),
+                    _subscriptions: Vec::new(),
+                },
+            );
+            assert!(!ws.may_close(window, cx));
+            assert!(window.has_active_dialog(cx));
+        });
     }
 
     #[gpui::test]

@@ -289,6 +289,11 @@ impl Render for Workspace {
             .children(crate::shared::backdrop::layer(window, cx))
             .child(
                 TitleBar::new()
+                    // Linux draws its own close button, which would remove
+                    // the window without the platform's should-close check.
+                    .on_close_window(
+                        cx.listener(|this, _, window, cx| this.request_quit(window, cx)),
+                    )
                     .h(rems(TITLE_BAR_HEIGHT / 16.))
                     .bg(gpui_kit::transparent_black())
                     .child(
