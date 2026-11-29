@@ -1311,8 +1311,10 @@ pub(super) mod tests {
         check(&mut cx, &root);
         workspace.update_in(&mut cx, |ws, window, cx| ws.activate(2, window, cx));
         check(&mut cx, &linked);
+        // Closing the shown tab goes back to the one shown before it (the
+        // workspace folder's), and the sidebar follows.
         workspace.update_in(&mut cx, |ws, window, cx| ws.close_tab_now(2, window, cx));
-        check(&mut cx, &linked);
+        check(&mut cx, &root);
         workspace.update_in(&mut cx, |ws, window, cx| ws.close_tab_now(1, window, cx));
         check(&mut cx, &root);
 
