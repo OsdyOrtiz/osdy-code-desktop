@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use gentle_core::git::refs::{
-    HeadInfo, REF_FORMAT, RefKind, RefsSnapshot, parse_left_right, parse_refs, parse_stashes,
-    parse_submodules, parse_worktrees, worktree_path,
+    HeadInfo, REF_FORMAT, RefKind, RefsSnapshot, Worktree, parse_left_right, parse_refs,
+    parse_stashes, parse_submodules, parse_worktrees, worktree_path,
 };
 use gentle_core::git::status::parse_status_v2;
 
@@ -126,6 +126,22 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
         worktrees,
         submodules,
     })
+}
+
+/// Openable worktrees, including the main one, for the title-bar picker.
+pub(crate) fn context_worktrees(toplevel: &Path) -> Vec<(bool, Worktree)> {
+    let Some(raw) = git(toplevel, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    parse_worktrees(&raw)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, tree)| !tree.bare && !tree.prunable)
+        .filter_map(|(index, mut tree)| {
+            tree.path = backend::host_path(toplevel, &tree.path.to_string_lossy());
+            tree.path.is_dir().then_some((index == 0, tree))
+        })
+        .collect()
 }
 
 /// Check out a remote branch as a new local branch tracking it.

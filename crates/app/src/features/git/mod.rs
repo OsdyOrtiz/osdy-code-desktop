@@ -30,6 +30,7 @@ pub use gentle_core::git::status::{
     ChangeGroup, EntryKind, GitSnapshot, StatusEntry, WorkTree, change_groups,
 };
 pub use log::{History, Scope, earlier, history};
+pub(crate) use refs::context_worktrees;
 pub use refs::{
     StashAction, add_worktree, checkout_remote, prune_worktrees, refs_snapshot, remove_worktree,
     stash,
@@ -53,6 +54,43 @@ pub fn toplevel(cwd: &Path) -> Option<PathBuf> {
     let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
     let top = top.trim();
     (!top.is_empty()).then(|| crate::features::backend::host_path(cwd, top))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TitleHead {
+    Branch(String),
+    Detached(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TitleContextGit {
+    pub(crate) toplevel: PathBuf,
+    pub(crate) head: TitleHead,
+    pub(crate) linked_worktree: bool,
+}
+
+/// HEAD and worktree identity only; no status, history, or index scan.
+pub(crate) fn title_context(cwd: &Path) -> Option<TitleContextGit> {
+    let toplevel = toplevel(cwd)?;
+    let head = if let Some(reference) = git(cwd, &["symbolic-ref", "-q", "HEAD"]) {
+        let name = reference.trim_end();
+        TitleHead::Branch(name.strip_prefix("refs/heads/").unwrap_or(name).into())
+    } else {
+        let sha = git(cwd, &["rev-parse", "--short", "HEAD"])?;
+        TitleHead::Detached(sha.trim_end().into())
+    };
+    // A main worktree owns the common directory, even with a separate git
+    // directory. A linked worktree has its own per-worktree Git directory.
+    let local = git(cwd, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    let common = git(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Some(TitleContextGit {
+        toplevel,
+        head,
+        linked_worktree: local != common,
+    })
 }
 
 /// The last year's commit times (Unix seconds) on every ref, merges aside,
@@ -149,6 +187,82 @@ mod tests {
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
             .unwrap();
         Some(dir)
+    }
+
+    #[test]
+    fn title_context_reports_the_worktree_and_head_without_requiring_a_commit() {
+        struct TempRepo(PathBuf);
+        impl Drop for TempRepo {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let scratch = TempRepo(std::env::temp_dir().join(format!(
+            "gentle-title-context-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let main = scratch.0.join("project");
+        let subfolder = main.join("nested folder");
+        std::fs::create_dir_all(&subfolder).unwrap();
+        assert_eq!(title_context(&subfolder), None);
+
+        let sh = |args: &[&str]| run(&main, args).unwrap();
+        sh(&["init", "-q", "-b", "main"]);
+        let top = toplevel(&main).unwrap();
+        assert_eq!(
+            title_context(&subfolder),
+            Some(TitleContextGit {
+                toplevel: top,
+                head: TitleHead::Branch("main".into()),
+                linked_worktree: false,
+            })
+        );
+
+        sh(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "test",
+            "--allow-empty",
+        ]);
+        let linked = add_worktree(&main, "feature/context", true).unwrap();
+        let linked_top = toplevel(&linked).unwrap();
+        assert_eq!(
+            title_context(&linked),
+            Some(TitleContextGit {
+                toplevel: linked_top.clone(),
+                head: TitleHead::Branch("feature/context".into()),
+                linked_worktree: true,
+            })
+        );
+        run(&linked, &["switch", "--detach", "-q"]).unwrap();
+        let sha = sh(&["rev-parse", "--short", "HEAD"]);
+        assert_eq!(
+            title_context(&linked),
+            Some(TitleContextGit {
+                toplevel: linked_top.clone(),
+                head: TitleHead::Detached(sha.trim().into()),
+                linked_worktree: true,
+            })
+        );
+        let trees = context_worktrees(&linked_top);
+        assert_eq!(trees.len(), 2);
+        assert!(trees[0].0);
+        assert_eq!(trees[0].1.path, toplevel(&main).unwrap());
+        assert_eq!(trees[0].1.branch.as_deref(), Some("main"));
+        assert!(!trees[1].0);
+        assert_eq!(trees[1].1.path, linked_top);
+        assert!(trees[1].1.detached);
     }
 
     /// The real git commands against a throwaway repository.

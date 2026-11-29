@@ -33,7 +33,7 @@ fn git_command(root: &Path) -> Command {
 }
 
 /// Local branches, `(name, is_current)`; empty outside a repository.
-pub(super) fn list_branches(root: &Path) -> Vec<(String, bool)> {
+pub(crate) fn list_branches(root: &Path) -> Vec<(String, bool)> {
     let Ok(out) = git_command(root)
         .args(["branch", "--format=%(HEAD)%(refname:short)"])
         .output()

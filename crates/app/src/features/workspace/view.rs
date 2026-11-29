@@ -1017,6 +1017,7 @@ mod tests {
                             Space::new("B".into(), std::env::temp_dir()),
                         ],
                         current: 0,
+                        title_context: Default::default(),
                         panes: HashMap::new(),
                         next_id: 0,
                         overlay: None,

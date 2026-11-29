@@ -186,6 +186,7 @@ impl Render for Workspace {
         {
             tab.state.set_focused(inside);
         }
+        self.sync_title_context(cx);
         let has_files_sidebar = self.sidebar.is_some();
         let vertical_tabs = self.tab_layout == TabLayout::Vertical;
         let window_px_at_100 =
@@ -316,6 +317,9 @@ impl Render for Workspace {
                                         }),
                                     )
                                     .child(self.render_workspace_chip(cx))
+                                    .when(crate::shared::themes::context_bar_visible(), |row| {
+                                        row.child(self.render_title_context(window_px_at_100, cx))
+                                    })
                                     .when(vertical_tabs, |row| {
                                         row.child(self.new_tab_button("title-new-tab", None, cx))
                                     })

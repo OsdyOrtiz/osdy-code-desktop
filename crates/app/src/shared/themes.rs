@@ -679,6 +679,14 @@ pub fn read_interface_size(path: &Path) -> Option<u16> {
     interface_size::from_factor(read_key(path, "interfaceScale")?.as_f64()?)
 }
 
+/// Whether the title bar shows folder, branch and worktree context. Older
+/// settings files keep the visible default, as do invalid values.
+pub fn read_context_bar_visible(path: &Path) -> bool {
+    read_key(path, "contextBarVisible")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
 /// `key` of the app's settings file, if the file and the key exist.
 pub(crate) fn read_key(path: &Path, key: &str) -> Option<Value> {
     read_settings(path)?.get(key).cloned()
@@ -777,6 +785,11 @@ pub fn write_interface_size(path: &Path, percent: u16) -> std::io::Result<()> {
         "interfaceScale",
         Value::from(interface_size::factor(percent)),
     )
+}
+
+/// Persist the title-bar context preference without changing other settings.
+pub fn write_context_bar_visible(path: &Path, visible: bool) -> std::io::Result<()> {
+    write_key(path, "contextBarVisible", Value::Bool(visible))
 }
 
 /// A font the user can choose; each has its own `settings.json` key.
@@ -1093,6 +1106,10 @@ pub fn init(cx: &mut App) {
         .as_deref()
         .and_then(read_interface_size)
         .unwrap_or(interface_size::DEFAULT);
+    CONTEXT_BAR_VISIBLE.store(
+        store.as_deref().is_none_or(read_context_bar_visible),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut chosen = store.as_deref().map(read_fonts).unwrap_or_default();
     let mut names = None;
     for slot in FontSlot::ALL {
@@ -1390,6 +1407,30 @@ pub fn set_interface_size(percent: u16, cx: &mut App) {
         cx.background_executor()
             .spawn(async move {
                 let _ = write_interface_size(&path, percent);
+            })
+            .detach();
+    }
+}
+
+/// Whether the title bar shows folder, branch and worktree context.
+static CONTEXT_BAR_VISIBLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn context_bar_visible() -> bool {
+    CONTEXT_BAR_VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Show or hide the title-bar context in every window and persist it. The
+/// workspace selector is not affected.
+pub fn set_context_bar_visible(visible: bool, cx: &mut App) {
+    if CONTEXT_BAR_VISIBLE.swap(visible, std::sync::atomic::Ordering::Relaxed) == visible {
+        return;
+    }
+    cx.refresh_windows();
+    if let Some(path) = store_path() {
+        cx.background_executor()
+            .spawn(async move {
+                let _ = write_context_bar_visible(&path, visible);
             })
             .detach();
     }
@@ -1752,6 +1793,27 @@ mod tests {
         assert_eq!(value["interfaceScale"], 1.25);
         std::fs::write(&path, r#"{"interfaceScale": "big"}"#).unwrap();
         assert_eq!(read_interface_size(&path), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn context_bar_preference_defaults_to_shown_and_round_trips() {
+        let dir = scratch("context-bar");
+        let path = dir.join("settings.json");
+        assert!(read_context_bar_visible(&path));
+
+        std::fs::write(&path, r#"{"theme":"Clay","keep":1}"#).unwrap();
+        write_context_bar_visible(&path, false).unwrap();
+        assert!(!read_context_bar_visible(&path));
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["contextBarVisible"], false);
+        assert_eq!(value["theme"], "Clay");
+        assert_eq!(value["keep"], 1);
+
+        write_context_bar_visible(&path, true).unwrap();
+        assert!(read_context_bar_visible(&path));
+        std::fs::write(&path, r#"{"contextBarVisible":"hidden"}"#).unwrap();
+        assert!(read_context_bar_visible(&path));
         let _ = std::fs::remove_dir_all(dir);
     }
 

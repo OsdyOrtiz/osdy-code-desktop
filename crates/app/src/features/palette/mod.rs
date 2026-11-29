@@ -25,9 +25,8 @@ mod sources;
 mod view;
 
 use commands::{card_rows, command_row, screen_rows};
-use sources::list_branches;
 pub use sources::switch_branch;
-pub(crate) use sources::walk_files;
+pub(crate) use sources::{list_branches, walk_files};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteAction {

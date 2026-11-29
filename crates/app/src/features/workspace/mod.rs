@@ -52,6 +52,8 @@ mod actions;
 mod badge;
 mod closed;
 mod commands;
+mod context;
+mod context_actions;
 mod layout;
 mod menu;
 mod overlays;
@@ -423,6 +425,7 @@ impl Render for Invisible {
 pub struct Workspace {
     spaces: Vec<Space>,
     current: usize,
+    title_context: context::TitleContext,
     panes: HashMap<PaneId, Pane>,
     next_id: usize,
     overlay: Option<(Overlay, Subscription)>,
@@ -597,6 +600,7 @@ impl Workspace {
         let mut this = Self {
             current: saved.current.min(spaces.len().saturating_sub(1)),
             spaces,
+            title_context: context::TitleContext::default(),
             panes: HashMap::new(),
             next_id: 0,
             overlay: None,

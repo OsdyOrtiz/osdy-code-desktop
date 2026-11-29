@@ -1053,6 +1053,7 @@ pub(super) mod tests {
                 let workspace = cx.new(|cx| Workspace {
                     spaces: vec![Space::new("Pages".into(), root)],
                     current: 0,
+                    title_context: Default::default(),
                     panes: HashMap::new(),
                     next_id: 1,
                     overlay: None,
