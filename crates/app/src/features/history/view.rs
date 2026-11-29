@@ -758,7 +758,7 @@ impl HistoryView {
                     d.child(Spinner::new().xsmall().color(ui::muted()))
                 })
                 .into_any_element(),
-            Line::Commit(i) => self.render_commit(row, i, window, cx),
+            Line::Commit(i, graph_index) => self.render_commit(row, i, graph_index, window, cx),
         }
     }
 
@@ -836,11 +836,12 @@ impl HistoryView {
         &self,
         row: Stateful<Div>,
         i: usize,
+        graph_index: usize,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let commit = &self.commits[i];
-        let Some(graph_row) = self.graph.rows.get(i) else {
+        let Some(graph_row) = self.graph.rows.get(graph_index) else {
             return row.into_any_element();
         };
         let filtering = self.filtering();

@@ -24,12 +24,12 @@ pub use changes::{
     commit, discard, last_commit_message, push, stage, stage_tracked, staged_diff, stash_count,
     stash_push, unstage, unstage_all, work_tree,
 };
-pub use gentle_core::git::log::{Commit, Graph};
+pub use gentle_core::git::log::{Commit, Graph, GraphMode};
 pub use gentle_core::git::refs::{RefEntry, RefsSnapshot, Worktree};
 pub use gentle_core::git::status::{
     ChangeGroup, EntryKind, GitSnapshot, StatusEntry, WorkTree, change_groups,
 };
-pub use log::{History, Scope, earlier, history};
+pub use log::{History, Scope, earlier, graph_mode, history, history_mode, save_graph_mode};
 pub use refs::{
     DIRTY_WORKTREE, StashAction, WorktreeRemoval, add_worktree, checkout_remote,
     default_worktree_path, linked_worktree_label, preview_prune_worktrees, prune_worktrees,
@@ -37,8 +37,26 @@ pub use refs::{
 };
 pub use snapshot::snapshot;
 
+fn git_command(cwd: &Path, env: &[(&str, &str)]) -> std::process::Command {
+    let command = crate::features::backend::git(cwd, env);
+    #[cfg(test)]
+    let command = {
+        let mut command = command;
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            command.env_remove(key);
+        }
+        command
+    };
+    command
+}
+
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let mut command = crate::features::backend::git(cwd, &[]);
+    let mut command = git_command(cwd, &[]);
     command
         .args(args)
         .stdin(Stdio::null())
@@ -98,7 +116,7 @@ fn run(cwd: &Path, args: &[&str]) -> GitResult<String> {
 fn run_output(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> GitResult<Output> {
     let mut vars = vec![("GIT_TERMINAL_PROMPT", "0")];
     vars.extend_from_slice(env);
-    let mut command = crate::features::backend::git(cwd, &vars);
+    let mut command = git_command(cwd, &vars);
     command.args(args).stdin(Stdio::null());
     let out = command.output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() {

@@ -14,16 +14,18 @@ mod ops;
 mod view;
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gentle_core::git::activity::{Activity, activity, count_days, local_day};
+use gentle_core::git::log::{VisibleHistory, visible_history};
 use gentle_core::git::ops::{CommitFile, PullMode};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use crate::features::files::Text;
-use crate::features::git::{self, Commit, Graph, History, Scope};
+use crate::features::git::{self, Commit, Graph, GraphMode, History, Scope};
 use crate::platform::ides;
 use crate::shared::i18n::{language, t};
 
@@ -35,8 +37,8 @@ const PAGE: usize = 200;
 enum Line {
     /// The work tree has changes on top of HEAD.
     Uncommitted,
-    /// A commit by its index in the loaded history.
-    Commit(usize),
+    /// A commit's index in the loaded history, and its row in the visible graph.
+    Commit(usize, usize),
     /// Older commits not loaded yet, by count.
     Earlier(usize),
 }
@@ -67,6 +69,9 @@ enum Source {
 pub struct HistoryView {
     toplevel: PathBuf,
     scope: Scope,
+    preferred_mode: GraphMode,
+    expanded_merges: HashSet<String>,
+    folded_counts: HashMap<String, usize>,
     limit: usize,
     /// `None` until the first read, `Some(None)` outside a repository.
     history: Option<Option<History>>,
@@ -140,6 +145,9 @@ impl HistoryView {
         let mut this = Self {
             toplevel: cwd.clone(),
             scope: Scope::Head,
+            preferred_mode: GraphMode::default(),
+            expanded_merges: HashSet::new(),
+            folded_counts: HashMap::new(),
             limit: PAGE,
             history: None,
             commits: Rc::new(Vec::new()),
@@ -208,6 +216,7 @@ impl HistoryView {
     fn reload(&mut self, cx: &mut Context<Self>) {
         let cwd = self.toplevel.clone();
         let scope = self.scope.clone();
+        let preferred = self.read().map(|_| self.preferred_mode);
         let limit = self.limit;
         self.loading = true;
         self.read_activity(cx);
@@ -216,7 +225,10 @@ impl HistoryView {
                 .background_executor()
                 .spawn(async move {
                     let toplevel = git::toplevel(&cwd)?;
-                    git::history(&toplevel, &scope, limit).map(|h| (toplevel, h))
+                    let preferred = preferred.unwrap_or_else(|| git::graph_mode(&toplevel));
+                    let mode = Self::mode_for_scope(&scope, preferred);
+                    git::history_mode(&toplevel, &scope, limit, mode)
+                        .map(|history| (toplevel, preferred, history))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -302,19 +314,21 @@ impl HistoryView {
         cx.notify();
     }
 
-    fn apply(&mut self, read: Option<(PathBuf, History)>, cx: &mut Context<Self>) {
+    fn apply(&mut self, read: Option<(PathBuf, GraphMode, History)>, cx: &mut Context<Self>) {
         self.now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        let Some((toplevel, mut history)) = read else {
+        let Some((toplevel, preferred_mode, mut history)) = read else {
             self.history = Some(None);
             self.commits = Rc::new(Vec::new());
             self.graph = Rc::new(Graph::default());
+            self.folded_counts.clear();
             self.lines = Rc::new(Vec::new());
             self.detail = None;
             return;
         };
         self.toplevel = toplevel;
+        self.preferred_mode = preferred_mode;
         self.scope = history.scope.clone();
         // The list reads the commits from `self.commits`; the rest of the
         // read stays in `self.history`.
@@ -336,7 +350,6 @@ impl HistoryView {
 
     /// List `commits` with their graph, and look up their authors' pictures.
     fn show_commits(&mut self, commits: Vec<Commit>, cx: &mut Context<Self>) {
-        self.graph = Rc::new(gentle_core::git::log::layout(&commits));
         self.commits = Rc::new(commits);
         self.relayout();
         let github = self.read().and_then(|h| h.github.clone());
@@ -352,25 +365,39 @@ impl HistoryView {
             self.lines = Rc::new(Vec::new());
             return;
         };
-        let filtering = !self.query.is_empty();
-        let mut lines = Vec::with_capacity(self.commits.len() + 2);
-        if history.dirty && !self.commits.is_empty() && !filtering {
+        let filtering = self.filtering();
+        let dirty = history.dirty;
+        let earlier = history.total.saturating_sub(self.commits.len());
+        let mode = match self.mode() {
+            // Search also finds loaded commits that Smart normally hides.
+            GraphMode::Smart if filtering => GraphMode::Full,
+            mode => mode,
+        };
+        let VisibleHistory {
+            indices,
+            graph,
+            counts,
+        } = visible_history(&self.commits, mode, &self.expanded_merges);
+        self.graph = Rc::new(graph);
+        self.folded_counts = counts;
+
+        let mut lines = Vec::with_capacity(indices.len() + 2);
+        if dirty && !self.commits.is_empty() && !filtering {
             lines.push(Line::Uncommitted);
         }
         lines.extend(
-            self.commits
-                .iter()
+            indices
+                .into_iter()
                 .enumerate()
-                .filter(|(_, c)| !filtering || c.matches(&self.query))
-                .map(|(i, _)| Line::Commit(i)),
+                .filter(|(_, i)| !filtering || self.commits[*i].matches(&self.query))
+                .map(|(graph_index, i)| Line::Commit(i, graph_index)),
         );
-        let earlier = history.total.saturating_sub(self.commits.len());
         if earlier > 0 && !filtering {
             lines.push(Line::Earlier(earlier));
         }
         self.matched = lines
             .iter()
-            .filter(|l| matches!(l, Line::Commit(_)))
+            .filter(|l| matches!(l, Line::Commit(..)))
             .count();
         self.lines = Rc::new(lines);
     }
@@ -379,7 +406,61 @@ impl HistoryView {
         !self.query.is_empty()
     }
 
+    fn mode_for_scope(scope: &Scope, preferred: GraphMode) -> GraphMode {
+        // All refs has no single tip to fold around. It does not change the
+        // remembered preference for single-tip history.
+        if *scope == Scope::All {
+            GraphMode::Full
+        } else {
+            preferred
+        }
+    }
+
+    pub(crate) fn mode(&self) -> GraphMode {
+        Self::mode_for_scope(&self.scope, self.preferred_mode)
+    }
+
+    #[allow(dead_code, reason = "the graph-mode controls are added in T10")]
+    pub(crate) fn set_mode(&mut self, mode: GraphMode, cx: &mut Context<Self>) {
+        if self.read().is_none() {
+            return;
+        }
+        if self.preferred_mode != mode {
+            self.preferred_mode = mode;
+            if let Err(err) = git::save_graph_mode(&self.toplevel, mode) {
+                eprintln!("gentle-shell-gpui: could not save Git graph mode: {err}");
+            }
+        } else if self.mode() == mode {
+            return;
+        }
+
+        let scope = if mode != GraphMode::Full && self.scope == Scope::All {
+            Scope::Head
+        } else {
+            self.scope.clone()
+        };
+        self.show(scope, cx);
+    }
+
+    #[allow(dead_code, reason = "the per-merge control is added in T10")]
+    fn folded_count(&self, hash: &str) -> Option<usize> {
+        self.folded_counts.get(hash).copied()
+    }
+
+    #[allow(dead_code, reason = "the per-merge control is added in T10")]
+    fn toggle_merge(&mut self, hash: &str, cx: &mut Context<Self>) {
+        if self.folded_count(hash).is_none() {
+            return;
+        }
+        if !self.expanded_merges.remove(hash) {
+            self.expanded_merges.insert(hash.to_string());
+        }
+        self.relayout();
+        cx.notify();
+    }
+
     fn show(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.expanded_merges.clear();
         self.scope = scope;
         self.limit = PAGE;
         self.selected = None;
@@ -403,13 +484,14 @@ impl HistoryView {
         };
         let top = self.toplevel.clone();
         let scope = self.scope.clone();
+        let mode = self.mode();
         let skip = self.commits.len();
         let n = self.limit.saturating_sub(skip);
         self.loading = true;
         self._load = cx.spawn(async move |this, cx| {
             let page = cx
                 .background_executor()
-                .spawn(async move { git::earlier(&top, &scope, &tip, skip, n) })
+                .spawn(async move { git::earlier(&top, &scope, &tip, skip, n, mode) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
@@ -487,7 +569,7 @@ impl HistoryView {
         if let Some(row) = self
             .lines
             .iter()
-            .position(|l| matches!(l, Line::Commit(i) if *i == index))
+            .position(|l| matches!(l, Line::Commit(i, _) if *i == index))
         {
             self.scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
