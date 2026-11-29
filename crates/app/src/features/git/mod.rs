@@ -364,8 +364,10 @@ pub(super) mod tests {
             );
 
             let default = add_worktree(linked, "default", true, None, None).unwrap();
+            // The same folder, whatever separators Git printed (Windows'
+            // `git worktree list` uses forward slashes).
             assert_eq!(
-                default,
+                default.canonicalize().unwrap(),
                 main.canonicalize()
                     .unwrap()
                     .with_file_name("main.worktrees")
