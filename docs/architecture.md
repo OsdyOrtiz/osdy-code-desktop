@@ -236,6 +236,8 @@ git/
 ├── log.rs          # Git pane: the commits of HEAD, a branch or every ref, total, branches, dirty work tree, upstream, remotes, a command stopped midway
 └── ops.rs          # Git pane: fetch, pull, branch, tag, switch, checkout, cherry-pick, revert, reset, reword, remotes, LFS, continue or abort
 
+worktrees/          # mod.rs: worktree creation and safe removal overlays; workspace/worktrees.rs coordinates agent tabs
+
 history/            # mod.rs: HistoryView (a `PaneKind::History` pane, the Git pane), scope, paging, filter, selection and its details, the activity strip's read; ops.rs (actions off the UI thread, the inline prompt, confirmations); avatars.rs (authors' pictures: lookup, disk cache); graph.rs (paints a row's lanes), view.rs (header, toolbar, rows and their menus, details, activity strip, hover card, footer)
 
 genui/              # mod.rs: GenUi (surfaces rebuilt from the transcript, live card vs superseded rows, expanded); extension.rs + gentle-ui.ts (the Pi extension);
@@ -261,7 +263,7 @@ workspaces/         # mod.rs: saved model; store.rs (workspaces.json), tests.rs
 
 Tabs are `Tab { id, pinned, state }`: `TabState::Unbuilt(SavedTab)` until first shown (`ensure_tab_built`, called by `activate`, the one path that makes a tab the shown one), then `TabState::Built { tree, focused }`. Opening a workspace builds only its active tab; every workspace's tabs exist as unbuilt tabs from launch, so the sidebar, counts, search and menus see one model, and `persistence.rs` `saved_tab` writes an unbuilt tab back unchanged.
 
-The right Files / Changes / Branches sidebar is mounted by `app/integration.rs`. It follows the focused agent pane’s Git worktree, falling back to the exact workspace folder when that is the agent’s cwd or there is no worktree to follow. Within a workspace, a focus change only replaces the sidebar view when the resolved root changes. Switching workspaces still remounts the sidebar; explicitly changing the workspace folder still shows that folder. The worktree list matches each workspace’s agent tabs to the deepest containing worktree using normalized paths. Clicking a row reuses an existing agent tab through the workspace’s focus APIs. The two tab layouts share the linked-worktree label, resolved off-thread and cached per agent cwd.
+The right Files / Changes / Branches sidebar is mounted by `app/integration.rs`. It follows the focused agent pane’s Git worktree, falling back to the exact workspace folder when that is the agent’s cwd or there is no worktree to follow. Within a workspace, a focus change only replaces the sidebar view when the resolved root changes. Switching workspaces still remounts the sidebar; explicitly changing the workspace folder still shows that folder. The worktree list matches each workspace’s agent tabs to the deepest containing worktree using normalized paths. Clicking a row reuses an existing agent tab through the workspace’s focus APIs. The two tab layouts share the linked-worktree label, resolved off-thread and cached per agent cwd. `features/worktrees/` owns the create and remove screens; `workspace/worktrees.rs` opens them, routes Git work off-thread, and uses the existing tab close and startup-prompt paths.
 
 ## Data flow
 

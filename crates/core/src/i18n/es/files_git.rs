@@ -194,21 +194,37 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Drop {name}?" => "¿Eliminar {name}?",
         "Drop…" => "Eliminar…",
         "Filter refs" => "Filtrar referencias",
-        "from HEAD" => "desde HEAD",
         "Generate" => "Generar",
         "Generate message" => "Generar mensaje",
         "gentle-shell failed: {error}" => "gentle-shell falló: {error}",
         "gentle-shell returned no message" => "gentle-shell no devolvió ningún mensaje",
         "gone" => "ya no existe",
         "Group by folder" => "Agrupar por carpeta",
-        "Its folder {path} is deleted; the branch stays. git refuses while it has uncommitted changes." => {
-            "Se elimina la carpeta {path}, pero se conserva la rama. Git impide eliminarla si tiene cambios sin commit."
-        }
         "List" => "Lista",
         "locked" => "bloqueado",
         "Message (optional)" => "Mensaje (opcional)",
         "moved" => "movido",
         "New worktree" => "Nuevo árbol de trabajo",
+        "New worktree…" => "Nuevo árbol de trabajo…",
+        "New agent in worktree…" => "Nuevo agente en un árbol de trabajo…",
+        "Create a worktree and open an agent in it" => {
+            "Crea un árbol de trabajo y abre un agente en él"
+        }
+        "New branch" => "Nueva rama",
+        "Base" => "Base",
+        "Destination folder" => "Carpeta de destino",
+        "Initial prompt (optional)" => "Instrucción inicial (opcional)",
+        "Create worktree and open agent" => "Crear árbol de trabajo y abrir agente",
+        "Enter a branch name." => "Escribe el nombre de la rama.",
+        "Enter a valid Git branch name." => "Escribe un nombre de rama válido en Git.",
+        "Enter a destination folder." => "Indica una carpeta de destino.",
+        "That branch already exists." => "Esa rama ya existe.",
+        "That local branch no longer exists." => "Esa rama local ya no existe.",
+        "That branch already has a worktree." => "Esa rama ya tiene un árbol de trabajo.",
+        "The destination folder already exists." => "La carpeta de destino ya existe.",
+        "Git cannot reach the destination folder." => {
+            "Git no puede acceder a la carpeta de destino."
+        }
         "New worktree on branch “{name}”" => "Nuevo árbol de trabajo en la rama «{name}»",
         "No commits yet" => "Todavía no hay commits",
         "No refs match “{query}”" => "Ninguna referencia coincide con «{query}»",
@@ -239,7 +255,32 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Reading git status…" => "Consultando el estado de Git…",
         "Reading refs…" => "Leyendo referencias…",
         "Remotes" => "Remotos",
-        "Remove the “{title}” worktree?" => "¿Eliminar el árbol de trabajo «{title}»?",
+        "Reading worktree status…" => "Consultando el estado del árbol de trabajo…",
+        "Remove worktree" => "Eliminar árbol de trabajo",
+        "Removing this worktree deletes its folder and closes the listed tabs." => {
+            "Eliminar este árbol de trabajo borra su carpeta y cierra las pestañas de la lista."
+        }
+        "This worktree has uncommitted changes. Commit or discard them before removing it." => {
+            "Este árbol de trabajo tiene cambios sin commit. Crea un commit o descarta los cambios antes de eliminarlo."
+        }
+        "Save unsaved editors in the listed tabs before removing this worktree." => {
+            "Guarda los cambios pendientes en los editores de estas pestañas antes de eliminar el árbol de trabajo."
+        }
+        "Also delete branch {name} (only if merged)" => {
+            "Eliminar también la rama {name} (solo si está fusionada)"
+        }
+        "This worktree is no longer available for removal." => {
+            "Este árbol de trabajo ya no se puede eliminar."
+        }
+        "The worktree or its tabs changed. Review the list again." => {
+            "El árbol de trabajo o sus pestañas cambiaron. Revisa la lista de nuevo."
+        }
+        "The worktree branch changed. Review its removal again." => {
+            "La rama del árbol de trabajo cambió. Vuelve a revisar qué se va a eliminar."
+        }
+        "Worktree removed, but Git did not delete the branch: {error}" => {
+            "Se eliminó el árbol de trabajo, pero Git no eliminó la rama: {error}"
+        }
         "Remove worktree…" => "Eliminar árbol de trabajo…",
         "Repository: {path}" => "Repositorio: {path}",
         "Rewrite the last commit instead of making a new one" => {

@@ -127,6 +127,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
             PaletteAction::NewTab,
         ),
         row(
+            IconName::FolderGit,
+            "New agent in worktree…",
+            t("Create a worktree and open an agent in it"),
+            PaletteAction::NewWorktree,
+        ),
+        row(
             IconName::SquareTerminal,
             "New terminal tab",
             t("A shell in the same folder"),

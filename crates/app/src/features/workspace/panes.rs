@@ -1081,7 +1081,7 @@ impl Workspace {
         self.close_tab_now_in_space(self.current, index, window, cx);
     }
 
-    fn close_tab_now_in_space(
+    pub(super) fn close_tab_now_in_space(
         &mut self,
         space: usize,
         index: usize,

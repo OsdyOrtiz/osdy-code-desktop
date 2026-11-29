@@ -294,6 +294,7 @@ impl Workspace {
             // An install is running: the screen stays until it ends.
             Some((Overlay::Onboarding(view), _)) if view.read(cx).busy() => {}
             Some((Overlay::Welcome(view), _)) if view.read(cx).busy(cx) => {}
+            Some((Overlay::Worktree(view), _)) if view.read(cx).busy() => {}
             Some(_) => self.close_overlay(window, cx),
             None => cx.propagate(),
         }

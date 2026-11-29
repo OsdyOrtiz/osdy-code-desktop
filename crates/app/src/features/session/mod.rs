@@ -502,6 +502,11 @@ impl SessionView {
         self.backend.started = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn startup_prompt(&self) -> Option<&str> {
+        self.backend.pending_prompt.as_deref()
+    }
+
     /// Pairs this agent with a canvas; set before its backend starts.
     pub fn set_canvas(&mut self, path: PathBuf) {
         self.canvas = Some(path);

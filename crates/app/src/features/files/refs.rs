@@ -32,6 +32,8 @@ pub enum RefsEvent {
     Changed,
     /// Open an agent tab in this worktree's folder.
     OpenAgent(PathBuf),
+    CreateWorktree(PathBuf, Option<(String, bool)>),
+    RemoveWorktree(PathBuf, PathBuf),
     FocusAgent {
         target: (usize, PathBuf),
         fallback: Option<PathBuf>,
@@ -267,7 +269,8 @@ impl RefsView {
             for (section, items) in sections {
                 // Stashes stays with its zero while nothing is filtered, so
                 // it doesn't vanish after the last pop or drop.
-                let keep_empty = section == Section::Stashes && query.is_empty();
+                let keep_empty =
+                    matches!(section, Section::Stashes | Section::Worktrees) && query.is_empty();
                 if items.is_empty() && !keep_empty {
                     continue;
                 }
@@ -319,16 +322,6 @@ impl RefsView {
         job: impl FnOnce(&Path) -> Result<(), Text> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.git_op_then_open(move |top| job(top).map(|()| None), cx);
-    }
-
-    /// [`Self::git_op`] for an operation that may yield a folder (a new
-    /// worktree) to open an agent tab in once it succeeds.
-    fn git_op_then_open(
-        &mut self,
-        job: impl FnOnce(&Path) -> Result<Option<PathBuf>, Text> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
         let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
             return;
         };
@@ -346,14 +339,7 @@ impl RefsView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                match result {
-                    Ok(open) => {
-                        if let Some(folder) = open {
-                            cx.emit(RefsEvent::OpenAgent(folder));
-                        }
-                    }
-                    Err(error) => this.error = Some(error),
-                }
+                this.error = result.err();
                 this.apply(repo, cx);
                 cx.notify();
             });
@@ -361,50 +347,10 @@ impl RefsView {
         .detach();
     }
 
-    /// A worktree for `branch`, then an agent tab in it; `new` creates the
-    /// branch from HEAD. Clears the filter that named a new branch.
-    fn new_worktree(
-        &mut self,
-        branch: String,
-        new: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if new {
-            self.filter
-                .update(cx, |state, cx| state.set_value("", window, cx));
+    fn new_worktree(&self, prefill: Option<(String, bool)>, cx: &mut Context<Self>) {
+        if let Some(repo) = self.snapshot() {
+            cx.emit(RefsEvent::CreateWorktree(repo.toplevel.clone(), prefill));
         }
-        self.git_op_then_open(
-            move |top| git::add_worktree(top, &branch, new).map(Some),
-            cx,
-        );
-    }
-
-    fn confirm_remove_worktree(
-        &mut self,
-        path: PathBuf,
-        title: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let this = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, path) = (this.clone(), path.clone());
-            alert
-                .title(t("Remove the “{title}” worktree?").replace("{title}", &title))
-                .description(t("Its folder {path} is deleted; the branch stays. git refuses while it has uncommitted changes.").replace("{path}", &path.display().to_string()))
-                .ok_text(t("Remove"))
-                .cancel_text(t("Cancel"))
-                .ok_variant(ButtonVariant::Danger)
-                .show_cancel(true)
-                .on_ok(move |_, _, cx| {
-                    let path = path.clone();
-                    let _ = this.update(cx, |this, cx| {
-                        this.git_op(move |top| git::remove_worktree(top, &path), cx)
-                    });
-                    true
-                })
-        });
     }
 
     fn confirm_prune_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -594,6 +540,19 @@ impl RefsView {
                     .text_color(ui::faint())
                     .child(count.to_string()),
             )
+            .when(section == Section::Worktrees, |row| {
+                row.child(
+                    Button::new("new-worktree")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Plus))
+                        .tooltip(t("New worktree…"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.new_worktree(None, cx);
+                        })),
+                )
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.collapsed.remove(&section) {
                     this.collapsed.insert(section);
@@ -890,11 +849,15 @@ impl RefsView {
                 return menu;
             }
             let remove = {
-                let (weak, path, title) = (weak.clone(), path.clone(), title.clone());
-                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    let (path, title) = (path.clone(), title.clone());
+                let (weak, path) = (weak.clone(), path.clone());
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.confirm_remove_worktree(path, title, window, cx)
+                        if let Some(repo) = this.snapshot() {
+                            cx.emit(RefsEvent::RemoveWorktree(
+                                repo.toplevel.clone(),
+                                path.clone(),
+                            ));
+                        }
                     });
                 }
             };
@@ -918,11 +881,13 @@ impl RefsView {
             ui::accent(),
             t("New worktree on branch “{name}”").replace("{name}", &name),
             ui::fg(),
-            Some(detail(t("from HEAD").into())),
+            None,
         )
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.new_worktree(branch.clone(), true, window, cx)
+            this.filter
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            this.new_worktree(Some((branch.clone(), true)), cx)
         }))
         .into_any_element()
     }
@@ -1011,9 +976,10 @@ impl RefsView {
             };
             let worktree = {
                 let (weak, name) = (weak.clone(), menu_name.clone());
-                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    let name = name.clone();
-                    let _ = weak.update(cx, |this, cx| this.new_worktree(name, false, window, cx));
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.new_worktree(Some((name.clone(), false)), cx)
+                    });
                 }
             };
             menu.item(
@@ -1023,7 +989,7 @@ impl RefsView {
                     .on_click(checkout),
             )
             .item(
-                PopupMenuItem::new(t("New worktree"))
+                PopupMenuItem::new(t("New worktree…"))
                     .icon(Icon::new(IconName::FolderPlus))
                     .disabled(current || occupied)
                     .on_click(worktree),

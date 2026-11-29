@@ -1288,6 +1288,114 @@ mod tests {
     }
 
     #[gpui::test]
+    fn worktree_new_agent_uses_the_startup_prompt(cx: &mut TestAppContext) {
+        use crate::features::worktrees::WorktreeEvent;
+
+        crate::features::git::tests::with_linked_repo(|main, _| {
+            let folder = main.with_file_name("agent");
+            let (handle, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+            let view = cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.open_create_worktree(main.into(), None, window, cx);
+                            let Some((Overlay::Worktree(view), _)) = &ws.overlay else {
+                                panic!("missing worktree overlay");
+                            };
+                            view.clone()
+                        })
+                    })
+                    .unwrap()
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                view.update(cx, |_, cx| {
+                    cx.emit(WorktreeEvent::Create {
+                        root: main.into(),
+                        branch: "agent".into(),
+                        new: true,
+                        base: None,
+                        folder: folder.clone(),
+                        prompt: Some("First turn".into()),
+                    })
+                });
+            });
+            while cx.update(|cx| workspace.read(cx).active_session().is_none()) {
+                assert!(cx.executor().tick(), "creation did not complete");
+            }
+            cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            assert!(folder.is_dir());
+                            let agent = ws.active_session().unwrap();
+                            assert_eq!(agent.read(cx).cwd(), &folder);
+                            assert_eq!(agent.read(cx).startup_prompt(), Some("First turn"));
+                            ws.close_tab_now(0, window, cx);
+                        });
+                    })
+                    .unwrap();
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn worktree_removal_closes_reviewed_tabs_before_removing_the_folder(cx: &mut TestAppContext) {
+        crate::features::git::tests::with_linked_repo(|main, linked| {
+            let linked = linked.canonicalize().unwrap();
+            let (handle, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+            let (view, pane) = cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            let pane =
+                                ws.new_agent_pane(linked.clone(), None, None, false, window, cx);
+                            ws.panes[&pane]
+                                .session
+                                .as_ref()
+                                .unwrap()
+                                .update(cx, |agent, _| agent.suppress_backend_start());
+                            ws.push_pane_tab(pane, window, cx);
+                            ws.open_remove_worktree(main.into(), linked.clone(), window, cx);
+                            let Some((Overlay::Worktree(view), _)) = &ws.overlay else {
+                                panic!("missing worktree overlay")
+                            };
+                            (view.clone(), pane)
+                        })
+                    })
+                    .unwrap()
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let (preview, tabs) = view.removal().unwrap();
+                    assert!(preview.changes.is_empty());
+                    assert_eq!(tabs.len(), 1);
+                    view.submit(cx);
+                });
+            });
+            let tab_open = |cx: &mut TestAppContext| {
+                cx.update(|cx| workspace.read(cx).panes.contains_key(&pane))
+            };
+            while linked.exists() && tab_open(cx) {
+                assert!(cx.executor().tick(), "confirmation did not progress");
+            }
+            assert!(!tab_open(cx));
+            assert!(
+                linked.exists(),
+                "the folder went away before the agent closed"
+            );
+            cx.run_until_parked();
+            assert!(!linked.exists());
+            cx.update(|cx| {
+                let ws = workspace.read(cx);
+                assert!(ws.space().tabs.is_empty());
+                assert!(ws.overlay.is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
     fn empty_workspace_can_open_and_close_first_tab(cx: &mut TestAppContext) {
         with_workspace(
             cx,

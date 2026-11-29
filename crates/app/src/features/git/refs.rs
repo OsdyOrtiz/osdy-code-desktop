@@ -135,11 +135,8 @@ fn list_worktrees(cwd: &Path) -> Vec<Worktree> {
     trees
 }
 
-fn worktree_status(
-    path: &Path,
-    branches: &[gentle_core::git::refs::RefEntry],
-) -> Option<WorktreeStatus> {
-    let raw = git(
+fn read_worktree_status(path: &Path) -> GitResult<gentle_core::git::status::WorkTree> {
+    run(
         path,
         &[
             "--no-optional-locks",
@@ -149,8 +146,15 @@ fn worktree_status(
             "-z",
             "--untracked-files=all",
         ],
-    )?;
-    let status = parse_status_v2(&raw);
+    )
+    .map(|raw| parse_status_v2(&raw))
+}
+
+fn worktree_status(
+    path: &Path,
+    branches: &[gentle_core::git::refs::RefEntry],
+) -> Option<WorktreeStatus> {
+    let status = read_worktree_status(path).ok()?;
     let upstream = status.branch.upstream.as_ref().and_then(|_| {
         let branch = status.branch.head.as_ref()?;
         let entry = branches.iter().find(|entry| &entry.name == branch)?;
@@ -177,22 +181,68 @@ pub fn checkout_remote(toplevel: &Path, remote_branch: &str) -> GitResult<()> {
     run(toplevel, &["switch", "--track", remote_branch]).map(drop)
 }
 
-/// A linked worktree for `branch`, beside the main one
-/// ([`worktree_path`]); `new` creates the branch there from HEAD. Returns the
-/// new worktree's folder.
-pub fn add_worktree(toplevel: &Path, branch: &str, new: bool) -> GitResult<PathBuf> {
-    // From a linked worktree too, new ones go beside the main worktree
-    // (`git worktree list` names it first).
-    let main = git(toplevel, &["worktree", "list", "--porcelain"])
-        .and_then(|raw| parse_worktrees(&raw).into_iter().next())
-        .map_or_else(
-            || toplevel.to_path_buf(),
-            |main| backend::host_path(toplevel, &main.path.to_string_lossy()),
-        );
-    let path = worktree_path(&main, branch, |p| p.exists());
-    let folder = backend::there(toplevel, &path);
-    let args: Vec<&str> = if new {
-        vec!["worktree", "add", "-b", branch, "--", &folder]
+/// The same sibling-folder policy from either the main or a linked worktree.
+pub fn default_worktree_path(main: &Path, branch: &str) -> PathBuf {
+    worktree_path(main, branch, Path::exists)
+}
+
+/// Create a linked worktree. The old defaults still use HEAD for a new
+/// branch and the suggested folder beside the main worktree.
+pub fn add_worktree(
+    toplevel: &Path,
+    branch: &str,
+    new: bool,
+    base: Option<&str>,
+    destination: Option<&Path>,
+) -> GitResult<PathBuf> {
+    if branch.is_empty() {
+        return Err("Enter a branch name.".into());
+    }
+    // Git expands @{-1} as a convenience. The form requires a literal name.
+    if git(toplevel, &["check-ref-format", "--branch", branch])
+        .is_none_or(|name| name.trim_end_matches(['\r', '\n']) != branch)
+    {
+        return Err("Enter a valid Git branch name.".into());
+    }
+    let trees = list_worktrees(toplevel);
+    let local_ref = format!("refs/heads/{branch}");
+    let exists = git(toplevel, &["show-ref", "--verify", "--quiet", &local_ref]).is_some();
+    if new && exists {
+        return Err("That branch already exists.".into());
+    }
+    if !new && !exists {
+        return Err("That local branch no longer exists.".into());
+    }
+    if trees
+        .iter()
+        .any(|tree| tree.branch.as_deref() == Some(branch))
+    {
+        return Err("That branch already has a worktree.".into());
+    }
+    if destination.is_some_and(|folder| folder.as_os_str().is_empty()) {
+        return Err("Enter a destination folder.".into());
+    }
+    let main = trees.first().map_or(toplevel, |tree| tree.path.as_path());
+    let path = destination.map_or_else(
+        || default_worktree_path(main, branch),
+        |folder| toplevel.join(folder),
+    );
+    if destination.is_some() && std::fs::symlink_metadata(&path).is_ok() {
+        return Err("The destination folder already exists.".into());
+    }
+    let folder = backend::for_tab(toplevel)
+        .path(&path.to_string_lossy())
+        .ok_or_else(|| Text::from("Git cannot reach the destination folder."))?;
+    let args = if new {
+        vec![
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            "--",
+            &folder,
+            base.unwrap_or("HEAD"),
+        ]
     } else {
         vec!["worktree", "add", "--", &folder, branch]
     };
@@ -200,14 +250,66 @@ pub fn add_worktree(toplevel: &Path, branch: &str, new: bool) -> GitResult<PathB
     Ok(path)
 }
 
-/// Remove the linked worktree at `path`: its folder goes, its branch stays.
-/// git refuses while it has changes of its own.
-pub fn remove_worktree(toplevel: &Path, path: &Path) -> GitResult<()> {
+pub const DIRTY_WORKTREE: &str =
+    "This worktree has uncommitted changes. Commit or discard them before removing it.";
+
+pub struct WorktreeRemoval {
+    pub branch: Option<String>,
+    pub changes: Vec<String>,
+    pub roots: Vec<PathBuf>,
+    pub index: usize,
+}
+
+pub fn worktree_removal(toplevel: &Path, path: &Path) -> GitResult<WorktreeRemoval> {
+    let trees = list_worktrees(toplevel);
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let roots: Vec<_> = trees
+        .iter()
+        .map(|tree| {
+            tree.path
+                .canonicalize()
+                .unwrap_or_else(|_| tree.path.clone())
+        })
+        .collect();
+    let index = roots
+        .iter()
+        .position(|root| root == &path)
+        .filter(|&index| !trees[index].main && !trees[index].locked && !trees[index].prunable)
+        .ok_or_else(|| Text::from("This worktree is no longer available for removal."))?;
+    let status = read_worktree_status(&path)?;
+    Ok(WorktreeRemoval {
+        branch: status.branch.head,
+        changes: status.entries.into_iter().map(|entry| entry.path).collect(),
+        roots,
+        index,
+    })
+}
+
+/// Never force removal or branch deletion. A branch deletion failure is
+/// separate: by then removal has succeeded and must not be retried.
+pub fn remove_worktree(
+    toplevel: &Path,
+    path: &Path,
+    delete: Option<&str>,
+) -> GitResult<Option<Text>> {
+    let preview = worktree_removal(toplevel, path)?;
+    if !preview.changes.is_empty() {
+        return Err(DIRTY_WORKTREE.into());
+    }
+    if delete.is_some() && delete != preview.branch.as_deref() {
+        return Err("The worktree branch changed. Review its removal again.".into());
+    }
+    let main = &preview.roots[0];
     run(
-        toplevel,
-        &["worktree", "remove", "--", &backend::there(toplevel, path)],
-    )
-    .map(drop)
+        main,
+        &[
+            "worktree",
+            "remove",
+            "--",
+            &backend::there(main, &preview.roots[preview.index]),
+        ],
+    )?;
+    Ok(delete.and_then(|branch| run(main, &["branch", "-d", "--", branch]).err()))
 }
 
 /// List exactly what Git would prune without modifying the repository.

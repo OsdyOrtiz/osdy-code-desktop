@@ -558,6 +558,7 @@ impl Render for Workspace {
                     Overlay::Profiles(view) => (view.clone().into_any_element(), false),
                     Overlay::CodexAccounts(view) => (view.clone().into_any_element(), false),
                     Overlay::Review(view) => (view.clone().into_any_element(), false),
+                    Overlay::Worktree(view) => (view.clone().into_any_element(), false),
                     // First-run screens still cover the whole window.
                     Overlay::Onboarding(view) => (view.clone().into_any_element(), true),
                     Overlay::Welcome(view) => (view.clone().into_any_element(), true),

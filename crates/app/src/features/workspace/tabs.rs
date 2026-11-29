@@ -40,25 +40,29 @@ impl Workspace {
             .tabs
             .iter()
             .filter_map(|tab| {
-                let paths: Vec<_> = if let Some(saved) = tab.state.unbuilt() {
-                    saved
-                        .layout
-                        .leaves()
-                        .into_iter()
-                        .filter(|pane| pane.kind == PaneKind::Agent)
-                        .map(|pane| self.normalized_agent_cwd(&pane.cwd).to_path_buf())
-                        .collect()
-                } else {
-                    tab.leaves()
-                        .into_iter()
-                        .filter_map(|id| self.panes.get(&id))
-                        .filter(|pane| pane.session.is_some())
-                        .map(|pane| self.normalized_agent_cwd(&pane.cwd).to_path_buf())
-                        .collect()
-                };
+                let paths = self.tab_agent_paths(tab);
                 (!paths.is_empty()).then_some((tab.id, paths))
             })
             .collect()
+    }
+
+    pub(super) fn tab_agent_paths(&self, tab: &Tab) -> Vec<PathBuf> {
+        if let Some(saved) = tab.state.unbuilt() {
+            saved
+                .layout
+                .leaves()
+                .into_iter()
+                .filter(|pane| pane.kind == PaneKind::Agent)
+                .map(|pane| self.normalized_agent_cwd(&pane.cwd).to_path_buf())
+                .collect()
+        } else {
+            tab.leaves()
+                .into_iter()
+                .filter_map(|id| self.panes.get(&id))
+                .filter(|pane| pane.session.is_some())
+                .map(|pane| self.normalized_agent_cwd(&pane.cwd).to_path_buf())
+                .collect()
+        }
     }
 
     pub(super) fn worktree_tab_branch(&self, tab: &Tab) -> Option<SharedString> {

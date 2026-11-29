@@ -187,6 +187,12 @@ pub fn attach_sidebar(
                     FileTreeEvent::OpenAgent(folder) => {
                         workspace.open_agent_tab(folder.clone(), window, cx)
                     }
+                    FileTreeEvent::CreateWorktree(cwd, prefill) => {
+                        workspace.open_create_worktree(cwd.clone(), prefill.clone(), window, cx);
+                    }
+                    FileTreeEvent::RemoveWorktree(root, path) => {
+                        workspace.open_remove_worktree(root.clone(), path.clone(), window, cx);
+                    }
                     FileTreeEvent::FocusAgent { target, fallback } => {
                         if !workspace.focus_worktree_agent(target, window, cx)
                             && let Some(folder) = fallback

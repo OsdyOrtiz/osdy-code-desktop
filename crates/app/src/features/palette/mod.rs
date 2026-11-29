@@ -51,6 +51,7 @@ pub enum PaletteAction {
     NewSession,
     /// A new tab with an agent pane.
     NewTab,
+    NewWorktree,
     NewTerminalTab,
     NewCanvasTab,
     /// A new pane of the focused kind, tiled Hyprland-style.

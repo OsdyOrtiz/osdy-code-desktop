@@ -40,6 +40,7 @@ use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
     self, Badge, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
 };
+use crate::features::worktrees::WorktreeView;
 use crate::shared::pane::{
     AskAgent, CloseViewer, OpenCommitDiff, OpenTerminalAt, PaneFactories, PaneId, PaneItem,
     PaneKind, PaneTree, ShowInPane, SplitAxis,
@@ -65,6 +66,7 @@ mod stages;
 mod tab_panel;
 mod tabs;
 mod view;
+mod worktrees;
 
 use menu::{OpenMenu, WorkspaceRename};
 
@@ -130,6 +132,7 @@ enum Overlay {
     Profiles(Entity<ProfilesView>),
     CodexAccounts(Entity<AccountsView>),
     Review(Entity<ReviewView>),
+    Worktree(Entity<WorktreeView>),
     Onboarding(Entity<OnboardingView>),
     Welcome(Entity<WelcomeView>),
 }

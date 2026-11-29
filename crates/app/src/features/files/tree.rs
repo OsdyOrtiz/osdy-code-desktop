@@ -132,6 +132,8 @@ pub enum FileTreeEvent {
     InsertPath(String),
     /// Open an agent tab in this folder (a worktree).
     OpenAgent(PathBuf),
+    CreateWorktree(PathBuf, Option<(String, bool)>),
+    RemoveWorktree(PathBuf, PathBuf),
     FocusAgent {
         target: (usize, PathBuf),
         fallback: Option<PathBuf>,
@@ -284,6 +286,12 @@ impl FileTreeView {
             ),
             cx.subscribe(&refs, |_, _, event: &RefsEvent, cx| match event {
                 RefsEvent::OpenAgent(path) => cx.emit(FileTreeEvent::OpenAgent(path.clone())),
+                RefsEvent::CreateWorktree(cwd, prefill) => {
+                    cx.emit(FileTreeEvent::CreateWorktree(cwd.clone(), prefill.clone()))
+                }
+                RefsEvent::RemoveWorktree(root, path) => {
+                    cx.emit(FileTreeEvent::RemoveWorktree(root.clone(), path.clone()))
+                }
                 RefsEvent::FocusAgent { target, fallback } => cx.emit(FileTreeEvent::FocusAgent {
                     target: target.clone(),
                     fallback: fallback.clone(),

@@ -320,6 +320,8 @@ Files, Changes and Branches follow the focused agent’s worktree automatically.
 
 ### Overlay screen
 
+The **New worktree** and **Remove worktree** screens use the Review-style header and fixed action footer. The form offers branch and base pickers, a destination field, and an optional first prompt. The removal screen keeps the tab and changed-file lists in the scrolling body; the footer disables **Remove** while Git reports uncommitted changes.
+
 Open Sessions from the last button in the right sidebar, after Branches, from the command palette, or with ⌘⇧O (Ctrl+Shift+O). Open Memory only from the editor’s brain button.
 
 Settings, Providers, Usage, Sessions, Profiles, Memory and Agents follow the same shape (`features/usage/view.rs`, `features/sessions/render.rs`). Onboarding uses `ui::screen` without `screen_header`: its hero acts as the header and the close X floats at the top right. The palette (`features/palette/view.rs`) repeats the frame by hand (`screen_bg`, `rounded_2xl`, `border_strong`, `shadow_2xl`) with a fixed height of 560 px so it does not jump while filtering.

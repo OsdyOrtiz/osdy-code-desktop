@@ -31,8 +31,9 @@ pub use gentle_core::git::status::{
 };
 pub use log::{History, Scope, earlier, history};
 pub use refs::{
-    StashAction, add_worktree, checkout_remote, linked_worktree_label, preview_prune_worktrees,
-    prune_worktrees, refs_snapshot, remove_worktree, stash,
+    DIRTY_WORKTREE, StashAction, WorktreeRemoval, add_worktree, checkout_remote,
+    default_worktree_path, linked_worktree_label, preview_prune_worktrees, prune_worktrees,
+    refs_snapshot, remove_worktree, stash, worktree_removal,
 };
 pub use snapshot::snapshot;
 
@@ -115,7 +116,7 @@ fn run_output(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> GitResult<Outp
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A fresh repository under the temp folder, named after `test`, with one
@@ -157,7 +158,7 @@ mod tests {
         Some(dir)
     }
 
-    fn with_linked_repo(test: impl FnOnce(&Path, &Path)) {
+    pub(crate) fn with_linked_repo(test: impl FnOnce(&Path, &Path)) {
         struct Scratch(PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
@@ -237,6 +238,140 @@ mod tests {
             run(linked, &["switch", "--detach", "-q"]).unwrap();
             let head = git(linked, &["rev-parse", "HEAD"]).unwrap();
             assert_eq!(linked_worktree_label(&sub).as_deref(), Some(&head[..7]));
+        });
+    }
+
+    #[test]
+    fn worktree_add_rejects_invalid_branch_duplicate_branch_and_existing_folder() {
+        with_linked_repo(|main, linked| {
+            let path = main.with_file_name("custom");
+            let before = refs_snapshot(main).unwrap();
+            let cases: [(&str, &Path, &str); 5] = [
+                ("", &path, "Enter a branch name."),
+                ("bad..name", &path, "Enter a valid Git branch name."),
+                ("@{-1}", &path, "Enter a valid Git branch name."),
+                ("topic", &path, "That branch already exists."),
+                ("new", linked, "The destination folder already exists."),
+            ];
+            for (branch, folder, error) in cases {
+                assert_eq!(
+                    add_worktree(main, branch, true, None, Some(folder))
+                        .unwrap_err()
+                        .render(),
+                    error
+                );
+                assert_eq!(refs_snapshot(main).unwrap(), before);
+                assert!(!path.exists());
+                assert!(linked.is_dir());
+            }
+        });
+    }
+
+    #[test]
+    fn worktree_add_honors_explicit_base_and_folder_and_keeps_head_default() {
+        with_linked_repo(|main, linked| {
+            run(
+                linked,
+                &["commit", "-qm", "different base", "--allow-empty"],
+            )
+            .unwrap();
+            let explicit = main.with_file_name("my folder");
+            assert_eq!(
+                add_worktree(
+                    main,
+                    "explicit",
+                    true,
+                    Some("refs/heads/topic"),
+                    Some(&explicit)
+                )
+                .unwrap(),
+                explicit
+            );
+            assert_eq!(
+                git(&explicit, &["rev-parse", "HEAD"]),
+                git(linked, &["rev-parse", "HEAD"])
+            );
+            run(
+                main,
+                &[
+                    "update-ref",
+                    "refs/remotes/origin/topic",
+                    "refs/heads/topic",
+                ],
+            )
+            .unwrap();
+            let remote = main.with_file_name("remote-base");
+            add_worktree(
+                main,
+                "from-remote",
+                true,
+                Some("refs/remotes/origin/topic"),
+                Some(&remote),
+            )
+            .unwrap();
+            assert_eq!(
+                git(&remote, &["rev-parse", "HEAD"]),
+                git(linked, &["rev-parse", "HEAD"])
+            );
+
+            let default = add_worktree(linked, "default", true, None, None).unwrap();
+            assert_eq!(
+                default,
+                main.canonicalize()
+                    .unwrap()
+                    .with_file_name("main.worktrees")
+                    .join("default")
+            );
+            assert_eq!(
+                git(&default, &["rev-parse", "HEAD"]),
+                git(linked, &["rev-parse", "HEAD"])
+            );
+        });
+    }
+
+    #[test]
+    fn worktree_remove_blocks_dirty_and_keeps_files_and_registration() {
+        with_linked_repo(|main, linked| {
+            std::fs::write(linked.join("wip.txt"), "unsaved").unwrap();
+            let before = refs_snapshot(main).unwrap();
+            assert_eq!(worktree_removal(main, linked).unwrap().changes, ["wip.txt"]);
+            assert_eq!(
+                remove_worktree(main, linked, Some("topic"))
+                    .unwrap_err()
+                    .render(),
+                "This worktree has uncommitted changes. Commit or discard them before removing it."
+            );
+            assert_eq!(
+                std::fs::read_to_string(linked.join("wip.txt")).unwrap(),
+                "unsaved"
+            );
+            assert_eq!(refs_snapshot(main).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn worktree_remove_only_deletes_branch_when_requested_and_git_allows_it() {
+        with_linked_repo(|main, linked| {
+            assert!(remove_worktree(main, linked, None).unwrap().is_none());
+            assert!(!linked.exists());
+            assert!(git(main, &["show-ref", "--verify", "refs/heads/topic"]).is_some());
+            add_worktree(main, "topic", false, None, Some(linked)).unwrap();
+            assert!(
+                remove_worktree(main, linked, Some("topic"))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!linked.exists());
+            assert!(git(main, &["show-ref", "--verify", "refs/heads/topic"]).is_none());
+
+            add_worktree(main, "unmerged", true, None, Some(linked)).unwrap();
+            run(linked, &["commit", "-qm", "unmerged", "--allow-empty"]).unwrap();
+            let refusal = remove_worktree(linked, linked, Some("unmerged"))
+                .unwrap()
+                .unwrap();
+            assert!(refusal.render().contains("unmerged"));
+            assert!(!linked.exists());
+            assert!(git(main, &["show-ref", "--verify", "refs/heads/unmerged"]).is_some());
         });
     }
 
@@ -346,13 +481,13 @@ mod tests {
         stash_push(&top, "parked again").unwrap();
 
         // Worktrees: beside the repository, even when made from a linked one.
-        let feature = add_worktree(&top, "feature/x", false).unwrap();
+        let feature = add_worktree(&top, "feature/x", false, None, None).unwrap();
         let siblings = top.with_file_name(format!(
             "{}.worktrees",
             top.file_name().unwrap().to_string_lossy()
         ));
         assert_eq!(feature, siblings.join("feature-x"));
-        let fix = add_worktree(&feature, "fix", true).unwrap();
+        let fix = add_worktree(&feature, "fix", true, None, None).unwrap();
         assert_eq!(fix, siblings.join("fix"));
         let refs = refs_snapshot(&top).unwrap();
         assert_eq!(refs.worktrees.len(), 3);
@@ -369,13 +504,13 @@ mod tests {
         }
         assert!(!linked_refs.branch_has_worktree("available"));
         // A branch checked out elsewhere can't get a second worktree.
-        assert!(add_worktree(&top, "fix", false).is_err());
+        assert!(add_worktree(&top, "fix", false, None, None).is_err());
         // Changes of its own keep a worktree; without them it goes, its
         // branch stays.
         std::fs::write(fix.join("wip.txt"), "x\n").unwrap();
-        assert!(remove_worktree(&top, &fix).is_err());
+        assert!(remove_worktree(&top, &fix, None).is_err());
         std::fs::remove_file(fix.join("wip.txt")).unwrap();
-        remove_worktree(&top, &fix).unwrap();
+        remove_worktree(&top, &fix, None).unwrap();
         assert!(!fix.exists());
         assert!(
             refs_snapshot(&top)
@@ -386,7 +521,7 @@ mod tests {
         );
         // Preview is read-only and includes every entry, not just the menu row.
         assert!(preview_prune_worktrees(&top).unwrap().is_empty());
-        let second = add_worktree(&top, "available", false).unwrap();
+        let second = add_worktree(&top, "available", false, None, None).unwrap();
         std::fs::remove_dir_all(&feature).unwrap();
         let first_preview = preview_prune_worktrees(&top).unwrap();
         assert_eq!(first_preview.len(), 1);

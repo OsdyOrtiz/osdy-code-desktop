@@ -108,6 +108,9 @@ impl Workspace {
             PaletteAction::InstallGsd => self.install_gsd(window, cx),
             PaletteAction::OpenExplorer => self.open_explorer(window, cx),
             PaletteAction::NewTab => self.on_new_tab(&NewTab, window, cx),
+            PaletteAction::NewWorktree => {
+                self.open_create_worktree(self.active_cwd(cx), None, window, cx)
+            }
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
             PaletteAction::NewCanvasTab => self.on_new_canvas_tab(&NewCanvasTab, window, cx),
             PaletteAction::TilePane => self.tile(None, window, cx),
