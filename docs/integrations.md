@@ -151,7 +151,7 @@ Otherwise, `agent` (the Pi directory: `auth.json`, `models.json`, `settings.json
 | `--link` in `GENTLE_SHELL_ARGS` | `user_pi_home()`: `GENTLE_SHELL_USER_PI_HOME`, `PI_CODING_AGENT_DIR` or `~/.pi/agent` | No |
 | `--isolated` | `GENTLE_SHELL_HOME` or `~/.gentle-shell/agent` | Yes |
 | `--home <dir>` | `<dir>` | No |
-| `~/.gentle-shell/config.json` `mode`: `link` / `path` (`dir`) / `isolated` | Same as above | Depends on mode |
+| `~/.gentle-shell/config.json` `home`: `"link"` / `"isolated"` / any other string as the dir (gentle-pi `parseLauncherConfig`) | Same as above | Depends on mode |
 | Nothing | Isolated by default | Yes |
 
 `config` (Gentle AI config: `profiles.json`, `permission-mode.json`, …), in `config_home`:
@@ -669,7 +669,7 @@ App paths: `dirs::data_dir()/osdy-code-desktop/` (on macOS, `~/Library/Applicati
 | `<data>/osdy-code-desktop/canvases/<canvas>.agent/` (`<id>.req.json` from the paired agent's extension; `<id>.res.json` and `<id>.png` answered by the open canvas) | App and the paired agent | R/W | `features/canvas/agent.rs`, `gentle-canvas.ts` |
 | `gentle-shell tower --no-open --json` (a process per Tower tab: the app reads the one `gentle-shell.tower/v1` JSON line's `url` from its output and shows that page; on Unix a shell wrapper stops it when the app closes its stdin, crashes included). Support for `--json` (Gentle Shell 5.0.0) is detected by trying it: an older Shell exits at argument parsing with `unknown tower argument "--json"` on stderr, and the tab runs `gentle-shell tower --no-open` again and reads `Gentle Tower: <url>`, as before (`gentle_core::tower`); the refusal is remembered until the app quits. Its data is gentle-pi's (`~/.gentle-shell/tower/sessions/`, the session inboxes) | Gentle Shell | R (page) | `features/tower/mod.rs` |
 | `<gentle-pi package>/web/tower/dist/` (only when missing: gentle-pi 4.9.0 shipped without it). Settings › Integrations › Gentle Tower, or Enable in the Tower tab, downloads that version's source tarball from `codeload.github.com/Gentleman-Programming/gentle-shell`, builds `web/tower` with `npx -y pnpm@10` on Gentle Shell's own Node, in a scratch folder under the toolchain dir, and renames the result into place. Nothing else in the install changes. Temporary until a release ships the web app | Gentle Shell (written by the app at the user's request) | W | `features/setup/tower.rs` |
-| Launcher `config.json` (`mode`, `dir`): `pi_rpc::launcher_config_path()`, `GENTLE_SHELL_CONFIG` or `~/.gentle-shell/config.json` | Launcher | R | `pi-rpc/home.rs` |
+| Launcher `config.json` (`home`; also `provisioned` and the startup release check): `pi_rpc::launcher_config_path()`, `GENTLE_SHELL_CONFIG` or `~/.gentle-shell/config.json` | Launcher | R | `pi-rpc/home.rs` |
 | Launcher `config.json` (`startupReleaseCheck`, `skippedStartupRelease`) | Launcher, shared | R/W | `features/updates/` (same `launcher_config_path()`) |
 | `<agent>/auth.json` | Pi | R (Pi writes it via `login-helper.mjs`; Configuration's Sign-ins and provider check use `get_auth_status` when the active tab's Shell advertises it) | `usage/credentials.rs`, `settings/snapshot.rs`, `setup/extras.rs` |
 | `<agent>/settings.json` | Pi | R/W | `sessions/discovery.rs` (`sessionDir`), `profiles/files.rs` (orchestrator), `setup/gentle.rs` (`packages`), `osdy_gentle/` (reads `packages`; adds to it only through `gentle-shell install`) |
