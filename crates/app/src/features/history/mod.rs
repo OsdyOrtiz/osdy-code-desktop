@@ -11,6 +11,8 @@ mod avatars;
 mod contributions;
 mod graph;
 mod ops;
+#[cfg(test)]
+mod tests;
 mod view;
 
 use std::cell::Cell;
@@ -69,6 +71,7 @@ enum Source {
 pub struct HistoryView {
     toplevel: PathBuf,
     scope: Scope,
+    settings: Option<PathBuf>,
     preferred_mode: GraphMode,
     expanded_merges: HashSet<String>,
     folded_counts: HashMap<String, usize>,
@@ -86,6 +89,9 @@ pub struct HistoryView {
     /// Wall clock of the last read, Unix ms, for relative times.
     now_ms: i64,
     scroll: UniformListScrollHandle,
+    pan: ScrollHandle,
+    /// Column count from the last painted list batch (not its size probe).
+    visible_lanes: Rc<Cell<usize>>,
     /// The pane's width in the last frame: narrow panes drop columns.
     width: Rc<Cell<f32>>,
     focus: FocusHandle,
@@ -130,6 +136,33 @@ impl Focusable for HistoryView {
 impl HistoryView {
     /// `cwd` is any folder inside the repository.
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this =
+            Self::with_settings(cwd.clone(), crate::shared::themes::store_path(), window, cx);
+        cx.spawn(async move |this, cx| {
+            let (lfs, ides) = cx
+                .background_executor()
+                .spawn(async move {
+                    let lfs = git::toplevel(&cwd).is_some_and(|top| git::ops::lfs_available(&top));
+                    (lfs, ides::detect())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.lfs = lfs;
+                this.ides = Rc::new(ides);
+                cx.notify();
+            });
+        })
+        .detach();
+        this.reload(cx);
+        this
+    }
+
+    fn with_settings(
+        cwd: PathBuf,
+        settings: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter commits")));
         let subscriptions = vec![
             cx.subscribe(&filter, |this, input, event, cx| {
@@ -142,9 +175,10 @@ impl HistoryView {
             // A picture arrived: the rows showing its author redraw.
             cx.observe_global::<avatars::Avatars>(|_, cx| cx.notify()),
         ];
-        let mut this = Self {
-            toplevel: cwd.clone(),
+        Self {
+            toplevel: cwd,
             scope: Scope::Head,
+            settings,
             preferred_mode: GraphMode::default(),
             expanded_merges: HashSet::new(),
             folded_counts: HashMap::new(),
@@ -159,6 +193,8 @@ impl HistoryView {
             loading: false,
             now_ms: 0,
             scroll: UniformListScrollHandle::new(),
+            pan: ScrollHandle::new(),
+            visible_lanes: Rc::new(Cell::new(1)),
             width: Rc::default(),
             focus: cx.focus_handle(),
             filter,
@@ -181,24 +217,7 @@ impl HistoryView {
             _activity: Task::ready(()),
             _github: Task::ready(()),
             _subscriptions: subscriptions,
-        };
-        this.reload(cx);
-        cx.spawn(async move |this, cx| {
-            let (lfs, ides) = cx
-                .background_executor()
-                .spawn(async move {
-                    let lfs = git::toplevel(&cwd).is_some_and(|top| git::ops::lfs_available(&top));
-                    (lfs, ides::detect())
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.lfs = lfs;
-                this.ides = Rc::new(ides);
-                cx.notify();
-            });
-        })
-        .detach();
-        this
+        }
     }
 
     /// The tab and pane label: `Git · <repository>`.
@@ -217,6 +236,7 @@ impl HistoryView {
         let cwd = self.toplevel.clone();
         let scope = self.scope.clone();
         let preferred = self.read().map(|_| self.preferred_mode);
+        let settings = self.settings.clone();
         let limit = self.limit;
         self.loading = true;
         self.read_activity(cx);
@@ -225,7 +245,11 @@ impl HistoryView {
                 .background_executor()
                 .spawn(async move {
                     let toplevel = git::toplevel(&cwd)?;
-                    let preferred = preferred.unwrap_or_else(|| git::graph_mode(&toplevel));
+                    let preferred = preferred.unwrap_or_else(|| {
+                        settings.as_deref().map_or(GraphMode::default(), |path| {
+                            git::graph_mode_from(path, &toplevel)
+                        })
+                    });
                     let mode = Self::mode_for_scope(&scope, preferred);
                     git::history_mode(&toplevel, &scope, limit, mode)
                         .map(|history| (toplevel, preferred, history))
@@ -420,34 +444,33 @@ impl HistoryView {
         Self::mode_for_scope(&self.scope, self.preferred_mode)
     }
 
-    #[allow(dead_code, reason = "the graph-mode controls are added in T10")]
-    pub(crate) fn set_mode(&mut self, mode: GraphMode, cx: &mut Context<Self>) {
+    fn set_mode(&mut self, mode: GraphMode, cx: &mut Context<Self>) {
         if self.read().is_none() {
             return;
         }
         if self.preferred_mode != mode {
             self.preferred_mode = mode;
-            if let Err(err) = git::save_graph_mode(&self.toplevel, mode) {
+            if let Some(settings) = &self.settings
+                && let Err(err) = git::save_graph_mode_to(settings, &self.toplevel, mode)
+            {
                 eprintln!("gentle-shell-gpui: could not save Git graph mode: {err}");
             }
         } else if self.mode() == mode {
             return;
         }
 
-        let scope = if mode != GraphMode::Full && self.scope == Scope::All {
-            Scope::Head
-        } else {
-            self.scope.clone()
-        };
-        self.show(scope, cx);
+        if mode != GraphMode::Full && self.scope == Scope::All {
+            self.scope = Scope::Head;
+        }
+        // Reload the chosen traversal without resetting the page budget,
+        // scroll position or selected hash. apply checks the new commits.
+        self.reload(cx);
     }
 
-    #[allow(dead_code, reason = "the per-merge control is added in T10")]
     fn folded_count(&self, hash: &str) -> Option<usize> {
         self.folded_counts.get(hash).copied()
     }
 
-    #[allow(dead_code, reason = "the per-merge control is added in T10")]
     fn toggle_merge(&mut self, hash: &str, cx: &mut Context<Self>) {
         if self.folded_count(hash).is_none() {
             return;

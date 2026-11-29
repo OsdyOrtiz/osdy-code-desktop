@@ -23,7 +23,7 @@ use gpui_kit::*;
 
 use super::graph::{self, LaneLayout, RowGraph};
 use super::ops::Ask;
-use super::{HistoryView, Line, Outcome};
+use super::{GraphMode, HistoryView, Line, Outcome};
 use crate::features::git::{Scope, ops::Lfs};
 use crate::platform::ides;
 use crate::shared::{
@@ -221,6 +221,7 @@ impl HistoryView {
             .when(self.loading && history.is_some(), |d| {
                 d.child(Spinner::new().xsmall().color(ui::muted()))
             })
+            .when(history.is_some(), |d| d.child(self.render_graph_modes(cx)))
             .child(
                 Button::new("git-refresh")
                     .ghost()
@@ -229,6 +230,40 @@ impl HistoryView {
                     .loading(self.loading)
                     .tooltip(t("Refresh"))
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+            )
+    }
+
+    fn render_graph_modes(&self, cx: &mut Context<Self>) -> Div {
+        let options = [
+            (GraphMode::Smart, t("Smart")),
+            (GraphMode::FirstParent, t("First Parent")),
+            (GraphMode::Full, t("Full Graph")),
+        ];
+        let mode = self.mode();
+        let label = options
+            .iter()
+            .find(|(target, _)| *target == mode)
+            .unwrap()
+            .1;
+        let weak = cx.entity().downgrade();
+        ui::header_actions()
+            .debug_selector(|| "history-graph-mode".into())
+            .child(
+                Button::new("git-graph-mode")
+                    .ghost()
+                    .xsmall()
+                    .label(label)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        options.into_iter().fold(menu, |menu, (target, label)| {
+                            let weak = weak.clone();
+                            menu.item(PopupMenuItem::new(label).checked(mode == target).on_click(
+                                move |_, _, cx| {
+                                    let _ = weak.update(cx, |this, cx| this.set_mode(target, cx));
+                                },
+                            ))
+                        })
+                    }),
             )
     }
 
@@ -648,27 +683,50 @@ impl HistoryView {
         )
     }
 
-    fn graph_cell(&self, graph: RowGraph) -> Div {
-        let layout = LaneLayout::new(self.graph.width, self.width.get());
+    fn graph_cell(&self, graph: RowGraph, lanes: &[usize]) -> Div {
+        let layout = LaneLayout::new(lanes.len(), self.width.get());
         div()
             .relative()
             .flex_none()
             .w(px(layout.width))
             .h_full()
-            .child(graph.element(layout))
+            .debug_selector(|| "history-graph".into())
+            .child(graph.compact(lanes).element(layout))
     }
 
     fn render_line(
         &self,
         ix: usize,
         line: Line,
+        lanes: &[usize],
+        first: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
+            .relative()
             .w_full()
             .px_2()
-            .child(self.render_row(ix, line, window, cx))
+            .child(self.render_row(ix, line, lanes, window, cx))
+            .when(first, |d| {
+                // UniformList also asks for one row to measure. Only the
+                // actual batch paints, so only it updates the pan width.
+                let measured = self.visible_lanes.clone();
+                let count = lanes.len();
+                let view = cx.entity_id();
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, _, cx| {
+                            if measured.replace(count) != count {
+                                cx.notify(view);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .into_any_element()
     }
 
@@ -676,6 +734,7 @@ impl HistoryView {
         &self,
         ix: usize,
         line: Line,
+        lanes: &[usize],
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -689,7 +748,7 @@ impl HistoryView {
         match line {
             Line::Uncommitted => {
                 let weak = cx.entity().downgrade();
-                row.child(self.graph_cell(RowGraph::uncommitted()))
+                row.child(self.graph_cell(RowGraph::uncommitted(), lanes))
                     .child(
                         div()
                             .flex_1()
@@ -718,7 +777,7 @@ impl HistoryView {
                 .hover(|s| s.bg(ui::surface_hover()))
                 .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx)))
                 .child(
-                    self.graph_cell(RowGraph::earlier()).child(
+                    self.graph_cell(RowGraph::earlier(), lanes).child(
                         div()
                             .absolute()
                             .top_0()
@@ -747,6 +806,7 @@ impl HistoryView {
                 )
                 .child(
                     div()
+                        .debug_selector(|| "history-earlier".into())
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -758,7 +818,9 @@ impl HistoryView {
                     d.child(Spinner::new().xsmall().color(ui::muted()))
                 })
                 .into_any_element(),
-            Line::Commit(i, graph_index) => self.render_commit(row, i, graph_index, window, cx),
+            Line::Commit(i, graph_index) => {
+                self.render_commit(row, i, graph_index, lanes, window, cx)
+            }
         }
     }
 
@@ -837,6 +899,7 @@ impl HistoryView {
         row: Stateful<Div>,
         i: usize,
         graph_index: usize,
+        lanes: &[usize],
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -886,12 +949,43 @@ impl HistoryView {
         let hash = commit.hash.clone();
         let menu = self.commit_menu(i, cx);
         row.cursor_pointer()
-            .when(selected, |d| d.bg(ui::raised()))
+            .when(selected, |d| {
+                d.bg(ui::raised())
+                    .debug_selector(|| format!("history-selected-{}", commit.subject))
+            })
             .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
             .on_click(cx.listener(move |this, _, _, cx| this.select(hash.clone(), cx)))
             .tooltip(move |_, cx| cx.new(|_| card.clone()).into())
             .context_menu(menu)
-            .child(self.graph_cell(graph))
+            .child(self.graph_cell(graph, lanes))
+            .when_some(self.folded_count(&commit.hash), |d, count| {
+                let expanded = self.expanded_merges.contains(&commit.hash);
+                let hash = commit.hash.clone();
+                let hint = if expanded {
+                    t("Hide {count} loaded merged commits")
+                } else {
+                    t("Show {count} loaded merged commits")
+                };
+                d.child(
+                    ui::header_actions()
+                        .debug_selector(|| format!("history-merge-{}", commit.subject))
+                        .child(
+                            Button::new(("git-fold-merge", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                }))
+                                .tooltip(hint.replace("{count}", &count.to_string()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_merge(&hash, cx);
+                                })),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -913,6 +1007,7 @@ impl HistoryView {
                         div()
                             .flex_1()
                             .min_w(rems(96. / 16.))
+                            .debug_selector(|| format!("history-subject-{}", commit.subject))
                             .truncate()
                             .text_sm()
                             .text_color(if graph_row.mainline || filtering {
@@ -1153,7 +1248,7 @@ impl HistoryView {
         }
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.filtering() && self.lines.is_empty() {
             return v_flex()
                 .flex_1()
@@ -1170,26 +1265,54 @@ impl HistoryView {
                 )
                 .into_any_element();
         }
+        let viewport = self.width.get();
+        let graph_width = LaneLayout::new(self.visible_lanes.get(), viewport).width;
+        // Leave room for the subject, row padding, expander and metadata
+        // even when the graph itself is wider than the pane.
+        let message_area = rems(match self.fit(window) {
+            Fit::Wide => 440. / 16.,
+            Fit::Medium => 250. / 16.,
+            Fit::Narrow => 220. / 16.,
+        })
+        .to_pixels(window.rem_size());
+        let row_width = px(viewport).max(px(graph_width) + message_area);
+        let list = uniform_list(
+            "history-list",
+            self.lines.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                let lanes = if this.filtering() {
+                    vec![0]
+                } else {
+                    gentle_core::git::log::visible_lanes(range.clone().filter_map(|ix| {
+                        match this.lines[ix] {
+                            Line::Commit(_, graph_index) => this.graph.rows.get(graph_index),
+                            _ => None,
+                        }
+                    }))
+                };
+                let first = range.start;
+                range
+                    .map(|ix| this.render_line(ix, this.lines[ix], &lanes, ix == first, window, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .py_2()
+        .track_scroll(&self.scroll);
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .child(
-                uniform_list(
-                    "history-list",
-                    self.lines.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                        let lines = this.lines.clone();
-                        range
-                            .map(|ix| this.render_line(ix, lines[ix], window, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .size_full()
-                .py_2()
-                .track_scroll(&self.scroll),
+                div()
+                    .id("history-horizontal-scroll")
+                    .size_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.pan)
+                    .child(div().w(row_width).h_full().flex_none().child(list)),
             )
             .vertical_scrollbar(&self.scroll)
+            .horizontal_scrollbar(&self.pan)
             .into_any_element()
     }
 
@@ -1226,7 +1349,7 @@ impl HistoryView {
             Some(Some(_)) => v_flex()
                 .flex_1()
                 .min_h_0()
-                .child(self.render_list(cx))
+                .child(self.render_list(window, cx))
                 .children(self.render_detail(window, cx))
                 .children(self.render_activity(cx))
                 .into_any_element(),

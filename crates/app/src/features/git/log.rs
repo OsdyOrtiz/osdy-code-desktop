@@ -213,21 +213,7 @@ pub fn in_progress(toplevel: &Path) -> Option<InProgress> {
 
 const GRAPH_MODES_KEY: &str = "gitGraphModes";
 
-pub fn graph_mode(repository: &Path) -> GraphMode {
-    themes::store_path().map_or(GraphMode::default(), |path| {
-        graph_mode_from(&path, repository)
-    })
-}
-
-/// The History view calls this on the UI thread, serializing updates to this map.
-pub fn save_graph_mode(repository: &Path, mode: GraphMode) -> std::io::Result<()> {
-    match themes::store_path() {
-        Some(path) => save_graph_mode_to(&path, repository, mode),
-        None => Ok(()),
-    }
-}
-
-fn graph_mode_from(settings: &Path, repository: &Path) -> GraphMode {
+pub(in crate::features) fn graph_mode_from(settings: &Path, repository: &Path) -> GraphMode {
     let modes = themes::read_key(settings, GRAPH_MODES_KEY);
     match modes
         .as_ref()
@@ -240,7 +226,12 @@ fn graph_mode_from(settings: &Path, repository: &Path) -> GraphMode {
     }
 }
 
-fn save_graph_mode_to(settings: &Path, repository: &Path, mode: GraphMode) -> std::io::Result<()> {
+/// The History view calls this on the UI thread, serializing updates to this map.
+pub(in crate::features) fn save_graph_mode_to(
+    settings: &Path,
+    repository: &Path,
+    mode: GraphMode,
+) -> std::io::Result<()> {
     let mut modes = match themes::read_key(settings, GRAPH_MODES_KEY) {
         Some(serde_json::Value::Object(modes)) => modes,
         _ => serde_json::Map::new(),
@@ -255,7 +246,7 @@ fn save_graph_mode_to(settings: &Path, repository: &Path, mode: GraphMode) -> st
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::features) mod tests {
     use std::path::PathBuf;
 
     use gentle_core::git::log::{append_page, layout};
@@ -263,7 +254,7 @@ mod tests {
     use super::*;
 
     /// A temporary folder, removed when dropped (also when an assertion fails).
-    struct TempRepo(PathBuf);
+    pub(in crate::features) struct TempRepo(pub PathBuf);
 
     impl Drop for TempRepo {
         fn drop(&mut self) {
@@ -290,7 +281,7 @@ mod tests {
     /// history merges and branches: `main` forks `feature` (merged) and
     /// `side` (merged, then tagged `v1`); `wip` forks after `feature`'s merge
     /// with two commits of its own. `None` without git.
-    fn branched_repo(test: &str) -> Option<TempRepo> {
+    pub(in crate::features) fn branched_repo(test: &str) -> Option<TempRepo> {
         let repo = TempRepo::new(test);
         let dir = &repo.0;
         super::super::git_command(dir, &[])

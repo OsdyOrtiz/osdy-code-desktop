@@ -15,6 +15,7 @@ const STROKE: f32 = 1.5;
 /// Radius the lines keep clear around a node.
 const NODE: f32 = 7.;
 const WIDE_STEP: f32 = 14.;
+const MIN_STEP: f32 = 8.;
 
 /// Shared across rows so edges meet at the same x coordinate even when
 /// consecutive rows use different numbers of lanes.
@@ -31,12 +32,13 @@ impl LaneLayout {
         let preferred = if pane_width < 640. { 9. } else { WIDE_STEP };
         let intervals = lanes.saturating_sub(1) as f32;
         let budget = (pane_width * 0.30).max(PAD * 2.);
-        let width = (PAD * 2. + preferred * intervals).min(budget);
         let step = if intervals > 0. {
-            (width - PAD * 2.) / intervals
+            ((budget - PAD * 2.) / intervals).clamp(MIN_STEP, preferred)
         } else {
             preferred
         };
+        // Once spacing reaches its minimum, pan rather than clip lanes.
+        let width = PAD * 2. + step * intervals;
         Self { width, step }
     }
 
@@ -45,7 +47,7 @@ impl LaneLayout {
     }
 
     fn node_scale(self) -> f32 {
-        (self.step / WIDE_STEP).clamp(0.28, 1.)
+        (self.step / WIDE_STEP).clamp(0.8, 1.)
     }
 }
 
@@ -106,6 +108,7 @@ impl RowGraph {
         Self {
             top: Vec::new(),
             bottom: Vec::new(),
+            lane: 0,
             ..Self::commit(row, head, false)
         }
     }
@@ -137,6 +140,24 @@ impl RowGraph {
             dashed_top: false,
             dashed_bottom: false,
         }
+    }
+
+    /// Every row in the batch uses the same columns, so connected edges
+    /// meet at the row boundaries. Drop only unrelated passing lanes.
+    pub fn compact(mut self, lanes: &[usize]) -> Self {
+        let remap = |lane| lanes.binary_search(&lane).ok();
+        self.lane = remap(self.lane).unwrap_or(0);
+        for edges in [&mut self.top, &mut self.bottom] {
+            edges.retain_mut(|edge| {
+                let (Some(from), Some(to)) = (remap(edge.from), remap(edge.to)) else {
+                    return false;
+                };
+                edge.from = from;
+                edge.to = to;
+                true
+            });
+        }
+        self
     }
 
     pub fn element(self, layout: LaneLayout) -> impl IntoElement {
@@ -288,13 +309,16 @@ mod tests {
     use super::{LaneLayout, PAD};
 
     #[test]
-    fn busy_graph_leaves_most_of_a_narrow_pane_for_commit_text() {
+    fn the_graph_only_exceeds_its_budget_to_keep_all_lanes_readable() {
         for pane_width in [200., 320., 480., 800.] {
             let layout = LaneLayout::new(24, pane_width);
-            assert!(layout.width <= pane_width * 0.30);
-            assert!(layout.x(23) <= layout.width);
-            assert!(layout.x(1) > layout.x(0));
+            let minimum = PAD * 2. + 23. * 8.;
+            assert!(layout.width <= (pane_width * 0.30).max(minimum) + 0.01);
+            assert!((layout.x(23) + PAD - layout.width).abs() < 0.01);
+            assert!(layout.x(1) - layout.x(0) >= 8.);
+            assert!(layout.node_scale() >= 0.8);
         }
+        assert!(LaneLayout::new(8, 480.).width <= 480. * 0.30);
     }
 
     #[test]

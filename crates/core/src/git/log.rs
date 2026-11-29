@@ -268,6 +268,24 @@ pub struct Graph {
     pub width: usize,
 }
 
+/// Columns needed by one visible batch: the main line, commit nodes and
+/// both endpoints of every fork or join. Straight-through lanes without
+/// any of those in the batch do not need a column.
+pub fn visible_lanes<'a>(rows: impl Iterator<Item = &'a GraphRow>) -> Vec<usize> {
+    let mut lanes = vec![0];
+    for row in rows {
+        lanes.push(row.lane);
+        for edge in row.top.iter().chain(&row.bottom) {
+            if edge.from != edge.to {
+                lanes.extend([edge.from, edge.to]);
+            }
+        }
+    }
+    lanes.sort_unstable();
+    lanes.dedup();
+    lanes
+}
+
 struct Slot {
     /// The commit this lane is waiting for.
     hash: String,

@@ -29,7 +29,10 @@ pub use gentle_core::git::refs::{RefEntry, RefsSnapshot, Worktree};
 pub use gentle_core::git::status::{
     ChangeGroup, EntryKind, GitSnapshot, StatusEntry, WorkTree, change_groups,
 };
-pub use log::{History, Scope, earlier, graph_mode, history, history_mode, save_graph_mode};
+#[cfg(test)]
+pub(in crate::features) use log::tests::branched_repo;
+pub use log::{History, Scope, earlier, history, history_mode};
+pub(in crate::features) use log::{graph_mode_from, save_graph_mode_to};
 pub use refs::{
     DIRTY_WORKTREE, StashAction, WorktreeRemoval, add_worktree, checkout_remote,
     default_worktree_path, linked_worktree_label, preview_prune_worktrees, prune_worktrees,
