@@ -397,9 +397,14 @@ impl FileTreeView {
         self.changes
             .update(cx, |view, cx| view.set_visible(changes, cx));
         self.refs.update(cx, |view, cx| view.set_visible(refs, cx));
-        if (!self.visible || self.tab != Tab::History)
-            && let Some(history) = &self.history
-        {
+        if !self.visible || self.tab != Tab::History {
+            self.pause_history(cx);
+        }
+    }
+
+    /// Stop History reads without changing the selected tab or sidebar preference.
+    pub(crate) fn pause_history(&self, cx: &mut Context<Self>) {
+        if let Some(history) = &self.history {
             history.update(cx, |view, cx| view.set_dock_visible(false, cx));
         }
     }

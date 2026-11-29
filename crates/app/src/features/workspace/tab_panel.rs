@@ -1927,6 +1927,56 @@ pub(super) mod tests {
         assert!(cx.debug_bounds("workspace-sidebar-search").is_some());
     }
 
+    #[gpui::test]
+    fn responsive_layout_cancels_history_while_the_dock_is_absent(cx: &mut TestAppContext) {
+        use crate::features::{files::FileTreeView, git, history};
+        use gpui_kit::Modifiers;
+
+        let repo = git::branched_repo("history-responsive-dock").expect("Git fixture");
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        let started = workspace.update_in(cx, |ws, window, cx| {
+            FileTreeView::init_for_test(cx);
+            history::init_for_dock_test(repo.0.join(".git/test-settings.json"), cx);
+            let tree = cx.new(|cx| FileTreeView::new(repo.0.clone(), window, cx));
+            ws.set_sidebar(tree.into(), cx);
+            history::hold_next_dock_walk(cx)
+        });
+        draw_workspace_row(cx, 1600.);
+        let tab = cx.debug_bounds("file-tree-history").expect("History tab");
+        cx.simulate_click(tab.center(), Modifiers::none());
+        cx.run_until_parked();
+        let stop = started.try_recv().expect("a History load is in flight");
+        assert!(!stop.is_closed());
+
+        workspace.update(cx, |ws, cx| {
+            ws.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
+            cx.notify();
+        });
+        draw_workspace_row(cx, 680.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_some());
+        assert!(cx.debug_bounds("file-tree-history").is_some());
+        assert!(!stop.is_closed(), "the Files overlay still shows History");
+        workspace.update(cx, |ws, cx| {
+            ws.files_sidebar_motion.requested_at = None;
+            cx.notify();
+        });
+        draw_workspace_row(cx, 750.);
+        assert!(cx.debug_bounds("file-tree-history").is_none());
+        assert!(workspace.read_with(cx, |ws, _| ws.files_sidebar_visible()));
+        assert!(
+            stop.is_closed(),
+            "losing the responsive dock must cancel its walk"
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| history::test_walks_started(cx)), 1);
+
+        draw_workspace_row(cx, 1600.);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("history-subject-m6").is_some());
+        assert_eq!(cx.update(|_, cx| history::test_walks_started(cx)), 2);
+    }
+
     fn configure_responsive_docks(cx: &mut gpui_kit::App) {
         crate::features::devices::hub(cx).update(cx, |hub, cx| {
             let mut prefs = hub.prefs();

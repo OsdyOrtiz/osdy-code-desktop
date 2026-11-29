@@ -234,6 +234,17 @@ impl Render for Workspace {
         let automatic_compact = layout.tabs_compact && !self.sidebar_compact;
         let files_resizing = self.sidebar_drag_active(Side::Files, cx);
         let files_sidebar = self.sidebar.clone().filter(|_| files_width > 0.);
+        // The dock can disappear without changing the user's visibility preference.
+        if self.sidebar_visible
+            && files_sidebar.is_none()
+            && layout.overlay != Some(DockOverlay::Files)
+            && let Some(tree) = self
+                .sidebar
+                .clone()
+                .and_then(|view| view.downcast::<crate::features::files::FileTreeView>().ok())
+        {
+            tree.update(cx, |tree, cx| tree.pause_history(cx));
+        }
         // Native web views would cover a screen or a dialog opened over
         // them, and swallow the pointer while a pane is dragged over them;
         // device cards stop capturing while covered.

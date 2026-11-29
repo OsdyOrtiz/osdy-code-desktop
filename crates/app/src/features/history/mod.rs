@@ -138,6 +138,7 @@ pub struct HistoryView {
 struct DockTestSettings {
     path: PathBuf,
     walks_started: Cell<usize>,
+    hold_walk: Cell<Option<async_channel::Sender<async_channel::Receiver<()>>>>,
 }
 
 #[cfg(test)]
@@ -148,6 +149,7 @@ pub(crate) fn init_for_dock_test(settings: PathBuf, cx: &mut App) {
     cx.set_global(DockTestSettings {
         path: settings,
         walks_started: Cell::new(0),
+        hold_walk: Cell::new(None),
     });
     cx.set_global(avatars::Avatars::offline());
 }
@@ -155,6 +157,17 @@ pub(crate) fn init_for_dock_test(settings: PathBuf, cx: &mut App) {
 #[cfg(test)]
 pub(crate) fn test_walks_started(cx: &App) -> usize {
     cx.global::<DockTestSettings>().walks_started.get()
+}
+
+/// Keep the next History load in flight and expose the same cancellation
+/// signal that the Git walk receives, without depending on process timing.
+#[cfg(test)]
+pub(crate) fn hold_next_dock_walk(
+    cx: &App,
+) -> async_channel::Receiver<async_channel::Receiver<()>> {
+    let (started, signal) = async_channel::bounded(1);
+    cx.global::<DockTestSettings>().hold_walk.set(Some(started));
+    signal
 }
 
 impl Focusable for HistoryView {
@@ -309,9 +322,10 @@ impl HistoryView {
             Host::Dock(None) => return,
         };
         #[cfg(test)]
-        if let Some(settings) = cx.try_global::<DockTestSettings>() {
+        let hold_walk = cx.try_global::<DockTestSettings>().and_then(|settings| {
             settings.walks_started.set(settings.walks_started.get() + 1);
-        }
+            stop.as_ref().and_then(|_| settings.hold_walk.take())
+        });
         let cwd = self.toplevel.clone();
         let scope = self.scope.clone();
         let settings = self.settings.clone();
@@ -319,6 +333,13 @@ impl HistoryView {
         self.loading = true;
         self.read_activity(stop.clone(), cx);
         self._load = cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            if let (Some(started), Some(signal)) = (hold_walk, &stop) {
+                started
+                    .try_send(signal.clone())
+                    .expect("observe the held walk");
+                std::future::pending::<()>().await;
+            }
             let history = cx
                 .background_executor()
                 .spawn(async move {
