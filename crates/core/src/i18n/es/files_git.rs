@@ -387,6 +387,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Deleting tag…" => "Eliminando etiqueta…",
         "Detached HEAD" => "HEAD separado",
         "Earlier history" => "Historial anterior",
+        "History" => "Historial",
         "Edit HEAD's message" => "Editar mensaje de HEAD",
         "Edit message…" => "Editar mensaje…",
         "Everything goes back to how it was before it started, including the conflicts you resolved." => {

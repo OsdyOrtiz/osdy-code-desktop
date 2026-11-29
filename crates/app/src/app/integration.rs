@@ -11,7 +11,7 @@ use gpui_kit::*;
 
 use crate::features::browser::BrowserView;
 use crate::features::canvas::CanvasView;
-use crate::features::files::FileView;
+use crate::features::files::{FileTreeView, FileView};
 use crate::features::history::HistoryView;
 use crate::features::terminal::TerminalView;
 use crate::features::tower::TowerView;
@@ -157,30 +157,52 @@ pub fn register(cx: &mut App) {
     });
 }
 
-/// The right Files | Changes | Branches sidebar follows the focused agent's
+pub(crate) fn sidebar_tree(
+    root: PathBuf,
+    previous: Option<&Entity<FileTreeView>>,
+    shown: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<FileTreeView> {
+    let keep_history = previous.is_some_and(|tree| {
+        tree.update(cx, |tree, cx| {
+            tree.set_visible(false, cx);
+            tree.history_selected()
+        })
+    });
+    let tree = cx.new(|cx| FileTreeView::new(root, window, cx));
+    tree.update(cx, |tree, cx| {
+        tree.set_visible(shown, cx);
+        if keep_history {
+            tree.show_history(window, cx);
+        }
+    });
+    tree
+}
+
+/// The right Files | Changes | Branches | History sidebar follows the focused agent's
 /// worktree, or the workspace folder when there is no worktree to follow.
 pub fn attach_sidebar(
     workspace: &Entity<crate::features::workspace::Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    use crate::features::files::{FileTreeEvent, FileTreeView};
+    use crate::features::files::FileTreeEvent;
     use crate::features::workspace::{Workspace, WorkspaceEvent};
     use gentle_core::git::repo::sidebar_worktree_cwd;
 
-    /// A tree for `root` in the sidebar; the returned subscription keeps it
-    /// following the sidebar's visibility.
+    /// Mount a tree for `root` and keep it following sidebar visibility.
     fn mount(
-        workspace: &Entity<crate::features::workspace::Workspace>,
+        workspace: &Entity<Workspace>,
         root: PathBuf,
+        previous: Option<&Entity<FileTreeView>>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (Subscription, Subscription) {
-        let tree = cx.new(|cx| FileTreeView::new(root, window, cx));
+    ) -> Mounted {
         let shown = workspace.read(cx).files_sidebar_visible();
+        let tree = sidebar_tree(root.clone(), previous, shown, window, cx);
         let tabs = workspace.read(cx).worktree_agent_tabs();
         let agent_tabs = tree.update(cx, |tree, cx| {
-            tree.set_visible(shown, cx);
             tree.set_agent_tabs(tabs, cx);
             cx.observe(workspace, |tree, workspace, cx| {
                 tree.set_agent_tabs(workspace.read(cx).worktree_agent_tabs(), cx);
@@ -239,12 +261,18 @@ pub fn attach_sidebar(
                 let _ = visible.update(cx, |tree, cx| tree.set_visible(*shown, cx));
             }
         });
+        let tree_ref = tree.downgrade();
         workspace.update(cx, |workspace, cx| workspace.set_sidebar(tree.into(), cx));
-        (toggled, agent_tabs)
+        Mounted {
+            root,
+            tree: tree_ref,
+            _subscriptions: (toggled, agent_tabs),
+        }
     }
 
     struct Mounted {
         root: PathBuf,
+        tree: WeakEntity<FileTreeView>,
         _subscriptions: (Subscription, Subscription),
     }
 
@@ -258,17 +286,13 @@ pub fn attach_sidebar(
             cx: &mut App,
         ) {
             if force || self.root != root {
-                self._subscriptions = mount(owner, root.clone(), window, cx);
-                self.root = root;
+                *self = mount(owner, root, self.tree.upgrade().as_ref(), window, cx);
             }
         }
     }
 
     let root = workspace.read(cx).root().to_path_buf();
-    let mounted = Rc::new(RefCell::new(Mounted {
-        _subscriptions: mount(workspace, root.clone(), window, cx),
-        root,
-    }));
+    let mounted = Rc::new(RefCell::new(mount(workspace, root, None, window, cx)));
     let mut agent = None;
     let mut pending: Option<Task<()>> = None;
     let mut refresh = move |owner: Entity<Workspace>,

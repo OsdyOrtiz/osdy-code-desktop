@@ -70,6 +70,34 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Stop an in-flight history walk if its dock is hidden.
+fn walk(cwd: &Path, args: &[&str], stop: Option<&async_channel::Receiver<()>>) -> Option<String> {
+    let Some(stop) = stop else {
+        return git(cwd, args);
+    };
+    if stop.is_closed() {
+        return None;
+    }
+    let child = smol::process::Command::from(git_command(cwd, &[]))
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let out = smol::block_on(smol::future::race(
+        async {
+            let _ = stop.recv().await;
+            None
+        },
+        async { child.output().await.ok() },
+    ))?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// The repository's top level for any path inside it.
 pub fn toplevel(cwd: &Path) -> Option<PathBuf> {
     let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
@@ -79,13 +107,13 @@ pub fn toplevel(cwd: &Path) -> Option<PathBuf> {
 
 /// The last year's commit times (Unix seconds) on every ref, merges aside,
 /// for the Git pane's activity strip.
-pub fn activity(toplevel: &Path) -> Vec<i64> {
+pub fn activity(toplevel: &Path, stop: Option<&async_channel::Receiver<()>>) -> Vec<i64> {
     use gentle_core::git::activity::{LOG_ARGS, WEEKS, parse_times};
     // A week of slack: the grid starts on a Sunday up to a week before.
     let since = format!("--since={} days ago", WEEKS * 7 + 7);
     let mut args = LOG_ARGS.to_vec();
     args.push(&since);
-    git(toplevel, &args)
+    walk(toplevel, &args, stop)
         .map(|raw| parse_times(&raw))
         .unwrap_or_default()
 }

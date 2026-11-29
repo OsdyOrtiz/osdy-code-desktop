@@ -1,7 +1,7 @@
-//! The Git pane: a repository's commits as a graph, with their authors,
-//! refs and changes, and the actions on them (fetch, pull, push, branches,
-//! tags, stash, checkout, cherry-pick, revert, reset, rewording HEAD,
-//! remotes, Git LFS), in a pane of its own.
+//! Git history in the dock and full pane: repository commits as a graph,
+//! with their authors, refs and changes, and the actions on them (fetch,
+//! pull, push, branches, tags, stash, checkout, cherry-pick, revert, reset,
+//! rewording HEAD, remotes, Git LFS).
 //!
 //! `git::history` reads the commits; `gentle_core::git::log` parses them and
 //! lays out the graph's lanes; `graph` paints them; `view` renders the pane;
@@ -68,7 +68,14 @@ enum Source {
     GitHub,
 }
 
+enum Host {
+    Pane,
+    /// A channel for the visible interval. Dropping its sender stops Git walks.
+    Dock(Option<(async_channel::Sender<()>, async_channel::Receiver<()>)>),
+}
+
 pub struct HistoryView {
+    host: Host,
     toplevel: PathBuf,
     scope: Scope,
     settings: Option<PathBuf>,
@@ -127,6 +134,29 @@ pub struct HistoryView {
     _subscriptions: Vec<Subscription>,
 }
 
+#[cfg(test)]
+struct DockTestSettings {
+    path: PathBuf,
+    walks_started: Cell<usize>,
+}
+
+#[cfg(test)]
+impl Global for DockTestSettings {}
+
+#[cfg(test)]
+pub(crate) fn init_for_dock_test(settings: PathBuf, cx: &mut App) {
+    cx.set_global(DockTestSettings {
+        path: settings,
+        walks_started: Cell::new(0),
+    });
+    cx.set_global(avatars::Avatars::offline());
+}
+
+#[cfg(test)]
+pub(crate) fn test_walks_started(cx: &App) -> usize {
+    cx.global::<DockTestSettings>().walks_started.get()
+}
+
 impl Focusable for HistoryView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -136,8 +166,17 @@ impl Focusable for HistoryView {
 impl HistoryView {
     /// `cwd` is any folder inside the repository.
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut this =
-            Self::with_settings(cwd.clone(), crate::shared::themes::store_path(), window, cx);
+        Self::open(cwd, Host::Pane, window, cx)
+    }
+
+    pub(crate) fn new_docked(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::open(cwd, Host::Dock(None), window, cx)
+    }
+
+    fn open(cwd: PathBuf, host: Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = Self::settings_path(cx);
+        let mut this = Self::with_settings(cwd.clone(), settings, window, cx);
+        this.host = host;
         cx.spawn(async move |this, cx| {
             let (lfs, ides) = cx
                 .background_executor()
@@ -153,8 +192,34 @@ impl HistoryView {
             });
         })
         .detach();
-        this.reload(cx);
+        if matches!(this.host, Host::Pane) {
+            this.reload(cx);
+        }
         this
+    }
+
+    pub(crate) fn set_dock_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let Host::Dock(walk) = &mut self.host else {
+            return;
+        };
+        if visible && walk.is_none() {
+            *walk = Some(async_channel::bounded(1));
+            // The full pane may have changed this repository's preference
+            // in the meantime. Keep the same view, but re-read the setting.
+            self.reload_with_preference(self.settings.is_none().then_some(self.preferred_mode), cx);
+        } else if !visible && walk.take().is_some() {
+            self._load = Task::ready(());
+            self._activity = Task::ready(());
+            self.loading = false;
+        }
+    }
+
+    fn settings_path(_cx: &App) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(settings) = _cx.try_global::<DockTestSettings>() {
+            return Some(settings.path.clone());
+        }
+        crate::shared::themes::store_path()
     }
 
     fn with_settings(
@@ -176,6 +241,7 @@ impl HistoryView {
             cx.observe_global::<avatars::Avatars>(|_, cx| cx.notify()),
         ];
         Self {
+            host: Host::Pane,
             toplevel: cwd,
             scope: Scope::Head,
             settings,
@@ -233,13 +299,25 @@ impl HistoryView {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_with_preference(self.read().map(|_| self.preferred_mode), cx);
+    }
+
+    fn reload_with_preference(&mut self, preferred: Option<GraphMode>, cx: &mut Context<Self>) {
+        let stop = match &self.host {
+            Host::Pane => None,
+            Host::Dock(Some((_, stop))) => Some(stop.clone()),
+            Host::Dock(None) => return,
+        };
+        #[cfg(test)]
+        if let Some(settings) = cx.try_global::<DockTestSettings>() {
+            settings.walks_started.set(settings.walks_started.get() + 1);
+        }
         let cwd = self.toplevel.clone();
         let scope = self.scope.clone();
-        let preferred = self.read().map(|_| self.preferred_mode);
         let settings = self.settings.clone();
         let limit = self.limit;
         self.loading = true;
-        self.read_activity(cx);
+        self.read_activity(stop.clone(), cx);
         self._load = cx.spawn(async move |this, cx| {
             let history = cx
                 .background_executor()
@@ -251,7 +329,7 @@ impl HistoryView {
                         })
                     });
                     let mode = Self::mode_for_scope(&scope, preferred);
-                    git::history_mode(&toplevel, &scope, limit, mode)
+                    git::history_mode(&toplevel, &scope, limit, mode, stop.as_ref())
                         .map(|history| (toplevel, preferred, history))
                 })
                 .await;
@@ -266,13 +344,13 @@ impl HistoryView {
 
     /// Read the last year's commits for the activity strip (and the GitHub
     /// calendar again, when it is shown: the reload button refreshes it).
-    fn read_activity(&mut self, cx: &mut Context<Self>) {
+    fn read_activity(&mut self, stop: Option<async_channel::Receiver<()>>, cx: &mut Context<Self>) {
         let cwd = self.toplevel.clone();
         self._activity = cx.spawn(async move |this, cx| {
             let (times, offset) = cx
                 .background_executor()
                 .spawn(async move {
-                    let times = git::toplevel(&cwd).map(|top| git::activity(&top));
+                    let times = git::toplevel(&cwd).map(|top| git::activity(&top, stop.as_ref()));
                     (times, crate::features::usage::local_offset_secs())
                 })
                 .await;
@@ -500,6 +578,11 @@ impl HistoryView {
         if self.loading {
             return;
         }
+        let stop = match &self.host {
+            Host::Pane => None,
+            Host::Dock(Some((_, stop))) => Some(stop.clone()),
+            Host::Dock(None) => return,
+        };
         self.limit += PAGE;
         let Some(tip) = self.commits.first().map(|c| c.hash.clone()) else {
             self.reload(cx);
@@ -514,7 +597,9 @@ impl HistoryView {
         self._load = cx.spawn(async move |this, cx| {
             let page = cx
                 .background_executor()
-                .spawn(async move { git::earlier(&top, &scope, &tip, skip, n, mode) })
+                .spawn(
+                    async move { git::earlier(&top, &scope, &tip, skip, n, mode, stop.as_ref()) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;

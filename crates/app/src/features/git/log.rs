@@ -9,7 +9,7 @@ use gentle_core::git::log::{Commit, GraphMode, LOG_ARGS, parse_log};
 use gentle_core::git::ops::InProgress;
 use gentle_core::git::refs::parse_left_right;
 
-use super::git;
+use super::{git, walk};
 use crate::features::backend;
 use crate::shared::themes;
 
@@ -65,7 +65,7 @@ impl History {
 /// The newest `limit` commits `scope` reaches. `None` outside a repository;
 /// a repository without commits reads as an empty history.
 pub fn history(toplevel: &Path, scope: &Scope, limit: usize) -> Option<History> {
-    history_mode(toplevel, scope, limit, GraphMode::Full)
+    history_mode(toplevel, scope, limit, GraphMode::Full, None)
 }
 
 pub fn history_mode(
@@ -73,6 +73,7 @@ pub fn history_mode(
     scope: &Scope,
     limit: usize,
     mode: GraphMode,
+    stop: Option<&async_channel::Receiver<()>>,
 ) -> Option<History> {
     let current = git(toplevel, &["symbolic-ref", "--short", "-q", "HEAD"])
         .map(|s| s.trim().to_string())
@@ -107,14 +108,14 @@ pub fn history_mode(
     args.push(limit.as_str());
     args.extend(&revs);
     args.push("--");
-    let commits = git(toplevel, &args)
+    let commits = walk(toplevel, &args, stop)
         .map(|raw| parse_log(&raw))
         .unwrap_or_default();
     let mut count = vec!["rev-list", "--count"];
     count.extend_from_slice(mode.walk_args());
     count.extend(&revs);
     count.push("--");
-    let total = git(toplevel, &count)
+    let total = walk(toplevel, &count, stop)
         .and_then(|n| n.trim().parse().ok())
         .unwrap_or(commits.len());
     let dirty = !matches!(scope, Scope::Branch(_))
@@ -140,9 +141,10 @@ pub fn history_mode(
     .map(|s| s.trim().to_string())
     .filter(|s| !s.is_empty())
     .map(|name| {
-        let (ahead, behind) = git(
+        let (ahead, behind) = walk(
             toplevel,
             &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+            stop,
         )
         .and_then(|raw| parse_left_right(&raw))
         .unwrap_or((0, 0));
@@ -183,6 +185,7 @@ pub fn earlier(
     skip: usize,
     n: usize,
     mode: GraphMode,
+    stop: Option<&async_channel::Receiver<()>>,
 ) -> Option<Vec<Commit>> {
     let rev = match scope {
         Scope::Head => "HEAD",
@@ -201,7 +204,7 @@ pub fn earlier(
     let mut args = LOG_ARGS.to_vec();
     args.extend_from_slice(mode.walk_args());
     args.extend([skip.as_str(), limit.as_str(), tip, "--"]);
-    git(toplevel, &args).map(|raw| parse_log(&raw))
+    walk(toplevel, &args, stop).map(|raw| parse_log(&raw))
 }
 
 /// The command git stopped in, from what its directory holds.
@@ -251,7 +254,22 @@ pub(in crate::features) mod tests {
 
     use gentle_core::git::log::{append_page, layout};
 
-    use super::*;
+    use super::{earlier as read_earlier, history_mode as read_history_mode, *};
+
+    fn history_mode(dir: &Path, scope: &Scope, limit: usize, mode: GraphMode) -> Option<History> {
+        read_history_mode(dir, scope, limit, mode, None)
+    }
+
+    fn earlier(
+        dir: &Path,
+        scope: &Scope,
+        tip: &str,
+        skip: usize,
+        n: usize,
+        mode: GraphMode,
+    ) -> Option<Vec<Commit>> {
+        read_earlier(dir, scope, tip, skip, n, mode, None)
+    }
 
     /// A temporary folder, removed when dropped (also when an assertion fails).
     pub(in crate::features) struct TempRepo(pub PathBuf);
@@ -263,6 +281,10 @@ pub(in crate::features) mod tests {
     }
 
     impl TempRepo {
+        pub(in crate::features) fn commit_empty(&self, subject: &str) {
+            super::super::run(&self.0, &["commit", "-qm", subject, "--allow-empty"]).unwrap();
+        }
+
         fn new(test: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
                 "gs-git-{test}-{}-{}",

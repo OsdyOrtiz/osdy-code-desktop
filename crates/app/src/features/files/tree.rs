@@ -1,6 +1,6 @@
 //! The project sidebar: the lazily loaded file tree (Tern-style context menu,
 //! inline create and rename, keyboard navigation), the working-tree changes
-//! and the branches, switched with icon tabs.
+//! branches and repository history, switched with icon tabs.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ use super::ops::{self, ClipMode};
 use super::refs::{RefsEvent, RefsView};
 use super::{FileDrag, file_icon, status_color};
 use crate::features::git::GitSnapshot;
+use crate::features::history::HistoryView;
 use crate::platform::ides;
 use crate::shared::i18n::{language, sync_placeholder, t};
 use crate::shared::{themes, ui};
@@ -154,6 +155,7 @@ enum Tab {
     Files,
     Changes,
     Branches,
+    History,
 }
 
 #[derive(Clone)]
@@ -218,6 +220,7 @@ pub struct FileTreeView {
     scroll: UniformListScrollHandle,
     changes: Entity<ChangesView>,
     refs: Entity<RefsView>,
+    history: Option<Entity<HistoryView>>,
     /// Code editors installed here, for the ⋯ menu's "Open in …".
     ides: Rc<Vec<ides::Installed>>,
     _poll: Task<()>,
@@ -319,6 +322,7 @@ impl FileTreeView {
             scroll: UniformListScrollHandle::new(),
             changes,
             refs,
+            history: None,
             ides: Rc::default(),
             _poll: Task::ready(()),
             _subscriptions: subscriptions,
@@ -367,21 +371,37 @@ impl FileTreeView {
 
     /// Pause polling while the sidebar is hidden; showing it refreshes.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        let shown = visible && !self.visible;
+        let changed = self.visible != visible;
         self.visible = visible;
-        if shown && self.tab == Tab::Files {
+        if changed && visible && self.tab == Tab::Files {
             self.refresh(cx);
         }
         self.sync_panels(cx);
+        if changed && self.tab == Tab::History {
+            cx.notify();
+        }
     }
 
-    /// Only the shown Git panel polls.
+    pub(crate) fn history_selected(&self) -> bool {
+        self.tab == Tab::History
+    }
+
+    pub(crate) fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tab(Tab::History, window, cx);
+    }
+
+    /// Only the shown Git panel reads the repository.
     fn sync_panels(&mut self, cx: &mut Context<Self>) {
         let changes = self.visible && self.tab == Tab::Changes;
         let refs = self.visible && self.tab == Tab::Branches;
         self.changes
             .update(cx, |view, cx| view.set_visible(changes, cx));
         self.refs.update(cx, |view, cx| view.set_visible(refs, cx));
+        if (!self.visible || self.tab != Tab::History)
+            && let Some(history) = &self.history
+        {
+            history.update(cx, |view, cx| view.set_dock_visible(false, cx));
+        }
     }
 
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1539,6 +1559,7 @@ impl FileTreeView {
                 Tab::Files => "file-tree-files".into(),
                 Tab::Changes => "file-tree-changes".into(),
                 Tab::Branches => "file-tree-branches".into(),
+                Tab::History => "file-tree-history".into(),
             })
             .h(rems(26. / 16.))
             .min_w(rems(32. / 16.))
@@ -1664,6 +1685,7 @@ impl Render for FileTreeView {
             .child(self.tab_button(Tab::Files, IconName::Files, t("Files"), 0, cx))
             .child(self.tab_button(Tab::Changes, IconName::Diff, t("Changes"), change_count, cx))
             .child(self.tab_button(Tab::Branches, IconName::GitBranch, t("Branches"), 0, cx))
+            .child(self.tab_button(Tab::History, IconName::GitGraph, t("History"), 0, cx))
             .child(
                 h_flex()
                     .id("file-tree-sessions")
@@ -1774,6 +1796,15 @@ impl Render for FileTreeView {
                             }),
                     )
             });
+        // The dock may be logically open but not rendered by the workspace's
+        // width allocator. Don't start a History read until it is drawn.
+        let history = (self.visible && self.tab == Tab::History).then(|| {
+            let history = self.history.get_or_insert_with(|| {
+                cx.new(|cx| HistoryView::new_docked(self.root.clone(), window, cx))
+            });
+            history.update(cx, |view, cx| view.set_dock_visible(true, cx));
+            history.clone()
+        });
         // The workspace's right sidebar slot paints the rounded glass; a fill here
         // would show square corners past it (GPUI clips to rectangles).
         v_flex()
@@ -1793,6 +1824,13 @@ impl Render for FileTreeView {
                     .flex_1()
                     .min_h_0()
                     .child(self.refs.clone())
+                    .into_any_element(),
+                Tab::History => v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .children(history)
                     .into_any_element(),
             })
             .children(footer)

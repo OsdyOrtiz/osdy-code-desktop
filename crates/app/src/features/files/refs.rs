@@ -1043,14 +1043,16 @@ impl RefsView {
                         )
                         .child(ahead_behind(head.ahead, head.behind))
                         .child(
-                            Button::new("refs-history")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::GitGraph))
-                                .tooltip(t("Open in the Git pane"))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(RefsEvent::OpenHistory(toplevel.clone()))
-                                })),
+                            div().debug_selector(|| "refs-history".into()).child(
+                                Button::new("refs-history")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::GitGraph))
+                                    .tooltip(t("Open in the Git pane"))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(RefsEvent::OpenHistory(toplevel.clone()))
+                                    })),
+                            ),
                         ),
                 )
                 .child(

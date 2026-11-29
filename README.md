@@ -84,7 +84,7 @@ Tabs split into panes: agent, terminal or file. Panes tile like Hyprland's dwind
 
 ### Optional vertical tabs — Projects and agents at a glance
 
-One tab list is always visible: the horizontal strip at the top or the vertical navigator on the left. To switch, choose **Configuration → Appearance → Panels & tabs**, use the title-bar workspace chip, right-click the empty area of either tab list, or search **View: Show tabs vertically** or **View: Show tabs horizontally** in the command palette. The selection is saved across launches. **Files / Changes / Branches** always occupies a separate right sidebar; ⌘B (Ctrl+B on Windows/Linux) toggles Files without affecting tab placement.
+One tab list is always visible: the horizontal strip at the top or the vertical navigator on the left. To switch, choose **Configuration → Appearance → Panels & tabs**, use the title-bar workspace chip, right-click the empty area of either tab list, or search **View: Show tabs vertically** or **View: Show tabs horizontally** in the command palette. The selection is saved across launches. **Files / Changes / Branches / History** always occupies a separate right sidebar; ⌘B (Ctrl+B on Windows/Linux) toggles Files without affecting tab placement.
 
 <details>
 <summary><kbd>More</kbd> <strong>Project navigator, pinning and tab actions</strong></summary>
@@ -131,7 +131,7 @@ Ctrl+C still interrupts, and pressed twice within 700 ms at an idle prompt it al
 
 Drag its inner edge to resize it (same limits as the vertical sidebar) and double-click the edge to reset it. Dragging only changes the width; use ⌘B (or the title-bar button) to hide and show it. The width is remembered.
 
-Files, Changes and Branches automatically follow the focused agent’s Git worktree. They show the workspace folder when the agent works there, when there’s no Git worktree, or when the focused pane isn’t an agent. Switching between agents in the same worktree keeps the sidebar’s state. The tree respects `.gitignore` (⋯ → Show Ignored Files lists the rest dimmed), navigates with the arrow keys, and has New File / New Folder buttons with inline naming. The ⋯ menu also opens the folder shown in the sidebar in any code editor installed on macOS, Windows or Linux (VS Code, Insiders, Cursor, Windsurf, Kiro, VSCodium, Zed, Sublime Text, Xcode, Visual Studio, Android Studio, IntelliJ IDEA, WebStorm, PyCharm, GoLand, RustRover, CLion, PhpStorm, Rider, Nova, BBEdit), found in the usual install folders, JetBrains Toolbox, Flatpak, Snap or the PATH.
+Files, Changes, Branches and History automatically follow the focused agent’s Git worktree. They show the workspace folder when the agent works there, when there’s no Git worktree, or when the focused pane isn’t an agent. Switching between agents in the same worktree keeps the sidebar’s state. The tree respects `.gitignore` (⋯ → Show Ignored Files lists the rest dimmed), navigates with the arrow keys, and has New File / New Folder buttons with inline naming. The ⋯ menu also opens the folder shown in the sidebar in any code editor installed on macOS, Windows or Linux (VS Code, Insiders, Cursor, Windsurf, Kiro, VSCodium, Zed, Sublime Text, Xcode, Visual Studio, Android Studio, IntelliJ IDEA, WebStorm, PyCharm, GoLand, RustRover, CLion, PhpStorm, Rider, Nova, BBEdit), found in the usual install folders, JetBrains Toolbox, Flatpak, Snap or the PATH.
 
 The open tab names itself; a **Search files** field under the tabs opens the file finder, and in a repository a footer shows the branch (a click opens Branches) and what has changed (`±3`, or *clean*; a click opens Changes).
 
@@ -152,7 +152,9 @@ Right-click a row for Open, Open to the Side (⌘↵), Open in New Tab (⌥⌘�
 
 ### Git — The repository as a graph, and what you do with it
 
-A pane beside your work (like a file preview: it splits the largest pane or takes the place of the tab's preview pane, and is restored with the workspace; ⌘K → Git, or the graph button in the sidebar's Branches tab) with the commits as a graph: each merged branch in its own colored lane, forking out of the merge and joining where it started, labeled with its name; branches, remote branches and tags as chips (✓ on HEAD's branch, a globe when the remote has it there too); HEAD as a ring and uncommitted changes as a dashed one above it. The toolbar fetches, pulls (fast-forward if possible, fast-forward only or rebase), pushes, makes a branch at HEAD, stashes, jumps to HEAD and filters the loaded commits.
+Open **History** next to **Changes** and **Branches** in the right sidebar. If you switch repositories or worktrees while History is selected, the section stays selected and shows the new repository. Both the dock and the full pane use the saved graph mode for that repository (Smart by default).
+
+You can still open a pane beside your work (like a file preview: it splits the largest pane or takes the place of the tab's preview pane, and is restored with the workspace; ⌘K → Git, or the graph button in the sidebar's Branches tab) with the commits as a graph: each merged branch in its own colored lane, forking out of the merge and joining where it started, labeled with its name; branches, remote branches and tags as chips (✓ on HEAD's branch, a globe when the remote has it there too); HEAD as a ring and uncommitted changes as a dashed one above it. The toolbar fetches, pulls (fast-forward if possible, fast-forward only or rebase), pushes, makes a branch at HEAD, stashes, jumps to HEAD and filters the loaded commits.
 
 <details>
 <summary><kbd>More</kbd> <strong>Lanes, commits and actions</strong></summary>
