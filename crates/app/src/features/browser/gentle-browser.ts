@@ -55,11 +55,14 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 					"instead of opening a new card. Don't use gentle-open here: it opens a separate card."
 				: "") +
 			(canRecord
-				? " record_step {target, instruction} records a step in this tab's manual draft before you act. Use a stable top-document selector, not an e12 ref. It reveals the control and captures it, but does not click or fill it. The answer is only a step ID."
+				? " Call capture_step {instruction, target?} before each meaningful action to save the original viewport in this tab's manual draft. The optional target may scroll into view; an uncertain mark does not reject the step. Pass the returned ID as step_id to the next click, fill, press, select, check or uncheck. Unknown, consumed, or foreign IDs are rejected as not_found without acting. A successful action with step_id returns step: {id, paired}; paired: false means the step stays pending. Never replace its image with a post-action screenshot. record_step {target, instruction} is an optional strict shortcut and needs a stable top-document selector, not an e12 ref."
 				: ""),
 		parameters: Type.Object({
-			op: StringEnum(canRecord ? [...OPS, "record_step"] : OPS, { description: "What to do" }),
-			...(canRecord ? { instruction: Type.Optional(Type.String({ description: "record_step: the instruction to show in the manual" })) } : {}),
+			op: StringEnum(canRecord ? [...OPS, "capture_step", "record_step"] : OPS, { description: "What to do" }),
+			...(canRecord ? {
+				instruction: Type.Optional(Type.String({ description: "capture_step or record_step: the instruction to show in the manual" })),
+				step_id: Type.Optional(Type.String({ description: "The capture_step ID to pair with this click, fill, press, select, check or uncheck" })),
+			} : {}),
 			tab: Type.Optional(Type.String({ description: "The page identifier from tabs: a card name or number, or tab-<pane id>" })),
 			url: Type.Optional(Type.String()),
 			name: Type.Optional(Type.String({ description: "open: the page's name" })),
@@ -77,13 +80,13 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 		async execute(_id, p, signal) {
 			const tab = p.tab ?? (pairedTab || undefined);
 			const op: Json = ACTIONS.includes(p.op)
-				? { op: "act", action: p.op, tab, target: p.target, text: p.text, dy: p.dy }
+				? { op: "act", action: p.op, tab, target: p.target, text: p.text, dy: p.dy, step_id: "step_id" in p ? p.step_id : undefined }
 				: p.op === "open"
 					? // In a browser tab's chat, an unnamed open loads in that tab.
 						{ op: "open", url: p.url, name: p.name ?? (pairedTab || undefined), profile: p.profile, show: !p.hidden }
 					: p.op === "tabs"
 						? { ...p, op: p.op }
-						: p.op === "record_step" && "instruction" in p
+						: (p.op === "capture_step" || p.op === "record_step") && "instruction" in p
 							? { op: p.op, tab, target: p.target, instruction: p.instruction }
 							: { ...p, op: p.op, tab };
 			delete op.hidden;

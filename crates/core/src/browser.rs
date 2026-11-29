@@ -69,6 +69,8 @@ pub enum Op {
         text: Option<String>,
         #[serde(default)]
         dy: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_id: Option<String>,
     },
     /// Wait until `target` shows (or is gone, with `gone`), up to `timeout`
     /// seconds.
@@ -84,7 +86,14 @@ pub enum Op {
     Screenshot {
         tab: String,
     },
-    /// Capture a documented step on the live paired workspace browser tab.
+    /// Append pre-action evidence on the live paired workspace browser tab.
+    CaptureStep {
+        tab: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        instruction: String,
+    },
+    /// Strict record-only shortcut on the live paired workspace browser tab.
     RecordStep {
         tab: String,
         target: String,
@@ -127,7 +136,28 @@ pub enum Action {
     Scroll,
 }
 
+impl Action {
+    pub fn pairs_manual_step(self) -> bool {
+        matches!(
+            self,
+            Self::Click | Self::Fill | Self::Press | Self::Select | Self::Check | Self::Uncheck
+        )
+    }
+}
+
 impl Op {
+    pub fn uses_manual_grant(&self) -> bool {
+        match self {
+            Self::CaptureStep { .. } | Self::RecordStep { .. } => true,
+            Self::Act {
+                action,
+                step_id: Some(_),
+                ..
+            } => action.pairs_manual_step(),
+            _ => false,
+        }
+    }
+
     /// The page the op works on; `None` for `open` and `tabs`.
     pub fn tab(&self) -> Option<&str> {
         match self {
@@ -142,6 +172,7 @@ impl Op {
             | Op::Act { tab, .. }
             | Op::Wait { tab, .. }
             | Op::Screenshot { tab }
+            | Op::CaptureStep { tab, .. }
             | Op::RecordStep { tab, .. }
             | Op::Pick { tab }
             | Op::Close { tab }
@@ -157,6 +188,7 @@ impl Op {
                 | Op::State { .. }
                 | Op::Snapshot { .. }
                 | Op::Screenshot { .. }
+                | Op::CaptureStep { .. }
                 | Op::RecordStep { .. }
                 | Op::Release { .. }
         )
@@ -515,6 +547,15 @@ pub fn manual_target(instruction: &str, selector: &str) -> Result<Target, &'stat
         .ok_or("record_step needs a stable target selector")
 }
 
+pub fn capture_instruction(instruction: &str) -> Result<&str, &'static str> {
+    let instruction = instruction.trim();
+    if instruction.is_empty() {
+        Err("capture_step needs an instruction")
+    } else {
+        Ok(instruction)
+    }
+}
+
 pub const USAGE: &str = "\
 gentle-browser: drive a page in the Osdy Code Desktop browser
 
@@ -528,7 +569,9 @@ gentle-browser: drive a page in the Osdy Code Desktop browser
   gentle-browser scroll <tab> [<target>] [--dy PX]
   gentle-browser wait <tab> <target> [--gone] [--timeout S]
   gentle-browser eval <tab> <js>          screenshot <tab>      pick <tab>
-  gentle-browser record_step <tab> <selector> <instruction>   (paired local chat only; does not click)
+  gentle-browser capture_step <tab> <instruction> [<target>]  (paired local chat; capture before acting)
+  gentle-browser record_step <tab> <selector> <instruction>   (paired local chat only; optional strict shortcut; does not click)
+  Pass the capture's step_id on a JSON act (click, fill, press, select, check or uncheck) to pair it.
   gentle-browser --json '<op>'            any op as JSON
 
 Pages: use the identifier reported by tabs: a card name or number, or tab-<pane id>.
@@ -570,13 +613,18 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
     let has = |name: &str| flags.iter().any(|(f, _)| *f == name);
     if let Some(json) = flag("--json") {
         let op = serde_json::from_str(json).map_err(|e| format!("--json: {e}"))?;
-        if let Op::RecordStep {
-            instruction,
-            target,
-            ..
-        } = &op
-        {
-            manual_target(instruction, target)?;
+        match &op {
+            Op::RecordStep {
+                instruction,
+                target,
+                ..
+            } => {
+                manual_target(instruction, target)?;
+            }
+            Op::CaptureStep { instruction, .. } => {
+                capture_instruction(instruction)?;
+            }
+            _ => {}
         }
         return Ok(op);
     }
@@ -599,6 +647,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 target,
                 text,
                 dy: number("--dy")?,
+                step_id: None,
             })
         };
     let rest = |from: usize| (words.len() > from).then(|| words[from..].join(" "));
@@ -621,6 +670,13 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
         "close" => Ok(Op::Close { tab: tab()? }),
         "release" => Ok(Op::Release { tab: tab()? }),
         "screenshot" => Ok(Op::Screenshot { tab: tab()? }),
+        "capture_step" if (3..=4).contains(&words.len()) && flags.is_empty() => {
+            Ok(Op::CaptureStep {
+                tab: tab()?,
+                instruction: capture_instruction(word(2)?)?.to_owned(),
+                target: words.get(3).map(|target| (*target).to_owned()),
+            })
+        }
         "record_step" => {
             let target = word(2)?.to_string();
             let instruction = rest(3).ok_or_else(usage)?;
@@ -840,6 +896,51 @@ mod tests {
     }
 
     #[test]
+    fn capture_step_requires_an_instruction_but_not_a_target() {
+        let input = |s: &str| parse_args(&["--json".into(), s.into()]);
+        let capture =
+            input(r#"{"op":"capture_step","tab":"t","instruction":"Choose Next."}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(capture).unwrap(),
+            json!({"op":"capture_step","tab":"t","instruction":"Choose Next."})
+        );
+        assert_eq!(
+            input(r#"{"op":"capture_step","tab":"t"}"#),
+            Err("--json: missing field `instruction`".into())
+        );
+        assert_eq!(
+            input(r#"{"op":"capture_step","tab":"t","instruction":" "}"#),
+            Err("capture_step needs an instruction".into())
+        );
+        assert!(parse_args(&args("capture_step t instruction #next")).is_ok());
+    }
+
+    #[test]
+    fn act_retains_the_optional_manual_step_id() {
+        for action in ["click", "fill", "press", "select", "check", "uncheck"] {
+            let request = json!({"op":"act","tab":"t","action":action,"step_id":"step-1"});
+            let op = parse_args(&["--json".into(), request.to_string()]).unwrap();
+            assert_eq!(
+                serde_json::to_value(op).unwrap()["step_id"],
+                "step-1",
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_usage_identifies_record_step_as_paired_only() {
+        let usage = parse_args(&[]).unwrap_err();
+        assert!(
+            usage.lines().any(|line| {
+                line.starts_with("  gentle-browser record_step ")
+                    && line.contains("(paired local chat only;")
+            }),
+            "{usage}"
+        );
+    }
+
+    #[test]
     fn the_command_line_reads_each_op() {
         assert_eq!(
             parse_args(&args(
@@ -859,7 +960,8 @@ mod tests {
                 action: Action::Click,
                 target: Some("text/1 reply".into()),
                 text: None,
-                dy: None
+                dy: None,
+                step_id: None,
             })
         );
         assert_eq!(
@@ -869,7 +971,8 @@ mod tests {
                 action: Action::Fill,
                 target: Some("#email".into()),
                 text: Some("me@x.dev".into()),
-                dy: None
+                dy: None,
+                step_id: None,
             })
         );
         // `type` with one word types it where the focus is.
@@ -880,7 +983,8 @@ mod tests {
                 action: Action::Type,
                 target: None,
                 text: Some("hello".into()),
-                dy: None
+                dy: None,
+                step_id: None,
             })
         );
         assert_eq!(

@@ -2,7 +2,7 @@
 //! runs `gentle-shell-gpui --browser …`; this process hands the operation to
 //! the running app and prints its JSON answer.
 
-use gentle_core::browser::{Op, parse_args};
+use gentle_core::browser::parse_args;
 
 use super::manual::GRANT_ENV;
 
@@ -22,7 +22,7 @@ pub fn run(args: Vec<String>) -> i32 {
         return 2;
     };
     let wait = gentle_core::browser::answer_within(&value);
-    let grant = if matches!(op, Op::RecordStep { .. }) {
+    let grant = if op.uses_manual_grant() {
         std::env::var(GRANT_ENV).ok()
     } else {
         None

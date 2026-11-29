@@ -451,18 +451,32 @@ impl Workspace {
             )
         };
         match op {
-            Op::RecordStep {
-                tab,
-                target,
-                instruction,
-            } => {
+            op @ (Op::RecordStep { .. } | Op::CaptureStep { .. }) => {
                 use crate::features::browser::manual;
-                use gentle_core::browser::manual_target;
+                use gentle_core::browser::{Target, capture_instruction, manual_target};
 
-                let denied = || {
+                let (tab, target, instruction, strict) = match op {
+                    Op::RecordStep {
+                        tab,
+                        target,
+                        instruction,
+                    } => (tab, Some(target), instruction, true),
+                    Op::CaptureStep {
+                        tab,
+                        target,
+                        instruction,
+                    } => (tab, target, instruction, false),
+                    _ => unreachable!(),
+                };
+                let name = if strict {
+                    "record_step"
+                } else {
+                    "capture_step"
+                };
+                let denied = move || {
                     error(
                         "not_paired",
-                        "record_step requires the live paired browser tab",
+                        format!("{name} requires the live paired browser tab"),
                     )
                 };
                 let Some((grant, pane, view, location, conversation)) =
@@ -476,7 +490,11 @@ impl Workspace {
                     let _ = reply.send(denied());
                     return;
                 };
-                let target = match manual_target(&instruction, &target) {
+                let target = match if strict {
+                    manual_target(&instruction, target.as_deref().unwrap_or_default()).map(Some)
+                } else {
+                    capture_instruction(&instruction).map(|_| target.as_deref().map(Target::parse))
+                } {
                     Ok(target) => target,
                     Err(message) => {
                         let _ = reply.send(error("bad_op", message));
@@ -502,33 +520,57 @@ impl Workspace {
                             || cx.has_active_drag()
                             || crate::features::browser::popovers_open(cx)
                         {
-                            return Err(manual::hidden());
+                            return Err(manual::hidden(name));
                         }
                         surface
                             .read(cx)
                             .manual_placement(window)
-                            .ok_or_else(manual::hidden)
+                            .ok_or_else(|| manual::hidden(name))
                     };
-                    let capture = manual::capture(
-                        &surface,
-                        target,
-                        |cx| {
-                            workspace
-                                .update_in(cx, |w, window, cx| inspect(w, window, cx))
-                                .unwrap_or_else(|_| Err(denied()))
-                        },
-                        cx,
-                    )
-                    .await;
+                    let check = |cx: &mut AsyncWindowContext| {
+                        workspace
+                            .update_in(cx, |w, window, cx| inspect(w, window, cx))
+                            .unwrap_or_else(|_| Err(denied()))
+                    };
+                    let capture = if strict {
+                        manual::capture(
+                            &surface,
+                            target.expect("validated strict target"),
+                            check,
+                            cx,
+                        )
+                        .await
+                        .map(|(placement, capture)| (placement, Some(capture), None))
+                    } else {
+                        manual::capture_before_action(&surface, target, check, cx)
+                            .await
+                            .map(|(placement, evidence)| {
+                                let (capture, context) = evidence.unzip();
+                                (placement, capture, context)
+                            })
+                    };
                     let answer = match capture {
-                        Ok((placement, capture)) => workspace
+                        Ok((placement, capture, context)) => workspace
                             .update_in(cx, |w, window, cx| match inspect(w, window, cx) {
-                                Ok(now) if now == placement => {
+                                Ok(now) if !strict || now == placement => {
+                                    let instruction = instruction.trim().to_owned();
                                     let id = view.update(cx, |view, _| {
-                                        view.append_manual_step(
-                                            instruction.trim().to_owned(),
-                                            capture,
-                                        )
+                                        if strict {
+                                            view.append_manual_step(
+                                                instruction,
+                                                capture.expect("strict capture"),
+                                            )
+                                        } else {
+                                            let evidence = (now == placement)
+                                                .then(|| capture.zip(context))
+                                                .flatten();
+                                            view.append_pending_capture(
+                                                instruction,
+                                                evidence,
+                                                &grant,
+                                                conversation,
+                                            )
+                                        }
                                     });
                                     ok(json!(id))
                                 }
@@ -631,7 +673,47 @@ impl Workspace {
             }
             other => {
                 let tab = other.tab().unwrap_or_default().to_string();
-                let Some((id, panel)) = self.find_stage(&tab, cx) else {
+                let stage = self.find_stage(&tab, cx);
+                let pair = if let Op::Act {
+                    action,
+                    step_id: Some(step_id),
+                    ..
+                } = &other
+                {
+                    if !action.pairs_manual_step() {
+                        let _ = reply.send(error(
+                            "bad_op",
+                            "step_id requires click, fill, press, select, check or uncheck",
+                        ));
+                        return;
+                    }
+                    let live_pair = manual_grant.and_then(|grant| {
+                        let (BrowserPage::Tab(pane), _) = stage.as_ref()? else {
+                            return None;
+                        };
+                        let view = self.browser_view(*pane)?;
+                        let conversation = view.read(cx).manual_conversation(*pane, &grant, cx)?;
+                        Some((*pane, view, grant, conversation))
+                    });
+                    let Some((pane, view, grant, conversation)) = live_pair else {
+                        let _ = reply.send(error(
+                            "not_paired",
+                            "act with step_id requires the live paired browser tab",
+                        ));
+                        return;
+                    };
+                    let Some(context) = view.update(cx, |view, _| {
+                        view.take_pending_capture(step_id, &grant, conversation)
+                    }) else {
+                        let _ = reply
+                            .send(error("not_found", "no pending manual step matches step_id"));
+                        return;
+                    };
+                    Some((pane, view, grant, conversation, step_id.clone(), context))
+                } else {
+                    None
+                };
+                let Some((id, panel)) = stage else {
                     let _ = reply.send(not_found(&tab));
                     return;
                 };
@@ -661,9 +743,38 @@ impl Workspace {
                         }
                         let surface = panel.read(cx).surface().clone();
                         let weak = panel.downgrade();
-                        cx.spawn_in(window, async move |_, cx| {
-                            let answer =
-                                crate::features::browser::automation::run(op, surface, cx).await;
+                        cx.spawn_in(window, async move |workspace, cx| {
+                            let mut paired = false;
+                            let mut answer = crate::features::browser::automation::run(
+                                op,
+                                surface,
+                                pair.as_ref().and_then(|pair| pair.5.as_ref()),
+                                &mut paired,
+                                cx,
+                            )
+                            .await;
+                            if let Some((pane, view, grant, conversation, step_id, _)) = pair {
+                                paired = paired
+                                    && workspace
+                                        .update(cx, |w, cx| {
+                                            if w.browser_view(pane).as_ref() != Some(&view)
+                                                || view
+                                                    .read(cx)
+                                                    .manual_conversation(pane, &grant, cx)
+                                                    != Some(conversation)
+                                            {
+                                                return false;
+                                            }
+                                            view.update(cx, |view, _| {
+                                                view.confirm_manual_step(&step_id)
+                                            });
+                                            true
+                                        })
+                                        .unwrap_or(false);
+                                if let Some(result) = answer.get_mut("ok") {
+                                    result["step"] = json!({ "id": step_id, "paired": paired });
+                                }
+                            }
                             // The header follows where the agent took the page.
                             if let Some(url) = answer["ok"]["url"].as_str() {
                                 let url = url.to_string();
@@ -1547,12 +1658,59 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[gpui::test]
     fn manual_step_appends_only_after_a_valid_capture_of_the_live_pair(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, None);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn capture_step_requires_a_live_pair_and_instruction(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("grant"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn capture_step_appends_the_original_png_as_pending(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("stable"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn capture_step_accepts_an_uncertain_mark(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("unmarked"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn capture_step_keeps_a_step_without_an_image_on_context_drift(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("drift"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn capture_step_confirms_only_with_pre_dispatch_evidence(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("action"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn capture_step_rejects_consumed_unknown_and_foreign_ids(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("ids"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn capture_step_does_not_append_after_a_conversation_change(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("conversation"));
+    }
+
+    #[cfg(unix)]
+    fn test_manual_dispatch(cx: &mut TestAppContext, capture_rule: Option<&str>) {
         use std::{cell::RefCell, io::Cursor, rc::Rc};
 
         use crate::features::{
             browser::manual::Fixture, session::TestBackend, workspace::NewBrowserTab,
         };
-        use gentle_core::manual::Rectangle;
+        use gentle_core::manual::{Pairing, Rectangle};
         use gpui_kit::VisualTestContext;
         use serde_json::json;
 
@@ -1587,6 +1745,14 @@ pub(super) mod tests {
                     w.find_stage(&name, cx),
                     Some((super::BrowserPage::Card(_), _))
                 ));
+                if matches!(capture_rule, Some("action" | "ids" | "drift")) {
+                    card.update(cx, |panel, cx| panel.set_name(None, cx));
+                    let other_view = w.browser_view(other_id).unwrap();
+                    let other_surface = other_view.read(cx).panel().read(cx).surface().clone();
+                    other_surface.update(cx, |surface, _| {
+                        surface.manual_fixture = Some(fixture.clone())
+                    });
+                }
                 surface.update(cx, |surface, cx| {
                     surface.show(cx);
                     surface.manual_fixture = Some(fixture.clone());
@@ -1650,6 +1816,223 @@ pub(super) mod tests {
             done(Ok(bytes));
             cx.run_until_parked();
         };
+        if let Some(rule) = capture_rule {
+            let dispatch = |op, grant: Option<&str>, cx: &mut VisualTestContext| {
+                let (reply, answer) = std::sync::mpsc::channel();
+                cx.update(|window, cx| {
+                    workspace.update(cx, |w, cx| {
+                        w.browser_request_with_grant(
+                            op,
+                            grant.map(str::to_owned),
+                            reply,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+                cx.run_until_parked();
+                answer
+            };
+            let capture = |tab: &str| {
+                json!({
+                    "op":"capture_step", "tab":tab, "target":"#next", "instruction":" Open the next page. "
+                })
+            };
+            if rule == "grant" {
+                let denied = json!({"error":{"kind":"not_paired","message":"capture_step requires the live paired browser tab"}});
+                for (tab, grant) in [
+                    (&*name, "old-grant"),
+                    (&*name, "forged-grant"),
+                    (&*other, "paired-grant"),
+                    ("1", "paired-grant"),
+                ] {
+                    assert_eq!(
+                        dispatch(capture(tab), Some(grant), &mut cx)
+                            .try_recv()
+                            .unwrap(),
+                        denied
+                    );
+                }
+                let mut blank = capture(&name);
+                blank["instruction"] = json!(" ");
+                assert_eq!(
+                    dispatch(blank, Some("paired-grant"), &mut cx)
+                        .try_recv()
+                        .unwrap(),
+                    json!({"error":{"kind":"bad_op","message":"capture_step needs an instruction"}})
+                );
+                assert_eq!(steps(&cx), 0);
+                assert!(fixture.borrow().operations.is_empty());
+            } else {
+                let before = json!({
+                    "context":{"document":"document-1","url":"https://example.dev/","scroll":[0.,80.],
+                        "viewport":[200.,100.,200.,100.,0.,0.,1.,2.],"revision":0},
+                    "mark": if rule == "unmarked" { serde_json::Value::Null } else { before }
+                });
+                let mut after = before.clone();
+                if rule == "drift" {
+                    after["context"]["url"] = json!("https://example.dev/next");
+                }
+                fixture.borrow_mut().before = before;
+                fixture.borrow_mut().after = after;
+                let start = |grant, cx: &mut VisualTestContext| {
+                    let answer = dispatch(capture(&name), Some(grant), cx);
+                    assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+                    finish(valid.clone(), cx);
+                    let answer = answer.try_recv().unwrap();
+                    answer["ok"].as_str().expect("a step ID").to_owned()
+                };
+                let foreign = if rule == "ids" {
+                    set_grant("old-grant", &mut cx);
+                    let id = start("old-grant", &mut cx);
+                    set_grant("paired-grant", &mut cx);
+                    Some(id)
+                } else {
+                    None
+                };
+                let id = start("paired-grant", &mut cx);
+                assert_eq!(steps(&cx), if foreign.is_some() { 2 } else { 1 });
+                assert_eq!(
+                    &fixture.borrow().operations[if foreign.is_some() { 3 } else { 0 }..],
+                    ["capturePrepare", "screenshot", "captureRecheck"]
+                );
+                let rectangle = Rectangle {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.2,
+                    height: 0.2,
+                };
+                let check = |id: &str, confirmed: bool, cx: &VisualTestContext| {
+                    view.read_with(cx, |view, _| {
+                        let step = view
+                            .manual_draft()
+                            .steps()
+                            .iter()
+                            .find(|step| step.id == id)
+                            .unwrap();
+                        assert_eq!(step.instruction, "Open the next page.");
+                        assert_eq!(
+                            step.pairing,
+                            if confirmed {
+                                Pairing::Confirmed
+                            } else {
+                                Pairing::Pending
+                            }
+                        );
+                        if rule == "drift" {
+                            assert!(step.capture.is_none());
+                        } else {
+                            let capture = step.capture.as_ref().unwrap();
+                            assert_eq!(capture.png, valid);
+                            assert_eq!(capture.dimensions, [401, 200]);
+                            assert_eq!(
+                                capture.marks.as_slice(),
+                                if rule == "unmarked" {
+                                    &[]
+                                } else {
+                                    std::slice::from_ref(&rectangle)
+                                }
+                            );
+                        }
+                    });
+                };
+                check(&id, false, &cx);
+                if rule == "conversation" {
+                    let answer = dispatch(capture(&name), Some("paired-grant"), &mut cx);
+                    assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+                    let conversation = session.read_with(&cx, |session, _| session.conversation());
+                    session.update_in(&mut cx, |session, window, cx| {
+                        session.new_session(window, cx)
+                    });
+                    assert_ne!(
+                        session.read_with(&cx, |session, _| session.conversation()),
+                        conversation
+                    );
+                    finish(valid.clone(), &mut cx);
+                    assert_eq!(
+                        answer.try_recv().unwrap(),
+                        json!({"error":{"kind":"not_paired","message":"capture_step requires the live paired browser tab"}})
+                    );
+                    assert_eq!(steps(&cx), 1);
+                    check(&id, false, &cx);
+                }
+                if matches!(rule, "action" | "ids" | "drift") {
+                    let act = |id: Option<&str>, matches, cx: &mut VisualTestContext| {
+                        let mut op =
+                            json!({"op":"act", "tab":name, "action":"click", "target":"#next"});
+                        if let Some(id) = id {
+                            op["step_id"] = json!(id);
+                        }
+                        fixture.borrow_mut().after["action_matches"] = json!(matches);
+                        dispatch(op, Some("paired-grant"), cx).try_recv().unwrap()
+                    };
+                    let plain =
+                        json!({"ok":{"done":true,"url":"https://example.dev/","title":"Test"}});
+                    let with_step = |id: &str, paired: bool| {
+                        let mut answer = plain.clone();
+                        answer["ok"]["step"] = json!({"id": id, "paired": paired});
+                        answer
+                    };
+                    let operations = || fixture.borrow().operations.clone();
+                    let before = operations().len();
+                    assert_eq!(act(None, true, &mut cx), plain);
+                    assert_eq!(&operations()[before..], ["act"]);
+                    check(&id, false, &cx);
+                    if rule == "drift" {
+                        let before = operations().len();
+                        assert_eq!(act(Some(&id), true, &mut cx), with_step(&id, false));
+                        assert_eq!(&operations()[before..], ["act"]);
+                        check(&id, false, &cx);
+                        assert_eq!(steps(&cx), 1);
+                    } else if rule == "action" {
+                        let before = operations().len();
+                        assert_eq!(act(Some(&id), true, &mut cx), with_step(&id, true));
+                        assert_eq!(&operations()[before..], ["act:pair"]);
+                        check(&id, true, &cx);
+                        let second = start("paired-grant", &mut cx);
+                        let before = operations().len();
+                        assert_eq!(
+                            act(Some(&second), false, &mut cx),
+                            with_step(&second, false)
+                        );
+                        assert_eq!(&operations()[before..], ["act:pair"]);
+                        check(&second, false, &cx);
+                        assert_eq!(steps(&cx), 2);
+                    } else {
+                        let not_found = json!({"error":{"kind":"not_found","message":"no pending manual step matches step_id"}});
+                        let foreign = foreign.unwrap();
+                        let before = operations();
+                        let unknown = act(Some("unknown"), true, &mut cx);
+                        let foreign_answer = act(Some(&foreign), true, &mut cx);
+                        let no_dispatch = operations() == before;
+                        check(&foreign, false, &cx);
+                        check(&id, false, &cx);
+                        assert_eq!(steps(&cx), 2);
+
+                        let answer = act(Some(&id), true, &mut cx);
+                        let before = operations();
+                        let consumed = act(Some(&id), true, &mut cx);
+                        let no_redispatch = operations() == before;
+                        check(&id, true, &cx);
+                        assert_eq!(steps(&cx), 2);
+                        assert_eq!(
+                            (
+                                unknown,
+                                foreign_answer,
+                                consumed,
+                                no_dispatch,
+                                no_redispatch
+                            ),
+                            (not_found.clone(), not_found.clone(), not_found, true, true)
+                        );
+                        assert_eq!(answer, with_step(&id, true));
+                    }
+                }
+            }
+            backend.stop(&session, &mut cx);
+            return;
+        }
+
         let answer = request(&name, "paired-grant", &mut cx);
         assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         assert_eq!(steps(&cx), 0);
@@ -1666,10 +2049,12 @@ pub(super) mod tests {
             };
             assert_eq!(step.id, "step-1");
             assert_eq!(step.instruction, "Open the next page.");
-            assert_eq!(step.capture.png, valid);
-            assert_eq!(step.capture.dimensions, [401, 200]);
+            assert_eq!(step.pairing, Pairing::Confirmed);
+            let capture = step.capture.as_ref().unwrap();
+            assert_eq!(capture.png, valid);
+            assert_eq!(capture.dimensions, [401, 200]);
             assert_eq!(
-                step.capture.marks,
+                capture.marks,
                 [Rectangle {
                     x: 0.1,
                     y: 0.1,

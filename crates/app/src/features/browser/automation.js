@@ -298,7 +298,7 @@
 		}
 	}
 
-	async function act(action, target, text, dy) {
+	async function act(action, target, text, dy, pairing) {
 		const el = target ? find(target) : null;
 		// A link, a form or a script may start a navigation: then the answer
 		// is the next page (the app sees this one go), not this one. A form
@@ -321,7 +321,7 @@
 		nav?.addEventListener("navigatesuccess", stay);
 		nav?.addEventListener("navigateerror", stay);
 		try {
-			return await perform(el, action, text, dy, () => leaving);
+			return await perform(el, action, text, dy, () => leaving, pairing);
 		} finally {
 			removeEventListener("beforeunload", leave);
 			document.removeEventListener("submit", submitting, true);
@@ -331,10 +331,28 @@
 		}
 	}
 
-	async function perform(el, action, text, dy, leaving) {
-		if (el && action !== "scroll") el.scrollIntoView({ block: "center", inline: "center" });
+	async function perform(el, action, text, dy, leaving, pairing) {
+		let canPair = pairing && matchesCapture(pairing.capture);
+		if (el && action !== "scroll") {
+			if (canPair) {
+				// Scroll events from nested containers can arrive after dispatch.
+				// Measure the movement now, and don't defer it via CSS smooth scrolling.
+				const before = el.getBoundingClientRect();
+				const x = scrollX, y = scrollY;
+				el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+				const after = el.getBoundingClientRect();
+				canPair = x === scrollX && y === scrollY && before.left === after.left &&
+					before.top === after.top && before.width === after.width && before.height === after.height;
+			} else {
+				el.scrollIntoView({ block: "center", inline: "center" });
+			}
+		}
+		const beforeDispatch = canPair ? () => {
+			if (matchesCapture(pairing.capture)) pairing.confirm();
+		} : undefined;
 		switch (action) {
 			case "click":
+				beforeDispatch?.();
 				mouse(el, "pointerover");
 				mouse(el, "pointerdown");
 				mouse(el, "mousedown");
@@ -352,6 +370,7 @@
 				break;
 			case "fill":
 				el.focus();
+				beforeDispatch?.();
 				if (el.isContentEditable) {
 					document.execCommand("selectAll");
 					document.execCommand("insertText", false, text ?? "");
@@ -364,16 +383,20 @@
 			case "type":
 				typeText(el, text ?? "");
 				break;
-			case "press":
+			case "press": {
 				if (el) el.focus();
-				for (const chord of (text ?? "").split(/\s+/).filter(Boolean)) press(chord);
+				const chords = (text ?? "").split(/\s+/).filter(Boolean);
+				if (chords.length) beforeDispatch?.();
+				for (const chord of chords) press(chord);
 				break;
+			}
 			case "select": {
 				const want = (text ?? "").trim().toLowerCase();
 				const option = [...el.options].find(
 					(o) => o.value.toLowerCase() === want || o.label.trim().toLowerCase() === want,
 				);
 				if (!option) throw fail("not_found", `no option "${text}"`);
+				beforeDispatch?.();
 				el.value = option.value;
 				el.dispatchEvent(new Event("input", { bubbles: true }));
 				el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -383,7 +406,10 @@
 			case "uncheck": {
 				const want = action === "check";
 				const checked = el.checked ?? el.getAttribute("aria-checked") === "true";
-				if (checked !== want) el.click();
+				if (checked !== want) {
+					beforeDispatch?.();
+					el.click();
+				}
 				break;
 			}
 			case "scroll":
@@ -566,7 +592,10 @@
 		if (manual?.id !== id || manual.url !== location.href) {
 			throw fail("changed", "The page changed during manual capture");
 		}
-		const el = manual.element.deref();
+		return manualMeasurement(manual.element.deref());
+	}
+
+	function manualMeasurement(el) {
 		const v = window.visualViewport;
 		if (!v || v.scale !== 1 || v.offsetLeft !== 0 || v.offsetTop !== 0 ||
 			!visible(el) || el.ownerDocument !== document || el.getRootNode() !== document ||
@@ -633,7 +662,56 @@
 		return manualMeasure(id);
 	}
 
+	// Start observing before the PNG, then keep the same document revision
+	// for the action. takeRecords also catches mutations in the action's
+	// own scroll/focus handlers before the observer callback could run.
+	let captureDocument;
+	let revision = 0;
+	let observer;
+	function captureContext() {
+		if (!observer) {
+			captureDocument = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+			observer = new MutationObserver(() => ++revision);
+			observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+			document.addEventListener("scroll", () => ++revision, true);
+		}
+		if (observer.takeRecords().length) ++revision;
+		const v = window.visualViewport;
+		return {
+			document: captureDocument, url: location.href, scroll: [scrollX, scrollY], revision,
+			viewport: [innerWidth, innerHeight, v?.width ?? innerWidth, v?.height ?? innerHeight,
+				v?.offsetLeft ?? 0, v?.offsetTop ?? 0, v?.scale ?? 1, devicePixelRatio],
+		};
+	}
+
+	function capturePrepare(target) {
+		let mark;
+		if (target) {
+			try {
+				const el = find(target);
+				el.scrollIntoView({ block: "center", inline: "center" });
+				if (!el.matches("iframe, frame, object, embed")) mark = manualMeasurement(el);
+			} catch {} // An uncertain target is not a failed capture.
+		}
+		return { context: captureContext(), mark };
+	}
+
+	function matchesCapture(expected) {
+		if (!observer) return false;
+		try {
+			const now = captureContext();
+			return now.document === expected.document && now.url === expected.url &&
+				now.scroll[0] === expected.scroll[0] && now.scroll[1] === expected.scroll[1] &&
+				now.revision === expected.revision &&
+				now.viewport.every((value, i) => value === expected.viewport[i]);
+		} catch {
+			return false;
+		}
+	}
+
 	const fns = {
+		capturePrepare,
+		captureRecheck: captureContext,
 		manualPrepare,
 		manualRecheck: (id) => {
 			try {
@@ -661,6 +739,13 @@
 
 	window.__gentleBrowser = {
 		run(id, fn, args) {
+			if (fn === "act" && args[4]) {
+				// Report the dispatch-time result in this evaluation, not in
+				// take(): a click may destroy the document before polling.
+				let paired = false;
+				settle(id, act(...args.slice(0, 4), { capture: args[4], confirm: () => { paired = true; } }));
+				return paired ? "started:paired" : "started";
+			}
 			settle(id, Promise.resolve().then(() => fns[fn](...args)));
 			return "started";
 		},

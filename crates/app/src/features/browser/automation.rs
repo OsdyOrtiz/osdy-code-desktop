@@ -12,7 +12,7 @@ use gentle_core::browser::{Action, Op, Target, error, eval_script, ok, run_scrip
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use super::WebSurface;
+use super::{WebSurface, manual::CaptureContext};
 
 const SCRIPT: &str = include_str!("automation.js");
 /// How often a running operation is asked for its answer.
@@ -24,7 +24,28 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// Run `op` (not `open`, `tabs`, `close` or `release`: the window does those)
 /// in `surface`'s page; the JSON answer.
-pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Value {
+pub(in crate::features) async fn run(
+    op: Op,
+    surface: Entity<WebSurface>,
+    pair: Option<&CaptureContext>,
+    paired: &mut bool,
+    cx: &mut AsyncWindowContext,
+) -> Value {
+    #[cfg(all(test, unix))]
+    if matches!(op, Op::Act { .. })
+        && let Some(answer) = surface.read_with(cx, |s, _| {
+            let mut fixture = s.manual_fixture.as_ref()?.borrow_mut();
+            fixture
+                .operations
+                .push(if pair.is_some() { "act:pair" } else { "act" }.into());
+            *paired = pair.is_some() && fixture.after["action_matches"].as_bool() == Some(true);
+            Some(ok(
+                json!({"done":true,"url":"https://example.dev/","title":"Test"}),
+            ))
+        })
+    {
+        return answer;
+    }
     if let Err(answer) = running(&surface, cx).await {
         return answer;
     }
@@ -68,7 +89,11 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
             }
             let target = target.map(|t| Target::parse(&t).to_json());
             let action = serde_json::to_value(action).unwrap_or(Value::Null);
-            act(&surface, json!([action, target, text, dy]), deadline, cx).await
+            let args = match pair {
+                Some(context) => json!([action, target, text, dy, context]),
+                None => json!([action, target, text, dy]),
+            };
+            act(&surface, args, paired, deadline, cx).await
         }
         Op::Wait {
             target,
@@ -86,6 +111,7 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
         | Op::Tabs
         | Op::Close { .. }
         | Op::Release { .. }
+        | Op::CaptureStep { .. }
         | Op::RecordStep { .. } => Err(error("bad_op", "the window answers this one")),
     };
     result.unwrap_or_else(|answer| answer)
@@ -167,12 +193,12 @@ async fn start(
     surface: &Entity<WebSurface>,
     script: &str,
     cx: &mut AsyncWindowContext,
-) -> Result<(), Value> {
+) -> Result<bool, Value> {
     let raw = evaluate(surface, &format!("{SCRIPT};\n{script}"), cx).await?;
-    if as_text(&raw) == "started" {
-        Ok(())
-    } else {
-        Err(error("failed", "the page didn't start the operation"))
+    match as_text(&raw).as_str() {
+        "started" => Ok(false),
+        "started:paired" => Ok(true),
+        _ => Err(error("failed", "the page didn't start the operation")),
     }
 }
 
@@ -236,11 +262,12 @@ pub(super) async fn call(
 async fn act(
     surface: &Entity<WebSurface>,
     args: Value,
+    paired: &mut bool,
     deadline: Instant,
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, Value> {
     let id = next_id();
-    start(surface, &run_script(&id, "act", &args), cx).await?;
+    *paired = start(surface, &run_script(&id, "act", &args), cx).await?;
     match answer(surface, &id, deadline, cx).await? {
         Some(done) => Ok(done),
         None => settle(surface, deadline, cx).await.map(|state| {

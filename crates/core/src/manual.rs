@@ -14,15 +14,50 @@ impl Draft {
     }
 
     pub fn append_step(&mut self, instruction: String, capture: Capture) -> String {
+        let id = format!("step-{}", self.last_step_number + 1);
+        self.append(id, instruction, Some(capture), Pairing::Confirmed)
+    }
+
+    pub fn append_pending_step(
+        &mut self,
+        key: &str,
+        instruction: String,
+        capture: Option<Capture>,
+    ) -> String {
+        self.append(
+            format!("step-{key}"),
+            instruction,
+            capture,
+            Pairing::Pending,
+        )
+    }
+
+    fn append(
+        &mut self,
+        id: String,
+        instruction: String,
+        capture: Option<Capture>,
+        pairing: Pairing,
+    ) -> String {
         self.last_step_number += 1;
-        let id = format!("step-{}", self.last_step_number);
         self.steps.push(Step {
             id: id.clone(),
             instruction,
             notes: String::new(),
             capture,
+            pairing,
         });
         id
+    }
+
+    pub fn confirm_step(&mut self, id: &str) {
+        if let Some(step) = self
+            .steps
+            .iter_mut()
+            .find(|step| step.id == id && step.capture.is_some())
+        {
+            step.pairing = Pairing::Confirmed;
+        }
     }
 
     pub fn edit_step_text(&mut self, id: &str, instruction: String, notes: String) -> bool {
@@ -39,7 +74,14 @@ pub struct Step {
     pub id: String,
     pub instruction: String,
     pub notes: String,
-    pub capture: Capture,
+    pub capture: Option<Capture>,
+    pub pairing: Pairing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pairing {
+    Pending,
+    Confirmed,
 }
 
 pub struct Capture {
@@ -103,9 +145,11 @@ mod tests {
         assert_eq!(step.id, first);
         assert_eq!(step.instruction, "Select Next.");
         assert_eq!(step.notes, "No changes are saved yet.");
-        assert_eq!(step.capture.png, png);
-        assert_eq!(step.capture.dimensions, [1, 1]);
-        assert_eq!(step.capture.marks, [rectangle]);
+        assert_eq!(step.pairing, super::Pairing::Confirmed);
+        let capture = step.capture.as_ref().unwrap();
+        assert_eq!(capture.png, png);
+        assert_eq!(capture.dimensions, [1, 1]);
+        assert_eq!(capture.marks, [rectangle]);
         assert_eq!(next.id, second);
         assert_eq!(next.instruction, "Review the summary.");
         assert!(next.notes.is_empty());
