@@ -77,18 +77,13 @@ pub(super) fn panel(
             .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
             .child(label)
     };
+    // No title: the bell already names the panel, and the unread count and
+    // both actions must fit the card's width in every language.
     let header = h_flex()
         .px_3()
         .pt_2p5()
         .pb_2()
         .gap_2()
-        .child(
-            div()
-                .text_size(rems(13. / 16.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ui::fg())
-                .child(t("Notifications")),
-        )
         .when(unread > 0, |d| {
             d.child(ui::chip(
                 t("{count} new").replace("{count}", &unread.to_string()),
