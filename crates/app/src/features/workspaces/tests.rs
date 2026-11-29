@@ -316,3 +316,25 @@ fn a_workspace_saved_with_a_non_canonical_root_is_still_found() {
 fn a_first_launch_puts_the_tabs_in_the_vertical_navigator() {
     assert_eq!(SavedState::default().tab_layout, TabLayout::Vertical);
 }
+
+/// Loading a file that still says the vertical tabs are hidden changes
+/// nothing on disk; the next save drops the obsolete key and keeps the rest.
+#[test]
+fn legacy_hidden_file_is_unchanged_until_saved() {
+    let dir = std::env::temp_dir().join(format!("gentle-ws-hidden-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("workspaces.json");
+    let legacy = br#"{"tab_layout":"vertical","sidebar_compact":true,"tabs_sidebar_hidden":true,"workspaces":[{"name":"kept","root":"/kept"}]}"#;
+    std::fs::write(&path, legacy).unwrap();
+    let state = load_from(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap().as_slice(), legacy);
+    assert_eq!(state.tab_layout, TabLayout::Vertical);
+    assert!(state.sidebar_compact);
+    assert_eq!(state.workspaces[0].name, "kept");
+    save_to(&path, &state).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(written.get("tabs_sidebar_hidden").is_none());
+    assert_eq!(load_from(&path), Some(state));
+    std::fs::remove_dir_all(dir).unwrap();
+}
