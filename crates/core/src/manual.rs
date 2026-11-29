@@ -1,0 +1,113 @@
+//! In-memory manual draft for one browser tab.
+
+#[derive(Default)]
+pub struct Draft {
+    pub title: String,
+    pub intro: String,
+    steps: Vec<Step>,
+    last_step_number: usize,
+}
+
+impl Draft {
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    pub fn append_step(&mut self, instruction: String, capture: Capture) -> String {
+        self.last_step_number += 1;
+        let id = format!("step-{}", self.last_step_number);
+        self.steps.push(Step {
+            id: id.clone(),
+            instruction,
+            notes: String::new(),
+            capture,
+        });
+        id
+    }
+
+    pub fn edit_step_text(&mut self, id: &str, instruction: String, notes: String) -> bool {
+        let Some(step) = self.steps.iter_mut().find(|step| step.id == id) else {
+            return false;
+        };
+        step.instruction = instruction;
+        step.notes = notes;
+        true
+    }
+}
+
+pub struct Step {
+    pub id: String,
+    pub instruction: String,
+    pub notes: String,
+    pub capture: Capture,
+}
+
+pub struct Capture {
+    pub png: Vec<u8>,
+    pub dimensions: [u32; 2],
+    /// Marks are stored separately; the PNG itself is not annotated.
+    pub marks: Vec<Rectangle>,
+}
+
+/// Coordinates and extents as fractions of the image width or height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rectangle {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Capture, Draft, Rectangle};
+
+    #[test]
+    fn editing_manual_text_keeps_the_capture_and_ordered_step_ids() {
+        // Synthetic 1×1 grayscale/alpha PNG; the model carries the encoded bytes.
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 252, 255, 31,
+            0, 3, 3, 2, 0, 239, 162, 167, 91, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let rectangle = Rectangle {
+            x: 0.125,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        };
+        let capture = || Capture {
+            png: png.to_vec(),
+            dimensions: [1, 1],
+            marks: vec![rectangle],
+        };
+
+        let mut draft = Draft::default();
+        let first = draft.append_step("Choose Next.".into(), capture());
+        draft.title = "Account setup".into();
+        draft.intro = "Start on the welcome page.".into();
+        assert!(draft.edit_step_text(
+            &first,
+            "Select Next.".into(),
+            "No changes are saved yet.".into()
+        ));
+        let second = draft.append_step("Review the summary.".into(), capture());
+
+        assert_eq!(draft.title, "Account setup");
+        assert_eq!(draft.intro, "Start on the welcome page.");
+        assert_eq!(first, "step-1");
+        assert_eq!(second, "step-2");
+        let [step, next] = draft.steps() else {
+            panic!("expected two ordered steps");
+        };
+        assert_eq!(step.id, first);
+        assert_eq!(step.instruction, "Select Next.");
+        assert_eq!(step.notes, "No changes are saved yet.");
+        assert_eq!(step.capture.png, png);
+        assert_eq!(step.capture.dimensions, [1, 1]);
+        assert_eq!(step.capture.marks, [rectangle]);
+        assert_eq!(next.id, second);
+        assert_eq!(next.instruction, "Review the summary.");
+        assert!(next.notes.is_empty());
+    }
+}

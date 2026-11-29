@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use gentle_core::browser::{Target, error};
+use gentle_core::manual::{Capture, Rectangle};
 use gpui_kit::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,27 +25,6 @@ pub(in crate::features) fn new_grant() -> Option<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).ok()?;
     Some(URL_SAFE_NO_PAD.encode(bytes))
-}
-
-#[allow(
-    dead_code,
-    reason = "The in-memory draft is consumed by the later manual editor"
-)]
-pub(in crate::features) struct Step {
-    pub id: String,
-    pub instruction: String,
-    pub capture: Capture,
-}
-
-#[allow(
-    dead_code,
-    reason = "The in-memory draft is consumed by the later manual editor"
-)]
-pub(in crate::features) struct Capture {
-    pub png: Vec<u8>,
-    pub dimensions: [u32; 2],
-    /// Image-relative x, y, width, height; the PNG itself is not annotated.
-    pub marks: Vec<[f64; 4]>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -99,7 +79,7 @@ fn proportional([w, h]: [f64; 2], [rw, rh]: [f64; 2]) -> bool {
 }
 
 impl Measurement {
-    fn mark(&self, place: Placement) -> Result<[f64; 4], Value> {
+    fn mark(&self, place: Placement) -> Result<Rectangle, Value> {
         let [w, h] = self.viewport;
         let [left, top, width, height] = self.rect;
         let [visual_w, visual_h, _, _, dpr] = self.view;
@@ -125,10 +105,15 @@ impl Measurement {
         {
             return Err(hidden());
         }
-        Ok([left / w, top / h, width / w, height / h])
+        Ok(Rectangle {
+            x: left / w,
+            y: top / h,
+            width: width / w,
+            height: height / h,
+        })
     }
 
-    fn capture(&self, png: Vec<u8>, mark: [f64; 4]) -> Result<Capture, Value> {
+    fn capture(&self, png: Vec<u8>, mark: Rectangle) -> Result<Capture, Value> {
         let invalid = || {
             error(
                 "unsupported",

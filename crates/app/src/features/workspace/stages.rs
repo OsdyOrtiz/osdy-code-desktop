@@ -1552,6 +1552,7 @@ pub(super) mod tests {
         use crate::features::{
             browser::manual::Fixture, session::TestBackend, workspace::NewBrowserTab,
         };
+        use gentle_core::manual::Rectangle;
         use gpui_kit::VisualTestContext;
         use serde_json::json;
 
@@ -1621,8 +1622,9 @@ pub(super) mod tests {
             cx.run_until_parked();
             answer
         };
-        let steps =
-            |cx: &VisualTestContext| view.read_with(cx, |view, _| view.manual_steps().len());
+        let steps = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| view.manual_draft().steps().len())
+        };
         let denied = json!({"error":{"kind":"not_paired","message":"record_step requires the live paired browser tab"}});
         for (tab, grant) in [
             (&*name, "old-grant"),
@@ -1659,14 +1661,22 @@ pub(super) mod tests {
             ["manualPrepare", "screenshot", "manualRecheck"]
         );
         view.read_with(&cx, |view, _| {
-            let [step] = view.manual_steps() else {
+            let [step] = view.manual_draft().steps() else {
                 panic!("expected one complete step")
             };
             assert_eq!(step.id, "step-1");
             assert_eq!(step.instruction, "Open the next page.");
             assert_eq!(step.capture.png, valid);
             assert_eq!(step.capture.dimensions, [401, 200]);
-            assert_eq!(step.capture.marks, [[0.1, 0.1, 0.2, 0.2]]);
+            assert_eq!(
+                step.capture.marks,
+                [Rectangle {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.2,
+                    height: 0.2,
+                }]
+            );
         });
 
         for bytes in [b"not a PNG".to_vec(), png(400, 400)] {

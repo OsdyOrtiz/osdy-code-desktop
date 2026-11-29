@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use gentle_core::manual::{Capture, Draft};
 use gentle_core::web::BLANK_PAGE;
 use gentle_core::web_browsers::is_web_url;
 use gpui_kit::component::input::Position;
@@ -25,7 +26,7 @@ pub struct BrowserView {
     cwd: PathBuf,
     agent: Option<FloatingAgent>,
     agent_resume: Option<PathBuf>,
-    manual_steps: Vec<manual::Step>,
+    manual_draft: Draft,
     _observe: Subscription,
 }
 
@@ -63,7 +64,7 @@ impl BrowserView {
             cwd: root,
             agent: None,
             agent_resume: None,
-            manual_steps: Vec::new(),
+            manual_draft: Draft::default(),
             _observe: observe,
         }
     }
@@ -111,20 +112,14 @@ impl BrowserView {
     pub(in crate::features) fn append_manual_step(
         &mut self,
         instruction: String,
-        capture: manual::Capture,
+        capture: Capture,
     ) -> String {
-        let id = format!("step-{}", self.manual_steps.len() + 1);
-        self.manual_steps.push(manual::Step {
-            id: id.clone(),
-            instruction,
-            capture,
-        });
-        id
+        self.manual_draft.append_step(instruction, capture)
     }
 
     #[cfg(all(test, unix))]
-    pub(in crate::features) fn manual_steps(&self) -> &[manual::Step] {
-        &self.manual_steps
+    pub(in crate::features) fn manual_draft(&self) -> &Draft {
+        &self.manual_draft
     }
 
     #[cfg(all(test, unix))]
