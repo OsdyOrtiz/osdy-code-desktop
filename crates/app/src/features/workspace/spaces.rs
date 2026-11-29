@@ -357,39 +357,15 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn palette_branch_root(&self) -> &Path {
-        &self.space().root
-    }
-
     pub(super) fn confirm_switch_branch(
         &mut self,
         branch: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_switch_branch_at(
-            self.palette_branch_root().to_path_buf(),
-            branch,
-            None,
-            window,
-            cx,
-        );
-    }
-
-    pub(super) fn confirm_switch_branch_at(
-        &mut self,
-        root: PathBuf,
-        branch: String,
-        title_context: Option<(usize, u64)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        let root = self.space().root.clone();
         let title = crate::shared::i18n::t("Switch to “{branch}”?").replace("{branch}", &branch);
-        let folder = if title_context.is_some() {
-            root.display().to_string()
-        } else {
-            ui::split_path(&root).1
-        };
+        let folder = ui::split_path(&root).1;
         let description = crate::shared::i18n::t(
             "Runs {command} in {folder}. Uncommitted changes that conflict make git refuse.",
         );
@@ -413,13 +389,8 @@ impl Workspace {
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     let (root, branch) = (root.clone(), branch.clone());
-                    let _ = this.update(cx, |this, cx| {
-                        if let Some((space, generation)) = title_context
-                            && !this.title_picker_is_current(space, &(generation, root.clone()), cx)
-                        {
-                            return;
-                        }
-                        cx.spawn_in(window, async move |this, cx| {
+                    let _ = this.update(cx, |_, cx| {
+                        cx.spawn_in(window, async move |_, cx| {
                             let label = branch.clone();
                             let result = cx
                                 .background_executor()
@@ -427,8 +398,7 @@ impl Workspace {
                                     crate::features::palette::switch_branch(&root, &branch)
                                 })
                                 .await;
-                            let _ = this.update_in(cx, |this, window, cx| {
-                                this.refresh_title_context(cx);
+                            let _ = cx.update(|window, cx| {
                                 let note = match result {
                                     Ok(()) => Notification::success(
                                         crate::shared::i18n::t("Switched to {branch}")

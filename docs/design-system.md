@@ -347,10 +347,6 @@ backdrop.occlude().child(ui::pop_in(
 - The view does not handle Esc: it emits its `Close` event and the `Workspace` removes it (`on_close_overlay`). The veil uses `.occlude()` so clicks do not pass through to what is behind; only the palette closes on a click on the veil.
 - Screens open below the title bar (`Workspace::render` places them under its 36 px), so its buttons stay usable: a screen button opens its screen in place of the current one, and the open screen's button shows selected and closes it. Only the welcome and onboarding cover the whole window.
 
-### Title-bar context
-
-Next to the workspace chip, `features/workspace/context.rs` shows the focused pane's folder, its Git branch (or detached HEAD) and its worktree (main or linked), read off the UI thread by `git::title_context` and dropped when focus moved on before the answer. Each item is `text_xs` in `muted` with a `faint` icon and a tooltip with the full value; narrower windows drop the worktree and folder text first and keep the branch. Clicking them (`context_actions.rs`): the folder opens the Explorer, whose choice opens or switches to the workspace rooted there without moving any conversation; the branch lists local branches and switches the displayed repository after a confirmation; the worktree lists the main and linked worktrees and opens an agent tab there, or focuses the one already open. Configuration › Appearance › Panels & tabs hides them (`contextBarVisible`); the workspace chip always stays.
-
 ### Full screen: welcome
 
 `features/welcome/` takes up the whole window (below the 36 px title bar on Windows and Linux; on macOS it leaves a drag area below the traffic lights).

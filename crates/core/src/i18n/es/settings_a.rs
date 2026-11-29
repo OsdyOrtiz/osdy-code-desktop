@@ -93,12 +93,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Expanded" => "Expandido",
         "Icon rail" => "Barra de iconos",
         "Files" => "Archivos",
-        "Tabs appear at the top or on the left. Files always opens on the right. The workspace selector stays in the title bar." => {
-            "Las pestañas aparecen arriba o a la izquierda. El panel de archivos siempre se abre a la derecha. El selector de workspace sigue en la barra de título."
+        "Tabs appear at the top or on the left. Files always opens on the right." => {
+            "Las pestañas aparecen arriba o a la izquierda. El panel de archivos siempre se abre a la derecha."
         }
-        "Folder, branch & worktree" => "Carpeta, rama y worktree",
-        "Main worktree" => "Worktree principal",
-        "Worktree" => "Worktree",
         "Composer" => "Redacción de mensajes",
         "Input style" => "Estilo del cuadro de texto",
         "Card" => "Tarjeta",

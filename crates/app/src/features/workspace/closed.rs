@@ -332,7 +332,6 @@ mod tests {
                 let workspace = cx.new(|cx| Workspace {
                     spaces: vec![source, target],
                     current: 0,
-                    title_context: Default::default(),
                     panes: HashMap::new(),
                     next_id: 3,
                     overlay: None,

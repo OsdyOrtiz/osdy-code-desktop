@@ -73,19 +73,6 @@ impl SettingsView {
                 ))
             })
             .child(control(
-                t("Folder, branch & worktree"),
-                false,
-                ui::segmented(
-                    "settings-context-bar",
-                    &[t("Show"), t("Hide")],
-                    Some(usize::from(!crate::shared::themes::context_bar_visible())),
-                    cx.listener(move |_, index: &usize, _, cx| {
-                        crate::shared::themes::set_context_bar_visible(*index == 0, cx);
-                        cx.notify();
-                    }),
-                ),
-            ))
-            .child(control(
                 t("Files"),
                 false,
                 ui::segmented(
@@ -98,7 +85,7 @@ impl SettingsView {
                 ),
             ))
             .child(div().pt_2().text_xs().text_color(ui::faint()).child(t(
-                "Tabs appear at the top or on the left. Files always opens on the right. The workspace selector stays in the title bar.",
+                "Tabs appear at the top or on the left. Files always opens on the right.",
             )))
     }
 
