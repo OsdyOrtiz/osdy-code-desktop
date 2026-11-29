@@ -9,6 +9,18 @@ const PULSE: Duration = Duration::from_millis(460);
 const PARTICLE_LIFE: Duration = Duration::from_millis(900);
 const PARTICLE_GAP: Duration = Duration::from_millis(90);
 const PARTICLES_MAX: usize = 10;
+/// How long a keystroke shakes the composer and lights its edge.
+const SHAKE: Duration = Duration::from_millis(140);
+const GLOW: Duration = Duration::from_millis(220);
+/// How long the combo counter stays after the last keystroke, fading out
+/// over the last `COMBO_FADE` of it.
+const COMBO_SHOWN: Duration = gentle_core::typing_effects::COMBO_BREAK;
+const COMBO_FADE: Duration = Duration::from_millis(500);
+/// A spark burst's and a ripple's life, and how many are alive at most.
+const MARK_LIFE: Duration = Duration::from_millis(520);
+const MARKS_MAX: usize = 16;
+/// A popping letter's life.
+const POP_LIFE: Duration = Duration::from_millis(320);
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -24,10 +36,11 @@ use super::{FileStrip, NARROW, TINY, file_tile, image_tile, number_badge};
 use crate::features::session::SessionView;
 use crate::features::session::attachments::{self, PastedText};
 use crate::features::session::submit::SKILL_TOKEN_ID;
-use crate::shared::kisses::{noise, paint_particle, paw};
+use crate::shared::kisses::{noise, paint_particle, paw, pixel_text};
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
 use gentle_core::transcript::format_tokens;
+use gentle_core::typing_effects::{TypingEffect, TypingEffects};
 
 // The Kit uses the global muted foreground for placeholders, so draw this
 // hint separately to keep other inputs (and the composer's caret) unchanged.
@@ -438,14 +451,24 @@ impl SessionView {
             })
     }
 
-    /// The text grew (you typed): emit a particle from the caret. At most
-    /// one every `PARTICLE_GAP` and `PARTICLES_MAX` alive.
-    /// None when Configuration turned them off, or with reduced motion.
+    /// The composer's keystroke effects that play now.
+    fn typing_effects(&self, cx: &App) -> TypingEffects {
+        crate::shared::kisses::effects(cx).playing(cx.reduce_motion())
+    }
+
+    /// The text grew (you typed): play the chosen keystroke effects and
+    /// emit a particle from the caret. At most one particle every
+    /// `PARTICLE_GAP` and `PARTICLES_MAX` alive. None when Configuration
+    /// turned them off, or with reduced motion.
     pub(in crate::features::session) fn emit_typing_particle(&mut self, cx: &mut Context<Self>) {
         let len = self.composer.read(cx).value().len();
         let typed = len > self.composer_len;
         self.composer_len = len;
-        if !typed || !crate::shared::kisses::typing(cx).plays(cx.reduce_motion()) {
+        if !typed {
+            return;
+        }
+        self.emit_typing_effects(cx);
+        if !crate::shared::kisses::typing(cx).plays(cx.reduce_motion()) {
             return;
         }
         self.typing_particles
@@ -467,31 +490,173 @@ impl SessionView {
         self.particles_emitted += 1;
     }
 
-    /// Drop expired particles and end a finished focus pulse; whether the
-    /// pulse still plays (particles ask for frames on the live layer instead).
+    /// One keystroke's effects: the shake and glow restart, the combo
+    /// counts, and sparks or a ripple start at the caret.
+    fn emit_typing_effects(&mut self, cx: &mut Context<Self>) {
+        let effects = self.typing_effects(cx);
+        if effects.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let seed = self.particles_emitted;
+        self.particles_emitted += 1;
+        self.typing_hit = Some((now, seed));
+        if effects.has(TypingEffect::Combo) {
+            self.typing_combo.hit(now);
+        }
+        let Some(caret) = self.composer.read(cx).prepaint_caret_geometry() else {
+            return;
+        };
+        let bounds = caret.cursor_bounds();
+        let at = point(bounds.origin.x, bounds.origin.y + bounds.size.height / 2.);
+        if effects.has(TypingEffect::Pop) {
+            self.typing_pops
+                .retain(|(born, _, _)| born.elapsed() < POP_LIFE);
+            // The letter right before the caret: the one just typed.
+            let state = self.composer.read(cx);
+            let value = state.value();
+            let letter = value
+                .get(..state.cursor())
+                .and_then(|before| before.chars().last())
+                .filter(|c| !c.is_whitespace());
+            if let Some(letter) = letter
+                && self.typing_pops.len() < MARKS_MAX
+            {
+                // Centered on the letter, half a letter left of the caret.
+                let center = point(at.x - px(4.), at.y);
+                self.typing_pops.push((now, center, letter));
+            }
+        }
+        if !(effects.has(TypingEffect::Sparks) || effects.has(TypingEffect::Ripple)) {
+            return;
+        }
+        self.typing_marks
+            .retain(|(born, _, _)| born.elapsed() < MARK_LIFE);
+        if self.typing_marks.len() < MARKS_MAX {
+            self.typing_marks.push((now, at, seed));
+        }
+    }
+
+    /// Drop expired particles and marks and end a finished focus pulse;
+    /// whether the pulse, a shake, a glow or the combo still plays (particles
+    /// and marks ask for frames on the live layer instead).
     pub(super) fn composer_animating(&mut self) -> bool {
         self.typing_particles
             .retain(|(at, _, _)| at.elapsed() < PARTICLE_LIFE);
+        self.typing_marks
+            .retain(|(at, _, _)| at.elapsed() < MARK_LIFE);
+        self.typing_pops
+            .retain(|(at, _, _)| at.elapsed() < POP_LIFE);
         if self.composer_pulse.is_some_and(|at| at.elapsed() >= PULSE) {
             self.composer_pulse = None;
         }
-        self.composer_pulse.is_some()
+        let hit = self
+            .typing_hit
+            .is_some_and(|(at, _)| at.elapsed() < GLOW.max(SHAKE));
+        let combo = self
+            .typing_combo
+            .last()
+            .is_some_and(|at| at.elapsed() < COMBO_SHOWN);
+        self.composer_pulse.is_some() || hit || combo
     }
 
-    /// Paws and notes rise from the caret, swaying and fading. While any
-    /// are in flight, only the live layer asks for its next frame; the
-    /// conversation is reused from its cache.
-    fn render_typing_particles(&self) -> Option<Div> {
-        if self.typing_particles.is_empty() {
+    /// How far (0 to 1) the last keystroke's `life` still has to go.
+    fn hit_left(&self, life: Duration) -> f32 {
+        self.typing_hit.map_or(0., |(at, _)| {
+            1. - (at.elapsed().as_secs_f32() / life.as_secs_f32()).min(1.)
+        })
+    }
+
+    /// The Shake effect's offset now: a few pixels in a direction picked by
+    /// the keystroke, easing back to rest.
+    fn shake_offset(&self, cx: &App) -> Point<Pixels> {
+        let left = self.hit_left(SHAKE);
+        if left <= 0. || !self.typing_effects(cx).has(TypingEffect::Shake) {
+            return point(px(0.), px(0.));
+        }
+        let seed = self.typing_hit.map_or(0, |(_, seed)| seed);
+        let angle = noise(seed, 7) * std::f32::consts::TAU;
+        // Swings back and forth twice while settling.
+        let swing = (left * std::f32::consts::PI * 4.).sin() * 2.5 * left;
+        point(px(angle.cos() * swing), px(angle.sin() * swing))
+    }
+
+    /// The focused composer's edge: petal, brighter just after a keystroke
+    /// with the Glow effect on.
+    fn focused_edge(&self, cx: &App) -> Hsla {
+        let glow = if self.typing_effects(cx).has(TypingEffect::Glow) {
+            self.hit_left(GLOW)
+        } else {
+            0.
+        };
+        ui::petal().opacity(0.45 + 0.55 * glow)
+    }
+
+    /// The Combo effect for the agent pane's top-right corner: `×N` in the
+    /// arcade pixel font, springing on each keystroke, under the cheer the
+    /// streak has earned (`SUPER HIT!`, `MASTER COMBO!`…); it fades out once
+    /// the streak is about to break. None below two keystrokes.
+    pub(super) fn render_combo(&self, cx: &App) -> Option<Div> {
+        if !self.typing_effects(cx).has(TypingEffect::Combo) {
+            return None;
+        }
+        let count = self.typing_combo.count();
+        let since = self.typing_combo.last()?.elapsed();
+        if count < 2 || since >= COMBO_SHOWN {
+            return None;
+        }
+        let fade_from = COMBO_SHOWN - COMBO_FADE;
+        let alpha = if since > fade_from {
+            1. - (since - fade_from).as_secs_f32() / COMBO_FADE.as_secs_f32()
+        } else {
+            1.
+        };
+        let pop = ui::spring((since.as_secs_f32() / 0.18).min(1.));
+        let shadow = ui::backdrop().opacity(0.5 * alpha);
+        Some(
+            v_flex()
+                .absolute()
+                .top(rems(1.))
+                .right(rems(24. / 16.))
+                .items_end()
+                .gap_1p5()
+                .children(
+                    gentle_core::typing_effects::combo_cheer(count)
+                        .map(|cheer| pixel_text(cheer, 2.5, ui::warning().opacity(alpha), shadow)),
+                )
+                .child(pixel_text(
+                    &format!("×{count}"),
+                    6. + 2.5 * (1. - pop),
+                    ui::petal().opacity(alpha),
+                    shadow,
+                )),
+        )
+    }
+
+    /// Paws and notes rise from the caret, swaying and fading; sparks fall
+    /// and ripples spread from it. While any are in flight, only the live
+    /// layer asks for its next frame; the conversation is reused from its
+    /// cache.
+    fn render_typing_particles(&self, cx: &App) -> Option<Div> {
+        if self.typing_particles.is_empty()
+            && self.typing_marks.is_empty()
+            && self.typing_pops.is_empty()
+        {
             return None;
         }
         let particles = self.typing_particles.clone();
+        let marks = self.typing_marks.clone();
+        let pops = self.typing_pops.clone();
+        let effects = self.typing_effects(cx);
         let build = move || {
             let particles = particles.clone();
+            let marks = marks.clone();
+            let pops = pops.clone();
             canvas(
                 |_, _, _| {},
-                move |_, _, window, _| {
-                    let mut flying = false;
+                move |_, _, window, cx| {
+                    let mut flying = paint_marks(window, &marks, effects);
+                    flying |= paint_pops(window, cx, &pops);
                     for (born, from, i) in &particles {
                         let age = born.elapsed().as_secs_f32() / PARTICLE_LIFE.as_secs_f32();
                         if age >= 1. {
@@ -546,7 +711,7 @@ impl SessionView {
     /// every side and settles back along one smooth arc. Only this layer
     /// moves (it's absolute), so the text, the buttons and everything
     /// around stay put, and nothing stays bigger.
-    fn composer_shell(&self) -> Div {
+    fn composer_shell(&self, cx: &App) -> Div {
         /// How far the pulse reaches past the box, on every side.
         const REACH: f32 = 6.;
         let t = self
@@ -563,7 +728,7 @@ impl SessionView {
             .rounded_2xl()
             .border_1()
             .border_color(if self.composer_focused {
-                ui::petal().opacity(0.45)
+                self.focused_edge(cx)
             } else {
                 ui::border()
             })
@@ -701,9 +866,10 @@ impl SessionView {
         let spacer = || div().flex_1().min_w_0();
         let row = || h_flex().w_full().min_w_0().gap_1p5().items_center();
         // The line or frame a focused composer lights up.
+        let focused_edge = self.focused_edge(cx);
         let edge = |rest: Hsla| {
             if self.composer_focused {
-                ui::petal().opacity(0.45)
+                focused_edge
             } else {
                 rest
             }
@@ -720,7 +886,7 @@ impl SessionView {
                     .relative()
                     .w_full()
                     .min_w_0()
-                    .child(self.composer_shell())
+                    .child(self.composer_shell(cx))
                     .child(
                         pad(v_flex())
                             .relative()
@@ -928,8 +1094,18 @@ impl SessionView {
             .children(self.render_dialog(cx))
             .children(self.render_review_confirm(cx))
             .child(self.render_activity(rem_size, cx))
-            .child(composer)
-            .children(self.render_typing_particles());
+            .child({
+                // Shake moves the whole composer.
+                let shake = self.shake_offset(cx);
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .left(shake.x)
+                    .top(shake.y)
+                    .child(composer)
+            })
+            .children(self.render_typing_particles(cx));
         (main.into_any_element(), strip)
     }
 
@@ -1195,4 +1371,101 @@ fn pasted_card(n: usize, paste: &PastedText) -> Div {
                         .child(lines),
                 ),
         )
+}
+
+/// Paint the live sparks and ripples (`marks`: when, where, number) for the
+/// effects turned on; whether any is still alive.
+fn paint_marks(
+    window: &mut Window,
+    marks: &[(Instant, Point<Pixels>, usize)],
+    effects: TypingEffects,
+) -> bool {
+    let sparks = effects.has(TypingEffect::Sparks);
+    let ripple = effects.has(TypingEffect::Ripple);
+    let mut alive = false;
+    for (born, at, seed) in marks {
+        let age = born.elapsed().as_secs_f32() / MARK_LIFE.as_secs_f32();
+        if age >= 1. {
+            continue;
+        }
+        alive = true;
+        let fade = 1. - age;
+        let out = 1. - (1. - age).powi(3);
+        if ripple {
+            let radius = 3. + 20. * out;
+            let bounds = Bounds::new(
+                point(at.x - px(radius), at.y - px(radius)),
+                size(px(radius * 2.), px(radius * 2.)),
+            );
+            window.paint_quad(quad(
+                bounds,
+                px(radius),
+                transparent_black(),
+                px(1.5),
+                ui::petal().opacity(0.7 * fade),
+                BorderStyle::default(),
+            ));
+        }
+        if sparks {
+            for k in 0..5 {
+                let i = seed * 5 + k;
+                // Up and out to either side, then gravity pulls them down.
+                let angle = -std::f32::consts::PI * (0.1 + 0.8 * noise(i, 11));
+                let speed = 14. + 12. * noise(i, 12);
+                let x = angle.cos() * speed * out;
+                let y = angle.sin() * speed * out + 30. * age * age;
+                let dot = 2. + noise(i, 13);
+                let color = if k % 2 == 0 {
+                    ui::petal()
+                } else {
+                    ui::accent()
+                };
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(at.x + px(x - dot / 2.), at.y + px(y - dot / 2.)),
+                        size(px(dot), px(dot)),
+                    ),
+                    color.opacity(fade),
+                ));
+            }
+        }
+    }
+    alive
+}
+
+/// Paint the popping letters (`pops`: when, center, letter): each shrinks a
+/// little, then grows past its size while it fades. Whether any is alive.
+fn paint_pops(window: &mut Window, cx: &mut App, pops: &[(Instant, Point<Pixels>, char)]) -> bool {
+    let base = rems(14. / 16.).to_pixels(window.rem_size());
+    let font = window.text_style().font();
+    let mut alive = false;
+    for (born, center, letter) in pops {
+        let age = born.elapsed().as_secs_f32() / POP_LIFE.as_secs_f32();
+        if age >= 1. {
+            continue;
+        }
+        alive = true;
+        // Down to 60 % in the first third, then out to 220 %.
+        let scale = if age < 0.3 {
+            1. - 0.4 * (age / 0.3)
+        } else {
+            let t = (age - 0.3) / 0.7;
+            0.6 + 1.6 * (1. - (1. - t).powi(2))
+        };
+        let alpha = if age < 0.5 { 1. } else { (1. - age) / 0.5 };
+        let text: SharedString = letter.to_string().into();
+        let size = base * scale;
+        let run = TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color: ui::petal().opacity(alpha),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window.text_system().shape_line(text, size, &[run], None);
+        let origin = point(center.x - line.width / 2., center.y - size * 0.6);
+        let _ = line.paint(origin, size * 1.2, TextAlign::Left, None, window, cx);
+    }
+    alive
 }

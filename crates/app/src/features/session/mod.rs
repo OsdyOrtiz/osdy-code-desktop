@@ -162,6 +162,15 @@ pub struct SessionView {
     /// emitted, where, and its number (for its sprite, drift and size).
     typing_particles: Vec<(std::time::Instant, Point<Pixels>, usize)>,
     particles_emitted: usize,
+    /// The last keystroke and its number, for the Shake and Glow effects.
+    typing_hit: Option<(std::time::Instant, usize)>,
+    /// The keystroke streak the Combo effect shows.
+    typing_combo: gentle_core::typing_effects::Combo,
+    /// Sparks and ripples from the caret: when, where and their number.
+    typing_marks: Vec<(std::time::Instant, Point<Pixels>, usize)>,
+    /// Letters popping over where they were typed: when, their center and
+    /// the letter.
+    typing_pops: Vec<(std::time::Instant, Point<Pixels>, char)>,
     /// The composer's text length last time, to tell typing from deleting.
     composer_len: usize,
     /// The `@` file menu's files and highlight (see `view::path_menu`):
@@ -402,6 +411,10 @@ impl SessionView {
             composer_pulse: None,
             typing_particles: Vec::new(),
             particles_emitted: 0,
+            typing_hit: None,
+            typing_combo: Default::default(),
+            typing_marks: Vec::new(),
+            typing_pops: Vec::new(),
             composer_len: 0,
             path_menu: view::PathMenu::default(),
             attachments: Vec::new(),

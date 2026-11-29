@@ -2278,6 +2278,8 @@ impl Render for SessionView {
                 |this, island| this.child(island),
             )
             .children(self.genui.render_templates(self.live_slots.cover(), cx))
+            // The Combo typing effect, big in the pane's top-right corner.
+            .children(self.render_combo(cx))
             // Last, so it lies over the conversation and the composer both.
             // No `occlude()`: a drop anywhere on the tab must still reach it.
             .children(veil.then(|| self.render_drop_veil()));

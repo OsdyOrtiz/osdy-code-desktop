@@ -634,6 +634,8 @@ Three sliders, 0–100% each, set the glass. **Transparency** (default 60%; 15% 
 
 **Typing paws & notes** (Configuration › Appearance): Auto, the default, shows pixel paw prints and music notes rising from the caret as you type, unless the system asks to reduce motion. Off stops them for this app only (`composerParticles` in `settings.json`).
 
+**Typing effects** (Configuration › Appearance, under Typing paws & notes): six keystroke effects you turn on one by one and combine, all off by default and none while the system reduces motion. Shake jolts the composer a few pixels, Glow flashes its edge in petal, Combo shows a big pixel-art `×N` streak in the agent pane's top-right corner, under arcade cheers as it grows (NICE! at 5, SUPER HIT! at 10, then GREAT, KILLER, MASTER and ULTRA COMBO!, LEGENDARY! and GODLIKE! at 150), and resets after a 1.2 s pause; Sparks bursts pixels from the caret, Ripple spreads a ring from it and Pop makes a copy of the letter just typed shrink, then grow past its size while it fades (`typingEffects` in `settings.json`).
+
 **About** (Configuration › About): the app's version and license, links to this repository and its issues, everyone who has committed to it, from [CREDITS.md](CREDITS.md) (generated from the git history and built into the app, so no network call), and where the third-party licenses are.
 
 </details>

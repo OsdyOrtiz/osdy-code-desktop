@@ -2,6 +2,7 @@
 //! composer flights, a heart for the finale stamp, and a shared painter
 //! for the hydration drops.
 
+use gentle_core::typing_effects::{self, TypingEffects};
 use gentle_core::typing_kisses::{self, TypingKisses};
 use gpui_kit::*;
 
@@ -11,10 +12,36 @@ struct TypingChoice(TypingKisses);
 
 impl Global for TypingChoice {}
 
-/// Read the saved choice for the composer's typing particles.
+struct EffectsChoice(TypingEffects);
+
+impl Global for EffectsChoice {}
+
+/// Read the saved choices for the composer's typing particles and effects.
 pub fn init(cx: &mut App) {
-    let saved = themes::store_path().and_then(|path| themes::read_key(&path, typing_kisses::KEY));
-    cx.set_global(TypingChoice(TypingKisses::from_json(saved.as_ref())));
+    let path = themes::store_path();
+    let read = |key| path.as_ref().and_then(|path| themes::read_key(path, key));
+    cx.set_global(TypingChoice(TypingKisses::from_json(
+        read(typing_kisses::KEY).as_ref(),
+    )));
+    cx.set_global(EffectsChoice(TypingEffects::from_json(
+        read(typing_effects::KEY).as_ref(),
+    )));
+}
+
+/// The composer's keystroke effects as chosen in Configuration.
+pub fn effects(cx: &App) -> TypingEffects {
+    cx.try_global::<EffectsChoice>()
+        .map_or_else(TypingEffects::default, |c| c.0)
+}
+
+/// Choose and save the composer's keystroke effects.
+pub fn set_effects(choice: TypingEffects, cx: &mut App) {
+    cx.set_global(EffectsChoice(choice));
+    if let Some(path) = themes::store_path()
+        && let Err(err) = themes::write_key(&path, typing_effects::KEY, choice.to_json())
+    {
+        eprintln!("gentle-shell-gpui: could not save the typing effects setting: {err}");
+    }
 }
 
 /// The composer's typing particles as chosen in Configuration.
@@ -111,6 +138,34 @@ pub fn noise(i: usize, salt: u32) -> f32 {
     x = x.wrapping_mul(0x2C1B_3C6D);
     x ^= x >> 12;
     (x & 0xFFFF) as f32 / 65535.
+}
+
+/// `text` in the arcade pixel font (`gentle_core::pixel_font`), `dot` px
+/// per cell at 100 % interface size, with a drop shadow half a cell down
+/// and right. Characters the font lacks are skipped.
+pub fn pixel_text(text: &str, dot: f32, color: Hsla, shadow: Hsla) -> impl IntoElement {
+    use gentle_core::pixel_font;
+    let (cells, cols) = pixel_font::cells(text);
+    // Room for the shadow below and to the right.
+    let rows = pixel_font::ROWS as f32 + 0.5;
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let dot = bounds.size.height / rows;
+            let side = size(dot * 0.9, dot * 0.9);
+            let at = |x: usize, y: usize, nudge: f32| {
+                bounds.origin + point(dot * (x as f32 + nudge), dot * (y as f32 + nudge))
+            };
+            for (x, y) in &cells {
+                window.paint_quad(fill(Bounds::new(at(*x, *y, 0.5), side), shadow));
+            }
+            for (x, y) in &cells {
+                window.paint_quad(fill(Bounds::new(at(*x, *y, 0.), side), color));
+            }
+        },
+    )
+    .w(rems((cols as f32 + 0.5) * dot / 16.))
+    .h(rems(rows * dot / 16.))
 }
 
 /// Paint `sprite` centered on `center`, `dot` px per pixel.

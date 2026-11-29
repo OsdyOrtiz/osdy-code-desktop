@@ -1,7 +1,8 @@
 //! Accordion: every workspace is a group that opens in place, several at
 //! once, with its tabs on an indent guide; the shown tab carries the accent
-//! marker. A tab of another workspace opens it. While searching, every
-//! workspace with a match opens.
+//! marker. The current workspace and its tabs sit on a `surface` card, its
+//! indent guide in petal. A tab of another workspace opens it. While
+//! searching, every workspace with a match opens.
 
 use super::parts::INDENT;
 use super::*;
@@ -27,17 +28,30 @@ impl Workspace {
             }
             matches += 1;
             let open = searching || self.sidebar_space_open(space.index);
-            list = list.child(self.space_row(&space, Some(open), "accordion-space", cx));
+            // The current workspace's group is a card, so it reads apart
+            // from the rest by surface, not by lines.
+            let group = v_flex()
+                .flex_none()
+                .gap_px()
+                .rounded_lg()
+                .when(space.current, |d| d.my_0p5().pb_1().bg(ui::surface()))
+                .child(self.space_row(&space, Some(open), "accordion-space", cx));
             if !open {
+                list = list.child(group);
                 continue;
             }
-            // The indent guide: a tree's, under the workspace's chevron.
+            // The indent guide: a tree's, under the workspace's chevron;
+            // in petal for the current workspace, like its shown tab.
             let mut guide = v_flex()
                 .flex_none()
                 .ml(rems(10. / 16.))
                 .pl(rems(4. / 16.))
                 .border_l_1()
-                .border_color(ui::border().opacity(0.6))
+                .border_color(if space.current {
+                    ui::petal().opacity(0.55)
+                } else {
+                    ui::border().opacity(0.6)
+                })
                 .gap_px();
             if tabs.is_empty() {
                 guide = guide.child(Self::quiet_row(t("No sessions yet"), INDENT - 14.));
@@ -48,7 +62,7 @@ impl Workspace {
                     guide = guide.children(self.split_sidebar_rows(tab, cx));
                 }
             }
-            list = list.child(guide);
+            list = list.child(group.child(guide));
         }
         if searching && matches == 0 {
             list = list.child(Self::quiet_row(t("No matching workspaces or sessions"), 0.));
