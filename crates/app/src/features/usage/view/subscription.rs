@@ -295,10 +295,11 @@ impl UsageView {
                             .child(format!("{}%", percent.round() as i64)),
                     )
                     .child(
+                        // Whole, never cut: the bar gives way instead.
                         div()
-                            .w(rems(128. / 16.))
-                            .min_w_0()
-                            .truncate()
+                            .min_w(rems(128. / 16.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(ui::faint())
                             .child(format_reset_in(language(), window.reset_at, now)),
