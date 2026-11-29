@@ -967,6 +967,8 @@ mod tests {
             assert!(matches!(view.backend.status, BackendStatus::Ready(_)));
             assert_eq!(view.session_file(), None);
         });
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// While setup installs, a tab starts no backend: Gentle Shell's
