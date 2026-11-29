@@ -1262,7 +1262,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_prewarm_runs_the_backend_to_its_end_with_no_session_and_closed_input() {
-        let dir = login_dir("prewarm");
+        let dir = std::env::temp_dir().join(format!("pi-rpc-prewarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("log");
         let spec = |script: &str| LaunchSpec {
             program: "/bin/sh".into(),
