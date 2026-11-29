@@ -127,6 +127,53 @@ impl Workspace {
         }
     }
 
+    /// New browser card: an empty page in a card of its own, shown at once.
+    /// Every call opens another one; the agent sends it somewhere when asked
+    /// from its Ask the agent field.
+    pub(super) fn open_blank_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel =
+            cx.new(|cx| BrowserPanel::new(gentle_core::web::BLANK_PAGE.to_string(), None, cx));
+        self.add_stage(panel, None, true, window, cx);
+    }
+
+    /// A card's Ask the agent: the request goes, with the card's page and
+    /// tab, to the agent that opened the card, else the active one; with no
+    /// agent in the workspace, to a new agent tab. An unnamed card gets a
+    /// name first, so the agent's `browser` tool keeps reaching it when
+    /// other cards close and the numbers shift.
+    fn ask_about_stage(
+        &mut self,
+        id: u64,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(stage) = self.stages.iter().find(|stage| stage.id == id) else {
+            return;
+        };
+        let (panel, origin) = (stage.panel.clone(), stage.origin);
+        if panel.read(cx).name().is_none() {
+            panel.update(cx, |panel, cx| {
+                panel.set_name(Some(format!("page-{id}")), cx)
+            });
+        }
+        let tab = self.tab_label(id, cx);
+        let Some(prompt) = gentle_core::web::page_request(&tab, panel.read(cx).url(), text) else {
+            return;
+        };
+        let session = origin
+            .and_then(|pane| self.panes.get(&pane))
+            .and_then(|pane| pane.session.clone())
+            .or_else(|| self.active_session());
+        match session {
+            Some(session) => session.update(cx, |s, cx| s.run_prompt(prompt, cx)),
+            None => {
+                let cwd = self.active_cwd(cx);
+                self.open_tab(PaneKind::Agent, cwd, Some(prompt), None, window, cx);
+            }
+        }
+    }
+
     fn open_outside(&mut self, url: String, once: bool, cx: &mut Context<Self>) {
         if !self.opened_outside.insert(url.clone()) && once {
             return;
@@ -215,6 +262,7 @@ impl Workspace {
                 move |this, _, event: &BrowserEvent, window, cx| match event {
                     BrowserEvent::Hide => this.set_stage_shown(id, false, window, cx),
                     BrowserEvent::Close => this.remove_stage(id, window, cx),
+                    BrowserEvent::Ask(text) => this.ask_about_stage(id, text, window, cx),
                     BrowserEvent::Layout => {
                         this.tile_stages(window, cx);
                         cx.notify();
@@ -1152,6 +1200,28 @@ pub(super) mod tests {
                     assert_eq!(answer, expected, "{language:?}");
                 }
             }
+        });
+    }
+
+    /// New browser card: every call opens another empty page, shown at once.
+    #[gpui::test]
+    fn new_browser_card_opens_an_empty_page_each_time(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| w.open_blank_card(window, cx));
+            workspace.update(cx, |w, cx| w.open_blank_card(window, cx));
+            let (reply, answer) = std::sync::mpsc::channel();
+            workspace.update(cx, |w, cx| {
+                w.browser_request(json!({"op": "tabs"}), reply, window, cx)
+            });
+            let blank = |tab: &str| {
+                json!({"tab": tab, "url": "about:blank", "title": "about:blank",
+                       "shown": true, "driven": false, "profile": "shared"})
+            };
+            assert_eq!(
+                answer.try_recv().expect("tabs answers synchronously"),
+                json!({"ok": {"tabs": [blank("1"), blank("2")]}})
+            );
         });
     }
 

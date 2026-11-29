@@ -57,6 +57,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "New agent tab" => "Nueva pestaña de agente",
         "New terminal tab" => "Nueva pestaña de terminal",
         "New canvas tab" => "Nueva pestaña de lienzo",
+        "New browser card" => "Nueva tarjeta de navegador",
         "New tower tab" => "Nueva pestaña de Gentle Tower",
         "New workspace" => "Nuevo espacio de trabajo",
         "Delete" => "Eliminar",
@@ -338,6 +339,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "A shell in the same folder" => "Una terminal en la misma carpeta",
         "A whiteboard for ink, shapes, notes and images ({shortcut})" => {
             "Una pizarra para dibujos, formas, notas e imágenes ({shortcut})"
+        }
+        "An empty page you or the agent can drive ({shortcut})" => {
+            "Una página vacía que puedes manejar tú o el agente ({shortcut})"
         }
         "Every session as a floor of its project's building: tasks, talk, artifacts, cost" => {
             "Cada sesión es un piso en el edificio de su proyecto: tareas, conversaciones, artefactos y costos"

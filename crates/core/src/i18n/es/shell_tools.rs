@@ -5,6 +5,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "New Tab" => "Nueva pestaña",
         "New Terminal Tab" => "Nueva pestaña de terminal",
         "New Canvas Tab" => "Nueva pestaña de lienzo",
+        "New Browser Card" => "Nueva tarjeta de navegador",
         "New Pane (Tiled)" => "Nuevo panel (en mosaico)",
         "Split Right" => "Dividir hacia la derecha",
         "Split Down" => "Dividir hacia abajo",
@@ -22,6 +23,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Profile name" => "Nombre del perfil",
         "Design · {slug}" => "Diseño · {slug}",
         "Take over" => "Tomar el control",
+        "Ask the agent to do something on this page" => "Pedirle al agente algo en esta página",
+        "Ask the agent to do something here · Return sends" => {
+            "Pide al agente algo en esta página · Return envía"
+        }
         "An agent is driving this page · take it back" => {
             "Un agente controla esta página · recupera el control"
         }

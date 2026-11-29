@@ -540,6 +540,8 @@ With a Shell newer than 4.8 (its `main`), Local stats come from Shell's own `/ge
 
 When Gentle Shell's design canvas opens (`/gentle:design`, or the model's `gentle_design` tool), it waits in the title bar's instance tray (see Instances); open it from there and it shows in a floating browser card, bottom-right by default: drag its header to move it, any edge or corner to resize it, double-click the header or use the button to maximize it. A maximized card shows **Restore** in its header; that button, Esc or another double-click puts it back where it was. Esc works with the keyboard on the card or in its page, but the page gets it first: an Esc the site uses (to close its own menu or dialog) stays there. The header's − hides the card in the instance tray, and its ✕ (last in the header) closes it, page and all, like ✕ in the tray. With the keyboard on a card, ⌘K also offers **Maximize**, **Restore**, **Hide** and **Close browser card**.
 
+**New browser card** (⌘⇧B, Ctrl+Shift+B off macOS; also in ⌘K and the app menu) opens an empty page in a card of its own, shown at once; each use opens another one. The header's speech-bubble button opens **Ask the agent** under the header: type what you want done on that page and press Return. The request goes to the agent that opened the card, else the active agent, else a new agent tab, together with the card's name (an unnamed card is named `page-N` first) so the agent drives that same card with its `browser` tool.
+
 <details>
 <summary><kbd>More</kbd> <strong>The card and its web view</strong></summary>
 

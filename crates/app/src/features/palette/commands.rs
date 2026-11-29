@@ -148,6 +148,15 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
             PaletteAction::NewCanvasTab,
         ),
         row(
+            IconName::Globe,
+            "New browser card",
+            &shortcut(
+                "An empty page you or the agent can drive ({shortcut})",
+                &ui::shortcut_shift("B"),
+            ),
+            PaletteAction::NewBrowserCard,
+        ),
+        row(
             IconName::Building2,
             "Gentle Tower",
             t("Every session as a floor of its project's building: tasks, talk, artifacts, cost"),

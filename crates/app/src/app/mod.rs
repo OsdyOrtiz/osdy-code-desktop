@@ -10,9 +10,9 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 
 use crate::features::workspace::{
-    ClosePane, CloseTab, FocusNextPane, FocusPrevPane, NewCanvasTab, NewTab, NewTerminalTab,
-    NextTab, PrevTab, Quit, ReopenClosed, SplitDown, SplitRight, TilePane, ToggleSidebar,
-    Workspace,
+    ClosePane, CloseTab, FocusNextPane, FocusPrevPane, NewBrowserCard, NewCanvasTab, NewTab,
+    NewTerminalTab, NextTab, PrevTab, Quit, ReopenClosed, SplitDown, SplitRight, TilePane,
+    ToggleSidebar, Workspace,
 };
 use crate::{
     features::app_update, features::files, features::session, features::workspace,
@@ -190,6 +190,7 @@ fn bind_keys(cx: &mut App) {
             NewCanvasTab,
             None,
         ),
+        KeyBinding::new(key!("shift-b"), NewBrowserCard, None),
         KeyBinding::new(key!("w"), ClosePane, None),
         KeyBinding::new(key!("shift-w"), CloseTab, None),
         KeyBinding::new(reopen, ReopenClosed, None),
@@ -242,6 +243,7 @@ pub(crate) fn set_menus(cx: &mut App) {
             MenuItem::action(t("New Tab"), NewTab),
             MenuItem::action(t("New Terminal Tab"), NewTerminalTab),
             MenuItem::action(t("New Canvas Tab"), NewCanvasTab),
+            MenuItem::action(t("New Browser Card"), NewBrowserCard),
             MenuItem::action(t("New Pane (Tiled)"), TilePane),
             MenuItem::action(t("Split Right"), SplitRight),
             MenuItem::action(t("Split Down"), SplitDown),

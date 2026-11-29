@@ -68,6 +68,15 @@ enum Choosing {
     Clearing,
 }
 
+/// The card's Ask the agent field.
+struct Asking {
+    input: Entity<InputState>,
+    placeholder_language: gentle_core::i18n::Language,
+    _enter: Subscription,
+}
+
+const ASK_PLACEHOLDER: &str = "Ask the agent to do something here · Return sends";
+
 /// The scheme the app serves its own isolated pages from (generative UI's
 /// HTML), so they get an origin of their own and nothing from the web.
 const SANDBOX_SCHEME: &str = "gentleui";
@@ -427,6 +436,9 @@ pub enum BrowserEvent {
     Hide,
     /// The card's X button: close it, page and all (as the tray's X).
     Close,
+    /// Ask the agent: what the user wants done on this page, trimmed and
+    /// not empty.
+    Ask(String),
     /// Docked or floated: the window lays its cards out again.
     Layout,
 }
@@ -492,6 +504,8 @@ pub struct BrowserPanel {
     repository: Option<String>,
     /// The profile chooser over the page, while it is open.
     choosing: Option<Choosing>,
+    /// The Ask the agent field under the header, while it is open.
+    asking: Option<Asking>,
     /// A screen covers the window (see [`Self::set_covered`]).
     screen_covered: bool,
     /// Docked in the window's right column, or floating over the window.
@@ -531,6 +545,7 @@ impl BrowserPanel {
             driven: false,
             repository: None,
             choosing: None,
+            asking: None,
             screen_covered: false,
             mode: if card_layout(cx).docked {
                 Mode::Docked
@@ -699,6 +714,39 @@ impl BrowserPanel {
             }),
             cx,
         );
+    }
+
+    /// Open or close the Ask the agent field; open, it takes the keyboard.
+    fn toggle_asking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking.take().is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(t(ASK_PLACEHOLDER)));
+            input.update(cx, |state, cx| state.focus(window, cx));
+            let subscription = cx.subscribe_in(&input, window, |_, input, event, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let text = input.read(cx).value().trim().to_string();
+                    if !text.is_empty() {
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.emit(BrowserEvent::Ask(text));
+                    }
+                }
+            });
+            self.asking = Some(Asking {
+                input,
+                placeholder_language: language(),
+                _enter: subscription,
+            });
+        }
+        cx.notify();
+    }
+
+    /// The Ask the agent field, under the header.
+    fn ask_row(asking: &Asking) -> AnyElement {
+        h_flex()
+            .flex_shrink_0()
+            .px(px(floating::GRIP))
+            .pb_1()
+            .child(Input::new(&asking.input).small())
+            .into_any_element()
     }
 
     fn clear_data(&mut self, cx: &mut Context<Self>) {
@@ -876,6 +924,21 @@ impl BrowserPanel {
                     .flex_none()
                     .gap_0p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("browser-ask")
+                            .ghost()
+                            .xsmall()
+                            .icon(
+                                Icon::new(IconName::MessageSquare)
+                                    .when(self.asking.is_some(), |icon| {
+                                        icon.text_color(ui::accent())
+                                    }),
+                            )
+                            .tooltip(t("Ask the agent to do something on this page"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_asking(window, cx)),
+                            ),
+                    )
                     .when(self.driven, |row| {
                         row.child(
                             Button::new("browser-take-over")
@@ -1126,6 +1189,15 @@ impl Render for BrowserPanel {
         {
             sync_placeholder(input, "Profile name", placeholder_language, window, cx);
         }
+        if let Some(Asking {
+            input,
+            placeholder_language,
+            ..
+        }) = &mut self.asking
+        {
+            sync_placeholder(input, ASK_PLACEHOLDER, placeholder_language, window, cx);
+        }
+        let ask_row = self.asking.as_ref().map(Self::ask_row);
         if self.mode == Mode::Docked {
             // The window puts it in its right column and sizes it; the
             // column's divider changes the width.
@@ -1138,6 +1210,7 @@ impl Render for BrowserPanel {
                 .bg(ui::panel())
                 .overflow_hidden()
                 .child(self.header(cx))
+                .children(ask_row)
                 .child(self.body(cx))
                 .into_any_element();
         }
@@ -1153,6 +1226,7 @@ impl Render for BrowserPanel {
             .shadow(floating::shadow(self.card.dragging()))
             .map(|card| floating::position(&self.card, card))
             .child(self.header(cx))
+            .children(ask_row)
             .child(self.body(cx))
             .children(self.grips(cx));
         let drag_layer = floating::drag_layer(

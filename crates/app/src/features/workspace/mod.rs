@@ -81,6 +81,7 @@ actions!(
         NewTab,
         NewTerminalTab,
         NewCanvasTab,
+        NewBrowserCard,
         CloseTab,
         NextTab,
         PrevTab,

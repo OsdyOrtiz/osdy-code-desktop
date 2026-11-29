@@ -69,6 +69,15 @@ impl Workspace {
         self.open_tab(PaneKind::Canvas, cwd, None, None, window, cx);
     }
 
+    pub(super) fn on_new_browser_card(
+        &mut self,
+        _: &NewBrowserCard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_blank_card(window, cx);
+    }
+
     pub(super) fn on_close_tab(
         &mut self,
         _: &CloseTab,
