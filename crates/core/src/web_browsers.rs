@@ -112,6 +112,11 @@ impl OutsideCanvas {
     /// How far apart the two reports of one open can arrive.
     pub const SAME_OPEN: std::time::Duration = std::time::Duration::from_secs(3);
 
+    /// The canvas URL last opened outside the app, if any.
+    pub fn last_url(&self) -> Option<&str> {
+        self.last.as_ref().map(|(url, _)| url.as_str())
+    }
+
     /// Whether an open of the canvas at `url`, reported at `now`, opens a
     /// browser tab; it is remembered when it does.
     pub fn opens(&mut self, url: &str, now: std::time::Instant) -> bool {

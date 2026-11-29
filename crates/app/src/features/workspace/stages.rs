@@ -600,14 +600,16 @@ impl Workspace {
         Some((BrowserPage::Card(stage.id), stage.panel.clone()))
     }
 
-    /// Whether `url` is on a design canvas this window shows (same root,
-    /// which holds the canvas's token).
+    /// Whether `url` is on a design canvas this window shows, in a card or
+    /// opened outside the app (same root, which holds the canvas's token).
     pub(super) fn shows_design_canvas(&self, url: &str, cx: &App) -> bool {
         self.stages
             .iter()
             .map(|stage| stage.panel.read(cx))
             .filter(|panel| panel.is_design())
-            .filter_map(|panel| gentle_core::web::page_root(panel.url()))
+            .map(|panel| panel.url())
+            .chain(self.canvas_outside.last_url())
+            .filter_map(gentle_core::web::page_root)
             .any(|root| url.starts_with(root))
     }
 
@@ -1486,6 +1488,27 @@ pub(super) mod tests {
                 let json = serde_json::to_string(&w.snapshot(cx)).unwrap();
                 assert!(!json.contains("TestCanvasSecret"), "{json}");
                 assert!(json.contains("about:blank"), "{json}");
+            });
+        });
+    }
+
+    /// On In my browser the canvas opens outside the app, with no card to
+    /// compare against: its URL pasted into a browser tab is still not saved.
+    #[gpui::test]
+    fn browser_tab_does_not_save_a_canvas_opened_outside(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                let url = "http://127.0.0.1:59156/OutsideSecret/d/demo/";
+                // What `show_design_canvas` records when it opens the canvas
+                // outside (without starting a browser here).
+                assert!(w.canvas_outside.opens(url, std::time::Instant::now()));
+                w.open_browser_tab(window, cx);
+                let id = w.focused_pane().unwrap();
+                let panel = w.browser_view(id).unwrap().read(cx).panel().clone();
+                panel.update(cx, |p, cx| p.navigate(url.into(), None, cx));
+                let json = serde_json::to_string(&w.snapshot(cx)).unwrap();
+                assert!(!json.contains("OutsideSecret"), "{json}");
             });
         });
     }
