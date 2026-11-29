@@ -42,6 +42,8 @@ mod sign_ins;
 mod snapshot;
 mod theme;
 mod tower;
+mod typing_effects;
+mod typing_preview;
 mod upgrade;
 mod view;
 
@@ -82,6 +84,7 @@ pub struct SettingsView {
     _job: Task<()>,
     /// The Appearance sliders: transparency, blur, opacity.
     glass: theme::GlassSliders,
+    typing_preview: Entity<typing_preview::TypingPreview>,
     /// Pending background-helper policy command and its feedback.
     background: background::BackgroundUiState,
     /// Gentle Shell and Pi update progress and feedback.
@@ -189,6 +192,7 @@ impl SettingsView {
             _load: Task::ready(()),
             _job: Task::ready(()),
             glass: theme::GlassSliders::new(cx),
+            typing_preview: cx.new(|cx| typing_preview::TypingPreview::new(window, cx)),
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),

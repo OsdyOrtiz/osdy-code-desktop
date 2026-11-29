@@ -93,9 +93,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Expanded" => "Expandido",
         "Icon rail" => "Barra de iconos",
         "Files" => "Archivos",
-        "Tabs appear at the top or on the left. Files always opens on the right." => {
-            "Las pestañas aparecen arriba o a la izquierda. El panel de archivos siempre se abre a la derecha."
+        "Tabs appear at the top or on the left. Files always opens on the right. The workspace selector stays in the title bar." => {
+            "Las pestañas aparecen arriba o a la izquierda. El panel de archivos siempre se abre a la derecha. El selector de workspace sigue en la barra de título."
         }
+        "Folder, branch & worktree" => "Carpeta, rama y worktree",
+        "Main worktree" => "Worktree principal",
+        "Worktree" => "Worktree",
         "Composer" => "Redacción de mensajes",
         "Input style" => "Estilo del cuadro de texto",
         "Card" => "Tarjeta",
@@ -220,6 +223,35 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Fonts" => "Fuentes",
         "Scene motion" => "Movimiento de las escenas",
         "Typing paws & notes" => "Huellas y notas al escribir",
+        "Typing effects" => "Efectos al escribir",
+        "Shake" => "Temblor",
+        "Glow" => "Destello",
+        "Combo" => "Combo",
+        "Sparks" => "Chispas",
+        "Ripple" => "Onda",
+        "Pop" => "Rebote",
+        "Select any combination. Effects pause when Reduce Motion is on." => {
+            "Elegí cualquier combinación. Los efectos se pausan si Reducir movimiento está activado."
+        }
+        "Gently moves the input on each keystroke." => {
+            "Mueve suavemente el campo con cada pulsación."
+        }
+        "Lights up the edge of the input as you type." => "Ilumina el borde del campo al escribir.",
+        "Counts consecutive keystrokes until you pause." => {
+            "Cuenta las pulsaciones seguidas hasta que hacés una pausa."
+        }
+        "Scatters tiny sparks from the caret." => "Dispersa pequeñas chispas desde el cursor.",
+        "Sends a ring out from the caret." => "Expande un anillo desde el cursor.",
+        "Makes the letter you just typed grow and fade." => {
+            "Agranda la letra que acabás de escribir y la desvanece."
+        }
+        "Type here to try your effects…" => "Escribí acá para probar tus efectos…",
+        "Preview animations are paused while Reduce Motion is on." => {
+            "Las animaciones de la vista previa están en pausa porque Reducir movimiento está activado."
+        }
+        "Nothing you type here is sent or saved." => {
+            "Nada de lo que escribas acá se envía ni se guarda."
+        }
         "OLED Black stays solid black at any transparency, so an OLED screen keeps those pixels off." => {
             "OLED Black se mantiene en negro puro con cualquier transparencia, para que las pantallas OLED mantengan esos píxeles apagados."
         }

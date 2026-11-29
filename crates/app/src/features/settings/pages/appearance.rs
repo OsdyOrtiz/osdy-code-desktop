@@ -22,6 +22,7 @@ pub(super) fn render(
         .child(view.language_section(cx))
         .child(view.interface_section(cx))
         .child(view.input_style_section(cx))
+        .child(view.typing_effects_section(cx))
         .child(
             div()
                 .id("theme-drop")
