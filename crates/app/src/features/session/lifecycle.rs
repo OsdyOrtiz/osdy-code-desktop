@@ -319,8 +319,8 @@ impl SessionView {
             .into_iter()
             .chain(gentle_core::web_browsers::design_launch_env(
                 crate::features::browser::external::agent_pages(cx),
-                gentle_core::ides::Os::CURRENT,
-                std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+                crate::platform::display::window()
+                    == gentle_core::display_server::DisplayServer::Wayland,
             ))
             .chain(
                 self.browser_tab
