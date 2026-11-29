@@ -54,6 +54,7 @@ impl Stage {
         self.shown = shown;
         self.panel.update(cx, |panel, cx| {
             if shown {
+                panel.request_attention();
                 panel.show(cx)
             } else {
                 panel.hide(cx)
@@ -324,6 +325,10 @@ impl Workspace {
             return;
         };
         if stage.shown == shown {
+            if shown && stage.docked(cx) {
+                stage.panel.update(cx, |panel, _| panel.request_attention());
+                cx.notify();
+            }
             return;
         }
         stage.set_shown(shown, cx);
@@ -673,16 +678,26 @@ impl Workspace {
         cards.chain(tabs).collect()
     }
 
-    /// A screen or dialog opened or closed over the window: web views hide
-    /// under it.
-    pub(super) fn set_stages_covered(&self, covered: bool, cx: &mut App) {
+    /// Suspend unallocated docks without dropping their native web views.
+    /// Screen/dialog coverage is independent of the requested dock placement.
+    pub(super) fn set_stages_covered(
+        &self,
+        covered: bool,
+        layout: gentle_core::workspaces::layout::WidthAllocation,
+        cx: &mut App,
+    ) {
         for stage in self.stages.iter().filter(|stage| stage.shown) {
+            let suspended = stage.docked(cx) && layout.browser.width == 0.;
             stage
                 .panel
-                .update(cx, |panel, cx| panel.set_covered(covered, cx));
+                .update(cx, |panel, cx| panel.set_covered(covered || suspended, cx));
         }
-        self.devices
-            .update(cx, |panel, cx| panel.set_covered(covered, cx));
+        self.devices.update(cx, |panel, cx| {
+            let suspended = panel.visible()
+                && panel.mode() == floating::Mode::Docked
+                && layout.devices.width == 0.;
+            panel.set_placement(covered, suspended, cx);
+        });
     }
 
     /// Tell agent panes whether their web views (an expanded HTML surface)
@@ -767,24 +782,31 @@ impl Workspace {
 
     // ── The docked column ───────────────────────────────────────────────────
 
-    /// The docked cards, stacked in a column at the window's right (left of
-    /// the device panel's), with the divider that changes its width. `None`
-    /// while no shown card is docked. Its width leaves the conversation room
-    /// ([`floating::dock_width`]).
-    pub(super) fn render_browser_dock(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn browser_dock_requested_at(&self, cx: &App) -> Option<std::time::Instant> {
+        self.stages
+            .iter()
+            .filter(|stage| stage.shown && stage.docked(cx))
+            .map(|stage| stage.panel.read(cx).requested_at())
+            .max()
+    }
+
+    /// The docked cards share the column width allocated by the workspace.
+    pub(super) fn render_browser_dock(
+        &self,
+        layout: gentle_core::workspaces::layout::WidthAllocation,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let width = layout.browser.width * scale;
+        if width <= 0. {
+            return None;
+        }
         let cards: Vec<AnyElement> = self
             .stages
             .iter()
             .filter_map(|stage| stage.docked_element(cx))
             .collect();
-        let (conversation, column) = self.browser_dock_room.get();
-        if cards.is_empty() {
-            self.browser_dock_room.set((conversation, 0.));
-            return None;
-        }
-        let room = conversation + column;
-        let width = floating::dock_width(card_layout(cx).dock_width, room);
-        self.browser_dock_room.set((conversation, width));
+        let room = layout.chat_width * scale + width;
         Some(
             div()
                 .id("browser-dock")
@@ -792,6 +814,9 @@ impl Workspace {
                 .flex_none()
                 .h_full()
                 .w(px(width))
+                .ml(rems(
+                    (layout.browser.gap - super::sidebar_motion::ROW_GAP) / 16.,
+                ))
                 .child(
                     v_flex().size_full().gap_1p5().children(
                         cards
@@ -811,21 +836,6 @@ impl Workspace {
         )
     }
 
-    /// Measures the conversation's width for the docked column (see
-    /// [`Self::render_browser_dock`]); goes inside the conversation's area.
-    pub(super) fn measure_conversation(&self) -> impl IntoElement {
-        let room = self.browser_dock_room.clone();
-        canvas(
-            move |bounds, _, _| {
-                let (_, column) = room.get();
-                room.set((bounds.size.width.as_f32(), column));
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .inset_0()
-    }
-
     /// While the docked column's divider is dragged, a layer over the window
     /// follows the pointer; the width is saved when it is let go.
     pub(super) fn browser_dock_drag_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -837,6 +847,9 @@ impl Workspace {
             move |_, at, cx| {
                 // The column grows leftwards from the window's right edge.
                 let asked = start_width + start_x - at.x.as_f32();
+                if card_layout(cx).dock_width > start_width && asked >= start_width {
+                    return;
+                }
                 let layout = CardLayout {
                     dock_width: floating::dock_width(asked, room),
                     ..card_layout(cx)
@@ -1219,7 +1232,6 @@ pub(super) mod tests {
                     opened_outside: Default::default(),
                     canvas_outside: Default::default(),
                     browser_dock_drag: None,
-                    browser_dock_room: Default::default(),
                     resume_welcome: None,
                     drop_hint: None,
                     closed: Vec::new(),
@@ -1251,6 +1263,62 @@ pub(super) mod tests {
         let (reply, _answer) = std::sync::mpsc::channel();
         let op = serde_json::json!({"op": "open", "url": CANVAS, "name": "gentle-design"});
         workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+    }
+
+    #[gpui::test]
+    fn docked_browser_is_suspended_restored_and_not_reopened_after_close(cx: &mut TestAppContext) {
+        use crate::features::browser::{card_layout, set_card_layout};
+        use gentle_core::browser::CardLayout;
+
+        with_workspace(cx, |workspace, window, cx| {
+            crate::features::devices::hub(cx).update(cx, |hub, cx| {
+                let mut prefs = hub.prefs();
+                prefs.enabled = false;
+                hub.set_prefs(prefs, cx);
+            });
+            let saved = CardLayout {
+                dock_width: 480.,
+                docked: true,
+                ..CardLayout::default()
+            };
+            set_card_layout(saved, false, cx);
+            workspace.update(cx, |w, cx| {
+                w.open_blank_card(window, cx);
+                let card = w.stages[0].panel.clone();
+                let id = w.stages[0].id;
+                let narrow = w.sidebar_layout(960., 1., 0., cx);
+                assert_eq!(narrow.chat_width, 500.);
+                assert_eq!(narrow.browser.width, 442.);
+                assert!(w.render_browser_dock(narrow, 1., cx).is_some());
+
+                w.devices.update(cx, |panel, cx| panel.show(cx));
+                let suspended = w.sidebar_layout(960., 1., 0., cx);
+                w.set_stages_covered(false, suspended, cx);
+                assert_eq!(suspended.devices.width, 400.);
+                assert!(w.render_browser_dock(suspended, 1., cx).is_none());
+                assert_eq!(w.browser_tabs(cx)[0]["shown"], true);
+
+                let wide = w.sidebar_layout(1600., 1., 0., cx);
+                w.set_stages_covered(false, wide, cx);
+                assert_eq!(wide.browser.width, saved.dock_width);
+                assert_eq!(w.stages[0].panel, card);
+                assert!(w.render_browser_dock(wide, 1., cx).is_some());
+
+                w.set_stage_shown(id, true, window, cx);
+                let requested = w.sidebar_layout(960., 1., 0., cx);
+                assert_eq!(requested.devices.width, 0.);
+                assert_eq!(requested.browser.width, narrow.browser.width);
+                w.devices.update(cx, |panel, cx| panel.show(cx));
+                let suspended = w.sidebar_layout(960., 1., 0., cx);
+                w.set_stages_covered(false, suspended, cx);
+                assert!(w.render_browser_dock(suspended, 1., cx).is_none());
+                w.remove_stage(id, window, cx);
+                let wide = w.sidebar_layout(1600., 1., 0., cx);
+                assert!(w.render_browser_dock(wide, 1., cx).is_none());
+                assert!(w.browser_tabs(cx).is_empty());
+                assert_eq!(card_layout(cx), saved);
+            });
+        });
     }
 
     #[gpui::test]

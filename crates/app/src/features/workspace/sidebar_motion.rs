@@ -3,7 +3,9 @@
 use super::*;
 use gentle_core::workspaces::{
     SidebarSlide,
-    layout::{LayoutRequest, TabsNavigator, WidthAllocation, allocate},
+    layout::{
+        AuxiliaryDocks, DockPriority, LayoutRequest, TabsNavigator, WidthAllocation, allocate,
+    },
 };
 use std::time::Instant;
 
@@ -13,6 +15,8 @@ pub(super) const ROW_GAP: f32 = 6.;
 pub(super) struct SidebarMotion {
     slide: Option<(Instant, SidebarSlide)>,
     pub(super) revision: u64,
+    pub(super) requested_at: Option<Instant>,
+    pub(super) suspended: bool,
     pub(super) active_drag: std::rc::Weak<std::cell::Cell<u64>>,
 }
 
@@ -44,9 +48,19 @@ impl SidebarMotion {
 }
 
 impl Workspace {
-    /// One budget for both sidebars. The Files slide only changes how much of
-    /// its allocation is painted; it never changes the requested width.
-    pub(super) fn sidebar_layout(&self, window: f32, files_fraction: f32) -> WidthAllocation {
+    /// One budget for every dock. Slides affect paint, not admission or saved widths.
+    pub(super) fn sidebar_layout(
+        &self,
+        window: f32,
+        scale: f32,
+        files_fraction: f32,
+        cx: &App,
+    ) -> WidthAllocation {
+        let browser = self.browser_dock_requested_at(cx);
+        let devices = self.devices.read(cx);
+        let devices_docked =
+            devices.visible() && devices.mode() == crate::shared::floating::Mode::Docked;
+        let browser_minimum = crate::shared::floating::MIN_W / scale;
         allocate(&LayoutRequest {
             window_width: window,
             tabs: self.tabs_sidebar_visible().then_some(TabsNavigator {
@@ -57,8 +71,38 @@ impl Workspace {
                 .then_some(self.files_sidebar_width),
             outer_gaps: 2. * ROW_GAP,
             panel_gap: ROW_GAP,
-            ..LayoutRequest::default()
+            auxiliary: AuxiliaryDocks {
+                browser: browser.map(|_| {
+                    crate::shared::floating::dock_width(
+                        crate::features::browser::card_layout(cx).dock_width,
+                        0.,
+                    ) / scale
+                }),
+                devices: devices_docked.then_some(crate::features::devices::DOCK_WIDTH / scale),
+            },
+            dock_priority: (browser.is_some() || devices_docked).then_some(DockPriority {
+                right: self.files_sidebar_motion.requested_at,
+                browser,
+                devices: if devices_docked {
+                    devices.requested_at()
+                } else {
+                    None
+                },
+                browser_minimum,
+            }),
         })
+    }
+
+    pub(super) fn files_dock_placement(&mut self, layout: WidthAllocation) {
+        let motion = &mut self.files_sidebar_motion;
+        let absent = layout.right_dock.width == 0.;
+        motion.suspended = self.sidebar.is_some()
+            && self.sidebar_visible
+            && absent
+            && (layout.browser.width > 0. || layout.devices.width > 0.);
+        if !self.sidebar_visible && absent {
+            motion.slide = None;
+        }
     }
 
     pub(super) fn files_sidebar_fraction(&self, now: Instant) -> f32 {

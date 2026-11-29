@@ -59,6 +59,8 @@ pub struct DevicePanel {
     active: usize,
     visible: bool,
     mode: Mode,
+    requested_at: Instant,
+    dock_suspended: bool,
     card: CardState,
     covered: bool,
     /// The docked column sliding in (`true`) or out, since when. The web
@@ -87,6 +89,8 @@ impl DevicePanel {
             active: 0,
             visible: false,
             mode: Mode::Docked,
+            requested_at: Instant::now(),
+            dock_suspended: false,
             card: CardState::new(FLOAT_FRAME),
             covered: false,
             slide: None,
@@ -106,8 +110,18 @@ impl DevicePanel {
         self.mode
     }
 
+    pub(crate) fn requested_at(&self) -> Option<Instant> {
+        (!self.slide.is_some_and(|(_, opening)| !opening)).then_some(self.requested_at)
+    }
+
     pub fn show(&mut self, cx: &mut Context<Self>) {
+        self.requested_at = Instant::now();
         if self.visible {
+            if self.slide.is_some_and(|(_, opening)| !opening) {
+                self.start_slide(true, cx);
+            }
+            cx.emit(DevicePanelEvent::Layout);
+            cx.notify();
             return;
         }
         self.visible = true;
@@ -124,8 +138,9 @@ impl DevicePanel {
         if !self.visible || self.slide.is_some_and(|(_, opening)| !opening) {
             return;
         }
-        if self.mode == Mode::Docked {
+        if self.mode == Mode::Docked && !self.dock_suspended {
             self.start_slide(false, cx);
+            cx.emit(DevicePanelEvent::Layout);
         } else {
             self.finish_hide(cx);
         }
@@ -173,7 +188,7 @@ impl DevicePanel {
 
     /// The docked column's share of its width: 0 to 1 while sliding in, 1
     /// to 0 while sliding out, eased.
-    fn slide_progress(&self) -> f32 {
+    pub(crate) fn slide_progress(&self) -> f32 {
         let Some((at, opening)) = self.slide else {
             return 1.;
         };
@@ -193,6 +208,8 @@ impl DevicePanel {
 
     fn finish_hide(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
+        self.slide = None;
+        self.dock_suspended = false;
         // The web views (and their streams) go; the tabs stay.
         for tab in &mut self.tabs {
             tab.surface = None;
@@ -203,7 +220,7 @@ impl DevicePanel {
     }
 
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
-        if self.visible {
+        if self.visible && !self.dock_suspended {
             self.hide(cx)
         } else {
             self.show(cx)
@@ -212,13 +229,20 @@ impl DevicePanel {
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
+        self.requested_at = Instant::now();
         cx.emit(DevicePanelEvent::Layout);
         cx.notify();
     }
 
-    /// A screen opened or closed over the window.
-    pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
-        self.covered = covered;
+    /// Conceal the native viewer while covered or suspended, without dropping it.
+    pub(crate) fn set_placement(&mut self, covered: bool, suspended: bool, cx: &mut Context<Self>) {
+        if suspended && self.requested_at().is_none() {
+            // A closing slide that lost its slot must not paint again on resize.
+            self.finish_hide(cx);
+            return;
+        }
+        self.dock_suspended = suspended;
+        self.covered = covered || suspended;
         self.apply_cover(cx);
     }
 

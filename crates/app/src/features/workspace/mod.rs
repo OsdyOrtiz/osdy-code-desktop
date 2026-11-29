@@ -496,9 +496,6 @@ pub struct Workspace {
     /// pointer went down (x), the column's width then, and the room it
     /// shares with the conversation.
     browser_dock_drag: Option<(f32, f32, f32)>,
-    /// The conversation's width as last laid out, and the docked browser
-    /// column's as last drawn: together, the room the column may take from.
-    browser_dock_room: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     /// The welcome screen, kept while its "Sign in" shows Providers so closing
     /// Providers returns to it.
     resume_welcome: Option<Entity<WelcomeView>>,
@@ -646,7 +643,6 @@ impl Workspace {
             opened_outside: Default::default(),
             canvas_outside: Default::default(),
             browser_dock_drag: None,
-            browser_dock_room: Default::default(),
             resume_welcome: None,
             drop_hint: None,
             closed: Vec::new(),

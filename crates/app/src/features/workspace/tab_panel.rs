@@ -1119,7 +1119,6 @@ pub(super) mod tests {
                         opened_outside: Default::default(),
                         canvas_outside: Default::default(),
                         browser_dock_drag: None,
-                        browser_dock_room: Default::default(),
                         resume_welcome: None,
                         drop_hint: None,
                         closed: Vec::new(),
@@ -1587,23 +1586,25 @@ pub(super) mod tests {
     #[gpui::test]
     fn sidebar_width_survives_compact_toggle_and_respects_limits(cx: &mut TestAppContext) {
         with_workspace(cx, vec![space_with("A", &[])], 0, |ws, _, cx| {
-            let width = |ws: &Workspace| ws.sidebar_layout(1600., 0.).tabs.width;
+            let width = |ws: &Workspace, cx: &gpui_kit::App| {
+                ws.sidebar_layout(1600., 1., 0., cx).tabs.width
+            };
             // Compact is an explicit state change: it never moves the tabs
             // between the strip and the sidebar.
             ws.tab_layout = TabLayout::Vertical;
             ws.resize_tab_sidebar(345., cx);
-            assert_eq!(width(ws), 345.);
+            assert_eq!(width(ws, cx), 345.);
             ws.set_sidebar_compact(true, cx);
-            assert_eq!(width(ws), 48.);
+            assert_eq!(width(ws, cx), 48.);
             // Resizing while compact leaves the saved expanded width alone.
             ws.resize_tab_sidebar(420., cx);
             assert_eq!(ws.tabs_sidebar_width, 345.);
             ws.set_sidebar_compact(false, cx);
-            assert_eq!(width(ws), 345.);
+            assert_eq!(width(ws, cx), 345.);
             ws.resize_tab_sidebar(10., cx);
-            assert_eq!(width(ws), 200.);
+            assert_eq!(width(ws, cx), 200.);
             ws.resize_tab_sidebar(900., cx);
-            assert_eq!(width(ws), 480.);
+            assert_eq!(width(ws, cx), 480.);
         });
     }
 
@@ -1612,7 +1613,7 @@ pub(super) mod tests {
     impl gpui_kit::Render for TestNavigator {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
             self.0.update(cx, |ws, cx| {
-                let layout = ws.sidebar_layout(1600., 0.);
+                let layout = ws.sidebar_layout(1600., 1., 0., cx);
                 gpui_kit::div()
                     .debug_selector(|| "test-navigator".into())
                     .w(gpui_kit::rems(layout.tabs.width / 16.))
@@ -1805,10 +1806,10 @@ pub(super) mod tests {
 
         for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
             view.update(cx, |_, cx| cx.emit(SettingsEvent::TabLayoutChanged(layout)));
-            workspace.read_with(cx, |ws, _| {
+            workspace.read_with(cx, |ws, cx| {
                 assert_eq!(ws.tab_layout, layout);
                 assert_eq!(
-                    ws.sidebar_layout(1600., 0.).tabs.width,
+                    ws.sidebar_layout(1600., 1., 0., cx).tabs.width,
                     if layout == TabLayout::Vertical {
                         ws.tabs_sidebar_width
                     } else {
@@ -1834,7 +1835,7 @@ pub(super) mod tests {
                     "placement does not slide"
                 );
                 assert_eq!(
-                    ws.sidebar_layout(1600., 0.).tabs.width,
+                    ws.sidebar_layout(1600., 1., 0., cx).tabs.width,
                     if layout == TabLayout::Vertical {
                         ws.tabs_sidebar_width
                     } else {

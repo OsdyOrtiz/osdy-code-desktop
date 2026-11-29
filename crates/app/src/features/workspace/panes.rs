@@ -111,7 +111,7 @@ impl Workspace {
             return;
         }
         let largest = self
-            .pane_sizes(window)
+            .pane_sizes(window, cx)
             .into_iter()
             .max_by(|a, b| (a.1 * a.2).total_cmp(&(b.1 * b.2)));
         let Some((target, w, h)) = largest else {
@@ -189,16 +189,18 @@ impl Workspace {
     }
 
     /// Approximate on-screen size of each pane in the current tab.
-    pub(super) fn pane_sizes(&self, window: &Window) -> Vec<(PaneId, f32, f32)> {
+    pub(super) fn pane_sizes(&self, window: &Window, cx: &App) -> Vec<(PaneId, f32, f32)> {
         let viewport = window.viewport_size();
         let rem = |n: f32| f32::from(rems(n / 16.).to_pixels(window.rem_size()));
-        // Match the rendered tabs and Files geometry, including the Files slide.
-        let window_px = f32::from(viewport.width) / (f32::from(window.rem_size()) / 16.);
+        // Match the painted workspace row, including the two dock slides.
+        let scale = f32::from(window.rem_size()) / 16.;
+        let window_px = f32::from(viewport.width) / scale;
         let fraction = self.files_sidebar_fraction(std::time::Instant::now());
-        let layout = self.sidebar_layout(window_px, fraction);
-        let w =
-            rem(layout.chat_width
-                + (layout.right_dock.width + layout.right_dock.gap) * (1. - fraction));
+        let layout = self.sidebar_layout(window_px, scale, fraction, cx);
+        let devices_fraction = self.devices.read(cx).slide_progress();
+        let w = rem(layout.chat_width
+            + (layout.right_dock.width + layout.right_dock.gap) * (1. - fraction)
+            + layout.devices.width * (1. - devices_fraction));
         let h = f32::from(viewport.height) - rem(super::render::TITLE_BAR_HEIGHT + 6.);
         let mut out = Vec::new();
         if let Some(tree) = self.tab().and_then(|t| t.built_tree()) {
@@ -975,7 +977,7 @@ impl Workspace {
             return;
         };
         let room = self
-            .pane_sizes(window)
+            .pane_sizes(window, cx)
             .into_iter()
             .find(|(id, ..)| *id == focused)
             .is_none_or(|(_, w, h)| fits_split(axis, w, h));
@@ -1001,7 +1003,7 @@ impl Workspace {
     ) {
         let focused = self.focused_pane();
         let axis = self
-            .pane_sizes(window)
+            .pane_sizes(window, cx)
             .into_iter()
             .find(|(id, ..)| Some(*id) == focused)
             .and_then(|(_, w, h)| tile_axis(w, h))
@@ -1034,7 +1036,7 @@ impl Workspace {
             return;
         }
         let placement = zone.placement().filter(|(axis, _)| {
-            self.pane_sizes(window)
+            self.pane_sizes(window, cx)
                 .into_iter()
                 .find(|(id, ..)| *id == target)
                 .is_none_or(|(_, w, h)| fits_split(*axis, w, h))

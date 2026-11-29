@@ -1,5 +1,7 @@
 //! Pure geometry for the workspace row, in pixels at 100% interface scale.
 
+use std::time::Instant;
+
 use super::{SIDEBAR_MIN_WIDTH, shown_sidebar_width};
 
 /// Preferred minimum width of the conversation area.
@@ -22,6 +24,16 @@ pub struct AuxiliaryDocks {
     pub devices: Option<f32>,
 }
 
+/// Last explicit requests for the three docks. A dock without a timestamp
+/// (such as Files restored at startup) has the lowest priority.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DockPriority {
+    pub right: Option<Instant>,
+    pub browser: Option<Instant>,
+    pub devices: Option<Instant>,
+    pub browser_minimum: f32,
+}
+
 /// Window geometry and preferences, not animated or already clipped widths.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LayoutRequest {
@@ -30,6 +42,7 @@ pub struct LayoutRequest {
     /// Saved width of the Files/Changes/Branches dock, or `None` if absent.
     pub right_dock: Option<f32>,
     pub auxiliary: AuxiliaryDocks,
+    pub dock_priority: Option<DockPriority>,
     /// Combined horizontal space outside the row's contents.
     pub outer_gaps: f32,
     /// Inner gap next to each present panel.
@@ -72,8 +85,10 @@ pub struct WidthAllocation {
 /// Allocate one row without changing any saved width or preference.
 ///
 /// After the outer gaps, protect compact navigation (when present) and reserve
-/// up to 500 px for chat. Browser and Devices share space beyond those reserves
-/// in proportion to their requested geometry if they cannot both fit at full size.
+/// up to 500 px for chat. With explicit dock priority, admit dock minima in
+/// request order before growing the Browser column. A dock that cannot fit
+/// has zero width but remains requested. Without priority, auxiliary columns
+/// share the available space proportionally.
 /// Apply the existing per-sidebar caps, then shrink the right dock to its minimum
 /// before shrinking expanded tabs to theirs. If both minima cannot fit, compact
 /// the tabs, then collapse the dock if it still does not fit. Any freed width goes
@@ -98,14 +113,24 @@ pub fn allocate(request: &LayoutRequest) -> WidthAllocation {
     let devices_width = request.auxiliary.devices.unwrap_or(0.);
     let browser = PanelWidth::new(browser_width, gap);
     let devices = PanelWidth::new(devices_width, gap);
-    let aux_requested = browser.total() + devices.total();
-    let fraction = if aux_requested > surplus {
-        surplus / aux_requested
+    let right_dock = request.right_dock.map_or(PanelWidth::default(), |width| {
+        PanelWidth::new(shown_sidebar_width(width, window), gap)
+    });
+    let (browser, devices, mut right_dock) = if let Some(priority) = request.dock_priority {
+        prioritize_docks(surplus, browser, devices, right_dock, priority)
     } else {
-        1.
+        let aux_requested = browser.total() + devices.total();
+        let fraction = if aux_requested > surplus {
+            surplus / aux_requested
+        } else {
+            1.
+        };
+        (
+            PanelWidth::new(browser.width * fraction, browser.gap * fraction),
+            PanelWidth::new(devices.width * fraction, devices.gap * fraction),
+            right_dock,
+        )
     };
-    let browser = PanelWidth::new(browser.width * fraction, browser.gap * fraction);
-    let devices = PanelWidth::new(devices.width * fraction, devices.gap * fraction);
     let aux_used = browser.total() + devices.total();
     let sidebar_budget = compact.total() + (surplus - aux_used).max(0.);
 
@@ -117,10 +142,6 @@ pub fn allocate(request: &LayoutRequest) -> WidthAllocation {
             PanelWidth::new(shown_sidebar_width(tabs.saved_width, window), gap)
         }
     });
-    let mut right_dock = request.right_dock.map_or(PanelWidth::default(), |width| {
-        PanelWidth::new(shown_sidebar_width(width, window), gap)
-    });
-
     let excess = (tabs.total() + right_dock.total() - sidebar_budget).max(0.);
     let right_shrink = excess.min((right_dock.width - SIDEBAR_MIN_WIDTH).max(0.));
     right_dock.width -= right_shrink;
@@ -150,6 +171,39 @@ pub fn allocate(request: &LayoutRequest) -> WidthAllocation {
         outer_gaps,
         chat_width: (room - tabs.total() - right_dock.total() - aux_used).max(0.),
     }
+}
+
+fn prioritize_docks(
+    mut available: f32,
+    mut browser: PanelWidth,
+    mut devices: PanelWidth,
+    mut right: PanelWidth,
+    priority: DockPriority,
+) -> (PanelWidth, PanelWidth, PanelWidth) {
+    let browser_min = browser.width.min(priority.browser_minimum);
+    let mut docks = [
+        (
+            priority.right,
+            right.width.min(SIDEBAR_MIN_WIDTH),
+            &mut right,
+        ),
+        (priority.browser, browser_min, &mut browser),
+        (priority.devices, devices.width, &mut devices),
+    ];
+    docks.sort_by_key(|&(at, _, _)| std::cmp::Reverse(at));
+    for (_, minimum, dock) in docks {
+        if dock.width == 0. {
+            continue;
+        }
+        let needed = minimum + dock.gap;
+        if needed <= available {
+            available -= needed;
+        } else {
+            *dock = PanelWidth::default();
+        }
+    }
+    browser.width = browser.width.min(browser_min + available);
+    (browser, devices, right)
 }
 
 #[cfg(test)]
@@ -331,6 +385,101 @@ mod tests {
                 gap: 6.
             }
         );
+    }
+
+    fn competing(window_width: f32) -> LayoutRequest {
+        let mut input = request(window_width);
+        let earlier = Instant::now();
+        let later = earlier + std::time::Duration::from_secs(1);
+        input.auxiliary = AuxiliaryDocks {
+            browser: Some(420.),
+            devices: Some(400.),
+        };
+        input.dock_priority = Some(DockPriority {
+            right: None,
+            browser: Some(earlier),
+            devices: Some(later),
+            browser_minimum: 320.,
+        });
+        input
+    }
+
+    #[test]
+    fn narrow_window_with_browser_still_reserves_chat() {
+        let mut input = competing(950.);
+        input.auxiliary.devices = None;
+        let a = allocate(&input);
+        assert_eq!(a.chat_width, 500.);
+        assert_eq!(a.browser, PanelWidth::new(378., 6.));
+        assert_eq!(a.right_dock, PanelWidth::default());
+        assert!(a.tabs_compact);
+
+        input.window_width = 1800.;
+        let a = allocate(&input);
+        assert_eq!(a.chat_width, 500.);
+        assert_eq!(a.browser, PanelWidth::new(420., 6.));
+        assert_eq!(a.tabs.width, SIDEBAR_MAX_WIDTH);
+        assert_eq!(a.right_dock.width, 370.);
+    }
+
+    #[test]
+    fn latest_requested_dock_displaces_older_docks() {
+        let mut input = competing(1000.);
+        let latest = allocate(&input);
+        assert_eq!(latest.devices, PanelWidth::new(400., 6.));
+        assert_eq!(latest.browser, PanelWidth::default());
+        assert_eq!(latest.right_dock, PanelWidth::default());
+
+        let priority = input.dock_priority.as_mut().unwrap();
+        std::mem::swap(&mut priority.browser, &mut priority.devices);
+        let latest = allocate(&input);
+        assert_eq!(latest.browser, PanelWidth::new(420., 6.));
+        assert_eq!(latest.devices, PanelWidth::default());
+        assert_eq!(latest.right_dock, PanelWidth::default());
+
+        let priority = input.dock_priority.as_mut().unwrap();
+        priority.right = priority
+            .browser
+            .map(|at| at + std::time::Duration::from_secs(1));
+        let latest = allocate(&input);
+        assert_eq!(latest.browser, PanelWidth::default());
+        assert_eq!(latest.devices, PanelWidth::default());
+        assert!(latest.right_dock.width >= SIDEBAR_MIN_WIDTH);
+    }
+
+    #[test]
+    fn widening_restores_suspended_docks_at_saved_widths() {
+        let mut input = competing(1000.);
+        let saved = input;
+        let tight = allocate(&input);
+        assert_eq!(tight.browser, PanelWidth::default());
+        assert_eq!(tight.right_dock, PanelWidth::default());
+        assert_eq!(input, saved);
+
+        input.window_width = 2700.;
+        let wide = allocate(&input);
+        assert_eq!(wide.browser, PanelWidth::new(420., 6.));
+        assert_eq!(wide.devices, PanelWidth::new(400., 6.));
+        assert_eq!(wide.right_dock, PanelWidth::new(SIDEBAR_MAX_WIDTH, 6.));
+        assert_eq!(
+            wide.tabs,
+            saved
+                .tabs
+                .map(|tabs| PanelWidth::new(tabs.saved_width, 6.))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn closed_dock_is_not_restored_even_if_its_priority_is_retained() {
+        let mut input = competing(1000.);
+        assert_eq!(allocate(&input).browser, PanelWidth::default());
+        input.auxiliary.browser = None;
+        input.window_width = 2700.;
+        let wide = allocate(&input);
+        assert_eq!(wide.browser, PanelWidth::default());
+        assert_eq!(wide.devices, PanelWidth::new(400., 6.));
+        assert_eq!(wide.right_dock, PanelWidth::new(SIDEBAR_MAX_WIDTH, 6.));
     }
 
     #[test]

@@ -1072,7 +1072,6 @@ mod tests {
                         opened_outside: Default::default(),
                         canvas_outside: Default::default(),
                         browser_dock_drag: None,
-                        browser_dock_room: Default::default(),
                         resume_welcome: None,
                         drop_hint: None,
                         closed: Vec::new(),

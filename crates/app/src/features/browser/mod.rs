@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use gentle_core::browser::{CardLayout, LAYOUT_KEY, Profile};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -524,6 +524,7 @@ pub struct BrowserPanel {
     screen_covered: bool,
     /// Docked in the window's right column, or floating over the window.
     mode: Mode,
+    requested_at: Instant,
     card: CardState,
     /// The page itself.
     surface: Entity<WebSurface>,
@@ -567,6 +568,7 @@ impl BrowserPanel {
             } else {
                 Mode::Floating
             },
+            requested_at: Instant::now(),
             card: CardState::new(opening_frame(cx)),
             surface,
             focus: cx.focus_handle(),
@@ -582,9 +584,18 @@ impl BrowserPanel {
         self.mode
     }
 
+    pub(crate) fn requested_at(&self) -> Instant {
+        self.requested_at
+    }
+
+    pub(crate) fn request_attention(&mut self) {
+        self.requested_at = Instant::now();
+    }
+
     /// Dock the card or float it; later cards open the same way.
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
+        self.request_attention();
         if self.card.maximized() {
             self.card.toggle_maximized();
         }

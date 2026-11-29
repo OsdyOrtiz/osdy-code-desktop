@@ -212,15 +212,17 @@ impl Render for Workspace {
         }
         let has_files_sidebar = self.sidebar.is_some();
         let vertical_tabs = self.tabs_sidebar_visible();
-        let window_px_at_100 =
-            f32::from(window.viewport_size().width) / (f32::from(window.rem_size()) / 16.);
+        let scale = f32::from(window.rem_size()) / 16.;
+        let window_px_at_100 = f32::from(window.viewport_size().width) / scale;
         let now = std::time::Instant::now();
         let files_moving = self.files_sidebar_motion.advance(now, cx.reduce_motion());
         if files_moving && has_files_sidebar {
             ui::request_animation_frame(window);
         }
         let files_fraction = self.files_sidebar_fraction(now);
-        let layout = self.sidebar_layout(window_px_at_100, files_fraction);
+        let layout = self.sidebar_layout(window_px_at_100, scale, files_fraction, cx);
+        self.files_dock_placement(layout);
+        let files_shown = self.sidebar_visible && !self.files_sidebar_motion.suspended;
         let files_width = layout.right_dock.width * files_fraction;
         let files_gap = layout.right_dock.gap * files_fraction;
         let automatic_compact = layout.tabs_compact && !self.sidebar_compact;
@@ -234,13 +236,12 @@ impl Render for Workspace {
             || window.has_active_sheet(cx)
             || cx.has_active_drag()
             || crate::features::browser::popovers_open(cx);
-        self.set_stages_covered(covered, cx);
+        self.set_stages_covered(covered, layout, cx);
         self.sync_web_views(covered, cx);
-        let (devices_docked, devices_floating) = {
-            let panel = self.devices.read(cx);
-            let docked = panel.mode() == crate::shared::floating::Mode::Docked;
-            (panel.visible() && docked, panel.visible() && !docked)
-        };
+        let devices_docked = layout.devices.width > 0.;
+        let devices = self.devices.read(cx);
+        let devices_floating =
+            devices.visible() && devices.mode() == crate::shared::floating::Mode::Floating;
         // Browser cards: floating over the window, or docked in a column at
         // its right, whose divider may be being dragged.
         let floating_stages: Vec<AnyElement> = self
@@ -248,7 +249,7 @@ impl Render for Workspace {
             .iter()
             .filter_map(|stage| stage.element(cx))
             .collect();
-        let browser_dock = self.render_browser_dock(cx);
+        let browser_dock = self.render_browser_dock(layout, scale, cx);
         let browser_dock_drag = self.browser_dock_drag_layer(cx);
         // While the surge plays, the window shakes before the rose hatches:
         // the root moves in place and asks for the next frame, so the element
@@ -404,7 +405,10 @@ impl Render for Workspace {
                                         },
                                     )
                                     .children(crate::features::music::title_button(&self.music, cx))
-                                    .children(self.render_devices_button(cx))
+                                    .children(self.render_devices_button(
+                                        devices_docked || devices_floating,
+                                        cx,
+                                    ))
                                     .child(self.render_browser_button(cx))
                                     .children(self.render_tray(cx))
                                     .child({
@@ -479,23 +483,21 @@ impl Render for Workspace {
                                             Button::new("toggle-sidebar")
                                                 .ghost()
                                                 .xsmall()
-                                                .icon(Icon::new(if self.sidebar_visible {
+                                                .icon(Icon::new(if files_shown {
                                                     IconName::PanelRightClose
                                                 } else {
                                                     IconName::PanelRightOpen
                                                 }))
                                                 .tooltip(
-                                                    crate::shared::i18n::t(
-                                                        if self.sidebar_visible {
-                                                            "Hide Files sidebar ({shortcut})"
-                                                        } else {
-                                                            "Show Files sidebar ({shortcut})"
-                                                        },
-                                                    )
+                                                    crate::shared::i18n::t(if files_shown {
+                                                        "Hide Files sidebar ({shortcut})"
+                                                    } else {
+                                                        "Show Files sidebar ({shortcut})"
+                                                    })
                                                     .replace("{shortcut}", &ui::shortcut("B")),
                                                 )
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_sidebar(cx)
+                                                    this.request_sidebar(cx)
                                                 })),
                                         )
                                     }),
@@ -550,8 +552,7 @@ impl Render for Workspace {
                             .min_w_0()
                             .h_full()
                             .debug_selector(|| "sidebar-adjacent-body".into())
-                            .child(self.render_body(window, cx))
-                            .child(self.measure_conversation()),
+                            .child(self.render_body(window, cx)),
                     )
                     .children(browser_dock)
                     .when(devices_docked, |row| row.child(self.devices.clone()))
@@ -637,11 +638,10 @@ impl Render for Workspace {
 
 impl Workspace {
     /// The title bar's device panel button, while "Use devices" is on.
-    fn render_devices_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_devices_button(&self, open: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !crate::features::devices::hub(cx).read(cx).prefs().enabled {
             return None;
         }
-        let open = self.devices.read(cx).visible();
         Some(
             div()
                 // Clicks here are not title-bar drags.

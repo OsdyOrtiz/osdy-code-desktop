@@ -330,6 +330,10 @@ There is no Hidden setting for tabs. A legacy hidden preference restores its sav
 
 Files, Changes and Branches follow the focused agent’s worktree automatically. Branches → Worktrees marks the current worktree inside the sidebar and uses compact file, upstream, and agent counts. In both tab layouts, an agent’s tab title adds its branch (or short detached HEAD) only in a linked worktree. There is no separate worktree indicator in the title bar. When the sidebar root stays the same, so do its scroll position and expanded folders.
 
+### Dock width and priority
+
+The Files, Browser card, and Devices docks share the window width with the tabs navigator and reserve 500 px for chat when space allows. Files yields width before expanded tabs do. When the docks cannot all fit at their minimum widths, the most recently requested ones get first claim on space. A suspended dock keeps its state and returns when there is room; a dock you closed stays closed. Resizing the window does not change saved widths. Browser tabs and manually floating cards are not part of this budget.
+
 ### Overlay screen
 
 The **New worktree** and **Remove worktree** screens use the Review-style header and fixed action footer. The form offers branch and base pickers, a destination field, and an optional first prompt. The removal screen keeps the tab and changed-file lists in the scrolling body; the footer disables **Remove** while Git reports uncommitted changes.
