@@ -1,12 +1,12 @@
 //! The memory screen: observation list, detail pane, search and scope.
 
-use gentle_core::engram::{parse_sections, SectionKind};
+use gentle_core::engram::{SectionKind, parse_sections};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 

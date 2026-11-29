@@ -181,8 +181,8 @@ pub fn status_target(status: &str) -> Option<MemoryTarget> {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode, parse_observations, parse_sections, recent_page, status_target, ContentSection,
-        MemoryTarget, SectionKind,
+        ContentSection, MemoryTarget, SectionKind, encode, parse_observations, parse_sections,
+        recent_page, status_target,
     };
 
     #[test]
