@@ -372,8 +372,11 @@ impl SessionView {
         // resume for when the folder is back, never resuming it elsewhere.
         if !self.cwd.is_dir() {
             self.backend.status = BackendStatus::FolderMissing;
-            // The replaced backend's events (its exit) no longer reach the tab.
+            // The replaced backend's events (its exit) and a pending read of
+            // its conversation no longer reach the tab.
             self._io = Task::ready(());
+            self.backend.preload = Preload::Off;
+            self._preload = Task::ready(());
             self.sync_chrome(cx);
             cx.notify();
             return;
@@ -1022,7 +1025,11 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             view.cwd = gone.clone();
             view.backend.pending_session = Some(conversation.clone());
+            // A read of the previous conversation still pending: a start
+            // into a folder that's gone drops it, so it can't come back.
+            view.backend.preload = super::Preload::Reading;
             view.start(window, cx);
+            assert_eq!(view.backend.preload, super::Preload::Off);
         });
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
