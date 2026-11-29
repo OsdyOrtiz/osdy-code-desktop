@@ -685,7 +685,6 @@ impl Workspace {
                     match saved.kind {
                         PaneKind::History => "Git pane",
                         PaneKind::Tower => "Tower pane",
-                        PaneKind::Browser => "browser",
                         _ => "terminal",
                     },
                     instead.display()
@@ -724,8 +723,16 @@ impl Workspace {
             }
             PaneKind::Browser => {
                 PaneFactories::get(cx).browser.as_ref()?;
-                let cwd = opened_in(cx, window);
-                let id = self.new_factory_pane_at(PaneKind::Browser, cwd, &root, window, cx)?;
+                // Its agent works in the folder it had and picks up its
+                // conversation there (or says its folder is gone), as a
+                // canvas's does.
+                let id = self.new_factory_pane_at(
+                    PaneKind::Browser,
+                    saved.cwd.clone(),
+                    &root,
+                    window,
+                    cx,
+                )?;
                 let resume = saved.session.clone().filter(|p| p.exists());
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.session_file = resume.clone();

@@ -31,10 +31,14 @@ impl Workspace {
             {
                 running.terminals += 1;
             }
-            // A canvas's agent floats in it instead of being the pane's.
+            // A canvas's or browser's agent floats in it instead of being the pane's.
             let agent = pane.session.clone().or_else(|| {
                 self.canvas_view(*id)
                     .and_then(|canvas| canvas.read(cx).agent_session())
+                    .or_else(|| {
+                        self.browser_view(*id)
+                            .and_then(|browser| browser.read(cx).agent_session())
+                    })
             });
             if let Some(agent) = agent {
                 let agent = agent.read(cx);
@@ -74,7 +78,7 @@ impl Workspace {
         cx.set_global(Asking(true));
         window.open_alert_dialog(cx, move |alert, _, _| {
             alert
-                .title("Quit Gentle Shell?")
+                .title("Quit Osdy Code?")
                 .description(description.clone())
                 .ok_text("Quit anyway")
                 .ok_variant(ButtonVariant::Danger)
