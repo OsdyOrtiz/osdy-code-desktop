@@ -6,6 +6,8 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+pub mod layout;
+
 /// `base`, or `base 2`, `base 3`… when taken.
 pub fn unique_name<'a>(taken: impl IntoIterator<Item = &'a str> + Clone, base: &str) -> String {
     let base = base.trim();

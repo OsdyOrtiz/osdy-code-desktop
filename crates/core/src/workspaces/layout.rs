@@ -1,0 +1,404 @@
+//! Pure geometry for the workspace row, in pixels at 100% interface scale.
+
+use super::{SIDEBAR_MIN_WIDTH, shown_sidebar_width};
+
+const CHAT_MIN_WIDTH: f32 = 500.;
+/// Content width of the compact vertical tabs navigator.
+pub const COMPACT_TABS_WIDTH: f32 = 48.;
+
+/// The saved preferences of a present tabs navigator.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabsNavigator {
+    pub saved_width: f32,
+    pub compact: bool,
+}
+
+/// Desired content widths of the Browser and Devices when docked; `None`
+/// for an absent or floating panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AuxiliaryDocks {
+    pub browser: Option<f32>,
+    pub devices: Option<f32>,
+}
+
+/// Window geometry and preferences, not animated or already clipped widths.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LayoutRequest {
+    pub window_width: f32,
+    pub tabs: Option<TabsNavigator>,
+    /// Saved width of the Files/Changes/Branches dock, or `None` if absent.
+    pub right_dock: Option<f32>,
+    pub auxiliary: AuxiliaryDocks,
+    /// Combined horizontal space outside the row's contents.
+    pub outer_gaps: f32,
+    /// Inner gap next to each present panel.
+    pub panel_gap: f32,
+}
+
+/// Paint widths for one panel. A zero width also has a zero gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PanelWidth {
+    pub width: f32,
+    pub gap: f32,
+}
+
+impl PanelWidth {
+    fn new(width: f32, gap: f32) -> Self {
+        if width > 0. {
+            Self { width, gap }
+        } else {
+            Self::default()
+        }
+    }
+
+    fn total(self) -> f32 {
+        self.width + self.gap
+    }
+}
+
+/// Effective geometry to paint, not preferences to save.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidthAllocation {
+    pub tabs: PanelWidth,
+    pub tabs_compact: bool,
+    pub right_dock: PanelWidth,
+    pub browser: PanelWidth,
+    pub devices: PanelWidth,
+    pub outer_gaps: f32,
+    pub chat_width: f32,
+}
+
+/// Allocate one row without changing any saved width or preference.
+///
+/// After the outer gaps, protect compact navigation (when present) and reserve
+/// up to 500 px for chat. Browser and Devices share space beyond those reserves
+/// in proportion to their requested geometry if they cannot both fit at full size.
+/// Apply the existing per-sidebar caps, then shrink the right dock to its minimum
+/// before shrinking expanded tabs to theirs. If both minima cannot fit, compact
+/// the tabs, then collapse the dock if it still does not fit. Any freed width goes
+/// to chat rather than growing the dock again. In very narrow windows chat loses
+/// width before compact navigation; once chat reaches zero, clip the compact
+/// gap and then the compact tabs themselves.
+pub fn allocate(request: &LayoutRequest) -> WidthAllocation {
+    let window = request.window_width.max(0.);
+    let outer_gaps = request.outer_gaps.max(0.).min(window);
+    let room = window - outer_gaps;
+    let gap = request.panel_gap.max(0.).min(room);
+
+    let compact_width = COMPACT_TABS_WIDTH.min(room);
+    let compact = if request.tabs.is_some() {
+        PanelWidth::new(compact_width, gap.min(room - compact_width))
+    } else {
+        PanelWidth::default()
+    };
+    let surplus = (room - compact.total() - CHAT_MIN_WIDTH).max(0.);
+
+    let browser_width = request.auxiliary.browser.unwrap_or(0.);
+    let devices_width = request.auxiliary.devices.unwrap_or(0.);
+    let browser = PanelWidth::new(browser_width, gap);
+    let devices = PanelWidth::new(devices_width, gap);
+    let aux_requested = browser.total() + devices.total();
+    let fraction = if aux_requested > surplus {
+        surplus / aux_requested
+    } else {
+        1.
+    };
+    let browser = PanelWidth::new(browser.width * fraction, browser.gap * fraction);
+    let devices = PanelWidth::new(devices.width * fraction, devices.gap * fraction);
+    let aux_used = browser.total() + devices.total();
+    let sidebar_budget = compact.total() + (surplus - aux_used).max(0.);
+
+    let mut tabs_compact = request.tabs.is_some_and(|tabs| tabs.compact);
+    let mut tabs = request.tabs.map_or(PanelWidth::default(), |tabs| {
+        if tabs.compact {
+            compact
+        } else {
+            PanelWidth::new(shown_sidebar_width(tabs.saved_width, window), gap)
+        }
+    });
+    let mut right_dock = request.right_dock.map_or(PanelWidth::default(), |width| {
+        PanelWidth::new(shown_sidebar_width(width, window), gap)
+    });
+
+    let excess = (tabs.total() + right_dock.total() - sidebar_budget).max(0.);
+    let right_shrink = excess.min((right_dock.width - SIDEBAR_MIN_WIDTH).max(0.));
+    right_dock.width -= right_shrink;
+    let tabs_shrink = if tabs_compact {
+        0.
+    } else {
+        (excess - right_shrink).min((tabs.width - SIDEBAR_MIN_WIDTH).max(0.))
+    };
+    tabs.width -= tabs_shrink;
+
+    if excess - right_shrink - tabs_shrink > 0. {
+        if tabs.width > 0. && !tabs_compact {
+            tabs = compact;
+            tabs_compact = true;
+        }
+        if tabs.total() + right_dock.total() > sidebar_budget {
+            right_dock = PanelWidth::default();
+        }
+    }
+
+    WidthAllocation {
+        tabs,
+        tabs_compact: tabs_compact && tabs.width > 0.,
+        right_dock,
+        browser,
+        devices,
+        outer_gaps,
+        chat_width: (room - tabs.total() - right_dock.total() - aux_used).max(0.),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspaces::{SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH};
+
+    fn request(window_width: f32) -> LayoutRequest {
+        LayoutRequest {
+            window_width,
+            tabs: Some(TabsNavigator {
+                saved_width: SIDEBAR_MAX_WIDTH,
+                compact: false,
+            }),
+            right_dock: Some(SIDEBAR_MAX_WIDTH),
+            outer_gaps: 12.,
+            panel_gap: 6.,
+            ..LayoutRequest::default()
+        }
+    }
+
+    #[test]
+    fn all_widths_and_gaps_share_one_budget() {
+        for window in [40., 480., 750., 900., 1180., 1450., 1600.] {
+            let a = allocate(&request(window));
+            let total = a.outer_gaps
+                + a.tabs.total()
+                + a.right_dock.total()
+                + a.browser.total()
+                + a.devices.total()
+                + a.chat_width;
+            assert_eq!(total, window);
+        }
+    }
+
+    #[test]
+    fn right_dock_reaches_its_minimum_before_tabs_shrink() {
+        let a = allocate(&request(1450.));
+        assert_eq!(
+            a.tabs,
+            PanelWidth {
+                width: SIDEBAR_MAX_WIDTH,
+                gap: 6.
+            }
+        );
+        assert_eq!(
+            a.right_dock,
+            PanelWidth {
+                width: 446.,
+                gap: 6.
+            }
+        );
+        assert!(!a.tabs_compact);
+
+        let tighter = allocate(&request(1180.));
+        assert_eq!(
+            tighter.tabs,
+            PanelWidth {
+                width: 456.,
+                gap: 6.
+            }
+        );
+        assert_eq!(
+            tighter.right_dock,
+            PanelWidth {
+                width: SIDEBAR_MIN_WIDTH,
+                gap: 6.
+            }
+        );
+        assert!(!tighter.tabs_compact);
+    }
+
+    #[test]
+    fn reserves_500_for_chat_even_with_only_the_right_dock() {
+        let mut input = request(750.);
+        input.tabs = None;
+        let a = allocate(&input);
+        assert_eq!(a.chat_width, 500.);
+        assert_eq!(a.tabs, PanelWidth::default());
+        assert!(!a.tabs_compact);
+        assert_eq!(
+            a.right_dock,
+            PanelWidth {
+                width: 232.,
+                gap: 6.
+            }
+        );
+    }
+
+    #[test]
+    fn tabs_compact_before_the_right_dock_is_collapsed() {
+        let a = allocate(&request(900.));
+        assert!(a.tabs_compact);
+        assert_eq!(
+            a.tabs,
+            PanelWidth {
+                width: COMPACT_TABS_WIDTH,
+                gap: 6.
+            }
+        );
+        assert_eq!(
+            a.right_dock,
+            PanelWidth {
+                width: SIDEBAR_MIN_WIDTH,
+                gap: 6.
+            }
+        );
+        assert_eq!(a.chat_width, 628.);
+
+        let narrower = allocate(&request(750.));
+        assert!(narrower.tabs_compact);
+        assert_eq!(narrower.tabs, a.tabs);
+        assert_eq!(narrower.right_dock, PanelWidth::default());
+        assert_eq!(narrower.chat_width, 684.);
+    }
+
+    #[test]
+    fn below_500_the_chat_yields_to_compact_tabs_and_tiny_windows_clip_them() {
+        let a = allocate(&request(480.));
+        assert_eq!(a.chat_width, 414.);
+        assert!(a.tabs_compact);
+        assert_eq!(
+            a.tabs,
+            PanelWidth {
+                width: COMPACT_TABS_WIDTH,
+                gap: 6.
+            }
+        );
+        assert_eq!(a.right_dock, PanelWidth::default());
+
+        let tiny = allocate(&request(40.));
+        assert_eq!(tiny.chat_width, 0.);
+        assert!(tiny.tabs_compact);
+        assert_eq!(
+            tiny.tabs,
+            PanelWidth {
+                width: 28.,
+                gap: 0.
+            }
+        );
+        assert_eq!(tiny.right_dock, PanelWidth::default());
+    }
+
+    #[test]
+    fn a_resize_does_not_overwrite_saved_widths_or_the_compact_preference() {
+        let mut input = request(750.);
+        input.right_dock = Some(SIDEBAR_DEFAULT_WIDTH);
+        let original = input;
+        let narrow = allocate(&input);
+        assert_eq!(input, original);
+        assert!(narrow.tabs_compact);
+        assert_eq!(narrow.right_dock, PanelWidth::default());
+
+        input.window_width = 1600.;
+        let wide = allocate(&input);
+        assert!(!wide.tabs_compact);
+        assert_eq!(
+            wide.tabs,
+            PanelWidth {
+                width: SIDEBAR_MAX_WIDTH,
+                gap: 6.
+            }
+        );
+        assert_eq!(
+            wide.right_dock,
+            PanelWidth {
+                width: SIDEBAR_DEFAULT_WIDTH,
+                gap: 6.
+            }
+        );
+
+        input.tabs.as_mut().unwrap().compact = true;
+        let manual = allocate(&input);
+        assert!(manual.tabs_compact);
+        assert_eq!(
+            manual.tabs,
+            PanelWidth {
+                width: COMPACT_TABS_WIDTH,
+                gap: 6.
+            }
+        );
+    }
+
+    #[test]
+    fn browser_and_devices_reserve_width_and_a_gap_each() {
+        let mut input = request(1600.);
+        let main_only = allocate(&input);
+        input.auxiliary = AuxiliaryDocks {
+            browser: Some(180.),
+            devices: Some(150.),
+        };
+        let a = allocate(&input);
+        assert_eq!(
+            a.browser,
+            PanelWidth {
+                width: 180.,
+                gap: 6.
+            }
+        );
+        assert_eq!(
+            a.devices,
+            PanelWidth {
+                width: 150.,
+                gap: 6.
+            }
+        );
+        assert_eq!(
+            a.right_dock,
+            PanelWidth {
+                width: 254.,
+                gap: 6.
+            }
+        );
+        assert_eq!(a.tabs, main_only.tabs);
+        assert_eq!(a.chat_width, 500.);
+        assert_eq!(
+            a.outer_gaps
+                + a.tabs.total()
+                + a.right_dock.total()
+                + a.browser.total()
+                + a.devices.total()
+                + a.chat_width,
+            input.window_width
+        );
+
+        // Oversubscribed auxiliary space is shared without choosing a winner.
+        input.window_width = 737.;
+        let tight = allocate(&input);
+        assert_eq!(
+            tight.browser,
+            PanelWidth {
+                width: 90.,
+                gap: 3.
+            }
+        );
+        assert_eq!(
+            tight.devices,
+            PanelWidth {
+                width: 75.,
+                gap: 3.
+            }
+        );
+        assert_eq!(tight.right_dock, PanelWidth::default());
+        assert_eq!(
+            tight.tabs,
+            PanelWidth {
+                width: COMPACT_TABS_WIDTH,
+                gap: 6.
+            }
+        );
+        assert_eq!(tight.chat_width, 500.);
+    }
+}
