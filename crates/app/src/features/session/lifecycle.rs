@@ -302,11 +302,23 @@ impl SessionView {
     /// Ask the backend to stop, without waiting for it; whether one was
     /// running. The app quits with this, before any tab is released.
     pub fn shutdown_backend(&self) -> bool {
+        self.manual_grant.take();
         let BackendStatus::Ready(process) = &self.backend.status else {
             return false;
         };
         process.shutdown(Duration::from_secs(3));
         true
+    }
+
+    pub(in crate::features) fn permits_manual_recording(&self, tab: &str, grant: &str) -> bool {
+        self.browser_tab.as_deref() == Some(tab)
+            && matches!(self.backend.status, BackendStatus::Ready(_))
+            && self.manual_grant.borrow().as_deref() == Some(grant)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::features) fn test_manual_grant(&self, grant: &str) {
+        self.manual_grant.replace(Some(grant.to_owned()));
     }
 
     pub(in crate::features) fn launch_env(
@@ -398,6 +410,7 @@ impl SessionView {
         }
         let genui_mode = crate::features::genui::mode::mode(cx);
         let env = self.launch_env(genui_mode, cx);
+        let paired_browser = self.browser_tab.is_some();
         let canvas = self.canvas.clone();
         // The backend chosen when the tab first started: a restart resumes
         // its conversation there, wherever new tabs go now.
@@ -425,13 +438,27 @@ impl SessionView {
                         spec.args
                             .push(runs_on.path(&path).unwrap_or_else(|| path.into_owned()));
                     }
+                    use crate::features::browser::manual::{GRANT_ENV, new_grant};
+                    let grant = if paired_browser
+                        && matches!(runs_on, gentle_core::backend::Backend::Local)
+                    {
+                        new_grant()
+                    } else {
+                        None
+                    };
+                    // Set this only for the backend spawn, not for version probes.
+                    spec.env.push((
+                        GRANT_ENV.into(),
+                        grant.as_deref().unwrap_or_default().into(),
+                    ));
                     let (process, rx) = PiProcess::spawn(&spec)?;
+                    spec.env.pop();
                     let steps = (resolved, std::time::Instant::now());
-                    anyhow::Ok((process, rx, spec, runs_on, steps))
+                    anyhow::Ok((process, rx, spec, runs_on, steps, grant))
                 })
                 .await;
             let (rx, probe) = match spawned {
-                Ok((process, rx, spec, runs_on, (resolved, spawned_at))) => {
+                Ok((process, rx, spec, runs_on, (resolved, spawned_at), grant)) => {
                     // The version is only shown: asked while the backend
                     // boots, not before (`--version` is a cold Node start).
                     let probe = {
@@ -442,6 +469,7 @@ impl SessionView {
                     };
                     let ok = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Ready(process);
+                        this.manual_grant.replace(grant);
                         this.backend.startup.spawned(resolved, spawned_at);
                         this.runs_on = Some(runs_on);
                         this.genui_mode = genui_mode;

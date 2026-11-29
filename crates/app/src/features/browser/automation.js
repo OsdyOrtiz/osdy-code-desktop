@@ -469,7 +469,93 @@
 		}
 	}
 
+	// Retain the exact node across a native screenshot, not a selector or
+	// ref that might resolve differently after a render or navigation.
+	let manual;
+
+	function manualPainted(el) {
+		if (getComputedStyle(el).visibility !== "visible") return false;
+		for (let node = el; node; node = node.parentElement) {
+			const style = getComputedStyle(node);
+			if (Number(style.opacity) === 0 || style.display === "none" ||
+				(node !== el && style.contentVisibility === "hidden")) return false;
+		}
+		return true;
+	}
+
+	function manualMeasure(id) {
+		if (manual?.id !== id || manual.url !== location.href) {
+			throw fail("changed", "The page changed during manual capture");
+		}
+		const el = manual.element.deref();
+		const v = window.visualViewport;
+		if (!v || v.scale !== 1 || v.offsetLeft !== 0 || v.offsetTop !== 0 ||
+			!visible(el) || el.ownerDocument !== document || el.getRootNode() !== document ||
+			!manualPainted(el) || getComputedStyle(el).contentVisibility === "hidden") {
+			throw fail("unsupported", "The target is not in the visible top-document viewport");
+		}
+		const { left, top, right, bottom, width, height } = el.getBoundingClientRect();
+		const vw = innerWidth, vh = innerHeight;
+		if (left < 0 || top < 0 || right > v.width || bottom > v.height ||
+			el.getClientRects().length !== 1) {
+			throw fail("unsupported", "The target is clipped");
+		}
+		const dx = Math.min(width / 4, 1), dy = Math.min(height / 4, 1);
+		for (const [x, y] of [[left + dx, top + dy], [right - dx, top + dy],
+			[left + dx, bottom - dy], [right - dx, bottom - dy],
+			[(left + right) / 2, (top + bottom) / 2]]) {
+			if (!el.contains(document.elementFromPoint(x, y))) {
+				throw fail("unsupported", "The target is covered or clipped");
+			}
+		}
+		// Hit-testing skips pointer-disabled layers even when they paint above
+		// the target. Reject an unrelated rendered overlap rather than guess
+		// its paint or stacking order.
+		for (const layer of document.querySelectorAll("*")) {
+			if (layer.contains(el) || el.contains(layer) ||
+				getComputedStyle(layer).pointerEvents !== "none") continue;
+			const box = layer.getBoundingClientRect();
+			if (box.width > 0 && box.height > 0 && box.left < right && box.right > left &&
+				box.top < bottom && box.bottom > top && manualPainted(layer)) {
+				throw fail("unsupported", "The target is covered or clipped");
+			}
+		}
+		return {
+			viewport: [vw, vh],
+			rect: [left, top, width, height],
+			view: [v.width, v.height, scrollX, scrollY, devicePixelRatio],
+		};
+	}
+
+	async function manualPrepare(id, target) {
+		const element = find(target);
+		if (window !== window.top || !visible(element) || element.getRootNode() !== document ||
+			element.matches("iframe, frame, object, embed")) {
+			throw fail("unsupported", "The target must be in the top document");
+		}
+		const v = window.visualViewport;
+		if (!v || v.scale !== 1 || v.offsetLeft !== 0 || v.offsetTop !== 0) {
+			throw fail("unsupported", "Pinch-zoomed pages cannot be recorded");
+		}
+		manual = { id, element: new WeakRef(element), url: location.href };
+		const r = element.getBoundingClientRect();
+		if (r.left < 0 || r.top < 0 || r.right > v.width || r.bottom > v.height ||
+			!element.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2))) {
+			element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+			await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+		}
+		return manualMeasure(id);
+	}
+
 	const fns = {
+		manualPrepare,
+		manualRecheck: (id) => {
+			try {
+				return manualMeasure(id);
+			} finally {
+				if (manual?.id === id) manual = undefined;
+			}
+		},
 		snapshot,
 		act,
 		wait,

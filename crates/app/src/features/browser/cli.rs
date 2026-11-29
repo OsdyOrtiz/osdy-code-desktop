@@ -2,7 +2,9 @@
 //! runs `gentle-shell-gpui --browser …`; this process hands the operation to
 //! the running app and prints its JSON answer.
 
-use gentle_core::browser::parse_args;
+use gentle_core::browser::{Op, parse_args};
+
+use super::manual::GRANT_ENV;
 
 use crate::platform::instance;
 
@@ -20,7 +22,12 @@ pub fn run(args: Vec<String>) -> i32 {
         return 2;
     };
     let wait = gentle_core::browser::answer_within(&value);
-    let answer = match instance::browser(&value, wait) {
+    let grant = if matches!(op, Op::RecordStep { .. }) {
+        std::env::var(GRANT_ENV).ok()
+    } else {
+        None
+    };
+    let answer = match instance::browser(&value, grant, wait) {
         Ok(answer) => answer,
         Err(message) => {
             eprintln!("gentle-browser: {message}");

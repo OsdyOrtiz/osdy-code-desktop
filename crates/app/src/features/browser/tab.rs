@@ -25,6 +25,7 @@ pub struct BrowserView {
     cwd: PathBuf,
     agent: Option<FloatingAgent>,
     agent_resume: Option<PathBuf>,
+    manual_steps: Vec<manual::Step>,
     _observe: Subscription,
 }
 
@@ -62,6 +63,7 @@ impl BrowserView {
             cwd: root,
             agent: None,
             agent_resume: None,
+            manual_steps: Vec::new(),
             _observe: observe,
         }
     }
@@ -88,6 +90,55 @@ impl BrowserView {
 
     pub fn agent_session(&self) -> Option<Entity<SessionView>> {
         self.agent.as_ref().map(|agent| agent.session.clone())
+    }
+
+    pub(in crate::features) fn manual_conversation(
+        &self,
+        pane: PaneId,
+        grant: &str,
+        cx: &App,
+    ) -> Option<u64> {
+        if self.pane_id != Some(pane) {
+            return None;
+        }
+        let session = self.agent_session()?;
+        let session = session.read(cx);
+        session
+            .permits_manual_recording(&Self::tab_name(pane), grant)
+            .then(|| session.conversation())
+    }
+
+    pub(in crate::features) fn append_manual_step(
+        &mut self,
+        instruction: String,
+        capture: manual::Capture,
+    ) -> String {
+        let id = format!("step-{}", self.manual_steps.len() + 1);
+        self.manual_steps.push(manual::Step {
+            id: id.clone(),
+            instruction,
+            capture,
+        });
+        id
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::features) fn manual_steps(&self) -> &[manual::Step] {
+        &self.manual_steps
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::features) fn test_manual_pair(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SessionView> {
+        let session = self.prepare_agent(window, cx).unwrap();
+        self.agent = Some(FloatingAgent {
+            session: session.clone(),
+            shown: false,
+        });
+        session
     }
 
     pub fn resume_agent(&mut self, path: PathBuf) {
@@ -157,7 +208,7 @@ impl BrowserView {
         if composer.read(cx).value().is_empty() {
             composer.update(cx, |composer, cx| {
                 let prompt = t(
-                    "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. For each documented step, write a clear instruction and capture a screenshot highlighting the button or field used. Stop before sending, publishing, or deleting anything.",
+                    "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. If this paired chat offers browser record_step, use it before changing pages with a clear instruction and a stable selector for each meaningful button or field. It captures the step with a highlight but does not act on the page; any click is separate. Only when this chat does not offer record_step, take ordinary screenshots and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied or covered recording. Stop before sending, publishing, or deleting anything.",
                 );
                 composer.set_value(prompt, window, cx);
                 let end = Position::new(0, prompt.encode_utf16().count() as u32);
@@ -398,7 +449,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn manual_prompt_prefills_an_editable_unsent_draft_in_the_current_tabs_chat(
+    fn manual_step_prompt_prefills_an_editable_unsent_draft_in_the_current_tabs_chat(
         cx: &mut TestAppContext,
     ) {
         let (view, cx) = manual_browser(cx);
@@ -407,11 +458,11 @@ mod tests {
         for (language, expected) in [
             (
                 Language::English,
-                "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. For each documented step, write a clear instruction and capture a screenshot highlighting the button or field used. Stop before sending, publishing, or deleting anything.",
+                "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab and use test data only. If this paired chat offers browser record_step, use it before changing pages with a clear instruction and a stable selector for each meaningful button or field. It captures the step with a highlight but does not act on the page; any click is separate. Only when this chat does not offer record_step, take ordinary screenshots and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied or covered recording. Stop before sending, publishing, or deleting anything.",
             ),
             (
                 Language::Spanish,
-                "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador y únicamente datos de prueba. Para cada paso documentado, escribe una instrucción clara y toma una captura que resalte el botón o campo utilizado. Detente antes de enviar, publicar o eliminar cualquier cosa.",
+                "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador y únicamente datos de prueba. Si este chat vinculado ofrece record_step de browser, úsalo antes de cambiar de página con una instrucción clara y un selector estable para cada botón o campo importante. La operación captura el paso con un resaltado, pero no actúa en la página; cualquier clic va por separado. Solo si este chat no ofrece record_step, toma capturas de pantalla normales e indica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la grabación o el objetivo está tapado. Detente antes de enviar, publicar o eliminar cualquier cosa.",
             ),
         ] {
             with_test_language(language, || click_manual(cx));

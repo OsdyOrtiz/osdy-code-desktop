@@ -149,6 +149,63 @@ impl NativeView {
         self.placed = Some((bounds, visible));
     }
 
+    /// Observe the mapped WebKit widget and its position relative to the
+    /// GPUI X11 host, not the last requested GTK allocation.
+    pub(super) fn manual_frame(
+        &self,
+        window: &Window,
+        expected: Bounds<Pixels>,
+    ) -> Option<[f64; 4]> {
+        use gtk::{glib::translate::ToGlibPtr as _, prelude::*};
+        use wry::WebViewExtUnix as _;
+        use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};
+
+        let view = self.webview.webview();
+        let toplevel = view.toplevel()?;
+        if !view.is_mapped() || !toplevel.is_mapped() {
+            return None;
+        }
+        let (x, y) = view.translate_coordinates(&toplevel, 0, 0)?;
+        let native = toplevel.window()?;
+        let scale = f64::from(native.scale_factor());
+        if scale != f64::from(window.scale_factor()) {
+            return None;
+        }
+
+        let (mut left, mut top) = (0, 0);
+        // SAFETY: the mapped GDK window and both out parameters are live.
+        let available = unsafe {
+            gtk::gdk::ffi::gdk_window_get_origin(native.to_glib_none().0, &mut left, &mut top)
+        };
+        if available == 0 {
+            return None;
+        }
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen)?.root;
+        let owner = u32::try_from(host(window).ok()?.0).ok()?;
+        let host = conn
+            .translate_coordinates(owner, root, 0, 0)
+            .ok()?
+            .reply()
+            .ok()?;
+        if !host.same_screen {
+            return None;
+        }
+        let (left, top) = (f64::from(left + x) * scale, f64::from(top + y) * scale);
+        let (width, height) = (
+            f64::from(view.allocated_width()) * scale,
+            f64::from(view.allocated_height()) * scale,
+        );
+        let relative = [
+            left - f64::from(host.dst_x),
+            top - f64::from(host.dst_y),
+            width,
+            height,
+        ];
+        super::manual::matching_frame(relative, expected, scale)
+            .then_some([left, top, width, height])
+    }
+
     pub(super) fn load_url(&self, url: &str) {
         let _ = self.webview.load_url(url);
     }

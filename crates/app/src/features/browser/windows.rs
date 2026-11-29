@@ -224,6 +224,50 @@ impl NativeView {
         self.placed = Some(key);
     }
 
+    /// Observe the popup and the WebView2 controller in physical pixels.
+    pub(super) fn manual_frame(
+        &self,
+        window: &Window,
+        expected: Bounds<Pixels>,
+    ) -> Option<[f64; 4]> {
+        use windows::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindowVisible},
+        };
+        use wry::WebViewExtWindows as _;
+
+        let controller = self.webview.as_ref()?.controller();
+        let (mut parent, mut popup) = (POINT::default(), POINT::default());
+        let (mut client, mut bounds) = (RECT::default(), RECT::default());
+        let mut visible = Default::default();
+        // SAFETY: these live HWNDs and the controller belong to this thread.
+        unsafe {
+            if IsIconic(self.owner).as_bool()
+                || !IsWindowVisible(self.owner).as_bool()
+                || !IsWindowVisible(self.popup).as_bool()
+                || !ClientToScreen(self.owner, &mut parent).as_bool()
+                || !ClientToScreen(self.popup, &mut popup).as_bool()
+            {
+                return None;
+            }
+            GetClientRect(self.popup, &mut client).ok()?;
+            controller.Bounds(&mut bounds).ok()?;
+            controller.IsVisible(&mut visible).ok()?;
+        }
+        if !visible.as_bool() || bounds != client {
+            return None;
+        }
+        let (width, height) = (f64::from(bounds.right), f64::from(bounds.bottom));
+        let relative = [
+            f64::from(popup.x - parent.x),
+            f64::from(popup.y - parent.y),
+            width,
+            height,
+        ];
+        super::manual::matching_frame(relative, expected, f64::from(window.scale_factor()))
+            .then_some([f64::from(popup.x), f64::from(popup.y), width, height])
+    }
+
     pub(super) fn load_url(&self, url: &str) {
         if let Some(webview) = &self.webview {
             let _ = webview.load_url(url);

@@ -36,6 +36,7 @@ function run(op: Json, signal?: AbortSignal): Promise<Json> {
 
 export default function gentleBrowser(pi: ExtensionAPI) {
 	const pairedTab = process.env.GENTLE_BROWSER_TAB;
+	const canRecord = Boolean(pairedTab && process.env.GENTLE_BROWSER_MANUAL_GRANT);
 	pi.registerTool({
 		name: "browser",
 		label: "Browser",
@@ -52,9 +53,13 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			(pairedTab
 				? ` This conversation is paired with browser tab ${pairedTab}, the page the user is looking at: omit tab to act on it, and open {url} without a name loads the URL in it ` +
 					"instead of opening a new card. Don't use gentle-open here: it opens a separate card."
+				: "") +
+			(canRecord
+				? " record_step {target, instruction} records a step in this tab's manual draft before you act. Use a stable top-document selector, not an e12 ref. It reveals the control and captures it, but does not click or fill it. The answer is only a step ID."
 				: ""),
 		parameters: Type.Object({
-			op: StringEnum(OPS, { description: "What to do" }),
+			op: StringEnum(canRecord ? [...OPS, "record_step"] : OPS, { description: "What to do" }),
+			...(canRecord ? { instruction: Type.Optional(Type.String({ description: "record_step: the instruction to show in the manual" })) } : {}),
 			tab: Type.Optional(Type.String({ description: "The page identifier from tabs: a card name or number, or tab-<pane id>" })),
 			url: Type.Optional(Type.String()),
 			name: Type.Optional(Type.String({ description: "open: the page's name" })),
@@ -78,7 +83,9 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 						{ op: "open", url: p.url, name: p.name ?? (pairedTab || undefined), profile: p.profile, show: !p.hidden }
 					: p.op === "tabs"
 						? { ...p, op: p.op }
-						: { ...p, op: p.op, tab };
+						: p.op === "record_step" && "instruction" in p
+							? { op: p.op, tab, target: p.target, instruction: p.instruction }
+							: { ...p, op: p.op, tab };
 			delete op.hidden;
 			const answer = await run(op, signal);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));

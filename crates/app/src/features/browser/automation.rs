@@ -82,14 +82,16 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
         }
         Op::Pick { .. } => call(&surface, "pick", json!([]), deadline, cx).await,
         Op::Screenshot { .. } => screenshot(&surface, cx).await,
-        Op::Open { .. } | Op::Tabs | Op::Close { .. } | Op::Release { .. } => {
-            Err(error("bad_op", "the window answers this one"))
-        }
+        Op::Open { .. }
+        | Op::Tabs
+        | Op::Close { .. }
+        | Op::Release { .. }
+        | Op::RecordStep { .. } => Err(error("bad_op", "the window answers this one")),
     };
     result.unwrap_or_else(|answer| answer)
 }
 
-fn next_id() -> String {
+pub(super) fn next_id() -> String {
     format!("g{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 /// A page an agent just opened: wait until it loaded; its state.
@@ -219,7 +221,7 @@ async fn started(
         .ok_or_else(|| error("navigated", "the page navigated away before answering"))
 }
 
-async fn call(
+pub(super) async fn call(
     surface: &Entity<WebSurface>,
     name: &str,
     args: Value,

@@ -37,6 +37,7 @@ use crate::shared::ui;
 pub mod automation;
 pub mod cli;
 pub mod external;
+pub(in crate::features) mod manual;
 mod surface;
 mod tab;
 pub use surface::WebSurface;
