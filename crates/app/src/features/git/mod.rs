@@ -8,7 +8,7 @@
 //! reads the commits for the Git pane, and `ops` runs the Git pane's actions.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
 use super::files::Text;
 
@@ -31,8 +31,8 @@ pub use gentle_core::git::status::{
 };
 pub use log::{History, Scope, earlier, history};
 pub use refs::{
-    StashAction, add_worktree, checkout_remote, prune_worktrees, refs_snapshot, remove_worktree,
-    stash,
+    StashAction, add_worktree, checkout_remote, preview_prune_worktrees, prune_worktrees,
+    refs_snapshot, remove_worktree, stash,
 };
 pub use snapshot::snapshot;
 
@@ -91,11 +91,17 @@ pub fn repository_path(root: &Path, toplevel: &Path) -> Option<String> {
 /// Run `git` for its effect. The error is git's own message; credentials
 /// are never prompted for (there is no terminal to answer).
 fn run(cwd: &Path, args: &[&str]) -> GitResult<String> {
-    let mut command = crate::features::backend::git(cwd, &[("GIT_TERMINAL_PROMPT", "0")]);
+    run_output(cwd, args, &[]).map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn run_output(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> GitResult<Output> {
+    let mut vars = vec![("GIT_TERMINAL_PROMPT", "0")];
+    vars.extend_from_slice(env);
+    let mut command = crate::features::backend::git(cwd, &vars);
     command.args(args).stdin(Stdio::null());
     let out = command.output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out)
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -248,7 +254,9 @@ mod tests {
         assert!(refs.branches.iter().any(|b| b.current && b.name == "main"));
         assert_eq!(refs.tags[0].name, "v0.1");
         assert_eq!(refs.stashes[0].message, "parked");
-        assert!(refs.worktrees.is_empty());
+        assert_eq!(refs.worktrees.len(), 1);
+        assert_eq!(refs.worktrees[0].branch.as_deref(), Some("main"));
+        assert!(refs.worktrees[0].main && refs.worktrees[0].current);
         stash(&top, StashAction::Pop, &refs.stashes[0].name).unwrap();
         assert_eq!(work_tree(&top).unwrap().entries[0].path, "new.txt");
         assert!(push(&top).unwrap_err().render().contains("no remote"));
@@ -264,8 +272,19 @@ mod tests {
         let fix = add_worktree(&feature, "fix", true).unwrap();
         assert_eq!(fix, siblings.join("fix"));
         let refs = refs_snapshot(&top).unwrap();
-        assert_eq!(refs.worktrees.len(), 2);
+        assert_eq!(refs.worktrees.len(), 3);
         assert!(refs.branches.iter().any(|b| b.name == "fix"));
+        sh(&["branch", "available"]);
+        let linked_refs = refs_snapshot(&feature).unwrap();
+        assert!(linked_refs.worktrees[0].main && !linked_refs.worktrees[0].current);
+        let current: Vec<_> = linked_refs.worktrees.iter().filter(|w| w.current).collect();
+        assert_eq!(current.len(), 1);
+        assert!(!current[0].main);
+        assert_eq!(current[0].path, feature);
+        for occupied in ["main", "feature/x", "fix"] {
+            assert!(linked_refs.branch_has_worktree(occupied), "{occupied}");
+        }
+        assert!(!linked_refs.branch_has_worktree("available"));
         // A branch checked out elsewhere can't get a second worktree.
         assert!(add_worktree(&top, "fix", false).is_err());
         // Changes of its own keep a worktree; without them it goes, its
@@ -282,11 +301,28 @@ mod tests {
                 .iter()
                 .any(|b| b.name == "fix")
         );
-        // A folder deleted by hand is prunable until pruned.
+        // Preview is read-only and includes every entry, not just the menu row.
+        assert!(preview_prune_worktrees(&top).unwrap().is_empty());
+        let second = add_worktree(&top, "available", false).unwrap();
         std::fs::remove_dir_all(&feature).unwrap();
-        assert!(refs_snapshot(&top).unwrap().worktrees[0].prunable);
-        prune_worktrees(&top).unwrap();
-        assert!(refs_snapshot(&top).unwrap().worktrees.is_empty());
+        let first_preview = preview_prune_worktrees(&top).unwrap();
+        assert_eq!(first_preview.len(), 1);
+        assert!(first_preview[0].starts_with("worktrees/feature-x: "));
+        std::fs::remove_dir_all(&second).unwrap();
+        let before = refs_snapshot(&top).unwrap().worktrees;
+        assert_eq!(before.len(), 3);
+        assert_eq!(before.iter().filter(|w| w.prunable).count(), 2);
+        let preview = preview_prune_worktrees(&top).unwrap();
+        assert_eq!(preview.len(), 2);
+        assert!(preview[0].starts_with("worktrees/available: "));
+        assert_eq!(preview[1], first_preview[0]);
+        assert_eq!(refs_snapshot(&top).unwrap().worktrees, before);
+        assert!(prune_worktrees(&top, &first_preview).is_err());
+        assert_eq!(refs_snapshot(&top).unwrap().worktrees, before);
+        prune_worktrees(&top, &preview).unwrap();
+        let remaining = refs_snapshot(&top).unwrap().worktrees;
+        assert_eq!(remaining, vec![before[0].clone()]);
+        assert!(preview_prune_worktrees(&top).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&siblings);
         let _ = std::fs::remove_dir_all(&dir);

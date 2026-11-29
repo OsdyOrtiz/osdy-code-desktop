@@ -221,6 +221,18 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Pop" => "Aplicar y quitar",
         "prunable" => "se puede limpiar",
         "Prune" => "Limpiar",
+        "main" => "principal",
+        "No worktrees to prune" => "No hay árboles de trabajo que limpiar",
+        "Prune worktrees?" => "¿Limpiar árboles de trabajo?",
+        "Git will remove the following worktree entries:" => {
+            "Git eliminará los siguientes registros de árboles de trabajo:"
+        }
+        "Could not read Git's worktree prune preview." => {
+            "No se pudo leer la vista previa de limpieza de Git."
+        }
+        "The prune list changed. Open Prune again to review it." => {
+            "La lista de limpieza cambió. Vuelve a abrir Limpiar para revisarla."
+        }
         "Reading git status…" => "Consultando el estado de Git…",
         "Reading refs…" => "Leyendo referencias…",
         "Remotes" => "Remotos",

@@ -113,6 +113,10 @@ pub fn parse_stashes(raw: &str) -> Vec<Stash> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Worktree {
     pub path: PathBuf,
+    /// Git lists the main worktree first, even from a linked worktree.
+    pub main: bool,
+    /// This worktree is the root the sidebar read its snapshot from.
+    pub current: bool,
     pub head: Option<String>,
     /// Short branch name; `None` when detached or bare.
     pub branch: Option<String>,
@@ -131,6 +135,7 @@ pub fn parse_worktrees(raw: &str) -> Vec<Worktree> {
         if key == "worktree" {
             out.push(Worktree {
                 path: PathBuf::from(value),
+                main: out.is_empty(),
                 ..Worktree::default()
             });
             continue;
@@ -156,6 +161,35 @@ pub fn parse_worktrees(raw: &str) -> Vec<Worktree> {
         }
     }
     out
+}
+
+/// Flag the sidebar's current worktree after Git paths have been mapped to
+/// host paths. Path equality handles redundant separators and `.`; resolve
+/// filesystem aliases too when both paths are accessible.
+pub fn mark_current_worktree(trees: &mut [Worktree], toplevel: &Path) {
+    let canonical_top = toplevel.canonicalize().ok();
+    for tree in trees {
+        tree.current = tree.path == toplevel
+            || canonical_top
+                .as_ref()
+                .is_some_and(|top| tree.path.canonicalize().is_ok_and(|path| path == *top));
+    }
+}
+
+/// Parse the C-locale output of `git worktree prune --dry-run -v`. Keep the
+/// metadata name and Git's reason together: either may contain punctuation.
+/// Unknown output must not be mistaken for an empty preview.
+pub fn parse_worktree_prune(raw: &str) -> Option<Vec<&str>> {
+    let mut entries = raw
+        .lines()
+        .map(|line| {
+            let entry = line.strip_prefix("Removing ")?;
+            let (id, _) = entry.strip_prefix("worktrees/")?.split_once(": ")?;
+            (!id.is_empty()).then_some(entry)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    entries.sort_unstable();
+    Some(entries)
 }
 
 /// Where a new worktree for `branch` goes: `<repo>.worktrees/<branch>` next
@@ -255,9 +289,18 @@ pub struct RefsSnapshot {
     pub remotes: Vec<RefEntry>,
     pub tags: Vec<RefEntry>,
     pub stashes: Vec<Stash>,
-    /// Linked worktrees; the main one is left out.
+    /// The main worktree, then the linked ones.
     pub worktrees: Vec<Worktree>,
     pub submodules: Vec<Submodule>,
+}
+
+impl RefsSnapshot {
+    /// A branch listed in any worktree is not offered a second one.
+    pub fn branch_has_worktree(&self, branch: &str) -> bool {
+        self.worktrees
+            .iter()
+            .any(|tree| tree.branch.as_deref() == Some(branch))
+    }
 }
 
 #[cfg(test)]
@@ -323,10 +366,41 @@ mod tests {
         let trees = parse_worktrees(raw);
         assert_eq!(trees.len(), 3);
         assert_eq!(trees[0].branch.as_deref(), Some("main"));
+        assert!(trees[0].main);
+        assert!(!trees[1].main && !trees[2].main);
         assert_eq!(trees[1].path, PathBuf::from("/Users/me/repo wt/feature"));
         assert_eq!(trees[1].branch.as_deref(), Some("feature/a"));
         assert!(trees[1].locked);
         assert!(trees[2].detached && trees[2].prunable && trees[2].branch.is_none());
+    }
+
+    #[test]
+    fn current_worktree_matches_the_normalized_sidebar_root() {
+        let mut trees = parse_worktrees("worktree /code/main\n\nworktree /code/linked\n");
+        mark_current_worktree(&mut trees, Path::new("/code/linked/./"));
+        assert!(!trees[0].current && trees[1].current);
+        mark_current_worktree(&mut trees, Path::new("/code/main"));
+        assert!(trees[0].current && !trees[1].current);
+    }
+
+    #[test]
+    fn prune_preview_names_every_entry_and_rejects_unrecognized_output() {
+        let raw = concat!(
+            "Removing worktrees/old copy: gitdir file points to non-existent location\n",
+            "Removing worktrees/invalid: gitdir file does not exist\n",
+        );
+        assert_eq!(
+            parse_worktree_prune(raw),
+            Some(vec![
+                "worktrees/invalid: gitdir file does not exist",
+                "worktrees/old copy: gitdir file points to non-existent location",
+            ])
+        );
+        assert_eq!(parse_worktree_prune(""), Some(vec![]));
+        assert_eq!(
+            parse_worktree_prune("Removing other/unknown: reason\n"),
+            None
+        );
     }
 
     #[test]

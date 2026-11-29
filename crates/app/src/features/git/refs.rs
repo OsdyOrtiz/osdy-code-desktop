@@ -4,13 +4,14 @@
 use std::path::{Path, PathBuf};
 
 use gentle_core::git::refs::{
-    HeadInfo, REF_FORMAT, RefKind, RefsSnapshot, parse_left_right, parse_refs, parse_stashes,
-    parse_submodules, parse_worktrees, worktree_path,
+    HeadInfo, REF_FORMAT, RefKind, RefsSnapshot, mark_current_worktree, parse_left_right,
+    parse_refs, parse_stashes, parse_submodules, parse_worktree_prune, parse_worktrees,
+    worktree_path,
 };
 use gentle_core::git::status::parse_status_v2;
 
-use super::{GitResult, git, run};
-use crate::features::backend;
+use super::{GitResult, git, run, run_output};
+use crate::features::{backend, files::Text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StashAction {
@@ -98,18 +99,13 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
     let stashes = git(toplevel, &["stash", "list", "--format=%gd%x00%gs"])
         .map(|raw| parse_stashes(&raw))
         .unwrap_or_default();
-    let worktrees = git(toplevel, &["worktree", "list", "--porcelain"])
-        .map(|raw| {
-            parse_worktrees(&raw)
-                .into_iter()
-                .skip(1)
-                .map(|mut tree| {
-                    tree.path = backend::host_path(toplevel, &tree.path.to_string_lossy());
-                    tree
-                })
-                .collect()
-        })
+    let mut worktrees = git(toplevel, &["worktree", "list", "--porcelain"])
+        .map(|raw| parse_worktrees(&raw))
         .unwrap_or_default();
+    for tree in &mut worktrees {
+        tree.path = backend::host_path(toplevel, &tree.path.to_string_lossy());
+    }
+    mark_current_worktree(&mut worktrees, toplevel);
     let submodules = if toplevel.join(".gitmodules").exists() {
         git(toplevel, &["submodule", "status"])
             .map(|raw| parse_submodules(&raw))
@@ -166,7 +162,32 @@ pub fn remove_worktree(toplevel: &Path, path: &Path) -> GitResult<()> {
     .map(drop)
 }
 
-/// Forget worktrees whose folders are gone.
-pub fn prune_worktrees(toplevel: &Path) -> GitResult<()> {
+/// List exactly what Git would prune without modifying the repository.
+pub fn preview_prune_worktrees(toplevel: &Path) -> GitResult<Vec<String>> {
+    let out = run_output(
+        toplevel,
+        &["worktree", "prune", "--dry-run", "-v"],
+        &[("LC_ALL", "C")],
+    )?;
+    // Git emits verbose prune entries on stderr. Also read stdout so an
+    // unexpected diagnostic on either stream can't hide an entry.
+    let mut bytes = out.stderr;
+    bytes.extend(out.stdout);
+    let entries = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(parse_worktree_prune)
+        .ok_or_else(|| Text::from("Could not read Git's worktree prune preview."))?;
+    Ok(entries.into_iter().map(str::to_owned).collect())
+}
+
+/// Prune only after confirmation, and refuse if Git reports a different
+/// set of entries now than the one the user saw.
+pub fn prune_worktrees(toplevel: &Path, confirmed: &[String]) -> GitResult<()> {
+    if confirmed.is_empty() {
+        return Ok(());
+    }
+    if preview_prune_worktrees(toplevel)? != confirmed {
+        return Err("The prune list changed. Open Prune again to review it.".into());
+    }
     run(toplevel, &["worktree", "prune"]).map(drop)
 }

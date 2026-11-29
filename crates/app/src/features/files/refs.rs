@@ -1,5 +1,5 @@
 //! The sidebar's Branches tab, after Tern: a filter over the repository's
-//! branches, remotes, tags, stashes, linked worktrees and submodules, with
+//! branches, remotes, tags, stashes, worktrees and submodules, with
 //! HEAD's branch, upstream and ahead/behind counts pinned at the bottom.
 
 use std::collections::HashSet;
@@ -389,6 +389,80 @@ impl RefsView {
         });
     }
 
+    fn confirm_prune_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let preview_root = toplevel.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { git::preview_prune_worktrees(&preview_root) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                cx.notify();
+                if !this.snapshot().is_some_and(|repo| repo.toplevel == toplevel) {
+                    return;
+                }
+                let entries = match result {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        this.error = Some(error);
+                        return;
+                    }
+                };
+                if entries.is_empty() {
+                    window.open_alert_dialog(cx, |alert, _, _| {
+                        alert.title(t("No worktrees to prune")).ok_text(t("Close"))
+                    });
+                    return;
+                }
+                let this = cx.entity().downgrade();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let (this, toplevel, entries) =
+                        (this.clone(), toplevel.clone(), entries.clone());
+                    alert
+                        .title(t("Prune worktrees?"))
+                        .description(t("Git will remove the following worktree entries:"))
+                        .child(
+                            v_flex()
+                                .id("worktree-prune-preview")
+                                .max_h(rems(12.))
+                                .overflow_y_scroll()
+                                .children(entries.iter().cloned().map(|entry| div().child(entry))),
+                        )
+                        .ok_text(t("Prune"))
+                        .cancel_text(t("Cancel"))
+                        .ok_variant(ButtonVariant::Danger)
+                        .show_cancel(true)
+                        .on_ok(move |_, _, cx| {
+                            let (toplevel, entries) = (toplevel.clone(), entries.clone());
+                            let _ = this.update(cx, |this, cx| {
+                                this.git_op(
+                                    move |top| {
+                                        if top != toplevel {
+                                            return Err("The prune list changed. Open Prune again to review it.".into());
+                                        }
+                                        git::prune_worktrees(top, &entries)
+                                    },
+                                    cx,
+                                );
+                            });
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
+    }
+
     fn checkout(&mut self, branch: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = self.snapshot() else {
             return;
@@ -645,8 +719,8 @@ impl RefsView {
         .into_any_element()
     }
 
-    /// A linked worktree: a click opens an agent tab in it; its menu also
-    /// removes it, or prunes it once its folder is gone.
+    /// A click opens an agent tab in the worktree. Only linked worktrees
+    /// offer removal or a prune preview.
     fn render_worktree(&self, w: &Worktree, cx: &mut Context<Self>) -> AnyElement {
         let title = match (&w.branch, &w.head) {
             (Some(branch), _) => branch.clone(),
@@ -663,7 +737,7 @@ impl RefsView {
             None
         };
         let (prefix, leaf) = ui::split_path(&w.path);
-        let (path, prunable, locked) = (w.path.clone(), w.prunable, w.locked);
+        let (path, main, prunable, locked) = (w.path.clone(), w.main, w.prunable, w.locked);
         let weak = cx.entity().downgrade();
         row(
             SharedString::from(format!("refs-worktree-{}", w.path.display())),
@@ -676,25 +750,31 @@ impl RefsView {
                     .min_w_0()
                     .gap_1()
                     .child(detail(format!("{prefix}{leaf}")))
+                    .when(main, |d| {
+                        d.child(ui::chip(t("main"), ui::muted()).flex_none())
+                    })
+                    .when(w.current, |d| {
+                        d.child(ui::chip(t("current"), ui::accent()).flex_none())
+                    })
                     .children(flag)
                     .into_any_element(),
             ),
         )
-        .when(!prunable, |d| {
+        .when(main || !prunable, |d| {
             let path = path.clone();
             d.cursor_pointer().on_click(
                 cx.listener(move |_, _, _, cx| cx.emit(RefsEvent::OpenAgent(path.clone()))),
             )
         })
         .context_menu(move |menu, _, _| {
-            if prunable {
+            if prunable && !main {
                 let weak = weak.clone();
                 return menu.item(
                     PopupMenuItem::new(t("Prune"))
                         .icon(Icon::new(IconName::Trash))
-                        .on_click(move |_, _, cx| {
-                            let _ =
-                                weak.update(cx, |this, cx| this.git_op(git::prune_worktrees, cx));
+                        .on_click(move |_, window, cx| {
+                            let _ = weak
+                                .update(cx, |this, cx| this.confirm_prune_worktrees(window, cx));
                         }),
                 );
             }
@@ -704,6 +784,14 @@ impl RefsView {
                     let _ = weak.update(cx, |_, cx| cx.emit(RefsEvent::OpenAgent(path.clone())));
                 }
             };
+            let menu = menu.item(
+                PopupMenuItem::new(t("Open in agent tab"))
+                    .icon(Icon::new(IconName::Bot))
+                    .on_click(open),
+            );
+            if main {
+                return menu;
+            }
             let remove = {
                 let (weak, path, title) = (weak.clone(), path.clone(), title.clone());
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -713,13 +801,7 @@ impl RefsView {
                     });
                 }
             };
-            menu.item(
-                PopupMenuItem::new(t("Open in agent tab"))
-                    .icon(Icon::new(IconName::Bot))
-                    .on_click(open),
-            )
-            .separator()
-            .item(
+            menu.separator().item(
                 PopupMenuItem::new(t("Remove worktree…"))
                     .icon(Icon::new(IconName::Trash))
                     .disabled(locked)
@@ -803,12 +885,9 @@ impl RefsView {
         let menu_name = branch.name.clone();
         let current = branch.current;
         // git keeps a branch in one worktree at a time.
-        let elsewhere = self.snapshot().is_some_and(|repo| {
-            repo.refs
-                .worktrees
-                .iter()
-                .any(|w| w.branch.as_deref() == Some(branch.name.as_str()))
-        });
+        let occupied = self
+            .snapshot()
+            .is_some_and(|repo| repo.refs.branch_has_worktree(&branch.name));
         let weak = cx.entity().downgrade();
         row(
             SharedString::from(format!("refs-branch-{}", branch.name)),
@@ -849,7 +928,7 @@ impl RefsView {
             .item(
                 PopupMenuItem::new(t("New worktree"))
                     .icon(Icon::new(IconName::FolderPlus))
-                    .disabled(current || elsewhere)
+                    .disabled(current || occupied)
                     .on_click(worktree),
             )
         })
