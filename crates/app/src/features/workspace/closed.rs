@@ -333,6 +333,7 @@ mod tests {
                     spaces: vec![source, target],
                     current: 0,
                     panes: HashMap::new(),
+                    agent_worktrees: HashMap::new(),
                     next_id: 3,
                     overlay: None,
                     web_shown: Default::default(),

@@ -132,6 +132,10 @@ pub enum FileTreeEvent {
     InsertPath(String),
     /// Open an agent tab in this folder (a worktree).
     OpenAgent(PathBuf),
+    FocusAgent {
+        target: (usize, PathBuf),
+        fallback: Option<PathBuf>,
+    },
     /// Show the Git pane of this repository.
     OpenHistory(PathBuf),
     /// The header's folder name: the owner should let the user pick another
@@ -220,6 +224,13 @@ pub struct FileTreeView {
 
 impl EventEmitter<FileTreeEvent> for FileTreeView {}
 
+impl FileTreeView {
+    pub(crate) fn set_agent_tabs(&self, tabs: Vec<(usize, Vec<PathBuf>)>, cx: &mut Context<Self>) {
+        self.refs
+            .update(cx, |refs, cx| refs.set_agent_tabs(tabs, cx));
+    }
+}
+
 impl Focusable for FileTreeView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -273,6 +284,10 @@ impl FileTreeView {
             ),
             cx.subscribe(&refs, |_, _, event: &RefsEvent, cx| match event {
                 RefsEvent::OpenAgent(path) => cx.emit(FileTreeEvent::OpenAgent(path.clone())),
+                RefsEvent::FocusAgent { target, fallback } => cx.emit(FileTreeEvent::FocusAgent {
+                    target: target.clone(),
+                    fallback: fallback.clone(),
+                }),
                 RefsEvent::OpenHistory(path) => cx.emit(FileTreeEvent::OpenHistory(path.clone())),
                 RefsEvent::Changed => cx.notify(),
             }),

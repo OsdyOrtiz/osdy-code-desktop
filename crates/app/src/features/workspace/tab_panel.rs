@@ -1044,6 +1044,7 @@ mod tests {
                         spaces,
                         current,
                         panes: HashMap::new(),
+                        agent_worktrees: HashMap::new(),
                         next_id: 100,
                         overlay: None,
                         web_shown: Default::default(),
@@ -1211,6 +1212,18 @@ mod tests {
         open_agent(&mut cx, &sub);
         let worktree_sidebar = check(&mut cx, &linked);
         assert_ne!(worktree_sidebar, initial);
+        // Both strip and sidebar use the resolved label for the focused agent.
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.worktree_tab_branch(&ws.space().tabs[0]), None);
+            assert_eq!(
+                ws.worktree_tab_branch(ws.tab().unwrap()).as_deref(),
+                Some("linked")
+            );
+            let sidebar = ws.sidebar_tabs(ws.current);
+            assert_eq!(sidebar[0].branch, None);
+            assert_eq!(sidebar[1].branch.as_deref(), Some("linked"));
+        });
         open_agent(&mut cx, &linked);
         assert_eq!(
             check(&mut cx, &linked),
@@ -1250,6 +1263,28 @@ mod tests {
         check(&mut cx, &main);
         drop(workspace);
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn worktree_focus_reuses_an_agent_tab_or_leaves_opening_to_the_caller(cx: &mut TestAppContext) {
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            let cwd = std::env::temp_dir();
+            let pane = ws.new_agent_pane(cwd.clone(), None, None, false, window, cx);
+            ws.panes[&pane]
+                .session
+                .as_ref()
+                .unwrap()
+                .update(cx, |agent, _| agent.suppress_backend_start());
+            ws.push_pane_tab(pane, window, cx);
+            let tab = ws.tab().unwrap().id;
+            ws.open_tab(PaneKind::Terminal, cwd.clone(), None, None, window, cx);
+            assert!(ws.focus_worktree_agent(&(tab, cwd.clone()), window, cx));
+            assert_eq!(ws.focused_pane(), Some(pane));
+            assert_eq!(ws.space().tabs.len(), 2);
+            assert!(!ws.focus_worktree_agent(&(usize::MAX, cwd), window, cx));
+            assert_eq!(ws.focused_pane(), Some(pane));
+            assert_eq!(ws.space().tabs.len(), 2);
+        });
     }
 
     #[gpui::test]

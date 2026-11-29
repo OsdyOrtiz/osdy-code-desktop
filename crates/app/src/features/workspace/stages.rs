@@ -1054,6 +1054,7 @@ pub(super) mod tests {
                     spaces: vec![Space::new("Pages".into(), root)],
                     current: 0,
                     panes: HashMap::new(),
+                    agent_worktrees: HashMap::new(),
                     next_id: 1,
                     overlay: None,
                     web_shown: Default::default(),

@@ -261,7 +261,7 @@ workspaces/         # mod.rs: saved model; store.rs (workspaces.json), tests.rs
 
 Tabs are `Tab { id, pinned, state }`: `TabState::Unbuilt(SavedTab)` until first shown (`ensure_tab_built`, called by `activate`, the one path that makes a tab the shown one), then `TabState::Built { tree, focused }`. Opening a workspace builds only its active tab; every workspace's tabs exist as unbuilt tabs from launch, so the sidebar, counts, search and menus see one model, and `persistence.rs` `saved_tab` writes an unbuilt tab back unchanged.
 
-The right Files / Changes / Branches sidebar is mounted by `app/integration.rs`. It follows the focused agent pane’s Git worktree, falling back to the exact workspace folder when that is the agent’s cwd or there is no worktree to follow. Within a workspace, a focus change only replaces the sidebar view when the resolved root changes. Switching workspaces still remounts the sidebar; explicitly changing the workspace folder still shows that folder.
+The right Files / Changes / Branches sidebar is mounted by `app/integration.rs`. It follows the focused agent pane’s Git worktree, falling back to the exact workspace folder when that is the agent’s cwd or there is no worktree to follow. Within a workspace, a focus change only replaces the sidebar view when the resolved root changes. Switching workspaces still remounts the sidebar; explicitly changing the workspace folder still shows that folder. The worktree list matches each workspace’s agent tabs to the deepest containing worktree using normalized paths. Clicking a row reuses an existing agent tab through the workspace’s focus APIs. The two tab layouts share the linked-worktree label, resolved off-thread and cached per agent cwd.
 
 ## Data flow
 

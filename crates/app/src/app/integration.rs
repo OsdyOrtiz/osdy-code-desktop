@@ -161,10 +161,17 @@ pub fn attach_sidebar(
         root: PathBuf,
         window: &mut Window,
         cx: &mut App,
-    ) -> Subscription {
+    ) -> (Subscription, Subscription) {
         let tree = cx.new(|cx| FileTreeView::new(root, window, cx));
         let shown = workspace.read(cx).files_sidebar_visible();
-        tree.update(cx, |tree, cx| tree.set_visible(shown, cx));
+        let tabs = workspace.read(cx).worktree_agent_tabs();
+        let agent_tabs = tree.update(cx, |tree, cx| {
+            tree.set_visible(shown, cx);
+            tree.set_agent_tabs(tabs, cx);
+            cx.observe(workspace, |tree, workspace, cx| {
+                tree.set_agent_tabs(workspace.read(cx).worktree_agent_tabs(), cx);
+            })
+        });
         let target = workspace.downgrade();
         window
             .subscribe(&tree, cx, move |_, event: &FileTreeEvent, window, cx| {
@@ -179,6 +186,13 @@ pub fn attach_sidebar(
                     FileTreeEvent::OpenDiff(path) => workspace.open_diff(path.clone(), window, cx),
                     FileTreeEvent::OpenAgent(folder) => {
                         workspace.open_agent_tab(folder.clone(), window, cx)
+                    }
+                    FileTreeEvent::FocusAgent { target, fallback } => {
+                        if !workspace.focus_worktree_agent(target, window, cx)
+                            && let Some(folder) = fallback
+                        {
+                            workspace.open_agent_tab(folder.clone(), window, cx);
+                        }
                     }
                     FileTreeEvent::OpenHistory(repo) => {
                         workspace.open_history(repo.clone(), window, cx)
@@ -206,12 +220,12 @@ pub fn attach_sidebar(
             }
         });
         workspace.update(cx, |workspace, cx| workspace.set_sidebar(tree.into(), cx));
-        toggled
+        (toggled, agent_tabs)
     }
 
     struct Mounted {
         root: PathBuf,
-        _visibility: Subscription,
+        _subscriptions: (Subscription, Subscription),
     }
 
     impl Mounted {
@@ -224,7 +238,7 @@ pub fn attach_sidebar(
             cx: &mut App,
         ) {
             if force || self.root != root {
-                self._visibility = mount(owner, root.clone(), window, cx);
+                self._subscriptions = mount(owner, root.clone(), window, cx);
                 self.root = root;
             }
         }
@@ -232,7 +246,7 @@ pub fn attach_sidebar(
 
     let root = workspace.read(cx).root().to_path_buf();
     let mounted = Rc::new(RefCell::new(Mounted {
-        _visibility: mount(workspace, root.clone(), window, cx),
+        _subscriptions: mount(workspace, root.clone(), window, cx),
         root,
     }));
     let mut agent = None;

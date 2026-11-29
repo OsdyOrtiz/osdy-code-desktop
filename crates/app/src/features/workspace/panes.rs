@@ -58,6 +58,39 @@ impl Workspace {
         self.schedule_save(cx);
     }
 
+    pub fn focus_worktree_agent(
+        &mut self,
+        (id, cwd): &(usize, PathBuf),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.space().tabs.iter().position(|tab| tab.id == *id) else {
+            return false;
+        };
+        let tab = &self.space().tabs[index];
+        if let Some(saved) = tab.state.unbuilt() {
+            let Some(leaf) = saved.layout.leaves().iter().position(|pane| {
+                pane.kind == PaneKind::Agent && self.normalized_agent_cwd(&pane.cwd) == cwd
+            }) else {
+                return false;
+            };
+            if let TabState::Unbuilt(saved) = &mut self.space_mut().tabs[index].state {
+                saved.focused = leaf;
+            }
+            self.activate(index, window, cx);
+            return true;
+        }
+        let Some(pane) = tab.leaves().into_iter().find(|id| {
+            self.panes.get(id).is_some_and(|pane| {
+                pane.session.is_some() && self.normalized_agent_cwd(&pane.cwd) == cwd
+            })
+        }) else {
+            return false;
+        };
+        self.reveal_pane(pane, window, cx);
+        true
+    }
+
     /// Opens an already built pane as a new tab.
     pub(super) fn push_pane_tab(
         &mut self,
@@ -123,6 +156,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PaneId {
+        self.resolve_agent_worktree(&cwd, cx);
         let session = cx.new(|cx| SessionView::new(cwd.clone(), prompt, window, cx, start_now));
         if let Some(path) = resume.clone() {
             session.update(cx, |s, cx| s.resume_when_ready(path, cx));
@@ -178,19 +212,31 @@ impl Workspace {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
             SessionEvent::ChromeChanged => {
-                let (file, conversation) = {
+                let (file, conversation, cwd) = {
                     let session = session.read(cx);
-                    (session.session_file(), session.conversation())
+                    (
+                        session.session_file(),
+                        session.conversation(),
+                        session.cwd(),
+                    )
                 };
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
                 };
                 // A new conversation in the pane sets apart the notices of
                 // the last one.
-                let changed = pane.sync_chrome(cx) || pane.conversation != conversation;
+                let cwd_changed = pane.cwd != *cwd;
+                let changed =
+                    pane.sync_chrome(cx) || pane.conversation != conversation || cwd_changed;
                 pane.conversation = conversation;
-                if pane.session_file != file {
-                    pane.session_file = file;
+                let file_changed = pane.session_file != file;
+                pane.session_file = file;
+                if cwd_changed {
+                    let cwd = cwd.clone();
+                    pane.cwd = cwd.clone();
+                    self.resolve_agent_worktree(&cwd, cx);
+                }
+                if file_changed || cwd_changed {
                     self.schedule_save(cx);
                 }
                 // An agent that just started may have the docs skill.

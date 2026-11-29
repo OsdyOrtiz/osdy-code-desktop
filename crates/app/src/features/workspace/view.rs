@@ -187,6 +187,7 @@ impl Workspace {
                     (None, Some(saved)) => sidebars::saved_title(saved),
                     _ => SharedString::default(),
                 };
+                let branch = self.worktree_tab_branch(tab);
                 let icon_color = if active { ui::petal() } else { ui::faint() };
                 let is_tab_selected = self.is_tab_selected(self.current, tab.id);
                 let drag = TabDrag {
@@ -306,6 +307,10 @@ impl Workspace {
                                     .whitespace_nowrap()
                                     .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                                     .when(!self.popups_open(), |d| {
+                                        let title = branch.as_ref().map_or_else(
+                                            || title.clone(),
+                                            |branch| format!("{title} · {branch}").into(),
+                                        );
                                         let tip: SharedString = match background
                                             .describe_in(crate::shared::i18n::language())
                                         {
@@ -323,6 +328,7 @@ impl Workspace {
                             }
                         },
                     )
+                    .children(branch.map(Self::worktree_branch_label))
                     .when(count > 1, |d| {
                         d.child(
                             div()
@@ -1019,6 +1025,7 @@ mod tests {
                         ],
                         current: 0,
                         panes: HashMap::new(),
+                        agent_worktrees: HashMap::new(),
                         next_id: 0,
                         overlay: None,
                         web_shown: Default::default(),

@@ -190,6 +190,7 @@ impl Workspace {
                 if tab.shown { ui::fg() } else { ui::muted() },
                 cx,
             ))
+            .children(tab.branch.clone().map(Self::worktree_branch_label))
             .when(tab.pinned, |d| {
                 d.child(Icon::new(IconName::Pin).xsmall().text_color(ui::faint()))
             })

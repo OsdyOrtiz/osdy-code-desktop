@@ -13,6 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -31,6 +32,10 @@ pub enum RefsEvent {
     Changed,
     /// Open an agent tab in this worktree's folder.
     OpenAgent(PathBuf),
+    FocusAgent {
+        target: (usize, PathBuf),
+        fallback: Option<PathBuf>,
+    },
     /// Show this repository's Git pane.
     OpenHistory(PathBuf),
 }
@@ -92,6 +97,7 @@ pub struct RefsView {
     root: PathBuf,
     /// `None` until the first read, `Some(None)` outside a git work tree.
     repo: Option<Option<Repo>>,
+    agent_tabs: Vec<(usize, Vec<PathBuf>)>,
     filter: Entity<InputState>,
     filter_language: gentle_core::i18n::Language,
     collapsed: HashSet<Section>,
@@ -121,6 +127,7 @@ impl RefsView {
         let mut this = Self {
             root,
             repo: None,
+            agent_tabs: Vec::new(),
             filter,
             filter_language: language(),
             collapsed: HashSet::new(),
@@ -159,6 +166,17 @@ impl RefsView {
         self.visible = visible;
         if shown {
             self.refresh(cx);
+        }
+    }
+
+    pub(super) fn set_agent_tabs(
+        &mut self,
+        tabs: Vec<(usize, Vec<PathBuf>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_tabs != tabs {
+            self.agent_tabs = tabs;
+            cx.notify();
         }
     }
 
@@ -719,9 +737,33 @@ impl RefsView {
         .into_any_element()
     }
 
-    /// A click opens an agent tab in the worktree. Only linked worktrees
+    /// A click reuses an agent tab where possible. Only linked worktrees
     /// offer removal or a prune preview.
     fn render_worktree(&self, w: &Worktree, cx: &mut Context<Self>) -> AnyElement {
+        use gentle_core::git::refs::worktree_index;
+
+        let trees = &self.snapshot().unwrap().refs.worktrees;
+        let roots = || {
+            trees
+                .iter()
+                .map(|tree| tree.canonical_path.as_deref().unwrap_or(&tree.path))
+        };
+        let mut agents = self.agent_tabs.iter().filter_map(|(id, paths)| {
+            paths
+                .iter()
+                .find(|cwd| {
+                    worktree_index(cwd, roots()).is_some_and(|index| trees[index].path == w.path)
+                })
+                .map(|cwd| (*id, cwd.clone()))
+        });
+        let target = agents.next();
+        let count = usize::from(target.is_some()) + agents.count();
+        let agents = t(if count == 1 {
+            "{count} agent tab"
+        } else {
+            "{count} agent tabs"
+        })
+        .replace("{count}", &count.to_string());
         let title = match (&w.branch, &w.head) {
             (Some(branch), _) => branch.clone(),
             (None, Some(head)) => {
@@ -738,6 +780,20 @@ impl RefsView {
         };
         let (prefix, leaf) = ui::split_path(&w.path);
         let (path, main, prunable, locked) = (w.path.clone(), w.main, w.prunable, w.locked);
+        let mut tip = format!("{title} · {} · {agents}", w.path.display());
+        if let Some(state) = &w.status {
+            let changes = t(if state.changed == 1 {
+                "{count} file changed"
+            } else {
+                "{count} files changed"
+            })
+            .replace("{count}", &state.changed.to_string());
+            tip.push_str(&format!(" · {changes}"));
+            if let Some((ahead, behind)) = state.upstream {
+                tip.push_str(&format!(" · ↑{ahead} ↓{behind}"));
+            }
+        }
+        let tip: SharedString = tip.into();
         let weak = cx.entity().downgrade();
         row(
             SharedString::from(format!("refs-worktree-{}", w.path.display())),
@@ -748,6 +804,7 @@ impl RefsView {
             Some(
                 h_flex()
                     .min_w_0()
+                    .max_w(relative(0.76))
                     .gap_1()
                     .child(detail(format!("{prefix}{leaf}")))
                     .when(main, |d| {
@@ -757,14 +814,37 @@ impl RefsView {
                         d.child(ui::chip(t("current"), ui::accent()).flex_none())
                     })
                     .children(flag)
+                    .children(w.status.as_ref().map(|state| {
+                        ui::chip(format!("±{}", state.changed), ui::muted()).flex_none()
+                    }))
+                    .children(
+                        w.status
+                            .as_ref()
+                            .and_then(|state| state.upstream)
+                            .map(|(ahead, behind)| ahead_behind(ahead, behind)),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .child(Icon::new(IconName::Bot).xsmall().text_color(ui::muted()))
+                            .child(detail(count.to_string())),
+                    )
                     .into_any_element(),
             ),
         )
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .when(main || !prunable, |d| {
-            let path = path.clone();
-            d.cursor_pointer().on_click(
-                cx.listener(move |_, _, _, cx| cx.emit(RefsEvent::OpenAgent(path.clone()))),
-            )
+            let (path, target) = (path.clone(), target.clone());
+            d.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(match target.clone() {
+                    Some(target) => RefsEvent::FocusAgent {
+                        target,
+                        fallback: Some(path.clone()),
+                    },
+                    None => RefsEvent::OpenAgent(path.clone()),
+                });
+            }))
         })
         .context_menu(move |menu, _, _| {
             if prunable && !main {
@@ -784,9 +864,26 @@ impl RefsView {
                     let _ = weak.update(cx, |_, cx| cx.emit(RefsEvent::OpenAgent(path.clone())));
                 }
             };
+            let menu = if let Some(target) = target.clone() {
+                let weak = weak.clone();
+                menu.item(
+                    PopupMenuItem::new(t("Go to tab"))
+                        .icon(Icon::new(IconName::Bot))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |_, cx| {
+                                cx.emit(RefsEvent::FocusAgent {
+                                    target: target.clone(),
+                                    fallback: None,
+                                })
+                            });
+                        }),
+                )
+            } else {
+                menu
+            };
             let menu = menu.item(
-                PopupMenuItem::new(t("Open in agent tab"))
-                    .icon(Icon::new(IconName::Bot))
+                PopupMenuItem::new(t("Open another agent"))
+                    .icon(Icon::new(IconName::Plus))
                     .on_click(open),
             );
             if main {

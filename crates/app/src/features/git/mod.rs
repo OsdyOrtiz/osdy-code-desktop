@@ -31,8 +31,8 @@ pub use gentle_core::git::status::{
 };
 pub use log::{History, Scope, earlier, history};
 pub use refs::{
-    StashAction, add_worktree, checkout_remote, preview_prune_worktrees, prune_worktrees,
-    refs_snapshot, remove_worktree, stash,
+    StashAction, add_worktree, checkout_remote, linked_worktree_label, preview_prune_worktrees,
+    prune_worktrees, refs_snapshot, remove_worktree, stash,
 };
 pub use snapshot::snapshot;
 
@@ -155,6 +155,89 @@ mod tests {
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
             .unwrap();
         Some(dir)
+    }
+
+    fn with_linked_repo(test: impl FnOnce(&Path, &Path)) {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-worktree-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let main = scratch.0.join("main");
+        let linked = scratch.0.join("linked");
+        std::fs::create_dir_all(&main).unwrap();
+        let sh = |args: &[&str]| run(&main, args).unwrap();
+        sh(&["init", "-q", "-b", "main"]);
+        sh(&["config", "user.email", "t@example.com"]);
+        sh(&["config", "user.name", "T"]);
+        sh(&["config", "commit.gpgsign", "false"]);
+        sh(&["commit", "-qm", "base", "--allow-empty"]);
+        sh(&["worktree", "add", "-qb", "topic", "../linked"]);
+        test(&main, &linked);
+    }
+
+    #[test]
+    fn worktree_rows_report_own_status_and_skip_missing_folders() {
+        use gentle_core::git::refs::WorktreeStatus;
+
+        with_linked_repo(|main, linked| {
+            run(linked, &["branch", "--set-upstream-to=main"]).unwrap();
+            run(linked, &["commit", "-qm", "ahead", "--allow-empty"]).unwrap();
+            run(main, &["commit", "-qm", "behind", "--allow-empty"]).unwrap();
+            let loose = linked.join("loose");
+            std::fs::create_dir(&loose).unwrap();
+            std::fs::write(loose.join("a"), "a").unwrap();
+            std::fs::write(loose.join("b"), "b").unwrap();
+            run(main, &["worktree", "add", "-qb", "stale", "../stale"]).unwrap();
+            std::fs::remove_dir_all(main.with_file_name("stale")).unwrap();
+
+            let rows = refs_snapshot(main).unwrap().worktrees;
+            let state = |branch: &str| {
+                &rows
+                    .iter()
+                    .find(|w| w.branch.as_deref() == Some(branch))
+                    .unwrap()
+                    .status
+            };
+            assert_eq!(
+                *state("main"),
+                Some(WorktreeStatus {
+                    changed: 0,
+                    upstream: None
+                })
+            );
+            assert_eq!(
+                *state("topic"),
+                Some(WorktreeStatus {
+                    changed: 2,
+                    upstream: Some((1, 1))
+                })
+            );
+            assert_eq!(*state("stale"), None);
+        });
+    }
+
+    #[test]
+    fn worktree_tab_label_is_only_for_linked_worktrees() {
+        with_linked_repo(|main, linked| {
+            let sub = linked.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            assert_eq!(linked_worktree_label(main), None);
+            assert_eq!(linked_worktree_label(main.parent().unwrap()), None);
+            assert_eq!(linked_worktree_label(&sub).as_deref(), Some("topic"));
+            run(linked, &["switch", "--detach", "-q"]).unwrap();
+            let head = git(linked, &["rev-parse", "HEAD"]).unwrap();
+            assert_eq!(linked_worktree_label(&sub).as_deref(), Some(&head[..7]));
+        });
     }
 
     /// The real git commands against a throwaway repository.

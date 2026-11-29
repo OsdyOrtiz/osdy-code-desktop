@@ -101,6 +101,7 @@ pub enum SessionEvent {
 /// only when it differs.
 #[derive(PartialEq)]
 struct Chrome {
+    cwd: PathBuf,
     title: String,
     running: bool,
     needs_you: bool,
@@ -652,6 +653,7 @@ impl SessionView {
     /// Tell the window when something it shows changed.
     fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let chrome = Chrome {
+            cwd: self.cwd.clone(),
             title: self.title(),
             running: self.is_running(),
             needs_you: self.needs_you(),

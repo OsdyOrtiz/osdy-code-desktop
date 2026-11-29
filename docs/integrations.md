@@ -752,7 +752,7 @@ The snapshot guarantees no key, mode, bpm or spectrum, so those displays degrade
 
 ### Git (`features/git/`)
 
-The right sidebar resolves the focused agent’s worktree off the UI thread with `features::git::toplevel` (`git rev-parse --show-toplevel`, converted back to a host path for WSL). All three tabs use that root, including the **current** marker in Branches → Worktrees. The command palette still lists and switches branches in the workspace folder.
+The right sidebar resolves the focused agent’s worktree off the UI thread with `features::git::toplevel` (`git rev-parse --show-toplevel`, converted back to a host path for WSL). All three tabs use that root, including the **current** marker in Branches → Worktrees. The background refs snapshot also reads `status --porcelain=v2 --branch` in each available worktree for the file count and upstream divergence. Agent tab labels use Git’s worktree list to distinguish linked worktrees from the main one. The command palette still lists and switches branches in the workspace folder.
 
 `git(cwd, args)` for reads (stderr discarded) and `run(cwd, args)` for side effects, with `GIT_TERMINAL_PROMPT=0` because there is no terminal for credentials. The parsers are in `gentle_core::git`. The session refreshes the snapshot when the turn ends and, at most every 1.5 s, when tools touch files (`refresh_git_soon`).
 

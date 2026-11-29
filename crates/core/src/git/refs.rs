@@ -124,6 +124,24 @@ pub struct Worktree {
     pub bare: bool,
     pub locked: bool,
     pub prunable: bool,
+    pub status: Option<WorktreeStatus>,
+    pub canonical_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeStatus {
+    pub changed: usize,
+    pub upstream: Option<(u32, u32)>,
+}
+
+/// Index of the worktree that owns an already-normalized agent cwd.
+pub fn worktree_index<'a>(cwd: &Path, roots: impl IntoIterator<Item = &'a Path>) -> Option<usize> {
+    roots
+        .into_iter()
+        .enumerate()
+        .filter(|(_, root)| cwd.starts_with(root))
+        .max_by_key(|(_, root)| root.components().count())
+        .map(|(index, _)| index)
 }
 
 /// Parse `git worktree list --porcelain`: blank-line separated blocks of
@@ -354,6 +372,20 @@ mod tests {
             (stashes[2].branch.clone(), stashes[2].message.as_str()),
             (None, "autostash")
         );
+    }
+
+    #[test]
+    fn agents_match_the_deepest_worktree_by_path_components() {
+        let roots = ["/repo", "/repo/nested", "/repo.worktrees/topic"].map(Path::new);
+        let agents = [
+            "/repo/src",
+            "/repo/nested/src",
+            "/repo/nested-other",
+            "/repo.worktrees/topic/src",
+            "/repo.worktrees/topic-other",
+        ];
+        let owners = agents.map(|cwd| worktree_index(Path::new(cwd), roots));
+        assert_eq!(owners, [Some(0), Some(1), Some(0), Some(2), None]);
     }
 
     #[test]

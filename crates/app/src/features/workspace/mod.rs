@@ -428,6 +428,8 @@ pub struct Workspace {
     spaces: Vec<Space>,
     current: usize,
     panes: HashMap<PaneId, Pane>,
+    /// Per-cwd path and tab label; `None` while the background lookup runs.
+    agent_worktrees: HashMap<PathBuf, Option<(PathBuf, Option<String>)>>,
     next_id: usize,
     overlay: Option<(Overlay, Subscription)>,
     /// Agent panes last told their web views may show (see
@@ -602,6 +604,7 @@ impl Workspace {
             current: saved.current.min(spaces.len().saturating_sub(1)),
             spaces,
             panes: HashMap::new(),
+            agent_worktrees: HashMap::new(),
             next_id: 0,
             overlay: None,
             web_shown: Default::default(),
@@ -659,10 +662,17 @@ impl Workspace {
         for (index, (tabs, active)) in restored.into_iter().enumerate() {
             let tabs: Vec<Tab> = tabs
                 .into_iter()
-                .map(|saved| Tab {
-                    id: this.alloc_id(),
-                    pinned: saved.pinned,
-                    state: TabState::Unbuilt(saved),
+                .map(|saved| {
+                    for pane in saved.layout.leaves() {
+                        if pane.kind == PaneKind::Agent {
+                            this.resolve_agent_worktree(&pane.cwd, cx);
+                        }
+                    }
+                    Tab {
+                        id: this.alloc_id(),
+                        pinned: saved.pinned,
+                        state: TabState::Unbuilt(saved),
+                    }
                 })
                 .collect();
             let space = &mut this.spaces[index];

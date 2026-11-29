@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use gentle_core::git::refs::{
-    HeadInfo, REF_FORMAT, RefKind, RefsSnapshot, mark_current_worktree, parse_left_right,
-    parse_refs, parse_stashes, parse_submodules, parse_worktree_prune, parse_worktrees,
-    worktree_path,
+    HeadInfo, REF_FORMAT, RefKind, RefsSnapshot, Worktree, WorktreeStatus, mark_current_worktree,
+    parse_left_right, parse_refs, parse_stashes, parse_submodules, parse_worktree_prune,
+    parse_worktrees, worktree_path,
 };
 use gentle_core::git::status::parse_status_v2;
 
@@ -99,13 +99,14 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
     let stashes = git(toplevel, &["stash", "list", "--format=%gd%x00%gs"])
         .map(|raw| parse_stashes(&raw))
         .unwrap_or_default();
-    let mut worktrees = git(toplevel, &["worktree", "list", "--porcelain"])
-        .map(|raw| parse_worktrees(&raw))
-        .unwrap_or_default();
-    for tree in &mut worktrees {
-        tree.path = backend::host_path(toplevel, &tree.path.to_string_lossy());
-    }
+    let mut worktrees = list_worktrees(toplevel);
     mark_current_worktree(&mut worktrees, toplevel);
+    for tree in &mut worktrees {
+        tree.canonical_path = tree.path.canonicalize().ok();
+        if !tree.prunable && !tree.bare {
+            tree.status = worktree_status(&tree.path, &branches);
+        }
+    }
     let submodules = if toplevel.join(".gitmodules").exists() {
         git(toplevel, &["submodule", "status"])
             .map(|raw| parse_submodules(&raw))
@@ -122,6 +123,53 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
         worktrees,
         submodules,
     })
+}
+
+fn list_worktrees(cwd: &Path) -> Vec<Worktree> {
+    let mut trees = git(cwd, &["worktree", "list", "--porcelain"])
+        .map(|raw| parse_worktrees(&raw))
+        .unwrap_or_default();
+    for tree in &mut trees {
+        tree.path = backend::host_path(cwd, &tree.path.to_string_lossy());
+    }
+    trees
+}
+
+fn worktree_status(
+    path: &Path,
+    branches: &[gentle_core::git::refs::RefEntry],
+) -> Option<WorktreeStatus> {
+    let raw = git(
+        path,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?;
+    let status = parse_status_v2(&raw);
+    let upstream = status.branch.upstream.as_ref().and_then(|_| {
+        let branch = status.branch.head.as_ref()?;
+        let entry = branches.iter().find(|entry| &entry.name == branch)?;
+        (!entry.gone).then_some((status.branch.ahead, status.branch.behind))
+    });
+    Some(WorktreeStatus {
+        changed: status.entries.len(),
+        upstream,
+    })
+}
+
+/// Branch (or short detached HEAD) of a linked worktree, never the main one.
+pub fn linked_worktree_label(cwd: &Path) -> Option<String> {
+    let top = super::toplevel(cwd)?;
+    let mut trees = list_worktrees(&top);
+    mark_current_worktree(&mut trees, &top);
+    let tree = trees.into_iter().find(|tree| tree.current && !tree.main)?;
+    tree.branch
+        .or_else(|| tree.head.map(|head| head.chars().take(7).collect()))
 }
 
 /// Check out a remote branch as a new local branch tracking it.

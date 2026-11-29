@@ -24,6 +24,7 @@ pub(super) struct TabEntry {
     /// The focused pane of a built tab; `None` while it is unbuilt.
     pub pane: Option<PaneId>,
     pub title: SharedString,
+    pub branch: Option<SharedString>,
     pub kind: PaneKind,
     /// Active, in the shown workspace: the tab on screen.
     pub shown: bool,
@@ -64,6 +65,9 @@ impl TabEntry {
 
     pub fn tooltip(&self) -> SharedString {
         let mut tip = self.title.to_string();
+        if let Some(branch) = &self.branch {
+            tip.push_str(&format!(" · {branch}"));
+        }
         if self.panes > 1 {
             tip.push_str(" · ");
             tip.push_str(&t("{count} panes").replace("{count}", &self.panes.to_string()));
@@ -185,6 +189,7 @@ impl Workspace {
                             id: tab.id,
                             pane: None,
                             title: focused.map(saved_title).unwrap_or_default(),
+                            branch: self.worktree_tab_branch(tab),
                             kind: focused.map_or(PaneKind::Agent, |p| p.kind),
                             shown,
                             pinned: tab.pinned,
@@ -202,6 +207,7 @@ impl Workspace {
                             id: tab.id,
                             pane: Some(*focused),
                             title: self.pane_title(*focused),
+                            branch: self.worktree_tab_branch(tab),
                             kind: self
                                 .panes
                                 .get(focused)

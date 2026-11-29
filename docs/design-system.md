@@ -316,7 +316,7 @@ Icon color: `muted` in screen headers and neutral cards, `faint` inside fields a
 
 ### Files sidebar
 
-Files, Changes and Branches follow the focused agent’s worktree automatically. Branches → Worktrees marks the current worktree inside the sidebar; there is no worktree indicator in the title bar. When the sidebar root stays the same, so do its scroll position and expanded folders.
+Files, Changes and Branches follow the focused agent’s worktree automatically. Branches → Worktrees marks the current worktree inside the sidebar and uses compact file, upstream, and agent counts. In both tab layouts, an agent’s tab title adds its branch (or short detached HEAD) only in a linked worktree. There is no separate worktree indicator in the title bar. When the sidebar root stays the same, so do its scroll position and expanded folders.
 
 ### Overlay screen
 
