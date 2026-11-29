@@ -185,6 +185,7 @@ impl Render for Workspace {
             && let Some(tab) = self.tab_mut()
         {
             tab.state.set_focused(inside);
+            cx.emit(WorkspaceEvent::ActivePaneChanged);
         }
         let has_files_sidebar = self.sidebar.is_some();
         let vertical_tabs = self.tab_layout == TabLayout::Vertical;

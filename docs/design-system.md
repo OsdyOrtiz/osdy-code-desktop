@@ -314,6 +314,10 @@ Icon color: `muted` in screen headers and neutral cards, `faint` inside fields a
 
 ## Patterns
 
+### Files sidebar
+
+Files, Changes and Branches follow the focused agent’s worktree automatically. Branches → Worktrees marks the current worktree inside the sidebar; there is no worktree indicator in the title bar. When the sidebar root stays the same, so do its scroll position and expanded folders.
+
 ### Overlay screen
 
 Open Sessions from the last button in the right sidebar, after Branches, from the command palette, or with ⌘⇧O (Ctrl+Shift+O). Open Memory only from the editor’s brain button.

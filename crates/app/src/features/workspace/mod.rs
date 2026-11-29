@@ -107,8 +107,12 @@ const COMPACT_SIDEBAR_WIDTH: f32 = 48.;
 
 /// What the window tells whoever embeds things in it (the sidebar's owner).
 pub enum WorkspaceEvent {
-    /// The shown workspace changed; its root folder.
-    RootChanged(PathBuf),
+    /// A different workspace is shown, even if it has the same root.
+    WorkspaceSwitched,
+    /// The shown workspace was explicitly pointed at another folder.
+    RootChanged,
+    /// The focused pane may have changed, including when a tab opens or closes.
+    ActivePaneChanged,
     /// Whether the right-side Files panel is shown.
     FilesVisibilityChanged(bool),
 }
@@ -764,6 +768,11 @@ impl Workspace {
     /// The shown workspace's root folder.
     pub fn root(&self) -> &Path {
         &self.space().root
+    }
+
+    /// Only the focused agent, without falling back to agents in other panes or tabs.
+    pub fn focused_agent(&self) -> Option<&Entity<SessionView>> {
+        self.panes.get(&self.focused_pane()?)?.session.as_ref()
     }
 
     /// Show `path` in the tab's preview pane, or a new split beside the largest pane.

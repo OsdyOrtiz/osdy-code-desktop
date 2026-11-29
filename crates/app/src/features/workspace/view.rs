@@ -703,6 +703,7 @@ impl Workspace {
                     && tab.state.contains(&id)
                 {
                     tab.state.set_focused(id);
+                    cx.emit(WorkspaceEvent::ActivePaneChanged);
                     cx.notify();
                 }
             }))

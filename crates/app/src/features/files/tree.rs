@@ -227,6 +227,19 @@ impl Focusable for FileTreeView {
 }
 
 impl FileTreeView {
+    #[cfg(test)]
+    pub(crate) fn init_for_test(cx: &mut App) {
+        cx.set_global(ShowIgnored {
+            value: false,
+            path: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = root
             .file_name()

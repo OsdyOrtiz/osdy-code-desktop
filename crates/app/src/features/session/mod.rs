@@ -496,6 +496,11 @@ impl SessionView {
         &self.cwd
     }
 
+    #[cfg(test)]
+    pub(crate) fn suppress_backend_start(&mut self) {
+        self.backend.started = true;
+    }
+
     /// Pairs this agent with a canvas; set before its backend starts.
     pub fn set_canvas(&mut self, path: PathBuf) {
         self.canvas = Some(path);

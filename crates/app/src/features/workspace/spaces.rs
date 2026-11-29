@@ -34,6 +34,9 @@ impl Workspace {
         self.finish_workspace_rename(true, window, cx);
         let changed = index != self.current;
         self.current = index;
+        if changed {
+            cx.emit(WorkspaceEvent::WorkspaceSwitched);
+        }
         if !self.space().tabs.is_empty() {
             let active = self.space().active;
             self.activate(active, window, cx);
@@ -44,9 +47,6 @@ impl Workspace {
             self.focus_active(window, cx);
         }
         self.space_mut().last_active = workspaces::now();
-        if changed {
-            cx.emit(WorkspaceEvent::RootChanged(self.space().root.clone()));
-        }
         self.schedule_save(cx);
         cx.notify();
     }
@@ -115,8 +115,8 @@ impl Workspace {
         if self.space().root == root || !root.is_dir() {
             return;
         }
-        self.space_mut().root = root.clone();
-        cx.emit(WorkspaceEvent::RootChanged(root));
+        self.space_mut().root = root;
+        cx.emit(WorkspaceEvent::RootChanged);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -214,6 +214,9 @@ impl Workspace {
         }
         if let Some(agent) = agent {
             agent.update(cx, |agent, cx| agent.change_cwd(root.clone(), window, cx));
+            if self.root() == root {
+                cx.emit(WorkspaceEvent::ActivePaneChanged);
+            }
         }
         self.set_root(root, cx);
     }

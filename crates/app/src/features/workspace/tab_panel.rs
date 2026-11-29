@@ -1009,14 +1009,12 @@ mod tests {
         space
     }
 
-    /// Runs `body` on a workspace with `spaces` shown at `current`, without
-    /// startup, saving or a real PTY (terminals are inert views).
-    fn with_workspace(
+    /// A workspace without startup, saving or a real PTY (terminals are inert views).
+    fn test_workspace(
         cx: &mut TestAppContext,
         spaces: Vec<Space>,
         current: usize,
-        body: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-    ) {
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>) {
         cx.update(gpui_kit::init);
         let built = Rc::new(RefCell::new(0usize));
         let counter = built.clone();
@@ -1039,10 +1037,10 @@ mod tests {
                 gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
             })
             .unwrap();
-        cx.update(|cx| {
+        let workspace = cx.update(|cx| {
             handle
                 .update(cx, |_, window, cx| {
-                    let workspace = cx.new(|cx| Workspace {
+                    cx.new(|cx| Workspace {
                         spaces,
                         current,
                         panes: HashMap::new(),
@@ -1085,11 +1083,173 @@ mod tests {
                         music: cx.new(|cx| Music::new(window, cx)),
                         devices: cx.new(DevicePanel::new),
                         focus: cx.focus_handle(),
-                    });
-                    workspace.update(cx, |workspace, cx| body(workspace, window, cx));
+                    })
+                })
+                .unwrap()
+        });
+        (handle, workspace)
+    }
+
+    fn with_workspace(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        current: usize,
+        body: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) {
+        let (handle, workspace) = test_workspace(cx, spaces, current);
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| body(ws, window, cx))
                 })
                 .unwrap();
         });
+    }
+
+    #[gpui::test]
+    fn files_sidebar_follows_active_worktree(cx: &mut TestAppContext) {
+        use crate::app::integration::attach_sidebar;
+        use crate::features::{files::FileTreeView, git};
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-sidebar-worktree-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let main = scratch.0.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        let run = |args: &[&str]| {
+            let output = pi_rpc::command("git")
+                .current_dir(&main)
+                .args(["-c", "core.hooksPath=.", "-c", "core.fsmonitor=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Initial",
+            "--allow-empty",
+        ]);
+        run(&["worktree", "add", "-qb", "linked", "../linked"]);
+        let main = git::toplevel(&main).unwrap();
+        let root = main.join("workspace");
+        let linked = main.with_file_name("linked");
+        let sub = linked.join("sub");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        let (handle, workspace) = test_workspace(
+            cx,
+            vec![
+                Space::new("A".into(), root.clone()),
+                Space::new("B".into(), root.clone()),
+            ],
+            0,
+        );
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        cx.update(|window, cx| {
+            FileTreeView::init_for_test(cx);
+            attach_sidebar(&workspace, window, cx);
+        });
+        let check = |cx: &mut gpui_kit::VisualTestContext, expected: &std::path::Path| {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let tree = workspace
+                    .read(cx)
+                    .sidebar
+                    .clone()
+                    .unwrap()
+                    .downcast::<FileTreeView>()
+                    .unwrap();
+                assert_eq!(tree.read(cx).root(), expected);
+                tree.entity_id()
+            })
+        };
+        let open_agent = |cx: &mut gpui_kit::VisualTestContext, cwd: &std::path::Path| {
+            workspace.update_in(cx, |ws, window, cx| {
+                // Use the production tab activation without launching a real agent.
+                let pane = ws.new_agent_pane(cwd.to_path_buf(), None, None, false, window, cx);
+                ws.panes[&pane]
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |agent, _| agent.suppress_backend_start());
+                ws.push_pane_tab(pane, window, cx);
+            });
+        };
+
+        let initial = check(&mut cx, &root);
+        open_agent(&mut cx, &root);
+        assert_eq!(
+            check(&mut cx, &root),
+            initial,
+            "the workspace folder stays exact"
+        );
+        open_agent(&mut cx, &sub);
+        let worktree_sidebar = check(&mut cx, &linked);
+        assert_ne!(worktree_sidebar, initial);
+        open_agent(&mut cx, &linked);
+        assert_eq!(
+            check(&mut cx, &linked),
+            worktree_sidebar,
+            "same worktree keeps the view"
+        );
+        workspace.update_in(&mut cx, |ws, window, cx| ws.activate(0, window, cx));
+        check(&mut cx, &root);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.activate(2, window, cx));
+        check(&mut cx, &linked);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.close_tab_now(2, window, cx));
+        check(&mut cx, &linked);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.close_tab_now(1, window, cx));
+        check(&mut cx, &root);
+
+        open_agent(&mut cx, &linked);
+        workspace.update_in(&mut cx, |ws, window, cx| {
+            ws.open_tab(PaneKind::Terminal, linked.clone(), None, None, window, cx);
+        });
+        let non_agent = check(&mut cx, &root);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.switch_workspace(1, window, cx));
+        assert_ne!(
+            check(&mut cx, &root),
+            non_agent,
+            "changing workspaces still remounts"
+        );
+        open_agent(&mut cx, &linked);
+        check(&mut cx, &linked);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.close_tab_now(0, window, cx));
+        check(&mut cx, &root);
+
+        workspace.update_in(&mut cx, |ws, window, cx| ws.switch_workspace(0, window, cx));
+        workspace.update_in(&mut cx, |ws, window, cx| ws.activate(1, window, cx));
+        check(&mut cx, &linked);
+        // A direct root change still takes effect without switching tabs.
+        workspace.update_in(&mut cx, |ws, _, cx| ws.set_root(main.clone(), cx));
+        check(&mut cx, &main);
+        drop(workspace);
+        cx.run_until_parked();
     }
 
     #[gpui::test]

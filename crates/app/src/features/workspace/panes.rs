@@ -616,6 +616,7 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         self.start_shown(window, cx);
+        cx.emit(WorkspaceEvent::ActivePaneChanged);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -647,6 +648,7 @@ impl Workspace {
             && tab.state.contains(&pane)
         {
             tab.state.set_focused(pane);
+            cx.emit(WorkspaceEvent::ActivePaneChanged);
         }
         self.focus_active(window, cx);
         cx.notify();
@@ -789,6 +791,7 @@ impl Workspace {
             let new_tree = std::mem::replace(tree, PaneTree::Leaf(moving));
             *tree = new_tree.moved(&moving, &target, axis, before);
             tab.state.set_focused(moving);
+            cx.emit(WorkspaceEvent::ActivePaneChanged);
         }
         self.schedule_save(cx);
         cx.notify();
@@ -939,6 +942,7 @@ impl Workspace {
         self.panes.remove(&pane);
         if active {
             self.focus_active(window, cx);
+            cx.emit(WorkspaceEvent::ActivePaneChanged);
         }
         self.announce_close(window, cx);
         self.schedule_save(cx);
@@ -1068,6 +1072,7 @@ impl Workspace {
             // window-level shortcuts stay reachable there.
             if space == self.current {
                 self.focus_active(window, cx);
+                cx.emit(WorkspaceEvent::ActivePaneChanged);
             }
             self.schedule_save(cx);
             cx.notify();
