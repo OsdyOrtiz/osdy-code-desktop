@@ -355,6 +355,17 @@ impl Workspace {
             }
             // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
+            SessionEvent::NewInWorkspace => {
+                let root = self
+                    .spaces
+                    .iter()
+                    .find(|space| space.tabs.iter().any(|tab| tab.state.contains(&id)))
+                    .unwrap_or_else(|| self.space())
+                    .root
+                    .clone();
+                session.update(cx, |session, cx| session.change_cwd(root, window, cx));
+                self.schedule_save(cx);
+            }
             SessionEvent::OpenScreen(screen) => {
                 self.open_screen(*screen, Some(session.clone()), window, cx)
             }

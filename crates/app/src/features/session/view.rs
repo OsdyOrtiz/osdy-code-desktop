@@ -289,6 +289,7 @@ impl SessionView {
                 BackendStatus::Starting => 0,
                 BackendStatus::Ready(_) => 1,
                 BackendStatus::Failed(_) => 2,
+                BackendStatus::FolderMissing => 4,
                 BackendStatus::Exited(_) => 3,
             },
         };
@@ -1016,7 +1017,7 @@ impl SessionView {
             })
     }
 
-    fn render_backend_state(&self) -> Option<AnyElement> {
+    fn render_backend_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (title, body): (&str, String) = match &self.backend.status {
             BackendStatus::Starting => {
                 return Some(
@@ -1040,6 +1041,7 @@ impl SessionView {
                 );
             }
             BackendStatus::Ready(_) => return None,
+            BackendStatus::FolderMissing => return Some(self.render_folder_missing(cx)),
             BackendStatus::Failed(error) => (t("Could not start gentle-shell"), error.clone()),
             BackendStatus::Exited(code) => (
                 t("gentle-shell stopped"),
@@ -1094,6 +1096,87 @@ impl SessionView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The tab's folder is gone: says so, naming it, and offers what the
+    /// tab can do instead. Its conversation never resumes elsewhere on its
+    /// own: a new one in the workspace starts empty.
+    fn render_folder_missing(&self, cx: &mut Context<Self>) -> AnyElement {
+        let next = if self.backend.pending_session.is_some() {
+            "Its conversation stays with this folder and resumes here once the folder is back \
+             (the worktree restored, the drive plugged in). A new conversation in the workspace \
+             starts empty."
+        } else {
+            "It starts here once the folder is back (the worktree restored, the drive plugged in)."
+        };
+        ui::card()
+            .mt_6()
+            .mx_auto()
+            .w_full()
+            .max_w(rems(560. / 16.))
+            .p_4()
+            .gap_3()
+            .border_color(ui::danger().opacity(0.4))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::CircleX)
+                            .small()
+                            .text_color(ui::danger()),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(14. / 16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::danger())
+                            .child("Folder not found"),
+                    ),
+            )
+            .child(
+                ui::well_box()
+                    .p_3()
+                    .text_color(ui::muted())
+                    .whitespace_normal()
+                    .child(self.cwd.display().to_string()),
+            )
+            .child(
+                div()
+                    .text_size(rems(13. / 16.))
+                    .text_color(ui::muted())
+                    .child(next),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(folder_missing_action("folder-missing-close", |button| {
+                        button.ghost().label("Close tab").on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(super::SessionEvent::CloseRequested)),
+                        )
+                    }))
+                    .child(folder_missing_action("folder-missing-retry", |button| {
+                        button
+                            .ghost()
+                            .icon(Icon::new(IconName::RotateCw))
+                            .label("Try again")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.retry_start(window, cx)),
+                            )
+                    }))
+                    .child(div().flex_1())
+                    .child(folder_missing_action(
+                        "folder-missing-workspace",
+                        |button| {
+                            button
+                                .primary()
+                                .label("New conversation in workspace")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(super::SessionEvent::NewInWorkspace)
+                                }))
+                        },
+                    )),
+            )
+            .into_any_element()
     }
 
     // ── Transcript ─────────────────────────────────────────────────────────
@@ -2172,7 +2255,7 @@ impl SessionView {
                     .w_full()
                     .gap_4()
                     .when(hero, |this| this.child(self.render_hero(cx)))
-                    .children(self.render_backend_state())
+                    .children(self.render_backend_state(cx))
                     .into_any_element()
             }
             Row::Item(i) => {
@@ -3436,6 +3519,16 @@ fn number_badge(n: usize) -> Div {
         .text_size(ui::code_rems(10.))
         .text_color(ui::info())
         .child(format!("#{n}"))
+}
+
+/// One action of the folder-missing card: a small button `style` finishes,
+/// whose label ends in an ellipsis in a narrow pane.
+fn folder_missing_action(id: &'static str, style: impl FnOnce(Button) -> Button) -> Div {
+    div()
+        .debug_selector(move || id.into())
+        .min_w_0()
+        .flex_shrink(1.)
+        .child(style(Button::new(id).small()).min_w_0().flex_shrink(1.))
 }
 
 fn notice_card(level: NoticeLevel, text: &str) -> Div {

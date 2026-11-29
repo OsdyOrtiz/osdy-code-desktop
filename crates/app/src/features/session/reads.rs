@@ -29,7 +29,9 @@ impl SessionView {
     /// exited has nobody to ask: the screen's own path.
     pub(crate) fn read_support(&self, method: DesktopMethod) -> ReadSupport {
         match self.backend.status {
-            BackendStatus::Failed(_) | BackendStatus::Exited(_) => ReadSupport::Legacy,
+            BackendStatus::Failed(_) | BackendStatus::FolderMissing | BackendStatus::Exited(_) => {
+                ReadSupport::Legacy
+            }
             BackendStatus::Starting | BackendStatus::Ready(_) => self.desktop.reads_support(method),
         }
     }

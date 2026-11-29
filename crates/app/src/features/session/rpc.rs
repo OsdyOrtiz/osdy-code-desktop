@@ -398,7 +398,9 @@ impl SessionView {
     /// to race.
     pub(crate) fn config_support(&self) -> ConfigSupport {
         match self.backend.status {
-            BackendStatus::Failed(_) | BackendStatus::Exited(_) => ConfigSupport::Legacy,
+            BackendStatus::Failed(_) | BackendStatus::FolderMissing | BackendStatus::Exited(_) => {
+                ConfigSupport::Legacy
+            }
             BackendStatus::Starting | BackendStatus::Ready(_) => self.desktop.config_support(),
         }
     }

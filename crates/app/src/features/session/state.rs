@@ -20,6 +20,10 @@ pub(super) enum BackendStatus {
     Starting,
     Ready(Arc<PiProcess>),
     Failed(String),
+    /// The tab's folder doesn't exist (a removed worktree, an unplugged
+    /// drive): nothing was started, and a conversation to resume waits in
+    /// `pending_session` for the folder to come back.
+    FolderMissing,
     Exited(Option<i32>),
 }
 

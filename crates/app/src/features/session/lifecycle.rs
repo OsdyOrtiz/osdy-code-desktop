@@ -111,11 +111,12 @@ impl SessionView {
     }
 
     /// Start again a tab whose backend never came up (gentle-shell missing
-    /// or broken, then fixed by onboarding). Running and unstarted tabs are
-    /// left alone; a backend that exited before any conversation counts.
+    /// or broken, then fixed by onboarding; its folder back). Running and
+    /// unstarted tabs are left alone; a backend that exited before any
+    /// conversation counts.
     pub fn retry_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let never_ran = match &self.backend.status {
-            BackendStatus::Failed(_) => true,
+            BackendStatus::Failed(_) | BackendStatus::FolderMissing => true,
             BackendStatus::Exited(_) => self.transcript.items.is_empty(),
             BackendStatus::Starting | BackendStatus::Ready(_) => false,
         };
@@ -353,6 +354,17 @@ impl SessionView {
         self.usage.compacting = false;
         self.usage.reset_context();
         self.set_model_default(None, cx);
+        // A folder that's gone starts nothing: spawning there would blame
+        // the launcher. The tab says so and keeps the conversation it would
+        // resume for when the folder is back, never resuming it elsewhere.
+        if !self.cwd.is_dir() {
+            self.backend.status = BackendStatus::FolderMissing;
+            // The replaced backend's events (its exit) no longer reach the tab.
+            self._io = Task::ready(());
+            self.sync_chrome(cx);
+            cx.notify();
+            return;
+        }
         self.refresh_git(cx);
         let cwd = self.cwd.clone();
         // A conversation to open goes in at launch (`--session`), not by
@@ -871,6 +883,56 @@ mod tests {
             );
             assert_eq!(view.backend.version, None);
         });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab whose folder is gone starts nothing (no launcher blamed) and
+    /// keeps the conversation it would resume; moved to a folder that
+    /// exists, it starts there on a new conversation.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_whose_folder_is_gone_starts_nothing_and_keeps_its_conversation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::BackendStatus;
+
+        let dir = temp_dir("gone");
+        let program = fake_launcher(&dir, "1.0.0");
+        std::fs::write(dir.join("release"), "").unwrap();
+        let gone = dir.join("shop.worktrees").join("restore-me");
+        let conversation = std::path::PathBuf::from("conversation.jsonl");
+
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.cwd = gone.clone();
+            view.backend.pending_session = Some(conversation.clone());
+            view.start(window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.backend.status, BackendStatus::FolderMissing));
+            assert_eq!(view.cwd(), &gone);
+            assert_eq!(view.session_file(), Some(conversation.clone()));
+        });
+        assert!(
+            log(&dir).is_empty(),
+            "a backend started in a folder that's gone"
+        );
+
+        view.update_in(cx, |view, window, cx| {
+            view.change_cwd(dir.clone(), window, cx)
+        });
+        let talked = within(|| {
+            cx.run_until_parked();
+            log(&dir).iter().any(|line| line == "talked")
+        });
+        assert!(talked, "the tab did not start in the folder it moved to");
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.backend.status, BackendStatus::Ready(_)));
+            assert_eq!(view.session_file(), None);
+        });
+        stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

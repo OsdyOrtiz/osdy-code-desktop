@@ -417,7 +417,7 @@ Gentle Shell writes them. The app only reads them, and only where the active age
 
 - `features/sessions/discovery.rs`: `settings.json` `sessionDir` (with `~` expanded) or `<agent>/sessions/<session_dir_name(cwd)>/*.jsonl`; `summary.rs` does a light cached scan. `find_session` finds one file by session id, so a session Gentle Shell listed for another project opens in a new tab rooted at its folder.
 - `features/usage/stats.rs`: local token and cost stats.
-- The active session path comes from `get_state.sessionFile` (re-read after either kind of switch); the window stores it in `workspaces.json` to resume with `--session`.
+- The active session path comes from `get_state.sessionFile` (re-read after either kind of switch); the window stores it in `workspaces.json` to resume with `--session`, together with the tab's folder. A tab whose folder no longer exists (a removed worktree, an unplugged drive) starts no backend (`BackendStatus::FolderMissing`, checked in `session/lifecycle.rs` before the spawn, so the error names the folder instead of the launcher): `workspaces.json` keeps both the folder and the session path, and the conversation resumes only there. The tab offers Try again, Close tab and a new conversation in the workspace folder (`SessionEvent::NewInWorkspace`, which starts empty).
 
 ## Devices: Android emulators and iOS simulators
 
