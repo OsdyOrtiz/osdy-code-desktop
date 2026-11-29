@@ -2232,6 +2232,19 @@ pub(super) mod tests {
         click(&mut cx, EDIT);
         assert!(drawn(&mut cx, blank));
         assert!(!drawn(&mut cx, "Different tab"));
+        assert!(drawn(&mut cx, "manual-editor-save"));
+        click(&mut cx, "manual-editor-title");
+        cx.simulate_input("Account setup");
+        cx.run_until_parked();
+        click(&mut cx, "manual-editor-intro");
+        cx.simulate_input("Start on the welcome page.");
+        cx.run_until_parked();
+        browser.read_with(&cx, |view, _| {
+            let draft = view.manual_draft();
+            assert_eq!(draft.title(), "Account setup");
+            assert_eq!(draft.intro(), "Start on the welcome page.");
+            assert!(draft.is_dirty());
+        });
         assert!(workspace.read_with(&cx, |w, _| w.overlay.is_some()));
         cx.update(|window, cx| {
             assert!(!browser_focus.is_focused(window));
@@ -2271,6 +2284,21 @@ pub(super) mod tests {
         assert!(drawn(&mut cx, STEP));
         assert!(drawn(&mut cx, confirmed));
         assert!(!drawn(&mut cx, pending));
+        click(&mut cx, "manual-editor-notes");
+        cx.simulate_input("Review this before publishing.");
+        cx.run_until_parked();
+        click(&mut cx, STEP);
+        cx.simulate_input("Please ");
+        cx.run_until_parked();
+        browser.read_with(&cx, |view, _| {
+            let draft = view.manual_draft();
+            let [step] = draft.steps() else {
+                panic!("expected one step")
+            };
+            assert!(step.instruction.contains("Please "));
+            assert_eq!(step.notes, "Review this before publishing.");
+            assert!(draft.is_dirty());
+        });
 
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();

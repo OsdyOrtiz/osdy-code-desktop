@@ -175,6 +175,10 @@ impl BrowserView {
         &self.manual_draft
     }
 
+    pub(super) fn manual_draft_mut(&mut self) -> &mut Draft {
+        &mut self.manual_draft
+    }
+
     #[cfg(all(test, unix))]
     pub(in crate::features) fn test_manual_pair(
         &mut self,

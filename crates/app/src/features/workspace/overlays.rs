@@ -419,7 +419,7 @@ impl Workspace {
         let Some(browser) = self.browser_view(id) else {
             return;
         };
-        let view = cx.new(|cx| ManualEditor::new(&browser, cx));
+        let view = cx.new(|cx| ManualEditor::new(&browser, window, cx));
         let subscription =
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
                 ManualEditorEvent::Close => this.close_overlay(window, cx),

@@ -1,14 +1,46 @@
-//! In-memory manual draft for one browser tab.
+//! Manual draft owned by one browser tab.
+
+mod document;
 
 #[derive(Default)]
 pub struct Draft {
-    pub title: String,
-    pub intro: String,
+    title: String,
+    intro: String,
     steps: Vec<Step>,
     last_step_number: usize,
+    saved_id: Option<String>,
+    dirty: bool,
 }
 
 impl Draft {
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn intro(&self) -> &str {
+        &self.intro
+    }
+
+    pub fn edit_manual_text(&mut self, title: String, intro: String) {
+        self.dirty |= self.title != title || self.intro != intro;
+        self.title = title;
+        self.intro = intro;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn saved_id(&self) -> Option<&str> {
+        self.saved_id.as_deref()
+    }
+
+    /// Call only after the complete document has been published.
+    pub fn mark_saved(&mut self, id: String) {
+        self.saved_id = Some(id);
+        self.dirty = false;
+    }
+
     pub fn steps(&self) -> &[Step] {
         &self.steps
     }
@@ -40,6 +72,7 @@ impl Draft {
         pairing: Pairing,
     ) -> String {
         self.last_step_number += 1;
+        self.dirty = true;
         self.steps.push(Step {
             id: id.clone(),
             instruction,
@@ -56,6 +89,7 @@ impl Draft {
             .iter_mut()
             .find(|step| step.id == id && step.capture.is_some())
         {
+            self.dirty |= step.pairing != Pairing::Confirmed;
             step.pairing = Pairing::Confirmed;
         }
     }
@@ -64,6 +98,7 @@ impl Draft {
         let Some(step) = self.steps.iter_mut().find(|step| step.id == id) else {
             return false;
         };
+        self.dirty |= step.instruction != instruction || step.notes != notes;
         step.instruction = instruction;
         step.notes = notes;
         true
@@ -78,7 +113,8 @@ pub struct Step {
     pub pairing: Pairing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Pairing {
     Pending,
     Confirmed,
@@ -92,7 +128,7 @@ pub struct Capture {
 }
 
 /// Coordinates and extents as fractions of the image width or height.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct Rectangle {
     pub x: f64,
     pub y: f64,
@@ -125,18 +161,28 @@ mod tests {
         };
 
         let mut draft = Draft::default();
+        assert!(!draft.is_dirty());
         let first = draft.append_step("Choose Next.".into(), capture());
-        draft.title = "Account setup".into();
-        draft.intro = "Start on the welcome page.".into();
+        assert!(draft.is_dirty());
+        draft.mark_saved("saved".into());
+        assert!(!draft.is_dirty());
+        assert!(!draft.edit_step_text("missing", "Ignored".into(), String::new()));
+        assert!(draft.edit_step_text(&first, "Choose Next.".into(), String::new()));
+        draft.confirm_step(&first);
+        assert!(!draft.is_dirty());
+        draft.edit_manual_text("Account setup".into(), "Start on the welcome page.".into());
+        assert!(draft.is_dirty());
+        draft.mark_saved("saved".into());
         assert!(draft.edit_step_text(
             &first,
             "Select Next.".into(),
             "No changes are saved yet.".into()
         ));
+        assert!(draft.is_dirty());
         let second = draft.append_step("Review the summary.".into(), capture());
 
-        assert_eq!(draft.title, "Account setup");
-        assert_eq!(draft.intro, "Start on the welcome page.");
+        assert_eq!(draft.title(), "Account setup");
+        assert_eq!(draft.intro(), "Start on the welcome page.");
         assert_eq!(first, "step-1");
         assert_eq!(second, "step-2");
         let [step, next] = draft.steps() else {
