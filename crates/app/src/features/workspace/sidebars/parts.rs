@@ -166,7 +166,7 @@ impl Workspace {
     }
 
     /// A tab as a 26 px row: kind icon in its state's tone, title, pin,
-    /// status dot and pane count; the shown tab raised, with the accent
+    /// activity indicator and pane count; the shown tab raised, with the accent
     /// marker on its left. Selected tabs, the shown one included, are raised
     /// and ringed in petal.
     pub(super) fn tab_row(
@@ -229,7 +229,7 @@ impl Workspace {
             .when(tab.pinned, |d| {
                 d.child(Icon::new(IconName::Pin).xsmall().text_color(ui::faint()))
             })
-            .children(tab.status_dot())
+            .children(tab_status(tab.light(), false, cx.reduce_motion(), 6.))
             .children(ui::background_marks(tab.background))
             .when(tab.panes > 1, |d| {
                 d.child(
@@ -329,7 +329,7 @@ impl Workspace {
                             .text_color(ui::fg())
                             .child(title),
                     )
-                    .children(light.map(|light| ui::light_dot(light, 6.)))
+                    .children(tab_status(light, false, cx.reduce_motion(), 6.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(pane) = pane {
                             this.reveal_pane(pane, window, cx);

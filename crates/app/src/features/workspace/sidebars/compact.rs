@@ -137,7 +137,7 @@ impl Workspace {
                                 .flex_none()
                                 .gap_px()
                                 .justify_center()
-                                .rounded_md()
+                                .rounded(TAB_TILE_RADIUS)
                                 .cursor_pointer()
                                 .when(selected, |d| d.bg(ui::raised()))
                                 .hover(|d| d.bg(ui::surface_hover()))
@@ -154,13 +154,7 @@ impl Workspace {
                                         .text_color(color)
                                         .child(number.to_string()),
                                 )
-                                .children(light.map(|light| {
-                                    div()
-                                        .absolute()
-                                        .top(px(2.))
-                                        .right(px(2.))
-                                        .child(ui::light_dot(light, 5.))
-                                }))
+                                .children(tab_status(light, true, cx.reduce_motion(), 5.))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(pane) = pane {
                                         this.reveal_pane(pane, window, cx);
@@ -195,7 +189,7 @@ impl Workspace {
                     .flex_none()
                     .gap_px()
                     .justify_center()
-                    .rounded_md()
+                    .rounded(TAB_TILE_RADIUS)
                     .when(tab.shown, |d| d.bg(ui::raised()))
                     .hover(|d| d.bg(ui::surface_hover()))
                     .when(!self.popups_open(), |d| {
@@ -209,10 +203,7 @@ impl Workspace {
                             .text_color(tab.tone())
                             .child(number.to_string()),
                     )
-                    .children(
-                        tab.status_dot()
-                            .map(|dot| div().absolute().top(px(2.)).right(px(2.)).child(dot)),
-                    );
+                    .children(tab_status(tab.light(), true, cx.reduce_motion(), 6.));
                 list = list.child(self.tab_row_behavior(row, &tab, cx));
             }
             list = list.child(
