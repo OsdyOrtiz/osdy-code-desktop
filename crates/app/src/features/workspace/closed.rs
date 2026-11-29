@@ -240,6 +240,7 @@ pub(super) const REOPEN_KEY: &str = ui::platform_shortcut("⌥⌘T", "Ctrl+Alt+S
 mod tests {
     use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::input::InputState;
     use gpui_kit::{App, AppContext as _, Task, TestAppContext, Window, WindowOptions};
 
@@ -292,7 +293,11 @@ mod tests {
                     terminal: Some(Rc::new(terminal)),
                     ..Default::default()
                 });
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
+                // The app's root, so the notice of a folder that's gone shows.
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let view = cx.new(|_| Invisible);
+                    cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+                })
             })
             .unwrap();
         cx.update(|cx| {
@@ -377,6 +382,7 @@ mod tests {
                     focus: cx.focus_handle(),
                 });
                 workspace.update(cx, |workspace, cx| workspace.reopen_closed(window, cx));
+                let notices = window.notifications(cx).len();
                 let workspace = workspace.read(cx);
                 assert_eq!(workspace.spaces[0].active, 0);
                 if missing_file {
@@ -390,7 +396,12 @@ mod tests {
                     assert_eq!(workspace.space().active, 1);
                     assert!(!workspace.space().tabs[0].is_built());
                     assert_eq!(workspace.panes.len(), 1);
-                    assert_eq!(*builds.borrow(), [root]);
+                    // Its folder is gone: the terminal opens in the
+                    // workspace's, says so, and is still saved with its own.
+                    assert_eq!(*builds.borrow(), std::slice::from_ref(&root));
+                    assert_eq!(notices, 1);
+                    let pane = workspace.panes.values().next().unwrap();
+                    assert_eq!(pane.cwd, root.join("deleted-cwd"));
                 }
             })
         })

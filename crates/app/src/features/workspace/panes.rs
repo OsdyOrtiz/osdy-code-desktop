@@ -655,6 +655,12 @@ impl Workspace {
         }
     }
 
+    /// Pane `saved` of workspace `space`, in the folder it was saved in.
+    /// When that folder is gone, an agent keeps it and says so (see
+    /// `BackendStatus::FolderMissing`): its conversation never resumes
+    /// elsewhere. A terminal, Git or Tower pane, which holds nothing to
+    /// lose, opens in the workspace's folder and says so, still saved with
+    /// its own.
     pub(super) fn restore_pane_in_space(
         &mut self,
         space: usize,
@@ -663,34 +669,62 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
         let root = self.spaces[space].root.clone();
-        let cwd = if saved.cwd.is_dir() {
-            saved.cwd.clone()
-        } else if root.is_dir() {
-            root.clone()
-        } else {
-            crate::cli::default_cwd()
+        let opened_in = |cx: &mut Context<Self>, window: &mut Window| {
+            if saved.cwd.is_dir() {
+                return saved.cwd.clone();
+            }
+            let instead = if root.is_dir() {
+                root.clone()
+            } else {
+                crate::cli::default_cwd()
+            };
+            window.push_notification(
+                Notification::warning(format!(
+                    "Folder not found: {}. The {} opened in {} instead.",
+                    saved.cwd.display(),
+                    match saved.kind {
+                        PaneKind::History => "Git pane",
+                        PaneKind::Tower => "Tower pane",
+                        PaneKind::Browser => "browser",
+                        _ => "terminal",
+                    },
+                    instead.display()
+                )),
+                cx,
+            );
+            instead
         };
-        match saved.kind {
+        let id = match saved.kind {
             PaneKind::Agent => {
                 let resume = saved.session.clone().filter(|p| p.exists());
                 // Started once its tab is shown (see `start_shown`).
-                Some(self.new_agent_pane(cwd, None, resume, false, window, cx))
+                return Some(self.new_agent_pane(
+                    saved.cwd.clone(),
+                    None,
+                    resume,
+                    false,
+                    window,
+                    cx,
+                ));
             }
             PaneKind::Terminal => {
                 PaneFactories::get(cx).terminal.as_ref()?;
-                self.new_factory_pane_at(PaneKind::Terminal, cwd, &root, window, cx)
+                let cwd = opened_in(cx, window);
+                self.new_factory_pane_at(PaneKind::Terminal, cwd, &root, window, cx)?
             }
             PaneKind::File => {
                 let path = saved.path.clone().filter(|p| p.is_file())?;
                 PaneFactories::get(cx).file.as_ref()?;
-                self.new_factory_pane_at(PaneKind::File, path, &root, window, cx)
+                return self.new_factory_pane_at(PaneKind::File, path, &root, window, cx);
             }
             PaneKind::Tower => {
                 PaneFactories::get(cx).tower.as_ref()?;
-                self.new_factory_pane_at(PaneKind::Tower, cwd, &root, window, cx)
+                let cwd = opened_in(cx, window);
+                self.new_factory_pane_at(PaneKind::Tower, cwd, &root, window, cx)?
             }
             PaneKind::Browser => {
                 PaneFactories::get(cx).browser.as_ref()?;
+                let cwd = opened_in(cx, window);
                 let id = self.new_factory_pane_at(PaneKind::Browser, cwd, &root, window, cx)?;
                 let resume = saved.session.clone().filter(|p| p.exists());
                 if let Some(pane) = self.panes.get_mut(&id) {
@@ -706,34 +740,41 @@ impl Workspace {
                         }
                     });
                 }
-                Some(id)
+                id
             }
             PaneKind::History => {
                 PaneFactories::get(cx).history.as_ref()?;
-                self.new_factory_pane_at(PaneKind::History, cwd, &root, window, cx)
+                let cwd = opened_in(cx, window);
+                self.new_factory_pane_at(PaneKind::History, cwd, &root, window, cx)?
             }
             PaneKind::Canvas => {
                 let path = saved.path.clone()?;
                 PaneFactories::get(cx).canvas.as_ref()?;
                 let id = self.new_factory_pane_at(PaneKind::Canvas, path, &root, window, cx)?;
                 // Its agent works in the folder it had and picks up its
-                // conversation the next time it opens.
+                // conversation the next time it opens (or says its folder
+                // is gone, as an agent tab does).
                 let resume = saved.session.clone().filter(|p| p.exists());
                 if let Some(pane) = self.panes.get_mut(&id) {
-                    pane.cwd = cwd.clone();
+                    pane.cwd = saved.cwd.clone();
                     pane.session_file = resume.clone();
                 }
                 if let Some(canvas) = self.canvas_view(id) {
                     canvas.update(cx, |canvas, _| {
-                        canvas.set_cwd(cwd);
+                        canvas.set_cwd(saved.cwd.clone());
                         if let Some(resume) = resume {
                             canvas.resume_agent(resume);
                         }
                     });
                 }
-                Some(id)
+                return Some(id);
             }
+        };
+        // Saved with its own folder, wherever it opened.
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.cwd = saved.cwd.clone();
         }
+        Some(id)
     }
 
     pub(super) fn open_tab(
@@ -1322,5 +1363,45 @@ impl Workspace {
             self.schedule_save(cx);
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use gpui_kit::component::WindowExt as _;
+
+    use super::super::tab_panel::tests::with_workspace;
+    use super::{PaneKind, SavedPane, Space};
+
+    /// An agent tab restored in a folder that's gone (a removed worktree)
+    /// stays there with its conversation, before and after it starts: it is
+    /// saved exactly as it was, and says so itself rather than in a notice.
+    #[gpui::test]
+    fn a_restored_agent_keeps_a_folder_that_is_gone(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-restore-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let conversation = root.join("conversation.jsonl");
+        std::fs::write(&conversation, "").unwrap();
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.join("shop.worktrees").join("restore-me"),
+            path: None,
+            session: Some(conversation),
+            browser: None,
+        };
+        let space = Space::new("shop".into(), root.clone());
+        with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
+            let id = workspace
+                .restore_pane_in_space(0, &saved, window, cx)
+                .unwrap();
+            assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+            let session = workspace.panes[&id].session.clone().unwrap();
+            session.update(cx, |session, cx| session.ensure_started(window, cx));
+            assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+            assert_eq!(window.notifications(cx).len(), 0);
+        });
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -825,7 +825,7 @@ pub(super) fn after_removal(space: &mut Space, index: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
 
     use super::{
@@ -1083,6 +1083,7 @@ mod tests {
     }
 
     /// A workspace without startup, saving or a real PTY (terminals are inert views).
+    /// The window has the app's root, so notifications show (and can be counted).
     fn test_workspace(
         cx: &mut TestAppContext,
         spaces: Vec<Space>,
@@ -1107,7 +1108,10 @@ mod tests {
                     terminal: Some(Rc::new(terminal)),
                     ..Default::default()
                 });
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let view = cx.new(|_| Invisible);
+                    cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+                })
             })
             .unwrap();
         let workspace = cx.update(|cx| {
@@ -1164,7 +1168,7 @@ mod tests {
         (handle, workspace)
     }
 
-    fn with_workspace(
+    pub(in crate::features::workspace) fn with_workspace(
         cx: &mut TestAppContext,
         spaces: Vec<Space>,
         current: usize,
