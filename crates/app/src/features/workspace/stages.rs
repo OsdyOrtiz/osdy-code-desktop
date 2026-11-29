@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::features::browser::{
-    BrowserEvent, BrowserPanel, CanvasNotice, card_layout, external, set_card_layout,
+    BrowserEvent, BrowserPanel, CanvasNotice, WebSurface, card_layout, external, set_card_layout,
 };
 use crate::features::palette::{BrowserCard, CardCommand};
 use crate::shared::floating;
@@ -716,26 +716,44 @@ impl Workspace {
     /// Tell agent panes whether their web views (an expanded HTML surface)
     /// may show: only those in the shown tab, with nothing over them. Only
     /// changes reach the panes, so hidden tabs aren't touched every frame.
-    /// Tower panes are told apart: a hidden tab drops their page, while a
-    /// screen or popover over them only conceals it, so it keeps its state.
-    pub(super) fn sync_web_views(&mut self, covered: bool, cx: &mut App) {
+    /// A screen or dialog still covers all native views. A responsive dock
+    /// overlay only clips Browser tab surfaces, which are returned here so the
+    /// overlay can place them using its measured bounds.
+    pub(super) fn sync_web_views(
+        &mut self,
+        covered: bool,
+        automatic_overlay: bool,
+        has_overlay_card: bool,
+        window: &Window,
+        cx: &mut App,
+    ) -> Vec<Entity<WebSurface>> {
+        let mut browser_surfaces = Vec::new();
         let in_tab: std::collections::HashSet<PaneId> = self
             .tab()
             .map(|tab| tab.leaves().into_iter().collect())
             .unwrap_or_default();
+        let other_views_covered = covered || automatic_overlay;
         for (id, pane) in &self.panes {
             if let Some(browser) = self.browser_view(*id) {
                 let shown = in_tab.contains(id);
                 browser.update(cx, |view, cx| view.set_shown(shown, covered, cx));
+                let surface = browser.read(cx).panel().read(cx).surface().clone();
+                if shown && has_overlay_card {
+                    browser_surfaces.push(surface);
+                } else {
+                    surface.update(cx, |surface, cx| surface.set_dock_overlay(None, window, cx));
+                }
             }
             if pane.item.kind == PaneKind::Tower
                 && let Ok(tower) = pane.item.view.clone().downcast::<TowerView>()
             {
                 let shown = in_tab.contains(id);
-                tower.update(cx, |tower, cx| tower.set_shown(shown, covered, cx));
+                tower.update(cx, |tower, cx| {
+                    tower.set_shown(shown, other_views_covered, cx)
+                });
             }
         }
-        let shown: std::collections::HashSet<PaneId> = if covered {
+        let shown: std::collections::HashSet<PaneId> = if other_views_covered {
             Default::default()
         } else {
             in_tab
@@ -744,7 +762,7 @@ impl Workspace {
                 .collect()
         };
         if shown == self.web_shown {
-            return;
+            return browser_surfaces;
         }
         for (id, pane) in &self.panes {
             let Some(session) = &pane.session else {
@@ -756,6 +774,7 @@ impl Workspace {
             }
         }
         self.web_shown = shown;
+        browser_surfaces
     }
 
     /// Shown cards floating over the window (docked ones are in its column).
@@ -1410,6 +1429,48 @@ pub(super) mod tests {
                 saved["browser"],
                 serde_json::json!({"url": "about:blank", "profile": "shared"})
             );
+        });
+    }
+
+    #[gpui::test]
+    fn devices_overlay_keeps_the_workspace_browser_surface_and_page(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::layout::DockOverlay;
+        use gpui_kit::{Bounds, point, px, size};
+
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            crate::features::devices::hub(cx).update(cx, |hub, cx| {
+                let mut prefs = hub.prefs();
+                prefs.enabled = false;
+                hub.set_prefs(prefs, cx);
+            });
+            workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                let browser = w.browser_view(pane).unwrap();
+                let panel = browser.read(cx).panel().clone();
+                let surface = panel.read(cx).surface().clone();
+                panel.update(cx, |panel, cx| panel.navigate(CANVAS.into(), None, cx));
+                let before = browser.read(cx).snapshot(cx);
+                w.devices.update(cx, |panel, cx| panel.show(cx));
+                let layout = w.sidebar_layout(900., 1., 0., cx);
+                assert_eq!(layout.overlay, Some(DockOverlay::Devices));
+                assert_eq!(layout.chat_width, 900. - layout.outer_gaps);
+                let surfaces = w.sync_web_views(false, true, true, window, cx);
+                assert_eq!(surfaces.as_slice(), std::slice::from_ref(&surface));
+                let overlay = Bounds::new(point(px(490.), px(36.)), size(px(400.), px(658.)));
+                surface.update(cx, |surface, cx| {
+                    surface.set_dock_overlay(Some(overlay), window, cx);
+                });
+
+                let layout = w.sidebar_layout(1400., 1., 0., cx);
+                assert_eq!(layout.overlay, None);
+                assert!(w.sync_web_views(false, false, false, window, cx).is_empty());
+                assert_eq!(w.focused_pane(), Some(pane));
+                assert_eq!(w.browser_view(pane), Some(browser.clone()));
+                assert_eq!(panel.read(cx).surface(), &surface);
+                assert_eq!(browser.read(cx).snapshot(cx), before);
+            });
         });
     }
 

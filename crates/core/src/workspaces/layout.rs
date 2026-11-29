@@ -237,10 +237,99 @@ fn prioritize_docks(
     (browser, devices, right, None)
 }
 
+/// A rectangle in a common coordinate space, represented by its edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrowserFrame {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+/// A native view takes one rectangle. Within the workspace body, a
+/// bottom-right overlay leaves at most a left strip and a top strip. Keep the
+/// larger one (left on a tie), or no frame if the page is fully covered.
+pub fn exposed_browser_frame(
+    page: BrowserFrame,
+    overlay: Option<BrowserFrame>,
+) -> Option<BrowserFrame> {
+    let Some(overlay) = overlay else {
+        return Some(page);
+    };
+    if page.right <= overlay.left
+        || page.bottom <= overlay.top
+        || page.left >= overlay.right
+        || page.top >= overlay.bottom
+    {
+        return Some(page);
+    }
+
+    let left = (overlay.left - page.left).max(0.);
+    let above = (overlay.top - page.top).max(0.);
+    if left > 0. && left * (page.bottom - page.top) >= above * (page.right - page.left) {
+        Some(BrowserFrame {
+            right: overlay.left,
+            ..page
+        })
+    } else if above > 0. {
+        Some(BrowserFrame {
+            bottom: overlay.top,
+            ..page
+        })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::workspaces::{SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH};
+
+    fn browser_frame(left: f32, top: f32, right: f32, bottom: f32) -> BrowserFrame {
+        BrowserFrame {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn devices_overlay_leaves_a_browser_frame_in_a_900_px_window() {
+        let page = browser_frame(60., 80., 885., 690.);
+        let devices = browser_frame(490., 36., 890., 694.);
+        assert_eq!(
+            exposed_browser_frame(page, Some(devices)),
+            Some(browser_frame(60., 80., 490., 690.))
+        );
+    }
+
+    #[test]
+    fn covered_browser_has_no_frame_until_the_overlay_leaves() {
+        let page = browser_frame(550., 380., 885., 690.);
+        let overlay = browser_frame(490., 360., 890., 694.);
+        assert_eq!(exposed_browser_frame(page, Some(overlay)), None);
+        assert_eq!(exposed_browser_frame(page, None), Some(page));
+    }
+
+    #[test]
+    fn browser_uses_the_larger_exposed_rectangle_above_a_short_overlay() {
+        let page = browser_frame(60., 80., 885., 690.);
+        let overlay = browser_frame(490., 435., 890., 694.);
+        assert_eq!(
+            exposed_browser_frame(page, Some(overlay)),
+            Some(browser_frame(60., 80., 885., 435.))
+        );
+        assert_eq!(exposed_browser_frame(page, None), Some(page));
+    }
+
+    #[test]
+    fn an_overlay_touching_a_split_browser_edge_leaves_its_full_frame() {
+        let page = browser_frame(60., 80., 490., 690.);
+        let overlay = browser_frame(490., 36., 890., 694.);
+        assert_eq!(exposed_browser_frame(page, Some(overlay)), Some(page));
+    }
 
     fn request(window_width: f32) -> LayoutRequest {
         LayoutRequest {

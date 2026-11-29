@@ -246,9 +246,6 @@ impl Render for Workspace {
         let overlay_covered =
             automatic_overlay && (self.open_menu.is_some() || self.badge_picker.is_some());
         let browser_overlay = self.apply_dock_placement(covered || overlay_covered, layout, cx);
-        // Native views can't be stacked with GPUI siblings. Conceal the
-        // ones under the overlay without hiding or resetting their tabs.
-        self.sync_web_views(covered || automatic_overlay, cx);
         let devices_docked = layout.devices.width > 0.;
         let devices = self.devices.read(cx);
         let devices_overlay = layout.overlay == Some(DockOverlay::Devices);
@@ -277,6 +274,46 @@ impl Render for Workspace {
             ),
             None => None,
         };
+        let browser_surfaces = self.sync_web_views(
+            covered,
+            automatic_overlay,
+            dock_overlay.is_some(),
+            window,
+            cx,
+        );
+        let dock_overlay = dock_overlay.map(|overlay| {
+            // Only the card takes hits, never a backdrop. The chat row
+            // keeps the tabs and title-bar controls outside the overlay.
+            overlay
+                .debug_selector(|| "responsive-dock-overlay".into())
+                .absolute()
+                .right_0()
+                .bottom_0()
+                .max_w_full()
+                .max_h_full()
+                .occlude()
+                .rounded_xl()
+                .bg(ui::panel())
+                .overflow_hidden()
+                .when(!browser_surfaces.is_empty(), |overlay| {
+                    overlay.child(
+                        // Measure the constrained card, then re-place even
+                        // Browser panes that GPUI reused from its cache.
+                        canvas(
+                            move |bounds, window, cx| {
+                                for surface in &browser_surfaces {
+                                    surface.update(cx, |surface, cx| {
+                                        surface.set_dock_overlay(Some(bounds), window, cx);
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
+        });
         // Browser cards: floating over the window, or docked in a column at
         // its right, whose divider may be being dragged.
         let floating_stages: Vec<AnyElement> = self
@@ -591,24 +628,7 @@ impl Render for Workspace {
                             .h_full()
                             .debug_selector(|| "sidebar-adjacent-body".into())
                             .child(self.render_body(window, cx))
-                            .when_some(dock_overlay, |body, overlay| {
-                                // Only the card takes hits, never a backdrop.
-                                // The chat row bounds keep tabs and title-bar
-                                // controls outside the overlay.
-                                body.child(
-                                    overlay
-                                        .debug_selector(|| "responsive-dock-overlay".into())
-                                        .absolute()
-                                        .right_0()
-                                        .bottom_0()
-                                        .max_w_full()
-                                        .max_h_full()
-                                        .occlude()
-                                        .rounded_xl()
-                                        .bg(ui::panel())
-                                        .overflow_hidden(),
-                                )
-                            }),
+                            .children(dock_overlay),
                     )
                     .children(browser_dock)
                     .when(devices_docked, |row| row.child(self.devices.clone()))

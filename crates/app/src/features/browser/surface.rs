@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use gentle_core::browser::Profile;
+use gentle_core::workspaces::layout::{BrowserFrame, exposed_browser_frame};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -59,6 +60,10 @@ pub struct WebSurface {
     live: bool,
     /// A screen covers the window: the native view must not show over it.
     covered: bool,
+    /// The workspace's bottom-right responsive card, measured after layout.
+    dock_overlay: Option<BrowserFrame>,
+    /// Unclipped layout bounds, also available when GPUI reuses a cached pane.
+    layout_bounds: Option<Bounds<Pixels>>,
     /// Not on screen (the card is in the tray, the tab isn't active): no
     /// native view exists, unless it is live.
     hidden: bool,
@@ -93,6 +98,8 @@ impl WebSurface {
             profile: Profile::Shared,
             live: false,
             covered: false,
+            dock_overlay: None,
+            layout_bounds: None,
             hidden: false,
             view: None,
             creating: false,
@@ -301,11 +308,32 @@ impl WebSurface {
         }
     }
 
+    /// Reposition a workspace Browser page even if its pane was reused from
+    /// the render cache. Overlay changes only place the existing native view.
+    pub(crate) fn set_dock_overlay(
+        &mut self,
+        bounds: Option<Bounds<Pixels>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let overlay = bounds.map(browser_frame);
+        if self.dock_overlay != overlay {
+            self.dock_overlay = overlay;
+            if let Some(bounds) = self.layout_bounds
+                && self.view.is_some()
+                && !self.covered
+            {
+                self.place(bounds, window, cx);
+            }
+        }
+    }
+
     /// Off screen: drop the native view, and the web process behind it,
     /// unless an agent drives the page (then it only hides). Showing it again
     /// builds a fresh view on the current URL.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.hidden = true;
+        self.layout_bounds = None;
         if self.live {
             if let Some(view) = &mut self.view {
                 view.conceal();
@@ -330,8 +358,21 @@ impl WebSurface {
         if self.failed.is_some() || self.creating || self.hidden {
             return;
         }
+        self.layout_bounds = Some(bounds);
         if let Some(view) = &mut self.view {
-            view.place(window, bounds, !self.covered);
+            if self.covered || self.dock_overlay.is_none() {
+                view.place(window, bounds, !self.covered);
+            } else if let Some(frame) =
+                exposed_browser_frame(browser_frame(bounds), self.dock_overlay)
+            {
+                let clipped = Bounds::new(
+                    point(px(frame.left), px(frame.top)),
+                    size(px(frame.right - frame.left), px(frame.bottom - frame.top)),
+                );
+                view.place(window, clipped, true);
+            } else {
+                view.place(window, bounds, false);
+            }
             return;
         }
         self.build(bounds, true, window, cx);
@@ -409,6 +450,15 @@ impl WebSurface {
             });
         })
         .detach();
+    }
+}
+
+fn browser_frame(bounds: Bounds<Pixels>) -> BrowserFrame {
+    BrowserFrame {
+        left: bounds.left().as_f32(),
+        top: bounds.top().as_f32(),
+        right: bounds.right().as_f32(),
+        bottom: bounds.bottom().as_f32(),
     }
 }
 
