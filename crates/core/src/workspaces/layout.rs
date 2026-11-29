@@ -2,7 +2,8 @@
 
 use super::{SIDEBAR_MIN_WIDTH, shown_sidebar_width};
 
-const CHAT_MIN_WIDTH: f32 = 500.;
+/// Preferred minimum width of the conversation area.
+pub const CHAT_MIN_WIDTH: f32 = 500.;
 /// Content width of the compact vertical tabs navigator.
 pub const COMPACT_TABS_WIDTH: f32 = 48.;
 

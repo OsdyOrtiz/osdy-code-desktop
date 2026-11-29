@@ -1,6 +1,11 @@
 //! `Render` for the workspace window.
 
 use super::*;
+use gentle_core::workspaces::{
+    SIDEBAR_MIN_WIDTH,
+    layout::{CHAT_MIN_WIDTH, WidthAllocation},
+};
+use sidebar_motion::ROW_GAP;
 
 /// The title bar's height; overlay screens open below it.
 pub(super) const TITLE_BAR_HEIGHT: f32 = 36.;
@@ -9,6 +14,7 @@ pub(super) const TITLE_BAR_HEIGHT: f32 = 36.;
 fn sidebar_surface(side: Side, content: impl IntoElement) -> Div {
     div()
         .size_full()
+        .min_w_0()
         .debug_selector(|| match side {
             Side::Tabs => "tabs-slide-surface".into(),
             Side::Files => "files-slide-surface".into(),
@@ -24,18 +30,16 @@ fn sidebar_surface(side: Side, content: impl IntoElement) -> Div {
 fn drag_saved_width(
     action: Option<gentle_core::workspaces::SidebarDrag>,
     pointer: f32,
-    window: f32,
     saved: f32,
+    rendered: f32,
+    limit: f32,
 ) -> Option<f32> {
-    use gentle_core::workspaces::shown_sidebar_width;
-    let Some(gentle_core::workspaces::SidebarDrag::Width(w)) = action else {
+    let Some(gentle_core::workspaces::SidebarDrag::Width(width)) = action else {
         return None;
     };
-    // The window-share cap can render a sidebar narrower than its saved width.
-    // A drag that still sits at or beyond that rendered edge is not asking to
-    // shrink the saved width, so keep it; anything inside the edge resizes.
-    let pinned_at_cap = saved > w && w == shown_sidebar_width(saved, window) && pointer >= w;
-    (!pinned_at_cap).then_some(w)
+    // Dragging outward from an already constrained edge must not turn a
+    // temporary painted width into a smaller saved preference.
+    (saved <= rendered || pointer < rendered).then_some(width.min(limit))
 }
 
 impl Workspace {
@@ -91,6 +95,7 @@ impl Workspace {
         event: &DragMoveEvent<SidebarDrag>,
         window: &Window,
         cx: &mut Context<Self>,
+        layout: WidthAllocation,
     ) {
         // The row survives the handle unmounting. A missed mouse-up can
         // leave GPUI's active payload in place even when left is no longer held.
@@ -117,21 +122,39 @@ impl Workspace {
         if drag.revision.get() != revision {
             return;
         }
-        // The row's horizontal padding is 6 px at 100% interface scale.
-        let pointer = f32::from(distance) / scale - 6.;
+        let pointer = f32::from(distance) / scale - layout.outer_gaps / 2.;
         let window_width = f32::from(window.viewport_size().width) / scale;
         let side = drag.side;
-        let held = event.event.pressed_button == Some(MouseButton::Left);
-        let action = drag
-            .gesture
-            .borrow_mut()
-            .update(pointer, window_width, open, held);
-        let drag_revision = drag.revision.clone();
-        let saved = match side {
-            Side::Tabs => self.tabs_sidebar_width,
-            Side::Files => self.files_sidebar_width,
+        let chat_slack = if layout.tabs_compact && !self.sidebar_compact {
+            // Fallback does not give width released by the tabs to Files.
+            0.
+        } else {
+            (layout.chat_width - CHAT_MIN_WIDTH).max(0.)
         };
-        if let Some(w) = drag_saved_width(action, pointer, window_width, saved) {
+        let (saved, rendered, growth) = match side {
+            Side::Tabs => (
+                self.tabs_sidebar_width,
+                if layout.tabs_compact {
+                    0.
+                } else {
+                    layout.tabs.width
+                },
+                // The navigator can grow at the expense of the right dock.
+                chat_slack + (layout.right_dock.width - SIDEBAR_MIN_WIDTH).max(0.),
+            ),
+            Side::Files => (
+                self.files_sidebar_width,
+                layout.right_dock.width,
+                chat_slack,
+            ),
+        };
+        let held = event.event.pressed_button == Some(MouseButton::Left);
+        let action =
+            drag.gesture
+                .borrow_mut()
+                .update(pointer, window_width, open && rendered > 0., held);
+        let drag_revision = drag.revision.clone();
+        if let Some(w) = drag_saved_width(action, pointer, saved, rendered, rendered + growth) {
             match side {
                 Side::Tabs => self.resize_tab_sidebar(w, cx),
                 Side::Files if saved != w => {
@@ -196,11 +219,11 @@ impl Render for Workspace {
         if files_moving && has_files_sidebar {
             ui::request_animation_frame(window);
         }
-        let (tabs_width, tabs_gap) =
-            self.visible_sidebar_geometry(Side::Tabs, window_px_at_100, now);
-        let (files_width, files_gap) =
-            self.visible_sidebar_geometry(Side::Files, window_px_at_100, now);
-        let tabs_resizing = self.sidebar_drag_active(Side::Tabs, cx);
+        let files_fraction = self.files_sidebar_fraction(now);
+        let layout = self.sidebar_layout(window_px_at_100, files_fraction);
+        let files_width = layout.right_dock.width * files_fraction;
+        let files_gap = layout.right_dock.gap * files_fraction;
+        let automatic_compact = layout.tabs_compact && !self.sidebar_compact;
         let files_resizing = self.sidebar_drag_active(Side::Files, cx);
         let files_sidebar = self.sidebar.clone().filter(|_| files_width > 0.);
         // Native web views would cover a screen or a dialog opened over
@@ -409,7 +432,7 @@ impl Render for Workspace {
                                                 cx,
                                             ))
                                     })
-                                    .when(vertical_tabs, |row| {
+                                    .when(vertical_tabs && !automatic_compact, |row| {
                                         row.child(
                                             div()
                                                 .debug_selector(|| "toggle-tab-sidebar".into())
@@ -483,22 +506,23 @@ impl Render for Workspace {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .px_1p5()
+                    .px(rems(layout.outer_gaps / 2. / 16.))
                     .pb_1p5()
-                    .gap_1p5()
+                    .gap(rems(ROW_GAP / 16.))
                     .on_drag_move(cx.listener(
-                        |this, event: &DragMoveEvent<SidebarDrag>, window, cx| {
-                            this.resize_sidebar(event, window, cx);
+                        move |this, event: &DragMoveEvent<SidebarDrag>, window, cx| {
+                            this.resize_sidebar(event, window, cx, layout);
                         },
                     ))
-                    // The vertical tab navigator remains independent of the Files panel.
                     .when(vertical_tabs, |row| {
                         row.child(
                             div()
                                 .id("vertical-tab-panel")
                                 .debug_selector(|| "tabs-slide-row".into())
-                                .w(rems(tabs_width / 16.))
-                                .mr(rems((tabs_gap - 6.) / 16.))
+                                .w(rems(layout.tabs.width / 16.))
+                                .min_w_0()
+                                .max_w(rems(layout.tabs.width / 16.))
+                                .mr(rems((layout.tabs.gap - ROW_GAP) / 16.))
                                 .flex_none()
                                 .h_full()
                                 .relative()
@@ -509,8 +533,11 @@ impl Render for Workspace {
                                         this.open_empty_area_menu(event.position, window, cx);
                                     }),
                                 )
-                                .child(sidebar_surface(Side::Tabs, self.render_tab_sidebar(cx)))
-                                .when(tabs_resizing || !self.sidebar_compact, |column| {
+                                .child(sidebar_surface(
+                                    Side::Tabs,
+                                    self.render_tab_sidebar(layout.tabs_compact, cx),
+                                ))
+                                .when(!layout.tabs_compact && layout.tabs.width > 0., |column| {
                                     column.child(self.sidebar_handle(Side::Tabs, cx))
                                 }),
                         )
@@ -534,7 +561,9 @@ impl Render for Workspace {
                             div()
                                 .id("files-sidebar-panel")
                                 .w(rems(files_width / 16.))
-                                .ml(rems((files_gap - 6.) / 16.))
+                                .min_w_0()
+                                .max_w(rems(files_width / 16.))
+                                .ml(rems((files_gap - ROW_GAP) / 16.))
                                 .flex_none()
                                 .h_full()
                                 .relative()
@@ -644,12 +673,19 @@ mod tests {
         // edge, so one rule covers both sidebars.
         let mut gesture = SidebarGesture::default();
         let saved = 420.;
-        assert_eq!(shown_sidebar_width(saved, 800.), 320.);
+        let rendered = shown_sidebar_width(saved, 800.);
+        assert_eq!(rendered, 320.);
         for pointer in [320., 370.] {
             let action = gesture.update(pointer, 800., true, true);
-            assert_eq!(drag_saved_width(action, pointer, 800., saved), None);
+            assert_eq!(
+                drag_saved_width(action, pointer, saved, rendered, rendered),
+                None
+            );
         }
         let action = gesture.update(300., 800., true, true);
-        assert_eq!(drag_saved_width(action, 300., 800., saved), Some(300.));
+        assert_eq!(
+            drag_saved_width(action, 300., saved, rendered, rendered),
+            Some(300.)
+        );
     }
 }

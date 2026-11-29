@@ -192,18 +192,13 @@ impl Workspace {
     pub(super) fn pane_sizes(&self, window: &Window) -> Vec<(PaneId, f32, f32)> {
         let viewport = window.viewport_size();
         let rem = |n: f32| f32::from(rems(n / 16.).to_pixels(window.rem_size()));
-        // Vertical tabs and Files are separate columns. Keep pane hit-testing
-        // and split-size calculations aligned with the actual rendered width.
-        let window_px =
-            f32::from(window.viewport_size().width) / (f32::from(window.rem_size()) / 16.);
-        let now = std::time::Instant::now();
-        let occupied = |side| {
-            let (width, gap) = self.visible_sidebar_geometry(side, window_px, now);
-            rem(width + gap)
-        };
+        // Match the rendered tabs and Files geometry, including the Files slide.
+        let window_px = f32::from(viewport.width) / (f32::from(window.rem_size()) / 16.);
+        let fraction = self.files_sidebar_fraction(std::time::Instant::now());
+        let layout = self.sidebar_layout(window_px, fraction);
         let w =
-            (f32::from(viewport.width) - rem(12.) - occupied(Side::Tabs) - occupied(Side::Files))
-                .max(0.);
+            rem(layout.chat_width
+                + (layout.right_dock.width + layout.right_dock.gap) * (1. - fraction));
         let h = f32::from(viewport.height) - rem(super::render::TITLE_BAR_HEIGHT + 6.);
         let mut out = Vec::new();
         if let Some(tree) = self.tab().and_then(|t| t.built_tree()) {

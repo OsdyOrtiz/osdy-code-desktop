@@ -110,8 +110,6 @@ actions!(
     ]
 );
 
-const COMPACT_SIDEBAR_WIDTH: f32 = 48.;
-
 /// What the window tells whoever embeds things in it (the sidebar's owner).
 pub enum WorkspaceEvent {
     /// A different workspace is shown, even if it has the same root.

@@ -10,7 +10,11 @@ const SESSION_INDENT: f32 = 8.;
 const GROUP_GAP: f32 = 6.;
 
 impl Workspace {
-    pub(super) fn render_compact_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_compact_sidebar(
+        &self,
+        can_expand: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut list = v_flex()
             .id("compact-workspaces")
             .debug_selector(|| "compact-workspaces".into())
@@ -239,7 +243,9 @@ impl Workspace {
             .items_center()
             .gap_1()
             .py_2()
-            .child(self.sidebar_compact_button(cx))
+            .when(can_expand, |rail| {
+                rail.child(self.sidebar_compact_button(cx))
+            })
             .child(list)
             .child(
                 Button::new("compact-new-workspace")

@@ -183,9 +183,9 @@ fn saved_title_in(pane: &SavedPane, language: gentle_core::i18n::Language) -> Sh
 
 impl Workspace {
     /// The left sidebar's content.
-    pub(super) fn render_tab_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.sidebar_compact {
-            self.render_compact_sidebar(cx)
+    pub(super) fn render_tab_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        if compact {
+            self.render_compact_sidebar(self.sidebar_compact, cx)
         } else {
             self.render_accordion_sidebar(cx)
         }

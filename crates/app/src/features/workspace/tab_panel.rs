@@ -1587,10 +1587,7 @@ pub(super) mod tests {
     #[gpui::test]
     fn sidebar_width_survives_compact_toggle_and_respects_limits(cx: &mut TestAppContext) {
         with_workspace(cx, vec![space_with("A", &[])], 0, |ws, _, cx| {
-            let width = |ws: &Workspace| {
-                ws.sidebar_geometry(super::Side::Tabs, 1600., std::time::Instant::now())
-                    .0
-            };
+            let width = |ws: &Workspace| ws.sidebar_layout(1600., 0.).tabs.width;
             // Compact is an explicit state change: it never moves the tabs
             // between the strip and the sidebar.
             ws.tab_layout = TabLayout::Vertical;
@@ -1615,13 +1612,12 @@ pub(super) mod tests {
     impl gpui_kit::Render for TestNavigator {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
             self.0.update(cx, |ws, cx| {
-                let (width, _) =
-                    ws.sidebar_geometry(super::Side::Tabs, 1600., std::time::Instant::now());
+                let layout = ws.sidebar_layout(1600., 0.);
                 gpui_kit::div()
                     .debug_selector(|| "test-navigator".into())
-                    .w(gpui_kit::rems(width / 16.))
+                    .w(gpui_kit::rems(layout.tabs.width / 16.))
                     .h(gpui_kit::px(400.))
-                    .child(ws.render_tab_sidebar(cx))
+                    .child(ws.render_tab_sidebar(layout.tabs_compact, cx))
             })
         }
     }
@@ -1811,12 +1807,10 @@ pub(super) mod tests {
             view.update(cx, |_, cx| cx.emit(SettingsEvent::TabLayoutChanged(layout)));
             workspace.read_with(cx, |ws, _| {
                 assert_eq!(ws.tab_layout, layout);
-                let (_, fraction) =
-                    ws.sidebar_geometry(super::Side::Tabs, 1600., std::time::Instant::now());
                 assert_eq!(
-                    fraction,
+                    ws.sidebar_layout(1600., 0.).tabs.width,
                     if layout == TabLayout::Vertical {
-                        1.
+                        ws.tabs_sidebar_width
                     } else {
                         0.
                     }
@@ -1839,11 +1833,10 @@ pub(super) mod tests {
                     !ws.tabs_sidebar_motion.advance(now, false),
                     "placement does not slide"
                 );
-                let (_, fraction) = ws.sidebar_geometry(super::Side::Tabs, 1600., now);
                 assert_eq!(
-                    fraction,
+                    ws.sidebar_layout(1600., 0.).tabs.width,
                     if layout == TabLayout::Vertical {
-                        1.
+                        ws.tabs_sidebar_width
                     } else {
                         0.
                     }
@@ -1852,11 +1845,26 @@ pub(super) mod tests {
         });
     }
 
-    #[gpui::test]
-    fn title_bar_compacts_without_hiding_and_placement_swaps_rendered_lists(
+    fn test_workspace_row(
         cx: &mut TestAppContext,
-    ) {
+    ) -> (gpui_kit::Entity<Workspace>, gpui_kit::VisualTestContext) {
         let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1])], 0);
+        workspace.update(cx, |ws, cx| {
+            ws.tab_layout = TabLayout::Vertical;
+            ws.tabs_sidebar_width = 480.;
+            ws.files_sidebar_width = 480.;
+            ws.sidebar_visible = true;
+            let sidebar = cx.new(|_| Invisible);
+            ws.set_sidebar(sidebar.into(), cx);
+        });
+        let visual = workspace_visual(cx, &workspace);
+        (workspace, visual)
+    }
+
+    fn workspace_visual(
+        cx: &mut TestAppContext,
+        workspace: &gpui_kit::Entity<Workspace>,
+    ) -> gpui_kit::VisualTestContext {
         let (handle, _) = cx
             .update(|cx| {
                 crate::shared::themes::init(cx);
@@ -1869,7 +1877,95 @@ pub(super) mod tests {
                 })
             })
             .unwrap();
-        let cx = &mut gpui_kit::VisualTestContext::from_window(handle, cx);
+        gpui_kit::VisualTestContext::from_window(handle, cx)
+    }
+
+    fn draw_workspace_row(cx: &mut gpui_kit::VisualTestContext, width: f32) {
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(700.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_row_shares_width_and_restores_preferences_after_resize(cx: &mut TestAppContext) {
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        let assert_widths = |cx: &mut gpui_kit::VisualTestContext, tabs, chat, files| {
+            for (selector, width) in [
+                ("tabs-slide-row", Some(tabs)),
+                ("sidebar-adjacent-body", Some(chat)),
+                ("files-slide-surface", files),
+            ] {
+                assert_eq!(
+                    cx.debug_bounds(selector).map(|b| f32::from(b.size.width)),
+                    width,
+                    "{selector}"
+                );
+            }
+        };
+        draw_workspace_row(cx, 1600.);
+        assert_widths(cx, 480., 616., Some(480.));
+        draw_workspace_row(cx, 1450.);
+        assert_widths(cx, 480., 500., Some(446.));
+        draw_workspace_row(cx, 750.);
+        assert_widths(cx, 48., 684., None);
+        assert!(cx.debug_bounds("compact-tab-1").is_some());
+        assert!(cx.debug_bounds("horizontal-tab-strip").is_none());
+        assert!(cx.debug_bounds("workspace-sidebar-search").is_none());
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| (
+                ws.tabs_sidebar_width,
+                ws.files_sidebar_width,
+                ws.sidebar_compact()
+            )),
+            (480., 480., false)
+        );
+        draw_workspace_row(cx, 1600.);
+        assert_widths(cx, 480., 616., Some(480.));
+        assert!(cx.debug_bounds("workspace-sidebar-search").is_some());
+    }
+
+    #[gpui::test]
+    fn workspace_row_drag_respects_the_shared_edge_and_saves_the_clamped_width(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        draw_workspace_row(cx, 1450.);
+        let files = cx.debug_bounds("files-slide-surface").unwrap();
+        let at = |width| point(files.right() - px(width), files.center().y);
+        let start = point(files.left() - px(3.), files.center().y);
+        let modifiers = Modifiers::none();
+        let saved = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, _| ws.files_sidebar_width)
+        };
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(at(465.), Some(MouseButton::Left), modifiers);
+        cx.simulate_mouse_move(at(460.), Some(MouseButton::Left), modifiers);
+        assert_eq!(
+            saved(cx),
+            480.,
+            "dragging outward at a shared cap keeps the saved width"
+        );
+        cx.simulate_mouse_move(at(180.), Some(MouseButton::Left), modifiers);
+        cx.simulate_mouse_up(at(180.), MouseButton::Left, modifiers);
+        assert_eq!(saved(cx), 200.);
+        draw_workspace_row(cx, 1600.);
+        assert_eq!(
+            cx.debug_bounds("files-slide-surface").unwrap().size.width,
+            px(200.)
+        );
+    }
+
+    #[gpui::test]
+    fn title_bar_compacts_without_hiding_and_placement_swaps_rendered_lists(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1])], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
         let assert_drawn = |cx: &mut gpui_kit::VisualTestContext, vertical: bool| {
             cx.update(|window, cx| {
                 let _ = window.draw(cx);

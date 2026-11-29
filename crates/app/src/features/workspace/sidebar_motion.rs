@@ -1,8 +1,13 @@
 //! The Files visibility transition never interpolates the persisted resize width.
 
 use super::*;
-use gentle_core::workspaces::{SidebarSlide, shown_sidebar_width};
+use gentle_core::workspaces::{
+    SidebarSlide,
+    layout::{LayoutRequest, TabsNavigator, WidthAllocation, allocate},
+};
 use std::time::Instant;
+
+pub(super) const ROW_GAP: f32 = 6.;
 
 #[derive(Default)]
 pub(super) struct SidebarMotion {
@@ -17,10 +22,6 @@ impl SidebarMotion {
         let now = Instant::now();
         let from = self.fraction(was_open, now);
         self.slide = (!reduce_motion).then(|| (now, SidebarSlide::new(from, !was_open)));
-    }
-
-    fn allocation(&self, width: f32, fraction: f32) -> f32 {
-        width * fraction
     }
 
     fn fraction(&self, open: bool, now: Instant) -> f32 {
@@ -43,32 +44,26 @@ impl SidebarMotion {
 }
 
 impl Workspace {
-    /// The visible panel and inner gap, shared by layout and painting.
-    pub(super) fn visible_sidebar_geometry(
-        &self,
-        side: Side,
-        window: f32,
-        now: Instant,
-    ) -> (f32, f32) {
-        let (width, fraction) = self.sidebar_geometry(side, window, now);
-        (
-            self.sidebar_allocation(side, width, fraction, now),
-            6. * fraction,
-        )
+    /// One budget for both sidebars. The Files slide only changes how much of
+    /// its allocation is painted; it never changes the requested width.
+    pub(super) fn sidebar_layout(&self, window: f32, files_fraction: f32) -> WidthAllocation {
+        allocate(&LayoutRequest {
+            window_width: window,
+            tabs: self.tabs_sidebar_visible().then_some(TabsNavigator {
+                saved_width: self.tabs_sidebar_width,
+                compact: self.sidebar_compact,
+            }),
+            right_dock: (self.sidebar.is_some() && (self.sidebar_visible || files_fraction > 0.))
+                .then_some(self.files_sidebar_width),
+            outer_gaps: 2. * ROW_GAP,
+            panel_gap: ROW_GAP,
+            ..LayoutRequest::default()
+        })
     }
 
-    pub(super) fn sidebar_allocation(
-        &self,
-        side: Side,
-        width: f32,
-        fraction: f32,
-        _now: Instant,
-    ) -> f32 {
-        match side {
-            Side::Tabs => &self.tabs_sidebar_motion,
-            Side::Files => &self.files_sidebar_motion,
-        }
-        .allocation(width, fraction)
+    pub(super) fn files_sidebar_fraction(&self, now: Instant) -> f32 {
+        self.files_sidebar_motion
+            .fraction(self.sidebar_visible, now)
     }
 
     pub(super) fn sidebar_motion_mut(&mut self, side: Side) -> &mut SidebarMotion {
@@ -88,30 +83,5 @@ impl Workspace {
                 .active_drag
                 .upgrade()
                 .is_some_and(|revision| revision.get() == motion.revision)
-    }
-
-    /// The full content width and the fraction allocated to it in the row.
-    pub(super) fn sidebar_geometry(&self, side: Side, window: f32, now: Instant) -> (f32, f32) {
-        let (saved, fraction) = match side {
-            Side::Tabs => (
-                self.tabs_sidebar_width,
-                if self.tabs_sidebar_visible() { 1. } else { 0. },
-            ),
-            Side::Files => (
-                self.files_sidebar_width,
-                if self.sidebar.is_some() {
-                    self.files_sidebar_motion
-                        .fraction(self.sidebar_visible, now)
-                } else {
-                    0.
-                },
-            ),
-        };
-        let width = if matches!(side, Side::Tabs) && self.sidebar_compact {
-            COMPACT_SIDEBAR_WIDTH
-        } else {
-            shown_sidebar_width(saved, window)
-        };
-        (width, fraction)
     }
 }
