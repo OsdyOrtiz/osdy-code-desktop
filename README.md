@@ -4,7 +4,7 @@
   <img src="packaging/icons/icon-512.png" width="160" alt="Osdy Code raccoon icon">
 </div>
 
-<h1 align="center">Osdy Code Desktop</h1>
+<h1 align="center">Osdy Code </h1>
 
 <p align="center">A personal fork of <a href="https://github.com/Gentleman-Programming/gentle-shell-gpui">Gentleman-Programming/gentle-shell-gpui</a>.</p>
 
