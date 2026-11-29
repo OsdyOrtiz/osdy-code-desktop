@@ -101,7 +101,9 @@ fn reached_record(
     own: Option<PathBuf>,
 ) -> Option<PathBuf> {
     match inherited {
-        Some(path) if !overridden && !path.is_empty() => Some(PathBuf::from(path)),
+        // Only while it exists: a command that then starts the app polls
+        // the record that app writes, its own.
+        Some(path) if !overridden && Path::new(&path).is_file() => Some(PathBuf::from(path)),
         _ => own,
     }
 }
@@ -509,15 +511,25 @@ mod tests {
     #[test]
     fn commands_reach_the_app_that_started_their_agent_unless_told_otherwise() {
         use super::reached_record;
+        let dir = std::env::temp_dir().join(format!("ocd-reached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recorded = dir.join("instance.json");
+        std::fs::write(&recorded, "{}").unwrap();
         let own = Some(std::path::PathBuf::from("own/instance.json"));
-        let app = Some("app/instance.json".into());
+        let app = Some(recorded.clone().into_os_string());
         assert_eq!(
             reached_record(false, app.clone(), own.clone()),
-            Some("app/instance.json".into())
+            Some(recorded)
         );
         // A data folder the user set for the command wins.
         assert_eq!(reached_record(true, app, own.clone()), own);
         assert_eq!(reached_record(false, Some("".into()), own.clone()), own);
         assert_eq!(reached_record(false, None, own.clone()), own);
+        // A record that is gone (its app quit and removed it) leaves the
+        // command to its own: the app it starts records itself there.
+        let gone = Some(dir.join("gone.json").into_os_string());
+        assert_eq!(reached_record(false, gone, own.clone()), own);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
