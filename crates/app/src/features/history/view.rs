@@ -21,7 +21,7 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::graph::{self, RowGraph};
+use super::graph::{self, LaneLayout, RowGraph};
 use super::ops::Ask;
 use super::{HistoryView, Line, Outcome};
 use crate::features::git::{Scope, ops::Lfs};
@@ -649,12 +649,13 @@ impl HistoryView {
     }
 
     fn graph_cell(&self, graph: RowGraph) -> Div {
+        let layout = LaneLayout::new(self.graph.width, self.width.get());
         div()
             .relative()
             .flex_none()
-            .w(px(graph::width(self.graph.width.max(1))))
+            .w(px(layout.width))
             .h_full()
-            .child(graph.element())
+            .child(graph.element(layout))
     }
 
     fn render_line(
