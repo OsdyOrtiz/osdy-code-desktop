@@ -520,10 +520,11 @@ impl SessionView {
                                     )
                                     .when_some(preview, |card, (_, count)| {
                                         let count_label = if open {
-                                            format!("{count} lines")
+                                            t("{count} lines")
                                         } else {
-                                            format!("12 of {count} lines")
-                                        };
+                                            t("12 of {count} lines")
+                                        }
+                                        .replace("{count}", &count.to_string());
                                         let count_selector = format!(
                                             "answer-code-count-{}-{}-{}-{}",
                                             key.0,
@@ -538,12 +539,12 @@ impl SessionView {
                                             key.1,
                                             key.2
                                         );
-                                        let label = if open { "Show less" } else { "Show more" };
-                                        let tip = if open {
+                                        let label = t(if open { "Show less" } else { "Show more" });
+                                        let tip = t(if open {
                                             "Click to collapse"
                                         } else {
                                             "Click to expand"
-                                        };
+                                        });
                                         card.child(
                                             h_flex()
                                                 .w_full()
@@ -1102,13 +1103,13 @@ impl SessionView {
     /// tab can do instead. Its conversation never resumes elsewhere on its
     /// own: a new one in the workspace starts empty.
     fn render_folder_missing(&self, cx: &mut Context<Self>) -> AnyElement {
-        let next = if self.backend.pending_session.is_some() {
+        let next = t(if self.backend.pending_session.is_some() {
             "Its conversation stays with this folder and resumes here once the folder is back \
              (the worktree restored, the drive plugged in). A new conversation in the workspace \
              starts empty."
         } else {
             "It starts here once the folder is back (the worktree restored, the drive plugged in)."
-        };
+        });
         ui::card()
             .mt_6()
             .mx_auto()
@@ -1130,7 +1131,7 @@ impl SessionView {
                             .text_size(rems(14. / 16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::danger())
-                            .child("Folder not found"),
+                            .child(t("Folder not found")),
                     ),
             )
             .child(
@@ -1150,7 +1151,7 @@ impl SessionView {
                 h_flex()
                     .gap_2()
                     .child(folder_missing_action("folder-missing-close", |button| {
-                        button.ghost().label("Close tab").on_click(
+                        button.ghost().label(t("Close tab")).on_click(
                             cx.listener(|_, _, _, cx| cx.emit(super::SessionEvent::CloseRequested)),
                         )
                     }))
@@ -1158,7 +1159,7 @@ impl SessionView {
                         button
                             .ghost()
                             .icon(Icon::new(IconName::RotateCw))
-                            .label("Try again")
+                            .label(t("Try again"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.retry_start(window, cx)),
                             )
@@ -1169,7 +1170,7 @@ impl SessionView {
                         |button| {
                             button
                                 .primary()
-                                .label("New conversation in workspace")
+                                .label(t("New conversation in workspace"))
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     cx.emit(super::SessionEvent::NewInWorkspace)
                                 }))
@@ -3670,13 +3671,13 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Copy))
-                    .tooltip("Copy")
+                    .tooltip(t("Copy"))
                     .on_click(move |_, window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
                         window.push_notification(
-                            gpui_kit::component::notification::Notification::success(
+                            gpui_kit::component::notification::Notification::success(t(
                                 "Copied to the clipboard.",
-                            ),
+                            )),
                             cx,
                         );
                     }),

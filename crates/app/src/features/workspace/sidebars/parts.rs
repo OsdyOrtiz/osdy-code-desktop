@@ -148,7 +148,9 @@ impl Workspace {
         let tip = tab.tooltip();
         let selected = self.is_tab_selected(tab.space, tab.id);
         let id = tab.id;
-        let close_tip: SharedString = format!("Close tab \"{}\"", tab.title).into();
+        let close_tip: SharedString = crate::shared::i18n::t("Close tab \"{title}\"")
+            .replace("{title}", &tab.title)
+            .into();
         let row = h_flex()
             .id(SharedString::from(format!(
                 "sidebar-tab-{}-{}",

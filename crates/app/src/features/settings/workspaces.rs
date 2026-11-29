@@ -7,10 +7,13 @@ use gpui_kit::*;
 
 use super::SettingsView;
 use super::layout::{control, section};
-use crate::{features::workspace::last_tab, shared::ui};
+use crate::{
+    features::workspace::last_tab,
+    shared::{i18n::t, ui},
+};
 
 fn hint(choice: LastTabClose) -> &'static str {
-    match choice {
+    t(match choice {
         LastTabClose::Ask => {
             "Closing the last tab of a workspace asks whether to close the workspace too. The only workspace always stays open."
         }
@@ -18,19 +21,19 @@ fn hint(choice: LastTabClose) -> &'static str {
             "Closing the last tab of a workspace closes the workspace too and shows the previous one. The only workspace always stays open."
         }
         LastTabClose::KeepOpen => "Closing the last tab of a workspace leaves it open and empty.",
-    }
+    })
 }
 
 impl SettingsView {
     pub(super) fn workspaces_section(&self, cx: &mut Context<Self>) -> Div {
         let choice = last_tab::choice(cx);
-        section(IconName::LayoutDashboard, "Workspaces")
+        section(IconName::LayoutDashboard, t("Workspaces"))
             .child(control(
-                "Last tab closes",
+                t("Last tab closes"),
                 false,
                 ui::segmented(
                     "workspaces-last-tab",
-                    &LastTabClose::ALL.map(LastTabClose::label),
+                    &LastTabClose::ALL.map(|choice| t(choice.label())),
                     LastTabClose::ALL.iter().position(|c| *c == choice),
                     cx.listener(|_, index: &usize, _, cx| {
                         last_tab::set_choice(LastTabClose::ALL[*index], cx);

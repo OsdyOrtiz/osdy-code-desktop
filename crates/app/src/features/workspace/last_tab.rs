@@ -9,7 +9,7 @@ use gentle_core::workspaces::LastTabClose;
 use gpui_kit::component::checkbox::Checkbox;
 
 use super::*;
-use crate::shared::themes;
+use crate::shared::{i18n::t, themes};
 
 /// The choice in force.
 pub(super) struct Choice(pub(super) LastTabClose);
@@ -89,19 +89,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let name = self.spaces[space].name.clone();
-        let title = format!("Close the workspace \u{201c}{name}\u{201d} too?");
+        let title = t("Close the workspace “{name}” too?").replace("{name}", &name);
         let shows = self
             .previous_workspace(space)
             .filter(|_| space == self.current)
             .map(|previous| {
-                format!(
-                    " Closing it shows \u{201c}{}\u{201d}.",
-                    self.spaces[previous].name
-                )
+                t(" Closing it shows “{name}”.").replace("{name}", &self.spaces[previous].name)
             })
             .unwrap_or_default();
-        let description =
-            format!("That was its last tab.{shows} Files and conversations stay on disk.");
+        let description = t("That was its last tab.{shows} Files and conversations stay on disk.")
+            .replace("{shows}", &shows);
         let remember = Rc::new(Cell::new(false));
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -117,15 +114,15 @@ impl Workspace {
                         Checkbox::new("close-workspace-remember")
                             .small()
                             .checked(remember.get())
-                            .label("Don't ask again")
+                            .label(t("Don't ask again"))
                             .on_click(move |checked: &bool, window, _| {
                                 tick.set(*checked);
                                 window.refresh();
                             }),
                     ),
                 )
-                .ok_text(LastTabClose::CloseWorkspace.label())
-                .cancel_text(LastTabClose::KeepOpen.label())
+                .ok_text(t(LastTabClose::CloseWorkspace.label()))
+                .cancel_text(t(LastTabClose::KeepOpen.label()))
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     if close_remember.get() {

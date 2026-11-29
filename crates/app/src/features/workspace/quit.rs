@@ -4,6 +4,7 @@
 //! terminals, unsaved files. Otherwise the app quits at once, as before.
 
 use crate::features::terminal::TerminalView;
+use crate::shared::i18n::{language, t};
 use gentle_core::quit::Running;
 
 use super::*;
@@ -66,7 +67,7 @@ impl Workspace {
     /// quit). When work would stop it asks instead, and quits on
     /// "Quit anyway".
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(description) = self.running_work(cx).warning() else {
+        let Some(description) = self.running_work(cx).warning(language()) else {
             return true;
         };
         let asking = cx.try_global::<Asking>().is_some_and(|asking| asking.0);
@@ -78,9 +79,10 @@ impl Workspace {
         cx.set_global(Asking(true));
         window.open_alert_dialog(cx, move |alert, _, _| {
             alert
-                .title("Quit Osdy Code?")
+                .title(t("Quit Osdy Code?"))
                 .description(description.clone())
-                .ok_text("Quit anyway")
+                .ok_text(t("Quit anyway"))
+                .cancel_text(t("Cancel"))
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(|_, _, cx| {

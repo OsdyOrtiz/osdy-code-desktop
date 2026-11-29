@@ -619,6 +619,15 @@ fn long_answer_code_card_can_expand_and_collapse(cx: &mut TestAppContext) {
     assert!(drawn(cx, "answer-code-count-0-0-0-13-lines"));
     click(cx, "answer-code-collapse-0-0-0");
     assert!(drawn(cx, "answer-code-expand-0-0-0"));
+
+    crate::shared::i18n::with_test_language(gentle_core::i18n::Language::Spanish, || {
+        view.update(cx, |_, cx| cx.notify());
+        assert!(drawn(cx, "answer-code-label-Mostrar más"));
+        assert!(drawn(cx, "answer-code-count-0-0-0-12-de-13-líneas"));
+        click(cx, "answer-code-expand-0-0-0");
+        assert!(drawn(cx, "answer-code-label-Mostrar menos"));
+        assert!(drawn(cx, "answer-code-count-0-0-0-13-líneas"));
+    });
 }
 
 #[gpui::test]

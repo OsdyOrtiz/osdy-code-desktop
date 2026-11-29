@@ -144,7 +144,9 @@ impl Workspace {
                     cx.notify();
                 } else {
                     window.push_notification(
-                        Notification::info("Open an agent tab first to view its agents and jobs."),
+                        Notification::info(crate::shared::i18n::t(
+                            "Open an agent tab first to view its agents and jobs.",
+                        )),
                         cx,
                     );
                 }

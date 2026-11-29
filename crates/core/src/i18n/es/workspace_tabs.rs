@@ -156,6 +156,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Move up" => "Mover arriba",
         "Move down" => "Mover abajo",
         "Close tab" => "Cerrar pestaña",
+        "Close tab \"{title}\"" => "Cerrar pestaña «{title}»",
         "Pin {count} tabs" => "Fijar {count} pestañas",
         "Unpin {count} tabs" => "Desfijar {count} pestañas",
         "Close {count} tabs" => "Cerrar {count} pestañas",
@@ -251,6 +252,49 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "All" => "Todo",
         "Commands" => "Comandos",
         "Workspaces" => "Espacios de trabajo",
+        "Last tab closes" => "Al cerrar la última pestaña",
+        "Close workspace" => "Cerrar el espacio de trabajo",
+        "Keep it open" => "Mantenerlo abierto",
+        "Closing the last tab of a workspace asks whether to close the workspace too. The only workspace always stays open." => {
+            "Al cerrar la última pestaña, se te pregunta si también quieres cerrar el espacio de trabajo. Si solo hay uno, siempre se mantiene abierto."
+        }
+        "Closing the last tab of a workspace closes the workspace too and shows the previous one. The only workspace always stays open." => {
+            "Al cerrar la última pestaña, también se cierra el espacio de trabajo y se muestra el anterior. Si solo hay uno, siempre se mantiene abierto."
+        }
+        "Closing the last tab of a workspace leaves it open and empty." => {
+            "Al cerrar la última pestaña, el espacio de trabajo se queda abierto y vacío."
+        }
+        "Close the workspace “{name}” too?" => {
+            "¿También quieres cerrar el espacio de trabajo «{name}»?"
+        }
+        " Closing it shows “{name}”." => " Al cerrarlo, se mostrará «{name}».",
+        "That was its last tab.{shows} Files and conversations stay on disk." => {
+            "Esa era su última pestaña.{shows} Los archivos y las conversaciones se conservan en el disco."
+        }
+        "Don't ask again" => "No volver a preguntar",
+        "Folder not found: {path}. The {pane} opened in {fallback} instead." => {
+            "No se encontró la carpeta: {path}. En su lugar, se abrió el {pane} en {fallback}."
+        }
+        "Git pane" => "panel de Git",
+        "Tower pane" => "panel de Gentle Tower",
+        "Quit Osdy Code?" => "¿Salir de Osdy Code?",
+        "Quit anyway" => "Salir de todos modos",
+        "{count} agent at work" => "{count} agente en marcha",
+        "{count} agents at work" => "{count} agentes en marcha",
+        "{count} agent waiting for your answer" => "{count} agente que espera tu respuesta",
+        "{count} agents waiting for your answer" => "{count} agentes que esperan tu respuesta",
+        "{count} background job" => "{count} tarea en segundo plano",
+        "{count} background jobs" => "{count} tareas en segundo plano",
+        "{count} command running in a terminal" => "{count} comando en ejecución en un terminal",
+        "{count} commands running in terminals" => "{count} comandos en ejecución en terminales",
+        "Quitting stops {items}." => "Salir detiene {items}.",
+        "Unsaved edits in {count} file are lost." => {
+            "Se perderán los cambios sin guardar en {count} archivo."
+        }
+        "Unsaved edits in {count} files are lost." => {
+            "Se perderán los cambios sin guardar en {count} archivos."
+        }
+        "Conversations stay on disk." => "Las conversaciones se conservan en el disco.",
         "Branches" => "Ramas",
         "Search commands, workspaces, files…" => {
             "Buscar comandos, espacios de trabajo, archivos…"

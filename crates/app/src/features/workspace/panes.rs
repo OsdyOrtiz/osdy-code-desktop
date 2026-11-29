@@ -1,6 +1,9 @@
 //! Pane creation, preview placement, focus, splits, closing and swapping.
 
+use gentle_core::i18n::fill;
+
 use super::*;
+use crate::shared::i18n::t;
 
 impl Workspace {
     /// A browser must occupy its own tab, whether already there or incoming.
@@ -679,15 +682,20 @@ impl Workspace {
                 crate::cli::default_cwd()
             };
             window.push_notification(
-                Notification::warning(format!(
-                    "Folder not found: {}. The {} opened in {} instead.",
-                    saved.cwd.display(),
-                    match saved.kind {
-                        PaneKind::History => "Git pane",
-                        PaneKind::Tower => "Tower pane",
-                        _ => "terminal",
-                    },
-                    instead.display()
+                Notification::warning(fill(
+                    t("Folder not found: {path}. The {pane} opened in {fallback} instead."),
+                    &[
+                        ("path", &saved.cwd.to_string_lossy()),
+                        (
+                            "pane",
+                            t(match saved.kind {
+                                PaneKind::History => "Git pane",
+                                PaneKind::Tower => "Tower pane",
+                                _ => "terminal",
+                            }),
+                        ),
+                        ("fallback", &instead.to_string_lossy()),
+                    ],
                 )),
                 cx,
             );

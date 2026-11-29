@@ -4,6 +4,8 @@
 //! Windows its process tree and the job object) and closes every
 //! terminal's shell with what runs in it.
 
+use crate::i18n::{Language, tr};
+
 /// What quitting now would interrupt or lose, across every workspace.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Running {
@@ -27,53 +29,66 @@ impl Running {
     }
 
     /// The question's text; none when quitting interrupts nothing.
-    pub fn warning(&self) -> Option<String> {
+    pub fn warning(&self, language: Language) -> Option<String> {
         if self.is_empty() {
             return None;
         }
         let stops: Vec<String> = [
-            (self.agents_working, "agent at work", "agents at work"),
+            (
+                self.agents_working,
+                "{count} agent at work",
+                "{count} agents at work",
+            ),
             (
                 self.agents_waiting,
-                "agent waiting for your answer",
-                "agents waiting for your answer",
+                "{count} agent waiting for your answer",
+                "{count} agents waiting for your answer",
             ),
-            (self.subagents, "subagent", "subagents"),
-            (self.jobs, "background job", "background jobs"),
+            (self.subagents, "{count} subagent", "{count} subagents"),
+            (
+                self.jobs,
+                "{count} background job",
+                "{count} background jobs",
+            ),
             (
                 self.terminals,
-                "command running in a terminal",
-                "commands running in terminals",
+                "{count} command running in a terminal",
+                "{count} commands running in terminals",
             ),
         ]
         .into_iter()
         .filter(|(n, ..)| *n > 0)
-        .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+        .map(|(n, one, many)| {
+            tr(language, if n == 1 { one } else { many }).replace("{count}", &n.to_string())
+        })
         .collect();
         let mut sentences = Vec::new();
         if !stops.is_empty() {
-            sentences.push(format!("Quitting stops {}.", join(&stops)));
+            sentences.push(
+                tr(language, "Quitting stops {items}.").replace("{items}", &join(language, &stops)),
+            );
         }
         if self.unsaved > 0 {
-            let files = if self.unsaved == 1 { "file" } else { "files" };
-            sentences.push(format!(
-                "Unsaved edits in {} {files} are lost.",
-                self.unsaved
-            ));
+            let template = if self.unsaved == 1 {
+                "Unsaved edits in {count} file are lost."
+            } else {
+                "Unsaved edits in {count} files are lost."
+            };
+            sentences.push(tr(language, template).replace("{count}", &self.unsaved.to_string()));
         }
         if self.agents_working + self.agents_waiting + self.subagents + self.jobs > 0 {
-            sentences.push("Conversations stay on disk.".to_string());
+            sentences.push(tr(language, "Conversations stay on disk.").to_string());
         }
         Some(sentences.join(" "))
     }
 }
 
 /// "a", "a and b", "a, b and c".
-fn join(items: &[String]) -> String {
+fn join(language: Language, items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [rest @ .., last] => format!("{}{}{last}", rest.join(", "), tr(language, " and ")),
     }
 }
 
@@ -83,7 +98,9 @@ mod tests {
 
     #[test]
     fn nothing_running_asks_nothing() {
-        assert_eq!(Running::default().warning(), None);
+        for language in Language::ALL {
+            assert_eq!(Running::default().warning(language), None);
+        }
     }
 
     #[test]
@@ -97,10 +114,46 @@ mod tests {
             unsaved: 0,
         };
         assert_eq!(
-            running.warning().as_deref(),
+            running.warning(Language::English).as_deref(),
             Some(
                 "Quitting stops 2 agents at work, 1 agent waiting for your answer, 3 subagents, \
                  1 background job and 1 command running in a terminal. Conversations stay on disk."
+            )
+        );
+    }
+
+    #[test]
+    fn spanish_warning_localizes_counts_and_preserves_what_would_stop() {
+        let singular = Running {
+            agents_working: 1,
+            agents_waiting: 1,
+            subagents: 1,
+            jobs: 1,
+            terminals: 1,
+            unsaved: 1,
+        };
+        assert_eq!(
+            singular.warning(Language::Spanish).as_deref(),
+            Some(
+                "Salir detiene 1 agente en marcha, 1 agente que espera tu respuesta, 1 subagente, \
+                 1 tarea en segundo plano y 1 comando en ejecución en un terminal. \
+                 Se perderán los cambios sin guardar en 1 archivo. Las conversaciones se conservan en el disco."
+            )
+        );
+        let plural = Running {
+            agents_working: 2,
+            agents_waiting: 2,
+            subagents: 2,
+            jobs: 2,
+            terminals: 2,
+            unsaved: 2,
+        };
+        assert_eq!(
+            plural.warning(Language::Spanish).as_deref(),
+            Some(
+                "Salir detiene 2 agentes en marcha, 2 agentes que esperan tu respuesta, 2 subagentes, \
+                 2 tareas en segundo plano y 2 comandos en ejecución en terminales. \
+                 Se perderán los cambios sin guardar en 2 archivos. Las conversaciones se conservan en el disco."
             )
         );
     }
@@ -113,7 +166,7 @@ mod tests {
             ..Running::default()
         };
         assert_eq!(
-            running.warning().as_deref(),
+            running.warning(Language::English).as_deref(),
             Some(
                 "Quitting stops 2 commands running in terminals. Unsaved edits in 1 file are lost."
             )
@@ -123,8 +176,18 @@ mod tests {
             ..Running::default()
         };
         assert_eq!(
-            unsaved.warning().as_deref(),
+            unsaved.warning(Language::English).as_deref(),
             Some("Unsaved edits in 3 files are lost.")
+        );
+        assert_eq!(
+            running.warning(Language::Spanish).as_deref(),
+            Some(
+                "Salir detiene 2 comandos en ejecución en terminales. Se perderán los cambios sin guardar en 1 archivo."
+            )
+        );
+        assert_eq!(
+            unsaved.warning(Language::Spanish).as_deref(),
+            Some("Se perderán los cambios sin guardar en 3 archivos.")
         );
     }
 }
