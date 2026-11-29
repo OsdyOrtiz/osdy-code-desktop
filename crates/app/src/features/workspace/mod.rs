@@ -349,6 +349,9 @@ struct SidebarDrag {
     owner: gpui::EntityId,
     revision: std::rc::Rc<std::cell::Cell<u64>>,
     gesture: std::cell::RefCell<gentle_core::workspaces::SidebarGesture>,
+    /// The last width this gesture saved, which the row may not have
+    /// painted yet.
+    written: std::cell::Cell<Option<f32>>,
 }
 
 impl SidebarDrag {
@@ -358,6 +361,7 @@ impl SidebarDrag {
             owner,
             revision: std::rc::Rc::new(std::cell::Cell::new(revision)),
             gesture: Default::default(),
+            written: Default::default(),
         }
     }
 }

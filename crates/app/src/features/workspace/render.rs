@@ -33,13 +33,15 @@ fn drag_saved_width(
     saved: f32,
     rendered: f32,
     limit: f32,
+    written: Option<f32>,
 ) -> Option<f32> {
     let Some(gentle_core::workspaces::SidebarDrag::Width(width)) = action else {
         return None;
     };
     // Dragging outward from an already constrained edge must not turn a
-    // temporary painted width into a smaller saved preference.
-    (saved <= rendered || pointer < rendered).then_some(width.min(limit))
+    // temporary painted width into a smaller saved preference. A saved width
+    // this gesture wrote itself, ahead of the next paint, is not that edge.
+    (saved <= rendered || pointer < rendered || written == Some(saved)).then_some(width.min(limit))
 }
 
 impl Workspace {
@@ -154,7 +156,11 @@ impl Workspace {
                 .borrow_mut()
                 .update(pointer, window_width, open && rendered > 0., held);
         let drag_revision = drag.revision.clone();
-        if let Some(w) = drag_saved_width(action, pointer, saved, rendered, rendered + growth) {
+        let written = drag.written.get();
+        if let Some(w) =
+            drag_saved_width(action, pointer, saved, rendered, rendered + growth, written)
+        {
+            drag.written.set(Some(w));
             match side {
                 Side::Tabs => self.resize_tab_sidebar(w, cx),
                 Side::Files if saved != w => {
@@ -678,14 +684,34 @@ mod tests {
         for pointer in [320., 370.] {
             let action = gesture.update(pointer, 800., true, true);
             assert_eq!(
-                drag_saved_width(action, pointer, saved, rendered, rendered),
+                drag_saved_width(action, pointer, saved, rendered, rendered, None),
                 None
             );
         }
         let action = gesture.update(300., 800., true, true);
         assert_eq!(
-            drag_saved_width(action, 300., saved, rendered, rendered),
+            drag_saved_width(action, 300., saved, rendered, rendered, None),
             Some(300.)
+        );
+    }
+
+    /// Several moves can land before the row paints again: a saved width
+    /// above the painted one that this same gesture wrote is not a capped
+    /// edge, so the next outward move still saves.
+    #[test]
+    fn moves_before_a_redraw_keep_saving_the_gestures_own_width() {
+        let mut gesture = SidebarGesture::default();
+        let rendered = 260.;
+        let action = gesture.update(410., 1600., true, true);
+        assert_eq!(
+            drag_saved_width(action, 410., 350., rendered, 1000., Some(350.)),
+            Some(410.)
+        );
+        // A saved width the gesture didn't write still reads as capped.
+        let action = gesture.update(420., 1600., true, true);
+        assert_eq!(
+            drag_saved_width(action, 420., 480., rendered, 1000., Some(350.)),
+            None
         );
     }
 }
