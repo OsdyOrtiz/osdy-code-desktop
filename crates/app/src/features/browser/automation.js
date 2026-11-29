@@ -483,6 +483,12 @@
 		return true;
 	}
 
+	function manualUntransformed(style) {
+		return (!style.zoom || style.zoom === "1" || style.zoom === "normal") &&
+			![style.transform, style.translate, style.rotate, style.scale, style.perspective, style.offsetPath]
+				.some(value => value && value !== "none");
+	}
+
 	function manualCornerInsets(el, width, height) {
 		const dx = Math.min(width / 4, 1), dy = Math.min(height / 4, 1);
 		const original = [[dx, dy], [dx, dy], [dx, dy], [dx, dy]];
@@ -513,14 +519,47 @@
 		for (let node = el; node; node = node.parentElement) {
 			const s = node === el ? style : getComputedStyle(node);
 			if (node.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
-				(s.zoom && s.zoom !== "1" && s.zoom !== "normal") || (s.clip && s.clip !== "auto") ||
+				!manualUntransformed(s) || (s.clip && s.clip !== "auto") ||
 				[s.cornerTopLeftShape, s.cornerTopRightShape, s.cornerBottomLeftShape, s.cornerBottomRightShape]
 					.some(value => value && value !== "round") ||
-				[s.transform, s.translate, s.rotate, s.scale, s.perspective, s.offsetPath, s.clipPath, s.webkitClipPath,
-					s.maskImage, s.webkitMaskImage, s.maskBorderSource, s.webkitMaskBoxImageSource]
+				[s.clipPath, s.webkitClipPath, s.maskImage, s.webkitMaskImage, s.maskBorderSource, s.webkitMaskBoxImageSource]
 					.some(value => value && value !== "none")) return original;
 		}
 		return adjusted;
+	}
+
+	function manualPaddingIcon(input, field, svg, box, style) {
+		const svgNamespace = "http://www.w3.org/2000/svg";
+		if (input.namespaceURI !== "http://www.w3.org/1999/xhtml" || input.localName !== "input" ||
+			input.type !== "text" || svg.parentElement !== input.parentElement ||
+			svg.namespaceURI !== svgNamespace || svg.localName !== "svg" ||
+			svg.getAttribute("aria-hidden") !== "true" || style.position !== "absolute" ||
+			style.overflowX !== "hidden" || style.overflowY !== "hidden" ||
+			(style.outlineStyle && style.outlineStyle !== "none") ||
+			[style.boxShadow, style.borderImageSource, style.backdropFilter, style.webkitBackdropFilter]
+				.some(value => value && value !== "none") || svg.getClientRects().length !== 1) return false;
+
+		const s = getComputedStyle(input);
+		if (s.direction !== "ltr" || s.writingMode !== "horizontal-tb" || s.textIndent !== "0px" ||
+			!manualUntransformed(s)) return false;
+		for (let node = svg; node; node = node.parentElement) {
+			const paint = node === svg ? style : getComputedStyle(node);
+			if (!manualUntransformed(paint) || [paint.filter, paint.webkitFilter, paint.webkitBoxReflect]
+				.some(value => value && value !== "none")) return false;
+		}
+		const [left, right, top, bottom, padding] =
+			[s.borderLeftWidth, s.borderRightWidth, s.borderTopWidth, s.borderBottomWidth, s.paddingLeft]
+				.map(value => /^\d+(?:\.\d+)?px$/.test(value) ? Number(value.slice(0, -2)) : NaN);
+		const paddingEdge = field.left + left + padding;
+		if (![left, right, top, bottom, paddingEdge, box.left, box.right, box.top, box.bottom].every(Number.isFinite) ||
+			!(box.left >= field.left + left && box.right <= paddingEdge && paddingEdge < field.right - right &&
+				box.top >= field.top + top && box.bottom <= field.bottom - bottom)) return false;
+
+		// Only non-focusable SVG drawing elements can share the root's viewport clip.
+		const takesFocus = node => node.hasAttribute("tabindex") || node.hasAttribute("focusable") || node.tabIndex >= 0;
+		return !takesFocus(svg) && [...svg.querySelectorAll("*")].every(node =>
+			node.namespaceURI === svgNamespace && (node.localName === "g" || node.localName === "path") &&
+			!takesFocus(node) && getComputedStyle(node).pointerEvents === "none");
 	}
 
 	function manualMeasure(id) {
@@ -534,7 +573,8 @@
 			!manualPainted(el) || getComputedStyle(el).contentVisibility === "hidden") {
 			throw fail("unsupported", "The target is not in the visible top-document viewport");
 		}
-		const { left, top, right, bottom, width, height } = el.getBoundingClientRect();
+		const field = el.getBoundingClientRect();
+		const { left, top, right, bottom, width, height } = field;
 		const vw = innerWidth, vh = innerHeight;
 		if (left < 0 || top < 0 || right > v.width || bottom > v.height ||
 			el.getClientRects().length !== 1) {
@@ -551,12 +591,18 @@
 		// Hit-testing skips pointer-disabled layers even when they paint above
 		// the target. Reject an unrelated rendered overlap rather than guess
 		// its paint or stacking order.
+		let paddingIcon;
 		for (const layer of document.querySelectorAll("*")) {
-			if (layer.contains(el) || el.contains(layer) ||
-				getComputedStyle(layer).pointerEvents !== "none") continue;
+			if (layer.contains(el) || el.contains(layer) || paddingIcon?.contains(layer)) continue;
+			const style = getComputedStyle(layer);
+			if (style.pointerEvents !== "none") continue;
 			const box = layer.getBoundingClientRect();
 			if (box.width > 0 && box.height > 0 && box.left < right && box.right > left &&
 				box.top < bottom && box.bottom > top && manualPainted(layer)) {
+				if (manualPaddingIcon(el, field, layer, box, style)) {
+					paddingIcon = layer;
+					continue;
+				}
 				throw fail("unsupported", "The target is covered or clipped");
 			}
 		}
