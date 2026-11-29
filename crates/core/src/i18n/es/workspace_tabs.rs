@@ -167,8 +167,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Drag to resize · double-click to reset" => {
             "Arrastra para cambiar el tamaño · haz doble clic para restablecerlo"
         }
-        "Hide workspace sidebar" => "Ocultar la barra de espacios de trabajo",
-        "Show workspace sidebar" => "Mostrar la barra de espacios de trabajo",
         "Commands ({shortcut})" => "Comandos ({shortcut})",
         "Hide Files sidebar ({shortcut})" => "Ocultar la barra de archivos ({shortcut})",
         "Show Files sidebar ({shortcut})" => "Mostrar la barra de archivos ({shortcut})",

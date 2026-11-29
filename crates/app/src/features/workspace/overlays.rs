@@ -562,9 +562,6 @@ impl Workspace {
                 SettingsEvent::SidebarCompactChanged(compact) => {
                     this.set_sidebar_compact(*compact, cx);
                 }
-                SettingsEvent::TabsSidebarHidden(hidden) => {
-                    this.set_tabs_sidebar_hidden(*hidden, cx);
-                }
                 SettingsEvent::FilesSidebarShown(shown) => {
                     if this.sidebar_visible != *shown {
                         this.toggle_sidebar(cx);

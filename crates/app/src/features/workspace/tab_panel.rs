@@ -11,8 +11,7 @@ fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
 
 impl Workspace {
     /// The main navigator stays on the left; this button only switches
-    /// between the expanded panel and the narrow icon rail. Hiding is a
-    /// separate, persisted state.
+    /// between the expanded panel and the narrow icon rail. Tabs stay visible.
     pub(super) fn toggle_sidebar_compact(&mut self, cx: &mut Context<Self>) {
         self.set_sidebar_compact(!self.sidebar_compact, cx);
     }
@@ -29,9 +28,9 @@ impl Workspace {
     }
 
     /// Whether the left navigator's vertical panel is showing (expanded or
-    /// rail), independent of tab placement.
+    /// rail). The title-bar strip is its alternative, never an extra list.
     pub(super) fn tabs_sidebar_visible(&self) -> bool {
-        self.tab_layout == TabLayout::Vertical && !self.tabs_sidebar_hidden
+        self.tab_layout == TabLayout::Vertical
     }
 
     /// Live state for the Configuration screen, which observes the workspace
@@ -44,39 +43,9 @@ impl Workspace {
         self.sidebar_compact
     }
 
-    pub fn tabs_sidebar_hidden(&self) -> bool {
-        self.tabs_sidebar_hidden
-    }
-
-    /// Show or hide the vertical navigator without touching tab placement,
-    /// the compact rail, the active tab or the saved width. Hiding a
-    /// horizontal layout is a no-op: the panel is already in the title bar.
-    pub(super) fn set_tabs_sidebar_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.tab_layout != TabLayout::Vertical || self.tabs_sidebar_hidden == hidden {
-            return;
-        }
-        self.cancel_workspace_rename_state(cx);
-        self.tabs_sidebar_motion
-            .retarget(!self.tabs_sidebar_hidden, cx.reduce_motion());
-        self.tabs_sidebar_hidden = hidden;
-        self.schedule_save(cx);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_tabs_sidebar(&mut self, cx: &mut Context<Self>) {
-        if self.tab_layout == TabLayout::Vertical {
-            self.set_tabs_sidebar_hidden(!self.tabs_sidebar_hidden, cx);
-        }
-    }
-
-    /// Resize only the expanded navigator, keeping its width while compact
-    /// or hidden.
+    /// Resize only the expanded navigator, keeping its width while compact.
     pub(super) fn resize_tab_sidebar(&mut self, width: f32, cx: &mut Context<Self>) {
-        if self.tab_layout != TabLayout::Vertical
-            || self.sidebar_compact
-            || self.tabs_sidebar_hidden
-            || !width.is_finite()
-        {
+        if !self.tabs_sidebar_visible() || self.sidebar_compact || !width.is_finite() {
             return;
         }
         let width = gentle_core::workspaces::saved_sidebar_width(width);
@@ -93,15 +62,9 @@ impl Workspace {
             return;
         }
         self.cancel_workspace_rename_state(cx);
-        // Animate only when the panel's effective visibility actually
-        // changes. A hidden vertical panel stays hidden (and unmounted)
-        // across a round trip through horizontal, so it never flashes in.
-        let was_open = self.tabs_sidebar_visible();
-        let will_open = layout == TabLayout::Vertical && !self.tabs_sidebar_hidden;
-        if was_open != will_open {
-            self.tabs_sidebar_motion
-                .retarget(was_open, cx.reduce_motion());
-        }
+        // Invalidate any drag from the previous presentation and replace
+        // the tab list in one frame rather than sliding the navigator.
+        self.tabs_sidebar_motion.revision += 1;
         self.tab_layout = layout;
         // File browsing is a separate right sidebar; switching tab placement
         // must neither open nor hide that independent panel.
@@ -1136,7 +1099,6 @@ pub(super) mod tests {
                         tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         sidebar_compact: false,
-                        tabs_sidebar_hidden: false,
                         badge_picker: None,
                         open_menu: None,
                         workspace_rename: None,
@@ -1706,9 +1668,10 @@ pub(super) mod tests {
         assert!(bounds(cx, "test-navigator").size.width < expanded.size.width);
         assert!(workspace.read_with(cx, |ws, _| ws.sidebar_compact()));
         assert_eq!(
-            workspace.read_with(cx, |ws, _| (ws.tab_layout, ws.tabs_sidebar_hidden)),
-            (TabLayout::Vertical, false)
+            workspace.read_with(cx, |ws, _| ws.tab_layout),
+            TabLayout::Vertical
         );
+        assert!(workspace.read_with(cx, |ws, _| ws.tabs_sidebar_visible()));
 
         let expand = bounds(cx, toggle);
         cx.simulate_click(expand.center(), gpui_kit::Modifiers::none());
@@ -1771,80 +1734,48 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn hiding_and_reopening_preserves_width_active_tab_and_orientation(cx: &mut TestAppContext) {
+    fn orientation_round_trip_preserves_width_active_tab_and_files(cx: &mut TestAppContext) {
         with_workspace(cx, vec![space_with("A", &[1, 2, 3])], 0, |ws, _, cx| {
-            ws.tab_layout = TabLayout::Vertical;
-            ws.sidebar_compact = false;
-            ws.tabs_sidebar_hidden = false;
+            ws.set_tab_layout(TabLayout::Vertical, cx);
             ws.resize_tab_sidebar(345., cx);
             ws.space_mut().active = 2;
-            assert!(ws.tabs_sidebar_visible());
+            ws.sidebar_visible = true;
 
-            ws.set_tabs_sidebar_hidden(true, cx);
-            assert!(!ws.tabs_sidebar_visible());
-            assert_eq!(ws.tab_layout, TabLayout::Vertical, "hiding never reorients");
-            assert_eq!(ws.space().active, 2, "hiding keeps the active tab");
-            assert_eq!(ws.tabs_sidebar_width, 345., "hiding keeps the saved width");
-
-            ws.set_tabs_sidebar_hidden(false, cx);
-            assert!(ws.tabs_sidebar_visible());
-            assert_eq!(ws.tab_layout, TabLayout::Vertical);
-            assert_eq!(ws.space().active, 2);
-            assert_eq!(
-                ws.tabs_sidebar_width, 345.,
-                "reopening restores the last width"
-            );
+            for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
+                ws.set_tab_layout(layout, cx);
+                assert_eq!(ws.tabs_sidebar_visible(), layout == TabLayout::Vertical);
+                assert_eq!(ws.space().active, 2);
+                assert_eq!(ws.tabs_sidebar_width, 345.);
+                assert!(ws.sidebar_visible);
+            }
         });
     }
 
     #[gpui::test]
-    fn hiding_a_horizontal_layout_is_a_no_op(cx: &mut TestAppContext) {
-        with_workspace(cx, vec![space_with("A", &[1, 2])], 0, |ws, _, cx| {
-            ws.tab_layout = TabLayout::Horizontal;
-            assert!(!ws.tabs_sidebar_visible());
-            ws.set_tabs_sidebar_hidden(true, cx);
-            assert!(
-                !ws.tabs_sidebar_hidden,
-                "hiding never persists for horizontal"
-            );
-            assert_eq!(
-                ws.tab_layout,
-                TabLayout::Horizontal,
-                "visibility never changes orientation"
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn hidden_panel_stays_hidden_across_orientation_round_trip(cx: &mut TestAppContext) {
+    fn horizontal_placement_retains_the_compact_vertical_preference(cx: &mut TestAppContext) {
         with_workspace(cx, vec![space_with("A", &[1])], 0, |ws, _, cx| {
-            ws.tab_layout = TabLayout::Vertical;
-            ws.set_tabs_sidebar_hidden(true, cx);
-            assert!(!ws.tabs_sidebar_visible());
-
-            // Going horizontal hides the panel; coming back must not mount it.
-            ws.set_tab_layout(TabLayout::Horizontal, cx);
             ws.set_tab_layout(TabLayout::Vertical, cx);
-            assert!(
-                !ws.tabs_sidebar_visible(),
-                "hidden panel must not flash back"
-            );
-            assert!(ws.tabs_sidebar_hidden);
+            ws.toggle_sidebar_compact(cx);
+            assert!(ws.sidebar_compact);
+            assert!(ws.tabs_sidebar_visible());
 
-            // Only an explicit show restores it.
-            ws.set_tabs_sidebar_hidden(false, cx);
+            ws.set_tab_layout(TabLayout::Horizontal, cx);
+            assert!(ws.sidebar_compact);
+            assert!(!ws.tabs_sidebar_visible());
+            ws.set_tab_layout(TabLayout::Vertical, cx);
+            assert!(ws.sidebar_compact);
             assert!(ws.tabs_sidebar_visible());
         });
     }
 
     #[gpui::test]
     fn settings_syncs_live_panel_state_from_the_workspace(cx: &mut TestAppContext) {
+        use crate::features::settings::SettingsEvent;
         let captured = Rc::new(RefCell::new(None));
         let out = captured.clone();
         with_workspace(cx, vec![space_with("A", &[1])], 0, move |ws, window, cx| {
-            ws.tab_layout = TabLayout::Vertical;
+            ws.set_tab_layout(TabLayout::Vertical, cx);
             ws.sidebar_compact = true;
-            ws.tabs_sidebar_hidden = false;
             ws.sidebar_visible = true;
             crate::shared::themes::init(cx);
             ws.open_settings(window, cx);
@@ -1854,52 +1785,119 @@ pub(super) mod tests {
             *out.borrow_mut() = Some((cx.entity(), view.clone()));
         });
         let (workspace, view) = captured.borrow_mut().take().unwrap();
-        let initial = cx.update(|cx| {
-            (
-                view.read(cx).files_sidebar(),
-                view.read(cx).sidebar_compact(),
-                view.read(cx).tabs_sidebar_hidden(),
-            )
-        });
-        assert!(initial.0);
-        assert!(initial.1);
-        assert!(!initial.2);
+        let panels = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                (
+                    view.read(cx).files_sidebar(),
+                    view.read(cx).sidebar_compact(),
+                )
+            })
+        };
+        assert_eq!(panels(cx), (true, true));
 
         // The title bar toggles Files while the screen is open; the screen's
-        // cached flags must follow the workspace.
+        // cached flags must follow the workspace without affecting the tabs.
         workspace.update(cx, |ws, cx| ws.toggle_sidebar(cx));
-        let after = cx.update(|cx| {
-            (
-                view.read(cx).files_sidebar(),
-                view.read(cx).sidebar_compact(),
-                view.read(cx).tabs_sidebar_hidden(),
-            )
+        assert_eq!(panels(cx), (false, true));
+        assert!(workspace.read_with(cx, |ws, _| ws.tabs_sidebar_visible()));
+
+        view.update(cx, |_, cx| {
+            cx.emit(SettingsEvent::SidebarCompactChanged(false))
         });
-        assert!(!after.0);
-        assert!(after.1);
-        assert!(!after.2);
+        assert_eq!(panels(cx), (false, false));
+        assert!(workspace.read_with(cx, |ws, _| ws.tabs_sidebar_visible()));
+
+        for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
+            view.update(cx, |_, cx| cx.emit(SettingsEvent::TabLayoutChanged(layout)));
+            workspace.read_with(cx, |ws, _| {
+                assert_eq!(ws.tab_layout, layout);
+                let (_, fraction) =
+                    ws.sidebar_geometry(super::Side::Tabs, 1600., std::time::Instant::now());
+                assert_eq!(
+                    fraction,
+                    if layout == TabLayout::Vertical {
+                        1.
+                    } else {
+                        0.
+                    }
+                );
+            });
+        }
     }
 
     #[gpui::test]
-    fn compact_and_hidden_are_independent(cx: &mut TestAppContext) {
+    fn orientation_switch_allocates_exactly_one_tab_list_immediately(cx: &mut TestAppContext) {
         with_workspace(cx, vec![space_with("A", &[1])], 0, |ws, _, cx| {
-            ws.tab_layout = TabLayout::Vertical;
-            // Compact leaves the panel visible as the rail.
-            ws.set_sidebar_compact(true, cx);
-            assert!(ws.sidebar_compact);
-            assert!(ws.tabs_sidebar_visible());
-            // Hiding removes the panel but keeps the compact choice.
-            ws.set_tabs_sidebar_hidden(true, cx);
-            assert!(!ws.tabs_sidebar_visible());
-            assert!(
-                ws.sidebar_compact,
-                "hiding doesn't clear the compact choice"
-            );
-            // Reopening restores the rail, still compact.
-            ws.set_tabs_sidebar_hidden(false, cx);
-            assert!(ws.tabs_sidebar_visible());
-            assert!(ws.sidebar_compact);
+            for layout in [
+                TabLayout::Vertical,
+                TabLayout::Horizontal,
+                TabLayout::Vertical,
+            ] {
+                ws.set_tab_layout(layout, cx);
+                let now = std::time::Instant::now();
+                assert!(
+                    !ws.tabs_sidebar_motion.advance(now, false),
+                    "placement does not slide"
+                );
+                let (_, fraction) = ws.sidebar_geometry(super::Side::Tabs, 1600., now);
+                assert_eq!(
+                    fraction,
+                    if layout == TabLayout::Vertical {
+                        1.
+                    } else {
+                        0.
+                    }
+                );
+            }
         });
+    }
+
+    #[gpui::test]
+    fn title_bar_compacts_without_hiding_and_placement_swaps_rendered_lists(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1])], 0);
+        let (handle, _) = cx
+            .update(|cx| {
+                crate::shared::themes::init(cx);
+                crate::features::browser::init(cx);
+                crate::features::app_update::init(cx);
+                crate::features::hydration::init(cx);
+                crate::features::active_break::init(cx);
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| gpui_kit::base::Root::new(workspace.clone(), window, cx))
+                })
+            })
+            .unwrap();
+        let cx = &mut gpui_kit::VisualTestContext::from_window(handle, cx);
+        let assert_drawn = |cx: &mut gpui_kit::VisualTestContext, vertical: bool| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            assert!(cx.debug_bounds("workspace-chip").is_some());
+            assert_eq!(cx.debug_bounds("horizontal-tab-strip").is_some(), !vertical);
+            assert_eq!(cx.debug_bounds("tabs-slide-row").is_some(), vertical);
+        };
+        assert_drawn(cx, false);
+        workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
+        assert_drawn(cx, true);
+
+        for compact in [true, false] {
+            let button = cx
+                .debug_bounds("toggle-tab-sidebar")
+                .expect("title-bar navigator button");
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+            assert_drawn(cx, true);
+            assert_eq!(
+                workspace.read_with(cx, |ws, _| ws.sidebar_compact()),
+                compact
+            );
+            assert_eq!(cx.debug_bounds("compact-tab-1").is_some(), compact);
+        }
+
+        workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx));
+        assert_drawn(cx, false);
+        assert!(cx.debug_bounds("toggle-tab-sidebar").is_none());
     }
 
     /// Choosing a placement from the title bar's primary menu must keep the

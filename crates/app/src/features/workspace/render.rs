@@ -188,13 +188,12 @@ impl Render for Workspace {
             cx.emit(WorkspaceEvent::ActivePaneChanged);
         }
         let has_files_sidebar = self.sidebar.is_some();
-        let vertical_tabs = self.tab_layout == TabLayout::Vertical;
+        let vertical_tabs = self.tabs_sidebar_visible();
         let window_px_at_100 =
             f32::from(window.viewport_size().width) / (f32::from(window.rem_size()) / 16.);
         let now = std::time::Instant::now();
-        let tabs_moving = self.tabs_sidebar_motion.advance(now, cx.reduce_motion());
         let files_moving = self.files_sidebar_motion.advance(now, cx.reduce_motion());
-        if tabs_moving || (files_moving && has_files_sidebar) {
+        if files_moving && has_files_sidebar {
             ui::request_animation_frame(window);
         }
         let (tabs_width, tabs_gap) =
@@ -412,24 +411,28 @@ impl Render for Workspace {
                                     })
                                     .when(vertical_tabs, |row| {
                                         row.child(
-                                            Button::new("toggle-tab-sidebar")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(if !self.tabs_sidebar_hidden {
-                                                    IconName::PanelLeftClose
-                                                } else {
-                                                    IconName::PanelLeftOpen
-                                                }))
-                                                .tooltip(crate::shared::i18n::t(
-                                                    if !self.tabs_sidebar_hidden {
-                                                        "Hide workspace sidebar"
-                                                    } else {
-                                                        "Show workspace sidebar"
-                                                    },
-                                                ))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_tabs_sidebar(cx)
-                                                })),
+                                            div()
+                                                .debug_selector(|| "toggle-tab-sidebar".into())
+                                                .child(
+                                                    Button::new("toggle-tab-sidebar")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(Icon::new(if self.sidebar_compact {
+                                                            IconName::PanelLeftOpen
+                                                        } else {
+                                                            IconName::PanelLeftClose
+                                                        }))
+                                                        .tooltip(crate::shared::i18n::t(
+                                                            if self.sidebar_compact {
+                                                                "Expand workspace sidebar"
+                                                            } else {
+                                                                "Compact workspace sidebar"
+                                                            },
+                                                        ))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.toggle_sidebar_compact(cx)
+                                                        })),
+                                                ),
                                         )
                                     })
                                     .child(
@@ -489,7 +492,7 @@ impl Render for Workspace {
                         },
                     ))
                     // The vertical tab navigator remains independent of the Files panel.
-                    .when(tabs_width > 0., |row| {
+                    .when(vertical_tabs, |row| {
                         row.child(
                             div()
                                 .id("vertical-tab-panel")
@@ -507,11 +510,9 @@ impl Render for Workspace {
                                     }),
                                 )
                                 .child(sidebar_surface(Side::Tabs, self.render_tab_sidebar(cx)))
-                                .when(
-                                    tabs_resizing
-                                        || (vertical_tabs && !self.sidebar_compact && !tabs_moving),
-                                    |column| column.child(self.sidebar_handle(Side::Tabs, cx)),
-                                ),
+                                .when(tabs_resizing || !self.sidebar_compact, |column| {
+                                    column.child(self.sidebar_handle(Side::Tabs, cx))
+                                }),
                         )
                     })
                     .child(

@@ -1,4 +1,4 @@
-//! Sidebar visibility transitions never interpolate the persisted resize width.
+//! The Files visibility transition never interpolates the persisted resize width.
 
 use super::*;
 use gentle_core::workspaces::{SidebarSlide, shown_sidebar_width};
@@ -92,22 +92,20 @@ impl Workspace {
 
     /// The full content width and the fraction allocated to it in the row.
     pub(super) fn sidebar_geometry(&self, side: Side, window: f32, now: Instant) -> (f32, f32) {
-        let (saved, open, motion) = match side {
+        let (saved, fraction) = match side {
             Side::Tabs => (
                 self.tabs_sidebar_width,
-                self.tabs_sidebar_visible(),
-                &self.tabs_sidebar_motion,
+                if self.tabs_sidebar_visible() { 1. } else { 0. },
             ),
             Side::Files => (
                 self.files_sidebar_width,
-                self.sidebar_visible,
-                &self.files_sidebar_motion,
+                if self.sidebar.is_some() {
+                    self.files_sidebar_motion
+                        .fraction(self.sidebar_visible, now)
+                } else {
+                    0.
+                },
             ),
-        };
-        let fraction = if matches!(side, Side::Files) && self.sidebar.is_none() {
-            0.
-        } else {
-            motion.fraction(open, now)
         };
         let width = if matches!(side, Side::Tabs) && self.sidebar_compact {
             COMPACT_SIDEBAR_WIDTH

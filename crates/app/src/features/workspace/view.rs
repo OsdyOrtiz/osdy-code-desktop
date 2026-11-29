@@ -89,6 +89,7 @@ impl Workspace {
         };
         h_flex()
             .id("workspace-chip")
+            .debug_selector(|| "workspace-chip".into())
             .h(rems(TITLE_ITEM / 16.))
             .pl(rems(5. / 16.))
             .pr(rems(6. / 16.))
@@ -163,6 +164,7 @@ impl Workspace {
         let weak = cx.entity().downgrade();
         h_flex()
             .id("horizontal-tab-strip")
+            .debug_selector(|| "horizontal-tab-strip".into())
             .gap(px(2.))
             .min_w_0()
             .children(space.tabs.iter().enumerate().map(|(i, tab)| {
@@ -1048,7 +1050,6 @@ mod tests {
                         tabs_sidebar_motion: Default::default(),
                         files_sidebar_motion: Default::default(),
                         sidebar_compact: false,
-                        tabs_sidebar_hidden: false,
                         tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         badge_picker: None,

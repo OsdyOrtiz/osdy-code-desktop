@@ -48,20 +48,8 @@ impl SettingsView {
             ))
             .when(vertical, |card| {
                 card.child(control(
-                    t("Navigator"),
-                    false,
-                    ui::segmented(
-                        "settings-tabs-sidebar-hidden",
-                        &[t("Show"), t("Hide")],
-                        Some(usize::from(self.tabs_sidebar_hidden)),
-                        cx.listener(move |this, index: &usize, _, cx| {
-                            this.select_tabs_sidebar_hidden(*index == 1, cx)
-                        }),
-                    ),
-                ))
-                .child(control(
                     t("Navigator style"),
-                    self.tabs_sidebar_hidden,
+                    false,
                     ui::segmented(
                         "settings-sidebar-compact",
                         &[t("Expanded"), t("Icon rail")],
@@ -85,7 +73,7 @@ impl SettingsView {
                 ),
             ))
             .child(div().pt_2().text_xs().text_color(ui::faint()).child(t(
-                "Tabs appear at the top or on the left. Files always opens on the right.",
+                "Tabs are always visible at the top or on the left. Files always opens on the right.",
             )))
     }
 
@@ -104,15 +92,6 @@ impl SettingsView {
         }
         self.sidebar_compact = compact;
         cx.emit(SettingsEvent::SidebarCompactChanged(compact));
-        cx.notify();
-    }
-
-    fn select_tabs_sidebar_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.tabs_sidebar_hidden == hidden {
-            return;
-        }
-        self.tabs_sidebar_hidden = hidden;
-        cx.emit(SettingsEvent::TabsSidebarHidden(hidden));
         cx.notify();
     }
 

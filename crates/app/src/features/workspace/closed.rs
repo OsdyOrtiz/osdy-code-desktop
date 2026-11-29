@@ -352,7 +352,6 @@ mod tests {
                     tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                     files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                     sidebar_compact: false,
-                    tabs_sidebar_hidden: false,
                     badge_picker: None,
                     open_menu: None,
                     workspace_rename: None,

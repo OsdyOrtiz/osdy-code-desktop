@@ -256,7 +256,7 @@ Presentation utilities in the same module: `split_path` (prefix `~/a/b/` and lea
 | Function | Duration | Curve | Effect | Typical use |
 | --- | --- | --- | --- | --- |
 | `appear(id, el)` | 220 ms | `ease_out_quint` | Opacity 0→1 and relative `top` from 6 px to 0 | First appearance: rows, Settings content, usage cards. |
-| Workspace sidebar slide | 220 ms | Ease-out quint | Clips a full-width sidebar while animating its allocated width and adjacent gap; reverses from the current fraction. | Tab and Files sidebar visibility, immediate with reduced motion. Resizing an open sidebar follows the pointer directly. |
+| Workspace sidebar slide | 220 ms | Ease-out quint | Clips a full-width sidebar while animating its allocated width and adjacent gap; reverses from the current fraction. | Files sidebar visibility, immediate with reduced motion. Resizing an open sidebar follows the pointer directly. |
 | `appear_after(id, delay, rise, el)` | `delay` + 420 ms | ease-out-quint computed by hand (the wait stays linear) | Opacity and relative `top` from `rise` px | Staggered entrances (welcome, onboarding steps). |
 | `pop_in(id, el)` | 340 ms | `spring` | Opacity and relative `top` from 12 px | Screens, dialogs, palette. |
 | `popover_in(id, el)` | 300 ms | `spring` | Opacity only, without changing the measured size | Content inside an `island` or a popover. |
@@ -313,6 +313,18 @@ A custom SVG, outside Lucide, would need one more branch in `AppAssets::load`; n
 Icon color: `muted` in screen headers and neutral cards, `faint` inside fields and in empty states, the tone color in states and extension cards, `champagne` in Settings sections.
 
 ## Patterns
+
+### Tab presentation
+
+Tabs have exactly one effective placement: horizontal or vertical. Neither both nor neither is a valid state, including during layout transitions. Keep the existing title-bar workspace switcher in both orientations.
+
+| Requested tabs | Title-bar workspace switcher | Horizontal tab strip | Vertical navigator |
+| --- | --- | --- | --- |
+| Horizontal | Yes | Current workspace's tabs | No |
+| Vertical (expanded) | Yes | No | Workspaces grouped with their tabs |
+| Vertical (compact) | Yes | No | Workspace groups and usable compact tab entries |
+
+There is no Hidden setting for tabs. A legacy hidden preference restores its saved orientation and navigator style. Compacting vertical navigation keeps access to its tabs; switching orientations replaces one presentation atomically with the other. Derive the title bar, navigator, settings and command state from the same placement. The right Files / Changes / Branches sidebar is independent.
 
 ### Files sidebar
 
