@@ -5,12 +5,13 @@
 use std::path::Path;
 
 use gentle_core::git::avatar::github_repo;
-use gentle_core::git::log::{Commit, LOG_ARGS, parse_log};
+use gentle_core::git::log::{Commit, GraphMode, LOG_ARGS, parse_log};
 use gentle_core::git::ops::InProgress;
 use gentle_core::git::refs::parse_left_right;
 
-use super::git;
+use super::{git, walk};
 use crate::features::backend;
+use crate::shared::themes;
 
 /// Which commits the pane lists.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -64,6 +65,16 @@ impl History {
 /// The newest `limit` commits `scope` reaches. `None` outside a repository;
 /// a repository without commits reads as an empty history.
 pub fn history(toplevel: &Path, scope: &Scope, limit: usize) -> Option<History> {
+    history_mode(toplevel, scope, limit, GraphMode::Full, None)
+}
+
+pub fn history_mode(
+    toplevel: &Path,
+    scope: &Scope,
+    limit: usize,
+    mode: GraphMode,
+    stop: Option<&async_channel::Receiver<()>>,
+) -> Option<History> {
     let current = git(toplevel, &["symbolic-ref", "--short", "-q", "HEAD"])
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -92,17 +103,19 @@ pub fn history(toplevel: &Path, scope: &Scope, limit: usize) -> Option<History> 
         Scope::All => vec!["--all"],
     };
     let limit = format!("-n{limit}");
-    let mut args: Vec<&str> = LOG_ARGS.to_vec();
+    let mut args = LOG_ARGS.to_vec();
+    args.extend_from_slice(mode.walk_args());
     args.push(limit.as_str());
     args.extend(&revs);
     args.push("--");
-    let commits = git(toplevel, &args)
+    let commits = walk(toplevel, &args, stop)
         .map(|raw| parse_log(&raw))
         .unwrap_or_default();
     let mut count = vec!["rev-list", "--count"];
+    count.extend_from_slice(mode.walk_args());
     count.extend(&revs);
     count.push("--");
-    let total = git(toplevel, &count)
+    let total = walk(toplevel, &count, stop)
         .and_then(|n| n.trim().parse().ok())
         .unwrap_or(commits.len());
     let dirty = !matches!(scope, Scope::Branch(_))
@@ -128,9 +141,10 @@ pub fn history(toplevel: &Path, scope: &Scope, limit: usize) -> Option<History> 
     .map(|s| s.trim().to_string())
     .filter(|s| !s.is_empty())
     .map(|name| {
-        let (ahead, behind) = git(
+        let (ahead, behind) = walk(
             toplevel,
             &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+            stop,
         )
         .and_then(|raw| parse_left_right(&raw))
         .unwrap_or((0, 0));
@@ -170,6 +184,8 @@ pub fn earlier(
     tip: &str,
     skip: usize,
     n: usize,
+    mode: GraphMode,
+    stop: Option<&async_channel::Receiver<()>>,
 ) -> Option<Vec<Commit>> {
     let rev = match scope {
         Scope::Head => "HEAD",
@@ -185,9 +201,10 @@ pub fn earlier(
     }
     let skip = format!("--skip={skip}");
     let limit = format!("-n{n}");
-    let mut args: Vec<&str> = LOG_ARGS.to_vec();
+    let mut args = LOG_ARGS.to_vec();
+    args.extend_from_slice(mode.walk_args());
     args.extend([skip.as_str(), limit.as_str(), tip, "--"]);
-    git(toplevel, &args).map(|raw| parse_log(&raw))
+    walk(toplevel, &args, stop).map(|raw| parse_log(&raw))
 }
 
 /// The command git stopped in, from what its directory holds.
@@ -197,16 +214,65 @@ pub fn in_progress(toplevel: &Path) -> Option<InProgress> {
     InProgress::detect(|name| dir.join(name).exists())
 }
 
+const GRAPH_MODES_KEY: &str = "gitGraphModes";
+
+pub(in crate::features) fn graph_mode_from(settings: &Path, repository: &Path) -> GraphMode {
+    let modes = themes::read_key(settings, GRAPH_MODES_KEY);
+    match modes
+        .as_ref()
+        .and_then(|modes| modes.get(repository.to_string_lossy().as_ref()))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("first-parent") => GraphMode::FirstParent,
+        Some("full") => GraphMode::Full,
+        _ => GraphMode::default(),
+    }
+}
+
+/// The History view calls this on the UI thread, serializing updates to this map.
+pub(in crate::features) fn save_graph_mode_to(
+    settings: &Path,
+    repository: &Path,
+    mode: GraphMode,
+) -> std::io::Result<()> {
+    let mut modes = match themes::read_key(settings, GRAPH_MODES_KEY) {
+        Some(serde_json::Value::Object(modes)) => modes,
+        _ => serde_json::Map::new(),
+    };
+    let value = match mode {
+        GraphMode::Smart => "smart",
+        GraphMode::FirstParent => "first-parent",
+        GraphMode::Full => "full",
+    };
+    modes.insert(repository.to_string_lossy().into_owned(), value.into());
+    themes::write_key(settings, GRAPH_MODES_KEY, modes.into())
+}
+
 #[cfg(test)]
-mod tests {
+pub(in crate::features) mod tests {
     use std::path::PathBuf;
 
     use gentle_core::git::log::{append_page, layout};
 
-    use super::*;
+    use super::{earlier as read_earlier, history_mode as read_history_mode, *};
+
+    fn history_mode(dir: &Path, scope: &Scope, limit: usize, mode: GraphMode) -> Option<History> {
+        read_history_mode(dir, scope, limit, mode, None)
+    }
+
+    fn earlier(
+        dir: &Path,
+        scope: &Scope,
+        tip: &str,
+        skip: usize,
+        n: usize,
+        mode: GraphMode,
+    ) -> Option<Vec<Commit>> {
+        read_earlier(dir, scope, tip, skip, n, mode, None)
+    }
 
     /// A temporary folder, removed when dropped (also when an assertion fails).
-    struct TempRepo(PathBuf);
+    pub(in crate::features) struct TempRepo(pub PathBuf);
 
     impl Drop for TempRepo {
         fn drop(&mut self) {
@@ -214,22 +280,36 @@ mod tests {
         }
     }
 
+    impl TempRepo {
+        pub(in crate::features) fn commit_empty(&self, subject: &str) {
+            super::super::run(&self.0, &["commit", "-qm", subject, "--allow-empty"]).unwrap();
+        }
+
+        fn new(test: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "gs-git-{test}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
     /// A fresh repository under the temp folder, named after `test`, whose
     /// history merges and branches: `main` forks `feature` (merged) and
     /// `side` (merged, then tagged `v1`); `wip` forks after `feature`'s merge
     /// with two commits of its own. `None` without git.
-    fn branched_repo(test: &str) -> Option<TempRepo> {
-        pi_rpc::command("git").arg("--version").output().ok()?;
-        let repo = TempRepo(std::env::temp_dir().join(format!(
-            "gs-git-{test}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
+    pub(in crate::features) fn branched_repo(test: &str) -> Option<TempRepo> {
+        let repo = TempRepo::new(test);
         let dir = &repo.0;
-        std::fs::create_dir_all(dir).unwrap();
+        super::super::git_command(dir, &[])
+            .arg("--version")
+            .output()
+            .ok()?;
         let sh = |args: &[&str]| super::super::run(dir, args).unwrap();
         let commit = |file: &str, subject: &str| {
             std::fs::write(dir.join(file), format!("{subject}\n")).unwrap();
@@ -292,7 +372,7 @@ mod tests {
             assert!(all.iter().any(Commit::is_merge), "{scope:?}");
             for loaded in 1..all.len() {
                 let read = history(dir, &scope, loaded).unwrap().commits;
-                let page = earlier(dir, &scope, &read[0].hash, loaded, 3).unwrap();
+                let page = earlier(dir, &scope, &read[0].hash, loaded, 3, GraphMode::Full).unwrap();
                 let shown = append_page(&read, loaded, page).unwrap();
 
                 let full = history(dir, &scope, loaded + 3).unwrap().commits;
@@ -315,16 +395,19 @@ mod tests {
         let sh = |args: &[&str]| super::super::run(dir, args).unwrap();
         let read = history(dir, &Scope::Head, 4).unwrap();
         let tip = read.commits[0].hash.clone();
-        assert!(earlier(dir, &Scope::Head, &tip, 4, 3).is_some());
-        assert_eq!(earlier(dir, &Scope::All, &tip, 4, 3), None);
+        assert!(earlier(dir, &Scope::Head, &tip, 4, 3, GraphMode::Full).is_some());
+        assert_eq!(earlier(dir, &Scope::All, &tip, 4, 3, GraphMode::Full), None);
 
         let wip = Scope::Branch("wip".into());
         let wip_tip = history(dir, &wip, 4).unwrap().commits[0].hash.clone();
         sh(&["branch", "-q", "-D", "wip"]);
-        assert_eq!(earlier(dir, &wip, &wip_tip, 4, 3), None);
+        assert_eq!(earlier(dir, &wip, &wip_tip, 4, 3, GraphMode::Full), None);
 
         sh(&["commit", "-q", "--amend", "-m", "m6 amended"]);
-        assert_eq!(earlier(dir, &Scope::Head, &tip, 4, 3), None);
+        assert_eq!(
+            earlier(dir, &Scope::Head, &tip, 4, 3, GraphMode::Full),
+            None
+        );
         let reread = history(dir, &Scope::Head, 7).unwrap();
         assert_eq!(reread.commits[0].subject, "m6 amended");
         assert_eq!(reread.total, read.total);
@@ -332,10 +415,97 @@ mod tests {
         let amended = reread.commits[0].hash.clone();
         std::fs::write(dir.join("a.txt"), "m7\n").unwrap();
         sh(&["commit", "-q", "-am", "m7"]);
-        assert_eq!(earlier(dir, &Scope::Head, &amended, 4, 3), None);
+        assert_eq!(
+            earlier(dir, &Scope::Head, &amended, 4, 3, GraphMode::Full),
+            None
+        );
         let reread = history(dir, &Scope::Head, 7).unwrap();
         assert_eq!(reread.commits[0].subject, "m7");
         assert_eq!(reread.total, read.total + 1);
+    }
+
+    #[test]
+    fn first_parent_history_counts_and_pages_the_same_walk() {
+        let repo = branched_repo("first-parent").expect("git is required");
+        let dir = &repo.0;
+        let scope = Scope::Head;
+        let full = history_mode(dir, &scope, 100, GraphMode::Full).unwrap();
+        assert_eq!(full, history(dir, &scope, 100).unwrap());
+        assert_eq!(full.total, 11);
+        assert_eq!(full.commits.len(), full.total);
+        assert!(full.commits.iter().any(|commit| commit.subject == "f1"));
+
+        let mode = GraphMode::FirstParent;
+        let main = history_mode(dir, &scope, 100, mode).unwrap();
+        assert_eq!(main.total, 8);
+        assert_eq!(
+            main.commits
+                .iter()
+                .map(|c| c.subject.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "m6",
+                "Merge branch 'side'",
+                "m5",
+                "Merge branch 'feature'",
+                "m4",
+                "m3",
+                "m2",
+                "m1"
+            ]
+        );
+        assert_eq!(main.commits[1].parents, full.commits[1].parents);
+        assert!(main.commits[1].is_merge());
+
+        let first = history_mode(dir, &scope, 2, mode).unwrap();
+        assert_eq!(first.commits, main.commits[..2]);
+        assert_eq!(first.total, main.total);
+        let tip = &first.commits[0].hash;
+        let page = earlier(dir, &scope, tip, 2, first.total - 2, mode).unwrap();
+        assert_eq!(append_page(&first.commits, 2, page).unwrap(), main.commits);
+        assert_eq!(earlier(dir, &scope, tip, main.total, 3, mode), Some(vec![]));
+    }
+
+    #[test]
+    fn graph_mode_defaults_to_smart_for_absent_and_unknown_choices() {
+        let scratch = TempRepo::new("mode-default");
+        let settings = scratch.0.join("settings.json");
+        let repo = scratch.0.join("repo");
+        assert_eq!(GraphMode::default(), GraphMode::Smart);
+        assert_eq!(graph_mode_from(&settings, &repo), GraphMode::Smart);
+        let key = repo.to_string_lossy();
+        crate::shared::themes::write_key(
+            &settings,
+            GRAPH_MODES_KEY,
+            serde_json::json!({ (key): "future-mode" }),
+        )
+        .unwrap();
+        assert_eq!(graph_mode_from(&settings, &repo), GraphMode::Smart);
+        assert_eq!(
+            graph_mode_from(&settings, &scratch.0.join("other")),
+            GraphMode::Smart
+        );
+    }
+
+    #[test]
+    fn graph_modes_persist_per_repository_without_overwriting_other_settings() {
+        let scratch = TempRepo::new("mode-settings");
+        let settings = scratch.0.join("settings.json");
+        let first = scratch.0.join("first");
+        let second = scratch.0.join("second");
+        crate::shared::themes::write_key(&settings, "theme", "dark".into()).unwrap();
+
+        save_graph_mode_to(&settings, &first, GraphMode::Full).unwrap();
+        save_graph_mode_to(&settings, &second, GraphMode::FirstParent).unwrap();
+        assert_eq!(graph_mode_from(&settings, &first), GraphMode::Full);
+        assert_eq!(graph_mode_from(&settings, &second), GraphMode::FirstParent);
+        save_graph_mode_to(&settings, &first, GraphMode::Smart).unwrap();
+        assert_eq!(graph_mode_from(&settings, &first), GraphMode::Smart);
+        assert_eq!(graph_mode_from(&settings, &second), GraphMode::FirstParent);
+        assert_eq!(
+            crate::shared::themes::read_key(&settings, "theme"),
+            Some("dark".into())
+        );
     }
 
     /// Reloading the Git pane reads whether HEAD is dirty: that read must

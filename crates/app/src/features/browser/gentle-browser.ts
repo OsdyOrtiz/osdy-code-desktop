@@ -1,5 +1,5 @@
 // Osdy Code Desktop: the `browser` tool. Agents drive pages in the app's own
-// browser (the floating cards the user watches) through `gentle-browser`,
+// browser (cards and workspace tabs) through `gentle-browser`,
 // the app's command; a screenshot comes back as an image the conversation
 // shows. Written by the app; edits here are overwritten.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -35,22 +35,27 @@ function run(op: Json, signal?: AbortSignal): Promise<Json> {
 }
 
 export default function gentleBrowser(pi: ExtensionAPI) {
+	const pairedTab = process.env.GENTLE_BROWSER_TAB;
 	pi.registerTool({
 		name: "browser",
 		label: "Browser",
 		description:
 			"Drive a web page in the Osdy Code Desktop browser, where the user watches it. " +
 			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). " +
-			"tabs lists every page. snapshot {tab, text?, root?} is an outline with refs (e12) to act on. " +
+			"tabs lists cards and workspace browser tabs; address a browser tab by its tab-<pane id> name. snapshot {tab, text?, root?} is an outline with refs (e12) to act on. " +
 			"click / hover / focus / check / uncheck {tab, target}; fill {tab, target, text}; type {tab, target?, text}; select {tab, target, text: option}; " +
 			"press {tab, text: keys like Enter or Meta+a}; scroll {tab, target?, dy?}; wait {tab, target, gone?, timeout?}; " +
 			"goto {tab, url}; back / forward / reload / state {tab}; eval {tab, js} (an expression, or statements with return; awaited); " +
 			"screenshot {tab} shows you the page; pick {tab} waits for the user to click an element; release {tab} hands it back; close {tab}. " +
 			"Targets: a ref (e12), text/<text>, aria/[role/]<name>, xpath/<path>, or CSS. Take a snapshot after the page changes; refs go stale. " +
-			"A link or form that loads a new page answers with that page (navigated: true); a single-page app may change a moment after the answer, so wait for what you expect before reading it.",
+			"A link or form that loads a new page answers with that page (navigated: true); a single-page app may change a moment after the answer, so wait for what you expect before reading it." +
+			(pairedTab
+				? ` This conversation is paired with browser tab ${pairedTab}, the page the user is looking at: omit tab to act on it, and open {url} without a name loads the URL in it ` +
+					"instead of opening a new card. Don't use gentle-open here: it opens a separate card."
+				: ""),
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),
-			tab: Type.Optional(Type.String({ description: "The page: the name it was opened with, or its number in tabs" })),
+			tab: Type.Optional(Type.String({ description: "The page identifier from tabs: a card name or number, or tab-<pane id>" })),
 			url: Type.Optional(Type.String()),
 			name: Type.Optional(Type.String({ description: "open: the page's name" })),
 			profile: Type.Optional(Type.String({ description: "open: agent, shared, private, repo:<path>, session:<id>, or a profile name" })),
@@ -65,11 +70,15 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			nodes: Type.Optional(Type.Number({ description: "snapshot: most elements to list" })),
 		}),
 		async execute(_id, p, signal) {
+			const tab = p.tab ?? (pairedTab || undefined);
 			const op: Json = ACTIONS.includes(p.op)
-				? { op: "act", action: p.op, tab: p.tab, target: p.target, text: p.text, dy: p.dy }
+				? { op: "act", action: p.op, tab, target: p.target, text: p.text, dy: p.dy }
 				: p.op === "open"
-					? { op: "open", url: p.url, name: p.name, profile: p.profile, show: !p.hidden }
-					: { ...p, op: p.op };
+					? // In a browser tab's chat, an unnamed open loads in that tab.
+						{ op: "open", url: p.url, name: p.name ?? (pairedTab || undefined), profile: p.profile, show: !p.hidden }
+					: p.op === "tabs"
+						? { ...p, op: p.op }
+						: { ...p, op: p.op, tab };
 			delete op.hidden;
 			const answer = await run(op, signal);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
@@ -79,7 +88,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 				await fs.rm(ok.path, { force: true });
 				return {
 					content: [
-						{ type: "text", text: `Screenshot of ${p.tab} (${ok.width}×${ok.height})` },
+						{ type: "text", text: `Screenshot of ${tab} (${ok.width}×${ok.height})` },
 						{ type: "image", data, mimeType: "image/png" },
 					],
 					details: undefined,

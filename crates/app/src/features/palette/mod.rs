@@ -51,8 +51,12 @@ pub enum PaletteAction {
     NewSession,
     /// A new tab with an agent pane.
     NewTab,
+    NewWorktree,
     NewTerminalTab,
     NewCanvasTab,
+    NewBrowserTab,
+    /// An empty browser card, shown at once.
+    NewBrowserCard,
     /// A new pane of the focused kind, tiled Hyprland-style.
     TilePane,
     SplitRight,

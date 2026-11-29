@@ -1,7 +1,7 @@
-//! The Git pane: a repository's commits as a graph, with their authors,
-//! refs and changes, and the actions on them (fetch, pull, push, branches,
-//! tags, stash, checkout, cherry-pick, revert, reset, rewording HEAD,
-//! remotes, Git LFS), in a pane of its own.
+//! Git history in the dock and full pane: repository commits as a graph,
+//! with their authors, refs and changes, and the actions on them (fetch,
+//! pull, push, branches, tags, stash, checkout, cherry-pick, revert, reset,
+//! rewording HEAD, remotes, Git LFS).
 //!
 //! `git::history` reads the commits; `gentle_core::git::log` parses them and
 //! lays out the graph's lanes; `graph` paints them; `view` renders the pane;
@@ -11,19 +11,23 @@ mod avatars;
 mod contributions;
 mod graph;
 mod ops;
+#[cfg(test)]
+mod tests;
 mod view;
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gentle_core::git::activity::{Activity, activity, count_days, local_day};
+use gentle_core::git::log::{VisibleHistory, visible_history, visible_lanes};
 use gentle_core::git::ops::{CommitFile, PullMode};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use crate::features::files::Text;
-use crate::features::git::{self, Commit, Graph, History, Scope};
+use crate::features::git::{self, Commit, Graph, GraphMode, History, Scope};
 use crate::platform::ides;
 use crate::shared::i18n::{language, t};
 
@@ -35,8 +39,8 @@ const PAGE: usize = 200;
 enum Line {
     /// The work tree has changes on top of HEAD.
     Uncommitted,
-    /// A commit by its index in the loaded history.
-    Commit(usize),
+    /// A commit's index in the loaded history, and its row in the visible graph.
+    Commit(usize, usize),
     /// Older commits not loaded yet, by count.
     Earlier(usize),
 }
@@ -64,9 +68,20 @@ enum Source {
     GitHub,
 }
 
+enum Host {
+    Pane,
+    /// A channel for the visible interval. Dropping its sender stops Git walks.
+    Dock(Option<(async_channel::Sender<()>, async_channel::Receiver<()>)>),
+}
+
 pub struct HistoryView {
+    host: Host,
     toplevel: PathBuf,
     scope: Scope,
+    settings: Option<PathBuf>,
+    preferred_mode: GraphMode,
+    expanded_merges: HashSet<String>,
+    folded_counts: HashMap<String, usize>,
     limit: usize,
     /// `None` until the first read, `Some(None)` outside a repository.
     history: Option<Option<History>>,
@@ -81,6 +96,13 @@ pub struct HistoryView {
     /// Wall clock of the last read, Unix ms, for relative times.
     now_ms: i64,
     scroll: UniformListScrollHandle,
+    pan: ScrollHandle,
+    // Dock lanes use the entire mode's graph rather than a virtualized
+    // batch, so panning and vertical scrolling agree on each column.
+    dock_lanes: Vec<usize>,
+    dock_pan: f32,
+    /// Column count from the last painted list batch (not its size probe).
+    visible_lanes: Rc<Cell<usize>>,
     /// The pane's width in the last frame: narrow panes drop columns.
     width: Rc<Cell<f32>>,
     focus: FocusHandle,
@@ -116,6 +138,42 @@ pub struct HistoryView {
     _subscriptions: Vec<Subscription>,
 }
 
+#[cfg(test)]
+struct DockTestSettings {
+    path: PathBuf,
+    walks_started: Cell<usize>,
+    hold_walk: Cell<Option<async_channel::Sender<async_channel::Receiver<()>>>>,
+}
+
+#[cfg(test)]
+impl Global for DockTestSettings {}
+
+#[cfg(test)]
+pub(crate) fn init_for_dock_test(settings: PathBuf, cx: &mut App) {
+    cx.set_global(DockTestSettings {
+        path: settings,
+        walks_started: Cell::new(0),
+        hold_walk: Cell::new(None),
+    });
+    cx.set_global(avatars::Avatars::offline());
+}
+
+#[cfg(test)]
+pub(crate) fn test_walks_started(cx: &App) -> usize {
+    cx.global::<DockTestSettings>().walks_started.get()
+}
+
+/// Keep the next History load in flight and expose the same cancellation
+/// signal that the Git walk receives, without depending on process timing.
+#[cfg(test)]
+pub(crate) fn hold_next_dock_walk(
+    cx: &App,
+) -> async_channel::Receiver<async_channel::Receiver<()>> {
+    let (started, signal) = async_channel::bounded(1);
+    cx.global::<DockTestSettings>().hold_walk.set(Some(started));
+    signal
+}
+
 impl Focusable for HistoryView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -125,6 +183,68 @@ impl Focusable for HistoryView {
 impl HistoryView {
     /// `cwd` is any folder inside the repository.
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::open(cwd, Host::Pane, window, cx)
+    }
+
+    pub(crate) fn new_docked(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::open(cwd, Host::Dock(None), window, cx)
+    }
+
+    fn open(cwd: PathBuf, host: Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = Self::settings_path(cx);
+        let mut this = Self::with_settings(cwd.clone(), settings, window, cx);
+        this.host = host;
+        cx.spawn(async move |this, cx| {
+            let (lfs, ides) = cx
+                .background_executor()
+                .spawn(async move {
+                    let lfs = git::toplevel(&cwd).is_some_and(|top| git::ops::lfs_available(&top));
+                    (lfs, ides::detect())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.lfs = lfs;
+                this.ides = Rc::new(ides);
+                cx.notify();
+            });
+        })
+        .detach();
+        if matches!(this.host, Host::Pane) {
+            this.reload(cx);
+        }
+        this
+    }
+
+    pub(crate) fn set_dock_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let Host::Dock(walk) = &mut self.host else {
+            return;
+        };
+        if visible && walk.is_none() {
+            *walk = Some(async_channel::bounded(1));
+            // The full pane may have changed this repository's preference
+            // in the meantime. Keep the same view, but re-read the setting.
+            self.reload_with_preference(self.settings.is_none().then_some(self.preferred_mode), cx);
+        } else if !visible && walk.take().is_some() {
+            self._load = Task::ready(());
+            self._activity = Task::ready(());
+            self.loading = false;
+        }
+    }
+
+    fn settings_path(_cx: &App) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(settings) = _cx.try_global::<DockTestSettings>() {
+            return Some(settings.path.clone());
+        }
+        crate::shared::themes::store_path()
+    }
+
+    fn with_settings(
+        cwd: PathBuf,
+        settings: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter commits")));
         let subscriptions = vec![
             cx.subscribe(&filter, |this, input, event, cx| {
@@ -137,9 +257,14 @@ impl HistoryView {
             // A picture arrived: the rows showing its author redraw.
             cx.observe_global::<avatars::Avatars>(|_, cx| cx.notify()),
         ];
-        let mut this = Self {
-            toplevel: cwd.clone(),
+        Self {
+            host: Host::Pane,
+            toplevel: cwd,
             scope: Scope::Head,
+            settings,
+            preferred_mode: GraphMode::default(),
+            expanded_merges: HashSet::new(),
+            folded_counts: HashMap::new(),
             limit: PAGE,
             history: None,
             commits: Rc::new(Vec::new()),
@@ -151,6 +276,10 @@ impl HistoryView {
             loading: false,
             now_ms: 0,
             scroll: UniformListScrollHandle::new(),
+            pan: ScrollHandle::new(),
+            dock_lanes: vec![0],
+            dock_pan: 0.,
+            visible_lanes: Rc::new(Cell::new(1)),
             width: Rc::default(),
             focus: cx.focus_handle(),
             filter,
@@ -173,24 +302,7 @@ impl HistoryView {
             _activity: Task::ready(()),
             _github: Task::ready(()),
             _subscriptions: subscriptions,
-        };
-        this.reload(cx);
-        cx.spawn(async move |this, cx| {
-            let (lfs, ides) = cx
-                .background_executor()
-                .spawn(async move {
-                    let lfs = git::toplevel(&cwd).is_some_and(|top| git::ops::lfs_available(&top));
-                    (lfs, ides::detect())
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.lfs = lfs;
-                this.ides = Rc::new(ides);
-                cx.notify();
-            });
-        })
-        .detach();
-        this
+        }
     }
 
     /// The tab and pane label: `Git · <repository>`.
@@ -206,17 +318,46 @@ impl HistoryView {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_with_preference(self.read().map(|_| self.preferred_mode), cx);
+    }
+
+    fn reload_with_preference(&mut self, preferred: Option<GraphMode>, cx: &mut Context<Self>) {
+        let stop = match &self.host {
+            Host::Pane => None,
+            Host::Dock(Some((_, stop))) => Some(stop.clone()),
+            Host::Dock(None) => return,
+        };
+        #[cfg(test)]
+        let hold_walk = cx.try_global::<DockTestSettings>().and_then(|settings| {
+            settings.walks_started.set(settings.walks_started.get() + 1);
+            stop.as_ref().and_then(|_| settings.hold_walk.take())
+        });
         let cwd = self.toplevel.clone();
         let scope = self.scope.clone();
+        let settings = self.settings.clone();
         let limit = self.limit;
         self.loading = true;
-        self.read_activity(cx);
+        self.read_activity(stop.clone(), cx);
         self._load = cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            if let (Some(started), Some(signal)) = (hold_walk, &stop) {
+                started
+                    .try_send(signal.clone())
+                    .expect("observe the held walk");
+                std::future::pending::<()>().await;
+            }
             let history = cx
                 .background_executor()
                 .spawn(async move {
                     let toplevel = git::toplevel(&cwd)?;
-                    git::history(&toplevel, &scope, limit).map(|h| (toplevel, h))
+                    let preferred = preferred.unwrap_or_else(|| {
+                        settings.as_deref().map_or(GraphMode::default(), |path| {
+                            git::graph_mode_from(path, &toplevel)
+                        })
+                    });
+                    let mode = Self::mode_for_scope(&scope, preferred);
+                    git::history_mode(&toplevel, &scope, limit, mode, stop.as_ref())
+                        .map(|history| (toplevel, preferred, history))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -230,13 +371,13 @@ impl HistoryView {
 
     /// Read the last year's commits for the activity strip (and the GitHub
     /// calendar again, when it is shown: the reload button refreshes it).
-    fn read_activity(&mut self, cx: &mut Context<Self>) {
+    fn read_activity(&mut self, stop: Option<async_channel::Receiver<()>>, cx: &mut Context<Self>) {
         let cwd = self.toplevel.clone();
         self._activity = cx.spawn(async move |this, cx| {
             let (times, offset) = cx
                 .background_executor()
                 .spawn(async move {
-                    let times = git::toplevel(&cwd).map(|top| git::activity(&top));
+                    let times = git::toplevel(&cwd).map(|top| git::activity(&top, stop.as_ref()));
                     (times, crate::features::usage::local_offset_secs())
                 })
                 .await;
@@ -302,19 +443,22 @@ impl HistoryView {
         cx.notify();
     }
 
-    fn apply(&mut self, read: Option<(PathBuf, History)>, cx: &mut Context<Self>) {
+    fn apply(&mut self, read: Option<(PathBuf, GraphMode, History)>, cx: &mut Context<Self>) {
         self.now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        let Some((toplevel, mut history)) = read else {
+        let Some((toplevel, preferred_mode, mut history)) = read else {
             self.history = Some(None);
             self.commits = Rc::new(Vec::new());
-            self.graph = Rc::new(Graph::default());
+            self.set_graph(Graph::default());
+            self.dock_pan = 0.;
+            self.folded_counts.clear();
             self.lines = Rc::new(Vec::new());
             self.detail = None;
             return;
         };
         self.toplevel = toplevel;
+        self.preferred_mode = preferred_mode;
         self.scope = history.scope.clone();
         // The list reads the commits from `self.commits`; the rest of the
         // read stays in `self.history`.
@@ -336,7 +480,6 @@ impl HistoryView {
 
     /// List `commits` with their graph, and look up their authors' pictures.
     fn show_commits(&mut self, commits: Vec<Commit>, cx: &mut Context<Self>) {
-        self.graph = Rc::new(gentle_core::git::log::layout(&commits));
         self.commits = Rc::new(commits);
         self.relayout();
         let github = self.read().and_then(|h| h.github.clone());
@@ -352,35 +495,116 @@ impl HistoryView {
             self.lines = Rc::new(Vec::new());
             return;
         };
-        let filtering = !self.query.is_empty();
-        let mut lines = Vec::with_capacity(self.commits.len() + 2);
-        if history.dirty && !self.commits.is_empty() && !filtering {
+        let filtering = self.filtering();
+        let dirty = history.dirty;
+        let earlier = history.total.saturating_sub(self.commits.len());
+        let mode = match self.mode() {
+            // Search also finds loaded commits that Smart normally hides.
+            GraphMode::Smart if filtering => GraphMode::Full,
+            mode => mode,
+        };
+        let VisibleHistory {
+            indices,
+            graph,
+            counts,
+        } = visible_history(&self.commits, mode, &self.expanded_merges);
+        self.set_graph(graph);
+        self.folded_counts = counts;
+
+        let mut lines = Vec::with_capacity(indices.len() + 2);
+        if dirty && !self.commits.is_empty() && !filtering {
             lines.push(Line::Uncommitted);
         }
         lines.extend(
-            self.commits
-                .iter()
+            indices
+                .into_iter()
                 .enumerate()
-                .filter(|(_, c)| !filtering || c.matches(&self.query))
-                .map(|(i, _)| Line::Commit(i)),
+                .filter(|(_, i)| !filtering || self.commits[*i].matches(&self.query))
+                .map(|(graph_index, i)| Line::Commit(i, graph_index)),
         );
-        let earlier = history.total.saturating_sub(self.commits.len());
         if earlier > 0 && !filtering {
             lines.push(Line::Earlier(earlier));
         }
         self.matched = lines
             .iter()
-            .filter(|l| matches!(l, Line::Commit(_)))
+            .filter(|l| matches!(l, Line::Commit(..)))
             .count();
         self.lines = Rc::new(lines);
+    }
+
+    fn set_graph(&mut self, graph: Graph) {
+        if self.docked() {
+            // Over the whole graph every passing lane also has a junction
+            // or a node; only unused columns are removed.
+            self.dock_lanes = visible_lanes(graph.rows.iter());
+        }
+        self.graph = Rc::new(graph);
+    }
+
+    fn docked(&self) -> bool {
+        matches!(self.host, Host::Dock(_))
     }
 
     fn filtering(&self) -> bool {
         !self.query.is_empty()
     }
 
+    fn mode_for_scope(scope: &Scope, preferred: GraphMode) -> GraphMode {
+        // All refs has no single tip to fold around. It does not change the
+        // remembered preference for single-tip history.
+        if *scope == Scope::All {
+            GraphMode::Full
+        } else {
+            preferred
+        }
+    }
+
+    pub(crate) fn mode(&self) -> GraphMode {
+        Self::mode_for_scope(&self.scope, self.preferred_mode)
+    }
+
+    fn set_mode(&mut self, mode: GraphMode, cx: &mut Context<Self>) {
+        if self.read().is_none() {
+            return;
+        }
+        if self.preferred_mode != mode {
+            self.preferred_mode = mode;
+            if let Some(settings) = &self.settings
+                && let Err(err) = git::save_graph_mode_to(settings, &self.toplevel, mode)
+            {
+                eprintln!("gentle-shell-gpui: could not save Git graph mode: {err}");
+            }
+        } else if self.mode() == mode {
+            return;
+        }
+
+        if mode != GraphMode::Full && self.scope == Scope::All {
+            self.scope = Scope::Head;
+        }
+        // Reload the chosen traversal without resetting the page budget,
+        // scroll position or selected hash. apply checks the new commits.
+        self.reload(cx);
+    }
+
+    fn folded_count(&self, hash: &str) -> Option<usize> {
+        self.folded_counts.get(hash).copied()
+    }
+
+    fn toggle_merge(&mut self, hash: &str, cx: &mut Context<Self>) {
+        if self.folded_count(hash).is_none() {
+            return;
+        }
+        if !self.expanded_merges.remove(hash) {
+            self.expanded_merges.insert(hash.to_string());
+        }
+        self.relayout();
+        cx.notify();
+    }
+
     fn show(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.expanded_merges.clear();
         self.scope = scope;
+        self.dock_pan = 0.;
         self.limit = PAGE;
         self.selected = None;
         self.detail = None;
@@ -396,6 +620,11 @@ impl HistoryView {
         if self.loading {
             return;
         }
+        let stop = match &self.host {
+            Host::Pane => None,
+            Host::Dock(Some((_, stop))) => Some(stop.clone()),
+            Host::Dock(None) => return,
+        };
         self.limit += PAGE;
         let Some(tip) = self.commits.first().map(|c| c.hash.clone()) else {
             self.reload(cx);
@@ -403,13 +632,16 @@ impl HistoryView {
         };
         let top = self.toplevel.clone();
         let scope = self.scope.clone();
+        let mode = self.mode();
         let skip = self.commits.len();
         let n = self.limit.saturating_sub(skip);
         self.loading = true;
         self._load = cx.spawn(async move |this, cx| {
             let page = cx
                 .background_executor()
-                .spawn(async move { git::earlier(&top, &scope, &tip, skip, n) })
+                .spawn(
+                    async move { git::earlier(&top, &scope, &tip, skip, n, mode, stop.as_ref()) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
@@ -487,7 +719,7 @@ impl HistoryView {
         if let Some(row) = self
             .lines
             .iter()
-            .position(|l| matches!(l, Line::Commit(i) if *i == index))
+            .position(|l| matches!(l, Line::Commit(i, _) if *i == index))
         {
             self.scroll.scroll_to_item(row, ScrollStrategy::Center);
         }

@@ -70,6 +70,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "License" => "Licencia",
         "Fork of" => "Derivado de",
         "Author" => "Autor",
+        "Head of Development and Innovation · Full-Stack Developer · AI Software Engineer" => {
+            "Full-Stack Developer · AI Software Engineer"
+        }
         "Website" => "Sitio web",
         "Repository" => "Repositorio",
         "Issues" => "Incidencias",
@@ -86,15 +89,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Tabs" => "Pestañas",
         "Horizontal" => "Horizontal",
         "Vertical" => "Vertical",
-        "Navigator" => "Navegador",
         "Show" => "Mostrar",
         "Hide" => "Ocultar",
         "Navigator style" => "Estilo del navegador",
         "Expanded" => "Expandido",
         "Icon rail" => "Barra de iconos",
         "Files" => "Archivos",
-        "Tabs appear at the top or on the left. Files always opens on the right." => {
-            "Las pestañas aparecen arriba o a la izquierda. El panel de archivos siempre se abre a la derecha."
+        "Tabs are always visible at the top or on the left. Files always opens on the right." => {
+            "Las pestañas siempre están visibles arriba o a la izquierda. El panel de archivos siempre se abre a la derecha."
         }
         "Composer" => "Redacción de mensajes",
         "Input style" => "Estilo del cuadro de texto",

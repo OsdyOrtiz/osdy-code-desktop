@@ -37,3 +37,4 @@ pub mod usage;
 pub mod welcome;
 pub mod workspace;
 pub mod workspaces;
+pub mod worktrees;

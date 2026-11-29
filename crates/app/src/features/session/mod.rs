@@ -20,6 +20,7 @@ mod agents;
 mod attachments;
 mod builtins;
 mod events;
+pub(super) mod floating_agent;
 pub mod input_style;
 mod lifecycle;
 mod reads;
@@ -95,12 +96,17 @@ pub enum SessionEvent {
     /// A second Ctrl+C on the idle agent: close its pane, as ⌘W does (its
     /// confirmations included).
     CloseRequested,
+    /// The tab's folder is gone and the person chose a new conversation in
+    /// the workspace's folder: the window moves the tab there
+    /// ([`SessionView::change_cwd`]), leaving its saved one behind.
+    NewInWorkspace,
 }
 
 /// What the window reads from a tab, to emit [`SessionEvent::ChromeChanged`]
 /// only when it differs.
 #[derive(PartialEq)]
 struct Chrome {
+    cwd: PathBuf,
     title: String,
     running: bool,
     needs_you: bool,
@@ -129,6 +135,9 @@ pub struct SessionView {
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
     markdown: HashMap<(usize, usize), (Entity<TextViewState>, usize, usize)>,
+    /// Source and segmentation plan for rendered blocks, discarded on transcript changes.
+    segment_plans:
+        std::cell::RefCell<HashMap<(usize, usize), (String, gentle_core::markdown::MarkdownPlan)>>,
     /// Which code spans in the answers name a file under `cwd` (see
     /// `view::paths`); remade with `cwd`.
     paths: std::sync::Arc<view::PathLookup>,
@@ -137,6 +146,8 @@ pub struct SessionView {
     /// The `data:` images messages you sent show, decoded once.
     bubble_images: std::sync::Arc<crate::features::files::EmbeddedImages>,
     expanded: HashSet<usize>,
+    /// Expanded answer code cards, keyed by item, text block and source offset.
+    expanded_code: HashSet<(usize, usize, usize)>,
     /// Generative UI surfaces the agent showed (`gentle_ui`), rebuilt
     /// from the transcript.
     genui: crate::features::genui::GenUi,
@@ -146,6 +157,8 @@ pub struct SessionView {
     /// The canvas this agent was opened beside to read and draw on (the
     /// canvas extension's tools act on it).
     canvas: Option<PathBuf>,
+    /// The browser page this agent was opened beside.
+    browser_tab: Option<String>,
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
     runs_on: Option<gentle_core::backend::Backend>,
@@ -247,6 +260,11 @@ pub struct SessionView {
     drop_over: bool,
     focus_handle: FocusHandle,
     _io: Task<()>,
+    /// Starts the backend once setup stops installing (`start_after_setup`).
+    _after_setup: Task<()>,
+    /// Reads the resumed session file while the backend starts; a restart
+    /// drops it with the read.
+    _preload: Task<()>,
     _subscriptions: Vec<Subscription>,
     /// View-only state: live timers, the prompt in flight, picker highlights.
     live: view::Live,
@@ -397,13 +415,16 @@ impl SessionView {
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
             markdown: HashMap::new(),
+            segment_plans: Default::default(),
             paths,
             diagrams: Default::default(),
             bubble_images: Default::default(),
             expanded: HashSet::new(),
+            expanded_code: HashSet::new(),
             genui: Default::default(),
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
+            browser_tab: None,
             runs_on: None,
             web_shown: false,
             composer,
@@ -454,6 +475,8 @@ impl SessionView {
             chrome: None,
             focus_handle: cx.focus_handle(),
             _io: Task::ready(()),
+            _after_setup: Task::ready(()),
+            _preload: Task::ready(()),
             _subscriptions: subscriptions,
             live: view::Live::default(),
             model_search,
@@ -496,13 +519,52 @@ impl SessionView {
         &self.cwd
     }
 
+    #[cfg(test)]
+    pub(crate) fn suppress_backend_start(&mut self) {
+        self.backend.started = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_prompt(&self) -> Option<&str> {
+        self.backend.pending_prompt.as_deref()
+    }
+
     /// Pairs this agent with a canvas; set before its backend starts.
     pub fn set_canvas(&mut self, path: PathBuf) {
         self.canvas = Some(path);
     }
 
+    /// Pairs this agent with a browser tab; set before its backend starts.
+    pub fn set_browser_tab(&mut self, name: String) {
+        self.browser_tab = Some(name);
+    }
+
     pub fn is_running(&self) -> bool {
         self.transcript.running
+    }
+
+    /// The backend answered (its model list came back), or it isn't coming
+    /// up: it failed to start or exited. The window holds its startup checks
+    /// until one tab's is, so they don't compete with that boot.
+    pub fn backend_settled(&self) -> bool {
+        match self.backend.status {
+            state::BackendStatus::Starting => false,
+            state::BackendStatus::Ready(_) => self.models.loaded,
+            state::BackendStatus::Failed(_)
+            | state::BackendStatus::Exited(_)
+            | state::BackendStatus::FolderMissing => true,
+        }
+    }
+
+    /// A `!command` runs in its backend.
+    pub fn is_running_shell(&self) -> bool {
+        self.active_shell.is_some()
+    }
+
+    /// Its backend was started and hasn't settled yet
+    /// ([`Self::backend_settled`]): the window's startup checks wait on it.
+    pub fn backend_booting(&self) -> bool {
+        self.backend.started && !self.backend_settled()
     }
 
     /// Something was said here, a turn is running or a saved conversation
@@ -647,6 +709,7 @@ impl SessionView {
     /// Tell the window when something it shows changed.
     fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let chrome = Chrome {
+            cwd: self.cwd.clone(),
             title: self.title(),
             running: self.is_running(),
             needs_you: self.needs_you(),

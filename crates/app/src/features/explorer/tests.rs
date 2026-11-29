@@ -190,6 +190,108 @@ fn an_unreadable_folder_says_why(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |this, _| this.error.clone()), Some(why));
 }
 
+fn new_folder_shortcut(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-shift-n"
+    } else {
+        "ctrl-shift-n"
+    });
+}
+
+#[gpui_kit::test]
+fn new_folder_button_creates_and_selects_a_folder_in_the_shown_directory(cx: &mut TestAppContext) {
+    let root = temp("new-folder");
+    let current = root.0.join("current");
+    std::fs::create_dir_all(current.join("elsewhere")).unwrap();
+    let (view, cx) = open(cx, current.clone());
+    cx.simulate_input("elsewhere");
+    let button = cx
+        .debug_bounds("explorer-new-folder")
+        .expect("the explorer toolbar exposes New Folder");
+
+    cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+    cx.simulate_input("  zebra  ");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert!(current.join("zebra").is_dir());
+    assert!(!current.join("elsewhere/zebra").exists());
+    assert_eq!(dir(&view, cx), current);
+    assert_eq!(shown(&view, cx), ["elsewhere/", "zebra/"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(dir(&view, cx), current.join("zebra"));
+}
+
+#[gpui_kit::test]
+fn new_folder_shortcut_accepts_nested_paths(cx: &mut TestAppContext) {
+    let root = temp("nested-folder");
+    let (view, cx) = open(cx, root.0.clone());
+
+    new_folder_shortcut(cx);
+    cx.simulate_input("parent/child/");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert!(root.0.join("parent/child").is_dir());
+    assert_eq!(dir(&view, cx), root.0.join("parent"));
+    assert_eq!(shown(&view, cx), ["child/"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(dir(&view, cx), root.0.join("parent/child"));
+}
+
+#[gpui_kit::test]
+fn rejected_folder_names_show_an_error_and_leave_the_listing_unchanged(cx: &mut TestAppContext) {
+    let root = temp("rejected-folder");
+    let current = root.0.join("current");
+    std::fs::create_dir_all(current.join("existing")).unwrap();
+    std::fs::write(current.join("notes.txt"), "keep this").unwrap();
+    let (view, cx) = open(cx, current.clone());
+    let names = ["existing/", "notes.txt"];
+    cx.simulate_input("existing");
+
+    for invalid in [
+        "",
+        "   ",
+        "existing",
+        "notes.txt",
+        "../escape",
+        "new/../escape",
+        ".",
+    ] {
+        new_folder_shortcut(cx);
+        if !invalid.is_empty() {
+            cx.simulate_input(invalid);
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("explorer-new-folder-error").is_some(),
+            "{invalid:?}"
+        );
+        assert_eq!(dir(&view, cx), current);
+        assert_eq!(shown(&view, cx), ["existing/"]);
+        let mut entries: Vec<_> = std::fs::read_dir(&current)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["existing", "notes.txt"]);
+        assert!(current.join("existing").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(current.join("notes.txt")).unwrap(),
+            "keep this"
+        );
+        assert!(!root.0.join("escape").exists());
+
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("explorer-new-folder-error").is_none());
+        assert_eq!(shown(&view, cx), ["existing/"]);
+    }
+    cx.simulate_keystrokes("escape");
+    assert_eq!(shown(&view, cx), names);
+}
+
 #[gpui_kit::test]
 fn a_long_folder_draws_the_rows_in_view_and_follows_the_selection(cx: &mut TestAppContext) {
     let root = temp("long");

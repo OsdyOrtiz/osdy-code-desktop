@@ -150,10 +150,12 @@ pub(in crate::features::session) struct TranscriptList {
     stale: bool,
     /// Your messages, for the rail: transcript index and tooltip text.
     marks: Vec<(usize, SharedString)>,
-    /// The marks laid out on a rail `rail_for` px tall (close ones merged);
-    /// shared with the frame that paints them.
+    /// The marks laid out (close ones merged), shared with the frame that
+    /// paints them, and the `(rail px, content px, mark count)` they were
+    /// laid out for; `rail_stale` once row tops moved since.
     rail: Rc<Vec<RailMark>>,
-    rail_for: Option<f32>,
+    rail_for: Option<(f32, f32, usize)>,
+    rail_stale: bool,
     /// The rem size the rows were measured at.
     rem_size: Option<Pixels>,
 }
@@ -235,6 +237,7 @@ impl TranscriptList {
             marks: Vec::new(),
             rail: Rc::default(),
             rail_for: None,
+            rail_stale: true,
             rem_size: None,
         }
     }
@@ -249,6 +252,7 @@ impl TranscriptList {
         self.step_tight.clear();
         self.groups.clear();
         self.marks.clear();
+        self.rail_for = None;
         self.stale = true;
     }
 
@@ -294,7 +298,7 @@ impl TranscriptList {
     pub(super) fn estimate(&mut self) -> (&Estimate, f32) {
         if self.stale {
             self.stale = false;
-            self.rail_for = None;
+            self.rail_stale = true;
             self.row_weights.clear();
             self.row_weights.push(HEADER_WEIGHT);
             self.row_weights.extend((0..self.shape.items).map(|ix| {
@@ -317,20 +321,24 @@ impl TranscriptList {
         (&self.estimate, viewport)
     }
 
-    /// Lay out the marks of your messages on a rail `rail` px tall, at the
-    /// same scale as the thumb, unless they already are. Call after
-    /// [`Self::estimate`].
-    pub(super) fn lay_rail(&mut self, rail: f32) {
-        if self.rail_for == Some(rail) {
+    /// Lay out the marks of your messages on a rail `rail` px tall for
+    /// `content` px of conversation, at the same scale as the thumb, unless
+    /// they already are. With `hold` (a turn running), moved row tops alone
+    /// don't re-lay them: the rows growing at the end would nudge every mark
+    /// on each delta. Call after [`Self::estimate`].
+    pub(super) fn lay_rail(&mut self, rail: f32, content: f32, hold: bool) {
+        let key = (rail, content, self.marks.len());
+        if self.rail_for == Some(key) && (hold || !self.rail_stale) {
             return;
         }
-        self.rail_for = Some(rail);
-        let Estimate { tops, content, .. } = &self.estimate;
+        self.rail_for = Some(key);
+        self.rail_stale = false;
+        let tops = &self.estimate.tops;
         let scale = rail / content.max(1.);
         let ys = self
             .marks
             .iter()
-            .map(|(ix, _)| (tops.get(ix + 1).copied().unwrap_or(*content) * scale).clamp(0., rail));
+            .map(|(ix, _)| (tops.get(ix + 1).copied().unwrap_or(content) * scale).clamp(0., rail));
         scroll::rail_marks(ys, Rc::make_mut(&mut self.rail));
     }
 
@@ -509,7 +517,7 @@ impl TranscriptList {
         self.shape.row(ix)
     }
 
-    pub(super) fn state(&self) -> ListState {
+    pub(in crate::features::session) fn state(&self) -> ListState {
         self.state.clone()
     }
 

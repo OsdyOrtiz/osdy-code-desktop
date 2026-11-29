@@ -108,8 +108,13 @@ impl Workspace {
             PaletteAction::InstallGsd => self.install_gsd(window, cx),
             PaletteAction::OpenExplorer => self.open_explorer(window, cx),
             PaletteAction::NewTab => self.on_new_tab(&NewTab, window, cx),
+            PaletteAction::NewWorktree => {
+                self.open_create_worktree(self.active_cwd(cx), None, window, cx)
+            }
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
             PaletteAction::NewCanvasTab => self.on_new_canvas_tab(&NewCanvasTab, window, cx),
+            PaletteAction::NewBrowserTab => self.open_browser_tab(window, cx),
+            PaletteAction::NewBrowserCard => self.open_blank_card(window, cx),
             PaletteAction::TilePane => self.tile(None, window, cx),
             PaletteAction::SplitRight => self.split(SplitAxis::Horizontal, None, window, cx),
             PaletteAction::SplitDown => self.split(SplitAxis::Vertical, None, window, cx),
@@ -117,11 +122,33 @@ impl Workspace {
             PaletteAction::NewTerminalPane => self.split_with_kind(PaneKind::Terminal, window, cx),
             PaletteAction::ClosePane => self.on_close_pane(&ClosePane, window, cx),
             PaletteAction::ReopenClosed => self.reopen_closed(window, cx),
-            PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
+            PaletteAction::ToggleSidebar => self.request_sidebar(cx),
             PaletteAction::SetTabLayout(layout) => self.set_tab_layout(layout, cx),
             PaletteAction::Agents => {
-                if let Some(tab) = tab {
-                    tab.update(cx, |s, cx| s.open_agents_panel(AgentsTab::Agents, cx));
+                if let Some(session) = tab {
+                    // Agents is rendered inside its owning session, not as a
+                    // workspace overlay. Reveal that pane before opening it:
+                    // active_session can fall back to an agent in another tab.
+                    let pane = self
+                        .panes
+                        .iter()
+                        .find(|(_, pane)| pane.session.as_ref() == Some(&session))
+                        .map(|(id, _)| *id);
+                    if let Some(pane) = pane {
+                        self.reveal_pane(pane, window, cx);
+                    }
+                    session.update(cx, |s, cx| {
+                        s.ensure_started(window, cx);
+                        s.open_agents_panel(AgentsTab::Agents, cx);
+                    });
+                    cx.notify();
+                } else {
+                    window.push_notification(
+                        Notification::info(crate::shared::i18n::t(
+                            "Open an agent tab first to view its agents and jobs.",
+                        )),
+                        cx,
+                    );
                 }
             }
             PaletteAction::NewSession => {
@@ -534,9 +561,6 @@ impl Workspace {
                 SettingsEvent::TabLayoutChanged(layout) => this.set_tab_layout(*layout, cx),
                 SettingsEvent::SidebarCompactChanged(compact) => {
                     this.set_sidebar_compact(*compact, cx);
-                }
-                SettingsEvent::TabsSidebarHidden(hidden) => {
-                    this.set_tabs_sidebar_hidden(*hidden, cx);
                 }
                 SettingsEvent::FilesSidebarShown(shown) => {
                     if this.sidebar_visible != *shown {

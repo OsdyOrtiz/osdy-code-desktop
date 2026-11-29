@@ -62,6 +62,21 @@ pub(in crate::features::settings) fn upgrade_shell(cwd: &Path, args: &[&str]) ->
     }
 }
 
+/// How long a prewarm may take before it is stopped.
+const PREWARM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Load the Gentle Shell an upgrade just installed once, as an agent tab
+/// starts it ([`pi_rpc::LaunchSpec::prewarm`]), before the tabs switch to it.
+/// Pi caches its extensions' transforms and compiled code per file path and a
+/// new version lives in a new folder, so without this every tab's first start
+/// on it does that work itself (seconds; far more on a slow disk). Best
+/// effort: a run that fails or outlives [`PREWARM_TIMEOUT`] leaves it to them.
+pub(in crate::features::settings) fn prewarm_shell(cwd: &Path) {
+    if let Ok(spec) = crate::features::backend::shell_spec(cwd) {
+        spec.prewarm(PREWARM_TIMEOUT);
+    }
+}
+
 /// Update Engram using its existing installer, capturing command output.
 pub(in crate::features::settings) fn upgrade_engram() -> (Result<String, String>, Vec<String>) {
     let lines = std::sync::Mutex::new(Vec::new());

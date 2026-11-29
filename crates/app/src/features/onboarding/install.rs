@@ -4,7 +4,7 @@
 use gpui_kit::*;
 
 use super::checks::{install_plan, is_ok, push_lines, with_registry};
-use super::{OnboardingEvent, OnboardingView, Probe};
+use super::{OnboardingEvent, OnboardingView, Probe, hold_setup};
 use crate::features::setup::{self, CheckId, Fix};
 
 impl OnboardingView {
@@ -19,6 +19,7 @@ impl OnboardingView {
 
     pub(super) fn apply(&mut self, probe: Probe, cx: &mut Context<Self>) {
         self.checking = false;
+        self.rechecking = None;
         self.platform = Some(probe.platform);
         self.first_run = probe.first_run;
         let mut checks = probe.checks;
@@ -35,12 +36,16 @@ impl OnboardingView {
             cx.emit(OnboardingEvent::Installed);
         }
         self.next_queued(cx);
+        if self.installing.is_none() {
+            // The queue is done: agent backends may start now.
+            self.hold = None;
+        }
         cx.notify();
     }
 
     /// Start the next queued install that is still needed.
     fn next_queued(&mut self, cx: &mut Context<Self>) {
-        if self.installing.is_some() {
+        if self.busy() {
             return;
         }
         while let Some(id) = self.queue.pop_front() {
@@ -57,7 +62,7 @@ impl OnboardingView {
     }
 
     pub(super) fn install_all(&mut self, cx: &mut Context<Self>) {
-        if self.installing.is_some() {
+        if self.busy() {
             return;
         }
         let Some(checks) = &self.checks else { return };
@@ -69,7 +74,7 @@ impl OnboardingView {
     /// Run `setup::install` on the background executor, streaming its output
     /// into the row, then look at the machine again.
     pub(super) fn install(&mut self, id: CheckId, cx: &mut Context<Self>) {
-        if self.installing.is_some() {
+        if self.busy() {
             return;
         }
         self.installing = Some(id);
@@ -77,8 +82,11 @@ impl OnboardingView {
         self.log.clear();
         self.failure = None;
         let (tx, rx) = async_channel::unbounded::<String>();
+        let hold = self.hold.get_or_insert_with(|| hold_setup(cx)).clone();
         self._job = cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
+                // Until the install returns, even if this screen closes.
+                let _hold = hold;
                 let log = move |line: String| {
                     let _ = tx.send_blocking(line);
                 };
@@ -109,7 +117,10 @@ impl OnboardingView {
     fn finished(&mut self, id: CheckId, result: Result<(), String>, cx: &mut Context<Self>) {
         self.installing = None;
         match result {
-            Ok(()) => self.announce = true,
+            Ok(()) => {
+                self.announce = true;
+                self.rechecking = Some(id);
+            }
             Err(message) => {
                 self.failure = Some((id, message));
                 self.queue.clear();

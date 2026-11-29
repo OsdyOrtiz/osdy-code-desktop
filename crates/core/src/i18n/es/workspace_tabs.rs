@@ -57,6 +57,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "New agent tab" => "Nueva pestaña de agente",
         "New terminal tab" => "Nueva pestaña de terminal",
         "New canvas tab" => "Nueva pestaña de lienzo",
+        "New browser card" => "Nueva tarjeta de navegador",
+        "New browser tab" => "Nueva pestaña de navegador",
+        "Browser tabs" => "Pestañas del navegador",
+        "Browser cards" => "Tarjetas del navegador",
+        "An empty page in this workspace" => "Una página vacía en este espacio de trabajo",
+        "An empty page in this workspace ({shortcut})" => {
+            "Una página vacía en este espacio de trabajo ({shortcut})"
+        }
         "New tower tab" => "Nueva pestaña de Gentle Tower",
         "New workspace" => "Nuevo espacio de trabajo",
         "Delete" => "Eliminar",
@@ -148,6 +156,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Move up" => "Mover arriba",
         "Move down" => "Mover abajo",
         "Close tab" => "Cerrar pestaña",
+        "Close tab \"{title}\"" => "Cerrar pestaña «{title}»",
         "Pin {count} tabs" => "Fijar {count} pestañas",
         "Unpin {count} tabs" => "Desfijar {count} pestañas",
         "Close {count} tabs" => "Cerrar {count} pestañas",
@@ -158,8 +167,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Drag to resize · double-click to reset" => {
             "Arrastra para cambiar el tamaño · haz doble clic para restablecerlo"
         }
-        "Hide workspace sidebar" => "Ocultar la barra de espacios de trabajo",
-        "Show workspace sidebar" => "Mostrar la barra de espacios de trabajo",
         "Commands ({shortcut})" => "Comandos ({shortcut})",
         "Hide Files sidebar ({shortcut})" => "Ocultar la barra de archivos ({shortcut})",
         "Show Files sidebar ({shortcut})" => "Mostrar la barra de archivos ({shortcut})",
@@ -179,6 +186,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "New agent or terminal" => "Nuevo agente o terminal",
         "Expand workspace sidebar" => "Expandir la barra de espacios de trabajo",
+        "Compact workspace sidebar" => "Compactar la barra de espacios de trabajo",
         "No sessions yet" => "Todavía no hay sesiones",
         "No matching workspaces or sessions" => {
             "No hay espacios de trabajo ni sesiones que coincidan"
@@ -243,6 +251,49 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "All" => "Todo",
         "Commands" => "Comandos",
         "Workspaces" => "Espacios de trabajo",
+        "Last tab closes" => "Al cerrar la última pestaña",
+        "Close workspace" => "Cerrar el espacio de trabajo",
+        "Keep it open" => "Mantenerlo abierto",
+        "Closing the last tab of a workspace asks whether to close the workspace too. The only workspace always stays open." => {
+            "Al cerrar la última pestaña, se te pregunta si también quieres cerrar el espacio de trabajo. Si solo hay uno, siempre se mantiene abierto."
+        }
+        "Closing the last tab of a workspace closes the workspace too and shows the previous one. The only workspace always stays open." => {
+            "Al cerrar la última pestaña, también se cierra el espacio de trabajo y se muestra el anterior. Si solo hay uno, siempre se mantiene abierto."
+        }
+        "Closing the last tab of a workspace leaves it open and empty." => {
+            "Al cerrar la última pestaña, el espacio de trabajo se queda abierto y vacío."
+        }
+        "Close the workspace “{name}” too?" => {
+            "¿También quieres cerrar el espacio de trabajo «{name}»?"
+        }
+        " Closing it shows “{name}”." => " Al cerrarlo, se mostrará «{name}».",
+        "That was its last tab.{shows} Files and conversations stay on disk." => {
+            "Esa era su última pestaña.{shows} Los archivos y las conversaciones se conservan en el disco."
+        }
+        "Don't ask again" => "No volver a preguntar",
+        "Folder not found: {path}. The {pane} opened in {fallback} instead." => {
+            "No se encontró la carpeta: {path}. En su lugar, se abrió el {pane} en {fallback}."
+        }
+        "Git pane" => "panel de Git",
+        "Tower pane" => "panel de Gentle Tower",
+        "Quit Osdy Code?" => "¿Salir de Osdy Code?",
+        "Quit anyway" => "Salir de todos modos",
+        "{count} agent at work" => "{count} agente en marcha",
+        "{count} agents at work" => "{count} agentes en marcha",
+        "{count} agent waiting for your answer" => "{count} agente que espera tu respuesta",
+        "{count} agents waiting for your answer" => "{count} agentes que esperan tu respuesta",
+        "{count} background job" => "{count} tarea en segundo plano",
+        "{count} background jobs" => "{count} tareas en segundo plano",
+        "{count} command running in a terminal" => "{count} comando en ejecución en un terminal",
+        "{count} commands running in terminals" => "{count} comandos en ejecución en terminales",
+        "Quitting stops {items}." => "Salir detiene {items}.",
+        "Unsaved edits in {count} file are lost." => {
+            "Se perderán los cambios sin guardar en {count} archivo."
+        }
+        "Unsaved edits in {count} files are lost." => {
+            "Se perderán los cambios sin guardar en {count} archivos."
+        }
+        "Conversations stay on disk." => "Las conversaciones se conservan en el disco.",
         "Branches" => "Ramas",
         "Search commands, workspaces, files…" => {
             "Buscar comandos, espacios de trabajo, archivos…"
@@ -338,6 +389,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "A shell in the same folder" => "Una terminal en la misma carpeta",
         "A whiteboard for ink, shapes, notes and images ({shortcut})" => {
             "Una pizarra para dibujos, formas, notas e imágenes ({shortcut})"
+        }
+        "An empty page you or the agent can drive ({shortcut})" => {
+            "Una página vacía que puedes manejar tú o el agente ({shortcut})"
         }
         "Every session as a floor of its project's building: tasks, talk, artifacts, cost" => {
             "Cada sesión es un piso en el edificio de su proyecto: tareas, conversaciones, artefactos y costos"

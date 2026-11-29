@@ -72,7 +72,28 @@ pub enum Light {
     Jobs,
 }
 
+/// The visual that represents a light on a vertical tab or split pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigatorIndicator {
+    Dot,
+    Outline,
+    Orbit,
+    Spinner,
+    StillLoader,
+}
+
 impl Light {
+    pub fn navigator_indicator(self, compact: bool, reduce_motion: bool) -> NavigatorIndicator {
+        use NavigatorIndicator::*;
+        match (self, compact, reduce_motion) {
+            (Self::NeedsYou, true, _) | (Self::Working, true, true) => Outline,
+            (Self::Working, true, false) => Orbit,
+            (Self::Working, false, false) => Spinner,
+            (Self::Working, false, true) => StillLoader,
+            _ => Dot,
+        }
+    }
+
     pub fn of(needs_you: bool, working: bool, background: Background) -> Option<Self> {
         if needs_you {
             Some(Self::NeedsYou)
@@ -204,6 +225,40 @@ mod tests {
         assert_eq!(Light::of(false, false, both), Some(Light::Subagents));
         assert_eq!(Light::of(false, false, jobs), Some(Light::Jobs));
         assert_eq!(Light::of(false, false, Background::default()), None);
+    }
+
+    #[test]
+    fn compact_tabs_outline_attention_before_animating_work() {
+        use NavigatorIndicator::*;
+        for reduced in [false, true] {
+            assert_eq!(Light::NeedsYou.navigator_indicator(true, reduced), Outline);
+        }
+        assert_eq!(Light::Working.navigator_indicator(true, false), Orbit);
+        assert_eq!(Light::Working.navigator_indicator(true, true), Outline);
+    }
+
+    #[test]
+    fn expanded_tabs_spin_only_for_work() {
+        use NavigatorIndicator::*;
+        for reduced in [false, true] {
+            assert_eq!(Light::NeedsYou.navigator_indicator(false, reduced), Dot);
+        }
+        assert_eq!(Light::Working.navigator_indicator(false, false), Spinner);
+        assert_eq!(Light::Working.navigator_indicator(false, true), StillLoader);
+    }
+
+    #[test]
+    fn navigator_keeps_background_lights_as_dots() {
+        for compact in [false, true] {
+            for reduced in [false, true] {
+                for light in [Light::Subagents, Light::Jobs] {
+                    assert_eq!(
+                        light.navigator_indicator(compact, reduced),
+                        NavigatorIndicator::Dot
+                    );
+                }
+            }
+        }
     }
 
     #[test]

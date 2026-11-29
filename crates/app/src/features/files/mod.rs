@@ -3,9 +3,11 @@
 //! (editable, syntax-highlighted file — ⌘S saves — or read-only diff pane).
 
 mod changes;
+#[cfg(test)]
+mod dock_history_tests;
 mod listing;
 mod mermaid;
-mod ops;
+pub(crate) mod ops;
 mod refs;
 mod tree;
 mod viewer;

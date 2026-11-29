@@ -8,16 +8,17 @@ use gentle_core::usage::stats::{
     DayStats, ProviderStats, StatsRange, StatsSummary, UNKNOWN, format_cost,
 };
 use gentle_core::usage::time::day_label_in;
+use gentle_core::usage_sort::{Direction, Sort, cmp_text, ordered_rows};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{segmented, status_line};
-use crate::features::usage::{Metric, StatsSource, StatsState, UsageView};
+use crate::features::usage::{Metric, StatsColumn, StatsSource, StatsState, StatsTable, UsageView};
 use crate::shared::{
     i18n::{language, t},
     ui,
@@ -25,6 +26,18 @@ use crate::shared::{
 
 fn stats_name(name: &str) -> &str {
     if name == UNKNOWN { t("unknown") } else { name }
+}
+
+type ColumnSpec = (StatsColumn, &'static str, f32);
+
+impl StatsTable {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Models => "Models",
+            Self::Providers => "Providers",
+            Self::Projects => "Projects",
+        }
+    }
 }
 
 impl UsageView {
@@ -106,9 +119,14 @@ impl UsageView {
             )
             .child(Self::render_totals(summary))
             .child(self.render_chart(summary, day_cost, cx))
-            .child(Self::render_models(summary))
-            .children(summary.providers.as_deref().map(Self::render_providers))
-            .child(Self::render_projects(summary))
+            .child(self.render_models(summary, cx))
+            .children(
+                summary
+                    .providers
+                    .as_deref()
+                    .map(|providers| self.render_providers(providers, cx)),
+            )
+            .child(self.render_projects(summary, cx))
             .children(
                 notes
                     .into_iter()
@@ -309,7 +327,12 @@ impl UsageView {
             .into_any_element()
     }
 
-    fn table_header(columns: &[(&'static str, f32)]) -> Div {
+    fn table_header(
+        &self,
+        table: StatsTable,
+        columns: &[ColumnSpec],
+        cx: &mut Context<Self>,
+    ) -> Div {
         h_flex()
             .px_2()
             .pb_1p5()
@@ -318,13 +341,50 @@ impl UsageView {
             .border_color(ui::border())
             .text_xs()
             .text_color(ui::faint())
-            .child(div().flex_1().min_w_0().truncate().child(t(columns[0].0)))
-            .children(columns[1..].iter().map(|(label, width)| {
-                div()
-                    .w(rems(*width / 16.))
+            .children(columns.iter().map(|&(column, label, width)| {
+                let name = column == StatsColumn::Name;
+                let direction = self.stats_sort[table as usize]
+                    .filter(|sort| sort.column == column)
+                    .map(|sort| sort.direction);
+                let chevron = direction.map(|direction| {
+                    Icon::new(match direction {
+                        Direction::Ascending => IconName::ChevronUp,
+                        Direction::Descending => IconName::ChevronDown,
+                    })
+                    .size(rems(10. / 16.))
                     .flex_shrink_0()
-                    .text_right()
-                    .child(t(label))
+                    .text_color(ui::accent())
+                });
+                let (before, after) = if name {
+                    (None, chevron)
+                } else {
+                    (chevron, None)
+                };
+                let tip = t("Sort by {column}").replace("{column}", t(label));
+                h_flex()
+                    .id((label, table as usize))
+                    .debug_selector(move || format!("usage-{}-{label}", table.title()))
+                    .gap_0p5()
+                    .when(name, |d| d.flex_1().min_w_0())
+                    .when(!name, |d| {
+                        d.w(rems(width / 16.)).flex_shrink_0().justify_end()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(ui::fg()))
+                    .children(before)
+                    .child(div().min_w_0().truncate().child(t(label)))
+                    .children(after)
+                    .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let sort = &mut this.stats_sort[table as usize];
+                        let initial = if name {
+                            Direction::Ascending
+                        } else {
+                            Direction::Descending
+                        };
+                        *sort = Some(Sort::select(*sort, column, initial));
+                        cx.notify();
+                    }))
             }))
     }
 
@@ -340,12 +400,23 @@ impl UsageView {
     }
 
     /// A table card: section heading, column header, rows.
-    fn table(title: &'static str, columns: &[(&'static str, f32)], empty: bool) -> Div {
+    fn table(
+        &self,
+        table: StatsTable,
+        columns: &[ColumnSpec],
+        empty: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         ui::card()
             .gap_2()
             .p_3()
-            .child(div().px_2().pt_1().child(ui::section_label(t(title))))
-            .child(Self::table_header(columns))
+            .child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .child(ui::section_label(t(table.title()))),
+            )
+            .child(self.table_header(table, columns, cx))
             .when(empty, |d| {
                 d.child(
                     div()
@@ -369,25 +440,41 @@ impl UsageView {
             .hover(|s| s.bg(ui::surface_hover()))
     }
 
-    fn render_models(summary: &StatsSummary) -> AnyElement {
-        Self::table(
-            "Models",
+    fn render_models(&self, summary: &StatsSummary, cx: &mut Context<Self>) -> AnyElement {
+        use StatsColumn::*;
+        let table = StatsTable::Models;
+        let rows = ordered_rows(
+            &summary.models,
+            self.stats_sort[table as usize],
+            |column, a, b| match column {
+                Name => cmp_text(stats_name(&a.model), stats_name(&b.model)),
+                Messages => a.messages.cmp(&b.messages),
+                Tokens => a.tokens.cmp(&b.tokens),
+                Cost => a.cost.total_cmp(&b.cost),
+                Share => a.share.total_cmp(&b.share),
+                Sessions => unreachable!("Models has no Sessions column"),
+            },
+        );
+        self.table(
+            table,
             &[
-                ("Model", 0.),
-                ("Messages", 64.),
-                ("Tokens", 64.),
-                ("Cost", 72.),
-                ("Share", 44.),
+                (Name, "Model", 0.),
+                (Messages, "Messages", 64.),
+                (Tokens, "Tokens", 64.),
+                (Cost, "Cost", 72.),
+                (Share, "Share", 44.),
             ],
-            summary.models.is_empty(),
+            rows.is_empty(),
+            cx,
         )
         .child(
             v_flex()
                 .gap_0p5()
-                .children(summary.models.iter().enumerate().map(|(i, model)| {
+                .children(rows.into_iter().map(|(i, model)| {
                     ui::appear(
                         ("usage-model", i),
                         Self::table_row()
+                            .debug_selector(move || format!("usage-model-row-{i}"))
                             .child(
                                 h_flex()
                                     .flex_1()
@@ -426,22 +513,37 @@ impl UsageView {
 
     /// Per provider; only Gentle Shell 5.0.0 on reports it (the file scan
     /// and older Shells show the provider beside each model, or nothing).
-    fn render_providers(providers: &[ProviderStats]) -> AnyElement {
-        Self::table(
-            "Providers",
+    fn render_providers(&self, providers: &[ProviderStats], cx: &mut Context<Self>) -> AnyElement {
+        use StatsColumn::*;
+        let table = StatsTable::Providers;
+        let rows = ordered_rows(
+            providers,
+            self.stats_sort[table as usize],
+            |column, a, b| match column {
+                Name => cmp_text(stats_name(&a.provider), stats_name(&b.provider)),
+                Messages => a.messages.cmp(&b.messages),
+                Tokens => a.tokens.cmp(&b.tokens),
+                Cost => a.cost.total_cmp(&b.cost),
+                Share => a.share.total_cmp(&b.share),
+                Sessions => unreachable!("Providers has no Sessions column"),
+            },
+        );
+        self.table(
+            table,
             &[
-                ("Provider", 0.),
-                ("Messages", 64.),
-                ("Tokens", 64.),
-                ("Cost", 72.),
-                ("Share", 44.),
+                (Name, "Provider", 0.),
+                (Messages, "Messages", 64.),
+                (Tokens, "Tokens", 64.),
+                (Cost, "Cost", 72.),
+                (Share, "Share", 44.),
             ],
-            providers.is_empty(),
+            rows.is_empty(),
+            cx,
         )
         .child(
             v_flex()
                 .gap_0p5()
-                .children(providers.iter().enumerate().map(|(i, provider)| {
+                .children(rows.into_iter().map(|(i, provider)| {
                     ui::appear(
                         ("usage-provider", i),
                         Self::table_row()
@@ -466,22 +568,37 @@ impl UsageView {
         .into_any_element()
     }
 
-    fn render_projects(summary: &StatsSummary) -> AnyElement {
-        Self::table(
-            "Projects",
+    fn render_projects(&self, summary: &StatsSummary, cx: &mut Context<Self>) -> AnyElement {
+        use StatsColumn::*;
+        let table = StatsTable::Projects;
+        let rows = ordered_rows(
+            &summary.projects,
+            self.stats_sort[table as usize],
+            |column, a, b| match column {
+                Name => cmp_text(&a.project, &b.project),
+                Sessions => a.sessions.cmp(&b.sessions),
+                Messages => a.messages.cmp(&b.messages),
+                Tokens => a.tokens.cmp(&b.tokens),
+                Cost => a.cost.total_cmp(&b.cost),
+                Share => unreachable!("Projects has no Share column"),
+            },
+        );
+        self.table(
+            table,
             &[
-                ("Project", 0.),
-                ("Sessions", 60.),
-                ("Messages", 64.),
-                ("Tokens", 64.),
-                ("Cost", 72.),
+                (Name, "Project", 0.),
+                (Sessions, "Sessions", 60.),
+                (Messages, "Messages", 64.),
+                (Tokens, "Tokens", 64.),
+                (Cost, "Cost", 72.),
             ],
-            summary.projects.is_empty(),
+            rows.is_empty(),
+            cx,
         )
         .child(
             v_flex()
                 .gap_0p5()
-                .children(summary.projects.iter().enumerate().map(|(i, project)| {
+                .children(rows.into_iter().map(|(i, project)| {
                     let path = Path::new(&project.project);
                     let (prefix, leaf) = if path.is_absolute() {
                         ui::split_path(path)
@@ -515,5 +632,70 @@ impl UsageView {
                 })),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gentle_core::usage::stats::{ModelStats, StatsSummary};
+    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
+
+    use crate::features::usage::{StatsSource, StatsState, Tab, UsageView};
+
+    #[gpui::test]
+    fn clicking_the_models_token_header_reorders_the_rendered_rows(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let model = |name: &str, tokens| ModelStats {
+            model: name.into(),
+            provider: String::new(),
+            tokens,
+            cost: 0.,
+            messages: 1,
+            share: 0.,
+        };
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut view = UsageView::initial(None);
+            view.tab = Tab::Stats;
+            view.stats = StatsState::Loaded {
+                source: StatsSource::Shell {
+                    notes: vec![],
+                    day_cost: false,
+                },
+                summary: StatsSummary {
+                    totals: Default::default(),
+                    messages: 2,
+                    sessions: 1,
+                    active_days: 1,
+                    models: vec![model("small", 2), model("large", 10)],
+                    projects: vec![],
+                    providers: None,
+                    daily: vec![],
+                },
+            };
+            view
+        });
+        cx.run_until_parked();
+
+        let small_first = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("usage-model-row-0").unwrap().origin.y
+                < cx.debug_bounds("usage-model-row-1").unwrap().origin.y
+        };
+        assert!(small_first(cx), "no sort preserves the summary's order");
+
+        let click_tokens = |cx: &mut VisualTestContext| {
+            let header = cx.debug_bounds("usage-Models-Tokens").unwrap().center();
+            cx.simulate_click(header, Modifiers::none());
+            cx.run_until_parked();
+        };
+        click_tokens(cx);
+        assert!(!small_first(cx), "first click puts the largest model first");
+        click_tokens(cx);
+        assert!(
+            small_first(cx),
+            "second click puts the smallest model first"
+        );
     }
 }

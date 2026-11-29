@@ -1,0 +1,283 @@
+//! Wire the worktree screens to the window's normal agent open and close paths.
+
+use gentle_core::git::refs::worktree_index;
+
+use super::*;
+use crate::features::files::Text;
+use crate::features::git::{self, WorktreeRemoval};
+use crate::features::worktrees::WorktreeEvent;
+
+impl Workspace {
+    pub(crate) fn open_create_worktree(
+        &mut self,
+        cwd: PathBuf,
+        prefill: Option<(String, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| WorktreeView::create(cwd, prefill, window, cx));
+        let subscription =
+            cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
+                WorktreeEvent::Close => this.close_overlay(window, cx),
+                WorktreeEvent::Create {
+                    root,
+                    branch,
+                    new,
+                    base,
+                    folder,
+                    prompt,
+                } => {
+                    let (root, branch, new, base, folder, prompt) = (
+                        root.clone(),
+                        branch.clone(),
+                        *new,
+                        base.clone(),
+                        folder.clone(),
+                        prompt.clone(),
+                    );
+                    view.update(cx, |view, cx| view.set_busy(cx));
+                    let job = cx.background_spawn(async move {
+                        git::add_worktree(&root, &branch, new, base.as_deref(), Some(&folder))
+                    });
+                    let view = view.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = job.await;
+                        let _ = this.update_in(cx, |this, window, cx| match result {
+                            Ok(path) => {
+                                this.close_worktree_overlay(&view, window, cx);
+                                this.open_tab(PaneKind::Agent, path, prompt, None, window, cx);
+                            }
+                            Err(error) => this.worktree_error(&view, error, window, cx),
+                        });
+                    })
+                    .detach();
+                }
+                WorktreeEvent::Remove { .. } => {}
+            });
+        view.focus_handle(cx).focus(window, cx);
+        self.overlay = Some((Overlay::Worktree(view), subscription));
+        cx.notify();
+    }
+
+    pub(crate) fn open_remove_worktree(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| WorktreeView::remove(&path, cx));
+        let subscription = cx.subscribe_in(&view, window, {
+            let (root, path) = (root.clone(), path.clone());
+            move |this, view, event, window, cx| match event {
+                WorktreeEvent::Close => this.close_overlay(window, cx),
+                WorktreeEvent::Remove { delete_branch } => {
+                    this.confirm_worktree_removal(
+                        view.clone(),
+                        root.clone(),
+                        path.clone(),
+                        *delete_branch,
+                        window,
+                        cx,
+                    );
+                }
+                WorktreeEvent::Create { .. } => {}
+            }
+        });
+        view.focus_handle(cx).focus(window, cx);
+        self.overlay = Some((Overlay::Worktree(view.clone()), subscription));
+        let job = cx.background_spawn(async move { git::worktree_removal(&root, &path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(preview) => this.show_worktree_removal(&view, preview, cx),
+                Err(error) => this.worktree_error(&view, error, window, cx),
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn show_worktree_removal(
+        &self,
+        view: &Entity<WorktreeView>,
+        preview: WorktreeRemoval,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = self.worktree_removal_tabs(&preview);
+        let unsaved = self.worktree_tabs_have_unsaved_editors(&tabs, cx);
+        let titles = tabs
+            .into_iter()
+            .map(|(space, index)| {
+                let tab = &self.spaces[space].tabs[index];
+                let title = tab
+                    .focused()
+                    .map(|id| self.pane_title(id))
+                    .or_else(|| tab.state.saved_focused().map(sidebars::saved_title))
+                    .unwrap_or_default();
+                (
+                    tab.id,
+                    format!("{} · {title}", self.spaces[space].name).into(),
+                )
+            })
+            .collect();
+        view.update(cx, |view, cx| {
+            view.show_removal(preview, titles, unsaved, cx)
+        });
+    }
+
+    fn worktree_removal_tabs(&self, preview: &WorktreeRemoval) -> Vec<(usize, usize)> {
+        self.spaces
+            .iter()
+            .enumerate()
+            .flat_map(|(space, state)| {
+                state
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, tab)| {
+                        self.tab_agent_paths(tab)
+                            .iter()
+                            .any(|cwd| {
+                                worktree_index(cwd, preview.roots.iter().map(PathBuf::as_path))
+                                    == Some(preview.index)
+                            })
+                            .then_some((space, index))
+                    })
+            })
+            .collect()
+    }
+
+    fn worktree_tabs_have_unsaved_editors(&self, tabs: &[(usize, usize)], cx: &App) -> bool {
+        !self
+            .unsaved_titles(
+                tabs.iter()
+                    .flat_map(|&(space, index)| self.spaces[space].tabs[index].leaves()),
+                cx,
+            )
+            .is_empty()
+    }
+
+    fn confirm_worktree_removal(
+        &self,
+        view: Entity<WorktreeView>,
+        root: PathBuf,
+        path: PathBuf,
+        delete_branch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((confirmed, tabs)) = view.read(cx).removal() else {
+            return;
+        };
+        let branch = confirmed.branch.clone();
+        let confirmed_tabs: Vec<_> = tabs.iter().map(|(id, _)| *id).collect();
+        view.update(cx, |view, cx| view.set_busy(cx));
+        cx.spawn_in(window, async move |this, cx| {
+            // Re-read before closing anything: an agent could have written
+            // files or the worktree could have changed since it was shown.
+            let preview = cx
+                .background_executor()
+                .spawn({
+                    let (root, path) = (root.clone(), path.clone());
+                    async move { git::worktree_removal(&root, &path) }
+                })
+                .await;
+            let Ok(true) = this.update_in(cx, |this, window, cx| {
+                if !this.is_worktree_overlay(&view) {
+                    return false;
+                }
+                let preview = match preview {
+                    Ok(preview) => preview,
+                    Err(error) => {
+                        this.worktree_error(&view, error, window, cx);
+                        return false;
+                    }
+                };
+                let tabs = this.worktree_removal_tabs(&preview);
+                let same_tabs = tabs
+                    .iter()
+                    .map(|&(space, index)| this.spaces[space].tabs[index].id)
+                    .eq(confirmed_tabs);
+                if !preview.changes.is_empty() || this.worktree_tabs_have_unsaved_editors(&tabs, cx)
+                {
+                    this.show_worktree_removal(&view, preview, cx);
+                    return false;
+                }
+                if preview.branch != branch || !same_tabs {
+                    this.show_worktree_removal(&view, preview, cx);
+                    view.update(cx, |view, cx| {
+                        view.fail(
+                            "The worktree or its tabs changed. Review the list again.".into(),
+                            cx,
+                        )
+                    });
+                    return false;
+                }
+                // Close by descending index, through the same paths as
+                // a normal tab close after confirmation.
+                for (space, index) in tabs.into_iter().rev() {
+                    if this.spaces[space].tabs[index].is_built() {
+                        this.close_tab_now_in_space(space, index, window, cx);
+                    } else {
+                        this.close_tab_in_space(space, index, window, cx);
+                    }
+                }
+                view.focus_handle(cx).focus(window, cx);
+                true
+            }) else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    git::remove_worktree(&root, &path, branch.as_deref().filter(|_| delete_branch))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(None) => this.close_worktree_overlay(&view, window, cx),
+                Ok(Some(warning)) => {
+                    let message =
+                        Text::from("Worktree removed, but Git did not delete the branch: {error}")
+                            .with_text("{error}", warning);
+                    if this.is_worktree_overlay(&view) {
+                        view.update(cx, |view, cx| view.removed_with_warning(message, cx));
+                    } else {
+                        window.push_notification(Notification::error(message.render()), cx);
+                    }
+                }
+                Err(error) => this.worktree_error(&view, error, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn is_worktree_overlay(&self, view: &Entity<WorktreeView>) -> bool {
+        matches!(&self.overlay, Some((Overlay::Worktree(shown), _)) if shown == view)
+    }
+
+    fn close_worktree_overlay(
+        &mut self,
+        view: &Entity<WorktreeView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_worktree_overlay(view) {
+            self.close_overlay(window, cx);
+        }
+    }
+
+    fn worktree_error(
+        &self,
+        view: &Entity<WorktreeView>,
+        error: Text,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_worktree_overlay(view) {
+            view.update(cx, |view, cx| view.fail(error, cx));
+        } else {
+            window.push_notification(Notification::error(error.render()), cx);
+        }
+    }
+}

@@ -59,6 +59,9 @@ pub struct DevicePanel {
     active: usize,
     visible: bool,
     mode: Mode,
+    requested_at: Instant,
+    dock_suspended: bool,
+    responsive_overlay: bool,
     card: CardState,
     covered: bool,
     /// The docked column sliding in (`true`) or out, since when. The web
@@ -87,6 +90,9 @@ impl DevicePanel {
             active: 0,
             visible: false,
             mode: Mode::Docked,
+            requested_at: Instant::now(),
+            dock_suspended: false,
+            responsive_overlay: false,
             card: CardState::new(FLOAT_FRAME),
             covered: false,
             slide: None,
@@ -106,8 +112,18 @@ impl DevicePanel {
         self.mode
     }
 
+    pub(crate) fn requested_at(&self) -> Option<Instant> {
+        (!self.slide.is_some_and(|(_, opening)| !opening)).then_some(self.requested_at)
+    }
+
     pub fn show(&mut self, cx: &mut Context<Self>) {
+        self.requested_at = Instant::now();
         if self.visible {
+            if self.slide.is_some_and(|(_, opening)| !opening) {
+                self.start_slide(true, cx);
+            }
+            cx.emit(DevicePanelEvent::Layout);
+            cx.notify();
             return;
         }
         self.visible = true;
@@ -124,8 +140,11 @@ impl DevicePanel {
         if !self.visible || self.slide.is_some_and(|(_, opening)| !opening) {
             return;
         }
-        if self.mode == Mode::Docked {
+        self.pending.clear();
+        self.following.clear();
+        if self.mode == Mode::Docked && !self.dock_suspended && !self.responsive_overlay {
             self.start_slide(false, cx);
+            cx.emit(DevicePanelEvent::Layout);
         } else {
             self.finish_hide(cx);
         }
@@ -173,7 +192,7 @@ impl DevicePanel {
 
     /// The docked column's share of its width: 0 to 1 while sliding in, 1
     /// to 0 while sliding out, eased.
-    fn slide_progress(&self) -> f32 {
+    pub(crate) fn slide_progress(&self) -> f32 {
         let Some((at, opening)) = self.slide else {
             return 1.;
         };
@@ -193,6 +212,9 @@ impl DevicePanel {
 
     fn finish_hide(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
+        self.slide = None;
+        self.dock_suspended = false;
+        self.responsive_overlay = false;
         // The web views (and their streams) go; the tabs stay.
         for tab in &mut self.tabs {
             tab.surface = None;
@@ -210,21 +232,52 @@ impl DevicePanel {
         }
     }
 
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
+        self.slide = None;
+        self.responsive_overlay = false;
+        self.requested_at = Instant::now();
+        self.apply_cover(cx);
         cx.emit(DevicePanelEvent::Layout);
         cx.notify();
     }
 
-    /// A screen opened or closed over the window.
-    pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
-        self.covered = covered;
+    /// Conceal the native viewer while covered or suspended, without dropping it.
+    pub(crate) fn set_placement(
+        &mut self,
+        covered: bool,
+        suspended: bool,
+        overlay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if suspended && self.requested_at().is_none() {
+            // A closing slide that lost its slot must not paint again on resize.
+            self.finish_hide(cx);
+            return;
+        }
+        self.dock_suspended = suspended;
+        if suspended {
+            self.card.end_drag();
+        }
+        if self.responsive_overlay != overlay {
+            self.responsive_overlay = overlay;
+            if overlay {
+                self.slide = None;
+            }
+            cx.notify();
+        }
+        self.covered = covered || suspended;
         self.apply_cover(cx);
     }
 
     /// Show `device` in its tab (a new one, or the one it has), booting it
     /// when it's off.
     pub fn open(&mut self, device: Device, cx: &mut Context<Self>) {
+        self.select_device(device, cx);
+        self.show(cx);
+    }
+
+    fn select_device(&mut self, device: Device, cx: &mut Context<Self>) {
         let index = match self
             .tabs
             .iter()
@@ -245,7 +298,6 @@ impl DevicePanel {
         }
         self.picking = false;
         self.activate(index, cx);
-        self.show(cx);
     }
 
     /// `gentle-device open <query>`: the device with that name or id.
@@ -350,11 +402,12 @@ impl DevicePanel {
                 tab.device = device.clone();
             }
         }
-        // Devices agents asked for by name, now that the list has them.
+        // The requests already showed the panel. Discovery only selects tabs,
+        // without claiming the dock again.
         let pending = std::mem::take(&mut self.pending);
         for query in pending {
             match self.hub.read(cx).find(&query).cloned() {
-                Some(device) => self.open(device, cx),
+                Some(device) => self.select_device(device, cx),
                 None => self.pending.push(query),
             }
         }
@@ -379,7 +432,7 @@ impl DevicePanel {
             }
         });
         for device in found {
-            self.open(device, cx);
+            self.select_device(device, cx);
         }
         // The active tab's viewer, once its device runs and the panel shows.
         let visible = self.visible;
@@ -715,8 +768,11 @@ impl DevicePanel {
 
 impl Render for DevicePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.visible {
+        if !self.visible || self.dock_suspended {
             return div().into_any_element();
+        }
+        if self.responsive_overlay {
+            return self.render_panel(cx).into_any_element();
         }
         match self.mode {
             // The column's width slides; its content keeps the full width
@@ -738,6 +794,7 @@ impl Render for DevicePanel {
             Mode::Floating => {
                 self.card.fit();
                 let card = ui::island(cx)
+                    .debug_selector(|| "devices-floating-card".into())
                     .absolute()
                     .flex()
                     .flex_col()
@@ -849,5 +906,132 @@ impl HubNote {
                 )
                 .into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+
+    use super::{Device, DevicePanel, LaunchIntent, Platform, State, hub};
+
+    fn panel(cx: &mut TestAppContext) -> Entity<DevicePanel> {
+        cx.update(|cx| {
+            hub(cx).update(cx, |hub, cx| hub.set_prefs(Default::default(), cx));
+            cx.new(DevicePanel::new)
+        })
+    }
+
+    fn device(id: &str) -> Device {
+        Device {
+            platform: Platform::Android,
+            name: format!("Emulator {id}"),
+            id: id.into(),
+            state: State::Ready,
+            os: None,
+        }
+    }
+
+    fn discover(cx: &mut TestAppContext, device: Device) {
+        cx.update(|cx| {
+            hub(cx).update(cx, |hub, cx| hub.apply_list(Ok((vec![device], vec![])), cx));
+        });
+    }
+
+    #[gpui::test]
+    fn delayed_device_discovery_preserves_dock_priority(cx: &mut TestAppContext) {
+        let panel = panel(cx);
+        for followed in [false, true] {
+            let device = device(if followed { "followed" } else { "named" });
+            let priority = cx.update(|cx| {
+                panel.update(cx, |panel, cx| {
+                    if followed {
+                        panel.follow(
+                            LaunchIntent {
+                                platform: device.platform,
+                                id: Some(device.id.clone()),
+                            },
+                            cx,
+                        );
+                    } else {
+                        panel.open_query(device.name.clone(), cx);
+                    }
+                    // Simulate a newer dock taking the slot while discovery is pending.
+                    panel.set_placement(false, true, false, cx);
+                    panel.requested_at().unwrap()
+                })
+            });
+            discover(cx, device.clone());
+            cx.update(|cx| {
+                let panel = panel.read(cx);
+                assert_eq!(panel.requested_at(), Some(priority));
+                assert!(panel.visible());
+                assert!(!panel.picking);
+                assert_eq!(panel.tabs[panel.active].device, device);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn delayed_device_discovery_does_not_reverse_a_close(cx: &mut TestAppContext) {
+        let panel = panel(cx);
+        let device = device("closing");
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_query(device.name.clone(), cx);
+                panel.follow(
+                    LaunchIntent {
+                        platform: device.platform,
+                        id: Some(device.id.clone()),
+                    },
+                    cx,
+                );
+                panel.hide(cx);
+                assert_eq!(panel.requested_at(), None);
+                assert!(panel.visible(), "the hide slide is still running");
+            });
+        });
+        discover(cx, device);
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                assert_eq!(panel.requested_at(), None);
+                panel.set_placement(false, true, false, cx);
+                panel.set_placement(false, false, false, cx);
+                assert!(!panel.visible());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn toggle_closes_a_suspended_devices_dock(cx: &mut TestAppContext) {
+        let panel = panel(cx);
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.toggle(cx);
+                assert!(panel.visible());
+                panel.set_placement(false, true, false, cx);
+                panel.toggle(cx);
+                assert!(!panel.visible());
+                panel.set_placement(false, false, false, cx);
+                assert!(!panel.visible(), "space returning must not reopen the dock");
+                panel.toggle(cx);
+                assert!(panel.visible(), "a new request can reopen the dock");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_known_device_shows_its_tab(cx: &mut TestAppContext) {
+        let panel = panel(cx);
+        let device = device("known");
+        discover(cx, device.clone());
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_query(device.name.clone(), cx);
+                assert!(panel.visible());
+                assert!(!panel.picking);
+                assert_eq!(panel.tabs[panel.active].device, device);
+            });
+        });
     }
 }

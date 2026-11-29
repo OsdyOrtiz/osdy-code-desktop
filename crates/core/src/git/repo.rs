@@ -2,6 +2,18 @@
 //! folder is nested in a larger one. Paths are compared as text so the same
 //! rules (and tests) hold on every operating system.
 
+use std::path::Path;
+
+/// Only look up a worktree when the focused agent uses a different folder.
+/// Otherwise the sidebar keeps the workspace folder, even if it is itself
+/// nested inside a Git worktree.
+pub fn sidebar_worktree_cwd<'a>(
+    workspace: &Path,
+    focused_agent_cwd: Option<&'a Path>,
+) -> Option<&'a Path> {
+    focused_agent_cwd.filter(|cwd| *cwd != workspace)
+}
+
 /// The repository's top level, shortened with `~` under `home`, when `root`
 /// is a folder strictly inside it; `None` when `root` is the top level itself
 /// or the two do not line up (never a guess).
@@ -69,7 +81,16 @@ fn strip_dir<'a>(path: &'a str, dir: &str, ignore_case: bool) -> Option<&'a str>
 
 #[cfg(test)]
 mod tests {
-    use super::nested_repository;
+    use super::{Path, nested_repository, sidebar_worktree_cwd};
+
+    #[test]
+    fn sidebar_only_resolves_worktrees_for_agents_away_from_the_workspace_folder() {
+        let workspace = Path::new("/main/folder");
+        let linked = Path::new("/linked/folder");
+        assert_eq!(sidebar_worktree_cwd(workspace, None), None);
+        assert_eq!(sidebar_worktree_cwd(workspace, Some(workspace)), None);
+        assert_eq!(sidebar_worktree_cwd(workspace, Some(linked)), Some(linked));
+    }
 
     fn nested(root: &str, top: &str) -> Option<String> {
         nested_repository(root, top, Some("/home/me"), false)

@@ -435,6 +435,11 @@ static CODE_SIZE: AtomicU32 = AtomicU32::new(gentle_core::fonts::DEFAULT_CODE_SI
 static TERMINAL_SIZE: AtomicU32 =
     AtomicU32::new(gentle_core::fonts::DEFAULT_TERMINAL_SIZE.to_bits());
 
+/// Text sizes shared by workspace navigation and docked Git History,
+/// at the default interface and code font sizes.
+pub const SIDEBAR_TEXT_SIZE: f32 = 12.5;
+pub const SIDEBAR_METADATA_SIZE: f32 = 10.5;
+
 /// Code text of `px_at_100` px (at the default code size and 100 % zoom) as
 /// rems: it follows the chosen code size and the zoom (the rem), and at the
 /// default code size it is exactly `rems(px_at_100 / 16.)`. Every
@@ -990,6 +995,55 @@ pub fn segmented(
                 .on_click(move |_, window, cx| on_select(&i, window, cx))
                 .child(*label)
         }))
+}
+
+/// A fixed group of header actions. Flexible text and optional metadata
+/// belong outside this group, so they cannot clip its buttons.
+pub fn header_actions() -> Div {
+    h_flex().flex_none().gap_1()
+}
+
+/// A full segmented selector when space permits, otherwise an icon-only
+/// menu with the same options and current selection.
+pub fn adaptive_segmented(
+    id: &'static str,
+    labels: &[&'static str],
+    selected: Option<usize>,
+    compact: bool,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+
+    if compact {
+        let on_select = std::rc::Rc::new(on_select);
+        let tooltip = selected.and_then(|index| labels.get(index)).map_or_else(
+            || crate::shared::i18n::t("View mode").to_string(),
+            |label| crate::shared::i18n::t("View mode: {label}").replace("{label}", label),
+        );
+        let labels = labels.to_vec();
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Ellipsis))
+            .tooltip(tooltip)
+            .dropdown_menu(move |menu, _, _| {
+                labels
+                    .iter()
+                    .enumerate()
+                    .fold(menu, |menu, (index, label)| {
+                        let on_select = on_select.clone();
+                        menu.item(
+                            PopupMenuItem::new(*label)
+                                .checked(selected == Some(index))
+                                .on_click(move |_, window, cx| on_select(&index, window, cx)),
+                        )
+                    })
+            })
+            .into_any_element()
+    } else {
+        segmented(id, labels, selected, on_select).into_any_element()
+    }
 }
 
 // ── Motion ─────────────────────────────────────────────────────────────────

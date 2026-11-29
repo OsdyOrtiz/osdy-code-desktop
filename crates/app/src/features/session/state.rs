@@ -20,6 +20,10 @@ pub(super) enum BackendStatus {
     Starting,
     Ready(Arc<PiProcess>),
     Failed(String),
+    /// The tab's folder doesn't exist (a removed worktree, an unplugged
+    /// drive): nothing was started, and a conversation to resume waits in
+    /// `pending_session` for the folder to come back.
+    FolderMissing,
     Exited(Option<i32>),
 }
 
@@ -28,6 +32,8 @@ pub(super) struct Backend {
     pub(super) status: BackendStatus,
     /// The backend was started at least once (tabs start when first shown).
     pub(super) started: bool,
+    /// Its start waits for setup to stop installing.
+    pub(super) after_setup: bool,
     pub(super) version: Option<String>,
     /// Its last stderr lines, shown when it exits.
     pub(super) stderr: VecDeque<String>,
@@ -37,6 +43,38 @@ pub(super) struct Backend {
     pub(super) pending_session: Option<PathBuf>,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
+    /// How far its last start got, for the diagnostics.
+    pub(super) startup: crate::features::diagnostics::StartupClock,
+    /// The resumed conversation, read from its session file while the
+    /// backend starts.
+    pub(super) preload: Preload,
+}
+
+/// Where the conversation a starting tab resumes stands, read from its
+/// session file ([`super::SessionView::preload_session`]) so it shows
+/// before the backend answers `get_messages`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Preload {
+    /// Nothing to read, or the backend's own answer came.
+    Off,
+    /// The file is being read; it shows when read unless `get_messages`
+    /// answered first.
+    Reading,
+    /// The transcript holds the file's conversation, not the backend's yet.
+    Shown(Preloaded),
+}
+
+/// The file's conversation the tab shows, and what loading it seeded over.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Preloaded {
+    /// The messages loaded: an equal `get_messages` answer leaves the
+    /// transcript as it is.
+    pub(super) messages: Vec<serde_json::Value>,
+    /// The prompt history and the task list from before it, put back when
+    /// the backend's conversation turns out to be another one: what the
+    /// file seeded is not the backend's.
+    pub(super) history: gentle_core::prompt_history::PromptHistory,
+    pub(super) todo: Vec<TodoTask>,
 }
 
 impl Backend {
@@ -44,11 +82,14 @@ impl Backend {
         Self {
             status: BackendStatus::Starting,
             started: false,
+            after_setup: false,
             version: None,
             stderr: VecDeque::new(),
             pending_prompt: prompt,
             pending_session: None,
             restart_pending: false,
+            startup: Default::default(),
+            preload: Preload::Off,
         }
     }
 

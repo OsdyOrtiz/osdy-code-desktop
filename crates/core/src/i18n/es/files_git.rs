@@ -40,6 +40,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "New File" => "Nuevo archivo",
         "New File…" => "Nuevo archivo…",
         "New Folder" => "Nueva carpeta",
+        "New Folder ({shortcut})" => "Nueva carpeta ({shortcut})",
         "New Folder…" => "Nueva carpeta…",
         "No matches" => "No hay coincidencias",
         "Open" => "Abrir",
@@ -53,6 +54,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Parent folder (-)" => "Carpeta superior (-)",
         "Paste" => "Pegar",
         "Refresh" => "Actualizar",
+        "Smart" => "Inteligente",
+        "First Parent" => "Primer padre",
+        "Full Graph" => "Grafo completo",
+        "Graph lanes {first}–{last} / {count}" => "Carriles del grafo {first}–{last} / {count}",
+        "Scroll all graph lanes left" => "Desplazar todos los carriles del grafo a la izquierda",
+        "Scroll all graph lanes right" => "Desplazar todos los carriles del grafo a la derecha",
+        "Show {count} loaded merged commits" => "Mostrar {count} commits fusionados cargados",
+        "Hide {count} loaded merged commits" => "Ocultar {count} commits fusionados cargados",
         "Rename…" => "Cambiar nombre…",
         "repo" => "repositorio",
         "terminal" => "terminal",
@@ -122,6 +131,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Save ({shortcut})" => "Guardar ({shortcut})",
         "Save ({shortcut}) to write it back." => "Guárdalo ({shortcut}) para volver a crearlo.",
         "Saved" => "Guardado",
+        "View mode" => "Modo de vista",
+        "View mode: {label}" => "Modo de vista: {label}",
         "Shell" => "Terminal",
         "Split" => "Dividido",
         "Starting the download…" => "Iniciando la descarga…",
@@ -194,37 +205,93 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Drop {name}?" => "¿Eliminar {name}?",
         "Drop…" => "Eliminar…",
         "Filter refs" => "Filtrar referencias",
-        "from HEAD" => "desde HEAD",
         "Generate" => "Generar",
         "Generate message" => "Generar mensaje",
         "gentle-shell failed: {error}" => "gentle-shell falló: {error}",
         "gentle-shell returned no message" => "gentle-shell no devolvió ningún mensaje",
         "gone" => "ya no existe",
         "Group by folder" => "Agrupar por carpeta",
-        "Its folder {path} is deleted; the branch stays. git refuses while it has uncommitted changes." => {
-            "Se elimina la carpeta {path}, pero se conserva la rama. Git impide eliminarla si tiene cambios sin commit."
-        }
         "List" => "Lista",
         "locked" => "bloqueado",
         "Message (optional)" => "Mensaje (opcional)",
         "moved" => "movido",
         "New worktree" => "Nuevo árbol de trabajo",
+        "New worktree…" => "Nuevo árbol de trabajo…",
+        "New agent in worktree…" => "Nuevo agente en un árbol de trabajo…",
+        "Create a worktree and open an agent in it" => {
+            "Crea un árbol de trabajo y abre un agente en él"
+        }
+        "New branch" => "Nueva rama",
+        "Base" => "Base",
+        "Destination folder" => "Carpeta de destino",
+        "Initial prompt (optional)" => "Instrucción inicial (opcional)",
+        "Create worktree and open agent" => "Crear árbol de trabajo y abrir agente",
+        "Enter a branch name." => "Escribe el nombre de la rama.",
+        "Enter a valid Git branch name." => "Escribe un nombre de rama válido en Git.",
+        "Enter a destination folder." => "Indica una carpeta de destino.",
+        "That branch already exists." => "Esa rama ya existe.",
+        "That local branch no longer exists." => "Esa rama local ya no existe.",
+        "That branch already has a worktree." => "Esa rama ya tiene un árbol de trabajo.",
+        "The destination folder already exists." => "La carpeta de destino ya existe.",
+        "Git cannot reach the destination folder." => {
+            "Git no puede acceder a la carpeta de destino."
+        }
         "New worktree on branch “{name}”" => "Nuevo árbol de trabajo en la rama «{name}»",
         "No commits yet" => "Todavía no hay commits",
         "No refs match “{query}”" => "Ninguna referencia coincide con «{query}»",
         "No upstream" => "Sin rama de seguimiento",
         "Not a git repository" => "No es un repositorio de Git",
         "not initialized" => "sin inicializar",
-        "Open in agent tab" => "Abrir en una pestaña de agente",
+        "Open another agent" => "Abrir otro agente",
+        "Go to tab" => "Ir a la pestaña",
+        "{count} agent tab" => "{count} pestaña de agente",
+        "{count} agent tabs" => "{count} pestañas de agente",
         "Open in the Git pane" => "Abrir en el panel de Git",
         "Open the stashes in Branches" => "Abrir los stashes en Ramas",
         "Pop" => "Aplicar y quitar",
         "prunable" => "se puede limpiar",
         "Prune" => "Limpiar",
+        "main" => "principal",
+        "No worktrees to prune" => "No hay árboles de trabajo que limpiar",
+        "Prune worktrees?" => "¿Limpiar árboles de trabajo?",
+        "Git will remove the following worktree entries:" => {
+            "Git eliminará los siguientes registros de árboles de trabajo:"
+        }
+        "Could not read Git's worktree prune preview." => {
+            "No se pudo leer la vista previa de limpieza de Git."
+        }
+        "The prune list changed. Open Prune again to review it." => {
+            "La lista de limpieza cambió. Vuelve a abrir Limpiar para revisarla."
+        }
         "Reading git status…" => "Consultando el estado de Git…",
         "Reading refs…" => "Leyendo referencias…",
         "Remotes" => "Remotos",
-        "Remove the “{title}” worktree?" => "¿Eliminar el árbol de trabajo «{title}»?",
+        "Reading worktree status…" => "Consultando el estado del árbol de trabajo…",
+        "Remove worktree" => "Eliminar árbol de trabajo",
+        "Removing this worktree deletes its folder and closes the listed tabs." => {
+            "Eliminar este árbol de trabajo borra su carpeta y cierra las pestañas de la lista."
+        }
+        "This worktree has uncommitted changes. Commit or discard them before removing it." => {
+            "Este árbol de trabajo tiene cambios sin commit. Crea un commit o descarta los cambios antes de eliminarlo."
+        }
+        "Save unsaved editors in the listed tabs before removing this worktree." => {
+            "Guarda los cambios pendientes en los editores de estas pestañas antes de eliminar el árbol de trabajo."
+        }
+        "Also delete branch {name} (only if merged)" => {
+            "Eliminar también la rama {name} (solo si está fusionada)"
+        }
+        "This worktree is no longer available for removal." => {
+            "Este árbol de trabajo ya no se puede eliminar."
+        }
+        "The worktree or its tabs changed. Review the list again." => {
+            "El árbol de trabajo o sus pestañas cambiaron. Revisa la lista de nuevo."
+        }
+        "The worktree branch changed. Review its removal again." => {
+            "La rama del árbol de trabajo cambió. Vuelve a revisar qué se va a eliminar."
+        }
+        "Worktree removed, but Git did not delete the branch: {error}" => {
+            "Se eliminó el árbol de trabajo, pero Git no eliminó la rama: {error}"
+        }
         "Remove worktree…" => "Eliminar árbol de trabajo…",
         "Repository: {path}" => "Repositorio: {path}",
         "Rewrite the last commit instead of making a new one" => {
@@ -323,6 +390,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Deleting tag…" => "Eliminando etiqueta…",
         "Detached HEAD" => "HEAD separado",
         "Earlier history" => "Historial anterior",
+        "Earlier history ({count})" => "Historial anterior ({count})",
+        "History" => "Historial",
         "Edit HEAD's message" => "Editar mensaje de HEAD",
         "Edit message…" => "Editar mensaje…",
         "Everything goes back to how it was before it started, including the conflicts you resolved." => {

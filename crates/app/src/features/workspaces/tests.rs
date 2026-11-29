@@ -7,20 +7,41 @@ use super::{
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
+#[test]
+fn browser_tab_saved_pane_round_trips_url_and_profile() {
+    let json = serde_json::json!({
+        "kind": "browser",
+        "cwd": ".",
+        "browser": {"url": "https://example.com/", "profile": "named:work"}
+    });
+    let saved: SavedPane = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), json);
+}
+
+#[test]
+fn browser_tab_saved_pane_reads_legacy_panes_without_browser_payload() {
+    let json = serde_json::json!({"kind": "agent", "cwd": "."});
+    let saved: SavedPane = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), json);
+}
+
 fn sample() -> SavedState {
     let agent = SavedPane {
+        browser: None,
         kind: PaneKind::Agent,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
         session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
     };
     let terminal = SavedPane {
+        browser: None,
         kind: PaneKind::Terminal,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
         session: None,
     };
     let file = SavedPane {
+        browser: None,
         kind: PaneKind::File,
         cwd: PathBuf::from("/tmp/project"),
         path: Some(PathBuf::from("/tmp/project/README.md")),
@@ -75,7 +96,6 @@ fn sample() -> SavedState {
         tabs_sidebar_width: 300.,
         files_sidebar_width: 350.,
         sidebar_compact: true,
-        tabs_sidebar_hidden: true,
     }
 }
 
@@ -108,8 +128,6 @@ fn restores_legacy_compact_rail_and_width() {
     assert!(state.sidebar_compact);
     assert_eq!(state.tabs_sidebar_width, 340.);
     assert_eq!(state.files_sidebar_width, 260.);
-    // A legacy file never had an explicit hidden flag: the panel shows.
-    assert!(!state.tabs_sidebar_hidden);
     let stored = serde_json::to_value(state).unwrap();
     assert_eq!(stored["sidebar_width"], 340.);
     assert!(stored.get("tabs_sidebar_width").is_none());
@@ -126,6 +144,27 @@ fn mixed_sidebar_width_keys_keep_workspaces_and_prefer_modern_width() {
     assert_eq!(state.tabs_sidebar_width, 333.);
     assert_eq!(state.files_sidebar_width, 302.);
     assert_eq!(serde_json::to_value(&state).unwrap()["sidebar_width"], 333.);
+}
+
+#[test]
+fn legacy_hidden_tabs_restore_saved_orientation_and_keep_other_fields() {
+    for (layout, compact) in [
+        ("vertical", false),
+        ("vertical", true),
+        ("horizontal", true),
+    ] {
+        let mut expected = serde_json::to_value(sample()).unwrap();
+        expected["tab_layout"] = layout.into();
+        expected["sidebar_compact"] = compact.into();
+        expected
+            .as_object_mut()
+            .unwrap()
+            .remove("tabs_sidebar_hidden");
+        let mut legacy = expected.clone();
+        legacy["tabs_sidebar_hidden"] = true.into();
+        let restored: SavedState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), expected);
+    }
 }
 
 #[test]
@@ -146,8 +185,6 @@ fn json_round_trip() {
     assert_eq!(minimal.tab_layout, TabLayout::Horizontal);
     assert!(!minimal.sidebar_compact);
     assert!(back.sidebar_compact);
-    assert!(!minimal.tabs_sidebar_hidden);
-    assert!(back.tabs_sidebar_hidden);
     assert!(minimal.workspaces[0].tabs.is_empty());
     assert!(back.workspaces[0].tabs[0].pinned);
     // Both sidebar widths round-trip and legacy files default to 260.
@@ -278,4 +315,26 @@ fn a_workspace_saved_with_a_non_canonical_root_is_still_found() {
 #[test]
 fn a_first_launch_puts_the_tabs_in_the_vertical_navigator() {
     assert_eq!(SavedState::default().tab_layout, TabLayout::Vertical);
+}
+
+/// Loading a file that still says the vertical tabs are hidden changes
+/// nothing on disk; the next save drops the obsolete key and keeps the rest.
+#[test]
+fn legacy_hidden_file_is_unchanged_until_saved() {
+    let dir = std::env::temp_dir().join(format!("gentle-ws-hidden-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("workspaces.json");
+    let legacy = br#"{"tab_layout":"vertical","sidebar_compact":true,"tabs_sidebar_hidden":true,"workspaces":[{"name":"kept","root":"/kept"}]}"#;
+    std::fs::write(&path, legacy).unwrap();
+    let state = load_from(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap().as_slice(), legacy);
+    assert_eq!(state.tab_layout, TabLayout::Vertical);
+    assert!(state.sidebar_compact);
+    assert_eq!(state.workspaces[0].name, "kept");
+    save_to(&path, &state).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(written.get("tabs_sidebar_hidden").is_none());
+    assert_eq!(load_from(&path), Some(state));
+    std::fs::remove_dir_all(dir).unwrap();
 }

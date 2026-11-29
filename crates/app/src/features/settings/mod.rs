@@ -46,6 +46,7 @@ mod typing_effects;
 mod typing_preview;
 mod upgrade;
 mod view;
+mod workspaces;
 
 pub use claude::forget_claude_auth;
 pub use events::SettingsEvent;
@@ -61,8 +62,6 @@ pub struct SettingsView {
     tab_layout: TabLayout,
     /// The vertical navigator's narrow icon rail, read from the workspace.
     sidebar_compact: bool,
-    /// Whether the vertical navigator is hidden, read from the workspace.
-    tabs_sidebar_hidden: bool,
     /// The right Files sidebar, read from the workspace.
     files_sidebar: bool,
     /// Re-reads the workspace's live panel state whenever it changes, so the
@@ -141,11 +140,43 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::build(cwd, workspace, initial, session, window, cx);
+        this.reload(cx);
+        this.refresh_codegraph(cx);
+        this.refresh_maestro(cx);
+        this.refresh_music(cx);
+        this.refresh_tower(cx);
+        this.refresh_devices(cx);
+        this.refresh_browsers(cx);
+        this.refresh_runs_on(cx);
+        this
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_layout_test(
+        workspace: Entity<crate::features::workspace::Workspace>,
+        initial: &crate::features::workspace::Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::build(std::env::temp_dir(), workspace, initial, None, window, cx);
+        this.page = SettingsPage::Appearance;
+        this.snapshot = Some(Snapshot::default());
+        this
+    }
+
+    fn build(
+        cwd: PathBuf,
+        workspace: Entity<crate::features::workspace::Workspace>,
+        initial: &crate::features::workspace::Workspace,
+        session: Option<Entity<crate::features::session::SessionView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // The caller already holds the workspace lease while opening this overlay.
-        let (tab_layout, sidebar_compact, tabs_sidebar_hidden, files_sidebar) = (
+        let (tab_layout, sidebar_compact, files_sidebar) = (
             initial.tab_layout(),
             initial.sidebar_compact(),
-            initial.tabs_sidebar_hidden(),
             initial.files_sidebar_visible(),
         );
         let package = packages::PackageUiState::new(window, cx);
@@ -172,11 +203,10 @@ impl SettingsView {
         let setup_sub = cx.subscribe(&setup, |_, _, event, cx| {
             cx.emit(SettingsEvent::Setup(event.clone()));
         });
-        let mut this = Self {
+        Self {
             cwd,
             tab_layout,
             sidebar_compact,
-            tabs_sidebar_hidden,
             files_sidebar,
             page: SettingsPage::default(),
             body_scroll: ScrollHandle::new(),
@@ -217,16 +247,7 @@ impl SettingsView {
             shell_status: shell_status::ShellStatusRead::default(),
             sign_ins: sign_ins::SignIns::default(),
             runs_on: runs_on::RunsOn::new(window, cx),
-        };
-        this.reload(cx);
-        this.refresh_codegraph(cx);
-        this.refresh_maestro(cx);
-        this.refresh_music(cx);
-        this.refresh_tower(cx);
-        this.refresh_devices(cx);
-        this.refresh_browsers(cx);
-        this.refresh_runs_on(cx);
-        this
+        }
     }
 
     /// The workspace changed underneath this screen (title-bar toggles, a
@@ -237,22 +258,18 @@ impl SettingsView {
         workspace: Entity<crate::features::workspace::Workspace>,
         cx: &mut Context<Self>,
     ) {
-        let (tab_layout, sidebar_compact, tabs_sidebar_hidden, files_sidebar) =
-            workspace.update(cx, |this, _cx| {
-                (
-                    this.tab_layout(),
-                    this.sidebar_compact(),
-                    this.tabs_sidebar_hidden(),
-                    this.files_sidebar_visible(),
-                )
-            });
+        let (tab_layout, sidebar_compact, files_sidebar) = workspace.update(cx, |this, _cx| {
+            (
+                this.tab_layout(),
+                this.sidebar_compact(),
+                this.files_sidebar_visible(),
+            )
+        });
         let changed = tab_layout != self.tab_layout
             || sidebar_compact != self.sidebar_compact
-            || tabs_sidebar_hidden != self.tabs_sidebar_hidden
             || files_sidebar != self.files_sidebar;
         self.tab_layout = tab_layout;
         self.sidebar_compact = sidebar_compact;
-        self.tabs_sidebar_hidden = tabs_sidebar_hidden;
         self.files_sidebar = files_sidebar;
         if changed {
             cx.notify();
@@ -274,11 +291,6 @@ impl SettingsView {
     #[cfg(test)]
     pub fn sidebar_compact(&self) -> bool {
         self.sidebar_compact
-    }
-
-    #[cfg(test)]
-    pub fn tabs_sidebar_hidden(&self) -> bool {
-        self.tabs_sidebar_hidden
     }
 
     /// Open on the Updates page, where this app's update is installed.

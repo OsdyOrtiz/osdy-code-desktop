@@ -295,10 +295,13 @@ impl UsageView {
                             .child(format!("{}%", percent.round() as i64)),
                     )
                     .child(
+                        // One fixed column, wide enough for the longest text
+                        // ("se restablece en 23 h 59 min"), so every bar ends
+                        // at the same place and the text is never cut.
                         div()
-                            .w(rems(128. / 16.))
-                            .min_w_0()
-                            .truncate()
+                            .w(rems(196. / 16.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(ui::faint())
                             .child(format_reset_in(language(), window.reset_at, now)),

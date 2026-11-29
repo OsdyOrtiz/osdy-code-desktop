@@ -2,21 +2,75 @@
 //! joins as curves, and the node. Paint-only, no input.
 
 use gentle_core::git::log::{Edge, GraphRow};
-use gpui_kit::*;
+use gpui_kit::{
+    BorderStyle, Bounds, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled as _, Window,
+    canvas, point, px, quad, size, transparent_black,
+};
 
 use crate::shared::ui;
 
-/// Horizontal distance between lanes.
-const LANE: f32 = 14.;
 /// Space before the first lane: lane 0's center.
-pub(super) const PAD: f32 = 14.;
+pub(super) const PAD: f32 = 12.;
 const STROKE: f32 = 1.5;
 /// Radius the lines keep clear around a node.
 const NODE: f32 = 7.;
+const WIDE_STEP: f32 = 14.;
+const MIN_STEP: f32 = 8.;
 
-/// Width of the graph column for `lanes` lanes.
-pub(super) fn width(lanes: usize) -> f32 {
-    PAD * 2. + LANE * lanes.saturating_sub(1) as f32
+/// Shared across rows so edges meet at the same x coordinate even when
+/// consecutive rows use different numbers of lanes.
+#[derive(Clone, Copy)]
+pub(super) struct LaneLayout {
+    pub width: f32,
+    step: f32,
+}
+
+impl LaneLayout {
+    pub fn new(lanes: usize, pane_width: f32) -> Self {
+        // Reserve most of the measured pane for the subject and metadata.
+        let pane_width = if pane_width > 0. { pane_width } else { 480. };
+        let preferred = if pane_width < 640. { 9. } else { WIDE_STEP };
+        Self::within_budget(lanes, (pane_width * 0.30).max(PAD * 2.), preferred)
+    }
+
+    /// In the dock, at most a quarter of the width moves with the lanes.
+    /// Keep the same spacing floor as the full pane.
+    pub fn dock(lanes: usize, pane_width: f32) -> (Self, f32) {
+        let budget = pane_width * 0.25;
+        let layout = Self::within_budget(lanes, budget, 9.);
+        (layout, layout.width.min(budget))
+    }
+
+    fn within_budget(lanes: usize, budget: f32, preferred: f32) -> Self {
+        let intervals = lanes.saturating_sub(1) as f32;
+        let step = if intervals > 0. {
+            ((budget - PAD * 2.) / intervals).clamp(MIN_STEP, preferred)
+        } else {
+            preferred
+        };
+        // Once spacing reaches its minimum, pan rather than clip lanes.
+        let width = PAD * 2. + step * intervals;
+        Self { width, step }
+    }
+
+    pub fn pan_step(self, viewport: f32) -> f32 {
+        // Leave one lane of overlap when moving a whole viewport.
+        ((viewport / self.step).floor() - 1.).max(1.) * self.step
+    }
+
+    pub fn visible_range(self, pan: f32, viewport: f32, count: usize) -> (usize, usize) {
+        let first = ((pan - PAD) / self.step).ceil().max(0.) as usize;
+        let last = ((pan + viewport - PAD) / self.step).floor().max(0.) as usize;
+        (first.min(count - 1) + 1, last.min(count - 1) + 1)
+    }
+
+    fn x(self, lane: usize) -> f32 {
+        PAD + self.step * lane as f32
+    }
+
+    fn node_scale(self) -> f32 {
+        (self.step / WIDE_STEP).clamp(0.8, 1.)
+    }
 }
 
 /// A lane's color: the tip's first-parent line in `info`, the others cycling
@@ -76,6 +130,7 @@ impl RowGraph {
         Self {
             top: Vec::new(),
             bottom: Vec::new(),
+            lane: 0,
             ..Self::commit(row, head, false)
         }
     }
@@ -109,59 +164,117 @@ impl RowGraph {
         }
     }
 
-    pub fn element(self) -> impl IntoElement {
+    /// Every row in the batch uses the same columns, so connected edges
+    /// meet at the row boundaries. Drop only unrelated passing lanes.
+    pub fn compact(mut self, lanes: &[usize]) -> Self {
+        let remap = |lane| lanes.binary_search(&lane).ok();
+        self.lane = remap(self.lane).unwrap_or(0);
+        for edges in [&mut self.top, &mut self.bottom] {
+            edges.retain_mut(|edge| {
+                let (Some(from), Some(to)) = (remap(edge.from), remap(edge.to)) else {
+                    return false;
+                };
+                edge.from = from;
+                edge.to = to;
+                true
+            });
+        }
+        self
+    }
+
+    pub fn element(self, layout: LaneLayout) -> impl IntoElement {
         canvas(
             |_, _, _| (),
-            move |bounds, _, window, _| self.paint(bounds, window),
+            move |bounds, _, window, _| self.paint(bounds, layout, window),
         )
         .size_full()
     }
 
-    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
-        let x = |lane: usize| bounds.origin.x + px(PAD + LANE * lane as f32);
+    fn paint(&self, bounds: Bounds<Pixels>, layout: LaneLayout, window: &mut Window) {
+        let x = |lane: usize| bounds.origin.x + px(layout.x(lane));
+        let scale = layout.node_scale();
+        let stroke = (STROKE * scale).max(0.5);
         let top = bounds.origin.y;
         let mid = bounds.origin.y + bounds.size.height / 2.;
         let bottom = bounds.origin.y + bounds.size.height;
         // Lines stop short of the node, so a ring stays hollow on any row
         // background (hover, selection) without masking.
-        let gap = px(if self.node == Node::None { 0. } else { NODE });
+        let gap = px(if self.node == Node::None {
+            0.
+        } else {
+            NODE * scale
+        });
         let into = |lane: usize| if lane == self.lane { mid - gap } else { mid };
         let out_of = |lane: usize| if lane == self.lane { mid + gap } else { mid };
 
         for edge in &self.top {
             let dashed = self.dashed_top && edge.from == 0 && edge.to == 0;
             let end = point(x(edge.to), into(edge.to));
-            line(window, point(x(edge.from), top), end, edge.color, dashed);
+            line(
+                window,
+                point(x(edge.from), top),
+                end,
+                edge.color,
+                dashed,
+                stroke,
+            );
         }
         if self.dashed_top && !self.top.iter().any(|e| e.to == 0) {
-            line(window, point(x(0), top), point(x(0), into(0)), 0, true);
+            line(
+                window,
+                point(x(0), top),
+                point(x(0), into(0)),
+                0,
+                true,
+                stroke,
+            );
         }
         for edge in &self.bottom {
             let start = point(x(edge.from), out_of(edge.from));
-            line(window, start, point(x(edge.to), bottom), edge.color, false);
+            line(
+                window,
+                start,
+                point(x(edge.to), bottom),
+                edge.color,
+                false,
+                stroke,
+            );
         }
         if self.dashed_bottom {
-            line(window, point(x(0), out_of(0)), point(x(0), bottom), 0, true);
+            line(
+                window,
+                point(x(0), out_of(0)),
+                point(x(0), bottom),
+                0,
+                true,
+                stroke,
+            );
         }
 
         let color = lane_color(self.color);
         let center = point(x(self.lane), mid);
         match self.node {
             Node::Commit => {
-                circle(window, center, NODE - 1.5, color.opacity(0.22), None);
-                circle(window, center, 3.5, color, None);
+                circle(
+                    window,
+                    center,
+                    (NODE - 1.5) * scale,
+                    color.opacity(0.22),
+                    None,
+                );
+                circle(window, center, 3.5 * scale, color, None);
             }
             Node::Head => circle(
                 window,
                 center,
-                NODE - 1.,
+                (NODE - 1.) * scale,
                 transparent_black(),
                 Some((color, BorderStyle::Solid)),
             ),
             Node::Uncommitted => circle(
                 window,
                 center,
-                NODE - 1.,
+                (NODE - 1.) * scale,
                 transparent_black(),
                 Some((color.opacity(0.8), BorderStyle::Dashed)),
             ),
@@ -172,8 +285,15 @@ impl RowGraph {
 
 /// A straight line between equal lanes, else an S-curve that leaves and
 /// arrives vertically.
-fn line(window: &mut Window, from: Point<Pixels>, to: Point<Pixels>, color: usize, dashed: bool) {
-    let mut path = PathBuilder::stroke(px(STROKE));
+fn line(
+    window: &mut Window,
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    color: usize,
+    dashed: bool,
+    stroke: f32,
+) {
+    let mut path = PathBuilder::stroke(px(stroke));
     if dashed {
         path = path.dash_array(&[px(3.), px(3.)]);
     }
@@ -200,8 +320,36 @@ fn circle(
     let r = px(radius);
     let bounds = Bounds::new(point(center.x - r, center.y - r), size(r * 2., r * 2.));
     let (width, color, style) = match border {
-        Some((color, style)) => (px(2.), color, style),
+        Some((color, style)) => (px(radius / 3.), color, style),
         None => (px(0.), transparent_black(), BorderStyle::Solid),
     };
     window.paint_quad(quad(bounds, r, fill, width, color, style));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaneLayout, PAD};
+
+    #[test]
+    fn the_graph_only_exceeds_its_budget_to_keep_all_lanes_readable() {
+        for pane_width in [200., 320., 480., 800.] {
+            let layout = LaneLayout::new(24, pane_width);
+            let minimum = PAD * 2. + 23. * 8.;
+            assert!(layout.width <= (pane_width * 0.30).max(minimum) + 0.01);
+            assert!((layout.x(23) + PAD - layout.width).abs() < 0.01);
+            assert!(layout.x(1) - layout.x(0) >= 8.);
+            assert!(layout.node_scale() >= 0.8);
+        }
+        assert!(LaneLayout::new(8, 480.).width <= 480. * 0.30);
+    }
+
+    #[test]
+    fn graph_keeps_its_lanes_aligned_and_grows_with_the_pane() {
+        let narrow = LaneLayout::new(20, 320.);
+        let wide = LaneLayout::new(20, 1000.);
+        assert!(narrow.step < wide.step);
+        assert!(narrow.width < wide.width);
+        assert_eq!(wide.step, 14.);
+        assert_eq!(LaneLayout::new(1, 320.).width, PAD * 2.);
+    }
 }

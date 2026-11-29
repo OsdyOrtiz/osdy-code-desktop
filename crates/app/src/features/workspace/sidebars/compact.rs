@@ -4,15 +4,26 @@
 use super::super::menu::WorkspaceMenuSource;
 use super::*;
 
+// Keep the 34 px session tiles inside the existing 48 px rail: 3 + 8 + 34 = 45.
+const RAIL_INSET: f32 = 3.;
+const SESSION_INDENT: f32 = 8.;
+const GROUP_GAP: f32 = 6.;
+
 impl Workspace {
-    pub(super) fn render_compact_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_compact_sidebar(
+        &self,
+        can_expand: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut list = v_flex()
             .id("compact-workspaces")
+            .debug_selector(|| "compact-workspaces".into())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .w_full()
-            .items_center()
+            .items_start()
+            .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
         for space in self.sidebar_spaces() {
@@ -21,7 +32,9 @@ impl Workspace {
             let color = space.mark.hue();
             let row = h_flex()
                 .id(("compact-workspace", index))
+                .debug_selector(move || format!("compact-workspace-{index}"))
                 .relative()
+                .when(index != 0, |d| d.mt(rems(GROUP_GAP / 16.)))
                 // 10 % larger than a session button (34 px); it still fits the rail.
                 .size(rems(37.4 / 16.))
                 .flex_none()
@@ -121,12 +134,14 @@ impl Workspace {
                         list = list.child(
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
+                                .debug_selector(move || format!("compact-pane-{tab_id}-{leaf}"))
                                 .relative()
+                                .ml(rems(SESSION_INDENT / 16.))
                                 .size(rems(34. / 16.))
                                 .flex_none()
                                 .gap_px()
                                 .justify_center()
-                                .rounded_md()
+                                .rounded(TAB_TILE_RADIUS)
                                 .cursor_pointer()
                                 .when(selected, |d| d.bg(ui::raised()))
                                 .hover(|d| d.bg(ui::surface_hover()))
@@ -143,13 +158,7 @@ impl Workspace {
                                         .text_color(color)
                                         .child(number.to_string()),
                                 )
-                                .children(light.map(|light| {
-                                    div()
-                                        .absolute()
-                                        .top(px(2.))
-                                        .right(px(2.))
-                                        .child(ui::light_dot(light, 5.))
-                                }))
+                                .children(tab_status(light, true, cx.reduce_motion(), 5.))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(pane) = pane {
                                         this.reveal_pane(pane, window, cx);
@@ -177,12 +186,14 @@ impl Workspace {
                     format!("{} · {} · {}", space.name, number, tab.tooltip()).into();
                 let row = h_flex()
                     .id(("compact-tab", tab.id))
+                    .debug_selector(|| format!("compact-tab-{}", tab.id))
                     .relative()
+                    .ml(rems(SESSION_INDENT / 16.))
                     .size(rems(34. / 16.))
                     .flex_none()
                     .gap_px()
                     .justify_center()
-                    .rounded_md()
+                    .rounded(TAB_TILE_RADIUS)
                     .when(tab.shown, |d| d.bg(ui::raised()))
                     .hover(|d| d.bg(ui::surface_hover()))
                     .when(!self.popups_open(), |d| {
@@ -196,15 +207,15 @@ impl Workspace {
                             .text_color(tab.tone())
                             .child(number.to_string()),
                     )
-                    .children(
-                        tab.status_dot()
-                            .map(|dot| div().absolute().top(px(2.)).right(px(2.)).child(dot)),
-                    );
+                    .children(tab_status(tab.light(), true, cx.reduce_motion(), 6.));
                 list = list.child(self.tab_row_behavior(row, &tab, cx));
             }
             list = list.child(
                 h_flex()
                     .id(("compact-add-session", index))
+                    .debug_selector(move || format!("compact-add-session-{index}"))
+                    // Center the smaller add button under the session tiles.
+                    .ml(rems((SESSION_INDENT + 2.) / 16.))
                     .size(rems(30. / 16.))
                     .flex_none()
                     .justify_center()
@@ -225,13 +236,6 @@ impl Workspace {
                     )
                     .child(Icon::new(IconName::Plus).small().text_color(ui::muted())),
             );
-            list = list.child(
-                div()
-                    .flex_none()
-                    .w(rems(24. / 16.))
-                    .h(px(1.))
-                    .bg(ui::border()),
-            );
         }
 
         v_flex()
@@ -239,14 +243,9 @@ impl Workspace {
             .items_center()
             .gap_1()
             .py_2()
-            .child(
-                Button::new("compact-expand")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::PanelLeftOpen))
-                    .tooltip(t("Expand workspace sidebar"))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar_compact(cx))),
-            )
+            .when(can_expand, |rail| {
+                rail.child(self.sidebar_compact_button(cx))
+            })
             .child(list)
             .child(
                 Button::new("compact-new-workspace")

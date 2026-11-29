@@ -114,7 +114,7 @@ impl OnboardingView {
     }
 
     fn render_row(&self, check: &Check, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let mine = self.installing == Some(check.id);
+        let mine = self.in_progress(check.id);
         let tone = tone(check);
         let color = match tone {
             Tone::Good => ui::success(),
@@ -133,7 +133,7 @@ impl OnboardingView {
             .text_color(color)
             .into_any_element()
         };
-        let label = status_label(&check.status, mine);
+        let label = self.chip_label(check);
         let action = self.render_action(check, index, cx);
         let log = self
             .render_log(check, LOG_LINES)
@@ -201,10 +201,28 @@ impl OnboardingView {
         .into_any_element()
     }
 
+    /// The chip `check` wears: Installing while its install runs, Checking
+    /// while the look after it does, else its status.
+    pub(super) fn chip_label(&self, check: &Check) -> &'static str {
+        t(if self.installing == Some(check.id) {
+            "Installing"
+        } else if self.rechecking == Some(check.id) {
+            "Checking"
+        } else {
+            match check.status {
+                Status::Ok(_) => "Ready",
+                Status::Missing(_) => "Missing",
+                Status::Outdated(_) => "Outdated",
+                Status::Failed(_) => "Failed",
+            }
+        })
+    }
+
     /// The tail of `check`'s install output (`lines` at most) and its
-    /// failure, while it installs or after it failed; `None` otherwise.
+    /// failure, while it installs (until the look after it lands) or after
+    /// it failed; `None` otherwise.
     pub(super) fn render_log(&self, check: &Check, lines: usize) -> Option<Div> {
-        let mine = self.installing == Some(check.id);
+        let mine = self.in_progress(check.id);
         let failure = self
             .failure
             .as_ref()
@@ -243,8 +261,8 @@ impl OnboardingView {
         index: usize,
         cx: &mut Context<Self>,
     ) -> Option<Button> {
-        let busy = self.installing.is_some();
-        let mine = self.installing == Some(check.id);
+        let busy = self.busy();
+        let mine = self.in_progress(check.id);
         let id = check.id;
         (!is_ok(check))
             .then(|| match &check.fix {
@@ -334,7 +352,7 @@ impl OnboardingView {
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> Div {
-        let busy = self.installing.is_some();
+        let busy = self.busy();
         let checks = self.checks.as_deref();
         let ready = checks.is_some_and(required_ok);
         let plan = checks.map(install_plan).unwrap_or_default();
@@ -397,7 +415,7 @@ impl OnboardingView {
     /// Configuration's header for the embedded checklist: the platform, then
     /// Check again and Install everything.
     fn render_embedded_bar(&self, cx: &mut Context<Self>) -> Div {
-        let busy = self.installing.is_some();
+        let busy = self.busy();
         let plan = self.checks.as_deref().map(install_plan).unwrap_or_default();
         h_flex()
             .pb_3()
@@ -499,15 +517,4 @@ impl Render for OnboardingView {
             ))
             .into_any_element()
     }
-}
-
-/// The chip a check wears: Installing while it runs, else its status.
-pub(super) fn status_label(status: &Status, installing: bool) -> &'static str {
-    t(match (status, installing) {
-        (_, true) => "Installing",
-        (Status::Ok(_), _) => "Ready",
-        (Status::Missing(_), _) => "Missing",
-        (Status::Outdated(_), _) => "Outdated",
-        (Status::Failed(_), _) => "Failed",
-    })
 }

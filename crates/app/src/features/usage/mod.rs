@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use gentle_core::usage::stats::{StatsRange, StatsSummary, aggregate_stats};
 use gentle_core::usage::subscription::{ProviderUsage, UsageLimit, UsageWindow};
+use gentle_core::usage_sort::Sort;
 use pi_rpc::desktop_rpc::{
     DesktopMethod, ProviderUsage as RpcProviderUsage, StatsScope, UsageLimit as RpcUsageLimit,
     UsageResetAt, UsageStats, UsageStatus, UsageWindow as RpcUsageWindow,
@@ -54,6 +55,23 @@ enum Tab {
 enum Metric {
     Tokens,
     Cost,
+}
+
+#[derive(Clone, Copy)]
+enum StatsTable {
+    Models,
+    Providers,
+    Projects,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatsColumn {
+    Name,
+    Sessions,
+    Messages,
+    Tokens,
+    Cost,
+    Share,
 }
 
 #[derive(Debug, PartialEq)]
@@ -306,6 +324,7 @@ pub struct UsageView {
     stats: StatsState,
     range: StatsRange,
     metric: Metric,
+    stats_sort: [Option<Sort<StatsColumn>>; 3],
     /// The agent tab whose subscription RPC slice feeds the Subscription tab
     /// and whose Shell answers Local stats when it offers them; `None` when
     /// the window has no agent (the legacy paths run instead).
@@ -335,13 +354,23 @@ impl UsageView {
         cx: &mut Context<Self>,
         session: Option<Entity<SessionView>>,
     ) -> Self {
-        let mut this = Self {
+        let mut this = Self::initial(session.clone());
+        if let Some(session) = &session {
+            this._session_sub = Some(cx.observe(session, |this, _, cx| this.session_changed(cx)));
+        }
+        this.refresh_usage(cx);
+        this
+    }
+
+    fn initial(session: Option<Entity<SessionView>>) -> Self {
+        Self {
             tab: Tab::Usage,
             usage: UsageState::Loading,
             stats: StatsState::Idle,
             range: StatsRange::All,
             metric: Metric::Tokens,
-            session: session.clone(),
+            stats_sort: [None; 3],
+            session,
             mode: UsageMode::Legacy,
             shell_stats: ShellStats {
                 mode: StatsMode::Files,
@@ -353,12 +382,7 @@ impl UsageView {
             _usage_task: Task::ready(()),
             _stats_task: Task::ready(()),
             closed: Arc::default(),
-        };
-        if let Some(session) = &session {
-            this._session_sub = Some(cx.observe(session, |this, _, cx| this.session_changed(cx)));
         }
-        this.refresh_usage(cx);
-        this
     }
 
     /// Decide where the Subscription tab reads its data: the owning session's

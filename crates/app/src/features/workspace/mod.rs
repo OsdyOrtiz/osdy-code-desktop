@@ -40,6 +40,7 @@ use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
     self, Badge, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
 };
+use crate::features::worktrees::WorktreeView;
 use crate::shared::pane::{
     AskAgent, CloseViewer, OpenCommitDiff, OpenTerminalAt, PaneFactories, PaneId, PaneItem,
     PaneKind, PaneTree, ShowInPane, SplitAxis,
@@ -52,11 +53,13 @@ mod actions;
 mod badge;
 mod closed;
 mod commands;
+pub(crate) mod last_tab;
 mod layout;
 mod menu;
 mod overlays;
 mod panes;
 mod persistence;
+mod quit;
 mod render;
 mod sidebar_motion;
 mod sidebars;
@@ -65,9 +68,11 @@ mod stages;
 mod tab_panel;
 mod tabs;
 mod view;
+mod worktrees;
 
 use menu::{OpenMenu, WorkspaceRename};
 
+use crate::features::browser::{BrowserTabChanged, BrowserView};
 use crate::features::devices::{DevicePanel, DevicePanelEvent};
 use crate::features::music::{Music, MusicChanged};
 use layout::*;
@@ -79,6 +84,8 @@ actions!(
         NewTab,
         NewTerminalTab,
         NewCanvasTab,
+        NewBrowserTab,
+        NewBrowserCard,
         CloseTab,
         NextTab,
         PrevTab,
@@ -103,12 +110,14 @@ actions!(
     ]
 );
 
-const COMPACT_SIDEBAR_WIDTH: f32 = 48.;
-
 /// What the window tells whoever embeds things in it (the sidebar's owner).
 pub enum WorkspaceEvent {
-    /// The shown workspace changed; its root folder.
-    RootChanged(PathBuf),
+    /// A different workspace is shown, even if it has the same root.
+    WorkspaceSwitched,
+    /// The shown workspace was explicitly pointed at another folder.
+    RootChanged,
+    /// The focused pane may have changed, including when a tab opens or closes.
+    ActivePaneChanged,
     /// Whether the right-side Files panel is shown.
     FilesVisibilityChanged(bool),
 }
@@ -126,6 +135,7 @@ enum Overlay {
     Profiles(Entity<ProfilesView>),
     CodexAccounts(Entity<AccountsView>),
     Review(Entity<ReviewView>),
+    Worktree(Entity<WorktreeView>),
     Onboarding(Entity<OnboardingView>),
     Welcome(Entity<WelcomeView>),
 }
@@ -294,6 +304,9 @@ struct Space {
     last_active: u64,
     tabs: Vec<Tab>,
     active: usize,
+    /// The id of the tab shown before the active one: closing the active tab
+    /// goes back to it. Not saved; it only lives while the app runs.
+    previous: Option<usize>,
     /// The badge's chosen icon and color.
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
@@ -308,6 +321,7 @@ impl Space {
             last_active: workspaces::now(),
             tabs: Vec::new(),
             active: 0,
+            previous: None,
             badge: Badge::default(),
             sidebar_expanded: true,
         }
@@ -335,6 +349,9 @@ struct SidebarDrag {
     owner: gpui::EntityId,
     revision: std::rc::Rc<std::cell::Cell<u64>>,
     gesture: std::cell::RefCell<gentle_core::workspaces::SidebarGesture>,
+    /// The last width this gesture saved, which the row may not have
+    /// painted yet.
+    written: std::cell::Cell<Option<f32>>,
 }
 
 impl SidebarDrag {
@@ -344,6 +361,7 @@ impl SidebarDrag {
             owner,
             revision: std::rc::Rc::new(std::cell::Cell::new(revision)),
             gesture: Default::default(),
+            written: Default::default(),
         }
     }
 }
@@ -424,6 +442,8 @@ pub struct Workspace {
     spaces: Vec<Space>,
     current: usize,
     panes: HashMap<PaneId, Pane>,
+    /// Per-cwd path and tab label; `None` while the background lookup runs.
+    agent_worktrees: HashMap<PathBuf, Option<(PathBuf, Option<String>)>>,
     next_id: usize,
     overlay: Option<(Overlay, Subscription)>,
     /// Agent panes last told their web views may show (see
@@ -435,8 +455,6 @@ pub struct Workspace {
     files_sidebar_motion: sidebar_motion::SidebarMotion,
     tab_layout: TabLayout,
     sidebar_compact: bool,
-    /// Whether the vertical navigator is hidden (independent of the rail).
-    tabs_sidebar_hidden: bool,
     /// Width of the vertical tabs sidebar (px at 100 % interface size).
     tabs_sidebar_width: f32,
     /// Width of the right Files sidebar (px at 100 % interface size).
@@ -482,9 +500,6 @@ pub struct Workspace {
     /// pointer went down (x), the column's width then, and the room it
     /// shares with the conversation.
     browser_dock_drag: Option<(f32, f32, f32)>,
-    /// The conversation's width as last laid out, and the docked browser
-    /// column's as last drawn: together, the room the column may take from.
-    browser_dock_room: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     /// The welcome screen, kept while its "Sign in" shows Providers so closing
     /// Providers returns to it.
     resume_welcome: Option<Entity<WelcomeView>>,
@@ -531,6 +546,7 @@ impl Workspace {
                     last_active: w.last_active,
                     tabs: Vec::new(),
                     active: 0,
+                    previous: None,
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
                 }
@@ -598,6 +614,7 @@ impl Workspace {
             current: saved.current.min(spaces.len().saturating_sub(1)),
             spaces,
             panes: HashMap::new(),
+            agent_worktrees: HashMap::new(),
             next_id: 0,
             overlay: None,
             web_shown: Default::default(),
@@ -607,7 +624,6 @@ impl Workspace {
             files_sidebar_motion: Default::default(),
             tab_layout: saved.tab_layout,
             sidebar_compact: saved.sidebar_compact,
-            tabs_sidebar_hidden: saved.tabs_sidebar_hidden,
             tabs_sidebar_width: gentle_core::workspaces::saved_sidebar_width(
                 saved.tabs_sidebar_width,
             ),
@@ -631,7 +647,6 @@ impl Workspace {
             opened_outside: Default::default(),
             canvas_outside: Default::default(),
             browser_dock_drag: None,
-            browser_dock_room: Default::default(),
             resume_welcome: None,
             drop_hint: None,
             closed: Vec::new(),
@@ -652,18 +667,38 @@ impl Workspace {
         };
         // Restore every workspace's tab list as cheap unbuilt placeholders now,
         // so the sidebar, counts, search and menus see one model everywhere.
+        let can_restore_browser = PaneFactories::get(cx).browser.is_some();
         for (index, (tabs, active)) in restored.into_iter().enumerate() {
             let tabs: Vec<Tab> = tabs
                 .into_iter()
-                .map(|saved| Tab {
-                    id: this.alloc_id(),
-                    pinned: saved.pinned,
-                    state: TabState::Unbuilt(saved),
+                .map(|saved| {
+                    for pane in saved.layout.leaves() {
+                        if pane.kind == PaneKind::Agent {
+                            this.resolve_agent_worktree(&pane.cwd, cx);
+                        }
+                    }
+                    Tab {
+                        id: this.alloc_id(),
+                        pinned: saved.pinned,
+                        state: TabState::Unbuilt(saved),
+                    }
                 })
                 .collect();
             let space = &mut this.spaces[index];
             space.active = active.min(tabs.len().saturating_sub(1));
             space.tabs = tabs;
+            // Restored browser tabs need their pane IDs for `gentle-browser tabs`
+            // even before selection. Their native views are still lazy.
+            if !can_restore_browser {
+                continue;
+            }
+            for tab in 0..this.spaces[index].tabs.len() {
+                if this.spaces[index].tabs[tab].state.unbuilt().is_some_and(|saved| {
+                    matches!(&saved.layout, PaneTree::Leaf(pane) if pane.kind == PaneKind::Browser)
+                }) {
+                    this.ensure_tab_built(index, tab, window, cx);
+                }
+            }
         }
         let target = match folder {
             Some(folder) => match this.spaces.iter().position(|s| s.root == folder) {
@@ -694,6 +729,34 @@ impl Workspace {
             this.open_welcome(None, window, cx);
         } else {
             cx.spawn_in(window, async move |this, cx| {
+                // Not while the first agent's backend boots: on a cold disk the
+                // checks (`gentle-shell --version` is another Node start) slow
+                // it down. They run once a tab's backend answers or fails, or
+                // after `WAIT`; at once when no agent tab is starting.
+                // Configuration and onboarding opened earlier look at the
+                // machine themselves.
+                const WAIT: Duration = Duration::from_secs(10);
+                const POLL: Duration = Duration::from_millis(250);
+                for _ in 0..WAIT.as_millis() / POLL.as_millis() {
+                    let Ok(booting) = this.update(cx, |this, cx| {
+                        let sessions = this.sessions();
+                        let sessions = sessions.iter().map(|session| session.read(cx));
+                        let mut booting = false;
+                        for session in sessions {
+                            if session.backend_settled() {
+                                return false;
+                            }
+                            booting |= session.backend_booting();
+                        }
+                        booting
+                    }) else {
+                        return;
+                    };
+                    if !booting {
+                        break;
+                    }
+                    cx.background_executor().timer(POLL).await;
+                }
                 let probe = cx.background_executor().spawn(async { Probe::run() }).await;
                 if !probe.needs_onboarding() {
                     return;
@@ -764,6 +827,11 @@ impl Workspace {
     /// The shown workspace's root folder.
     pub fn root(&self) -> &Path {
         &self.space().root
+    }
+
+    /// Only the focused agent, without falling back to agents in other panes or tabs.
+    pub fn focused_agent(&self) -> Option<&Entity<SessionView>> {
+        self.panes.get(&self.focused_pane()?)?.session.as_ref()
     }
 
     /// Show `path` in the tab's preview pane, or a new split beside the largest pane.

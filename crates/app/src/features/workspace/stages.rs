@@ -7,14 +7,20 @@
 
 use super::*;
 use crate::features::browser::{
-    BrowserEvent, BrowserPanel, CanvasNotice, card_layout, external, set_card_layout,
+    BrowserEvent, BrowserPanel, CanvasNotice, WebSurface, card_layout, external, set_card_layout,
 };
 use crate::features::palette::{BrowserCard, CardCommand};
 use crate::shared::floating;
 use gentle_core::browser::CardLayout;
 use gentle_core::web::same_page;
+use gentle_core::workspaces::layout::{DockOverlay, WidthAllocation};
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::{ActiveTheme as _, Selectable};
+
+// The title bar's Browser button: a child of this module so it reuses the
+// private stage operations (showing a card, its summary).
+#[path = "browser_launcher.rs"]
+mod browser_launcher;
 
 /// One web page, shown (floating, or docked in the window's right column) or
 /// kept in the tray.
@@ -37,7 +43,8 @@ impl Stage {
 
     /// The floating card, while shown.
     pub(super) fn element(&self, cx: &App) -> Option<AnyElement> {
-        (self.shown && !self.docked(cx)).then(|| self.panel.clone().into_any_element())
+        (self.shown && !self.docked(cx) && !self.panel.read(cx).responsive_suspended())
+            .then(|| self.panel.clone().into_any_element())
     }
 
     /// The card in the docked column, while shown.
@@ -49,6 +56,7 @@ impl Stage {
         self.shown = shown;
         self.panel.update(cx, |panel, cx| {
             if shown {
+                panel.request_attention();
                 panel.show(cx)
             } else {
                 panel.hide(cx)
@@ -64,6 +72,12 @@ impl Stage {
 }
 
 /// A URL without its scheme, for status lines.
+#[derive(Clone, Copy)]
+enum BrowserPage {
+    Card(u64),
+    Tab(PaneId),
+}
+
 fn address(url: &str) -> String {
     url.trim_start_matches("http://")
         .trim_start_matches("https://")
@@ -124,6 +138,53 @@ impl Workspace {
             self.open_outside(url, once, cx);
         } else {
             self.open_web(url, origin, false, window, cx);
+        }
+    }
+
+    /// New browser card: an empty page in a card of its own, shown at once.
+    /// Every call opens another one; the agent sends it somewhere when asked
+    /// from its Ask the agent field.
+    pub(super) fn open_blank_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel =
+            cx.new(|cx| BrowserPanel::new(gentle_core::web::BLANK_PAGE.to_string(), None, cx));
+        self.add_stage(panel, None, true, window, cx);
+    }
+
+    /// A card's Ask the agent: the request goes, with the card's page and
+    /// tab, to the agent that opened the card, else the active one; with no
+    /// agent in the workspace, to a new agent tab. An unnamed card gets a
+    /// name first, so the agent's `browser` tool keeps reaching it when
+    /// other cards close and the numbers shift.
+    fn ask_about_stage(
+        &mut self,
+        id: u64,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(stage) = self.stages.iter().find(|stage| stage.id == id) else {
+            return;
+        };
+        let (panel, origin) = (stage.panel.clone(), stage.origin);
+        if panel.read(cx).name().is_none() {
+            panel.update(cx, |panel, cx| {
+                panel.set_name(Some(format!("page-{id}")), cx)
+            });
+        }
+        let tab = self.tab_label(BrowserPage::Card(id), cx);
+        let Some(prompt) = gentle_core::web::page_request(&tab, panel.read(cx).url(), text) else {
+            return;
+        };
+        let session = origin
+            .and_then(|pane| self.panes.get(&pane))
+            .and_then(|pane| pane.session.clone())
+            .or_else(|| self.active_session());
+        match session {
+            Some(session) => session.update(cx, |s, cx| s.run_prompt(prompt, cx)),
+            None => {
+                let cwd = self.active_cwd(cx);
+                self.open_tab(PaneKind::Agent, cwd, Some(prompt), None, window, cx);
+            }
         }
     }
 
@@ -215,6 +276,7 @@ impl Workspace {
                 move |this, _, event: &BrowserEvent, window, cx| match event {
                     BrowserEvent::Hide => this.set_stage_shown(id, false, window, cx),
                     BrowserEvent::Close => this.remove_stage(id, window, cx),
+                    BrowserEvent::Ask(text) => this.ask_about_stage(id, text, window, cx),
                     BrowserEvent::Layout => {
                         this.tile_stages(window, cx);
                         cx.notify();
@@ -265,6 +327,10 @@ impl Workspace {
             return;
         };
         if stage.shown == shown {
+            if shown && (stage.docked(cx) || stage.panel.read(cx).responsive_suspended()) {
+                stage.panel.update(cx, |panel, _| panel.request_attention());
+                cx.notify();
+            }
             return;
         }
         stage.set_shown(shown, cx);
@@ -424,7 +490,7 @@ impl Workspace {
                             }
                             panel.set_driven(true, cx);
                         });
-                        (id, panel)
+                        (BrowserPage::Card(id), panel)
                     }
                     (None, None) => {
                         let Some(url) = url else {
@@ -442,11 +508,11 @@ impl Workspace {
                         });
                         let id = self.next_stage;
                         self.add_stage(panel.clone(), None, show, window, cx);
-                        (id, panel)
+                        (BrowserPage::Card(id), panel)
                     }
                 };
                 if show {
-                    self.set_stage_shown(id, true, window, cx);
+                    self.show_browser_page(id, window, cx);
                 }
                 let tab = self.tab_label(id, cx);
                 let surface = panel.read(cx).surface().clone();
@@ -468,7 +534,14 @@ impl Workspace {
                 };
                 match other {
                     Op::Close { .. } => {
-                        self.remove_stage(id, window, cx);
+                        match id {
+                            BrowserPage::Card(id) => self.remove_stage(id, window, cx),
+                            BrowserPage::Tab(id) => {
+                                if let Some((space, index)) = self.pane_location(id) {
+                                    self.close_tab_in_space(space, index, window, cx);
+                                }
+                            }
+                        }
                         let _ = reply.send(ok(json!({ "closed": tab })));
                     }
                     Op::Release { .. } => {
@@ -481,7 +554,7 @@ impl Workspace {
                         }
                         // The user picks on a page they can see.
                         if matches!(op, Op::Pick { .. }) {
-                            self.set_stage_shown(id, true, window, cx);
+                            self.show_browser_page(id, window, cx);
                         }
                         let surface = panel.read(cx).surface().clone();
                         let weak = panel.downgrade();
@@ -502,21 +575,63 @@ impl Workspace {
         }
     }
 
-    /// A page by the name it was opened with, or its number in `tabs`.
-    fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
-        let tab = tab.trim();
-        self.stages
-            .iter()
-            .find(|stage| stage.panel.read(cx).name() == Some(tab))
-            .or_else(|| {
-                let n: usize = tab.parse().ok()?;
-                self.stages.get(n.checked_sub(1)?)
-            })
-            .map(|stage| (stage.id, stage.panel.clone()))
+    fn show_browser_page(
+        &mut self,
+        page: BrowserPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match page {
+            BrowserPage::Card(id) => self.set_stage_shown(id, true, window, cx),
+            BrowserPage::Tab(id) => self.reveal_pane(id, window, cx),
+        }
     }
 
-    /// What `gentle-browser` calls a page: its name, or its number.
-    fn tab_label(&self, id: u64, cx: &App) -> String {
+    /// A workspace browser tab, or a card by name or number.
+    fn find_stage(&self, tab: &str, cx: &App) -> Option<(BrowserPage, Entity<BrowserPanel>)> {
+        let tab = tab.trim();
+        // A card's name wins, as before browser tabs existed, so a card an
+        // agent named `tab-N` keeps it when browser tab N opens.
+        if let Some(stage) = self
+            .stages
+            .iter()
+            .find(|stage| stage.panel.read(cx).name() == Some(tab))
+        {
+            return Some((BrowserPage::Card(stage.id), stage.panel.clone()));
+        }
+        if let Some((id, view)) = self.named_browser_view(tab) {
+            return Some((BrowserPage::Tab(id), view.read(cx).panel().clone()));
+        }
+        let n: usize = tab.parse().ok()?;
+        let stage = self.stages.get(n.checked_sub(1)?)?;
+        Some((BrowserPage::Card(stage.id), stage.panel.clone()))
+    }
+
+    /// Whether `url` is on a design canvas this window shows, in a card or
+    /// opened outside the app (same root, which holds the canvas's token).
+    pub(super) fn shows_design_canvas(&self, url: &str, cx: &App) -> bool {
+        self.stages
+            .iter()
+            .map(|stage| stage.panel.read(cx))
+            .filter(|panel| panel.is_design())
+            .map(|panel| panel.url())
+            .chain(self.canvas_outside.last_url())
+            .filter_map(gentle_core::web::page_root)
+            .any(|root| url.starts_with(root))
+    }
+
+    fn named_browser_view(&self, name: &str) -> Option<(PaneId, Entity<BrowserView>)> {
+        let id = name.strip_prefix("tab-")?.parse().ok()?;
+        (name == BrowserView::tab_name(id)).then_some(())?;
+        Some((id, self.browser_view(id)?))
+    }
+
+    /// What `gentle-browser` calls a page.
+    fn tab_label(&self, page: BrowserPage, cx: &App) -> String {
+        let id = match page {
+            BrowserPage::Tab(id) => return BrowserView::tab_name(id),
+            BrowserPage::Card(id) => id,
+        };
         let Some(index) = self.stages.iter().position(|stage| stage.id == id) else {
             return String::new();
         };
@@ -524,57 +639,121 @@ impl Workspace {
             .panel
             .read(cx)
             .name()
+            // When a card already used a name now reserved by a live pane,
+            // keep the card addressable by its number instead.
+            .filter(|name| self.named_browser_view(name).is_none())
             .map_or_else(|| (index + 1).to_string(), str::to_string)
     }
 
     fn browser_tabs(&self, cx: &App) -> Vec<serde_json::Value> {
-        self.stages
-            .iter()
-            .map(|stage| {
-                let panel = stage.panel.read(cx);
-                serde_json::json!({
-                    "tab": self.tab_label(stage.id, cx),
-                    "url": panel.url(),
-                    "title": panel.protocol_title(),
-                    "shown": stage.shown,
-                    "driven": panel.is_driven(),
-                    "profile": panel.profile(cx).key(),
-                })
+        let entry = |page, panel: &BrowserPanel, shown| {
+            serde_json::json!({
+                "tab": self.tab_label(page, cx),
+                "url": panel.url(),
+                "title": panel.protocol_title(),
+                "shown": shown,
+                "driven": panel.is_driven(),
+                "profile": panel.profile(cx).key(),
             })
-            .collect()
+        };
+        let cards = self.stages.iter().map(|stage| {
+            entry(
+                BrowserPage::Card(stage.id),
+                stage.panel.read(cx),
+                stage.shown,
+            )
+        });
+        let tabs = self
+            .spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .flat_map(Tab::leaves)
+            .filter_map(|id| {
+                let view = self.browser_view(id)?;
+                let shown = self.tab().is_some_and(|tab| tab.state.contains(&id));
+                Some(entry(
+                    BrowserPage::Tab(id),
+                    view.read(cx).panel().read(cx),
+                    shown,
+                ))
+            });
+        cards.chain(tabs).collect()
     }
 
-    /// A screen or dialog opened or closed over the window: web views hide
-    /// under it.
-    pub(super) fn set_stages_covered(&self, covered: bool, cx: &mut App) {
+    /// Hide displaced native views without dropping their contents. Only
+    /// the selected automatic card is mounted over the workspace row.
+    pub(super) fn apply_dock_placement(
+        &self,
+        covered: bool,
+        layout: WidthAllocation,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let browser_overlay = (layout.overlay == Some(DockOverlay::Browser))
+            .then(|| self.latest_docked_stage(cx))
+            .flatten();
         for stage in self.stages.iter().filter(|stage| stage.shown) {
-            stage
-                .panel
-                .update(cx, |panel, cx| panel.set_covered(covered, cx));
+            let suspended = if stage.docked(cx) {
+                layout.browser.width == 0. && browser_overlay.is_none_or(|s| s.id != stage.id)
+            } else {
+                layout.overlay.is_some()
+            };
+            stage.panel.update(cx, |panel, cx| {
+                panel.set_card_placement(covered, suspended, cx);
+            });
         }
-        self.devices
-            .update(cx, |panel, cx| panel.set_covered(covered, cx));
+        self.devices.update(cx, |panel, cx| {
+            let overlay = layout.overlay == Some(DockOverlay::Devices);
+            let suspended = panel.visible()
+                && match panel.mode() {
+                    floating::Mode::Docked => layout.devices.width == 0. && !overlay,
+                    floating::Mode::Floating => layout.overlay.is_some(),
+                };
+            panel.set_placement(covered, suspended, overlay, cx);
+        });
+        browser_overlay.and_then(|stage| stage.docked_element(cx))
     }
 
     /// Tell agent panes whether their web views (an expanded HTML surface)
     /// may show: only those in the shown tab, with nothing over them. Only
     /// changes reach the panes, so hidden tabs aren't touched every frame.
-    /// Tower panes are told apart: a hidden tab drops their page, while a
-    /// screen or popover over them only conceals it, so it keeps its state.
-    pub(super) fn sync_web_views(&mut self, covered: bool, cx: &mut App) {
+    /// A screen or dialog still covers all native views. A responsive dock
+    /// overlay only clips Browser tab surfaces, which are returned here so the
+    /// overlay can place them using its measured bounds.
+    pub(super) fn sync_web_views(
+        &mut self,
+        covered: bool,
+        automatic_overlay: bool,
+        has_overlay_card: bool,
+        window: &Window,
+        cx: &mut App,
+    ) -> Vec<Entity<WebSurface>> {
+        let mut browser_surfaces = Vec::new();
         let in_tab: std::collections::HashSet<PaneId> = self
             .tab()
             .map(|tab| tab.leaves().into_iter().collect())
             .unwrap_or_default();
+        let other_views_covered = covered || automatic_overlay;
         for (id, pane) in &self.panes {
+            if let Some(browser) = self.browser_view(*id) {
+                let shown = in_tab.contains(id);
+                browser.update(cx, |view, cx| view.set_shown(shown, covered, cx));
+                let surface = browser.read(cx).panel().read(cx).surface().clone();
+                if shown && has_overlay_card {
+                    browser_surfaces.push(surface);
+                } else {
+                    surface.update(cx, |surface, cx| surface.set_dock_overlay(None, window, cx));
+                }
+            }
             if pane.item.kind == PaneKind::Tower
                 && let Ok(tower) = pane.item.view.clone().downcast::<TowerView>()
             {
                 let shown = in_tab.contains(id);
-                tower.update(cx, |tower, cx| tower.set_shown(shown, covered, cx));
+                tower.update(cx, |tower, cx| {
+                    tower.set_shown(shown, other_views_covered, cx)
+                });
             }
         }
-        let shown: std::collections::HashSet<PaneId> = if covered {
+        let shown: std::collections::HashSet<PaneId> = if other_views_covered {
             Default::default()
         } else {
             in_tab
@@ -583,7 +762,7 @@ impl Workspace {
                 .collect()
         };
         if shown == self.web_shown {
-            return;
+            return browser_surfaces;
         }
         for (id, pane) in &self.panes {
             let Some(session) = &pane.session else {
@@ -595,6 +774,7 @@ impl Workspace {
             }
         }
         self.web_shown = shown;
+        browser_surfaces
     }
 
     /// Shown cards floating over the window (docked ones are in its column).
@@ -634,24 +814,51 @@ impl Workspace {
 
     // ── The docked column ───────────────────────────────────────────────────
 
-    /// The docked cards, stacked in a column at the window's right (left of
-    /// the device panel's), with the divider that changes its width. `None`
-    /// while no shown card is docked. Its width leaves the conversation room
-    /// ([`floating::dock_width`]).
-    pub(super) fn render_browser_dock(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn latest_manual_float(&self, cx: &App) -> Option<std::time::Instant> {
+        let browser = self
+            .stages
+            .iter()
+            .filter(|stage| stage.shown && !stage.docked(cx))
+            .map(|stage| stage.panel.read(cx).requested_at())
+            .max();
+        let devices = self.devices.read(cx);
+        let device = if devices.visible() && devices.mode() == floating::Mode::Floating {
+            devices.requested_at()
+        } else {
+            None
+        };
+        browser.max(device)
+    }
+
+    fn latest_docked_stage(&self, cx: &App) -> Option<&Stage> {
+        self.stages
+            .iter()
+            .filter(|stage| stage.shown && stage.docked(cx))
+            .max_by_key(|stage| stage.panel.read(cx).requested_at())
+    }
+
+    pub(super) fn browser_dock_requested_at(&self, cx: &App) -> Option<std::time::Instant> {
+        self.latest_docked_stage(cx)
+            .map(|stage| stage.panel.read(cx).requested_at())
+    }
+
+    /// The docked cards share the column width allocated by the workspace.
+    pub(super) fn render_browser_dock(
+        &self,
+        layout: gentle_core::workspaces::layout::WidthAllocation,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let width = layout.browser.width * scale;
+        if width <= 0. {
+            return None;
+        }
         let cards: Vec<AnyElement> = self
             .stages
             .iter()
             .filter_map(|stage| stage.docked_element(cx))
             .collect();
-        let (conversation, column) = self.browser_dock_room.get();
-        if cards.is_empty() {
-            self.browser_dock_room.set((conversation, 0.));
-            return None;
-        }
-        let room = conversation + column;
-        let width = floating::dock_width(card_layout(cx).dock_width, room);
-        self.browser_dock_room.set((conversation, width));
+        let room = layout.chat_width * scale + width;
         Some(
             div()
                 .id("browser-dock")
@@ -659,6 +866,9 @@ impl Workspace {
                 .flex_none()
                 .h_full()
                 .w(px(width))
+                .ml(rems(
+                    (layout.browser.gap - super::sidebar_motion::ROW_GAP) / 16.,
+                ))
                 .child(
                     v_flex().size_full().gap_1p5().children(
                         cards
@@ -678,21 +888,6 @@ impl Workspace {
         )
     }
 
-    /// Measures the conversation's width for the docked column (see
-    /// [`Self::render_browser_dock`]); goes inside the conversation's area.
-    pub(super) fn measure_conversation(&self) -> impl IntoElement {
-        let room = self.browser_dock_room.clone();
-        canvas(
-            move |bounds, _, _| {
-                let (_, column) = room.get();
-                room.set((bounds.size.width.as_f32(), column));
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .inset_0()
-    }
-
     /// While the docked column's divider is dragged, a layer over the window
     /// follows the pointer; the width is saved when it is let go.
     pub(super) fn browser_dock_drag_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -704,6 +899,9 @@ impl Workspace {
             move |_, at, cx| {
                 // The column grows leftwards from the window's right edge.
                 let asked = start_width + start_x - at.x.as_f32();
+                if card_layout(cx).dock_width > start_width && asked >= start_width {
+                    return;
+                }
                 let layout = CardLayout {
                     dock_width: floating::dock_width(asked, room),
                     ..card_layout(cx)
@@ -734,13 +932,19 @@ impl Workspace {
             .stages
             .iter()
             .map(|stage| {
-                let (title, status) = stage.summary.clone();
+                let (title, mut status) = stage.summary.clone();
+                let panel = stage.panel.read(cx);
+                let suspended = stage.shown && panel.responsive_suspended();
+                if suspended {
+                    status.push_str(" · ");
+                    status.push_str(crate::shared::i18n::t("Suspended by layout"));
+                }
                 TrayRow {
                     id: stage.id,
-                    design: stage.panel.read(cx).is_design(),
+                    design: panel.is_design(),
                     title,
                     status,
-                    color: if stage.shown {
+                    color: if stage.shown && !suspended {
                         ui::accent()
                     } else {
                         ui::faint()
@@ -1054,6 +1258,7 @@ pub(super) mod tests {
                     spaces: vec![Space::new("Pages".into(), root)],
                     current: 0,
                     panes: HashMap::new(),
+                    agent_worktrees: HashMap::new(),
                     next_id: 1,
                     overlay: None,
                     web_shown: Default::default(),
@@ -1063,7 +1268,6 @@ pub(super) mod tests {
                     tabs_sidebar_motion: Default::default(),
                     files_sidebar_motion: Default::default(),
                     sidebar_compact: false,
-                    tabs_sidebar_hidden: false,
                     tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                     files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                     badge_picker: None,
@@ -1086,7 +1290,6 @@ pub(super) mod tests {
                     opened_outside: Default::default(),
                     canvas_outside: Default::default(),
                     browser_dock_drag: None,
-                    browser_dock_room: Default::default(),
                     resume_welcome: None,
                     drop_hint: None,
                     closed: Vec::new(),
@@ -1121,6 +1324,62 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn docked_browser_is_suspended_restored_and_not_reopened_after_close(cx: &mut TestAppContext) {
+        use crate::features::browser::{card_layout, set_card_layout};
+        use gentle_core::browser::CardLayout;
+
+        with_workspace(cx, |workspace, window, cx| {
+            crate::features::devices::hub(cx).update(cx, |hub, cx| {
+                let mut prefs = hub.prefs();
+                prefs.enabled = false;
+                hub.set_prefs(prefs, cx);
+            });
+            let saved = CardLayout {
+                dock_width: 480.,
+                docked: true,
+                ..CardLayout::default()
+            };
+            set_card_layout(saved, false, cx);
+            workspace.update(cx, |w, cx| {
+                w.open_blank_card(window, cx);
+                let card = w.stages[0].panel.clone();
+                let id = w.stages[0].id;
+                let narrow = w.sidebar_layout(960., 1., 0., cx);
+                assert_eq!(narrow.chat_width, 500.);
+                assert_eq!(narrow.browser.width, 442.);
+                assert!(w.render_browser_dock(narrow, 1., cx).is_some());
+
+                w.devices.update(cx, |panel, cx| panel.show(cx));
+                let suspended = w.sidebar_layout(960., 1., 0., cx);
+                let _ = w.apply_dock_placement(false, suspended, cx);
+                assert_eq!(suspended.devices.width, 400.);
+                assert!(w.render_browser_dock(suspended, 1., cx).is_none());
+                assert_eq!(w.browser_tabs(cx)[0]["shown"], true);
+
+                let wide = w.sidebar_layout(1600., 1., 0., cx);
+                let _ = w.apply_dock_placement(false, wide, cx);
+                assert_eq!(wide.browser.width, saved.dock_width);
+                assert_eq!(w.stages[0].panel, card);
+                assert!(w.render_browser_dock(wide, 1., cx).is_some());
+
+                w.set_stage_shown(id, true, window, cx);
+                let requested = w.sidebar_layout(960., 1., 0., cx);
+                assert_eq!(requested.devices.width, 0.);
+                assert_eq!(requested.browser.width, narrow.browser.width);
+                w.devices.update(cx, |panel, cx| panel.show(cx));
+                let suspended = w.sidebar_layout(960., 1., 0., cx);
+                let _ = w.apply_dock_placement(false, suspended, cx);
+                assert!(w.render_browser_dock(suspended, 1., cx).is_none());
+                w.remove_stage(id, window, cx);
+                let wide = w.sidebar_layout(1600., 1., 0., cx);
+                assert!(w.render_browser_dock(wide, 1., cx).is_none());
+                assert!(w.browser_tabs(cx).is_empty());
+                assert_eq!(card_layout(cx), saved);
+            });
+        });
+    }
+
+    #[gpui::test]
     fn browser_tabs_reply_is_independent_of_ui_language(cx: &mut TestAppContext) {
         use crate::shared::i18n::with_test_language;
         use gentle_core::i18n::Language;
@@ -1151,6 +1410,384 @@ pub(super) mod tests {
                     assert_eq!(answer, expected, "{language:?}");
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_opens_blank(cx: &mut TestAppContext) {
+        use crate::features::workspace::NewBrowserTab;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| w.on_new_browser_tab(&NewBrowserTab, window, cx));
+            let snapshot = workspace.read(cx).snapshot(cx);
+            let tab = &snapshot.workspaces[0].tabs[0];
+            let panes = tab.layout.leaves();
+            assert_eq!(panes.len(), 1);
+            let saved = serde_json::to_value(&panes[0]).unwrap();
+            assert_eq!(saved["kind"], "browser");
+            assert_eq!(
+                saved["browser"],
+                serde_json::json!({"url": "about:blank", "profile": "shared"})
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn devices_overlay_keeps_the_workspace_browser_surface_and_page(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::layout::DockOverlay;
+        use gpui_kit::{Bounds, point, px, size};
+
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            crate::features::devices::hub(cx).update(cx, |hub, cx| {
+                let mut prefs = hub.prefs();
+                prefs.enabled = false;
+                hub.set_prefs(prefs, cx);
+            });
+            workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                let browser = w.browser_view(pane).unwrap();
+                let panel = browser.read(cx).panel().clone();
+                let surface = panel.read(cx).surface().clone();
+                panel.update(cx, |panel, cx| panel.navigate(CANVAS.into(), None, cx));
+                let before = browser.read(cx).snapshot(cx);
+                w.devices.update(cx, |panel, cx| panel.show(cx));
+                let layout = w.sidebar_layout(900., 1., 0., cx);
+                assert_eq!(layout.overlay, Some(DockOverlay::Devices));
+                assert_eq!(layout.chat_width, 900. - layout.outer_gaps);
+                let surfaces = w.sync_web_views(false, true, true, window, cx);
+                assert_eq!(surfaces.as_slice(), std::slice::from_ref(&surface));
+                let overlay = Bounds::new(point(px(490.), px(36.)), size(px(400.), px(658.)));
+                surface.update(cx, |surface, cx| {
+                    surface.set_dock_overlay(Some(overlay), window, cx);
+                });
+
+                let layout = w.sidebar_layout(1400., 1., 0., cx);
+                assert_eq!(layout.overlay, None);
+                assert!(w.sync_web_views(false, false, false, window, cx).is_empty());
+                assert_eq!(w.focused_pane(), Some(pane));
+                assert_eq!(w.browser_view(pane), Some(browser.clone()));
+                assert_eq!(panel.read(cx).surface(), &surface);
+                assert_eq!(browser.read(cx).snapshot(cx), before);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_rejects_tiling_and_splitting_without_changing_layout(cx: &mut TestAppContext) {
+        use crate::features::workspace::{NewAgentPane, SplitRight, TilePane};
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| w.open_browser_tab(window, cx));
+            let layout = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            let before = layout(cx);
+            assert_eq!(before.len(), 1);
+            workspace.update(cx, |w, cx| w.on_tile_pane(&TilePane, window, cx));
+            assert_eq!(layout(cx), before);
+            workspace.update(cx, |w, cx| w.on_split_right(&SplitRight, window, cx));
+            assert_eq!(layout(cx), before);
+            workspace.update(cx, |w, cx| w.on_new_agent_pane(&NewAgentPane, window, cx));
+            assert_eq!(layout(cx), before);
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_is_listed_and_addressable_by_pane_id(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| w.open_browser_tab(window, cx));
+            let name = format!("tab-{}", workspace.read(cx).focused_pane().unwrap());
+            let mut request = |op, cx: &mut App| {
+                let (reply, answer) = std::sync::mpsc::channel();
+                workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+                answer.try_recv().expect("request answers synchronously")
+            };
+            assert_eq!(
+                request(json!({"op": "tabs"}), cx),
+                json!({"ok": {"tabs": [{
+                    "tab": name, "url": "about:blank", "title": "about:blank",
+                    "shown": true, "driven": false, "profile": "shared"
+                }]}})
+            );
+            assert_eq!(
+                request(json!({"op": "release", "tab": name}), cx),
+                json!({"ok": {"released": name}})
+            );
+            assert_eq!(
+                request(json!({"op": "close", "tab": name}), cx),
+                json!({"ok": {"closed": name}})
+            );
+            assert_eq!(
+                request(json!({"op": "tabs"}), cx),
+                json!({"ok": {"tabs": []}})
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_sends_previews_to_their_own_tab(cx: &mut TestAppContext) {
+        use crate::features::workspace::{PaneFactories, PaneItem, PaneKind};
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            // The workspace chooses placement; no real file viewer is needed.
+            let factories = PaneFactories {
+                file: Some(std::rc::Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::File,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: std::rc::Rc::new(|_| "Preview".into()),
+                    unsaved: None,
+                })),
+                ..PaneFactories::get(cx)
+            };
+            cx.set_global(factories);
+            workspace.update(cx, |w, cx| w.open_browser_tab(window, cx));
+            let layout = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            let browser = layout(cx)[0].clone();
+            for name in ["first.txt", "second.txt"] {
+                let path = std::env::temp_dir().join(name);
+                workspace.update(cx, |w, cx| w.open_file(path.clone(), window, cx));
+                let tabs = layout(cx);
+                assert_eq!(tabs.len(), 2);
+                assert_eq!(tabs[0], browser);
+                let panes = tabs[1].layout.leaves();
+                assert_eq!(panes.len(), 1);
+                assert_eq!(panes[0].path.as_ref(), Some(&path));
+            }
+            let before = layout(cx);
+            workspace.update(cx, |w, cx| w.split_with_kind(PaneKind::Browser, window, cx));
+            assert_eq!(layout(cx), before);
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_rejects_center_and_edge_drops(cx: &mut TestAppContext) {
+        use crate::features::workspace::DropZone;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            let (first, second) = workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let first = w.focused_pane().unwrap();
+                w.open_browser_tab(window, cx);
+                (first, w.focused_pane().unwrap())
+            });
+            let layout = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            let before = layout(cx);
+            for zone in [DropZone::Center, DropZone::at(0.95, 0.50)] {
+                workspace.update(cx, |w, cx| w.move_pane(first, second, zone, window, cx));
+                assert_eq!(layout(cx), before);
+                assert_eq!(workspace.read(cx).focused_pane(), Some(second));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_restore_repairs_split_layout_and_reopens_whole(cx: &mut TestAppContext) {
+        use crate::features::workspace::{PaneTree, SavedTab, SplitAxis, Tab, TabState};
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            let saved = |url, profile| -> crate::features::workspaces::SavedPane {
+                serde_json::from_value(json!({
+                "kind": "browser", "cwd": std::env::temp_dir(), "browser": {"url": url, "profile": profile}
+            })).unwrap()
+            };
+            let first = saved("https://example.com/", "private");
+            let second = saved("about:blank", "agent");
+            workspace.update(cx, |w, cx| {
+                let id = w.alloc_id();
+                w.space_mut().tabs.push(Tab {
+                    id,
+                    pinned: false,
+                    state: TabState::Unbuilt(SavedTab {
+                        layout: PaneTree::Split {
+                            axis: SplitAxis::Horizontal,
+                            ratio: 0.5,
+                            first: Box::new(PaneTree::Leaf(first.clone())),
+                            second: Box::new(PaneTree::Leaf(second.clone())),
+                        },
+                        focused: 0,
+                        pinned: false,
+                    }),
+                });
+                w.activate(0, window, cx);
+            });
+            let layouts = |cx: &App| {
+                workspace.read(cx).snapshot(cx).workspaces[0]
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.layout.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                layouts(cx),
+                [
+                    PaneTree::Leaf(first.clone()),
+                    PaneTree::Leaf(second.clone())
+                ]
+            );
+            workspace.update(cx, |w, cx| w.close_tab(0, window, cx));
+            assert_eq!(layouts(cx), [PaneTree::Leaf(second.clone())]);
+            workspace.update(cx, |w, cx| w.reopen_closed(window, cx));
+            assert_eq!(layouts(cx), [PaneTree::Leaf(first), PaneTree::Leaf(second)]);
+        });
+    }
+
+    /// The design canvas's URL carries its token: a browser tab showing it
+    /// never writes it to the workspaces file.
+    #[gpui::test]
+    fn browser_tab_does_not_save_the_canvas_token(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let id = w.focused_pane().unwrap();
+                let url = "http://127.0.0.1:59156/TestCanvasSecret/d/demo/";
+                let notice = CanvasNotice::Open {
+                    url: url.into(),
+                    refreshed: false,
+                };
+                w.show_design_canvas(notice, id, window, cx);
+                let panel = w.browser_view(id).unwrap().read(cx).panel().clone();
+                panel.update(cx, |p, cx| p.navigate(url.into(), None, cx));
+                let json = serde_json::to_string(&w.snapshot(cx)).unwrap();
+                assert!(!json.contains("TestCanvasSecret"), "{json}");
+                assert!(json.contains("about:blank"), "{json}");
+            });
+        });
+    }
+
+    /// On In my browser the canvas opens outside the app, with no card to
+    /// compare against: its URL pasted into a browser tab is still not saved.
+    #[gpui::test]
+    fn browser_tab_does_not_save_a_canvas_opened_outside(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                let url = "http://127.0.0.1:59156/OutsideSecret/d/demo/";
+                // What `show_design_canvas` records when it opens the canvas
+                // outside (without starting a browser here).
+                assert!(w.canvas_outside.opens(url, std::time::Instant::now()));
+                w.open_browser_tab(window, cx);
+                let id = w.focused_pane().unwrap();
+                let panel = w.browser_view(id).unwrap().read(cx).panel().clone();
+                panel.update(cx, |p, cx| p.navigate(url.into(), None, cx));
+                let json = serde_json::to_string(&w.snapshot(cx)).unwrap();
+                assert!(!json.contains("OutsideSecret"), "{json}");
+            });
+        });
+    }
+
+    /// A browser tab's chat: its `open` (named after the tab by the browser
+    /// tool) loads the URL in that tab and opens no floating card.
+    #[gpui::test]
+    fn open_named_after_a_browser_tab_loads_in_that_tab(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let id = w.focused_pane().unwrap();
+                let name = crate::features::browser::BrowserView::tab_name(id);
+                let url = "http://localhost:3000/";
+                let (reply, _answer) = std::sync::mpsc::channel();
+                w.browser_request(
+                    json!({"op": "open", "name": name, "url": url}),
+                    reply,
+                    window,
+                    cx,
+                );
+                assert!(w.stages.is_empty(), "no floating card");
+                let panel = w.browser_view(id).unwrap().read(cx).panel().clone();
+                assert_eq!(panel.read(cx).url(), url);
+            });
+        });
+    }
+
+    /// A card an agent named `tab-N` before browser tab N opened keeps that
+    /// name: card names win, as before browser tabs existed.
+    #[gpui::test]
+    fn a_card_keeps_its_name_when_a_browser_tab_opens(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                w.open_blank_card(window, cx);
+                let card = w.stages[0].panel.clone();
+                let name = format!("tab-{}", w.next_id + 1);
+                card.update(cx, |p, cx| p.set_name(Some(name.clone()), cx));
+                w.open_browser_tab(window, cx);
+                assert_eq!(
+                    w.focused_pane()
+                        .map(crate::features::browser::BrowserView::tab_name),
+                    Some(name.clone())
+                );
+                let found = w.find_stage(&name, cx).unwrap().1;
+                assert_eq!(found.entity_id(), card.entity_id());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn browser_tab_keeps_its_agent_session_on_restore(cx: &mut TestAppContext) {
+        use crate::features::workspace::{PaneTree, SavedPane, SavedTab, Tab, TabState};
+        use serde_json::json;
+
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            // Only the existence of the session path matters here; this test
+            // never opens the chat or reads the path as a session file.
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            let pane: SavedPane = serde_json::from_value(json!({
+                "kind": "browser",
+                "cwd": std::env::temp_dir(),
+                "browser": {"url": "about:blank", "profile": "agent"},
+                "session": path,
+            }))
+            .unwrap();
+            workspace.update(cx, |w, cx| {
+                let id = w.alloc_id();
+                w.space_mut().tabs.push(Tab {
+                    id,
+                    pinned: false,
+                    state: TabState::Unbuilt(SavedTab {
+                        layout: PaneTree::Leaf(pane.clone()),
+                        focused: 0,
+                        pinned: false,
+                    }),
+                });
+                w.activate(0, window, cx);
+            });
+            let snapshot = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            assert_eq!(snapshot(cx)[0].layout, PaneTree::Leaf(pane.clone()));
+            let before = workspace.read(cx).focused_pane().unwrap();
+            workspace.update(cx, |w, cx| w.close_tab(0, window, cx));
+            workspace.update(cx, |w, cx| w.reopen_closed(window, cx));
+            assert_ne!(workspace.read(cx).focused_pane(), Some(before));
+            assert_eq!(snapshot(cx)[0].layout, PaneTree::Leaf(pane));
+        });
+    }
+
+    /// New browser card: every call opens another empty page, shown at once.
+    #[gpui::test]
+    fn new_browser_card_opens_an_empty_page_each_time(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| w.open_blank_card(window, cx));
+            workspace.update(cx, |w, cx| w.open_blank_card(window, cx));
+            let (reply, answer) = std::sync::mpsc::channel();
+            workspace.update(cx, |w, cx| {
+                w.browser_request(json!({"op": "tabs"}), reply, window, cx)
+            });
+            let blank = |tab: &str| {
+                json!({"tab": tab, "url": "about:blank", "title": "about:blank",
+                       "shown": true, "driven": false, "profile": "shared"})
+            };
+            assert_eq!(
+                answer.try_recv().expect("tabs answers synchronously"),
+                json!({"ok": {"tabs": [blank("1"), blank("2")]}})
+            );
         });
     }
 

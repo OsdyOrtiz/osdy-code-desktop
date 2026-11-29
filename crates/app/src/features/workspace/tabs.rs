@@ -3,6 +3,96 @@
 use super::*;
 
 impl Workspace {
+    pub(super) fn resolve_agent_worktree(&mut self, cwd: &Path, cx: &mut Context<Self>) {
+        if self.agent_worktrees.contains_key(cwd) {
+            return;
+        }
+        let cwd = cwd.to_path_buf();
+        self.agent_worktrees.insert(cwd.clone(), None);
+        let job = cx.background_spawn({
+            let cwd = cwd.clone();
+            async move {
+                let path = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+                let label = crate::features::git::linked_worktree_label(&cwd);
+                (path, label)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let value = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.agent_worktrees.insert(cwd, Some(value));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn normalized_agent_cwd<'a>(&'a self, cwd: &'a Path) -> &'a Path {
+        self.agent_worktrees
+            .get(cwd)
+            .and_then(Option::as_ref)
+            .map_or(cwd, |(path, _)| path)
+    }
+
+    /// Each entry is one tab, even when it contains several agent panes.
+    pub(crate) fn worktree_agent_tabs(&self) -> Vec<(usize, Vec<PathBuf>)> {
+        self.space()
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let paths = self.tab_agent_paths(tab);
+                (!paths.is_empty()).then_some((tab.id, paths))
+            })
+            .collect()
+    }
+
+    pub(super) fn tab_agent_paths(&self, tab: &Tab) -> Vec<PathBuf> {
+        if let Some(saved) = tab.state.unbuilt() {
+            saved
+                .layout
+                .leaves()
+                .into_iter()
+                .filter(|pane| pane.kind == PaneKind::Agent)
+                .map(|pane| self.normalized_agent_cwd(&pane.cwd).to_path_buf())
+                .collect()
+        } else {
+            tab.leaves()
+                .into_iter()
+                .filter_map(|id| self.panes.get(&id))
+                .filter(|pane| pane.session.is_some())
+                .map(|pane| self.normalized_agent_cwd(&pane.cwd).to_path_buf())
+                .collect()
+        }
+    }
+
+    pub(super) fn worktree_tab_branch(&self, tab: &Tab) -> Option<SharedString> {
+        let cwd = tab
+            .focused()
+            .and_then(|id| self.panes.get(&id))
+            .filter(|pane| pane.session.is_some())
+            .map(|pane| &pane.cwd)
+            .or_else(|| {
+                tab.state
+                    .saved_focused()
+                    .filter(|pane| pane.kind == PaneKind::Agent)
+                    .map(|pane| &pane.cwd)
+            });
+        let (_, label) = self.agent_worktrees.get(cwd?)?.as_ref()?;
+        label
+            .as_ref()
+            .map(|label| SharedString::from(label.clone()))
+    }
+
+    pub(super) fn worktree_branch_label(branch: SharedString) -> Div {
+        div()
+            .max_w(rems(80. / 16.))
+            .flex_none()
+            .truncate()
+            .text_size(rems(10.5 / 16.))
+            .text_color(ui::muted())
+            .child(branch)
+    }
+
     pub(super) fn alloc_id(&mut self) -> usize {
         self.next_id += 1;
         self.next_id

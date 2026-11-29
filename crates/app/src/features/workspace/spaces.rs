@@ -34,6 +34,9 @@ impl Workspace {
         self.finish_workspace_rename(true, window, cx);
         let changed = index != self.current;
         self.current = index;
+        if changed {
+            cx.emit(WorkspaceEvent::WorkspaceSwitched);
+        }
         if !self.space().tabs.is_empty() {
             let active = self.space().active;
             self.activate(active, window, cx);
@@ -44,9 +47,6 @@ impl Workspace {
             self.focus_active(window, cx);
         }
         self.space_mut().last_active = workspaces::now();
-        if changed {
-            cx.emit(WorkspaceEvent::RootChanged(self.space().root.clone()));
-        }
         self.schedule_save(cx);
         cx.notify();
     }
@@ -115,8 +115,8 @@ impl Workspace {
         if self.space().root == root || !root.is_dir() {
             return;
         }
-        self.space_mut().root = root.clone();
-        cx.emit(WorkspaceEvent::RootChanged(root));
+        self.space_mut().root = root;
+        cx.emit(WorkspaceEvent::RootChanged);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -150,22 +150,32 @@ impl Workspace {
     /// `root`, after a confirmation when the agent would lose a conversation.
     fn move_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.focused_pane();
-        // A canvas's agent floats in it instead of being the pane's.
-        let canvas = focused.and_then(|id| self.canvas_view(id).map(|view| (id, view)));
+        // The canvas and browser own their floating agents, so those
+        // sessions are not in `pane.session`.
+        let floating = focused.filter(|id| {
+            matches!(
+                self.pane_kind(*id),
+                Some(PaneKind::Canvas | PaneKind::Browser)
+            )
+        });
         let agent = focused
             .and_then(|id| self.panes.get(&id))
             .and_then(|pane| pane.session.clone())
             .or_else(|| {
-                canvas
-                    .as_ref()
-                    .and_then(|(_, view)| view.read(cx).agent_session())
+                let id = floating?;
+                self.canvas_view(id)
+                    .and_then(|view| view.read(cx).agent_session())
+                    .or_else(|| {
+                        self.browser_view(id)
+                            .and_then(|view| view.read(cx).agent_session())
+                    })
             })
             .filter(|session| *session.read(cx).cwd() != root);
         if !agent
             .as_ref()
             .is_some_and(|agent| agent.read(cx).has_conversation())
         {
-            self.commit_root(root, agent, canvas, window, cx);
+            self.commit_root(root, agent, floating, window, cx);
             return;
         }
         let folder = ui::split_path(&root).1;
@@ -176,8 +186,7 @@ impl Workspace {
         );
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, agent, canvas, root) =
-                (this.clone(), agent.clone(), canvas.clone(), root.clone());
+            let (this, agent, root) = (this.clone(), agent.clone(), root.clone());
             alert
                 .title(title.clone())
                 .description(description)
@@ -185,28 +194,35 @@ impl Workspace {
                 .cancel_text(crate::shared::i18n::t("Cancel"))
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
-                    let (agent, canvas, root) = (agent.clone(), canvas.clone(), root.clone());
+                    let (agent, root) = (agent.clone(), root.clone());
                     let _ = this.update(cx, |this, cx| {
-                        this.commit_root(root, agent, canvas, window, cx)
+                        this.commit_root(root, agent, floating, window, cx)
                     });
                     true
                 })
         });
     }
 
-    /// Move the sidebar, the focused `canvas` pane (where its agent starts)
-    /// and `agent` to `root`.
+    /// Move the sidebar, the focused pane with a floating chat, and the
+    /// running agent to `root`.
     fn commit_root(
         &mut self,
         root: PathBuf,
         agent: Option<Entity<SessionView>>,
-        canvas: Option<(PaneId, Entity<CanvasView>)>,
+        floating: Option<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((id, view)) = canvas {
-            view.update(cx, |view, _| view.set_cwd(root.clone()));
+        if let Some(id) = floating {
+            if let Some(view) = self.canvas_view(id) {
+                view.update(cx, |view, _| view.set_cwd(root.clone()));
+            } else if let Some(view) = self.browser_view(id) {
+                view.update(cx, |view, _| view.set_cwd(root.clone()));
+            }
             if let Some(pane) = self.panes.get_mut(&id) {
+                if pane.item.kind == PaneKind::Browser && pane.cwd != root {
+                    pane.session_file = None;
+                }
                 pane.cwd = root.clone();
             }
             // Saved even when the sidebar already shows `root`.
@@ -214,6 +230,9 @@ impl Workspace {
         }
         if let Some(agent) = agent {
             agent.update(cx, |agent, cx| agent.change_cwd(root.clone(), window, cx));
+            if self.root() == root {
+                cx.emit(WorkspaceEvent::ActivePaneChanged);
+            }
         }
         self.set_root(root, cx);
     }
@@ -282,10 +301,7 @@ impl Workspace {
         self.close_popups(window, cx);
         self.finish_workspace_rename(false, window, cx);
         if index == self.current {
-            let next = (0..self.spaces.len())
-                .filter(|i| *i != index)
-                .max_by_key(|i| self.spaces[*i].last_active)
-                .unwrap_or(0);
+            let next = self.previous_workspace(index).unwrap_or(0);
             self.switch_workspace(next, window, cx);
         }
         let space = self.spaces.remove(index);
@@ -307,6 +323,14 @@ impl Workspace {
         });
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// The workspace shown last before `index`: where deleting `index`
+    /// switches to. `None` when it is the only one.
+    pub(super) fn previous_workspace(&self, index: usize) -> Option<usize> {
+        (0..self.spaces.len())
+            .filter(|i| *i != index)
+            .max_by_key(|i| self.spaces[*i].last_active)
     }
 
     /// Drag a workspace row in the vertical sidebar to reorder workspaces.

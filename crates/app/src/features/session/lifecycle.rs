@@ -15,11 +15,14 @@ use pi_rpc::PiProcess;
 use pi_rpc::desktop_rpc::DesktopMethod;
 
 use super::SessionView;
-use super::state::BackendStatus;
 use super::state::desktop::permission::Report;
+use super::state::{BackendStatus, Preload, Preloaded};
 use super::view;
 use super::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport};
 use gentle_core::transcript::{NoticeLevel, Transcript};
+
+/// How often a tab waiting for setup looks whether it is done.
+const SETUP_POLL: Duration = Duration::from_millis(500);
 
 /// What a `reload_credentials` answer means for the tab.
 #[derive(Debug, PartialEq, Eq)]
@@ -111,12 +114,16 @@ impl SessionView {
     }
 
     /// Start again a tab whose backend never came up (gentle-shell missing
-    /// or broken, then fixed by onboarding). Running and unstarted tabs are
-    /// left alone; a backend that exited before any conversation counts.
+    /// or broken, then fixed by onboarding; its folder back). Running and
+    /// unstarted tabs are left alone; a backend that exited before any
+    /// conversation counts.
     pub fn retry_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let never_ran = match &self.backend.status {
-            BackendStatus::Failed(_) => true,
-            BackendStatus::Exited(_) => self.transcript.items.is_empty(),
+            BackendStatus::Failed(_) | BackendStatus::FolderMissing => true,
+            BackendStatus::Exited(_) => {
+                self.transcript.items.is_empty()
+                    || matches!(self.backend.preload, Preload::Shown(_))
+            }
             BackendStatus::Starting | BackendStatus::Ready(_) => false,
         };
         if self.backend.started && never_ran {
@@ -302,10 +309,38 @@ impl SessionView {
         true
     }
 
+    pub(in crate::features) fn launch_env(
+        &self,
+        genui_mode: gentle_core::genui::mode::Mode,
+        cx: &App,
+    ) -> Vec<(String, String)> {
+        // The UI mode and where agents' pages go are chosen at launch.
+        [crate::features::genui::mode::launch_env(genui_mode)]
+            .into_iter()
+            .chain(gentle_core::web_browsers::design_launch_env(
+                crate::features::browser::external::agent_pages(cx),
+                crate::platform::display::window()
+                    == gentle_core::display_server::DisplayServer::Wayland,
+            ))
+            .chain(
+                self.browser_tab
+                    .as_ref()
+                    .map(|name| ("GENTLE_BROWSER_TAB".to_string(), name.clone())),
+            )
+            .collect()
+    }
+
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::features::onboarding::setup_running(cx) {
+            self.start_after_setup(window, cx);
+            return;
+        }
+        self.backend.after_setup = false;
+        self._after_setup = Task::ready(());
         self.shutdown_backend();
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
+        self.backend.startup = crate::features::diagnostics::StartupClock::start();
         self.models.loaded = false;
         // This tab now has a backend of its own to ask: the previous one's
         // Desktop answers and event numbering are gone.
@@ -332,6 +367,20 @@ impl SessionView {
         self.usage.compacting = false;
         self.usage.reset_context();
         self.set_model_default(None, cx);
+        // A folder that's gone starts nothing: spawning there would blame
+        // the launcher. The tab says so and keeps the conversation it would
+        // resume for when the folder is back, never resuming it elsewhere.
+        if !self.cwd.is_dir() {
+            self.backend.status = BackendStatus::FolderMissing;
+            // The replaced backend's events (its exit) and a pending read of
+            // its conversation no longer reach the tab.
+            self._io = Task::ready(());
+            self.backend.preload = Preload::Off;
+            self._preload = Task::ready(());
+            self.sync_chrome(cx);
+            cx.notify();
+            return;
+        }
         self.refresh_git(cx);
         let cwd = self.cwd.clone();
         // A conversation to open goes in at launch (`--session`), not by
@@ -340,19 +389,15 @@ impl SessionView {
         // one starts in Normal.
         let resume = self.backend.pending_session.take();
         let launched = resume.clone();
-        // Agent UI: the extension loads in the app's mode (a change made
-        // while it starts is sent once it is ready).
+        match &resume {
+            Some(path) => self.preload_session(path.clone(), cx),
+            None => {
+                self.backend.preload = Preload::Off;
+                self._preload = Task::ready(());
+            }
+        }
         let genui_mode = crate::features::genui::mode::mode(cx);
-        // Where agents' pages go, as chosen now: a change applies to the tabs
-        // started (or restarted) after it.
-        let env: Vec<(String, String)> = [crate::features::genui::mode::launch_env(genui_mode)]
-            .into_iter()
-            .chain(gentle_core::web_browsers::design_launch_env(
-                crate::features::browser::external::agent_pages(cx),
-                gentle_core::ides::Os::CURRENT,
-                std::env::var_os("WAYLAND_DISPLAY").as_deref(),
-            ))
-            .collect();
+        let env = self.launch_env(genui_mode, cx);
         let canvas = self.canvas.clone();
         // The backend chosen when the tab first started: a restart resumes
         // its conversation there, wherever new tabs go now.
@@ -371,6 +416,7 @@ impl SessionView {
                         .collect();
                     let mut spec =
                         crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
+                    let resolved = std::time::Instant::now();
                     if let Some(path) = &resume {
                         // A conversation listed from this computer's view of the
                         // backend's home reads there as the backend's path.
@@ -380,11 +426,12 @@ impl SessionView {
                             .push(runs_on.path(&path).unwrap_or_else(|| path.into_owned()));
                     }
                     let (process, rx) = PiProcess::spawn(&spec)?;
-                    anyhow::Ok((process, rx, spec, runs_on))
+                    let steps = (resolved, std::time::Instant::now());
+                    anyhow::Ok((process, rx, spec, runs_on, steps))
                 })
                 .await;
             let (rx, probe) = match spawned {
-                Ok((process, rx, spec, runs_on)) => {
+                Ok((process, rx, spec, runs_on, (resolved, spawned_at))) => {
                     // The version is only shown: asked while the backend
                     // boots, not before (`--version` is a cold Node start).
                     let probe = {
@@ -395,6 +442,7 @@ impl SessionView {
                     };
                     let ok = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Ready(process);
+                        this.backend.startup.spawned(resolved, spawned_at);
                         this.runs_on = Some(runs_on);
                         this.genui_mode = genui_mode;
                         this.sync_genui_mode(cx);
@@ -455,6 +503,84 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Setup is installing: start once it is done. Gentle Shell's launcher
+    /// sets up a home that isn't set up yet by itself when an agent starts,
+    /// running the installs `gentle-shell setup` is running into the same
+    /// npm folder, and two at once fail (`ENOTEMPTY`). A running backend
+    /// keeps running until then.
+    fn start_after_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.backend.started = true;
+        self.backend.after_setup = true;
+        if !self.backend.is_ready() {
+            self.backend.status = BackendStatus::Starting;
+        }
+        self._after_setup = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SETUP_POLL).await;
+                match this.update(cx, |_, cx| crate::features::onboarding::setup_running(cx)) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => return,
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| this.start(window, cx));
+        });
+        self.sync_chrome(cx);
+    }
+
+    /// Show the conversation `path` resumes to while the backend starts:
+    /// the session file is read off the UI thread and goes through the same
+    /// `load_messages` as the backend's `get_messages` answer, which then
+    /// replaces it. A start begun meanwhile drops the read (the task goes);
+    /// a missing, unreadable or oversized file leaves the tab as it was. A
+    /// backend reached through a command reads its session files on its
+    /// side (`backend::read` goes through `cat` there), so its tabs wait
+    /// for it as before rather than read a path this computer may not hold.
+    pub(super) fn preload_session(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.backend.preload = Preload::Reading;
+        let runs_on = self.runs_on.clone();
+        let cwd = self.cwd.clone();
+        self._preload = cx.spawn(async move |this, cx| {
+            let read = cx.background_executor().spawn(async move {
+                let runs_on = runs_on.unwrap_or_else(|| crate::features::backend::for_tab(&cwd));
+                if matches!(runs_on, gentle_core::backend::Backend::Command { .. }) {
+                    return None;
+                }
+                crate::features::sessions::resumed_messages(&path)
+            });
+            let Some(messages) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.show_preloaded(messages, cx));
+        });
+    }
+
+    /// The file's conversation, read: shown unless the backend answered
+    /// `get_messages` first, or the tab already shows something (a notice)
+    /// that loading it would wipe.
+    pub(super) fn show_preloaded(
+        &mut self,
+        messages: Vec<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.preload != Preload::Reading
+            || !self.transcript.items.is_empty()
+            || messages.is_empty()
+        {
+            return;
+        }
+        let history = self.prompt_history.clone();
+        let todo = self.todo.tasks.clone();
+        self.apply_messages(&messages);
+        self.backend.preload = Preload::Shown(Preloaded {
+            messages,
+            history,
+            todo,
+        });
+        self.backend.startup.file_shown();
+        cx.notify();
+    }
+
     /// Switch to `path` as soon as the backend is ready.
     pub fn resume_when_ready(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.process().is_some() {
@@ -468,6 +594,7 @@ impl SessionView {
     pub(super) fn reset_conversation(&mut self) {
         self.transcript = Transcript::default();
         self.localized_notices.clear();
+        self.backend.preload = Preload::Off;
         self.markdown.clear();
         self.expanded.clear();
         self.todo.apply(Vec::new());
@@ -757,6 +884,19 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert!(matches!(view.backend.status, BackendStatus::Ready(_)));
             assert_eq!(view.backend.version.as_deref(), Some("9.9.9"));
+            // The diagnostics see the spawn; the fake backend never wrote
+            // or answered.
+            let startup = view.resources().startup.expect("no startup steps");
+            let (resolved, spawned) = (startup.resolved_ms.unwrap(), startup.spawned_ms.unwrap());
+            assert!(resolved <= spawned);
+            assert_eq!(
+                (
+                    startup.first_record_ms,
+                    startup.state_ms,
+                    startup.messages_ms
+                ),
+                (None, None, None)
+            );
         });
         assert_eq!(log(&dir), ["rpc", "talked", "version"]);
 
@@ -861,6 +1001,109 @@ mod tests {
             );
             assert_eq!(view.backend.version, None);
         });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab whose folder is gone starts nothing (no launcher blamed) and
+    /// keeps the conversation it would resume; moved to a folder that
+    /// exists, it starts there on a new conversation.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_whose_folder_is_gone_starts_nothing_and_keeps_its_conversation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::BackendStatus;
+
+        let dir = temp_dir("gone");
+        let program = fake_launcher(&dir, "1.0.0");
+        std::fs::write(dir.join("release"), "").unwrap();
+        let gone = dir.join("shop.worktrees").join("restore-me");
+        let conversation = std::path::PathBuf::from("conversation.jsonl");
+
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.cwd = gone.clone();
+            view.backend.pending_session = Some(conversation.clone());
+            // A read of the previous conversation still pending: a start
+            // into a folder that's gone drops it, so it can't come back.
+            view.backend.preload = super::Preload::Reading;
+            view.start(window, cx);
+            assert_eq!(view.backend.preload, super::Preload::Off);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.backend.status, BackendStatus::FolderMissing));
+            assert_eq!(view.cwd(), &gone);
+            assert_eq!(view.session_file(), Some(conversation.clone()));
+        });
+        assert!(
+            log(&dir).is_empty(),
+            "a backend started in a folder that's gone"
+        );
+
+        view.update_in(cx, |view, window, cx| {
+            view.change_cwd(dir.clone(), window, cx)
+        });
+        let talked = within(|| {
+            cx.run_until_parked();
+            log(&dir).iter().any(|line| line == "talked")
+        });
+        assert!(talked, "the tab did not start in the folder it moved to");
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.backend.status, BackendStatus::Ready(_)));
+            assert_eq!(view.session_file(), None);
+        });
+        stop(&view, cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While setup installs, a tab starts no backend: Gentle Shell's
+    /// launcher would set its home up by itself, the same installs into the
+    /// same npm folder at once. Retried after an install meanwhile, the tab
+    /// waits, and starts once, by itself, when setup is done.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_waits_for_setup_to_start_its_backend(cx: &mut gpui::TestAppContext) {
+        use super::BackendStatus;
+
+        let dir = temp_dir("setup");
+        let program = fake_launcher(&dir, "9.9.9");
+        std::fs::write(dir.join("release"), "").unwrap();
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&program, cx);
+        // gentle-shell was missing when the tab first started.
+        view.update(cx, |view, _| {
+            view.backend.status = BackendStatus::Failed("not installed".into());
+        });
+        let setup = cx.update(|_, cx| crate::features::onboarding::hold_setup(cx));
+
+        // Retried after the Gentle Shell step, then asked to start again.
+        view.update_in(cx, |view, window, cx| {
+            view.retry_start(window, cx);
+            view.start(window, cx);
+        });
+        cx.executor().advance_clock(super::SETUP_POLL * 3);
+        cx.run_until_parked();
+        assert_eq!(log(&dir), Vec::<String>::new(), "started during setup");
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.backend.status, BackendStatus::Starting));
+            assert!(view.backend.after_setup);
+        });
+
+        drop(setup);
+        cx.executor().advance_clock(super::SETUP_POLL);
+        let started = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.backend.is_ready())
+        });
+        assert!(started, "the tab never started once setup was done");
+        cx.executor().advance_clock(super::SETUP_POLL * 3);
+        cx.run_until_parked();
+        let starts = log(&dir).iter().filter(|line| *line == "rpc").count();
+        assert_eq!(starts, 1, "one backend, started once");
+
+        stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

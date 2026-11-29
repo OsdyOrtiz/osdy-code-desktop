@@ -7,6 +7,7 @@ use super::tab_panel::TabMenu;
 use super::view::new_tab_menu;
 use super::*;
 use crate::shared::i18n::t;
+use gentle_core::background::NavigatorIndicator;
 
 mod accordion;
 mod compact;
@@ -24,6 +25,7 @@ pub(super) struct TabEntry {
     /// The focused pane of a built tab; `None` while it is unbuilt.
     pub pane: Option<PaneId>,
     pub title: SharedString,
+    pub branch: Option<SharedString>,
     pub kind: PaneKind,
     /// Active, in the shown workspace: the tab on screen.
     pub shown: bool,
@@ -56,14 +58,11 @@ impl TabEntry {
         Light::of(self.needs_you, self.running, self.background)
     }
 
-    /// A dot for a tab that works, waits on you or runs something in
-    /// background, in that activity's color.
-    pub fn status_dot(&self) -> Option<Div> {
-        self.light().map(|light| ui::light_dot(light, 6.))
-    }
-
     pub fn tooltip(&self) -> SharedString {
         let mut tip = self.title.to_string();
+        if let Some(branch) = &self.branch {
+            tip.push_str(&format!(" · {branch}"));
+        }
         if self.panes > 1 {
             tip.push_str(" · ");
             tip.push_str(&t("{count} panes").replace("{count}", &self.panes.to_string()));
@@ -73,6 +72,49 @@ impl TabEntry {
         }
         tip.into()
     }
+}
+
+const TAB_TILE_RADIUS: Rems = rems(6. / 16.);
+
+/// Render the one winning light, without adding a hit target or changing tile size.
+fn tab_status(
+    light: Option<Light>,
+    compact: bool,
+    reduce_motion: bool,
+    dot_size: f32,
+) -> Option<Div> {
+    let light = light?;
+    let color = ui::light_color(light);
+    let perimeter = || div().absolute().inset_0().rounded(TAB_TILE_RADIUS);
+    let inline_slot = || h_flex().flex_none().size(rems(12. / 16.)).justify_center();
+    Some(match light.navigator_indicator(compact, reduce_motion) {
+        NavigatorIndicator::Outline => {
+            perimeter()
+                .border_1()
+                .border_color(if light == Light::Working {
+                    color.opacity(0.65)
+                } else {
+                    color
+                })
+        }
+        NavigatorIndicator::Orbit => perimeter().child(ui::orbit(color, TAB_TILE_RADIUS)),
+        NavigatorIndicator::Spinner => {
+            inline_slot().child(ui::spinner(gpui_kit::component::Size::XSmall, color))
+        }
+        NavigatorIndicator::StillLoader => {
+            inline_slot().child(Icon::new(IconName::Loader).xsmall().text_color(color))
+        }
+        NavigatorIndicator::Dot => {
+            let dot = ui::light_dot(light, dot_size);
+            if compact {
+                div().absolute().top(px(2.)).right(px(2.)).child(dot)
+            } else if light == Light::NeedsYou {
+                inline_slot().child(dot)
+            } else {
+                dot
+            }
+        }
+    })
 }
 
 /// One workspace as the sidebar draws it.
@@ -129,6 +171,7 @@ fn saved_title_in(pane: &SavedPane, language: gentle_core::i18n::Language) -> Sh
         PaneKind::History => "Git",
         PaneKind::Canvas => "Canvas",
         PaneKind::Tower => "Tower",
+        PaneKind::Browser => "Browser",
     };
     format!(
         "{} · {}",
@@ -140,9 +183,9 @@ fn saved_title_in(pane: &SavedPane, language: gentle_core::i18n::Language) -> Sh
 
 impl Workspace {
     /// The left sidebar's content.
-    pub(super) fn render_tab_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.sidebar_compact {
-            self.render_compact_sidebar(cx)
+    pub(super) fn render_tab_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        if compact {
+            self.render_compact_sidebar(self.sidebar_compact, cx)
         } else {
             self.render_accordion_sidebar(cx)
         }
@@ -185,6 +228,7 @@ impl Workspace {
                             id: tab.id,
                             pane: None,
                             title: focused.map(saved_title).unwrap_or_default(),
+                            branch: self.worktree_tab_branch(tab),
                             kind: focused.map_or(PaneKind::Agent, |p| p.kind),
                             shown,
                             pinned: tab.pinned,
@@ -202,6 +246,7 @@ impl Workspace {
                             id: tab.id,
                             pane: Some(*focused),
                             title: self.pane_title(*focused),
+                            branch: self.worktree_tab_branch(tab),
                             kind: self
                                 .panes
                                 .get(focused)

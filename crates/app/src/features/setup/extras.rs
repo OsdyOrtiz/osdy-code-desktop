@@ -1,19 +1,22 @@
 //! Node, Go, Git, Engram, the provider and the Claude Code sign-in.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use super::gentle::bridge_version;
 use super::probe::{
-    go_version, os_release_value, output_of, parse_version, run_logged, show_version,
+    Answer, FIRST_RUN, ask, go_version, os_release_value, output_of, parse_version, run_logged,
+    show_version,
 };
 use super::{Detail, Fix, Log, MIN_ENGRAM, MIN_GO, MIN_NODE, Status, fetch, refresh_paths};
 use crate::shared::i18n::t;
 
 // ── Node.js ────────────────────────────────────────────────────────────────
 
-pub fn check_node() -> (Status, Fix) {
+/// Node.js and the npm beside it, each given `deadline` to answer.
+pub fn check_node(deadline: Duration) -> (Status, Fix) {
     let fix =
         if fetch::node_asset("v22.0.0", std::env::consts::OS, std::env::consts::ARCH).is_some() {
             Fix::Auto
@@ -23,48 +26,90 @@ pub fn check_node() -> (Status, Fix) {
     let Some(node) = pi_rpc::find_program("node") else {
         return (Status::Missing("Node.js isn't installed".into()), fix);
     };
-    let Some(text) = output_of(&node, &["--version"]) else {
-        return (
-            Status::Failed(Detail::template(
+    match node_status(&node, pi_rpc::find_program("npm").as_deref(), deadline) {
+        Ok(found) => (Status::Ok(found.into()), Fix::None),
+        Err(status) => (status, fix),
+    }
+}
+
+/// What `node` and `npm` (`None`: not on the PATH) answer: one that is
+/// there but too slow says so, rather than passing for missing.
+fn node_status(node: &Path, npm: Option<&Path>, deadline: Duration) -> Result<String, Status> {
+    let text = match ask(node, &["--version"], deadline) {
+        Answer::Exited(true, text) => text,
+        Answer::Late => {
+            return Err(Status::Failed(Detail::template(
+                "{path} didn't answer within {deadline}",
+                [
+                    ("{path}", node.to_string_lossy().into_owned()),
+                    ("{deadline}", format!("{deadline:?}")),
+                ],
+            )));
+        }
+        Answer::Exited(false, _) | Answer::NotStarted => {
+            return Err(Status::Failed(Detail::template(
                 "{path} doesn't run",
                 [("{path}", node.to_string_lossy().into_owned())],
-            )),
-            fix,
-        );
+            )));
+        }
     };
-    let Some(version) = parse_version(&text) else {
-        return (
-            Status::Failed(Detail::template(
-                "Unexpected `node --version`: {output}",
-                [("{output}", text)],
-            )),
-            fix,
-        );
+    let text = text.trim();
+    let Some(version) = parse_version(text) else {
+        return Err(Status::Failed(Detail::template(
+            "Unexpected `node --version`: {output}",
+            [("{output}", text.to_string())],
+        )));
     };
     if version < MIN_NODE {
-        return (
-            Status::Outdated(Detail::template(
-                "Node {version} — needs {minimum} or newer",
-                [
-                    ("{version}", show_version(version)),
-                    ("{minimum}", show_version(MIN_NODE)),
-                ],
-            )),
-            fix,
-        );
+        return Err(Status::Outdated(Detail::template(
+            "Node {version} — needs {minimum} or newer",
+            [
+                ("{version}", show_version(version)),
+                ("{minimum}", show_version(MIN_NODE)),
+            ],
+        )));
     }
-    match pi_rpc::find_program("npm").and_then(|npm| output_of(&npm, &["--version"])) {
-        Some(npm) => (
-            Status::Ok(format!("Node {} · npm {npm}", show_version(version)).into()),
-            Fix::None,
-        ),
-        None => (
-            Status::Missing(Detail::template(
-                "Node {version} found, but not npm",
-                [("{version}", show_version(version))],
-            )),
-            fix,
-        ),
+    let version = show_version(version);
+    let Some(npm) = npm else {
+        return Err(Status::Missing(Detail::template(
+            "Node {version} found, but not npm",
+            [("{version}", version)],
+        )));
+    };
+    match ask(npm, &["--version"], deadline) {
+        Answer::Exited(true, text) => Ok(format!("Node {version} · npm {}", text.trim())),
+        Answer::Late => Err(Status::Failed(Detail::template(
+            "Node {version} found, but npm didn't answer within {deadline}",
+            [
+                ("{version}", version),
+                ("{deadline}", format!("{deadline:?}")),
+            ],
+        ))),
+        Answer::Exited(false, _) | Answer::NotStarted => Err(Status::Failed(Detail::template(
+            "Node {version} found, but {path} doesn't run",
+            [
+                ("{version}", version),
+                ("{path}", npm.to_string_lossy().into_owned()),
+            ],
+        ))),
+    }
+}
+
+/// After installing Node.js: node and npm answer. Their first run gets
+/// `FIRST_RUN`, so a slow one doesn't fail the install, and the look that
+/// follows finds them warm.
+pub fn verify_node(log: &Log) -> Result<(), String> {
+    refresh_paths();
+    log(t("Checking that node and npm answer (a first run can take a while)…").into());
+    match check_node(FIRST_RUN) {
+        (Status::Ok(found), _) => {
+            log(format!("{found}."));
+            Ok(())
+        }
+        (Status::Missing(why) | Status::Outdated(why) | Status::Failed(why), _) => {
+            Err(t("Node.js was installed, but its check still says: {why}")
+                .replace("{why}", &why.to_string()))
+        }
     }
 }
 
@@ -555,5 +600,94 @@ mod tests {
         // So is a name that is on no PATH, and a folder is not a program.
         assert!(stale_engram_bin(Path::new("gs-no-such-engram-anywhere")).is_some());
         assert!(stale_engram_bin(&std::env::temp_dir()).is_some());
+    }
+
+    /// A folder with a `node` and an `npm` running the given shell bodies.
+    #[cfg(unix)]
+    struct FakeNode(PathBuf);
+
+    #[cfg(unix)]
+    impl FakeNode {
+        fn new(name: &str, node: &str, npm: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = std::env::temp_dir().join(format!("gs-node-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, body) in [("node", node), ("npm", npm)] {
+                let path = dir.join(file);
+                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn node(&self) -> PathBuf {
+            self.0.join("node")
+        }
+
+        fn npm(&self) -> PathBuf {
+            self.0.join("npm")
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeNode {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// npm's first run after an install can be slow (the system scanning
+    /// its new files): past the deadline it is late, not missing; given the
+    /// first run's time it answers, and the look after it finds it warm.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_first_npm_run_is_late_not_missing() {
+        use super::super::probe::DEADLINE;
+
+        let cold = "[ -f \"$0.warm\" ] || { sleep 3; : > \"$0.warm\"; }\necho 10.9.9";
+        let fake = FakeNode::new("cold-npm", "echo v22.23.5", cold);
+        let (node, npm) = (fake.node(), fake.npm());
+        assert_eq!(
+            node_status(&node, Some(&npm), Duration::from_secs(1)),
+            Err(Status::Failed(
+                "Node 22.23.5 found, but npm didn't answer within 1s".into()
+            ))
+        );
+        let found = Ok("Node 22.23.5 · npm 10.9.9".to_string());
+        assert_eq!(node_status(&node, Some(&npm), FIRST_RUN), found);
+        assert_eq!(node_status(&node, Some(&npm), DEADLINE), found);
+    }
+
+    /// npm not on the PATH, npm failing and node not answering in time each
+    /// say what happened.
+    #[cfg(unix)]
+    #[test]
+    fn node_and_npm_problems_are_told_apart() {
+        use super::super::probe::DEADLINE;
+
+        let broken = FakeNode::new("broken-npm", "echo v22.23.5", "exit 1");
+        assert_eq!(
+            node_status(&broken.node(), None, DEADLINE),
+            Err(Status::Missing("Node 22.23.5 found, but not npm".into()))
+        );
+        assert_eq!(
+            node_status(&broken.node(), Some(&broken.npm()), DEADLINE),
+            Err(Status::Failed(
+                format!(
+                    "Node 22.23.5 found, but {} doesn't run",
+                    broken.npm().display()
+                )
+                .into()
+            ))
+        );
+        let slow = FakeNode::new("slow-node", "exec sleep 5", "echo 10.9.9");
+        assert_eq!(
+            node_status(&slow.node(), Some(&slow.npm()), Duration::from_secs(1)),
+            Err(Status::Failed(
+                format!("{} didn't answer within 1s", slow.node().display()).into()
+            ))
+        );
     }
 }

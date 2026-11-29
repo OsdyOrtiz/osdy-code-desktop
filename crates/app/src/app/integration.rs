@@ -1,6 +1,7 @@
 //! Registers the terminal, file-viewer and Git panes with the tiling
 //! layer, and wires the right-side file explorer to the workspace.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -8,8 +9,9 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
+use crate::features::browser::BrowserView;
 use crate::features::canvas::CanvasView;
-use crate::features::files::FileView;
+use crate::features::files::{FileTreeView, FileView};
 use crate::features::history::HistoryView;
 use crate::features::terminal::TerminalView;
 use crate::features::tower::TowerView;
@@ -131,6 +133,18 @@ pub fn register(cx: &mut App) {
                 unsaved: None,
             }
         });
+    let browser: crate::shared::pane::PaneFactory = Rc::new(|root, window, cx| {
+        let view = cx.new(|cx| BrowserView::new(root, window, cx));
+        let focus = view.focus_handle(cx);
+        let title_view = view.clone();
+        PaneItem {
+            kind: PaneKind::Browser,
+            view: view.into(),
+            focus,
+            title: Rc::new(move |cx| title_view.read(cx).title(cx)),
+            unsaved: None,
+        }
+    });
     cx.set_global(PaneFactories {
         terminal: Some(terminal),
         file: Some(file),
@@ -139,30 +153,61 @@ pub fn register(cx: &mut App) {
         history: Some(history),
         canvas: Some(canvas),
         tower: Some(tower),
+        browser: Some(browser),
     });
 }
 
-/// The right Files | Changes | Branches sidebar for `workspace`, re-rooted when the shown
-/// workspace changes. The subscriptions live as long as the workspace.
+pub(crate) fn sidebar_tree(
+    root: PathBuf,
+    previous: Option<&Entity<FileTreeView>>,
+    shown: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<FileTreeView> {
+    let keep_history = previous.is_some_and(|tree| {
+        tree.update(cx, |tree, cx| {
+            tree.set_visible(false, cx);
+            tree.history_selected()
+        })
+    });
+    let tree = cx.new(|cx| FileTreeView::new(root, window, cx));
+    tree.update(cx, |tree, cx| {
+        tree.set_visible(shown, cx);
+        if keep_history {
+            tree.show_history(window, cx);
+        }
+    });
+    tree
+}
+
+/// The right Files | Changes | Branches | History sidebar follows the focused agent's
+/// worktree, or the workspace folder when there is no worktree to follow.
 pub fn attach_sidebar(
     workspace: &Entity<crate::features::workspace::Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    use crate::features::files::{FileTreeEvent, FileTreeView};
-    use crate::features::workspace::WorkspaceEvent;
+    use crate::features::files::FileTreeEvent;
+    use crate::features::workspace::{Workspace, WorkspaceEvent};
+    use gentle_core::git::repo::sidebar_worktree_cwd;
 
-    /// A tree for `root` in the sidebar; the returned subscription keeps it
-    /// following the sidebar's visibility.
+    /// Mount a tree for `root` and keep it following sidebar visibility.
     fn mount(
-        workspace: &Entity<crate::features::workspace::Workspace>,
+        workspace: &Entity<Workspace>,
         root: PathBuf,
+        previous: Option<&Entity<FileTreeView>>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Subscription {
-        let tree = cx.new(|cx| FileTreeView::new(root, window, cx));
+    ) -> Mounted {
         let shown = workspace.read(cx).files_sidebar_visible();
-        tree.update(cx, |tree, cx| tree.set_visible(shown, cx));
+        let tree = sidebar_tree(root.clone(), previous, shown, window, cx);
+        let tabs = workspace.read(cx).worktree_agent_tabs();
+        let agent_tabs = tree.update(cx, |tree, cx| {
+            tree.set_agent_tabs(tabs, cx);
+            cx.observe(workspace, |tree, workspace, cx| {
+                tree.set_agent_tabs(workspace.read(cx).worktree_agent_tabs(), cx);
+            })
+        });
         let target = workspace.downgrade();
         window
             .subscribe(&tree, cx, move |_, event: &FileTreeEvent, window, cx| {
@@ -177,6 +222,19 @@ pub fn attach_sidebar(
                     FileTreeEvent::OpenDiff(path) => workspace.open_diff(path.clone(), window, cx),
                     FileTreeEvent::OpenAgent(folder) => {
                         workspace.open_agent_tab(folder.clone(), window, cx)
+                    }
+                    FileTreeEvent::CreateWorktree(cwd, prefill) => {
+                        workspace.open_create_worktree(cwd.clone(), prefill.clone(), window, cx);
+                    }
+                    FileTreeEvent::RemoveWorktree(root, path) => {
+                        workspace.open_remove_worktree(root.clone(), path.clone(), window, cx);
+                    }
+                    FileTreeEvent::FocusAgent { target, fallback } => {
+                        if !workspace.focus_worktree_agent(target, window, cx)
+                            && let Some(folder) = fallback
+                        {
+                            workspace.open_agent_tab(folder.clone(), window, cx);
+                        }
                     }
                     FileTreeEvent::OpenHistory(repo) => {
                         workspace.open_history(repo.clone(), window, cx)
@@ -203,25 +261,93 @@ pub fn attach_sidebar(
                 let _ = visible.update(cx, |tree, cx| tree.set_visible(*shown, cx));
             }
         });
+        let tree_ref = tree.downgrade();
         workspace.update(cx, |workspace, cx| workspace.set_sidebar(tree.into(), cx));
-        toggled
+        Mounted {
+            root,
+            tree: tree_ref,
+            _subscriptions: (toggled, agent_tabs),
+        }
+    }
+
+    struct Mounted {
+        root: PathBuf,
+        tree: WeakEntity<FileTreeView>,
+        _subscriptions: (Subscription, Subscription),
+    }
+
+    impl Mounted {
+        fn replace(
+            &mut self,
+            owner: &Entity<Workspace>,
+            root: PathBuf,
+            force: bool,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            if force || self.root != root {
+                *self = mount(owner, root, self.tree.upgrade().as_ref(), window, cx);
+            }
+        }
     }
 
     let root = workspace.read(cx).root().to_path_buf();
-    // Replaced (and so dropped) with the tree, so re-rooting doesn't pile up
-    // subscriptions.
-    let mut _toggled = mount(workspace, root, window, cx);
-    // The handler gets the workspace as the emitter: holding it here would
-    // keep it alive forever.
-    window
-        .subscribe(
-            workspace,
-            cx,
-            move |owner, event: &WorkspaceEvent, window, cx| {
-                if let WorkspaceEvent::RootChanged(root) = event {
-                    _toggled = mount(&owner, root.clone(), window, cx);
+    let mounted = Rc::new(RefCell::new(mount(workspace, root, None, window, cx)));
+    let mut agent = None;
+    let mut pending: Option<Task<()>> = None;
+    let mut refresh = move |owner: Entity<Workspace>,
+                            event: &WorkspaceEvent,
+                            window: &mut Window,
+                            cx: &mut App| {
+        let (force, follow_agent) = match event {
+            WorkspaceEvent::WorkspaceSwitched => (true, true),
+            WorkspaceEvent::RootChanged => (true, false),
+            WorkspaceEvent::ActivePaneChanged => (false, true),
+            WorkspaceEvent::FilesVisibilityChanged(_) => return,
+        };
+        let workspace = owner.read(cx);
+        let focused_agent = workspace
+            .focused_agent()
+            .map(|session| (session.entity_id(), session.read(cx).cwd().clone()));
+        if !force && agent == focused_agent {
+            return;
+        }
+        agent = focused_agent;
+        // A slow Git lookup cannot apply after the user moves to another pane.
+        drop(pending.take());
+        let root = workspace.root().to_path_buf();
+        let cwd = if follow_agent {
+            sidebar_worktree_cwd(&root, agent.as_ref().map(|(_, cwd)| cwd.as_path()))
+        } else {
+            None
+        };
+        let Some(cwd) = cwd.map(ToOwned::to_owned) else {
+            mounted
+                .borrow_mut()
+                .replace(&owner, root, force, window, cx);
+            return;
+        };
+        let mounted = Rc::downgrade(&mounted);
+        let owner = owner.downgrade();
+        pending = Some(window.spawn(cx, async move |cx| {
+            let root = cx
+                .background_executor()
+                .spawn(async move { crate::features::git::toplevel(&cwd).unwrap_or(root) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                if let (Some(owner), Some(mounted)) = (owner.upgrade(), mounted.upgrade()) {
+                    mounted
+                        .borrow_mut()
+                        .replace(&owner, root, force, window, cx);
                 }
-            },
-        )
-        .detach();
+            });
+        }));
+    };
+    refresh(
+        workspace.clone(),
+        &WorkspaceEvent::ActivePaneChanged,
+        window,
+        cx,
+    );
+    window.subscribe(workspace, cx, refresh).detach();
 }

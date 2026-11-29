@@ -83,17 +83,13 @@ pub const DESIGN_OPEN_BROWSER_ENV: &str = "GENTLE_DESIGN_OPEN_BROWSER";
 /// from its URL: in its card while agents' pages show inside the app, or
 /// in the chosen browser while they go there (the app opens it once), so
 /// Gentle Shell's own system-browser tab would be a second one. Nothing only
-/// where the app would show nothing: pages inside the app on Linux under
-/// Wayland (`wayland_display` set, which GPUI then picks), which has no
-/// child windows, so the card can't draw and the canvas stays in the browser
-/// Gentle Shell opens. Read when the tab's backend starts.
-pub fn design_launch_env(
-    pages: AgentPages,
-    os: Os,
-    wayland_display: Option<&std::ffi::OsStr>,
-) -> Option<(String, String)> {
-    let wayland = os == Os::Linux && wayland_display.is_some_and(|display| !display.is_empty());
-    (pages.outside() || !wayland).then(|| (DESIGN_OPEN_BROWSER_ENV.to_string(), "0".to_string()))
+/// where the app would show nothing: pages inside the app while its window
+/// is on Wayland (Linux, see [`crate::display_server::linux_window`]), which
+/// has no child windows, so the card can't draw and the canvas stays in the
+/// browser Gentle Shell opens. Read when the tab's backend starts.
+pub fn design_launch_env(pages: AgentPages, window_on_wayland: bool) -> Option<(String, String)> {
+    (pages.outside() || !window_on_wayland)
+        .then(|| (DESIGN_OPEN_BROWSER_ENV.to_string(), "0".to_string()))
 }
 
 /// The design canvas's opens in a browser outside the app (agents' pages on
@@ -111,6 +107,11 @@ pub struct OutsideCanvas {
 impl OutsideCanvas {
     /// How far apart the two reports of one open can arrive.
     pub const SAME_OPEN: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// The canvas URL last opened outside the app, if any.
+    pub fn last_url(&self) -> Option<&str> {
+        self.last.as_ref().map(|(url, _)| url.as_str())
+    }
 
     /// Whether an open of the canvas at `url`, reported at `now`, opens a
     /// browser tab; it is remembered when it does.
@@ -423,27 +424,13 @@ mod tests {
     fn the_design_canvas_keeps_the_system_browser_closed_whenever_the_app_opens_it() {
         let off = Some((DESIGN_OPEN_BROWSER_ENV.to_string(), "0".to_string()));
         // The app's card, or the chosen browser the app opens itself.
-        for os in [Os::Mac, Os::Windows, Os::Linux] {
-            for pages in AgentPages::ALL {
-                assert_eq!(design_launch_env(pages, os, None), off);
-            }
+        for pages in AgentPages::ALL {
+            assert_eq!(design_launch_env(pages, false), off);
         }
-        // Wayland: the card can't draw, so only Gentle Shell's tab shows it;
-        // pages in the browser are still the app's own to open.
-        let wayland = Some(std::ffi::OsStr::new("wayland-0"));
-        assert_eq!(
-            design_launch_env(AgentPages::InApp, Os::Linux, wayland),
-            None
-        );
-        assert_eq!(
-            design_launch_env(AgentPages::Browser, Os::Linux, wayland),
-            off
-        );
-        // X11 (an empty `WAYLAND_DISPLAY` names no compositor), and a
-        // variable that means nothing off Linux.
-        let empty = Some(std::ffi::OsStr::new(""));
-        assert_eq!(design_launch_env(AgentPages::InApp, Os::Linux, empty), off);
-        assert_eq!(design_launch_env(AgentPages::InApp, Os::Mac, wayland), off);
+        // A window on Wayland: the card can't draw, so only Gentle Shell's
+        // tab shows it; pages in the browser are still the app's own to open.
+        assert_eq!(design_launch_env(AgentPages::InApp, true), None);
+        assert_eq!(design_launch_env(AgentPages::Browser, true), off);
     }
 
     #[test]

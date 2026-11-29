@@ -63,7 +63,8 @@ gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"] 
 
 # The X11 window icon (GPUI's `WindowOptions::icon`), and the in-app browser
 # for the Gentle Design canvas: WebKitGTK as a child of the X11 window (GTK's
-# loop is pumped while it is open; Wayland has no child windows).
+# loop is pumped while it is open; Wayland has no child windows, so under a
+# Wayland session the window runs on XWayland, see `platform/display.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
 wry = { version = "0.57", default-features = false, features = ["os-webview", "x11"] }
 gtk = "0.18"

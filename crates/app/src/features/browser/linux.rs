@@ -1,9 +1,10 @@
 //! The in-app browser on Linux: WebKitGTK as a child of the app's X11 window.
 //! GPUI hands out an XCB handle and `wry` takes an Xlib one; both name the
 //! same X window. GTK must be initialized once and its loop pumped while a
-//! web view exists (one task shared by every view calls `pump`). Wayland has
-//! no child windows, so there the canvas stays in the browser Gentle Shell
-//! opened.
+//! web view exists (one task shared by every view calls `pump`). Under a
+//! Wayland session the window runs on XWayland (`platform::display`), and GTK
+//! is kept on X11 too; Wayland has no child windows, so a window left on
+//! Wayland keeps the canvas in the browser Gentle Shell opened.
 
 use std::ffi::c_ulong;
 
@@ -28,8 +29,10 @@ pub(super) fn pump() {
     }
 }
 
-/// GTK, initialized on first use (always from the main thread).
+/// GTK, initialized on first use (always from the main thread). Only on X11,
+/// the app window's display server, even under a Wayland session.
 static GTK: LazyLock<Result<(), super::NativeFailure>> = LazyLock::new(|| {
+    gtk::gdk::set_allowed_backends("x11");
     gtk::init().map_err(|error| {
         super::NativeFailure::with_error("The browser could not start GTK: {error}", error)
     })

@@ -1,7 +1,12 @@
 //! Pure rules for named workspaces: picking a name nobody else uses,
-//! multi-selecting tabs, and reordering workspaces.
+//! multi-selecting tabs, reordering workspaces, and what closing a
+//! workspace's last tab does.
 
 use std::collections::HashSet;
+
+use serde_json::Value;
+
+pub mod layout;
 
 /// `base`, or `base 2`, `base 3`… when taken.
 pub fn unique_name<'a>(taken: impl IntoIterator<Item = &'a str> + Clone, base: &str) -> String {
@@ -196,6 +201,56 @@ pub fn workspace_index_remap(order: &[usize]) -> Vec<usize> {
     remap
 }
 
+/// What closing a workspace's last tab does while other workspaces are
+/// open (with only one, it always stays). The user's choice in
+/// Configuration, saved in the app's `settings.json` ([`Self::SETTINGS_KEY`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LastTabClose {
+    /// Ask each time, with a way to remember the answer.
+    #[default]
+    Ask,
+    /// Close the workspace too and show the previous one.
+    CloseWorkspace,
+    /// Keep the empty workspace open.
+    KeepOpen,
+}
+
+impl LastTabClose {
+    /// Key of the app's `settings.json`.
+    pub const SETTINGS_KEY: &'static str = "lastTabClose";
+    pub const ALL: [Self; 3] = [Self::Ask, Self::CloseWorkspace, Self::KeepOpen];
+
+    /// What the settings file calls it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::CloseWorkspace => "close",
+            Self::KeepOpen => "keep",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::CloseWorkspace => "Close workspace",
+            Self::KeepOpen => "Keep it open",
+        }
+    }
+
+    /// The saved value; anything unreadable asks, so a typo never closes a
+    /// workspace on its own.
+    pub fn from_json(value: &Value) -> Self {
+        value
+            .as_str()
+            .and_then(|id| Self::ALL.into_iter().find(|choice| choice.id() == id))
+            .unwrap_or_default()
+    }
+
+    pub fn to_json(self) -> Value {
+        Value::from(self.id())
+    }
+}
+
 /// A sidebar's width (px at 100 % interface size) before anyone drags it.
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 260.;
 /// Narrower than this, a sidebar's header no longer fits.
@@ -296,6 +351,21 @@ impl SidebarSlide {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_tab_close_round_trips_and_unknown_values_ask() {
+        for choice in LastTabClose::ALL {
+            assert_eq!(LastTabClose::from_json(&choice.to_json()), choice);
+        }
+        for unknown in [
+            Value::from("Close"),
+            Value::from("always"),
+            Value::from(true),
+            Value::Null,
+        ] {
+            assert_eq!(LastTabClose::from_json(&unknown), LastTabClose::Ask);
+        }
+    }
 
     #[test]
     fn sidebar_slide_reverses_from_its_current_width_and_lands_exactly() {

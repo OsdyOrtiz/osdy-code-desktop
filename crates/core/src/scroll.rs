@@ -107,6 +107,9 @@ pub fn item_weight_confirmed(item: &Item, skill: Option<&str>) -> f32 {
                 .iter()
                 .enumerate()
                 .map(|(ix, block)| match block {
+                    // Text shows once the message ends; until then only
+                    // the working line does (the base weight).
+                    Block::Text(_) if *streaming => 0.,
                     // Paragraph gaps add about half a line each.
                     Block::Text(text) => text_lines(text) * 1.25,
                     // The one being streamed reads along, open under its

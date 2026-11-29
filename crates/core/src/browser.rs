@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// What one `gentle-browser` call asks the app's browser to do. `tab` names
-/// a page by the name it was opened with (or its number).
+/// a card by name or number, or a workspace browser tab by `tab-<pane id>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    /// Open `url` in a card named `name` (or show/navigate the one that has
-    /// that name). `show: false` keeps it out of sight but live.
+    /// Show/navigate the page with `name`, or open `url` in a card.
+    /// `show: false` lets the page run without bringing it into view.
     Open {
         #[serde(default)]
         name: Option<String>,
@@ -332,6 +332,20 @@ impl Profile {
         }
     }
 
+    /// The profile New profile… makes from `name`, or `None` when the name
+    /// is empty or reads back as another profile ([`Profile::parse`]: a
+    /// builtin such as `Shared`, or a `repo:`/`session:` key), which would
+    /// restore a saved page in the wrong store.
+    pub fn named(name: &str) -> Option<Profile> {
+        let name = name.trim();
+        match Profile::parse(name) {
+            Profile::Named(parsed) if !parsed.is_empty() && parsed == name => {
+                Some(Profile::Named(parsed))
+            }
+            _ => None,
+        }
+    }
+
     /// The text [`Profile::parse`] reads back.
     pub fn key(&self) -> String {
         match self {
@@ -492,6 +506,7 @@ gentle-browser: drive a page in the Osdy Code Desktop browser
   gentle-browser eval <tab> <js>          screenshot <tab>      pick <tab>
   gentle-browser --json '<op>'            any op as JSON
 
+Pages: use the identifier reported by tabs: a card name or number, or tab-<pane id>.
 Targets: a snapshot ref (e12), text/<text>, aria/[role/]<name>, xpath/<path>, or CSS.
 Profiles: agent (default for agents), shared, private, repo:<path>, session:<id>, or a name.
 Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
@@ -614,6 +629,30 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
 
 #[cfg(test)]
 mod tests {
+    /// New profile… never makes a profile whose name reads back as another
+    /// one (a builtin or a repository/session profile).
+    #[test]
+    fn a_named_profile_never_takes_a_builtin_name() {
+        use super::Profile;
+        assert_eq!(
+            Profile::named(" Work "),
+            Some(Profile::Named("Work".into()))
+        );
+        for taken in [
+            "Shared",
+            "shared",
+            "AGENT",
+            "script",
+            "Private",
+            "incognito",
+            "repo:/x",
+            "session:1",
+            "  ",
+        ] {
+            assert_eq!(Profile::named(taken), None, "{taken}");
+        }
+    }
+
     use super::*;
 
     fn args(line: &str) -> Vec<String> {

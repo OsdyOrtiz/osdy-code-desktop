@@ -1,5 +1,5 @@
 //! The sidebar's Branches tab, after Tern: a filter over the repository's
-//! branches, remotes, tags, stashes, linked worktrees and submodules, with
+//! branches, remotes, tags, stashes, worktrees and submodules, with
 //! HEAD's branch, upstream and ahead/behind counts pinned at the bottom.
 
 use std::collections::HashSet;
@@ -13,6 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -31,6 +32,12 @@ pub enum RefsEvent {
     Changed,
     /// Open an agent tab in this worktree's folder.
     OpenAgent(PathBuf),
+    CreateWorktree(PathBuf, Option<(String, bool)>),
+    RemoveWorktree(PathBuf, PathBuf),
+    FocusAgent {
+        target: (usize, PathBuf),
+        fallback: Option<PathBuf>,
+    },
     /// Show this repository's Git pane.
     OpenHistory(PathBuf),
 }
@@ -92,6 +99,7 @@ pub struct RefsView {
     root: PathBuf,
     /// `None` until the first read, `Some(None)` outside a git work tree.
     repo: Option<Option<Repo>>,
+    agent_tabs: Vec<(usize, Vec<PathBuf>)>,
     filter: Entity<InputState>,
     filter_language: gentle_core::i18n::Language,
     collapsed: HashSet<Section>,
@@ -121,6 +129,7 @@ impl RefsView {
         let mut this = Self {
             root,
             repo: None,
+            agent_tabs: Vec::new(),
             filter,
             filter_language: language(),
             collapsed: HashSet::new(),
@@ -159,6 +168,17 @@ impl RefsView {
         self.visible = visible;
         if shown {
             self.refresh(cx);
+        }
+    }
+
+    pub(super) fn set_agent_tabs(
+        &mut self,
+        tabs: Vec<(usize, Vec<PathBuf>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_tabs != tabs {
+            self.agent_tabs = tabs;
+            cx.notify();
         }
     }
 
@@ -249,7 +269,8 @@ impl RefsView {
             for (section, items) in sections {
                 // Stashes stays with its zero while nothing is filtered, so
                 // it doesn't vanish after the last pop or drop.
-                let keep_empty = section == Section::Stashes && query.is_empty();
+                let keep_empty =
+                    matches!(section, Section::Stashes | Section::Worktrees) && query.is_empty();
                 if items.is_empty() && !keep_empty {
                     continue;
                 }
@@ -301,16 +322,6 @@ impl RefsView {
         job: impl FnOnce(&Path) -> Result<(), Text> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.git_op_then_open(move |top| job(top).map(|()| None), cx);
-    }
-
-    /// [`Self::git_op`] for an operation that may yield a folder (a new
-    /// worktree) to open an agent tab in once it succeeds.
-    fn git_op_then_open(
-        &mut self,
-        job: impl FnOnce(&Path) -> Result<Option<PathBuf>, Text> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
         let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
             return;
         };
@@ -328,14 +339,7 @@ impl RefsView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                match result {
-                    Ok(open) => {
-                        if let Some(folder) = open {
-                            cx.emit(RefsEvent::OpenAgent(folder));
-                        }
-                    }
-                    Err(error) => this.error = Some(error),
-                }
+                this.error = result.err();
                 this.apply(repo, cx);
                 cx.notify();
             });
@@ -343,50 +347,84 @@ impl RefsView {
         .detach();
     }
 
-    /// A worktree for `branch`, then an agent tab in it; `new` creates the
-    /// branch from HEAD. Clears the filter that named a new branch.
-    fn new_worktree(
-        &mut self,
-        branch: String,
-        new: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if new {
-            self.filter
-                .update(cx, |state, cx| state.set_value("", window, cx));
+    fn new_worktree(&self, prefill: Option<(String, bool)>, cx: &mut Context<Self>) {
+        if let Some(repo) = self.snapshot() {
+            cx.emit(RefsEvent::CreateWorktree(repo.toplevel.clone(), prefill));
         }
-        self.git_op_then_open(
-            move |top| git::add_worktree(top, &branch, new).map(Some),
-            cx,
-        );
     }
 
-    fn confirm_remove_worktree(
-        &mut self,
-        path: PathBuf,
-        title: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let this = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, path) = (this.clone(), path.clone());
-            alert
-                .title(t("Remove the “{title}” worktree?").replace("{title}", &title))
-                .description(t("Its folder {path} is deleted; the branch stays. git refuses while it has uncommitted changes.").replace("{path}", &path.display().to_string()))
-                .ok_text(t("Remove"))
-                .cancel_text(t("Cancel"))
-                .ok_variant(ButtonVariant::Danger)
-                .show_cancel(true)
-                .on_ok(move |_, _, cx| {
-                    let path = path.clone();
-                    let _ = this.update(cx, |this, cx| {
-                        this.git_op(move |top| git::remove_worktree(top, &path), cx)
+    fn confirm_prune_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let preview_root = toplevel.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { git::preview_prune_worktrees(&preview_root) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                cx.notify();
+                if !this.snapshot().is_some_and(|repo| repo.toplevel == toplevel) {
+                    return;
+                }
+                let entries = match result {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        this.error = Some(error);
+                        return;
+                    }
+                };
+                if entries.is_empty() {
+                    window.open_alert_dialog(cx, |alert, _, _| {
+                        alert.title(t("No worktrees to prune")).ok_text(t("Close"))
                     });
-                    true
-                })
-        });
+                    return;
+                }
+                let this = cx.entity().downgrade();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let (this, toplevel, entries) =
+                        (this.clone(), toplevel.clone(), entries.clone());
+                    alert
+                        .title(t("Prune worktrees?"))
+                        .description(t("Git will remove the following worktree entries:"))
+                        .child(
+                            v_flex()
+                                .id("worktree-prune-preview")
+                                .max_h(rems(12.))
+                                .overflow_y_scroll()
+                                .children(entries.iter().cloned().map(|entry| div().child(entry))),
+                        )
+                        .ok_text(t("Prune"))
+                        .cancel_text(t("Cancel"))
+                        .ok_variant(ButtonVariant::Danger)
+                        .show_cancel(true)
+                        .on_ok(move |_, _, cx| {
+                            let (toplevel, entries) = (toplevel.clone(), entries.clone());
+                            let _ = this.update(cx, |this, cx| {
+                                this.git_op(
+                                    move |top| {
+                                        if top != toplevel {
+                                            return Err("The prune list changed. Open Prune again to review it.".into());
+                                        }
+                                        git::prune_worktrees(top, &entries)
+                                    },
+                                    cx,
+                                );
+                            });
+                            true
+                        })
+                });
+            });
+        })
+        .detach();
     }
 
     fn checkout(&mut self, branch: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -502,6 +540,19 @@ impl RefsView {
                     .text_color(ui::faint())
                     .child(count.to_string()),
             )
+            .when(section == Section::Worktrees, |row| {
+                row.child(
+                    Button::new("new-worktree")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Plus))
+                        .tooltip(t("New worktree…"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.new_worktree(None, cx);
+                        })),
+                )
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.collapsed.remove(&section) {
                     this.collapsed.insert(section);
@@ -645,9 +696,33 @@ impl RefsView {
         .into_any_element()
     }
 
-    /// A linked worktree: a click opens an agent tab in it; its menu also
-    /// removes it, or prunes it once its folder is gone.
+    /// A click reuses an agent tab where possible. Only linked worktrees
+    /// offer removal or a prune preview.
     fn render_worktree(&self, w: &Worktree, cx: &mut Context<Self>) -> AnyElement {
+        use gentle_core::git::refs::worktree_index;
+
+        let trees = &self.snapshot().unwrap().refs.worktrees;
+        let roots = || {
+            trees
+                .iter()
+                .map(|tree| tree.canonical_path.as_deref().unwrap_or(&tree.path))
+        };
+        let mut agents = self.agent_tabs.iter().filter_map(|(id, paths)| {
+            paths
+                .iter()
+                .find(|cwd| {
+                    worktree_index(cwd, roots()).is_some_and(|index| trees[index].path == w.path)
+                })
+                .map(|cwd| (*id, cwd.clone()))
+        });
+        let target = agents.next();
+        let count = usize::from(target.is_some()) + agents.count();
+        let agents = t(if count == 1 {
+            "{count} agent tab"
+        } else {
+            "{count} agent tabs"
+        })
+        .replace("{count}", &count.to_string());
         let title = match (&w.branch, &w.head) {
             (Some(branch), _) => branch.clone(),
             (None, Some(head)) => {
@@ -663,7 +738,21 @@ impl RefsView {
             None
         };
         let (prefix, leaf) = ui::split_path(&w.path);
-        let (path, prunable, locked) = (w.path.clone(), w.prunable, w.locked);
+        let (path, main, prunable, locked) = (w.path.clone(), w.main, w.prunable, w.locked);
+        let mut tip = format!("{title} · {} · {agents}", w.path.display());
+        if let Some(state) = &w.status {
+            let changes = t(if state.changed == 1 {
+                "{count} file changed"
+            } else {
+                "{count} files changed"
+            })
+            .replace("{count}", &state.changed.to_string());
+            tip.push_str(&format!(" · {changes}"));
+            if let Some((ahead, behind)) = state.upstream {
+                tip.push_str(&format!(" · ↑{ahead} ↓{behind}"));
+            }
+        }
+        let tip: SharedString = tip.into();
         let weak = cx.entity().downgrade();
         row(
             SharedString::from(format!("refs-worktree-{}", w.path.display())),
@@ -674,27 +763,57 @@ impl RefsView {
             Some(
                 h_flex()
                     .min_w_0()
+                    .max_w(relative(0.76))
                     .gap_1()
                     .child(detail(format!("{prefix}{leaf}")))
+                    .when(main, |d| {
+                        d.child(ui::chip(t("main"), ui::muted()).flex_none())
+                    })
+                    .when(w.current, |d| {
+                        d.child(ui::chip(t("current"), ui::accent()).flex_none())
+                    })
                     .children(flag)
+                    .children(w.status.as_ref().map(|state| {
+                        ui::chip(format!("±{}", state.changed), ui::muted()).flex_none()
+                    }))
+                    .children(
+                        w.status
+                            .as_ref()
+                            .and_then(|state| state.upstream)
+                            .map(|(ahead, behind)| ahead_behind(ahead, behind)),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .child(Icon::new(IconName::Bot).xsmall().text_color(ui::muted()))
+                            .child(detail(count.to_string())),
+                    )
                     .into_any_element(),
             ),
         )
-        .when(!prunable, |d| {
-            let path = path.clone();
-            d.cursor_pointer().on_click(
-                cx.listener(move |_, _, _, cx| cx.emit(RefsEvent::OpenAgent(path.clone()))),
-            )
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .when(main || !prunable, |d| {
+            let (path, target) = (path.clone(), target.clone());
+            d.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(match target.clone() {
+                    Some(target) => RefsEvent::FocusAgent {
+                        target,
+                        fallback: Some(path.clone()),
+                    },
+                    None => RefsEvent::OpenAgent(path.clone()),
+                });
+            }))
         })
         .context_menu(move |menu, _, _| {
-            if prunable {
+            if prunable && !main {
                 let weak = weak.clone();
                 return menu.item(
                     PopupMenuItem::new(t("Prune"))
                         .icon(Icon::new(IconName::Trash))
-                        .on_click(move |_, _, cx| {
-                            let _ =
-                                weak.update(cx, |this, cx| this.git_op(git::prune_worktrees, cx));
+                        .on_click(move |_, window, cx| {
+                            let _ = weak
+                                .update(cx, |this, cx| this.confirm_prune_worktrees(window, cx));
                         }),
                 );
             }
@@ -704,22 +823,45 @@ impl RefsView {
                     let _ = weak.update(cx, |_, cx| cx.emit(RefsEvent::OpenAgent(path.clone())));
                 }
             };
+            let menu = if let Some(target) = target.clone() {
+                let weak = weak.clone();
+                menu.item(
+                    PopupMenuItem::new(t("Go to tab"))
+                        .icon(Icon::new(IconName::Bot))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |_, cx| {
+                                cx.emit(RefsEvent::FocusAgent {
+                                    target: target.clone(),
+                                    fallback: None,
+                                })
+                            });
+                        }),
+                )
+            } else {
+                menu
+            };
+            let menu = menu.item(
+                PopupMenuItem::new(t("Open another agent"))
+                    .icon(Icon::new(IconName::Plus))
+                    .on_click(open),
+            );
+            if main {
+                return menu;
+            }
             let remove = {
-                let (weak, path, title) = (weak.clone(), path.clone(), title.clone());
-                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    let (path, title) = (path.clone(), title.clone());
+                let (weak, path) = (weak.clone(), path.clone());
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.confirm_remove_worktree(path, title, window, cx)
+                        if let Some(repo) = this.snapshot() {
+                            cx.emit(RefsEvent::RemoveWorktree(
+                                repo.toplevel.clone(),
+                                path.clone(),
+                            ));
+                        }
                     });
                 }
             };
-            menu.item(
-                PopupMenuItem::new(t("Open in agent tab"))
-                    .icon(Icon::new(IconName::Bot))
-                    .on_click(open),
-            )
-            .separator()
-            .item(
+            menu.separator().item(
                 PopupMenuItem::new(t("Remove worktree…"))
                     .icon(Icon::new(IconName::Trash))
                     .disabled(locked)
@@ -739,11 +881,13 @@ impl RefsView {
             ui::accent(),
             t("New worktree on branch “{name}”").replace("{name}", &name),
             ui::fg(),
-            Some(detail(t("from HEAD").into())),
+            None,
         )
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.new_worktree(branch.clone(), true, window, cx)
+            this.filter
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            this.new_worktree(Some((branch.clone(), true)), cx)
         }))
         .into_any_element()
     }
@@ -803,12 +947,9 @@ impl RefsView {
         let menu_name = branch.name.clone();
         let current = branch.current;
         // git keeps a branch in one worktree at a time.
-        let elsewhere = self.snapshot().is_some_and(|repo| {
-            repo.refs
-                .worktrees
-                .iter()
-                .any(|w| w.branch.as_deref() == Some(branch.name.as_str()))
-        });
+        let occupied = self
+            .snapshot()
+            .is_some_and(|repo| repo.refs.branch_has_worktree(&branch.name));
         let weak = cx.entity().downgrade();
         row(
             SharedString::from(format!("refs-branch-{}", branch.name)),
@@ -835,9 +976,10 @@ impl RefsView {
             };
             let worktree = {
                 let (weak, name) = (weak.clone(), menu_name.clone());
-                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    let name = name.clone();
-                    let _ = weak.update(cx, |this, cx| this.new_worktree(name, false, window, cx));
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.new_worktree(Some((name.clone(), false)), cx)
+                    });
                 }
             };
             menu.item(
@@ -847,9 +989,9 @@ impl RefsView {
                     .on_click(checkout),
             )
             .item(
-                PopupMenuItem::new(t("New worktree"))
+                PopupMenuItem::new(t("New worktree…"))
                     .icon(Icon::new(IconName::FolderPlus))
-                    .disabled(current || elsewhere)
+                    .disabled(current || occupied)
                     .on_click(worktree),
             )
         })
@@ -901,14 +1043,16 @@ impl RefsView {
                         )
                         .child(ahead_behind(head.ahead, head.behind))
                         .child(
-                            Button::new("refs-history")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::GitGraph))
-                                .tooltip(t("Open in the Git pane"))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(RefsEvent::OpenHistory(toplevel.clone()))
-                                })),
+                            div().debug_selector(|| "refs-history".into()).child(
+                                Button::new("refs-history")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::GitGraph))
+                                    .tooltip(t("Open in the Git pane"))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(RefsEvent::OpenHistory(toplevel.clone()))
+                                    })),
+                            ),
                         ),
                 )
                 .child(

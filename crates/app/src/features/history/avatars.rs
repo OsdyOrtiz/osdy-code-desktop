@@ -47,6 +47,16 @@ pub(super) struct Avatars {
 
 impl Global for Avatars {}
 
+#[cfg(test)]
+impl Avatars {
+    pub(super) fn offline() -> Self {
+        Self {
+            offline: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// The picture of `email`, once it is on disk. Called for every row drawn:
 /// an address that is already normalized (the usual case) is looked up
 /// without allocating, and the path is shared, not copied.

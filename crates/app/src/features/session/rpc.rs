@@ -21,7 +21,7 @@ use super::state::desktop::review::Applied as ReviewApplied;
 use super::state::desktop::subscription::Applied as SubscriptionApplied;
 use super::state::desktop::supervision::Applied as SupervisionApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
-use super::state::{BackendStatus, ModelInfo};
+use super::state::{BackendStatus, ModelInfo, Preload};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
@@ -398,7 +398,9 @@ impl SessionView {
     /// to race.
     pub(crate) fn config_support(&self) -> ConfigSupport {
         match self.backend.status {
-            BackendStatus::Failed(_) | BackendStatus::Exited(_) => ConfigSupport::Legacy,
+            BackendStatus::Failed(_) | BackendStatus::FolderMissing | BackendStatus::Exited(_) => {
+                ConfigSupport::Legacy
+            }
             BackendStatus::Starting | BackendStatus::Ready(_) => self.desktop.config_support(),
         }
     }
@@ -842,6 +844,8 @@ impl SessionView {
         self.set_model_default(None, cx);
         self.request(json!({"type": "get_state"}), cx, |this, result, _| {
             if let Some(state) = this.report(result) {
+                let first_record = this.process().and_then(|p| p.first_record());
+                this.backend.startup.state_answered(first_record);
                 this.models.current = ModelInfo::parse(&state["model"]);
                 this.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
                 this.session_name = state["sessionName"].as_str().map(str::to_string);
@@ -853,14 +857,38 @@ impl SessionView {
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
         self.request(json!({"type": "get_messages"}), cx, |this, result, _| {
-            if let Some(data) = this.report(result)
-                && let Some(messages) = data["messages"].as_array()
-            {
-                this.apply_messages(messages);
+            // The backend's answer is the conversation: a read of the session
+            // file still on its way stays out.
+            let shown = std::mem::replace(&mut this.backend.preload, Preload::Off);
+            if let Some(data) = this.report(result) {
+                if let Some(messages) = data["messages"].as_array() {
+                    this.conversation_answered(shown, messages);
+                }
+                this.backend.startup.messages_answered();
             }
         });
         self.refresh_stats(cx);
         self.refresh_model_default(cx);
+    }
+
+    /// The backend answered `get_messages` with `messages`, while `shown`
+    /// held the session file's conversation, if it did. The same one stays
+    /// as it is (reloading it would clear the list and its Markdown for a
+    /// frame). Another one, or none, replaces it, and the prompt history and
+    /// task list go back to what they were before the file seeded them.
+    pub(super) fn conversation_answered(&mut self, shown: Preload, messages: &[Value]) {
+        match shown {
+            Preload::Shown(file) if file.messages == messages => {}
+            Preload::Shown(file) => {
+                self.prompt_history = file.history;
+                self.todo.apply(file.todo);
+                if messages.is_empty() {
+                    self.transcript.load_messages(&[]);
+                }
+                self.apply_messages(messages);
+            }
+            Preload::Off | Preload::Reading => self.apply_messages(messages),
+        }
     }
 
     /// Replace the transcript with Pi's `messages` (none: leave it). The

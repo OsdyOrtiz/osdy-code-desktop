@@ -11,8 +11,6 @@ pub enum SettingsEvent {
     TabLayoutChanged(TabLayout),
     /// Toggle the left navigator's narrow icon rail.
     SidebarCompactChanged(bool),
-    /// Show or hide the left navigator (vertical tabs only).
-    TabsSidebarHidden(bool),
     /// Show or hide the right Files sidebar.
     FilesSidebarShown(bool),
     /// Open the application's full profile-routing editor.

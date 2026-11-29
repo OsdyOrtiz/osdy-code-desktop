@@ -30,7 +30,8 @@ const SCENES_LICENSE: &str =
 const DEPENDENCIES: &str = "https://github.com/OsdyOrtiz/osdy-code-desktop/blob/main/Cargo.lock";
 /// The author of the Osdy Code version and their site.
 const AUTHOR: &str = "Osdy Ortiz";
-const AUTHOR_ROLE: &str = "Full-Stack Developer · AI Software Engineer";
+const AUTHOR_ROLE: &str =
+    "Head of Development and Innovation · Full-Stack Developer · AI Software Engineer";
 const AUTHOR_MOTTO: &str = "Conocimiento de Senior, Corazón de Junior";
 const WEBSITE: &str = "https://landing-osdy.vercel.app/";
 
@@ -79,7 +80,7 @@ fn author_card() -> Div {
     v_flex()
         .pt_2()
         .gap_1()
-        .child(div().text_sm().text_color(ui::fg()).child(AUTHOR_ROLE))
+        .child(div().text_sm().text_color(ui::fg()).child(t(AUTHOR_ROLE)))
         .child(
             h_flex()
                 .gap_2()

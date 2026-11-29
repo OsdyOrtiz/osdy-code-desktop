@@ -403,6 +403,678 @@ impl gpui_kit::Render for Selectable {
     }
 }
 
+#[gpui::test]
+fn unchanged_answer_reuses_segment_plan_on_redraw(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("before\n\n```rust\nx\n```".into())],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        cx.notify();
+    });
+    assert!(drawn(cx, "code-language"));
+    let before = super::view::SEGMENT_PLANS.with(|count| count.get());
+    for _ in 0..3 {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(drawn(cx, "code-language"));
+    }
+    assert_eq!(super::view::SEGMENT_PLANS.with(|count| count.get()), before);
+
+    let mut previous = before;
+    for text in [
+        "after!\n\n```rust\ny\n```",
+        "after!\n\n```rust\ny\n```\n\n[ref]: /url",
+        "before\n\n```rust\nx\n```",
+    ] {
+        view.update(cx, |view, cx| {
+            let Item::Assistant { blocks, .. } = &mut view.transcript.items[0] else {
+                unreachable!()
+            };
+            blocks[0] = Block::Text(text.into());
+            view.sync_view(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let after = super::view::SEGMENT_PLANS.with(|count| count.get());
+        assert!(
+            after > previous,
+            "changed source must be replanned: {text:?}"
+        );
+        previous = after;
+        assert_eq!(drawn(cx, "code-language"), !text.contains("[ref]:"));
+    }
+}
+
+#[gpui::test]
+fn segment_cache_evicts_dirty_suffix_and_clears_on_reset(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let first = "first\n\n```rust\na\n```";
+    let last = "last\n\n```rust\nb\n```";
+    view.update_in(cx, |view, window, cx| {
+        let events = vec![
+            json!({"type": "message_start", "message": {"role": "assistant", "content": [{"type": "text", "text": first}]}}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": first}]}}),
+            json!({"type": "tool_execution_start", "toolCallId": "tool", "toolName": "bash", "args": {}}),
+            json!({"type": "message_start", "message": {"role": "assistant", "content": [{"type": "text", "text": last}]}}),
+            json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": last}]}}),
+        ];
+        view.handle_batch(events.into_iter().map(Incoming::Event).collect(), window, cx);
+    });
+    cx.run_until_parked();
+    let prefix = view.read_with(cx, |view, _| {
+        let plans = view.segment_plans.borrow();
+        assert!(
+            plans.contains_key(&(2, 0)),
+            "suffix must be rendered and cached"
+        );
+        plans.get(&(0, 0)).expect("prefix must be cached").clone()
+    });
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![Incoming::Event(json!({
+                "type": "tool_execution_update", "toolCallId": "tool",
+                "partialResult": {"content": [{"type": "text", "text": "output"}]}
+            }))],
+            window,
+            cx,
+        );
+        let plans = view.segment_plans.borrow();
+        assert_eq!(plans.get(&(0, 0)), Some(&prefix), "clean prefix survives");
+        assert!(!plans.contains_key(&(2, 0)), "dirty suffix is evicted");
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(view.segment_plans.borrow().contains_key(&(2, 0)));
+    });
+
+    view.update(cx, |view, cx| {
+        view.transcript.load_messages(&[json!({
+            "role": "assistant", "content": [{"type": "text", "text": first}]
+        })]);
+        view.sync_view(cx);
+        assert!(
+            view.segment_plans.borrow().is_empty(),
+            "reset clears every entry"
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        let plans = view.segment_plans.borrow();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans.get(&(0, 0)), Some(&prefix));
+        assert!(!plans.contains_key(&(2, 0)));
+    });
+}
+
+#[gpui::test]
+fn assistant_code_header_shows_language_and_copy_icon(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        let session = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.transcript
+                .items
+                .push(gentle_core::transcript::Item::Assistant {
+                    blocks: vec![gentle_core::transcript::Block::Text(
+                        "```markdown\nhello\n```".into(),
+                    )],
+                    streaming: false,
+                    error: None,
+                });
+            view.sync_view(cx);
+            view
+        });
+        Selectable(session)
+    });
+    cx.run_until_parked();
+    root.read_with(cx, |root, cx| {
+        let state = root.0.read(cx).list.state();
+        let viewport = state.viewport_bounds();
+        let row = state.bounds_for_item(1);
+        assert!(
+            row.is_some(),
+            "assistant row not laid out: viewport={viewport:?}, scroll={:?}",
+            state.logical_scroll_top()
+        );
+        let row = row.unwrap();
+        assert!(
+            row.bottom() > viewport.top() && row.top() < viewport.bottom(),
+            "assistant row not visible: row={row:?}, viewport={viewport:?}, scroll={:?}",
+            state.logical_scroll_top()
+        );
+    });
+    assert!(drawn(cx, "code-language"));
+    assert!(drawn(cx, "copy-code"));
+
+    for (text, has_card) in [
+        ("intro\n\n```rust\nα", true),
+        ("intro\n\n```rust\nα\n```\n\n[link][ref]", true),
+        (
+            "intro\n\n```rust\nα\n```\n\n[link][ref]\n\n[ref]: /url",
+            false,
+        ),
+        ("replacement\n\n```text\nx\n```", true),
+        ("plain replacement", false),
+    ] {
+        root.update(cx, |root, cx| {
+            root.0.update(cx, |view, cx| {
+                let gentle_core::transcript::Item::Assistant { blocks, .. } =
+                    view.transcript.items.last_mut().unwrap()
+                else {
+                    panic!("expected assistant")
+                };
+                blocks[0] = gentle_core::transcript::Block::Text(text.into());
+                // An answer still streaming shows nothing yet; the text
+                // replaced here is a finished one.
+                view.sync_view(cx);
+                cx.notify();
+            });
+        });
+        assert_eq!(drawn(cx, "code-language"), has_card, "{text:?}");
+    }
+}
+
+#[gpui::test]
+fn long_answer_code_card_can_expand_and_collapse(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(format!(
+                "```text\n{}\n```",
+                (1..=13)
+                    .map(|n| format!("line {n}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        cx.notify();
+    });
+    assert!(drawn(cx, "copy-code"));
+    assert!(drawn(cx, "answer-code-expand-0-0-0"));
+    assert!(drawn(cx, "answer-code-label-Show more"));
+    assert!(drawn(cx, "answer-code-count-0-0-0-12-of-13-lines"));
+    click(cx, "answer-code-expand-0-0-0");
+    assert!(drawn(cx, "answer-code-collapse-0-0-0"));
+    assert!(drawn(cx, "answer-code-label-Show less"));
+    assert!(drawn(cx, "answer-code-count-0-0-0-13-lines"));
+    click(cx, "answer-code-collapse-0-0-0");
+    assert!(drawn(cx, "answer-code-expand-0-0-0"));
+
+    crate::shared::i18n::with_test_language(gentle_core::i18n::Language::Spanish, || {
+        view.update(cx, |_, cx| cx.notify());
+        assert!(drawn(cx, "answer-code-label-Mostrar más"));
+        assert!(drawn(cx, "answer-code-count-0-0-0-12-de-13-líneas"));
+        click(cx, "answer-code-expand-0-0-0");
+        assert!(drawn(cx, "answer-code-label-Mostrar menos"));
+        assert!(drawn(cx, "answer-code-count-0-0-0-13-líneas"));
+    });
+}
+
+#[gpui::test]
+fn folded_code_card_copies_full_code_and_selects_only_visible_lines(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::{AppContext as _, MouseButton, base::TextSelection, point, px};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let lines = [
+        "  alpha",
+        "",
+        "```",
+        "  delta  ",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+    ];
+    let source = format!("````text\n{}\n````", lines.join("\n"));
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let session = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text(source)],
+                streaming: false,
+                error: None,
+            });
+            view.sync_view(cx);
+            view
+        });
+        let selectable = cx.new(|_| Selectable(session));
+        gpui_kit::base::Root::new(selectable, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(drawn(cx, "answer-code-expand-0-0-0"));
+    click(cx, "copy-code");
+    let copied = cx
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap();
+    // The existing code header copies the parser's full code; the parser
+    // excludes the newline immediately before the closing fence.
+    assert_eq!(copied, lines.join("\n"));
+    let bounds = cx.debug_bounds("answer-code-body-0-0-0").unwrap();
+    let end = point(bounds.left() + px(120.), bounds.bottom() - px(15.));
+    let selected = (10..160)
+        .find_map(|x| {
+            let start = point(bounds.left() + px(x as f32), bounds.top() + px(22.));
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+            let selected = cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                TextSelection::selected_text(window, cx)
+            });
+            selected.contains("twelve").then_some(selected)
+        })
+        .expect("gesture must select through the last visible line");
+    assert!(!selected.contains("thirteen"), "{selected:?}");
+    click(cx, "answer-code-expand-0-0-0");
+    click(cx, "copy-code");
+    let copied = cx
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap();
+    assert_eq!(copied, lines.join("\n"));
+    let bounds = cx.debug_bounds("answer-code-body-0-0-0").unwrap();
+    let end = point(bounds.left() + px(120.), bounds.bottom() - px(15.));
+    let selected = (10..160)
+        .find_map(|x| {
+            let start = point(bounds.left() + px(x as f32), bounds.top() + px(22.));
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+            let selected = cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                TextSelection::selected_text(window, cx)
+            });
+            selected.contains("thirteen").then_some(selected)
+        })
+        .expect("expanded gesture must select the final line");
+    assert!(selected.contains("twelve"), "{selected:?}");
+}
+
+#[gpui::test]
+fn code_cards_fold_independently_and_remeasure_row(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    let (view, cx) = tab(cx);
+    let code = format!(
+        "```text\n{}\n```",
+        (1..=16)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    view.update(cx, |view, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(code.clone()), Block::Text(code)],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        cx.notify();
+    });
+    assert!(drawn(cx, "answer-code-expand-0-0-0"));
+    let before = view.read_with(cx, |view, _| {
+        view.list.state().bounds_for_item(1).unwrap().size.height
+    });
+    click(cx, "answer-code-expand-0-0-0");
+    let after = view.read_with(cx, |view, _| {
+        view.list.state().bounds_for_item(1).unwrap().size.height
+    });
+    assert!(after > before, "row height: {before:?} -> {after:?}");
+    assert!(drawn(cx, "answer-code-collapse-0-0-0"));
+    assert!(drawn(cx, "answer-code-expand-0-1-0"));
+    assert!(!drawn(cx, "answer-code-collapse-0-1-0"));
+    assert!(drawn(cx, "answer-code-count-0-0-0-16-lines"));
+    assert!(drawn(cx, "answer-code-count-0-1-0-12-of-16-lines"));
+    click(cx, "answer-code-collapse-0-0-0");
+    let collapsed = view.read_with(cx, |view, _| {
+        view.list.state().bounds_for_item(1).unwrap().size.height
+    });
+    assert!(collapsed < after, "row height: {after:?} -> {collapsed:?}");
+}
+
+#[gpui::test]
+fn tilde_code_card_with_backtick_in_language_keeps_code_selectable(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::{AppContext as _, MouseButton, base::TextSelection, point, px};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let source = format!(
+        "~~~text`literal\n{}\n~~~",
+        (1..=13)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let session = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text(source)],
+                streaming: false,
+                error: None,
+            });
+            view.sync_view(cx);
+            view
+        });
+        let selectable = cx.new(|_| Selectable(session));
+        gpui_kit::base::Root::new(selectable, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(drawn(cx, "answer-code-expand-0-0-0"));
+    let bounds = cx.debug_bounds("answer-code-body-0-0-0").unwrap();
+    let end = point(bounds.left() + px(120.), bounds.bottom() - px(15.));
+    let selected = (10..160)
+        .find_map(|x| {
+            let start = point(bounds.left() + px(x as f32), bounds.top() + px(22.));
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+            let selected = cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                TextSelection::selected_text(window, cx)
+            });
+            selected.contains("line 12").then_some(selected)
+        })
+        .expect("folded code must render through line 12");
+    assert!(!selected.contains("line 13"));
+    assert!(!selected.contains("text`literal"), "{selected:?}");
+}
+
+#[gpui::test]
+fn code_card_tilde_language_preview_is_literal_and_copies_full_code(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::base::TextSelection;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let code = (1..=13)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = format!("```~literal\n{code}\n```");
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let session = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text(source)],
+                streaming: false,
+                error: None,
+            });
+            view.sync_view(cx);
+            view
+        });
+        let selectable = cx.new(|_| Selectable(session));
+        gpui_kit::base::Root::new(selectable, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(drawn(cx, "answer-code-expand-0-0-0"));
+    click(cx, "copy-code");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap(),
+        code
+    );
+    let bounds = cx.debug_bounds("answer-code-body-0-0-0").unwrap();
+    let end = point(bounds.left() + px(120.), bounds.bottom() - px(15.));
+    let selected = (10..160)
+        .find_map(|x| {
+            let start = point(bounds.left() + px(x as f32), bounds.top() + px(22.));
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+            let selected = cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                TextSelection::selected_text(window, cx)
+            });
+            selected.contains("line 12").then_some(selected)
+        })
+        .expect("folded code must render through line 12");
+    assert!(!selected.contains("line 13"), "{selected:?}");
+    assert!(!selected.contains('~'), "{selected:?}");
+}
+
+#[gpui::test]
+fn code_card_folding_follows_line_count_changes(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::base::TextSelection;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut session = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view
+        });
+        session = Some(view.clone());
+        let selectable = cx.new(|_| Selectable(view));
+        gpui_kit::base::Root::new(selectable, window, cx)
+    });
+    let view = session.unwrap();
+    let lines = (1..=12)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    view.update(cx, |view, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(format!("```text\n{lines}"))],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        cx.notify();
+    });
+    assert!(drawn(cx, "copy-code"));
+    assert!(!drawn(cx, "answer-code-expand-0-0-0"));
+    assert!(!drawn(cx, "answer-code-count-0-0-0-12-lines"));
+    view.update(cx, |view, cx| {
+        let Item::Assistant { blocks, .. } = view.transcript.items.last_mut().unwrap() else {
+            unreachable!()
+        };
+        blocks[0] = Block::Text(format!("```text\n{lines}\nline 13"));
+        view.sync_view(cx);
+        cx.notify();
+    });
+    assert!(drawn(cx, "answer-code-expand-0-0-0"));
+    click(cx, "answer-code-expand-0-0-0");
+    view.update(cx, |view, cx| {
+        let Item::Assistant { blocks, .. } = view.transcript.items.last_mut().unwrap() else {
+            unreachable!()
+        };
+        blocks[0] = Block::Text(format!("```text\n{lines}\nline 13\nline 14"));
+        view.sync_view(cx);
+        cx.notify();
+    });
+    assert!(drawn(cx, "answer-code-collapse-0-0-0"));
+    assert!(drawn(cx, "answer-code-count-0-0-0-14-lines"));
+    let bounds = cx.debug_bounds("answer-code-body-0-0-0").unwrap();
+    let end = point(bounds.left() + px(120.), bounds.bottom() - px(15.));
+    let selected = (10..160).find_map(|x| {
+        let start = point(bounds.left() + px(x as f32), bounds.top() + px(22.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        let selected = cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            TextSelection::selected_text(window, cx)
+        });
+        selected.contains("line 14").then_some(selected)
+    });
+    assert!(selected.is_some(), "line 14 must be visible and selectable");
+}
+
+#[gpui::test]
+fn code_card_counts_a_final_blank_thirteenth_source_line(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, cx) = tab(cx);
+    let lines = (1..=12)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    view.update(cx, |view, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(format!("```text\n{lines}\n\n```"))],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        cx.notify();
+    });
+    assert!(drawn(cx, "answer-code-expand-0-0-0"));
+    assert!(drawn(cx, "answer-code-count-0-0-0-12-of-13-lines"));
+    click(cx, "answer-code-expand-0-0-0");
+    assert!(drawn(cx, "answer-code-collapse-0-0-0"));
+    assert!(drawn(cx, "answer-code-count-0-0-0-13-lines"));
+}
+
+#[gpui::test]
+fn code_card_counts_crlf_and_trailing_blank_lines(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, cx) = tab(cx);
+    let lines = (1..=12)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    view.update(cx, |view, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(format!("```text\r\n{lines}\r\n\r\n```"))],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        cx.notify();
+    });
+    assert!(drawn(cx, "answer-code-count-0-0-0-12-of-13-lines"));
+    click(cx, "answer-code-expand-0-0-0");
+    assert!(drawn(cx, "answer-code-count-0-0-0-13-lines"));
+}
+
+#[gpui::test]
+fn short_code_card_never_offers_folding_for_wrapped_or_blank_lines(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, cx) = tab(cx);
+    for code in [
+        "x".repeat(4000),
+        ["x", "", "x", "", "x", "", "x", "", "x", "", "x", ""].join("\n"),
+    ] {
+        view.update(cx, |view, cx| {
+            view.transcript.items.clear();
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text(format!("```text\n{code}\n```"))],
+                streaming: false,
+                error: None,
+            });
+            view.sync_view(cx);
+            cx.notify();
+        });
+        assert!(drawn(cx, "copy-code"));
+        assert!(!drawn(cx, "answer-code-expand-0-0-0"));
+        assert!(!drawn(cx, "answer-code-collapse-0-0-0"));
+        assert!(!drawn(cx, "answer-code-count-0-0-0-12-lines"));
+        assert!(!drawn(cx, "answer-code-count-0-0-0-12-of-13-lines"));
+    }
+}
+
+#[gpui::test]
+fn assistant_answer_shows_whole_once_the_message_ends(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    for (events, text, streaming, has_card) in [
+        (
+            vec![
+                json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+                json!({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}}),
+                json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "intro\n\n```rust\nα"}}),
+            ],
+            "intro\n\n```rust\nα",
+            true,
+            false,
+        ),
+        (
+            vec![
+                json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "\n```\n\n[link][ref]"}}),
+            ],
+            "intro\n\n```rust\nα\n```\n\n[link][ref]",
+            true,
+            false,
+        ),
+        (
+            vec![
+                json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "\n\n[ref]: /url"}}),
+            ],
+            "intro\n\n```rust\nα\n```\n\n[link][ref]\n\n[ref]: /url",
+            true,
+            false,
+        ),
+        (
+            vec![
+                json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "final\n\n```text\nx\n```"}]}}),
+            ],
+            "final\n\n```text\nx\n```",
+            false,
+            true,
+        ),
+    ] {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch(
+                events.into_iter().map(Incoming::Event).collect(),
+                window,
+                cx,
+            );
+        });
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.transcript.items.last(),
+                Some(Item::Assistant { blocks, streaming: live, .. })
+                if *live == streaming && matches!(blocks.as_slice(), [Block::Text(actual)] if actual == text)
+            ));
+        });
+        assert_eq!(drawn(cx, "code-language"), has_card, "{text:?}");
+    }
+}
+
 /// A message you sent can be selected with the mouse, like an answer, and
 /// what is selected is its text.
 #[gpui::test]
@@ -3759,6 +4431,217 @@ fn opening_a_saved_session_loads_its_conversation(cx: &mut TestAppContext) {
     backend.stop(&view, cx);
 }
 
+/// The window's startup checks wait for a tab's backend to settle: not
+/// while it is only spawned, but once it answers; one that exited or failed
+/// to start counts too. Only a started, unsettled backend holds them.
+#[cfg(unix)]
+#[gpui::test]
+fn a_backend_settles_once_it_answers_or_ends(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let settled = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.backend_settled());
+    let booting = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.backend_booting());
+    assert!(!settled(cx), "not started");
+    // A tab not shown yet (its backend never started) holds nothing.
+    view.update(cx, |view, _| view.backend.started = false);
+    assert!(!booting(cx), "never started");
+    view.update(cx, |view, _| view.backend.started = true);
+    assert!(booting(cx), "starting");
+    let backend = Backend::start(&view, cx);
+    assert!(!settled(cx), "spawned, not answered");
+    assert!(booting(cx), "spawned, not answered");
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|command| command == "get_available_models")
+    });
+    assert!(settled(cx));
+    assert!(!booting(cx));
+    backend.stop(&view, cx);
+    assert!(settled(cx), "exited");
+
+    view.update(cx, |view, _| {
+        view.models.loaded = false;
+        view.backend.status = super::state::BackendStatus::Failed("not found".into());
+    });
+    assert!(settled(cx), "failed to start");
+}
+
+/// A restored tab shows the conversation its session file holds while its
+/// backend starts, instead of the welcome banner; the backend's
+/// `get_messages` answer then replaces it, without doubling a message.
+#[cfg(unix)]
+#[gpui::test]
+fn a_restored_conversation_shows_before_the_backend_answers(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let saved = std::env::temp_dir().join(format!(
+        "gs-restored-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w",
+               "timestamp": "2026-01-01T00:00:00.000Z"}),
+        json!({"type": "message", "id": "a", "parentId": null,
+               "message": {"role": "user", "content": "hello"}}),
+        json!({"type": "message", "id": "b", "parentId": "a",
+               "message": {"role": "assistant", "content": [{"type": "text", "text": "hi there"}]}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&saved, text).unwrap();
+
+    view.update(cx, |view, cx| view.preload_session(saved.clone(), cx));
+    assert!(drawn(cx, "user-text-0"), "the file's conversation is drawn");
+    view.read_with(cx, |view, _| {
+        assert!(!view.backend.is_ready(), "before the backend is up");
+        assert!(!view.hero_shown(), "the banner gives way to it");
+        assert_eq!(view.transcript.items.len(), 2);
+    });
+
+    let backend = Backend::start(&view, cx);
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|command| command == "get_messages")
+    });
+    assert_eq!(user_texts(&view, cx), ["hello"]);
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.transcript.items.len(),
+            1,
+            "the backend's conversation replaced the file's"
+        );
+    });
+    assert!(drawn(cx, "user-text-0"));
+    backend.stop(&view, cx);
+    let _ = std::fs::remove_file(&saved);
+}
+
+/// The backend's answer equal to what the file showed leaves the transcript
+/// as it is: reloading it would clear the list's measurements and Markdown,
+/// a visible flash of the whole conversation.
+#[cfg(unix)]
+#[gpui::test]
+fn an_answer_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let saved = std::env::temp_dir().join(format!(
+        "gs-restored-same-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    // What the fake backend's `get_messages` answers.
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w",
+               "timestamp": "2026-01-01T00:00:00.000Z"}),
+        json!({"type": "message", "id": "a", "parentId": null,
+               "message": {"role": "user", "content": "hello"}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&saved, text).unwrap();
+
+    view.update(cx, |view, cx| view.preload_session(saved.clone(), cx));
+    assert!(drawn(cx, "user-text-0"), "the file's conversation is drawn");
+    // A reload would clear this (it is keyed by item index).
+    view.update(cx, |view, _| {
+        view.expanded_code.insert((0, 0, 0));
+    });
+
+    let backend = Backend::start(&view, cx);
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|command| command == "get_messages")
+    });
+    assert_eq!(user_texts(&view, cx), ["hello"]);
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.expanded_code.contains(&(0, 0, 0)),
+            "the conversation shown was reloaded"
+        );
+        assert_eq!(view.backend.preload, super::state::Preload::Off);
+    });
+    backend.stop(&view, cx);
+    let _ = std::fs::remove_file(&saved);
+}
+
+/// The file's conversation seeds the prompt history and the task list; a
+/// backend that answers with no conversation, or another one, gets neither:
+/// they go back to what they were before the file was shown.
+#[gpui::test]
+fn an_answer_other_than_the_session_file_drops_what_the_file_seeded(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    let file = || {
+        vec![
+            json!({"role": "user", "content": "from the file"}),
+            json!({"role": "assistant", "stopReason": "toolUse", "content": [
+                {"type": "toolCall", "id": "t1", "name": "todo", "arguments": {}},
+            ]}),
+            json!({"role": "toolResult", "toolCallId": "t1", "isError": false,
+                   "content": [{"type": "text", "text": "ok"}],
+                   "details": {"gentleTodo": {"tasks": [{"title": "Ship it", "status": "pending"}]}}}),
+        ]
+    };
+    let preload = |view: &mut SessionView, cx: &mut Context<SessionView>| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(file(), cx);
+        assert_eq!(view.todo.tasks.len(), 1, "the file seeded its tasks");
+        assert_eq!(view.prompt_history.older(""), Some("from the file"));
+        std::mem::replace(&mut view.backend.preload, Preload::Off)
+    };
+
+    view.update(cx, |view, cx| {
+        let shown = preload(view, cx);
+        view.conversation_answered(shown, &[]);
+        assert!(view.transcript.items.is_empty(), "no conversation");
+        assert!(view.todo.tasks.is_empty());
+        assert_eq!(view.prompt_history.older(""), None);
+    });
+
+    view.update(cx, |view, cx| {
+        let shown = preload(view, cx);
+        view.conversation_answered(
+            shown,
+            &[json!({"role": "user", "content": "from the backend"})],
+        );
+        assert_eq!(view.transcript.items.len(), 1);
+        assert!(view.todo.tasks.is_empty());
+        assert_eq!(view.prompt_history.older(""), Some("from the backend"));
+        assert_eq!(view.prompt_history.older("from the backend"), None);
+    });
+}
+
+/// The backend's conversation wins: a file read that lands after its
+/// `get_messages` answer, or after the tab moved to another conversation,
+/// shows nothing.
+#[cfg(unix)]
+#[gpui::test]
+fn a_late_session_file_read_never_replaces_the_backends_conversation(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let stale = [json!({"role": "user", "content": "from the file"})];
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.refresh_state(cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|command| command == "get_messages")
+    });
+    view.update(cx, |view, cx| view.show_preloaded(stale.to_vec(), cx));
+    assert_eq!(user_texts(&view, cx), ["hello"]);
+
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.reset_conversation();
+        view.show_preloaded(stale.to_vec(), cx);
+    });
+    assert!(user_texts(&view, cx).is_empty(), "another conversation");
+    backend.stop(&view, cx);
+}
+
 /// The conversation a notice is tied to: ⌘N and opening another session
 /// replace it as soon as they are asked (the new session's startup notices
 /// arrive before the answer); resuming the one shown (a restart) keeps it.
@@ -4410,4 +5293,46 @@ fn ctrl_c_copy_between_escapes_starts_over(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("escape");
     assert!(view.read_with(cx, |view, _| view.live.stopping.is_none()));
+}
+
+/// A tab whose folder is gone says so and offers its ways out: trying
+/// again (still gone, nothing starts), closing it, or a new conversation in
+/// the workspace, both asked of the window.
+#[gpui::test]
+fn a_tab_whose_folder_is_gone_offers_its_ways_out(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let gone = std::env::temp_dir().join(format!("gs-gone-{}", std::process::id()));
+    view.update(cx, |view, cx| {
+        view.cwd = gone.clone();
+        view.backend.pending_session = Some("conversation.jsonl".into());
+        view.backend.status = super::state::BackendStatus::FolderMissing;
+        cx.notify();
+    });
+    assert!(drawn(cx, "folder-missing-retry"));
+
+    click(cx, "folder-missing-retry");
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.backend.status,
+            super::state::BackendStatus::FolderMissing
+        ));
+        assert_eq!(view.session_file(), Some("conversation.jsonl".into()));
+    });
+
+    let (closes, _closing) = close_requests(&view, cx);
+    let moves: Rc<RefCell<usize>> = Rc::default();
+    let seen = moves.clone();
+    let _moving = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if matches!(event, super::SessionEvent::NewInWorkspace) {
+                *seen.borrow_mut() += 1;
+            }
+        })
+    });
+    click(cx, "folder-missing-close");
+    assert_eq!(*closes.borrow(), 1);
+    click(cx, "folder-missing-workspace");
+    assert_eq!(*moves.borrow(), 1);
+    // The tab itself moves nothing: the window does.
+    view.read_with(cx, |view, _| assert_eq!(view.cwd(), &gone));
 }

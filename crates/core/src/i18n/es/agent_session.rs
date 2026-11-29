@@ -88,6 +88,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Context window" => "Ventana de contexto",
         "Context" => "Contexto",
         "Copied to the clipboard." => "Se copió al portapapeles.",
+        "Folder not found" => "No se encontró la carpeta",
+        "Its conversation stays with this folder and resumes here once the folder is back (the worktree restored, the drive plugged in). A new conversation in the workspace starts empty." => {
+            "La conversación queda vinculada a esta carpeta y se reanuda aquí cuando la carpeta vuelva a estar disponible (al restaurar el árbol de trabajo o conectar la unidad). Si abres una conversación nueva en el espacio de trabajo, empezará vacía."
+        }
+        "It starts here once the folder is back (the worktree restored, the drive plugged in)." => {
+            "La conversación empezará aquí cuando la carpeta vuelva a estar disponible (al restaurar el árbol de trabajo o conectar la unidad)."
+        }
+        "New conversation in workspace" => "Nueva conversación en el espacio de trabajo",
+        "Open an agent tab first to view its agents and jobs." => {
+            "Abre primero una pestaña de agente para ver sus agentes y tareas."
+        }
         "Copy answer" => "Copiar respuesta",
         "Copy message" => "Copiar mensaje",
         "Copy path" => "Copiar ruta",
@@ -369,10 +380,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Show as checklist" => "Mostrar como lista de verificación",
         "Show fewer lines" => "Mostrar menos líneas",
         "Show less" => "Mostrar menos",
+        "Show more" => "Mostrar más",
+        "12 of {count} lines" => "12 de {count} líneas",
+        "Click to collapse" => "Haz clic para contraer",
         "Show tasks" => "Mostrar tareas",
         "Sign in to a provider…" => "Iniciar sesión en un proveedor…",
         "Sign in to another provider…" => "Iniciar sesión en otro proveedor…",
         "Starting gentle-shell…" => "Iniciando gentle-shell…",
+        "Waiting for setup to finish…" => "Esperando a que termine la configuración…",
         "Steer the running agent" => "Orientar al agente en marcha",
         "Stop (esc · {shortcut})" => "Detener (esc · {shortcut})",
         "Stop ({shortcut})" => "Detener ({shortcut})",

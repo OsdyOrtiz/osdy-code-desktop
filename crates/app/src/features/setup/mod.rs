@@ -26,7 +26,7 @@ use serde_json::json;
 use crate::shared::i18n::{language, t};
 
 pub use probe::platform_label;
-use probe::{Version, capture, parse_version};
+use probe::{DEADLINE, Version, capture, parse_version};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CheckId {
@@ -290,7 +290,7 @@ pub fn run_checks() -> Vec<Check> {
         .into_iter()
         .map(|id| {
             let (status, fix) = match id {
-                CheckId::Node => extras::check_node(),
+                CheckId::Node => extras::check_node(DEADLINE),
                 CheckId::Go => extras::check_go(),
                 CheckId::GentleShell => gentle::check_gentle_shell(&launcher),
                 CheckId::Setup => gentle::check_setup(&launcher),
@@ -396,7 +396,7 @@ pub fn upgrade_engram(log: &(dyn Fn(String) + Send + Sync)) -> Result<String, St
 /// Blocking: installs `id` unattended, streaming progress lines to `log`.
 pub fn install(id: CheckId, log: &(dyn Fn(String) + Send + Sync)) -> Result<(), String> {
     let result = match id {
-        CheckId::Node => fetch::install_node(log),
+        CheckId::Node => fetch::install_node(log).and_then(|()| extras::verify_node(log)),
         CheckId::Go if cfg!(windows) => extras::install_go(log),
         CheckId::Go => Err(t("Go is only needed on Windows.").into()),
         CheckId::GentleShell => gentle::install_gentle_shell(log),

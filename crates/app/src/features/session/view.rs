@@ -59,6 +59,11 @@ use transcript_list::{GroupRow, HeaderKey, Prepared, Row, Tail};
 /// How long a finished answer's petal line takes to draw back and fade.
 const ANSWER_FADE: Duration = Duration::from_millis(500);
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SEGMENT_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Keys into `SessionView::expanded`: one per foldable region.
 const OUTPUT: usize = 0;
 const INPUT: usize = 1;
@@ -216,7 +221,9 @@ impl SessionView {
         let dirty = self.transcript.take_dirty();
         if let Some(dirty) = dirty {
             if dirty.reset {
+                self.segment_plans.get_mut().clear();
                 self.markdown.clear();
+                self.expanded_code.clear();
                 self.list.forget_items();
                 // Keyed by item index: they would time or fade other items.
                 self.live.tools.clear();
@@ -228,6 +235,7 @@ impl SessionView {
                 self.live.skills.clear();
             }
             let from = dirty.from.min(self.transcript.items.len());
+            self.segment_plans.get_mut().retain(|&(ix, _), _| ix < from);
             self.sync_markdown(from, cx);
             self.track_live(from);
             self.list.prepare(&self.transcript.items, from);
@@ -281,6 +289,7 @@ impl SessionView {
                 BackendStatus::Starting => 0,
                 BackendStatus::Ready(_) => 1,
                 BackendStatus::Failed(_) => 2,
+                BackendStatus::FolderMissing => 4,
                 BackendStatus::Exited(_) => 3,
             },
         };
@@ -392,6 +401,7 @@ impl SessionView {
         state: &Entity<TextViewState>,
         text: &str,
         id: impl Into<ElementId>,
+        segment_key: (usize, usize),
         cx: &Context<Self>,
     ) -> Div {
         let diagrams = self.diagrams.clone();
@@ -400,23 +410,230 @@ impl SessionView {
         } else {
             0
         };
-        v_flex()
-            .gap_2()
-            .child(
-                TextView::new(state)
+        // Mermaid's displayed text can differ from its source. Keep the whole
+        // native view in that case rather than applying source offsets to it.
+        let plan = if has_mermaid(text) {
+            gentle_core::markdown::MarkdownPlan::Native
+        } else {
+            let mut plans = self.segment_plans.borrow_mut();
+            let entry = plans.entry(segment_key).or_insert_with(|| {
+                #[cfg(test)]
+                SEGMENT_PLANS.with(|count| count.set(count.get() + 1));
+                (text.to_owned(), gentle_core::markdown::segment_source(text))
+            });
+            if entry.0 != text {
+                #[cfg(test)]
+                SEGMENT_PLANS.with(|count| count.set(count.get() + 1));
+                *entry = (text.to_owned(), gentle_core::markdown::segment_source(text));
+            }
+            entry.1.clone()
+        };
+        let mut column = v_flex().gap_2();
+        match plan {
+            gentle_core::markdown::MarkdownPlan::Segmented(segments)
+                if segments
+                    .iter()
+                    .any(|s| s.kind == gentle_core::markdown::SegmentKind::Code) =>
+            {
+                for segment in segments {
+                    let code = segment.kind == gentle_core::markdown::SegmentKind::Code;
+                    let key = (segment_key.0, segment_key.1, segment.range.start);
+                    let block = if code {
+                        use gpui_kit::base::text::editor_host::{BlockNode, parse_markdown};
+                        parse_markdown(&text[segment.range.clone()], Arc::default())
+                            .ok()
+                            .and_then(|nodes| {
+                                nodes.into_iter().find_map(|node| match node {
+                                    BlockNode::CodeBlock(block) => Some(block),
+                                    _ => None,
+                                })
+                            })
+                    } else {
+                        None
+                    };
+                    let open = self.expanded_code.contains(&key);
+                    let preview = block
+                        .as_ref()
+                        .and_then(|block| code_preview(&block.code(), block.lang().as_deref()));
+                    let source = if !open {
+                        preview.as_ref().map(|(source, _)| source.clone())
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| text[segment.range.clone()].to_string());
+                    let diagrams = diagrams.clone();
+                    let view = TextView::markdown(
+                        SharedString::from(format!(
+                            "answer-segment-{}-{}-{}-{}",
+                            segment_key.0, segment_key.1, segment.range.start, open
+                        )),
+                        source,
+                    )
                     .selectable(true)
                     .style(ui::prose_style())
                     .list_style(ui::prose_list_style())
-                    .code_block_actions(|block, _, cx| code_block_header(block, cx))
                     .image_source(move |uri| {
                         diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                     })
                     .plugin(paths::AnswerPaths {
                         lookup: self.paths.clone(),
                         view: cx.entity().downgrade(),
-                    }),
-            )
-            .children(crate::features::files::mermaid_banner(blocks, id, cx))
+                    });
+                    column = if code {
+                        if let Some(block) = block {
+                            column.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "answer-code-card-{}-{}-{}",
+                                        segment_key.0, segment_key.1, segment.range.start
+                                    )))
+                                    .w_full()
+                                    .min_w_0()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(ui::border())
+                                    .p(rems(10. / 16.))
+                                    .bg(ui::surface())
+                                    .child(code_block_header(&block, cx))
+                                    .child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!(
+                                                    "answer-code-body-{}-{}-{}",
+                                                    key.0, key.1, key.2
+                                                )
+                                            })
+                                            .child(
+                                                view.style(
+                                                    ui::prose_style().code_block(
+                                                        StyleRefinement::default()
+                                                            .rounded_md()
+                                                            .bg(ui::well())
+                                                            .border_1()
+                                                            .border_color(ui::border())
+                                                            .pt(rems(14. / 16.))
+                                                            .line_height(relative(1.7)),
+                                                    ),
+                                                )
+                                                .code_block_actions(|_, _, _| div()),
+                                            ),
+                                    )
+                                    .when_some(preview, |card, (_, count)| {
+                                        let count_label = if open {
+                                            t("{count} lines")
+                                        } else {
+                                            t("12 of {count} lines")
+                                        }
+                                        .replace("{count}", &count.to_string());
+                                        let count_selector = format!(
+                                            "answer-code-count-{}-{}-{}-{}",
+                                            key.0,
+                                            key.1,
+                                            key.2,
+                                            count_label.replace(' ', "-")
+                                        );
+                                        let selector = format!(
+                                            "answer-code-{}-{}-{}-{}",
+                                            if open { "collapse" } else { "expand" },
+                                            key.0,
+                                            key.1,
+                                            key.2
+                                        );
+                                        let label = t(if open { "Show less" } else { "Show more" });
+                                        let tip = t(if open {
+                                            "Click to collapse"
+                                        } else {
+                                            "Click to expand"
+                                        });
+                                        card.child(
+                                            h_flex()
+                                                .w_full()
+                                                .justify_between()
+                                                .pt_2()
+                                                .text_size(rems(12. / 16.))
+                                                .text_color(ui::muted())
+                                                .child(
+                                                    h_flex()
+                                                        .id(SharedString::from(selector.clone()))
+                                                        .debug_selector(move || selector.clone())
+                                                        .cursor_pointer()
+                                                        .gap_1()
+                                                        .hover(|s| s.text_color(ui::fg()))
+                                                        .tooltip(move |window, cx| {
+                                                            ui::tooltip(tip).build(window, cx)
+                                                        })
+                                                        .child(
+                                                            Icon::new(if open {
+                                                                IconName::ChevronUp
+                                                            } else {
+                                                                IconName::ChevronDown
+                                                            })
+                                                            .xsmall(),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .debug_selector(move || {
+                                                                    format!(
+                                                                        "answer-code-label-{label}"
+                                                                    )
+                                                                })
+                                                                .child(label),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if !this.expanded_code.remove(&key)
+                                                                {
+                                                                    this.expanded_code.insert(key);
+                                                                }
+                                                                this.list.remeasure_items(
+                                                                    key.0..key.0 + 1,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .debug_selector(move || {
+                                                            count_selector.clone()
+                                                        })
+                                                        .child(count_label),
+                                                ),
+                                        )
+                                    }),
+                            )
+                        } else {
+                            column.child(
+                                view.code_block_actions(|block, _, cx| {
+                                    native_code_header(block, cx)
+                                }),
+                            )
+                        }
+                    } else {
+                        column.child(
+                            view.code_block_actions(|block, _, cx| native_code_header(block, cx)),
+                        )
+                    };
+                }
+            }
+            _ => {
+                column = column.child(
+                    TextView::new(state)
+                        .selectable(true)
+                        .style(ui::prose_style())
+                        .list_style(ui::prose_list_style())
+                        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+                        .image_source(move |uri| {
+                            diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
+                        })
+                        .plugin(paths::AnswerPaths {
+                            lookup: self.paths.clone(),
+                            view: cx.entity().downgrade(),
+                        }),
+                );
+            }
+        }
+        column.children(crate::features::files::mermaid_banner(blocks, id, cx))
     }
 
     /// Record start/end instants of live items `from..`.
@@ -801,30 +1018,32 @@ impl SessionView {
             })
     }
 
-    fn render_backend_state(&self) -> Option<AnyElement> {
+    fn render_backend_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (title, body): (&str, String) = match &self.backend.status {
             BackendStatus::Starting => {
+                let label = if self.backend.after_setup {
+                    "Waiting for setup to finish…"
+                } else {
+                    "Starting gentle-shell…"
+                };
                 return Some(
                     h_flex()
                         .pt(rems(24. / 16.))
                         .justify_center()
-                        .child(self.live_slots.slot("starting", || {
+                        .child(self.live_slots.slot("starting", move || {
                             h_flex()
                                 .gap_2()
                                 .text_size(rems(13. / 16.))
                                 .text_color(ui::muted())
                                 .child(ui::spinner(Size::Small, ui::accent()))
-                                .child(ui::shimmer(
-                                    t("Starting gentle-shell…"),
-                                    ui::muted(),
-                                    ui::fg(),
-                                ))
+                                .child(ui::shimmer(t(label), ui::muted(), ui::fg()))
                                 .into_any_element()
                         }))
                         .into_any_element(),
                 );
             }
             BackendStatus::Ready(_) => return None,
+            BackendStatus::FolderMissing => return Some(self.render_folder_missing(cx)),
             BackendStatus::Failed(error) => (t("Could not start gentle-shell"), error.clone()),
             BackendStatus::Exited(code) => (
                 t("gentle-shell stopped"),
@@ -881,6 +1100,87 @@ impl SessionView {
         )
     }
 
+    /// The tab's folder is gone: says so, naming it, and offers what the
+    /// tab can do instead. Its conversation never resumes elsewhere on its
+    /// own: a new one in the workspace starts empty.
+    fn render_folder_missing(&self, cx: &mut Context<Self>) -> AnyElement {
+        let next = t(if self.backend.pending_session.is_some() {
+            "Its conversation stays with this folder and resumes here once the folder is back \
+             (the worktree restored, the drive plugged in). A new conversation in the workspace \
+             starts empty."
+        } else {
+            "It starts here once the folder is back (the worktree restored, the drive plugged in)."
+        });
+        ui::card()
+            .mt_6()
+            .mx_auto()
+            .w_full()
+            .max_w(rems(560. / 16.))
+            .p_4()
+            .gap_3()
+            .border_color(ui::danger().opacity(0.4))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::CircleX)
+                            .small()
+                            .text_color(ui::danger()),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(14. / 16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::danger())
+                            .child(t("Folder not found")),
+                    ),
+            )
+            .child(
+                ui::well_box()
+                    .p_3()
+                    .text_color(ui::muted())
+                    .whitespace_normal()
+                    .child(self.cwd.display().to_string()),
+            )
+            .child(
+                div()
+                    .text_size(rems(13. / 16.))
+                    .text_color(ui::muted())
+                    .child(next),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(folder_missing_action("folder-missing-close", |button| {
+                        button.ghost().label(t("Close tab")).on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(super::SessionEvent::CloseRequested)),
+                        )
+                    }))
+                    .child(folder_missing_action("folder-missing-retry", |button| {
+                        button
+                            .ghost()
+                            .icon(Icon::new(IconName::RotateCw))
+                            .label(t("Try again"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.retry_start(window, cx)),
+                            )
+                    }))
+                    .child(div().flex_1())
+                    .child(folder_missing_action(
+                        "folder-missing-workspace",
+                        |button| {
+                            button
+                                .primary()
+                                .label(t("New conversation in workspace"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(super::SessionEvent::NewInWorkspace)
+                                }))
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
+
     // ── Transcript ─────────────────────────────────────────────────────────
 
     fn render_item(
@@ -931,19 +1231,30 @@ impl SessionView {
                 error,
             } => {
                 let mut column = v_flex().w_full().gap_3();
-                let has_text = blocks
-                    .iter()
-                    .any(|b| matches!(b, Block::Text(t) if !t.is_empty()));
+                // The answer shows whole once the message ends, not as it
+                // streams in: half-built tables and lists jump around.
+                let has_text = !*streaming
+                    && blocks
+                        .iter()
+                        .any(|b| matches!(b, Block::Text(t) if !t.is_empty()));
+                // While the agent writes, the petal line beside the answer
+                // marks it live (the composer's orbit is the turn's one
+                // moving indicator); when it's done, the line fades and the
+                // text, shown whole at once, fades in along it.
+                let settle = self.answer_settle(ix, *streaming);
+                let text_alpha = settle.map_or(1., |k| k * k * (3. - 2. * k));
                 let mut thinking_live = false;
                 // The answer starts a step away from the thought before it,
                 // so the eye finds where to begin reading.
                 let mut after_thought = false;
                 for (block_ix, block) in blocks.iter().enumerate() {
                     match block {
+                        Block::Text(_) if *streaming => {}
                         Block::Text(text) => {
                             if let Some((state, ..)) = self.markdown.get(&(ix, block_ix)) {
                                 column = column.child(
                                     div()
+                                        .opacity(text_alpha)
                                         .when(std::mem::take(&mut after_thought), |d| {
                                             d.pt(rems(8. / 16.))
                                         })
@@ -953,6 +1264,7 @@ impl SessionView {
                                             state,
                                             text,
                                             ("mermaid-install", ix * 64 + block_ix),
+                                            (ix, block_ix),
                                             cx,
                                         )),
                                 );
@@ -968,7 +1280,7 @@ impl SessionView {
                         _ => {}
                     }
                 }
-                if *streaming && !has_text && !thinking_live {
+                if *streaming && !thinking_live {
                     let since = self.live.turn.map(|t| t.elapsed());
                     column = column.child(working_indicator(
                         &self.live_slots,
@@ -980,10 +1292,6 @@ impl SessionView {
                 if let Some(error) = error {
                     column = column.child(notice_card(NoticeLevel::Error, error));
                 }
-                // While the agent writes, the petal line beside the answer
-                // marks it live (the composer's orbit is the turn's one
-                // moving indicator); when it's done, the line fades.
-                let settle = self.answer_settle(ix, *streaming);
                 if !*streaming && has_text {
                     column = column
                         .group("assistant")
@@ -1949,7 +2257,7 @@ impl SessionView {
                     .w_full()
                     .gap_4()
                     .when(hero, |this| this.child(self.render_hero(cx)))
-                    .children(self.render_backend_state())
+                    .children(self.render_backend_state(cx))
                     .into_any_element()
             }
             Row::Item(i) => {
@@ -3215,6 +3523,16 @@ fn number_badge(n: usize) -> Div {
         .child(format!("#{n}"))
 }
 
+/// One action of the folder-missing card: a small button `style` finishes,
+/// whose label ends in an ellipsis in a narrow pane.
+fn folder_missing_action(id: &'static str, style: impl FnOnce(Button) -> Button) -> Div {
+    div()
+        .debug_selector(move || id.into())
+        .min_w_0()
+        .flex_shrink(1.)
+        .child(style(Button::new(id).small()).min_w_0().flex_shrink(1.))
+}
+
 fn notice_card(level: NoticeLevel, text: &str) -> Div {
     let (icon, color) = match level {
         NoticeLevel::Info => (IconName::Info, ui::muted()),
@@ -3251,10 +3569,8 @@ fn notice_card(level: NoticeLevel, text: &str) -> Div {
         )
 }
 
-/// Along the top of a fenced block in an answer, after Tern's: its
-/// language, then Copy, which puts the code on the clipboard and says so.
-/// In the interface's font, not the code's.
-fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
+/// The original native header remains in nested blocks and fallback views.
+fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
     use gpui_kit::component::WindowExt as _;
     let code = block.code();
     h_flex()
@@ -3279,6 +3595,94 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
                         cx,
                     );
                 }),
+        )
+}
+
+/// A display-only Markdown block with the first twelve logical code lines and
+/// the total line count. The original parsed block remains the copy source.
+fn code_preview(code: &str, language: Option<&str>) -> Option<(String, usize)> {
+    const LIMIT: usize = 12;
+    // The Markdown parser removes the separator before the closing fence,
+    // so a remaining final newline represents a real trailing blank line.
+    let lines: Vec<_> = code
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    if lines.len() <= LIMIT {
+        return None;
+    }
+    // A tilde fence permits backticks in the language info. Choose one
+    // longer than any run in the content so it cannot close early.
+    let fence_len = code
+        .split(|c| c != '~')
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
+        .max(2)
+        + 1;
+    let fence = "~".repeat(fence_len);
+    Some((
+        format!(
+            "{fence} {}\n{}\n{fence}",
+            language.unwrap_or(""),
+            lines[..LIMIT].join("\n")
+        ),
+        lines.len(),
+    ))
+}
+
+/// Along the top of a fenced block in an answer, after Tern's: its
+/// language, then Copy, which puts the code on the clipboard and says so.
+/// In the interface's font, not the code's.
+fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
+    use gpui_kit::component::WindowExt as _;
+    let code = block.code();
+    let language = block.lang().filter(|lang| !lang.is_empty()).map(|lang| {
+        let mut chars = lang.chars();
+        chars.next().unwrap().to_uppercase().collect::<String>() + chars.as_str()
+    });
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .pl(rems(6. / 16.))
+        .pr(rems(4. / 16.))
+        .pb(rems(8. / 16.))
+        .font_family(cx.theme().font_family.clone())
+        .text_size(rems(12. / 16.))
+        .text_color(ui::muted())
+        .child(
+            div()
+                .id("code-language")
+                .debug_selector(|| "code-language".into())
+                .rounded_full()
+                .border_1()
+                .border_color(ui::border())
+                .px(rems(11. / 16.))
+                .py(rems(3. / 16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::fg())
+                .bg(ui::surface_hover())
+                .children(language),
+        )
+        .child(
+            div().debug_selector(|| "copy-code".into()).child(
+                Button::new("copy-code")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Copy))
+                    .tooltip(t("Copy"))
+                    .on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                        window.push_notification(
+                            gpui_kit::component::notification::Notification::success(t(
+                                "Copied to the clipboard.",
+                            )),
+                            cx,
+                        );
+                    }),
+            ),
         )
 }
 

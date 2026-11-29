@@ -233,6 +233,7 @@ fn copy_missing(from: &Path, to: &Path, copied: &mut Vec<PathBuf>) -> std::io::R
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ConfigMode {
     Link,
     Isolated,
@@ -240,15 +241,21 @@ enum ConfigMode {
 }
 
 fn read_config_mode() -> Option<ConfigMode> {
-    let raw = std::fs::read_to_string(launcher_config_path()).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    match value["mode"].as_str()? {
+    parse_config_mode(&std::fs::read_to_string(launcher_config_path()).ok()?)
+}
+
+/// gentle-pi `parseLauncherConfig`: the file is the flat
+/// `{ "home": "link" | "isolated" | "<dir>" }` `gentle-shell home` writes
+/// (beside other keys such as `provisioned`). Any other non-empty string is
+/// a dir; a missing, empty or non-string `home`, or a file that isn't a JSON
+/// object, leaves the default.
+fn parse_config_mode(raw: &str) -> Option<ConfigMode> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    match value.as_object()?.get("home")?.as_str()? {
+        "" => None,
         "link" => Some(ConfigMode::Link),
         "isolated" => Some(ConfigMode::Isolated),
-        "path" => value["dir"]
-            .as_str()
-            .map(|d| ConfigMode::Path(PathBuf::from(d))),
-        _ => None,
+        dir => Some(ConfigMode::Path(PathBuf::from(dir))),
     }
 }
 
@@ -436,6 +443,41 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert_eq!(memo_by_stamp(&slot, &path, read), None);
+    }
+
+    /// `config.json` as `gentle-shell home` writes it: a `home` key, beside
+    /// whatever else the launcher keeps there. A file the launcher would
+    /// ignore leaves the isolated default here too.
+    #[test]
+    fn the_home_mode_is_read_as_the_launcher_writes_it() {
+        assert_eq!(
+            parse_config_mode(r#"{"home":"link"}"#),
+            Some(ConfigMode::Link)
+        );
+        assert_eq!(
+            parse_config_mode(
+                r#"{"home":"link","provisioned":{"/Users/me/.pi/agent":{"gentleAi":"5.1.0"}}}"#
+            ),
+            Some(ConfigMode::Link)
+        );
+        assert_eq!(
+            parse_config_mode(r#"{"home":"isolated"}"#),
+            Some(ConfigMode::Isolated)
+        );
+        assert_eq!(
+            parse_config_mode(r#"{"home":"/work/agent-home"}"#),
+            Some(ConfigMode::Path(PathBuf::from("/work/agent-home")))
+        );
+        for ignored in [
+            r#"{"home":""}"#,
+            r#"{"home":true}"#,
+            r#"{"startupReleaseCheck":{"latest":"5.1.0"}}"#,
+            r#"{"mode":"link"}"#,
+            r#"["link"]"#,
+            "not json",
+        ] {
+            assert_eq!(parse_config_mode(ignored), None, "{ignored}");
+        }
     }
 
     /// A self-contained install as Gentle Shell's installer lays it out

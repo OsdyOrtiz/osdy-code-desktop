@@ -73,10 +73,20 @@ impl Workspace {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
             path: pane.path.clone(),
-            // A canvas keeps its floating agent's conversation.
+            browser: self.browser_view(id).map(|view| {
+                let mut saved = view.read(cx).snapshot(cx);
+                // The design canvas's URL carries its token: never on disk.
+                if self.shows_design_canvas(&saved.url, cx) {
+                    saved.url = gentle_core::web::BLANK_PAGE.to_string();
+                }
+                saved
+            }),
+            // A canvas or browser keeps its floating agent's conversation.
             session: match &pane.session {
                 Some(session) => session.read(cx).session_file(),
-                None if pane.item.kind == PaneKind::Canvas => pane.session_file.clone(),
+                None if matches!(pane.item.kind, PaneKind::Canvas | PaneKind::Browser) => {
+                    pane.session_file.clone()
+                }
                 None => None,
             },
         })
@@ -112,7 +122,6 @@ impl Workspace {
             tabs_sidebar_width: self.tabs_sidebar_width,
             files_sidebar_width: self.files_sidebar_width,
             sidebar_compact: self.sidebar_compact,
-            tabs_sidebar_hidden: self.tabs_sidebar_hidden,
         }
     }
 
@@ -184,6 +193,7 @@ mod tests {
 
     fn pane(kind: PaneKind, folder: &str) -> SavedPane {
         SavedPane {
+            browser: None,
             kind,
             cwd: PathBuf::from(folder),
             path: None,

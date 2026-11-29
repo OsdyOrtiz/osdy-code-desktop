@@ -1,6 +1,11 @@
 //! `Render` for the workspace window.
 
 use super::*;
+use gentle_core::workspaces::{
+    SIDEBAR_MIN_WIDTH,
+    layout::{CHAT_MIN_WIDTH, DockOverlay, WidthAllocation},
+};
+use sidebar_motion::ROW_GAP;
 
 /// The title bar's height; overlay screens open below it.
 pub(super) const TITLE_BAR_HEIGHT: f32 = 36.;
@@ -9,6 +14,7 @@ pub(super) const TITLE_BAR_HEIGHT: f32 = 36.;
 fn sidebar_surface(side: Side, content: impl IntoElement) -> Div {
     div()
         .size_full()
+        .min_w_0()
         .debug_selector(|| match side {
             Side::Tabs => "tabs-slide-surface".into(),
             Side::Files => "files-slide-surface".into(),
@@ -24,18 +30,18 @@ fn sidebar_surface(side: Side, content: impl IntoElement) -> Div {
 fn drag_saved_width(
     action: Option<gentle_core::workspaces::SidebarDrag>,
     pointer: f32,
-    window: f32,
     saved: f32,
+    rendered: f32,
+    limit: f32,
+    written: Option<f32>,
 ) -> Option<f32> {
-    use gentle_core::workspaces::shown_sidebar_width;
-    let Some(gentle_core::workspaces::SidebarDrag::Width(w)) = action else {
+    let Some(gentle_core::workspaces::SidebarDrag::Width(width)) = action else {
         return None;
     };
-    // The window-share cap can render a sidebar narrower than its saved width.
-    // A drag that still sits at or beyond that rendered edge is not asking to
-    // shrink the saved width, so keep it; anything inside the edge resizes.
-    let pinned_at_cap = saved > w && w == shown_sidebar_width(saved, window) && pointer >= w;
-    (!pinned_at_cap).then_some(w)
+    // Dragging outward from an already constrained edge must not turn a
+    // temporary painted width into a smaller saved preference. A saved width
+    // this gesture wrote itself, ahead of the next paint, is not that edge.
+    (saved <= rendered || pointer < rendered || written == Some(saved)).then_some(width.min(limit))
 }
 
 impl Workspace {
@@ -91,6 +97,7 @@ impl Workspace {
         event: &DragMoveEvent<SidebarDrag>,
         window: &Window,
         cx: &mut Context<Self>,
+        layout: WidthAllocation,
     ) {
         // The row survives the handle unmounting. A missed mouse-up can
         // leave GPUI's active payload in place even when left is no longer held.
@@ -117,21 +124,43 @@ impl Workspace {
         if drag.revision.get() != revision {
             return;
         }
-        // The row's horizontal padding is 6 px at 100% interface scale.
-        let pointer = f32::from(distance) / scale - 6.;
+        let pointer = f32::from(distance) / scale - layout.outer_gaps / 2.;
         let window_width = f32::from(window.viewport_size().width) / scale;
         let side = drag.side;
-        let held = event.event.pressed_button == Some(MouseButton::Left);
-        let action = drag
-            .gesture
-            .borrow_mut()
-            .update(pointer, window_width, open, held);
-        let drag_revision = drag.revision.clone();
-        let saved = match side {
-            Side::Tabs => self.tabs_sidebar_width,
-            Side::Files => self.files_sidebar_width,
+        let chat_slack = if layout.tabs_compact && !self.sidebar_compact {
+            // Fallback does not give width released by the tabs to Files.
+            0.
+        } else {
+            (layout.chat_width - CHAT_MIN_WIDTH).max(0.)
         };
-        if let Some(w) = drag_saved_width(action, pointer, window_width, saved) {
+        let (saved, rendered, growth) = match side {
+            Side::Tabs => (
+                self.tabs_sidebar_width,
+                if layout.tabs_compact {
+                    0.
+                } else {
+                    layout.tabs.width
+                },
+                // The navigator can grow at the expense of the right dock.
+                chat_slack + (layout.right_dock.width - SIDEBAR_MIN_WIDTH).max(0.),
+            ),
+            Side::Files => (
+                self.files_sidebar_width,
+                layout.right_dock.width,
+                chat_slack,
+            ),
+        };
+        let held = event.event.pressed_button == Some(MouseButton::Left);
+        let action =
+            drag.gesture
+                .borrow_mut()
+                .update(pointer, window_width, open && rendered > 0., held);
+        let drag_revision = drag.revision.clone();
+        let written = drag.written.get();
+        if let Some(w) =
+            drag_saved_width(action, pointer, saved, rendered, rendered + growth, written)
+        {
+            drag.written.set(Some(w));
             match side {
                 Side::Tabs => self.resize_tab_sidebar(w, cx),
                 Side::Files if saved != w => {
@@ -185,24 +214,37 @@ impl Render for Workspace {
             && let Some(tab) = self.tab_mut()
         {
             tab.state.set_focused(inside);
+            cx.emit(WorkspaceEvent::ActivePaneChanged);
         }
         let has_files_sidebar = self.sidebar.is_some();
-        let vertical_tabs = self.tab_layout == TabLayout::Vertical;
-        let window_px_at_100 =
-            f32::from(window.viewport_size().width) / (f32::from(window.rem_size()) / 16.);
+        let vertical_tabs = self.tabs_sidebar_visible();
+        let scale = f32::from(window.rem_size()) / 16.;
+        let window_px_at_100 = f32::from(window.viewport_size().width) / scale;
         let now = std::time::Instant::now();
-        let tabs_moving = self.tabs_sidebar_motion.advance(now, cx.reduce_motion());
         let files_moving = self.files_sidebar_motion.advance(now, cx.reduce_motion());
-        if tabs_moving || (files_moving && has_files_sidebar) {
+        if files_moving && has_files_sidebar {
             ui::request_animation_frame(window);
         }
-        let (tabs_width, tabs_gap) =
-            self.visible_sidebar_geometry(Side::Tabs, window_px_at_100, now);
-        let (files_width, files_gap) =
-            self.visible_sidebar_geometry(Side::Files, window_px_at_100, now);
-        let tabs_resizing = self.sidebar_drag_active(Side::Tabs, cx);
+        let files_fraction = self.files_sidebar_fraction(now);
+        let layout = self.sidebar_layout(window_px_at_100, scale, files_fraction, cx);
+        self.files_dock_placement(layout);
+        let files_shown = self.sidebar_visible && !self.files_sidebar_motion.suspended;
+        let files_width = layout.right_dock.width * files_fraction;
+        let files_gap = layout.right_dock.gap * files_fraction;
+        let automatic_compact = layout.tabs_compact && !self.sidebar_compact;
         let files_resizing = self.sidebar_drag_active(Side::Files, cx);
         let files_sidebar = self.sidebar.clone().filter(|_| files_width > 0.);
+        // The dock can disappear without changing the user's visibility preference.
+        if self.sidebar_visible
+            && files_sidebar.is_none()
+            && layout.overlay != Some(DockOverlay::Files)
+            && let Some(tree) = self
+                .sidebar
+                .clone()
+                .and_then(|view| view.downcast::<crate::features::files::FileTreeView>().ok())
+        {
+            tree.update(cx, |tree, cx| tree.pause_history(cx));
+        }
         // Native web views would cover a screen or a dialog opened over
         // them, and swallow the pointer while a pane is dragged over them;
         // device cards stop capturing while covered.
@@ -211,13 +253,78 @@ impl Render for Workspace {
             || window.has_active_sheet(cx)
             || cx.has_active_drag()
             || crate::features::browser::popovers_open(cx);
-        self.set_stages_covered(covered, cx);
-        self.sync_web_views(covered, cx);
-        let (devices_docked, devices_floating) = {
-            let panel = self.devices.read(cx);
-            let docked = panel.mode() == crate::shared::floating::Mode::Docked;
-            (panel.visible() && docked, panel.visible() && !docked)
+        let automatic_overlay = layout.overlay.is_some();
+        let overlay_covered =
+            automatic_overlay && (self.open_menu.is_some() || self.badge_picker.is_some());
+        let browser_overlay = self.apply_dock_placement(covered || overlay_covered, layout, cx);
+        let devices_docked = layout.devices.width > 0.;
+        let devices = self.devices.read(cx);
+        let devices_overlay = layout.overlay == Some(DockOverlay::Devices);
+        let devices_floating = !automatic_overlay
+            && devices.visible()
+            && devices.mode() == crate::shared::floating::Mode::Floating;
+        let dock_overlay = match layout.overlay {
+            Some(DockOverlay::Files) => self.sidebar.clone().map(|view| {
+                div()
+                    .w(rems(self.files_sidebar_width / 16.))
+                    .h_full()
+                    .child(sidebar_surface(
+                        Side::Files,
+                        view.cached(StyleRefinement::default().size_full()),
+                    ))
+            }),
+            Some(DockOverlay::Browser) => browser_overlay.map(|view| {
+                let frame = crate::features::browser::opening_frame(cx);
+                div().w(px(frame.w)).h(px(frame.h)).child(view)
+            }),
+            Some(DockOverlay::Devices) => Some(
+                div()
+                    .w(px(crate::features::devices::DOCK_WIDTH))
+                    .h_full()
+                    .child(self.devices.clone()),
+            ),
+            None => None,
         };
+        let browser_surfaces = self.sync_web_views(
+            covered,
+            automatic_overlay,
+            dock_overlay.is_some(),
+            window,
+            cx,
+        );
+        let dock_overlay = dock_overlay.map(|overlay| {
+            // Only the card takes hits, never a backdrop. The chat row
+            // keeps the tabs and title-bar controls outside the overlay.
+            overlay
+                .debug_selector(|| "responsive-dock-overlay".into())
+                .absolute()
+                .right_0()
+                .bottom_0()
+                .max_w_full()
+                .max_h_full()
+                .occlude()
+                .rounded_xl()
+                .bg(ui::panel())
+                .overflow_hidden()
+                .when(!browser_surfaces.is_empty(), |overlay| {
+                    overlay.child(
+                        // Measure the constrained card, then re-place even
+                        // Browser panes that GPUI reused from its cache.
+                        canvas(
+                            move |bounds, window, cx| {
+                                for surface in &browser_surfaces {
+                                    surface.update(cx, |surface, cx| {
+                                        surface.set_dock_overlay(Some(bounds), window, cx);
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
+        });
         // Browser cards: floating over the window, or docked in a column at
         // its right, whose divider may be being dragged.
         let floating_stages: Vec<AnyElement> = self
@@ -225,7 +332,10 @@ impl Render for Workspace {
             .iter()
             .filter_map(|stage| stage.element(cx))
             .collect();
-        let browser_dock = self.render_browser_dock(cx);
+        let browser_dock = self.render_browser_dock(layout, scale, cx);
+        if automatic_overlay {
+            self.browser_dock_drag = None;
+        }
         let browser_dock_drag = self.browser_dock_drag_layer(cx);
         // While the surge plays, the window shakes before the rose hatches:
         // the root moves in place and asks for the next frame, so the element
@@ -258,6 +368,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_terminal_at))
             .on_action(cx.listener(Self::on_new_terminal_tab))
             .on_action(cx.listener(Self::on_new_canvas_tab))
+            .on_action(cx.listener(Self::on_new_browser_tab))
+            .on_action(cx.listener(Self::on_new_browser_card))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
@@ -286,6 +398,11 @@ impl Render for Workspace {
             .children(crate::shared::backdrop::layer(window, cx))
             .child(
                 TitleBar::new()
+                    // Linux draws its own close button, which would remove
+                    // the window without the platform's should-close check.
+                    .on_close_window(
+                        cx.listener(|this, _, window, cx| this.request_quit(window, cx)),
+                    )
                     .h(rems(TITLE_BAR_HEIGHT / 16.))
                     .bg(gpui_kit::transparent_black())
                     .child(
@@ -374,7 +491,11 @@ impl Render for Workspace {
                                         },
                                     )
                                     .children(crate::features::music::title_button(&self.music, cx))
-                                    .children(self.render_devices_button(cx))
+                                    .children(self.render_devices_button(
+                                        devices_docked || devices_floating || devices_overlay,
+                                        cx,
+                                    ))
+                                    .child(self.render_browser_button(cx))
                                     .children(self.render_tray(cx))
                                     .child({
                                         let weak = cx.entity().downgrade();
@@ -401,26 +522,30 @@ impl Render for Workspace {
                                                 cx,
                                             ))
                                     })
-                                    .when(vertical_tabs, |row| {
+                                    .when(vertical_tabs && !automatic_compact, |row| {
                                         row.child(
-                                            Button::new("toggle-tab-sidebar")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(if !self.tabs_sidebar_hidden {
-                                                    IconName::PanelLeftClose
-                                                } else {
-                                                    IconName::PanelLeftOpen
-                                                }))
-                                                .tooltip(crate::shared::i18n::t(
-                                                    if !self.tabs_sidebar_hidden {
-                                                        "Hide workspace sidebar"
-                                                    } else {
-                                                        "Show workspace sidebar"
-                                                    },
-                                                ))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_tabs_sidebar(cx)
-                                                })),
+                                            div()
+                                                .debug_selector(|| "toggle-tab-sidebar".into())
+                                                .child(
+                                                    Button::new("toggle-tab-sidebar")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(Icon::new(if self.sidebar_compact {
+                                                            IconName::PanelLeftOpen
+                                                        } else {
+                                                            IconName::PanelLeftClose
+                                                        }))
+                                                        .tooltip(crate::shared::i18n::t(
+                                                            if self.sidebar_compact {
+                                                                "Expand workspace sidebar"
+                                                            } else {
+                                                                "Compact workspace sidebar"
+                                                            },
+                                                        ))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.toggle_sidebar_compact(cx)
+                                                        })),
+                                                ),
                                         )
                                     })
                                     .child(
@@ -444,23 +569,21 @@ impl Render for Workspace {
                                             Button::new("toggle-sidebar")
                                                 .ghost()
                                                 .xsmall()
-                                                .icon(Icon::new(if self.sidebar_visible {
+                                                .icon(Icon::new(if files_shown {
                                                     IconName::PanelRightClose
                                                 } else {
                                                     IconName::PanelRightOpen
                                                 }))
                                                 .tooltip(
-                                                    crate::shared::i18n::t(
-                                                        if self.sidebar_visible {
-                                                            "Hide Files sidebar ({shortcut})"
-                                                        } else {
-                                                            "Show Files sidebar ({shortcut})"
-                                                        },
-                                                    )
+                                                    crate::shared::i18n::t(if files_shown {
+                                                        "Hide Files sidebar ({shortcut})"
+                                                    } else {
+                                                        "Show Files sidebar ({shortcut})"
+                                                    })
                                                     .replace("{shortcut}", &ui::shortcut("B")),
                                                 )
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_sidebar(cx)
+                                                    this.request_sidebar(cx)
                                                 })),
                                         )
                                     }),
@@ -471,22 +594,23 @@ impl Render for Workspace {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .px_1p5()
+                    .px(rems(layout.outer_gaps / 2. / 16.))
                     .pb_1p5()
-                    .gap_1p5()
+                    .gap(rems(ROW_GAP / 16.))
                     .on_drag_move(cx.listener(
-                        |this, event: &DragMoveEvent<SidebarDrag>, window, cx| {
-                            this.resize_sidebar(event, window, cx);
+                        move |this, event: &DragMoveEvent<SidebarDrag>, window, cx| {
+                            this.resize_sidebar(event, window, cx, layout);
                         },
                     ))
-                    // The vertical tab navigator remains independent of the Files panel.
-                    .when(tabs_width > 0., |row| {
+                    .when(vertical_tabs, |row| {
                         row.child(
                             div()
                                 .id("vertical-tab-panel")
                                 .debug_selector(|| "tabs-slide-row".into())
-                                .w(rems(tabs_width / 16.))
-                                .mr(rems((tabs_gap - 6.) / 16.))
+                                .w(rems(layout.tabs.width / 16.))
+                                .min_w_0()
+                                .max_w(rems(layout.tabs.width / 16.))
+                                .mr(rems((layout.tabs.gap - ROW_GAP) / 16.))
                                 .flex_none()
                                 .h_full()
                                 .relative()
@@ -497,12 +621,13 @@ impl Render for Workspace {
                                         this.open_empty_area_menu(event.position, window, cx);
                                     }),
                                 )
-                                .child(sidebar_surface(Side::Tabs, self.render_tab_sidebar(cx)))
-                                .when(
-                                    tabs_resizing
-                                        || (vertical_tabs && !self.sidebar_compact && !tabs_moving),
-                                    |column| column.child(self.sidebar_handle(Side::Tabs, cx)),
-                                ),
+                                .child(sidebar_surface(
+                                    Side::Tabs,
+                                    self.render_tab_sidebar(layout.tabs_compact, cx),
+                                ))
+                                .when(!layout.tabs_compact && layout.tabs.width > 0., |column| {
+                                    column.child(self.sidebar_handle(Side::Tabs, cx))
+                                }),
                         )
                     })
                     .child(
@@ -514,7 +639,7 @@ impl Render for Workspace {
                             .h_full()
                             .debug_selector(|| "sidebar-adjacent-body".into())
                             .child(self.render_body(window, cx))
-                            .child(self.measure_conversation()),
+                            .children(dock_overlay),
                     )
                     .children(browser_dock)
                     .when(devices_docked, |row| row.child(self.devices.clone()))
@@ -524,7 +649,9 @@ impl Render for Workspace {
                             div()
                                 .id("files-sidebar-panel")
                                 .w(rems(files_width / 16.))
-                                .ml(rems((files_gap - 6.) / 16.))
+                                .min_w_0()
+                                .max_w(rems(files_width / 16.))
+                                .ml(rems((files_gap - ROW_GAP) / 16.))
                                 .flex_none()
                                 .h_full()
                                 .relative()
@@ -557,6 +684,7 @@ impl Render for Workspace {
                     Overlay::Profiles(view) => (view.clone().into_any_element(), false),
                     Overlay::CodexAccounts(view) => (view.clone().into_any_element(), false),
                     Overlay::Review(view) => (view.clone().into_any_element(), false),
+                    Overlay::Worktree(view) => (view.clone().into_any_element(), false),
                     // First-run screens still cover the whole window.
                     Overlay::Onboarding(view) => (view.clone().into_any_element(), true),
                     Overlay::Welcome(view) => (view.clone().into_any_element(), true),
@@ -597,11 +725,10 @@ impl Render for Workspace {
 
 impl Workspace {
     /// The title bar's device panel button, while "Use devices" is on.
-    fn render_devices_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_devices_button(&self, open: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !crate::features::devices::hub(cx).read(cx).prefs().enabled {
             return None;
         }
-        let open = self.devices.read(cx).visible();
         Some(
             div()
                 // Clicks here are not title-bar drags.
@@ -633,12 +760,39 @@ mod tests {
         // edge, so one rule covers both sidebars.
         let mut gesture = SidebarGesture::default();
         let saved = 420.;
-        assert_eq!(shown_sidebar_width(saved, 800.), 320.);
+        let rendered = shown_sidebar_width(saved, 800.);
+        assert_eq!(rendered, 320.);
         for pointer in [320., 370.] {
             let action = gesture.update(pointer, 800., true, true);
-            assert_eq!(drag_saved_width(action, pointer, 800., saved), None);
+            assert_eq!(
+                drag_saved_width(action, pointer, saved, rendered, rendered, None),
+                None
+            );
         }
         let action = gesture.update(300., 800., true, true);
-        assert_eq!(drag_saved_width(action, 300., 800., saved), Some(300.));
+        assert_eq!(
+            drag_saved_width(action, 300., saved, rendered, rendered, None),
+            Some(300.)
+        );
+    }
+
+    /// Several moves can land before the row paints again: a saved width
+    /// above the painted one that this same gesture wrote is not a capped
+    /// edge, so the next outward move still saves.
+    #[test]
+    fn moves_before_a_redraw_keep_saving_the_gestures_own_width() {
+        let mut gesture = SidebarGesture::default();
+        let rendered = 260.;
+        let action = gesture.update(410., 1600., true, true);
+        assert_eq!(
+            drag_saved_width(action, 410., 350., rendered, 1000., Some(350.)),
+            Some(410.)
+        );
+        // A saved width the gesture didn't write still reads as capped.
+        let action = gesture.update(420., 1600., true, true);
+        assert_eq!(
+            drag_saved_width(action, 420., 480., rendered, 1000., Some(350.)),
+            None
+        );
     }
 }

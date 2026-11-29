@@ -89,6 +89,7 @@ impl Workspace {
         };
         h_flex()
             .id("workspace-chip")
+            .debug_selector(|| "workspace-chip".into())
             .h(rems(TITLE_ITEM / 16.))
             .pl(rems(5. / 16.))
             .pr(rems(6. / 16.))
@@ -163,6 +164,7 @@ impl Workspace {
         let weak = cx.entity().downgrade();
         h_flex()
             .id("horizontal-tab-strip")
+            .debug_selector(|| "horizontal-tab-strip".into())
             .gap(px(2.))
             .min_w_0()
             .children(space.tabs.iter().enumerate().map(|(i, tab)| {
@@ -187,6 +189,7 @@ impl Workspace {
                     (None, Some(saved)) => sidebars::saved_title(saved),
                     _ => SharedString::default(),
                 };
+                let branch = self.worktree_tab_branch(tab);
                 let icon_color = if active { ui::petal() } else { ui::faint() };
                 let is_tab_selected = self.is_tab_selected(self.current, tab.id);
                 let drag = TabDrag {
@@ -306,6 +309,10 @@ impl Workspace {
                                     .whitespace_nowrap()
                                     .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                                     .when(!self.popups_open(), |d| {
+                                        let title = branch.as_ref().map_or_else(
+                                            || title.clone(),
+                                            |branch| format!("{title} · {branch}").into(),
+                                        );
                                         let tip: SharedString = match background
                                             .describe_in(crate::shared::i18n::language())
                                         {
@@ -323,6 +330,7 @@ impl Workspace {
                             }
                         },
                     )
+                    .children(branch.map(Self::worktree_branch_label))
                     .when(count > 1, |d| {
                         d.child(
                             div()
@@ -703,6 +711,7 @@ impl Workspace {
                     && tab.state.contains(&id)
                 {
                     tab.state.set_focused(id);
+                    cx.emit(WorkspaceEvent::ActivePaneChanged);
                     cx.notify();
                 }
             }))
@@ -712,12 +721,13 @@ impl Workspace {
                 cx.listener(move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
                     let bounds = event.bounds;
                     let position = event.event.position;
-                    let hint =
-                        (bounds.contains(&position) && event.drag(cx).pane != id).then(|| {
-                            let x = (position.x - bounds.left()) / bounds.size.width;
-                            let y = (position.y - bounds.top()) / bounds.size.height;
-                            (id, DropZone::at(x, y))
-                        });
+                    let hint = (bounds.contains(&position)
+                        && this.can_drop_pane(event.drag(cx).pane, id))
+                    .then(|| {
+                        let x = (position.x - bounds.left()) / bounds.size.width;
+                        let y = (position.y - bounds.top()) / bounds.size.height;
+                        (id, DropZone::at(x, y))
+                    });
                     match hint {
                         Some(hint) if this.drop_hint != Some(hint) => {
                             this.drop_hint = Some(hint);
@@ -871,7 +881,8 @@ pub(super) fn new_tab_menu(
     let item = |icon: IconName, label: &'static str, detail: &'static str, keys: &'static str| {
         PopupMenuItem::element(move |_, _| menu_row(icon, label, detail, keys))
     };
-    let (agent, terminal, canvas, tower) = (weak.clone(), weak.clone(), weak.clone(), weak);
+    let (agent, terminal, canvas, browser, tower) =
+        (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
     menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
         .item(
             item(
@@ -908,6 +919,17 @@ pub(super) fn new_tab_menu(
                 let _ = canvas.update(cx, |this, cx| {
                     this.on_new_canvas_tab(&NewCanvasTab, window, cx)
                 });
+            }),
+        )
+        .item(
+            item(
+                IconName::Globe,
+                crate::shared::i18n::t("New browser tab"),
+                crate::shared::i18n::t("An empty page in this workspace"),
+                ui::platform_shortcut("⌘⌥⇧B", "Ctrl+Alt+Shift+B"),
+            )
+            .on_click(move |_, window, cx| {
+                let _ = browser.update(cx, |this, cx| this.open_browser_tab(window, cx));
             }),
         )
         .item(
@@ -1018,6 +1040,7 @@ mod tests {
                         ],
                         current: 0,
                         panes: HashMap::new(),
+                        agent_worktrees: HashMap::new(),
                         next_id: 0,
                         overlay: None,
                         web_shown: Default::default(),
@@ -1027,7 +1050,6 @@ mod tests {
                         tabs_sidebar_motion: Default::default(),
                         files_sidebar_motion: Default::default(),
                         sidebar_compact: false,
-                        tabs_sidebar_hidden: false,
                         tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         badge_picker: None,
@@ -1050,7 +1072,6 @@ mod tests {
                         opened_outside: Default::default(),
                         canvas_outside: Default::default(),
                         browser_dock_drag: None,
-                        browser_dock_room: Default::default(),
                         resume_welcome: None,
                         drop_hint: None,
                         closed: Vec::new(),

@@ -1,6 +1,8 @@
 //! Commit history for the Git pane: the `git log` records it reads and the
 //! lanes of the graph drawn beside them.
 
+use std::collections::{HashMap, HashSet};
+
 /// `git log` arguments whose output [`parse_log`] reads: each commit starts
 /// with `\x1e`, its fields are split by NUL, and `--shortstat`'s line follows.
 /// `--topo-order` keeps a merged branch's commits together, between the
@@ -13,6 +15,25 @@ pub const LOG_ARGS: &[&str] = &[
     "--no-color",
     "--format=%x1e%H%x00%P%x00%an%x00%ae%x00%ct%x00%D%x00%s%x00%(trailers:key=Co-authored-by,valueonly,separator=%x1f)",
 ];
+
+/// How the History view walks and displays a commit graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphMode {
+    #[default]
+    Smart,
+    FirstParent,
+    Full,
+}
+
+impl GraphMode {
+    /// The same revision-walk options for the initial read, count and pages.
+    pub fn walk_args(self) -> &'static [&'static str] {
+        match self {
+            Self::FirstParent => &["--first-parent"],
+            Self::Smart | Self::Full => &[],
+        }
+    }
+}
 
 /// A ref pointing at a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +268,24 @@ pub struct Graph {
     pub width: usize,
 }
 
+/// Columns needed by one visible batch: the main line, commit nodes and
+/// both endpoints of every fork or join. Straight-through lanes without
+/// any of those in the batch do not need a column.
+pub fn visible_lanes<'a>(rows: impl Iterator<Item = &'a GraphRow>) -> Vec<usize> {
+    let mut lanes = vec![0];
+    for row in rows {
+        lanes.push(row.lane);
+        for edge in row.top.iter().chain(&row.bottom) {
+            if edge.from != edge.to {
+                lanes.extend([edge.from, edge.to]);
+            }
+        }
+    }
+    lanes.sort_unstable();
+    lanes.dedup();
+    lanes
+}
+
 struct Slot {
     /// The commit this lane is waiting for.
     hash: String,
@@ -385,6 +424,99 @@ pub fn layout(commits: &[Commit]) -> Graph {
         });
     }
     Graph { rows, width }
+}
+
+/// Display rows refer back to the original, unprojected commits by index.
+pub struct VisibleHistory {
+    pub indices: Vec<usize>,
+    pub graph: Graph,
+    /// Counts of loaded secondary commits by owning merge, even when expanded.
+    pub counts: HashMap<String, usize>,
+}
+
+/// Project loaded commits for display without changing their original parents.
+pub fn visible_history(
+    commits: &[Commit],
+    mode: GraphMode,
+    expanded: &HashSet<String>,
+) -> VisibleHistory {
+    let graph = match mode {
+        GraphMode::Smart => return folded_history(commits, expanded),
+        GraphMode::FirstParent => {
+            let mut projected = commits.to_vec();
+            for commit in &mut projected {
+                commit.parents.truncate(1);
+            }
+            layout(&projected)
+        }
+        GraphMode::Full => layout(commits),
+    };
+    VisibleHistory {
+        indices: (0..commits.len()).collect(),
+        graph,
+        counts: HashMap::new(),
+    }
+}
+
+/// Group secondary ancestry under its first encountered mainline merge.
+fn folded_history(commits: &[Commit], expanded: &HashSet<String>) -> VisibleHistory {
+    let by_hash: HashMap<_, _> = commits.iter().map(|c| (c.hash.as_str(), c)).collect();
+    let mut mainline = HashSet::new();
+    let mut next = commits.first();
+    while let Some(commit) = next {
+        if !mainline.insert(commit.hash.as_str()) {
+            break;
+        }
+        next = commit
+            .parents
+            .first()
+            .and_then(|hash| by_hash.get(hash.as_str()).copied());
+    }
+    // Topological order puts children before parents. Propagating ownership
+    // along secondary ancestry is linear in the loaded graph.
+    let mut owner: HashMap<&str, &str> = HashMap::new();
+    let mut counts = HashMap::new();
+    let mut indices = Vec::new();
+    for (index, commit) in commits.iter().enumerate() {
+        if mainline.contains(commit.hash.as_str()) {
+            indices.push(index);
+            for parent in commit.parents.iter().skip(1) {
+                if !mainline.contains(parent.as_str()) {
+                    owner.entry(parent).or_insert(commit.hash.as_str());
+                }
+            }
+        } else if let Some(merge) = owner.get(commit.hash.as_str()).copied() {
+            *counts.entry(merge.to_string()).or_insert(0) += 1;
+            if expanded.contains(merge) {
+                indices.push(index);
+            }
+            for parent in &commit.parents {
+                if !mainline.contains(parent.as_str()) {
+                    owner.entry(parent).or_insert(merge);
+                }
+            }
+        } else {
+            // Do not hide unrelated commits if the input contains more tips.
+            indices.push(index);
+        }
+    }
+    let visible: HashSet<_> = indices.iter().map(|&i| commits[i].hash.as_str()).collect();
+    let projected: Vec<_> = indices
+        .iter()
+        .map(|&i| {
+            let mut commit = commits[i].clone();
+            // Hidden or not-yet-loaded parents do not consume phantom lanes.
+            commit
+                .parents
+                .retain(|parent| visible.contains(parent.as_str()));
+            commit
+        })
+        .collect();
+    VisibleHistory {
+        indices,
+        graph: layout(&projected),
+        counts,
+    }
 }
 
 /// The leftmost free lane, appending one if all are taken.
@@ -529,6 +661,53 @@ mod tests {
         );
         assert_eq!(merged_branch("Fix the merge of two lists"), None);
         assert_eq!(merged_branch("Merge branch ''"), None);
+    }
+
+    #[test]
+    fn smart_folds_loaded_secondary_ancestry_and_expands_only_the_chosen_merge() {
+        let commits = [
+            commit("m2", &["m1", "y"], "Merge branch 'y'"),
+            commit("y", &["m1"], ""),
+            commit("m1", &["base", "x"], "Merge branch 'x'"),
+            commit("x", &["x1"], ""),
+            commit("x1", &["base"], ""),
+            commit("base", &[], ""),
+        ];
+        let mut expanded = std::collections::HashSet::new();
+        let folded = visible_history(&commits, GraphMode::Smart, &expanded);
+        assert_eq!(folded.indices, [0, 2, 5]);
+        assert_eq!(folded.graph.width, 1);
+        assert_eq!(folded.counts, [("m2".into(), 1), ("m1".into(), 2)].into());
+
+        expanded.insert("m1".into());
+        let open = visible_history(&commits, GraphMode::Smart, &expanded);
+        assert_eq!(open.indices, [0, 2, 3, 4, 5]);
+        assert_eq!(open.graph.width, 2);
+        assert_eq!(open.graph.rows[2].branch.as_deref(), Some("x"));
+        assert_eq!(open.counts, folded.counts);
+        assert_eq!(commits[0].parents, ["m1", "y"]);
+        assert_eq!(commits[2].parents, ["base", "x"]);
+    }
+
+    #[test]
+    fn full_keeps_the_previous_graph_and_first_parent_only_projects_its_edges() {
+        let commits = [
+            commit("merge", &["base", "side"], "Merge branch 'side'"),
+            commit("side", &["base"], ""),
+            commit("base", &[], ""),
+        ];
+        let expanded = std::collections::HashSet::new();
+        let full = visible_history(&commits, GraphMode::Full, &expanded);
+        assert_eq!(full.indices, [0, 1, 2]);
+        assert_eq!(full.graph, layout(&commits));
+        assert!(full.counts.is_empty());
+
+        let main = [commits[0].clone(), commits[2].clone()];
+        let first = visible_history(&main, GraphMode::FirstParent, &expanded);
+        assert_eq!(first.indices, [0, 1]);
+        assert_eq!(first.graph.width, 1);
+        assert!(first.counts.is_empty());
+        assert_eq!(main[0].parents, ["base", "side"]);
     }
 
     #[test]

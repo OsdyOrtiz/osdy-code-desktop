@@ -16,18 +16,48 @@ const SPACE_SCALE: f32 = 1.1;
 pub(super) const INDENT: f32 = 22.;
 
 impl Workspace {
+    /// Toggle the navigator between its expanded panel and compact rail.
+    pub(super) fn sidebar_compact_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (icon, tip) = if self.sidebar_compact {
+            (IconName::PanelLeftOpen, t("Expand workspace sidebar"))
+        } else {
+            (IconName::PanelLeftClose, t("Compact workspace sidebar"))
+        };
+        h_flex()
+            .id("workspace-sidebar-compact-toggle")
+            .debug_selector(|| "workspace-sidebar-compact-toggle".into())
+            .size(rems(34. / 16.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(ui::muted())
+            .hover(|d| d.bg(ui::surface_hover()))
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar_compact(cx)))
+            .child(Icon::new(icon))
+    }
+
     /// The search field; it filters the tabs of every workspace.
-    pub(super) fn sidebar_search(&self) -> Div {
-        h_flex().flex_none().px_2().pb_1p5().child(
-            ui::field()
-                .flex_1()
-                .min_w_0()
-                .h(rems(30. / 16.))
-                // The field's own Cut/Copy/Paste menu is the only one.
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(Icon::new(IconName::Search).small().text_color(ui::faint()))
-                .child(Input::new(&self.tab_search).appearance(false).small()),
-        )
+    pub(super) fn sidebar_search(&self, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .flex_none()
+            .px_2()
+            .pb_1p5()
+            .gap_1()
+            .child(self.sidebar_compact_button(cx))
+            .child(
+                ui::field()
+                    .debug_selector(|| "workspace-sidebar-search".into())
+                    .flex_1()
+                    .min_w_0()
+                    .h(rems(30. / 16.))
+                    // The field's own Cut/Copy/Paste menu is the only one.
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(Icon::new(IconName::Search).small().text_color(ui::faint()))
+                    .child(Input::new(&self.tab_search).appearance(false).small()),
+            )
     }
 
     /// Workspace `index`'s tabs that match the search.
@@ -136,7 +166,7 @@ impl Workspace {
     }
 
     /// A tab as a 26 px row: kind icon in its state's tone, title, pin,
-    /// status dot and pane count; the shown tab raised, with the accent
+    /// activity indicator and pane count; the shown tab raised, with the accent
     /// marker on its left. Selected tabs, the shown one included, are raised
     /// and ringed in petal.
     pub(super) fn tab_row(
@@ -147,11 +177,16 @@ impl Workspace {
     ) -> AnyElement {
         let tip = tab.tooltip();
         let selected = self.is_tab_selected(tab.space, tab.id);
+        let id = tab.id;
+        let close_tip: SharedString = crate::shared::i18n::t("Close tab \"{title}\"")
+            .replace("{title}", &tab.title)
+            .into();
         let row = h_flex()
             .id(SharedString::from(format!(
                 "sidebar-tab-{}-{}",
                 tab.space, tab.index
             )))
+            .group("sidebar-tab")
             .relative()
             .flex_none()
             .w_full()
@@ -186,25 +221,53 @@ impl Workspace {
             .child(Self::tab_icon(tab))
             .child(self.tab_title(
                 tab,
-                12.5,
+                ui::SIDEBAR_TEXT_SIZE,
                 if tab.shown { ui::fg() } else { ui::muted() },
                 cx,
             ))
+            .children(tab.branch.clone().map(Self::worktree_branch_label))
             .when(tab.pinned, |d| {
                 d.child(Icon::new(IconName::Pin).xsmall().text_color(ui::faint()))
             })
-            .children(tab.status_dot())
+            .children(tab_status(tab.light(), false, cx.reduce_motion(), 6.))
             .children(ui::background_marks(tab.background))
             .when(tab.panes > 1, |d| {
                 d.child(
                     div()
                         .flex_none()
                         .font_family(ui::mono())
-                        .text_size(ui::code_rems(10.5))
+                        .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
                         .text_color(ui::faint())
                         .child(tab.panes.to_string()),
                 )
-            });
+            })
+            .child(
+                div()
+                    .id(("sidebar-close-tab", id))
+                    .flex_none()
+                    .size(rems(18. / 16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .text_color(ui::faint())
+                    // Reserve the same space in every row, even before hover.
+                    .when(!tab.shown, |d| {
+                        d.invisible().group_hover("sidebar-tab", |s| s.visible())
+                    })
+                    // No `.occlude()`: it would stop the row from counting as
+                    // hovered, hiding this button the moment the pointer
+                    // reaches it. Mouse-down (either button) and click stop propagation.
+                    .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
+                    .tooltip(move |window, cx| Tooltip::new(close_tip.clone()).build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab_by_id(id, window, cx);
+                    }))
+                    .child(Icon::new(IconName::X).xsmall()),
+            );
         self.tab_row_behavior(row, tab, cx)
     }
 
@@ -266,7 +329,7 @@ impl Workspace {
                             .text_color(ui::fg())
                             .child(title),
                     )
-                    .children(light.map(|light| ui::light_dot(light, 6.)))
+                    .children(tab_status(light, false, cx.reduce_motion(), 6.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(pane) = pane {
                             this.reveal_pane(pane, window, cx);
@@ -382,7 +445,7 @@ impl Workspace {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(rems(12.5 * SPACE_SCALE / 16.))
+                                    .text_size(rems(ui::SIDEBAR_TEXT_SIZE * SPACE_SCALE / 16.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if space.current { ui::fg() } else { ui::muted() })
                                     .child(space.name.clone()),
@@ -395,7 +458,7 @@ impl Workspace {
                         div()
                             .flex_none()
                             .font_family(ui::mono())
-                            .text_size(ui::code_rems(10.5 * SPACE_SCALE))
+                            .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE * SPACE_SCALE))
                             .text_color(ui::faint())
                             .child(space.tabs.to_string()),
                     ),

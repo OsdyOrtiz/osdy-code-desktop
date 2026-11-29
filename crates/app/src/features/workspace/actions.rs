@@ -69,6 +69,29 @@ impl Workspace {
         self.open_tab(PaneKind::Canvas, cwd, None, None, window, cx);
     }
 
+    pub(super) fn on_new_browser_tab(
+        &mut self,
+        _: &NewBrowserTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_browser_tab(window, cx);
+    }
+
+    pub(super) fn open_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root().to_path_buf();
+        self.open_tab(PaneKind::Browser, root, None, None, window, cx);
+    }
+
+    pub(super) fn on_new_browser_card(
+        &mut self,
+        _: &NewBrowserCard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_blank_card(window, cx);
+    }
+
     pub(super) fn on_close_tab(
         &mut self,
         _: &CloseTab,
@@ -193,13 +216,24 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.toggle_sidebar(cx);
+        self.request_sidebar(cx);
+    }
+
+    pub(super) fn request_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_visible && self.files_sidebar_motion.suspended {
+            self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
+            cx.notify();
+        } else {
+            self.toggle_sidebar(cx);
+        }
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.files_sidebar_motion
             .retarget(self.sidebar_visible, cx.reduce_motion());
         self.sidebar_visible = !self.sidebar_visible;
+        self.files_sidebar_motion.requested_at = self.sidebar_visible.then(std::time::Instant::now);
+        self.files_sidebar_motion.suspended = false;
         cx.emit(WorkspaceEvent::FilesVisibilityChanged(
             self.files_sidebar_visible(),
         ));
@@ -294,6 +328,7 @@ impl Workspace {
             // An install is running: the screen stays until it ends.
             Some((Overlay::Onboarding(view), _)) if view.read(cx).busy() => {}
             Some((Overlay::Welcome(view), _)) if view.read(cx).busy(cx) => {}
+            Some((Overlay::Worktree(view), _)) if view.read(cx).busy() => {}
             Some(_) => self.close_overlay(window, cx),
             None => cx.propagate(),
         }

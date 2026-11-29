@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use gentle_core::browser::{CardLayout, LAYOUT_KEY, Profile};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -38,7 +38,9 @@ pub mod automation;
 pub mod cli;
 pub mod external;
 mod surface;
+mod tab;
 pub use surface::WebSurface;
+pub use tab::{BrowserTabChanged, BrowserView};
 
 /// The `browser` tool every agent loads (`gentle-browser.ts`), written into
 /// the app's extensions folder with this executable's path in it.
@@ -67,6 +69,15 @@ enum Choosing {
     /// Clear website data…: the confirmation.
     Clearing,
 }
+
+/// The card's Ask the agent field.
+struct Asking {
+    input: Entity<InputState>,
+    placeholder_language: gentle_core::i18n::Language,
+    _enter: Subscription,
+}
+
+const ASK_PLACEHOLDER: &str = "Ask the agent to do something here · Return sends";
 
 /// The scheme the app serves its own isolated pages from (generative UI's
 /// HTML), so they get an origin of their own and nothing from the web.
@@ -119,6 +130,7 @@ type Escapes = async_channel::Sender<()>;
 struct Relays {
     popups: Option<Popups>,
     escapes: Option<Escapes>,
+    page_loads: Option<async_channel::Sender<String>>,
 }
 
 /// The web view keeps the keyboard, so Esc inside a page never reaches the
@@ -144,6 +156,15 @@ fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBu
             wry::NewWindowResponse::Deny
         }),
         None => builder,
+    };
+    let builder = if let Some(loads) = relays.page_loads {
+        builder.with_on_page_load_handler(move |event, url| {
+            if matches!(event, wry::PageLoadEvent::Finished) && tab::allowed_address(&url) {
+                let _ = loads.force_send(url);
+            }
+        })
+    } else {
+        builder
     };
     match relays.escapes {
         Some(escapes) => builder
@@ -427,6 +448,9 @@ pub enum BrowserEvent {
     Hide,
     /// The card's X button: close it, page and all (as the tray's X).
     Close,
+    /// Ask the agent: what the user wants done on this page, trimmed and
+    /// not empty.
+    Ask(String),
     /// Docked or floated: the window lays its cards out again.
     Layout,
 }
@@ -492,10 +516,16 @@ pub struct BrowserPanel {
     repository: Option<String>,
     /// The profile chooser over the page, while it is open.
     choosing: Option<Choosing>,
+    /// The Ask the agent field under the header, while it is open.
+    asking: Option<Asking>,
+    /// A workspace tab replaces the card's static address with an input.
+    tab_address: Option<tab::Address>,
     /// A screen covers the window (see [`Self::set_covered`]).
     screen_covered: bool,
+    responsive_suspended: bool,
     /// Docked in the window's right column, or floating over the window.
     mode: Mode,
+    requested_at: Instant,
     card: CardState,
     /// The page itself.
     surface: Entity<WebSurface>,
@@ -531,12 +561,16 @@ impl BrowserPanel {
             driven: false,
             repository: None,
             choosing: None,
+            asking: None,
+            tab_address: None,
             screen_covered: false,
+            responsive_suspended: false,
             mode: if card_layout(cx).docked {
                 Mode::Docked
             } else {
                 Mode::Floating
             },
+            requested_at: Instant::now(),
             card: CardState::new(opening_frame(cx)),
             surface,
             focus: cx.focus_handle(),
@@ -552,9 +586,18 @@ impl BrowserPanel {
         self.mode
     }
 
+    pub(crate) fn requested_at(&self) -> Instant {
+        self.requested_at
+    }
+
+    pub(crate) fn request_attention(&mut self) {
+        self.requested_at = Instant::now();
+    }
+
     /// Dock the card or float it; later cards open the same way.
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
+        self.request_attention();
         if self.card.maximized() {
             self.card.toggle_maximized();
         }
@@ -644,6 +687,23 @@ impl BrowserPanel {
         self.cover(cx);
     }
 
+    pub(crate) fn responsive_suspended(&self) -> bool {
+        self.responsive_suspended
+    }
+
+    pub(crate) fn set_card_placement(
+        &mut self,
+        covered: bool,
+        suspended: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.responsive_suspended = suspended;
+        if suspended {
+            self.card.end_drag();
+        }
+        self.set_covered(covered || suspended, cx);
+    }
+
     /// The page's native view hides under a screen and under the profile
     /// chooser (it would draw over both).
     fn cover(&mut self, cx: &mut Context<Self>) {
@@ -684,10 +744,13 @@ impl BrowserPanel {
         input.update(cx, |state, cx| state.focus(window, cx));
         let subscription = cx.subscribe_in(&input, window, |this, input, event, _, cx| {
             if let InputEvent::PressEnter { .. } = event {
-                let name = input.read(cx).value().trim().to_string();
-                if !name.is_empty() {
-                    add_named_profile(&name, cx);
-                    this.pick_profile(Profile::Named(name), cx);
+                // A builtin's name (Shared, Agent…) is refused: it would
+                // come back as that profile when the page is restored.
+                if let Some(profile) = Profile::named(&input.read(cx).value()) {
+                    if let Profile::Named(name) = &profile {
+                        add_named_profile(name, cx);
+                    }
+                    this.pick_profile(profile, cx);
                 }
             }
         });
@@ -699,6 +762,39 @@ impl BrowserPanel {
             }),
             cx,
         );
+    }
+
+    /// Open or close the Ask the agent field; open, it takes the keyboard.
+    fn toggle_asking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking.take().is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(t(ASK_PLACEHOLDER)));
+            input.update(cx, |state, cx| state.focus(window, cx));
+            let subscription = cx.subscribe_in(&input, window, |_, input, event, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let text = input.read(cx).value().trim().to_string();
+                    if !text.is_empty() {
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                        cx.emit(BrowserEvent::Ask(text));
+                    }
+                }
+            });
+            self.asking = Some(Asking {
+                input,
+                placeholder_language: language(),
+                _enter: subscription,
+            });
+        }
+        cx.notify();
+    }
+
+    /// The Ask the agent field, under the header.
+    fn ask_row(asking: &Asking) -> AnyElement {
+        h_flex()
+            .flex_shrink_0()
+            .px(px(floating::GRIP))
+            .pb_1()
+            .child(Input::new(&asking.input).small())
+            .into_any_element()
     }
 
     fn clear_data(&mut self, cx: &mut Context<Self>) {
@@ -748,7 +844,8 @@ impl BrowserPanel {
 
     /// The keyboard is in this card: on the card itself, or in its page.
     pub fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx) || self.surface.read(cx).has_keyboard()
+        !self.responsive_suspended
+            && (self.focus.contains_focused(window, cx) || self.surface.read(cx).has_keyboard())
     }
 
     /// Fill the window (a floating card; a docked one stays in its column).
@@ -828,6 +925,7 @@ impl BrowserPanel {
         let url = self.url.clone();
         let maximized = self.card.maximized();
         let docked = self.mode == Mode::Docked;
+        let card = self.tab_address.is_none();
         let profile_label = self.profile(cx).localized_label(language());
         h_flex()
             .id("browser-header")
@@ -837,7 +935,7 @@ impl BrowserPanel {
             .gap_2()
             .items_center()
             // A docked card stays in its column: no moving, no maximizing.
-            .when(!docked, |header| {
+            .when(card && !docked, |header| {
                 header.cursor(CursorStyle::OpenHand).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -860,7 +958,9 @@ impl BrowserPanel {
                     .truncate()
                     .child(title),
             )
-            .child(
+            .child(if let Some(input) = &self.tab_address {
+                input.element()
+            } else {
                 div()
                     .min_w_0()
                     .flex_1()
@@ -868,14 +968,37 @@ impl BrowserPanel {
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(10.5))
                     .text_color(ui::faint())
-                    .child(address),
-            )
+                    .child(address)
+                    .into_any_element()
+            })
             .child(
                 // Buttons keep their mouse-down from starting a drag.
                 h_flex()
                     .flex_none()
                     .gap_0p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(
+                        self.tab_address
+                            .as_ref()
+                            .map(|address| address.agent_button(cx)),
+                    )
+                    .when(card, |row| {
+                        row.child(
+                            Button::new("browser-ask")
+                                .ghost()
+                                .xsmall()
+                                .icon(
+                                    Icon::new(IconName::MessageSquare)
+                                        .when(self.asking.is_some(), |icon| {
+                                            icon.text_color(ui::accent())
+                                        }),
+                                )
+                                .tooltip(t("Ask the agent to do something on this page"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_asking(window, cx)
+                                })),
+                        )
+                    })
                     .when(self.driven, |row| {
                         row.child(
                             Button::new("browser-take-over")
@@ -919,24 +1042,27 @@ impl BrowserPanel {
                             .tooltip(t("Open in your browser"))
                             .on_click(move |_, _, cx| external::open(&url, cx)),
                     )
-                    .child(
-                        Button::new("browser-dock")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(if docked {
-                                IconName::PictureInPicture2
-                            } else {
-                                IconName::PanelRight
-                            }))
-                            .tooltip(t(if docked { "Float" } else { "Dock to the right" }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_mode(
-                                    if docked { Mode::Floating } else { Mode::Docked },
-                                    cx,
-                                )
-                            })),
-                    )
-                    .when(!docked, |row| {
+                    .when(card, |row| {
+                        row.child(
+                            Button::new("browser-dock")
+                                .debug_selector(|| "browser-dock-toggle".into())
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(if docked {
+                                    IconName::PictureInPicture2
+                                } else {
+                                    IconName::PanelRight
+                                }))
+                                .tooltip(t(if docked { "Float" } else { "Dock to the right" }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_mode(
+                                        if docked { Mode::Floating } else { Mode::Docked },
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
+                    .when(card && !docked, |row| {
                         // Maximized, the way back is named: an icon among
                         // the others is easy to miss with the page this big.
                         row.child(
@@ -961,22 +1087,24 @@ impl BrowserPanel {
                             ),
                         )
                     })
-                    .child(
-                        Button::new("browser-hide")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Minus))
-                            .tooltip(t("Hide · it stays in the top bar"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Hide))),
-                    )
-                    .child(
-                        Button::new("browser-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::X))
-                            .tooltip(t("Close"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close))),
-                    ),
+                    .when(card, |row| {
+                        row.child(
+                            Button::new("browser-hide")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Minus))
+                                .tooltip(t("Hide · it stays in the top bar"))
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Hide))),
+                        )
+                        .child(
+                            Button::new("browser-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::X))
+                                .tooltip(t("Close"))
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Close))),
+                        )
+                    }),
             )
     }
 
@@ -1126,6 +1254,24 @@ impl Render for BrowserPanel {
         {
             sync_placeholder(input, "Profile name", placeholder_language, window, cx);
         }
+        if let Some(Asking {
+            input,
+            placeholder_language,
+            ..
+        }) = &mut self.asking
+        {
+            sync_placeholder(input, ASK_PLACEHOLDER, placeholder_language, window, cx);
+        }
+        if let Some(address) = &mut self.tab_address {
+            address.sync(&self.url, window, cx);
+            return v_flex()
+                .track_focus(&self.focus)
+                .size_full()
+                .child(self.header(cx))
+                .child(self.body(cx))
+                .into_any_element();
+        }
+        let ask_row = self.asking.as_ref().map(Self::ask_row);
         if self.mode == Mode::Docked {
             // The window puts it in its right column and sizes it; the
             // column's divider changes the width.
@@ -1138,6 +1284,7 @@ impl Render for BrowserPanel {
                 .bg(ui::panel())
                 .overflow_hidden()
                 .child(self.header(cx))
+                .children(ask_row)
                 .child(self.body(cx))
                 .into_any_element();
         }
@@ -1153,6 +1300,7 @@ impl Render for BrowserPanel {
             .shadow(floating::shadow(self.card.dragging()))
             .map(|card| floating::position(&self.card, card))
             .child(self.header(cx))
+            .children(ask_row)
             .child(self.body(cx))
             .children(self.grips(cx));
         let drag_layer = floating::drag_layer(

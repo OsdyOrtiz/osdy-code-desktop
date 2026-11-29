@@ -5,6 +5,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "New Tab" => "Nueva pestaña",
         "New Terminal Tab" => "Nueva pestaña de terminal",
         "New Canvas Tab" => "Nueva pestaña de lienzo",
+        "New Browser Card" => "Nueva tarjeta de navegador",
         "New Pane (Tiled)" => "Nuevo panel (en mosaico)",
         "Split Right" => "Dividir hacia la derecha",
         "Split Down" => "Dividir hacia abajo",
@@ -22,6 +23,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Profile name" => "Nombre del perfil",
         "Design · {slug}" => "Diseño · {slug}",
         "Take over" => "Tomar el control",
+        "Ask the agent to do something on this page" => "Pedirle al agente algo en esta página",
+        "paired with this browser tab" => "vinculado a esta pestaña del navegador",
+        "Ask the agent to do something here · Return sends" => {
+            "Pide al agente algo en esta página · Return envía"
+        }
         "An agent is driving this page · take it back" => {
             "Un agente controla esta página · recupera el control"
         }
@@ -32,6 +38,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Open in your browser" => "Abrir en tu navegador",
         "Float" => "Separar",
         "Dock to the right" => "Acoplar a la derecha",
+        "Suspended by layout" => "En pausa por falta de espacio",
         "Restore" => "Restaurar",
         "Restore · Esc" => "Restaurar · Esc",
         "Maximize" => "Maximizar",
@@ -94,8 +101,13 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Aún no hay recuerdos de este proyecto. el Gentleman guarda aquí decisiones, errores y hallazgos mientras trabajas."
         }
         "No memories match." => "No hay recuerdos que coincidan.",
+        "Load older memories" => "Cargar recuerdos anteriores",
         "{count} revision" => "{count} revisión",
         "{count} revisions" => "{count} revisiones",
+        "What" => "Qué",
+        "Why" => "Por qué",
+        "Where" => "Dónde",
+        "Learned" => "Aprendizajes",
         "Memory" => "Memoria",
         "Engram · all projects" => "Engram · todos los proyectos",
         "This project" => "Este proyecto",

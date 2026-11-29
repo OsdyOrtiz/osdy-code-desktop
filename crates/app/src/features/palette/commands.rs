@@ -127,6 +127,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
             PaletteAction::NewTab,
         ),
         row(
+            IconName::FolderGit,
+            "New agent in worktree…",
+            t("Create a worktree and open an agent in it"),
+            PaletteAction::NewWorktree,
+        ),
+        row(
             IconName::SquareTerminal,
             "New terminal tab",
             t("A shell in the same folder"),
@@ -140,6 +146,24 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
                 ui::platform_shortcut("⌘⇧E", "Ctrl+Alt+Shift+E"),
             ),
             PaletteAction::NewCanvasTab,
+        ),
+        row(
+            IconName::Globe,
+            "New browser tab",
+            &shortcut(
+                "An empty page in this workspace ({shortcut})",
+                ui::platform_shortcut("⌘⌥⇧B", "Ctrl+Alt+Shift+B"),
+            ),
+            PaletteAction::NewBrowserTab,
+        ),
+        row(
+            IconName::Globe,
+            "New browser card",
+            &shortcut(
+                "An empty page you or the agent can drive ({shortcut})",
+                &ui::shortcut_shift("B"),
+            ),
+            PaletteAction::NewBrowserCard,
         ),
         row(
             IconName::Building2,

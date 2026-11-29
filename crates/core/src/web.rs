@@ -94,9 +94,79 @@ pub fn same_page(a: &str, b: &str) -> bool {
     key(a) == key(b)
 }
 
+/// A URL up to and including its first path segment (`http://host:port/seg/`),
+/// where the design canvas keeps its token. `None` without such a segment.
+pub fn page_root(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host_end = rest.find('/')?;
+    let after = &rest[host_end + 1..];
+    let segment_end = after.find('/')?;
+    if segment_end == 0 {
+        return None;
+    }
+    Some(&url[..scheme.len() + 3 + host_end + 1 + segment_end + 1])
+}
+
+/// What a new, empty browser card shows until it is sent somewhere.
+pub const BLANK_PAGE: &str = "about:blank";
+
+/// The prompt a browser card's Ask the agent sends: the user's request, then
+/// which card it is about and how the `browser` tool reaches it (`tab`, as
+/// `gentle-browser tabs` names it). `None` for an empty request.
+pub fn page_request(tab: &str, url: &str, request: &str) -> Option<String> {
+    let request = request.trim();
+    if request.is_empty() {
+        return None;
+    }
+    let page = if url == BLANK_PAGE {
+        "an empty page"
+    } else {
+        url
+    };
+    Some(format!(
+        "{request}\n\n(About the app's browser card \"{tab}\", showing {page}. \
+         Act on it with the `browser` tool, tab \"{tab}\".)"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{http_url, loopback_url, same_page};
+    use super::{BLANK_PAGE, http_url, loopback_url, page_request, page_root, same_page};
+
+    #[test]
+    fn a_page_root_ends_after_the_first_path_segment() {
+        assert_eq!(
+            page_root("http://127.0.0.1:59156/Tok3n/d/demo/"),
+            Some("http://127.0.0.1:59156/Tok3n/")
+        );
+        assert_eq!(page_root("http://localhost:3000/"), None);
+        assert_eq!(page_root("http://localhost:3000"), None);
+        assert_eq!(page_root("about:blank"), None);
+    }
+
+    #[test]
+    fn a_page_request_names_the_card_and_its_page() {
+        assert_eq!(
+            page_request(
+                "page-2",
+                "http://localhost:3000/login",
+                "  test the login  "
+            )
+            .as_deref(),
+            Some(
+                "test the login\n\n(About the app's browser card \"page-2\", showing http://localhost:3000/login. \
+                 Act on it with the `browser` tool, tab \"page-2\".)"
+            )
+        );
+        assert_eq!(
+            page_request("page-1", BLANK_PAGE, "open localhost:5173").as_deref(),
+            Some(
+                "open localhost:5173\n\n(About the app's browser card \"page-1\", showing an empty page. \
+                 Act on it with the `browser` tool, tab \"page-1\".)"
+            )
+        );
+        assert_eq!(page_request("page-1", BLANK_PAGE, " \n "), None);
+    }
 
     #[test]
     fn one_page_whatever_the_trailing_slash_or_host_case() {

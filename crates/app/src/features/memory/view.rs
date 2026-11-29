@@ -1,9 +1,11 @@
 //! The memory screen: observation list, detail pane, search and scope.
 
+use gentle_core::engram::{SectionKind, parse_sections};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -13,6 +15,28 @@ use crate::shared::{
     i18n::{sync_placeholder, t},
     ui,
 };
+
+fn kind_color(kind: &str) -> Hsla {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "bugfix" | "bug" => ui::danger(),
+        "decision" => ui::purple(),
+        "architecture" => ui::info(),
+        "discovery" | "learning" => ui::teal(),
+        "pattern" => ui::success(),
+        "config" | "preference" => ui::warning(),
+        "session_summary" | "summary" => ui::champagne(),
+        _ => ui::petal(),
+    }
+}
+
+fn section_color(kind: SectionKind) -> Hsla {
+    match kind {
+        SectionKind::What => ui::info(),
+        SectionKind::Why => ui::purple(),
+        SectionKind::Where => ui::teal(),
+        SectionKind::Learned => ui::success(),
+    }
+}
 
 impl Render for MemoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -29,63 +53,66 @@ impl Render for MemoryView {
             .cloned();
         // The rows are the scroll area's own children, so `list_scroll` can
         // bring the memory the screen opened on into view.
-        let rows: Vec<AnyElement> =
-            self.items
-                .iter()
-                .enumerate()
-                .map(|(i, o)| {
-                    let id = o.id;
-                    let active = self.selected == Some(id);
-                    let row =
-                        v_flex()
-                            .id(("memory", id as u64))
-                            .px_3()
-                            .py_2()
-                            .gap_1()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(transparent_black())
-                            .when(active, |d| {
-                                d.bg(ui::raised()).border_color(ui::border_strong())
-                            })
-                            .when(!active, |d| d.hover(|d| d.bg(ui::surface_hover())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected = Some(id);
-                                cx.notify();
-                            }))
+        let rows: Vec<AnyElement> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let id = o.id;
+                let active = self.selected == Some(id);
+                let row = v_flex()
+                    .id(("memory", id as u64))
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(transparent_black())
+                    .when(active, |d| {
+                        d.bg(ui::raised()).border_color(ui::border_strong())
+                    })
+                    .when(!active, |d| d.hover(|d| d.bg(ui::surface_hover())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = Some(id);
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(ui::chip(o.kind.clone(), kind_color(&o.kind)).flex_shrink_0())
                             .child(
-                                h_flex()
-                                    .gap_2()
+                                div()
+                                    .flex_1()
                                     .min_w_0()
-                                    .child(ui::chip(o.kind.clone(), ui::petal()).flex_shrink_0())
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .text_color(ui::fg())
-                                            .child(o.title.clone()),
-                                    ),
-                            )
-                            .child(div().truncate().text_xs().text_color(ui::faint()).child(
-                                format!(
-                        "{}{}",
-                        o.updated_at
-                            .get(..16)
-                            .unwrap_or(&o.updated_at)
-                            .replace('T', " "),
-                        o.project
-                            .as_ref()
-                            .filter(|_| self.all_projects)
-                            .map(|p| format!(" · {p}"))
-                            .unwrap_or_default()
-                    ),
-                            ));
-                    ui::appear(("memory-row", i), div().child(row)).into_any_element()
-                })
-                .collect();
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(ui::fg())
+                                    .child(o.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(ui::faint())
+                            .child(format!(
+                                "{}{}",
+                                o.updated_at
+                                    .get(..16)
+                                    .unwrap_or(&o.updated_at)
+                                    .replace('T', " "),
+                                o.project
+                                    .as_ref()
+                                    .filter(|_| self.all_projects)
+                                    .map(|p| format!(" · {p}"))
+                                    .unwrap_or_default()
+                            )),
+                    );
+                ui::appear(("memory-row", i), div().child(row)).into_any_element()
+            })
+            .collect();
 
         let body: AnyElement = if let Some(error) = &self.error {
             div()
@@ -130,7 +157,7 @@ impl Render for MemoryView {
                         .text_center()
                         .text_sm()
                         .text_color(ui::muted())
-                        .child(t(if self.query.read(cx).value().is_empty() {
+                        .child(t(if self.listed.is_empty() {
                             "Nothing remembered for this project yet. el Gentleman saves decisions, bugs and discoveries here as you work."
                         } else {
                             "No memories match."
@@ -155,7 +182,20 @@ impl Render for MemoryView {
                         .flex_col()
                         .gap_0p5()
                         .p_2()
-                        .children(rows),
+                        .children(rows)
+                        .when(self.more, |d| {
+                            d.child(
+                                h_flex().pt_1().child(
+                                    Button::new("memory-more")
+                                        .small()
+                                        .ghost()
+                                        .icon(Icon::new(IconName::ChevronDown))
+                                        .label(t("Load older memories"))
+                                        .loading(self.loading)
+                                        .on_click(cx.listener(|this, _, _, cx| this.load_more(cx))),
+                                ),
+                            )
+                        }),
                 )
                 .child(
                     v_flex()
@@ -181,9 +221,9 @@ impl Render for MemoryView {
                                     .flex_wrap()
                                     .gap_1()
                                     .child(ui::chip(format!("#{}", o.id), ui::faint()))
-                                    .child(ui::chip(o.kind.clone(), ui::petal()))
+                                    .child(ui::chip(o.kind.clone(), kind_color(&o.kind)))
                                     .when(!o.scope.is_empty(), |d| {
-                                        d.child(ui::chip(o.scope.clone(), ui::info()))
+                                        d.child(ui::chip(o.scope.clone(), ui::petal()))
                                     })
                                     .when_some(o.topic_key.clone(), |d, k| {
                                         d.child(ui::chip(k, ui::champagne()))
@@ -204,13 +244,55 @@ impl Render for MemoryView {
                                     }),
                             )
                             .child(
-                                ui::card().p_4().child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(ui::fg())
-                                        .whitespace_normal()
-                                        .child(o.content.clone()),
-                                ),
+                                if let Some(sections) = parse_sections(&o.content) {
+                                    ui::card()
+                                        .p_4()
+                                        .gap_4()
+                                        .children(sections.into_iter().enumerate().map(
+                                            |(idx, section)| {
+                                                let color = section_color(section.kind);
+                                                v_flex()
+                                                    .gap_1p5()
+                                                    .child(h_flex().child(ui::chip(
+                                                        t(section.kind.label()),
+                                                        color,
+                                                    )))
+                                                    .child(
+                                                        div().text_sm().text_color(ui::fg()).child(
+                                                            TextView::markdown(
+                                                                SharedString::from(format!(
+                                                                    "memory-sec-{}-{}",
+                                                                    o.id, idx
+                                                                )),
+                                                                section.body,
+                                                            )
+                                                            .selectable(true)
+                                                            .style(ui::prose_style())
+                                                            .list_style(ui::prose_list_style()),
+                                                        ),
+                                                    )
+                                            },
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    ui::card()
+                                        .p_4()
+                                        .child(
+                                            div().text_sm().text_color(ui::fg()).child(
+                                                TextView::markdown(
+                                                    SharedString::from(format!(
+                                                        "memory-body-{}",
+                                                        o.id
+                                                    )),
+                                                    o.content.clone(),
+                                                )
+                                                .selectable(true)
+                                                .style(ui::prose_style())
+                                                .list_style(ui::prose_list_style()),
+                                            ),
+                                        )
+                                        .into_any_element()
+                                },
                             )
                         }),
                 )

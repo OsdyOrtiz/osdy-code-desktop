@@ -1,13 +1,23 @@
-//! Sidebar visibility transitions never interpolate the persisted resize width.
+//! The Files visibility transition never interpolates the persisted resize width.
 
 use super::*;
-use gentle_core::workspaces::{SidebarSlide, shown_sidebar_width};
+use gentle_core::workspaces::{
+    SidebarSlide,
+    layout::{
+        AuxiliaryDocks, DockOverlay, DockPriority, LayoutRequest, TabsNavigator, WidthAllocation,
+        allocate,
+    },
+};
 use std::time::Instant;
+
+pub(super) const ROW_GAP: f32 = 6.;
 
 #[derive(Default)]
 pub(super) struct SidebarMotion {
     slide: Option<(Instant, SidebarSlide)>,
     pub(super) revision: u64,
+    pub(super) requested_at: Option<Instant>,
+    pub(super) suspended: bool,
     pub(super) active_drag: std::rc::Weak<std::cell::Cell<u64>>,
 }
 
@@ -17,10 +27,6 @@ impl SidebarMotion {
         let now = Instant::now();
         let from = self.fraction(was_open, now);
         self.slide = (!reduce_motion).then(|| (now, SidebarSlide::new(from, !was_open)));
-    }
-
-    fn allocation(&self, width: f32, fraction: f32) -> f32 {
-        width * fraction
     }
 
     fn fraction(&self, open: bool, now: Instant) -> f32 {
@@ -43,32 +49,74 @@ impl SidebarMotion {
 }
 
 impl Workspace {
-    /// The visible panel and inner gap, shared by layout and painting.
-    pub(super) fn visible_sidebar_geometry(
+    /// One budget for every dock. Slides affect paint, not admission or saved widths.
+    pub(super) fn sidebar_layout(
         &self,
-        side: Side,
         window: f32,
-        now: Instant,
-    ) -> (f32, f32) {
-        let (width, fraction) = self.sidebar_geometry(side, window, now);
-        (
-            self.sidebar_allocation(side, width, fraction, now),
-            6. * fraction,
-        )
+        scale: f32,
+        files_fraction: f32,
+        cx: &App,
+    ) -> WidthAllocation {
+        let browser = self.browser_dock_requested_at(cx);
+        let devices = self.devices.read(cx);
+        let devices_docked =
+            devices.visible() && devices.mode() == crate::shared::floating::Mode::Docked;
+        let browser_minimum = crate::shared::floating::MIN_W / scale;
+        let files_request = self.files_sidebar_motion.requested_at;
+        allocate(&LayoutRequest {
+            window_width: window,
+            tabs: self.tabs_sidebar_visible().then_some(TabsNavigator {
+                saved_width: self.tabs_sidebar_width,
+                compact: self.sidebar_compact,
+            }),
+            right_dock: (self.sidebar.is_some() && (self.sidebar_visible || files_fraction > 0.))
+                .then_some(self.files_sidebar_width),
+            outer_gaps: 2. * ROW_GAP,
+            panel_gap: ROW_GAP,
+            auxiliary: AuxiliaryDocks {
+                browser: browser.map(|_| {
+                    crate::shared::floating::dock_width(
+                        crate::features::browser::card_layout(cx).dock_width,
+                        0.,
+                    ) / scale
+                }),
+                devices: devices_docked.then_some(crate::features::devices::DOCK_WIDTH / scale),
+            },
+            dock_priority: (browser.is_some() || devices_docked || files_request.is_some()).then(
+                || DockPriority {
+                    right: files_request,
+                    browser,
+                    devices: if devices_docked {
+                        devices.requested_at()
+                    } else {
+                        None
+                    },
+                    manual_float: self.latest_manual_float(cx),
+                    browser_minimum,
+                },
+            ),
+        })
     }
 
-    pub(super) fn sidebar_allocation(
-        &self,
-        side: Side,
-        width: f32,
-        fraction: f32,
-        _now: Instant,
-    ) -> f32 {
-        match side {
-            Side::Tabs => &self.tabs_sidebar_motion,
-            Side::Files => &self.files_sidebar_motion,
+    pub(super) fn files_dock_placement(&mut self, layout: WidthAllocation) {
+        let motion = &mut self.files_sidebar_motion;
+        let absent = layout.right_dock.width == 0.;
+        motion.suspended = self.sidebar.is_some()
+            && self.sidebar_visible
+            && absent
+            && layout.overlay != Some(DockOverlay::Files)
+            && (motion.requested_at.is_some()
+                || layout.overlay.is_some()
+                || layout.browser.width > 0.
+                || layout.devices.width > 0.);
+        if !self.sidebar_visible && absent {
+            motion.slide = None;
         }
-        .allocation(width, fraction)
+    }
+
+    pub(super) fn files_sidebar_fraction(&self, now: Instant) -> f32 {
+        self.files_sidebar_motion
+            .fraction(self.sidebar_visible, now)
     }
 
     pub(super) fn sidebar_motion_mut(&mut self, side: Side) -> &mut SidebarMotion {
@@ -88,32 +136,5 @@ impl Workspace {
                 .active_drag
                 .upgrade()
                 .is_some_and(|revision| revision.get() == motion.revision)
-    }
-
-    /// The full content width and the fraction allocated to it in the row.
-    pub(super) fn sidebar_geometry(&self, side: Side, window: f32, now: Instant) -> (f32, f32) {
-        let (saved, open, motion) = match side {
-            Side::Tabs => (
-                self.tabs_sidebar_width,
-                self.tabs_sidebar_visible(),
-                &self.tabs_sidebar_motion,
-            ),
-            Side::Files => (
-                self.files_sidebar_width,
-                self.sidebar_visible,
-                &self.files_sidebar_motion,
-            ),
-        };
-        let fraction = if matches!(side, Side::Files) && self.sidebar.is_none() {
-            0.
-        } else {
-            motion.fraction(open, now)
-        };
-        let width = if matches!(side, Side::Tabs) && self.sidebar_compact {
-            COMPACT_SIDEBAR_WIDTH
-        } else {
-            shown_sidebar_width(saved, window)
-        };
-        (width, fraction)
     }
 }

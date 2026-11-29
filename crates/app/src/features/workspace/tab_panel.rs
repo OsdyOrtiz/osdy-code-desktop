@@ -11,8 +11,7 @@ fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
 
 impl Workspace {
     /// The main navigator stays on the left; this button only switches
-    /// between the expanded panel and the narrow icon rail. Hiding is a
-    /// separate, persisted state.
+    /// between the expanded panel and the narrow icon rail. Tabs stay visible.
     pub(super) fn toggle_sidebar_compact(&mut self, cx: &mut Context<Self>) {
         self.set_sidebar_compact(!self.sidebar_compact, cx);
     }
@@ -29,9 +28,9 @@ impl Workspace {
     }
 
     /// Whether the left navigator's vertical panel is showing (expanded or
-    /// rail), independent of tab placement.
+    /// rail). The title-bar strip is its alternative, never an extra list.
     pub(super) fn tabs_sidebar_visible(&self) -> bool {
-        self.tab_layout == TabLayout::Vertical && !self.tabs_sidebar_hidden
+        self.tab_layout == TabLayout::Vertical
     }
 
     /// Live state for the Configuration screen, which observes the workspace
@@ -44,39 +43,9 @@ impl Workspace {
         self.sidebar_compact
     }
 
-    pub fn tabs_sidebar_hidden(&self) -> bool {
-        self.tabs_sidebar_hidden
-    }
-
-    /// Show or hide the vertical navigator without touching tab placement,
-    /// the compact rail, the active tab or the saved width. Hiding a
-    /// horizontal layout is a no-op: the panel is already in the title bar.
-    pub(super) fn set_tabs_sidebar_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.tab_layout != TabLayout::Vertical || self.tabs_sidebar_hidden == hidden {
-            return;
-        }
-        self.cancel_workspace_rename_state(cx);
-        self.tabs_sidebar_motion
-            .retarget(!self.tabs_sidebar_hidden, cx.reduce_motion());
-        self.tabs_sidebar_hidden = hidden;
-        self.schedule_save(cx);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_tabs_sidebar(&mut self, cx: &mut Context<Self>) {
-        if self.tab_layout == TabLayout::Vertical {
-            self.set_tabs_sidebar_hidden(!self.tabs_sidebar_hidden, cx);
-        }
-    }
-
-    /// Resize only the expanded navigator, keeping its width while compact
-    /// or hidden.
+    /// Resize only the expanded navigator, keeping its width while compact.
     pub(super) fn resize_tab_sidebar(&mut self, width: f32, cx: &mut Context<Self>) {
-        if self.tab_layout != TabLayout::Vertical
-            || self.sidebar_compact
-            || self.tabs_sidebar_hidden
-            || !width.is_finite()
-        {
+        if !self.tabs_sidebar_visible() || self.sidebar_compact || !width.is_finite() {
             return;
         }
         let width = gentle_core::workspaces::saved_sidebar_width(width);
@@ -93,15 +62,9 @@ impl Workspace {
             return;
         }
         self.cancel_workspace_rename_state(cx);
-        // Animate only when the panel's effective visibility actually
-        // changes. A hidden vertical panel stays hidden (and unmounted)
-        // across a round trip through horizontal, so it never flashes in.
-        let was_open = self.tabs_sidebar_visible();
-        let will_open = layout == TabLayout::Vertical && !self.tabs_sidebar_hidden;
-        if was_open != will_open {
-            self.tabs_sidebar_motion
-                .retarget(was_open, cx.reduce_motion());
-        }
+        // Invalidate any drag from the previous presentation and replace
+        // the tab list in one frame rather than sliding the navigator.
+        self.tabs_sidebar_motion.revision += 1;
         self.tab_layout = layout;
         // File browsing is a separate right sidebar; switching tab placement
         // must neither open nor hide that independent panel.
@@ -307,13 +270,7 @@ impl Workspace {
                 .icon(Icon::new(IconName::X))
                 .on_click(move |_, window, cx| {
                     let _ = close.update(cx, |this, cx| {
-                        let index = this
-                            .spaces
-                            .get(space)
-                            .and_then(|s| s.tabs.iter().position(|t| t.id == id));
-                        if let Some(i) = index {
-                            this.close_tab_in_space(space, i, window, cx);
-                        }
+                        this.close_tab_by_id(id, window, cx);
                     });
                 }),
         )
@@ -603,14 +560,19 @@ impl Workspace {
             gentle_core::workspaces::active_after_removals(original_len, original_active, &removed);
         self.prune_tab_selection(cx);
         self.announce_close(window, cx);
-        if space == self.current {
-            if self.space().tabs.is_empty() {
-                let root = self.space().root.clone();
-                self.open_tab(PaneKind::Agent, root, None, None, window, cx);
-                self.save_now(cx);
-            } else {
-                self.activate(self.space().active, window, cx);
-            }
+        if self.spaces[space].tabs.is_empty() {
+            // Kept, the shown workspace gets a fresh agent tab.
+            self.after_last_tab(space, window, cx, |this, space, window, cx| {
+                if space == this.current && this.space().tabs.is_empty() {
+                    let root = this.space().root.clone();
+                    this.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                    this.save_now(cx);
+                }
+            });
+            self.schedule_save(cx);
+            cx.notify();
+        } else if space == self.current {
+            self.activate(self.space().active, window, cx);
         } else {
             self.schedule_save(cx);
             cx.notify();
@@ -801,18 +763,36 @@ fn transfer_tab(spaces: &mut [Space], from: usize, to: usize, id: usize) -> Opti
     Some(insert)
 }
 
-/// Keep the selected tab after removal, or select its neighbour if it closed.
+/// Remember the shown tab before `index` replaces it.
+pub(super) fn record_previous(space: &mut Space, index: usize) {
+    if index != space.active
+        && let Some(shown) = space.tabs.get(space.active)
+    {
+        space.previous = Some(shown.id);
+    }
+}
+
+/// Keep the selected tab after removal. If the selected tab closed, go back
+/// to the one shown before it, or else to its neighbour.
 pub(super) fn after_removal(space: &mut Space, index: usize) {
+    if index == space.active
+        && let Some(previous) = space
+            .previous
+            .and_then(|id| space.tabs.iter().position(|t| t.id == id))
+    {
+        space.active = previous;
+        return;
+    }
     let active = space.active - usize::from(index < space.active);
     space.active = active.min(space.tabs.len().saturating_sub(1));
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Space, Tab, TabState, after_removal, move_by, pin_tabs, pruned_selection,
+        Space, Tab, TabState, after_removal, move_by, pin_tabs, pruned_selection, record_previous,
         remap_selection_space, reorder_keeping_active, toggle_pin,
     };
     use crate::features::workspaces::{SavedPane, SavedTab};
@@ -824,6 +804,7 @@ mod tests {
             pinned,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    browser: None,
                     kind: PaneKind::Terminal,
                     cwd: PathBuf::from("/x"),
                     path: None,
@@ -993,15 +974,73 @@ mod tests {
     use std::collections::HashMap;
     use std::rc::Rc;
 
+    use gentle_core::workspaces::LastTabClose;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::input::InputState;
-    use gpui_kit::{AppContext as _, Context, Task, TestAppContext, Window, WindowOptions};
+    use gpui_kit::{
+        AppContext as _, Context, InteractiveElement as _, ParentElement as _, Styled as _, Task,
+        TestAppContext, Window, WindowOptions,
+    };
 
     use super::super::{
-        DevicePanel, Invisible, Music, Notices, PaneFactories, PaneItem, TabLayout, TabSelection,
-        Workspace,
+        DevicePanel, Invisible, Music, Notices, Pane, PaneFactories, PaneItem, TabLayout,
+        TabSelection, Workspace,
     };
 
     use crate::features::workspace::Overlay;
+
+    /// Showing another tab remembers the one shown before; showing the same
+    /// tab again changes nothing.
+    #[test]
+    fn showing_another_tab_remembers_the_previous_one() {
+        let mut space = space_with("a", &[1, 2, 3]);
+        record_previous(&mut space, 2);
+        assert_eq!(space.previous, Some(1));
+        space.active = 2;
+        record_previous(&mut space, 2);
+        assert_eq!(space.previous, Some(1));
+    }
+
+    /// Closing the shown tab goes back to the tab shown before it, wherever
+    /// it sits (tab 1 → new tab 3 → close it → tab 1, not tab 2).
+    #[test]
+    fn closing_the_shown_tab_returns_to_the_previous_one() {
+        let mut space = space_with("a", &[1, 2, 3]);
+        space.active = 2;
+        space.previous = Some(1);
+        space.tabs.remove(2);
+        after_removal(&mut space, 2);
+        assert_eq!(space.active, 0);
+    }
+
+    /// With no previous tab, or one already closed, its neighbour is shown
+    /// as before.
+    #[test]
+    fn closing_the_shown_tab_without_a_previous_one_shows_its_neighbour() {
+        let mut space = space_with("a", &[1, 2, 3]);
+        space.active = 1;
+        space.tabs.remove(1);
+        after_removal(&mut space, 1);
+        assert_eq!(space.active, 1);
+
+        let mut space = space_with("a", &[1, 2, 3]);
+        space.active = 2;
+        space.previous = Some(9);
+        space.tabs.remove(2);
+        after_removal(&mut space, 2);
+        assert_eq!(space.active, 1);
+    }
+
+    /// Closing a tab that isn't shown keeps the shown one.
+    #[test]
+    fn closing_another_tab_keeps_the_shown_one() {
+        let mut space = space_with("a", &[1, 2, 3]);
+        space.active = 2;
+        space.previous = Some(1);
+        space.tabs.remove(0);
+        after_removal(&mut space, 0);
+        assert_eq!(space.active, 1);
+    }
 
     fn space_with(name: &str, ids: &[usize]) -> Space {
         let mut space = Space::new(name.into(), std::env::temp_dir());
@@ -1009,14 +1048,13 @@ mod tests {
         space
     }
 
-    /// Runs `body` on a workspace with `spaces` shown at `current`, without
-    /// startup, saving or a real PTY (terminals are inert views).
-    fn with_workspace(
+    /// A workspace without startup, saving or a real PTY (terminals are inert views).
+    /// The window has the app's root, so notifications show (and can be counted).
+    fn test_workspace(
         cx: &mut TestAppContext,
         spaces: Vec<Space>,
         current: usize,
-        body: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-    ) {
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>) {
         cx.update(gpui_kit::init);
         let built = Rc::new(RefCell::new(0usize));
         let counter = built.clone();
@@ -1036,16 +1074,20 @@ mod tests {
                     terminal: Some(Rc::new(terminal)),
                     ..Default::default()
                 });
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Invisible))
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let view = cx.new(|_| Invisible);
+                    cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+                })
             })
             .unwrap();
-        cx.update(|cx| {
+        let workspace = cx.update(|cx| {
             handle
                 .update(cx, |_, window, cx| {
-                    let workspace = cx.new(|cx| Workspace {
+                    cx.new(|cx| Workspace {
                         spaces,
                         current,
                         panes: HashMap::new(),
+                        agent_worktrees: HashMap::new(),
                         next_id: 100,
                         overlay: None,
                         web_shown: Default::default(),
@@ -1057,7 +1099,6 @@ mod tests {
                         tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         sidebar_compact: false,
-                        tabs_sidebar_hidden: false,
                         badge_picker: None,
                         open_menu: None,
                         workspace_rename: None,
@@ -1078,17 +1119,322 @@ mod tests {
                         opened_outside: Default::default(),
                         canvas_outside: Default::default(),
                         browser_dock_drag: None,
-                        browser_dock_room: Default::default(),
                         resume_welcome: None,
                         drop_hint: None,
                         closed: Vec::new(),
                         music: cx.new(|cx| Music::new(window, cx)),
                         devices: cx.new(DevicePanel::new),
                         focus: cx.focus_handle(),
-                    });
-                    workspace.update(cx, |workspace, cx| body(workspace, window, cx));
+                    })
+                })
+                .unwrap()
+        });
+        (handle, workspace)
+    }
+
+    pub(in crate::features::workspace) fn with_workspace(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        current: usize,
+        body: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) {
+        let (handle, workspace) = test_workspace(cx, spaces, current);
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| body(ws, window, cx))
                 })
                 .unwrap();
+        });
+    }
+
+    #[gpui::test]
+    fn files_sidebar_follows_active_worktree(cx: &mut TestAppContext) {
+        use crate::app::integration::attach_sidebar;
+        use crate::features::{files::FileTreeView, git};
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-sidebar-worktree-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let main = scratch.0.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        let run = |args: &[&str]| {
+            let output = pi_rpc::command("git")
+                .current_dir(&main)
+                .args(["-c", "core.hooksPath=.", "-c", "core.fsmonitor=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Initial",
+            "--allow-empty",
+        ]);
+        run(&["worktree", "add", "-qb", "linked", "../linked"]);
+        let main = git::toplevel(&main).unwrap();
+        let root = main.join("workspace");
+        let linked = main.with_file_name("linked");
+        let sub = linked.join("sub");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        let (handle, workspace) = test_workspace(
+            cx,
+            vec![
+                Space::new("A".into(), root.clone()),
+                Space::new("B".into(), root.clone()),
+            ],
+            0,
+        );
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        cx.update(|window, cx| {
+            FileTreeView::init_for_test(cx);
+            attach_sidebar(&workspace, window, cx);
+        });
+        let check = |cx: &mut gpui_kit::VisualTestContext, expected: &std::path::Path| {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let tree = workspace
+                    .read(cx)
+                    .sidebar
+                    .clone()
+                    .unwrap()
+                    .downcast::<FileTreeView>()
+                    .unwrap();
+                assert_eq!(tree.read(cx).root(), expected);
+                tree.entity_id()
+            })
+        };
+        let open_agent = |cx: &mut gpui_kit::VisualTestContext, cwd: &std::path::Path| {
+            workspace.update_in(cx, |ws, window, cx| {
+                // Use the production tab activation without launching a real agent.
+                let pane = ws.new_agent_pane(cwd.to_path_buf(), None, None, false, window, cx);
+                ws.panes[&pane]
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |agent, _| agent.suppress_backend_start());
+                ws.push_pane_tab(pane, window, cx);
+            });
+        };
+
+        let initial = check(&mut cx, &root);
+        open_agent(&mut cx, &root);
+        assert_eq!(
+            check(&mut cx, &root),
+            initial,
+            "the workspace folder stays exact"
+        );
+        open_agent(&mut cx, &sub);
+        let worktree_sidebar = check(&mut cx, &linked);
+        assert_ne!(worktree_sidebar, initial);
+        // Both strip and sidebar use the resolved label for the focused agent.
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.worktree_tab_branch(&ws.space().tabs[0]), None);
+            assert_eq!(
+                ws.worktree_tab_branch(ws.tab().unwrap()).as_deref(),
+                Some("linked")
+            );
+            let sidebar = ws.sidebar_tabs(ws.current);
+            assert_eq!(sidebar[0].branch, None);
+            assert_eq!(sidebar[1].branch.as_deref(), Some("linked"));
+        });
+        open_agent(&mut cx, &linked);
+        assert_eq!(
+            check(&mut cx, &linked),
+            worktree_sidebar,
+            "same worktree keeps the view"
+        );
+        workspace.update_in(&mut cx, |ws, window, cx| ws.activate(0, window, cx));
+        check(&mut cx, &root);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.activate(2, window, cx));
+        check(&mut cx, &linked);
+        // Closing the shown tab goes back to the one shown before it (the
+        // workspace folder's), and the sidebar follows.
+        workspace.update_in(&mut cx, |ws, window, cx| ws.close_tab_now(2, window, cx));
+        check(&mut cx, &root);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.close_tab_now(1, window, cx));
+        check(&mut cx, &root);
+
+        open_agent(&mut cx, &linked);
+        workspace.update_in(&mut cx, |ws, window, cx| {
+            ws.open_tab(PaneKind::Terminal, linked.clone(), None, None, window, cx);
+        });
+        let non_agent = check(&mut cx, &root);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.switch_workspace(1, window, cx));
+        assert_ne!(
+            check(&mut cx, &root),
+            non_agent,
+            "changing workspaces still remounts"
+        );
+        open_agent(&mut cx, &linked);
+        check(&mut cx, &linked);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.close_tab_now(0, window, cx));
+        check(&mut cx, &root);
+
+        workspace.update_in(&mut cx, |ws, window, cx| ws.switch_workspace(0, window, cx));
+        workspace.update_in(&mut cx, |ws, window, cx| ws.activate(1, window, cx));
+        check(&mut cx, &linked);
+        // A direct root change still takes effect without switching tabs.
+        workspace.update_in(&mut cx, |ws, _, cx| ws.set_root(main.clone(), cx));
+        check(&mut cx, &main);
+        drop(workspace);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn worktree_focus_reuses_an_agent_tab_or_leaves_opening_to_the_caller(cx: &mut TestAppContext) {
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            let cwd = std::env::temp_dir();
+            let pane = ws.new_agent_pane(cwd.clone(), None, None, false, window, cx);
+            ws.panes[&pane]
+                .session
+                .as_ref()
+                .unwrap()
+                .update(cx, |agent, _| agent.suppress_backend_start());
+            ws.push_pane_tab(pane, window, cx);
+            let tab = ws.tab().unwrap().id;
+            ws.open_tab(PaneKind::Terminal, cwd.clone(), None, None, window, cx);
+            assert!(ws.focus_worktree_agent(&(tab, cwd.clone()), window, cx));
+            assert_eq!(ws.focused_pane(), Some(pane));
+            assert_eq!(ws.space().tabs.len(), 2);
+            assert!(!ws.focus_worktree_agent(&(usize::MAX, cwd), window, cx));
+            assert_eq!(ws.focused_pane(), Some(pane));
+            assert_eq!(ws.space().tabs.len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn worktree_new_agent_uses_the_startup_prompt(cx: &mut TestAppContext) {
+        use crate::features::worktrees::WorktreeEvent;
+
+        crate::features::git::tests::with_linked_repo(|main, _| {
+            let folder = main.with_file_name("agent");
+            let (handle, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+            let view = cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.open_create_worktree(main.into(), None, window, cx);
+                            let Some((Overlay::Worktree(view), _)) = &ws.overlay else {
+                                panic!("missing worktree overlay");
+                            };
+                            view.clone()
+                        })
+                    })
+                    .unwrap()
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                view.update(cx, |_, cx| {
+                    cx.emit(WorktreeEvent::Create {
+                        root: main.into(),
+                        branch: "agent".into(),
+                        new: true,
+                        base: None,
+                        folder: folder.clone(),
+                        prompt: Some("First turn".into()),
+                    })
+                });
+            });
+            while cx.update(|cx| workspace.read(cx).active_session().is_none()) {
+                assert!(cx.executor().tick(), "creation did not complete");
+            }
+            cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            assert!(folder.is_dir());
+                            let agent = ws.active_session().unwrap();
+                            assert_eq!(agent.read(cx).cwd(), &folder);
+                            assert_eq!(agent.read(cx).startup_prompt(), Some("First turn"));
+                            ws.close_tab_now(0, window, cx);
+                        });
+                    })
+                    .unwrap();
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn worktree_removal_closes_reviewed_tabs_before_removing_the_folder(cx: &mut TestAppContext) {
+        crate::features::git::tests::with_linked_repo(|main, linked| {
+            let linked = linked.canonicalize().unwrap();
+            let (handle, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+            let (view, pane) = cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            let pane =
+                                ws.new_agent_pane(linked.clone(), None, None, false, window, cx);
+                            ws.panes[&pane]
+                                .session
+                                .as_ref()
+                                .unwrap()
+                                .update(cx, |agent, _| agent.suppress_backend_start());
+                            ws.push_pane_tab(pane, window, cx);
+                            ws.open_remove_worktree(main.into(), linked.clone(), window, cx);
+                            let Some((Overlay::Worktree(view), _)) = &ws.overlay else {
+                                panic!("missing worktree overlay")
+                            };
+                            (view.clone(), pane)
+                        })
+                    })
+                    .unwrap()
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let (preview, tabs) = view.removal().unwrap();
+                    assert!(preview.changes.is_empty());
+                    assert_eq!(tabs.len(), 1);
+                    view.submit(cx);
+                });
+            });
+            let tab_open = |cx: &mut TestAppContext| {
+                cx.update(|cx| workspace.read(cx).panes.contains_key(&pane))
+            };
+            while linked.exists() && tab_open(cx) {
+                assert!(cx.executor().tick(), "confirmation did not progress");
+            }
+            assert!(!tab_open(cx));
+            assert!(
+                linked.exists(),
+                "the folder went away before the agent closed"
+            );
+            cx.run_until_parked();
+            assert!(!linked.exists());
+            cx.update(|cx| {
+                let ws = workspace.read(cx);
+                assert!(ws.space().tabs.is_empty());
+                assert!(ws.overlay.is_none());
+            });
         });
     }
 
@@ -1118,29 +1464,254 @@ mod tests {
     }
 
     #[gpui::test]
+    fn close_tab_by_id_leaves_other_workspaces_and_tabs_untouched(cx: &mut TestAppContext) {
+        with_workspace(
+            cx,
+            vec![space_with("A", &[1, 2]), space_with("B", &[3, 4, 5])],
+            0,
+            |ws, window, cx| {
+                ws.close_tab_by_id(4, window, cx);
+                assert_eq!(ws.current, 0);
+                assert_eq!(ids(&ws.spaces[0].tabs), [1, 2]);
+                assert_eq!(ids(&ws.spaces[1].tabs), [3, 5]);
+                assert!(ws.spaces[1].tabs.iter().all(|tab| !tab.is_built()));
+                assert_eq!(ws.closed.last().unwrap().tab, 4);
+
+                // A stale click must not close the tab that filled its row.
+                ws.close_tab_by_id(4, window, cx);
+                assert_eq!(ids(&ws.spaces[1].tabs), [3, 5]);
+            },
+        );
+    }
+
+    fn choose_last_tab_close(choice: LastTabClose, cx: &mut gpui_kit::App) {
+        cx.set_global(super::super::last_tab::Choice(choice));
+    }
+
+    #[gpui::test]
+    fn closing_the_last_tab_closes_the_workspace_and_shows_the_previous_one(
+        cx: &mut TestAppContext,
+    ) {
+        let mut spaces = vec![
+            space_with("A", &[1]),
+            space_with("B", &[2]),
+            space_with("C", &[3]),
+        ];
+        spaces[1].last_active = 1;
+        spaces[2].last_active = 2;
+        with_workspace(cx, spaces, 0, |ws, window, cx| {
+            choose_last_tab_close(LastTabClose::CloseWorkspace, cx);
+            ws.close_tab_by_id(1, window, cx);
+            let names: Vec<_> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["B", "C"]);
+            assert_eq!(
+                ws.space().name,
+                "C",
+                "the one shown last, not the neighbour"
+            );
+            assert!(!window.has_active_dialog(cx));
+
+            // A workspace that isn't shown closes too; the shown one stays shown.
+            ws.close_tab_by_id(2, window, cx);
+            let names: Vec<_> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["C"]);
+            assert_eq!(ws.space().name, "C");
+
+            // The only workspace always stays.
+            ws.close_tab_by_id(3, window, cx);
+            assert_eq!(ws.spaces.len(), 1);
+            assert!(ws.space().tabs.is_empty());
+            assert!(!window.has_active_dialog(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn closing_the_last_tab_keeps_or_asks_as_chosen(cx: &mut TestAppContext) {
+        with_workspace(
+            cx,
+            vec![space_with("A", &[1, 2]), space_with("B", &[3])],
+            0,
+            |ws, window, cx| {
+                choose_last_tab_close(LastTabClose::KeepOpen, cx);
+                ws.close_tab_by_id(3, window, cx);
+                assert_eq!(ws.spaces.len(), 2);
+                assert!(ws.spaces[1].tabs.is_empty());
+                assert!(!window.has_active_dialog(cx));
+
+                choose_last_tab_close(LastTabClose::Ask, cx);
+                // Not the last tab: nothing to ask.
+                ws.close_tab_by_id(1, window, cx);
+                assert!(!window.has_active_dialog(cx));
+                ws.close_tab_by_id(2, window, cx);
+                assert!(window.has_active_dialog(cx));
+                assert_eq!(ws.spaces.len(), 2, "nothing closes before the answer");
+            },
+        );
+    }
+
+    /// Quitting closes at once with nothing to lose, and asks otherwise.
+    #[gpui::test]
+    fn quitting_asks_only_when_something_would_be_lost(cx: &mut TestAppContext) {
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            assert!(ws.may_close(window, cx));
+            assert!(!window.has_active_dialog(cx));
+            let item = PaneItem {
+                kind: PaneKind::File,
+                view: cx.new(|_| Invisible).into(),
+                focus: cx.focus_handle(),
+                title: Rc::new(|_| "notes.md".into()),
+                unsaved: Some(Rc::new(|_| true)),
+            };
+            ws.panes.insert(
+                1,
+                Pane {
+                    item,
+                    session: None,
+                    cwd: std::env::temp_dir(),
+                    path: None,
+                    session_file: None,
+                    conversation: 0,
+                    title: "notes.md".into(),
+                    running: false,
+                    needs_you: false,
+                    background: gentle_core::background::Background::default(),
+                    _subscriptions: Vec::new(),
+                },
+            );
+            assert!(!ws.may_close(window, cx));
+            assert!(window.has_active_dialog(cx));
+        });
+    }
+
+    #[gpui::test]
     fn sidebar_width_survives_compact_toggle_and_respects_limits(cx: &mut TestAppContext) {
         with_workspace(cx, vec![space_with("A", &[])], 0, |ws, _, cx| {
-            let width = |ws: &Workspace| {
-                ws.sidebar_geometry(super::Side::Tabs, 1600., std::time::Instant::now())
-                    .0
+            let width = |ws: &Workspace, cx: &gpui_kit::App| {
+                ws.sidebar_layout(1600., 1., 0., cx).tabs.width
             };
             // Compact is an explicit state change: it never moves the tabs
             // between the strip and the sidebar.
             ws.tab_layout = TabLayout::Vertical;
             ws.resize_tab_sidebar(345., cx);
-            assert_eq!(width(ws), 345.);
+            assert_eq!(width(ws, cx), 345.);
             ws.set_sidebar_compact(true, cx);
-            assert_eq!(width(ws), 48.);
+            assert_eq!(width(ws, cx), 48.);
             // Resizing while compact leaves the saved expanded width alone.
             ws.resize_tab_sidebar(420., cx);
             assert_eq!(ws.tabs_sidebar_width, 345.);
             ws.set_sidebar_compact(false, cx);
-            assert_eq!(width(ws), 345.);
+            assert_eq!(width(ws, cx), 345.);
             ws.resize_tab_sidebar(10., cx);
-            assert_eq!(width(ws), 200.);
+            assert_eq!(width(ws, cx), 200.);
             ws.resize_tab_sidebar(900., cx);
-            assert_eq!(width(ws), 480.);
+            assert_eq!(width(ws, cx), 480.);
         });
+    }
+
+    struct TestNavigator(gpui_kit::Entity<Workspace>);
+
+    impl gpui_kit::Render for TestNavigator {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            self.0.update(cx, |ws, cx| {
+                let layout = ws.sidebar_layout(1600., 1., 0., cx);
+                gpui_kit::div()
+                    .debug_selector(|| "test-navigator".into())
+                    .w(gpui_kit::rems(layout.tabs.width / 16.))
+                    .h(gpui_kit::px(400.))
+                    .child(ws.render_tab_sidebar(layout.tabs_compact, cx))
+            })
+        }
+    }
+
+    fn test_navigator(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        compact: bool,
+    ) -> (
+        gpui_kit::Entity<Workspace>,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        let (_, workspace) = test_workspace(cx, spaces, 0);
+        workspace.update(cx, |ws, _| {
+            ws.tab_layout = TabLayout::Vertical;
+            ws.sidebar_compact = compact;
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+            TestNavigator(workspace.clone())
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    #[gpui::test]
+    fn sidebar_search_button_compacts_and_the_rail_button_expands(cx: &mut TestAppContext) {
+        let (workspace, cx) = test_navigator(cx, vec![space_with("A", &[1])], false);
+        let bounds = |cx: &mut gpui_kit::VisualTestContext, id| {
+            cx.debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing navigator element {id}"))
+        };
+        let toggle = "workspace-sidebar-compact-toggle";
+        let search = "workspace-sidebar-search";
+        let expanded = bounds(cx, "test-navigator");
+        let button = bounds(cx, toggle);
+        let field = bounds(cx, search);
+        assert!(button.right() <= field.left());
+        assert_eq!(button.center().y, field.center().y);
+
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(search).is_none());
+        assert!(bounds(cx, "test-navigator").size.width < expanded.size.width);
+        assert!(workspace.read_with(cx, |ws, _| ws.sidebar_compact()));
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| ws.tab_layout),
+            TabLayout::Vertical
+        );
+        assert!(workspace.read_with(cx, |ws, _| ws.tabs_sidebar_visible()));
+
+        let expand = bounds(cx, toggle);
+        cx.simulate_click(expand.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        assert!(!workspace.read_with(cx, |ws, _| ws.sidebar_compact()));
+        assert_eq!(bounds(cx, "test-navigator").size.width, expanded.size.width);
+        assert_eq!(bounds(cx, search), field);
+    }
+
+    #[gpui::test]
+    fn compact_sidebar_indents_single_sessions_split_panes_and_add_buttons(
+        cx: &mut TestAppContext,
+    ) {
+        let mut first = space_with("A", &[1, 2]);
+        let TabState::Unbuilt(split) = &mut first.tabs[1].state else {
+            unreachable!()
+        };
+        split.layout = PaneTree::Split {
+            axis: super::super::SplitAxis::Horizontal,
+            ratio: 0.5,
+            first: Box::new(split.layout.clone()),
+            second: Box::new(split.layout.clone()),
+        };
+        let (_, cx) = test_navigator(cx, vec![first, space_with("B", &[3])], true);
+        let mut bounds = |id| {
+            cx.debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+        };
+        let rail = bounds("compact-workspaces");
+        let first = bounds("compact-workspace-0");
+        let second = bounds("compact-workspace-1");
+        let session = bounds("compact-tab-1");
+        let add = bounds("compact-add-session-0");
+        assert_eq!(first.left(), second.left());
+        assert_eq!(session.left() - first.left(), gpui_kit::px(8.));
+        for tile in ["compact-pane-2-0", "compact-pane-2-1", "compact-tab-3"] {
+            let tile = bounds(tile);
+            assert_eq!(tile.left(), session.left());
+            assert!(tile.right() <= rail.right());
+        }
+        assert_eq!(add.center().x, session.center().x);
+        assert_eq!(bounds("compact-add-session-1").center().x, add.center().x);
+        assert!(second.top() - add.bottom() > session.top() - first.bottom());
     }
 
     #[gpui::test]
@@ -1160,80 +1731,48 @@ mod tests {
     }
 
     #[gpui::test]
-    fn hiding_and_reopening_preserves_width_active_tab_and_orientation(cx: &mut TestAppContext) {
+    fn orientation_round_trip_preserves_width_active_tab_and_files(cx: &mut TestAppContext) {
         with_workspace(cx, vec![space_with("A", &[1, 2, 3])], 0, |ws, _, cx| {
-            ws.tab_layout = TabLayout::Vertical;
-            ws.sidebar_compact = false;
-            ws.tabs_sidebar_hidden = false;
+            ws.set_tab_layout(TabLayout::Vertical, cx);
             ws.resize_tab_sidebar(345., cx);
             ws.space_mut().active = 2;
-            assert!(ws.tabs_sidebar_visible());
+            ws.sidebar_visible = true;
 
-            ws.set_tabs_sidebar_hidden(true, cx);
-            assert!(!ws.tabs_sidebar_visible());
-            assert_eq!(ws.tab_layout, TabLayout::Vertical, "hiding never reorients");
-            assert_eq!(ws.space().active, 2, "hiding keeps the active tab");
-            assert_eq!(ws.tabs_sidebar_width, 345., "hiding keeps the saved width");
-
-            ws.set_tabs_sidebar_hidden(false, cx);
-            assert!(ws.tabs_sidebar_visible());
-            assert_eq!(ws.tab_layout, TabLayout::Vertical);
-            assert_eq!(ws.space().active, 2);
-            assert_eq!(
-                ws.tabs_sidebar_width, 345.,
-                "reopening restores the last width"
-            );
+            for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
+                ws.set_tab_layout(layout, cx);
+                assert_eq!(ws.tabs_sidebar_visible(), layout == TabLayout::Vertical);
+                assert_eq!(ws.space().active, 2);
+                assert_eq!(ws.tabs_sidebar_width, 345.);
+                assert!(ws.sidebar_visible);
+            }
         });
     }
 
     #[gpui::test]
-    fn hiding_a_horizontal_layout_is_a_no_op(cx: &mut TestAppContext) {
-        with_workspace(cx, vec![space_with("A", &[1, 2])], 0, |ws, _, cx| {
-            ws.tab_layout = TabLayout::Horizontal;
-            assert!(!ws.tabs_sidebar_visible());
-            ws.set_tabs_sidebar_hidden(true, cx);
-            assert!(
-                !ws.tabs_sidebar_hidden,
-                "hiding never persists for horizontal"
-            );
-            assert_eq!(
-                ws.tab_layout,
-                TabLayout::Horizontal,
-                "visibility never changes orientation"
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn hidden_panel_stays_hidden_across_orientation_round_trip(cx: &mut TestAppContext) {
+    fn horizontal_placement_retains_the_compact_vertical_preference(cx: &mut TestAppContext) {
         with_workspace(cx, vec![space_with("A", &[1])], 0, |ws, _, cx| {
-            ws.tab_layout = TabLayout::Vertical;
-            ws.set_tabs_sidebar_hidden(true, cx);
-            assert!(!ws.tabs_sidebar_visible());
-
-            // Going horizontal hides the panel; coming back must not mount it.
-            ws.set_tab_layout(TabLayout::Horizontal, cx);
             ws.set_tab_layout(TabLayout::Vertical, cx);
-            assert!(
-                !ws.tabs_sidebar_visible(),
-                "hidden panel must not flash back"
-            );
-            assert!(ws.tabs_sidebar_hidden);
+            ws.toggle_sidebar_compact(cx);
+            assert!(ws.sidebar_compact);
+            assert!(ws.tabs_sidebar_visible());
 
-            // Only an explicit show restores it.
-            ws.set_tabs_sidebar_hidden(false, cx);
+            ws.set_tab_layout(TabLayout::Horizontal, cx);
+            assert!(ws.sidebar_compact);
+            assert!(!ws.tabs_sidebar_visible());
+            ws.set_tab_layout(TabLayout::Vertical, cx);
+            assert!(ws.sidebar_compact);
             assert!(ws.tabs_sidebar_visible());
         });
     }
 
     #[gpui::test]
     fn settings_syncs_live_panel_state_from_the_workspace(cx: &mut TestAppContext) {
+        use crate::features::settings::SettingsEvent;
         let captured = Rc::new(RefCell::new(None));
         let out = captured.clone();
         with_workspace(cx, vec![space_with("A", &[1])], 0, move |ws, window, cx| {
-            ws.tab_layout = TabLayout::Vertical;
+            ws.set_tab_layout(TabLayout::Vertical, cx);
             ws.sidebar_compact = true;
-            ws.tabs_sidebar_hidden = false;
             ws.sidebar_visible = true;
             crate::shared::themes::init(cx);
             ws.open_settings(window, cx);
@@ -1243,52 +1782,517 @@ mod tests {
             *out.borrow_mut() = Some((cx.entity(), view.clone()));
         });
         let (workspace, view) = captured.borrow_mut().take().unwrap();
-        let initial = cx.update(|cx| {
-            (
-                view.read(cx).files_sidebar(),
-                view.read(cx).sidebar_compact(),
-                view.read(cx).tabs_sidebar_hidden(),
-            )
-        });
-        assert!(initial.0);
-        assert!(initial.1);
-        assert!(!initial.2);
+        let panels = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                (
+                    view.read(cx).files_sidebar(),
+                    view.read(cx).sidebar_compact(),
+                )
+            })
+        };
+        assert_eq!(panels(cx), (true, true));
 
         // The title bar toggles Files while the screen is open; the screen's
-        // cached flags must follow the workspace.
+        // cached flags must follow the workspace without affecting the tabs.
         workspace.update(cx, |ws, cx| ws.toggle_sidebar(cx));
-        let after = cx.update(|cx| {
-            (
-                view.read(cx).files_sidebar(),
-                view.read(cx).sidebar_compact(),
-                view.read(cx).tabs_sidebar_hidden(),
-            )
+        assert_eq!(panels(cx), (false, true));
+        assert!(workspace.read_with(cx, |ws, _| ws.tabs_sidebar_visible()));
+
+        view.update(cx, |_, cx| {
+            cx.emit(SettingsEvent::SidebarCompactChanged(false))
         });
-        assert!(!after.0);
-        assert!(after.1);
-        assert!(!after.2);
+        assert_eq!(panels(cx), (false, false));
+        assert!(workspace.read_with(cx, |ws, _| ws.tabs_sidebar_visible()));
+
+        for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
+            view.update(cx, |_, cx| cx.emit(SettingsEvent::TabLayoutChanged(layout)));
+            workspace.read_with(cx, |ws, cx| {
+                assert_eq!(ws.tab_layout, layout);
+                assert_eq!(
+                    ws.sidebar_layout(1600., 1., 0., cx).tabs.width,
+                    if layout == TabLayout::Vertical {
+                        ws.tabs_sidebar_width
+                    } else {
+                        0.
+                    }
+                );
+            });
+        }
     }
 
     #[gpui::test]
-    fn compact_and_hidden_are_independent(cx: &mut TestAppContext) {
-        with_workspace(cx, vec![space_with("A", &[1])], 0, |ws, _, cx| {
-            ws.tab_layout = TabLayout::Vertical;
-            // Compact leaves the panel visible as the rail.
-            ws.set_sidebar_compact(true, cx);
-            assert!(ws.sidebar_compact);
-            assert!(ws.tabs_sidebar_visible());
-            // Hiding removes the panel but keeps the compact choice.
-            ws.set_tabs_sidebar_hidden(true, cx);
-            assert!(!ws.tabs_sidebar_visible());
-            assert!(
-                ws.sidebar_compact,
-                "hiding doesn't clear the compact choice"
-            );
-            // Reopening restores the rail, still compact.
-            ws.set_tabs_sidebar_hidden(false, cx);
-            assert!(ws.tabs_sidebar_visible());
-            assert!(ws.sidebar_compact);
+    fn settings_layout_preview_follows_panel_controls(cx: &mut TestAppContext) {
+        use crate::features::settings::{SettingsEvent, SettingsView};
+        use gpui_kit::{Modifiers, point, px};
+
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        cx.update(crate::shared::themes::init);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = workspace.update(cx, |initial, cx| {
+                cx.new(|cx| SettingsView::for_layout_test(workspace.clone(), initial, window, cx))
+            });
+            cx.subscribe(&view, move |_, _, event: &SettingsEvent, _| {
+                let event = match event {
+                    SettingsEvent::TabLayoutChanged(TabLayout::Vertical) => "vertical",
+                    SettingsEvent::TabLayoutChanged(TabLayout::Horizontal) => "horizontal",
+                    SettingsEvent::SidebarCompactChanged(true) => "compact",
+                    SettingsEvent::SidebarCompactChanged(false) => "expanded",
+                    SettingsEvent::FilesSidebarShown(true) => "show files",
+                    SettingsEvent::FilesSidebarShown(false) => "hide files",
+                    _ => return,
+                };
+                seen.borrow_mut().push(event);
+            })
+            .detach();
+            gpui_kit::base::Root::new(view, window, cx)
         });
+
+        let mut states = Vec::new();
+        let mut record = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            states.push(
+                [
+                    "layout-preview-horizontal",
+                    "layout-preview-expanded",
+                    "layout-preview-compact",
+                    "layout-preview-files",
+                ]
+                .map(|selector| cx.debug_bounds(selector).is_some()),
+            );
+        };
+        record(cx);
+        let section = cx.debug_bounds("settings-panels-and-tabs").unwrap();
+        let preview = cx.debug_bounds("settings-layout-preview");
+        for (options, second) in [
+            ("settings-tab-placement-options", true),
+            ("settings-navigator-style-options", true),
+            ("settings-files-options", false),
+            ("settings-tab-placement-options", false),
+            ("settings-files-options", true),
+            ("settings-tab-placement-options", true),
+            ("settings-navigator-style-options", false),
+        ] {
+            let bounds = cx.debug_bounds(options).expect(options);
+            let x = if second {
+                bounds.right() - px(12.)
+            } else {
+                bounds.left() + px(12.)
+            };
+            cx.simulate_click(point(x, bounds.center().y), Modifiers::none());
+            record(cx);
+        }
+        assert_eq!(
+            *events.borrow(),
+            [
+                "vertical",
+                "compact",
+                "show files",
+                "horizontal",
+                "hide files",
+                "vertical",
+                "expanded"
+            ],
+            "the original controls still emit their layout changes",
+        );
+        assert_eq!(
+            (
+                preview.is_some_and(|preview| {
+                    preview.size.height > px(0.)
+                        && preview.top() >= section.top()
+                        && preview.bottom() <= section.bottom()
+                        && preview.left() >= section.left()
+                        && preview.right() <= section.right()
+                }),
+                states,
+            ),
+            (
+                true,
+                vec![
+                    [true, false, false, false],
+                    [false, true, false, false],
+                    [false, false, true, false],
+                    [false, false, true, true],
+                    [true, false, false, true],
+                    [true, false, false, false],
+                    [false, false, true, false],
+                    [false, true, false, false],
+                ],
+            ),
+            "the miniature is inside Panels & tabs and follows every control on the next draw",
+        );
+    }
+
+    #[gpui::test]
+    fn orientation_switch_allocates_exactly_one_tab_list_immediately(cx: &mut TestAppContext) {
+        with_workspace(cx, vec![space_with("A", &[1])], 0, |ws, _, cx| {
+            for layout in [
+                TabLayout::Vertical,
+                TabLayout::Horizontal,
+                TabLayout::Vertical,
+            ] {
+                ws.set_tab_layout(layout, cx);
+                let now = std::time::Instant::now();
+                assert!(
+                    !ws.tabs_sidebar_motion.advance(now, false),
+                    "placement does not slide"
+                );
+                assert_eq!(
+                    ws.sidebar_layout(1600., 1., 0., cx).tabs.width,
+                    if layout == TabLayout::Vertical {
+                        ws.tabs_sidebar_width
+                    } else {
+                        0.
+                    }
+                );
+            }
+        });
+    }
+
+    fn test_workspace_row(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::Entity<Workspace>, gpui_kit::VisualTestContext) {
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1])], 0);
+        workspace.update(cx, |ws, cx| {
+            ws.tab_layout = TabLayout::Vertical;
+            ws.tabs_sidebar_width = 480.;
+            ws.files_sidebar_width = 480.;
+            ws.sidebar_visible = true;
+            let sidebar = cx.new(|_| Invisible);
+            ws.set_sidebar(sidebar.into(), cx);
+        });
+        let visual = workspace_visual(cx, &workspace);
+        (workspace, visual)
+    }
+
+    fn workspace_visual(
+        cx: &mut TestAppContext,
+        workspace: &gpui_kit::Entity<Workspace>,
+    ) -> gpui_kit::VisualTestContext {
+        let (handle, _) = cx
+            .update(|cx| {
+                crate::shared::themes::init(cx);
+                crate::features::browser::init(cx);
+                crate::features::app_update::init(cx);
+                crate::features::hydration::init(cx);
+                crate::features::active_break::init(cx);
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| gpui_kit::base::Root::new(workspace.clone(), window, cx))
+                })
+            })
+            .unwrap();
+        gpui_kit::VisualTestContext::from_window(handle, cx)
+    }
+
+    fn draw_workspace_row(cx: &mut gpui_kit::VisualTestContext, width: f32) {
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(700.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_row_shares_width_and_restores_preferences_after_resize(cx: &mut TestAppContext) {
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        let assert_widths = |cx: &mut gpui_kit::VisualTestContext, tabs, chat, files| {
+            for (selector, width) in [
+                ("tabs-slide-row", Some(tabs)),
+                ("sidebar-adjacent-body", Some(chat)),
+                ("files-slide-surface", files),
+            ] {
+                assert_eq!(
+                    cx.debug_bounds(selector).map(|b| f32::from(b.size.width)),
+                    width,
+                    "{selector}"
+                );
+            }
+        };
+        draw_workspace_row(cx, 1600.);
+        assert_widths(cx, 480., 616., Some(480.));
+        draw_workspace_row(cx, 1450.);
+        assert_widths(cx, 480., 500., Some(446.));
+        draw_workspace_row(cx, 750.);
+        assert_widths(cx, 48., 684., None);
+        assert!(cx.debug_bounds("compact-tab-1").is_some());
+        assert!(cx.debug_bounds("horizontal-tab-strip").is_none());
+        assert!(cx.debug_bounds("workspace-sidebar-search").is_none());
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| (
+                ws.tabs_sidebar_width,
+                ws.files_sidebar_width,
+                ws.sidebar_compact()
+            )),
+            (480., 480., false)
+        );
+        draw_workspace_row(cx, 1600.);
+        assert_widths(cx, 480., 616., Some(480.));
+        assert!(cx.debug_bounds("workspace-sidebar-search").is_some());
+    }
+
+    #[gpui::test]
+    fn responsive_layout_cancels_history_while_the_dock_is_absent(cx: &mut TestAppContext) {
+        use crate::features::{files::FileTreeView, git, history};
+        use gpui_kit::Modifiers;
+
+        let repo = git::branched_repo("history-responsive-dock").expect("Git fixture");
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        let started = workspace.update_in(cx, |ws, window, cx| {
+            FileTreeView::init_for_test(cx);
+            history::init_for_dock_test(repo.0.join(".git/test-settings.json"), cx);
+            let tree = cx.new(|cx| FileTreeView::new(repo.0.clone(), window, cx));
+            ws.set_sidebar(tree.into(), cx);
+            history::hold_next_dock_walk(cx)
+        });
+        draw_workspace_row(cx, 1600.);
+        let tab = cx.debug_bounds("file-tree-history").expect("History tab");
+        cx.simulate_click(tab.center(), Modifiers::none());
+        cx.run_until_parked();
+        let stop = started.try_recv().expect("a History load is in flight");
+        assert!(!stop.is_closed());
+
+        workspace.update(cx, |ws, cx| {
+            ws.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
+            cx.notify();
+        });
+        draw_workspace_row(cx, 680.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_some());
+        assert!(cx.debug_bounds("file-tree-history").is_some());
+        assert!(!stop.is_closed(), "the Files overlay still shows History");
+        workspace.update(cx, |ws, cx| {
+            ws.files_sidebar_motion.requested_at = None;
+            cx.notify();
+        });
+        draw_workspace_row(cx, 750.);
+        assert!(cx.debug_bounds("file-tree-history").is_none());
+        assert!(workspace.read_with(cx, |ws, _| ws.files_sidebar_visible()));
+        assert!(
+            stop.is_closed(),
+            "losing the responsive dock must cancel its walk"
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| history::test_walks_started(cx)), 1);
+
+        draw_workspace_row(cx, 1600.);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("history-subject-m6").is_some());
+        assert_eq!(cx.update(|_, cx| history::test_walks_started(cx)), 2);
+    }
+
+    fn configure_responsive_docks(cx: &mut gpui_kit::App) {
+        crate::features::devices::hub(cx).update(cx, |hub, cx| {
+            let mut prefs = hub.prefs();
+            prefs.enabled = false;
+            hub.set_prefs(prefs, cx);
+        });
+        crate::features::browser::set_card_layout(
+            gentle_core::browser::CardLayout {
+                docked: true,
+                ..Default::default()
+            },
+            false,
+            cx,
+        );
+    }
+
+    struct ClickableChat {
+        focus: gpui_kit::FocusHandle,
+        clicks: usize,
+    }
+
+    impl gpui_kit::Render for ClickableChat {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            use gpui_kit::MouseButton;
+
+            gpui_kit::div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.clicks += 1;
+                        window.focus(&this.focus, cx);
+                    }),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn responsive_overlay_isolates_the_other_docks_and_only_captures_its_card(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, point, px};
+
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        let chat = workspace.update_in(cx, |ws, window, cx| {
+            configure_responsive_docks(cx);
+            ws.activate(0, window, cx);
+            let chat = cx.new(|cx| ClickableChat {
+                focus: cx.focus_handle(),
+                clicks: 0,
+            });
+            let pane_id = ws.focused_pane().unwrap();
+            let pane = ws.panes.get_mut(&pane_id).expect("tab pane");
+            pane.item.view = chat.clone().into();
+            pane.item.focus = chat.read(cx).focus.clone();
+            ws.open_blank_card(window, cx);
+            ws.devices.update(cx, |panel, cx| panel.show(cx));
+            ws.focus_active(window, cx);
+            chat
+        });
+        draw_workspace_row(cx, 1900.);
+        assert!(cx.debug_bounds("browser-dock-toggle").is_some());
+        let pages = |cx: &mut gpui_kit::VisualTestContext| {
+            let (reply, answer) = std::sync::mpsc::channel();
+            workspace.update_in(cx, |ws, window, cx| {
+                ws.browser_request(serde_json::json!({"op": "tabs"}), reply, window, cx);
+            });
+            answer.try_recv().unwrap()
+        };
+        let card = pages(cx);
+        assert_eq!(card["ok"]["tabs"][0]["shown"], true);
+
+        // Devices wins, but its dock minimum doesn't fit. Browser's does fit
+        // on its own; it must not be painted underneath the Devices overlay.
+        draw_workspace_row(cx, 900.);
+        assert!(cx.debug_bounds("browser-dock-toggle").is_none());
+        assert!(cx.debug_bounds("files-slide-surface").is_none());
+        let overlay = cx
+            .debug_bounds("responsive-dock-overlay")
+            .expect("Devices overlay");
+        let row = cx.debug_bounds("sidebar-adjacent-body").unwrap();
+        let tabs = cx.debug_bounds("tabs-slide-row").unwrap();
+        assert!(overlay.left() >= tabs.right());
+        assert!(overlay.size.width < row.size.width);
+        let focused = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, app| chat.read(app).focus.is_focused(window))
+        };
+        assert!(focused(cx), "layout changes must not take keyboard focus");
+        cx.simulate_click(
+            point(row.left() + px(10.), overlay.center().y),
+            Modifiers::none(),
+        );
+        assert_eq!(chat.read_with(cx, |chat, _| chat.clicks), 1);
+        cx.simulate_click(overlay.center(), Modifiers::none());
+        assert_eq!(chat.read_with(cx, |chat, _| chat.clicks), 1);
+        assert!(focused(cx));
+
+        draw_workspace_row(cx, 1900.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_none());
+        assert!(cx.debug_bounds("browser-dock-toggle").is_some());
+        assert!(cx.debug_bounds("files-slide-surface").is_some());
+        assert_eq!(pages(cx), card);
+    }
+
+    #[gpui::test]
+    fn explicit_device_float_survives_competing_overlay_and_resizes(cx: &mut TestAppContext) {
+        use crate::shared::floating::Mode;
+
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        workspace.update_in(cx, |ws, window, cx| {
+            configure_responsive_docks(cx);
+            ws.open_blank_card(window, cx);
+            ws.devices.update(cx, |panel, cx| {
+                panel.show(cx);
+                panel.set_mode(Mode::Floating, cx);
+            });
+        });
+        draw_workspace_row(cx, 1900.);
+        assert!(cx.debug_bounds("devices-floating-card").is_some());
+
+        draw_workspace_row(cx, 780.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_none());
+        assert!(cx.debug_bounds("devices-floating-card").is_some());
+
+        // A newer dock request may temporarily cover the manual float.
+        workspace.update_in(cx, |ws, window, cx| ws.open_blank_card(window, cx));
+        draw_workspace_row(cx, 780.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_some());
+        assert!(cx.debug_bounds("devices-floating-card").is_none());
+
+        draw_workspace_row(cx, 1900.);
+        assert!(cx.debug_bounds("responsive-dock-overlay").is_none());
+        assert!(cx.debug_bounds("devices-floating-card").is_some());
+        assert_eq!(
+            workspace.read_with(cx, |ws, cx| ws.devices.read(cx).mode()),
+            Mode::Floating
+        );
+    }
+
+    #[gpui::test]
+    fn workspace_row_drag_respects_the_shared_edge_and_saves_the_clamped_width(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+
+        let (workspace, mut visual) = test_workspace_row(cx);
+        let cx = &mut visual;
+        draw_workspace_row(cx, 1450.);
+        let files = cx.debug_bounds("files-slide-surface").unwrap();
+        let at = |width| point(files.right() - px(width), files.center().y);
+        let start = point(files.left() - px(3.), files.center().y);
+        let modifiers = Modifiers::none();
+        let saved = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, _| ws.files_sidebar_width)
+        };
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(at(465.), Some(MouseButton::Left), modifiers);
+        cx.simulate_mouse_move(at(460.), Some(MouseButton::Left), modifiers);
+        assert_eq!(
+            saved(cx),
+            480.,
+            "dragging outward at a shared cap keeps the saved width"
+        );
+        cx.simulate_mouse_move(at(180.), Some(MouseButton::Left), modifiers);
+        cx.simulate_mouse_up(at(180.), MouseButton::Left, modifiers);
+        assert_eq!(saved(cx), 200.);
+        draw_workspace_row(cx, 1600.);
+        assert_eq!(
+            cx.debug_bounds("files-slide-surface").unwrap().size.width,
+            px(200.)
+        );
+    }
+
+    #[gpui::test]
+    fn title_bar_compacts_without_hiding_and_placement_swaps_rendered_lists(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1])], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        let assert_drawn = |cx: &mut gpui_kit::VisualTestContext, vertical: bool| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            assert!(cx.debug_bounds("workspace-chip").is_some());
+            assert_eq!(cx.debug_bounds("horizontal-tab-strip").is_some(), !vertical);
+            assert_eq!(cx.debug_bounds("tabs-slide-row").is_some(), vertical);
+        };
+        assert_drawn(cx, false);
+        workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
+        assert_drawn(cx, true);
+
+        for compact in [true, false] {
+            let button = cx
+                .debug_bounds("toggle-tab-sidebar")
+                .expect("title-bar navigator button");
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+            assert_drawn(cx, true);
+            assert_eq!(
+                workspace.read_with(cx, |ws, _| ws.sidebar_compact()),
+                compact
+            );
+            assert_eq!(cx.debug_bounds("compact-tab-1").is_some(), compact);
+        }
+
+        workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx));
+        assert_drawn(cx, false);
+        assert!(cx.debug_bounds("toggle-tab-sidebar").is_none());
     }
 
     /// Choosing a placement from the title bar's primary menu must keep the

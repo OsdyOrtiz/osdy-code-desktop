@@ -206,10 +206,20 @@ impl SessionView {
         self.list.record_heights();
         let (estimate, viewport) = self.list.estimate();
         let (content, offset) = (estimate.content, estimate.offset);
+        // A running turn grows the conversation with every delta; rescaling
+        // the rail for each one shakes its marks and thumb. The rail keeps
+        // the scale the turn started with and rescales once when it ends.
+        let running = self.transcript.running;
+        let scaled = if running {
+            *self.live.rail_content.get_or_insert(content)
+        } else {
+            self.live.rail_content = None;
+            content
+        };
         // The rail is the pane less its 10 px top and 16 px bottom insets.
         let rail = (viewport - 26.).max(1.);
-        self.list.lay_rail(rail);
-        let scale = rail / content.max(1.);
+        self.list.lay_rail(rail, scaled, running);
+        let scale = rail / scaled.max(1.);
         let thumb_size = (viewport * scale).clamp(24_f32.min(rail), rail);
         let thumb_top = scroll::steady_thumb(
             self.live.rail_thumb,
