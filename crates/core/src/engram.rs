@@ -61,6 +61,97 @@ pub fn recent_page(mut items: Vec<Observation>, shown: usize) -> (Vec<Observatio
     (items, more)
 }
 
+/// Structured sections commonly produced by Engram's `mem_save` format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionKind {
+    What,
+    Why,
+    Where,
+    Learned,
+}
+
+impl SectionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::What => "What",
+            Self::Why => "Why",
+            Self::Where => "Where",
+            Self::Learned => "Learned",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentSection {
+    pub kind: SectionKind,
+    pub body: String,
+}
+
+/// Parses Engram's `What` / `Why` / `Where` / `Learned` sections (with or without
+/// `**...**` bold markers). Returns `None` if the content has non-empty text
+/// before the first recognized section or contains no recognized sections, so
+/// callers can fall back to full Markdown rendering.
+pub fn parse_sections(content: &str) -> Option<Vec<ContentSection>> {
+    let mut sections: Vec<ContentSection> = Vec::new();
+    let mut current: Option<(SectionKind, Vec<&str>)> = None;
+
+    for line in content.lines() {
+        if let Some((kind, rest)) = parse_section_header(line) {
+            if let Some((prev_kind, prev_lines)) = current.take() {
+                push_section(&mut sections, prev_kind, &prev_lines);
+            }
+            let first = rest.trim();
+            let lines = if first.is_empty() {
+                Vec::new()
+            } else {
+                vec![first]
+            };
+            current = Some((kind, lines));
+        } else if let Some((_, ref mut lines)) = current {
+            lines.push(line);
+        } else if !line.trim().is_empty() {
+            return None;
+        }
+    }
+
+    if let Some((kind, lines)) = current {
+        push_section(&mut sections, kind, &lines);
+    }
+
+    (!sections.is_empty()).then_some(sections)
+}
+
+fn push_section(out: &mut Vec<ContentSection>, kind: SectionKind, lines: &[&str]) {
+    let body = lines.join("\n").trim().to_string();
+    if !body.is_empty() {
+        out.push(ContentSection { kind, body });
+    }
+}
+
+fn parse_section_header(line: &str) -> Option<(SectionKind, &str)> {
+    let trimmed = line.trim_start();
+    let (label, rest) = if let Some(after_open) = trimmed.strip_prefix("**") {
+        if let Some((inner, after_close)) = after_open.split_once("**:") {
+            (inner, after_close)
+        } else if let Some((inner, after_close)) = after_open.split_once(":**") {
+            (inner, after_close)
+        } else {
+            return None;
+        }
+    } else {
+        trimmed.split_once(':')?
+    };
+
+    let kind = match label.trim().to_ascii_lowercase().as_str() {
+        "what" => SectionKind::What,
+        "why" => SectionKind::Why,
+        "where" => SectionKind::Where,
+        "learned" => SectionKind::Learned,
+        _ => return None,
+    };
+    Some((kind, rest))
+}
+
 /// What the Memory screen opens on: a project's memories, and one of them
 /// selected (its detail shown) when known.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,7 +180,10 @@ pub fn status_target(status: &str) -> Option<MemoryTarget> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryTarget, encode, parse_observations, recent_page, status_target};
+    use super::{
+        encode, parse_observations, parse_sections, recent_page, status_target, ContentSection,
+        MemoryTarget, SectionKind,
+    };
 
     #[test]
     fn observations_and_search_results_parse() {
@@ -177,5 +271,48 @@ mod tests {
         assert_eq!(status_target("🧠 unknown · offline"), target(None, None));
         assert_eq!(status_target("🧠 memory disabled"), None);
         assert_eq!(status_target("server ready"), None);
+    }
+
+    #[test]
+    fn structured_sections_parse_bold_and_plain_headers() {
+        let input = "\
+**What**: Fixed N+1 query in UserList.
+**Why**: N+1 caused 200ms overhead
+on every page load.
+**Where:** internal/repo/user_list.go
+Learned: preload() avoids the N+1.";
+
+        let sections = parse_sections(input).expect("should parse structured sections");
+        assert_eq!(
+            sections,
+            vec![
+                ContentSection {
+                    kind: SectionKind::What,
+                    body: "Fixed N+1 query in UserList.".to_string(),
+                },
+                ContentSection {
+                    kind: SectionKind::Why,
+                    body: "N+1 caused 200ms overhead\non every page load.".to_string(),
+                },
+                ContentSection {
+                    kind: SectionKind::Where,
+                    body: "internal/repo/user_list.go".to_string(),
+                },
+                ContentSection {
+                    kind: SectionKind::Learned,
+                    body: "preload() avoids the N+1.".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn freeform_markdown_falls_back_to_none() {
+        assert_eq!(
+            parse_sections("## Goal\nWorking on memory view\n\n- item 1"),
+            None
+        );
+        assert_eq!(parse_sections("Intro line\n**What**: something"), None);
+        assert_eq!(parse_sections("   \n  "), None);
     }
 }
