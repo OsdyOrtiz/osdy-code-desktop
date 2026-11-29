@@ -31,7 +31,7 @@ const DEPENDENCIES: &str = "https://github.com/OsdyOrtiz/osdy-code-desktop/blob/
 /// The author of the Osdy Code version and their site.
 const AUTHOR: &str = "Osdy Ortiz";
 const AUTHOR_ROLE: &str =
-    "Associate Manager of Development and Technology Solutions at Leasing Atlántida";
+    "Head of Development and Innovation · Full-Stack Developer · AI Software Engineer";
 const AUTHOR_MOTTO: &str = "Conocimiento de Senior, Corazón de Junior";
 const WEBSITE: &str = "https://landing-osdy.vercel.app/";
 
