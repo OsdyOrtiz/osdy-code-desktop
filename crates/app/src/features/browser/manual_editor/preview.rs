@@ -20,7 +20,7 @@ pub(super) fn decode(png: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
-pub(super) fn step(capture: Option<&Capture>, image: Option<&Arc<RenderImage>>) -> Div {
+pub(super) fn step(id: &str, capture: Option<&Capture>, image: Option<&Arc<RenderImage>>) -> Div {
     let Some((capture, image)) = capture.zip(image) else {
         let label = t("No image");
         return div()
@@ -35,7 +35,7 @@ pub(super) fn step(capture: Option<&Capture>, image: Option<&Arc<RenderImage>>) 
     let image = image.clone();
     let marks = capture.marks.clone();
     div()
-        .debug_selector(|| "manual-step-preview".into())
+        .debug_selector(|| format!("manual-step-preview-{id}"))
         .w_full()
         .max_w(MAX_WIDTH)
         .child(

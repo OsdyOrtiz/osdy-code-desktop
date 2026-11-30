@@ -879,7 +879,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn manual_editor_grouped_draft_saves_title_without_offering_an_introduction(
+    fn manual_editor_grouped_draft_rebinds_and_saves_process_fields(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::super::{BrowserView, ManualEditor};
@@ -900,6 +900,11 @@ pub(super) mod tests {
         let mut browser = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| BrowserView::new(data.clone(), window, cx));
+            view.update(cx, |view, _| {
+                let current = view.manual_draft_mut();
+                current.create_process("Previous process".into(), "Previous description".into());
+                current.mark_saved(id.clone());
+            });
             browser = Some(view.clone());
             ManualEditor::new(&view, window, cx)
         });
@@ -921,6 +926,8 @@ pub(super) mod tests {
         let intro_visible = cx.debug_bounds("manual-editor-intro").is_some();
         click(cx, "manual-editor-title");
         cx.simulate_input("Updated cover");
+        click(cx, "manual-process-description-1");
+        cx.simulate_input(" revised");
         click(cx, "manual-editor-save");
         let reopened = load(&data, &id).unwrap();
         assert_eq!(reopened.title(), "Updated cover");
@@ -931,11 +938,67 @@ pub(super) mod tests {
                 .map(|process| (process.title.as_str(), process.description.as_str()))
                 .collect::<Vec<_>>(),
             [
-                ("First", "First description"),
+                ("First", "First description revised"),
                 ("Second", "Second description")
             ]
         );
+        assert!(!reopened.is_dirty());
         assert!(!intro_visible, "grouped drafts must not offer Introduction");
+    }
+
+    #[gpui::test]
+    fn manual_editor_saves_zero_and_one_process(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::{BrowserView, ManualEditor};
+        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+
+        let dir = Temp::new();
+        let data = dir.0.clone();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(dir);
+        });
+        let mut browser = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| BrowserView::new(data.clone(), window, cx));
+            browser = Some(view.clone());
+            ManualEditor::new(&view, window, cx)
+        });
+        let click = |cx: &mut VisualTestContext, selector| {
+            cx.run_until_parked();
+            let at = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(at, Modifiers::none());
+        };
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("No recorded steps yet.").is_some());
+        assert!(cx.debug_bounds("manual-editor-intro").is_none());
+        click(cx, "manual-editor-title");
+        cx.simulate_input("Cover only");
+        click(cx, "manual-editor-save");
+        let browser = browser.unwrap();
+        let id = browser.read_with(cx, |view, _| {
+            assert!(!view.manual_draft().is_dirty());
+            view.manual_draft().saved_id().unwrap().to_owned()
+        });
+        let reopened = load(&data, &id).unwrap();
+        assert_eq!(reopened.title(), "Cover only");
+        assert!(reopened.processes().is_empty());
+        browser.update(cx, |view, cx| {
+            view.manual_draft_mut()
+                .create_process("First process".into(), String::new());
+            cx.notify();
+        });
+        click(cx, "manual-editor-save");
+        assert!(!browser.read_with(cx, |view, _| view.manual_draft().is_dirty()));
+        click(cx, "manual-process-description-1");
+        cx.simulate_input("Start here");
+        assert!(browser.read_with(cx, |view, _| view.manual_draft().is_dirty()));
+        click(cx, "manual-editor-save");
+        let reopened = load(&data, &id).unwrap();
+        assert_eq!(reopened.title(), "Cover only");
+        assert_eq!(reopened.processes().len(), 1);
+        assert_eq!(reopened.processes()[0].title, "First process");
+        assert_eq!(reopened.processes()[0].description, "Start here");
+        assert!(!browser.read_with(cx, |view, _| view.manual_draft().is_dirty()));
     }
 
     #[gpui::test]

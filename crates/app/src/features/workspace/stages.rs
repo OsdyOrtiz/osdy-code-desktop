@@ -2954,13 +2954,11 @@ pub(super) mod tests {
         click(&mut cx, "manual-editor-title");
         cx.simulate_input("Account setup");
         cx.run_until_parked();
-        click(&mut cx, "manual-editor-intro");
-        cx.simulate_input("Start on the welcome page.");
-        cx.run_until_parked();
+        assert!(!drawn(&mut cx, "manual-editor-intro"));
         browser.read_with(&cx, |view, _| {
             let draft = view.manual_draft();
             assert_eq!(draft.title(), "Account setup");
-            assert_eq!(draft.intro(), "Start on the welcome page.");
+            assert!(draft.processes().is_empty());
             assert!(draft.is_dirty());
         });
         assert!(workspace.read_with(&cx, |w, _| w.overlay.is_some()));
@@ -3003,7 +3001,11 @@ pub(super) mod tests {
         assert!(drawn(&mut cx, STEP));
         assert!(drawn(&mut cx, confirmed));
         assert!(!drawn(&mut cx, pending));
-        click(&mut cx, "manual-editor-notes");
+        click(&mut cx, "manual-process-description-1");
+        cx.simulate_input("Start on the welcome page.");
+        cx.run_until_parked();
+        let notes = Box::leak(format!("manual-editor-notes-{id}").into_boxed_str());
+        click(&mut cx, notes);
         cx.simulate_input("Review this before publishing.");
         cx.run_until_parked();
         click(&mut cx, STEP);
@@ -3014,6 +3016,10 @@ pub(super) mod tests {
             let [step] = draft.steps() else {
                 panic!("expected one step")
             };
+            assert_eq!(
+                draft.processes()[0].description,
+                "Start on the welcome page."
+            );
             assert!(step.instruction.contains("Please "));
             assert_eq!(step.notes, "Review this before publishing.");
             assert!(draft.is_dirty());
@@ -3068,7 +3074,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn manual_editor_previews_captures_and_updates_when_annotated(cx: &mut TestAppContext) {
-        use gentle_core::manual::{Capture, Mark, Rectangle};
+        use gentle_core::manual::{Capture, Mark, Pairing, Rectangle};
         use gpui_kit::px;
         use image::ImageEncoder as _;
 
@@ -3077,28 +3083,102 @@ pub(super) mod tests {
             image::codecs::png::PngEncoder::new(&mut png)
                 .write_image(&[64; 8], 2, 1, image::ExtendedColorType::Rgba8)
                 .unwrap();
-            let (browser, id) = workspace.update_in(cx, |w, window, cx| {
+            let (browser, first, second) = workspace.update_in(cx, |w, window, cx| {
                 w.open_browser_tab(window, cx);
                 let pane = w.focused_pane().unwrap();
                 let browser = w.browser_view(pane).unwrap();
-                let id = browser.update(cx, |view, _| {
+                let (first, second) = browser.update(cx, |view, _| {
                     let draft = view.manual_draft_mut();
-                    draft.append_pending_step("g1", "Pending capture".into(), None);
-                    draft.append_step(
+                    let first = draft
+                        .create_process("First".into(), "Welcome".into())
+                        .unwrap();
+                    let second = draft
+                        .create_process("Second".into(), "Finish".into())
+                        .unwrap();
+                    draft
+                        .append_step_to(
+                            first,
+                            "g1",
+                            "Pending capture".into(),
+                            None,
+                            Pairing::Pending,
+                        )
+                        .unwrap();
+                    (first, second)
+                });
+                w.open_manual_editor(pane, window, cx);
+                (browser, first, second)
+            });
+            cx.run_until_parked();
+            browser.update(cx, |view, cx| {
+                view.manual_draft_mut()
+                    .append_step_to(
+                        second,
                         "g2",
                         "Captured".into(),
-                        Capture {
+                        Some(Capture {
                             png: png.clone(),
                             dimensions: [2, 1],
                             crop: None,
                             marks: vec![],
-                        },
+                        }),
+                        Pairing::Confirmed,
                     )
-                });
-                w.open_manual_editor(pane, window, cx);
-                (browser, id)
+                    .unwrap();
+                cx.notify();
+            });
+            click_manual(cx, "manual-process-title-1");
+            cx.simulate_keystrokes("home");
+            cx.simulate_input("Updated ");
+            click_manual(cx, "manual-process-description-1");
+            cx.simulate_keystrokes("home");
+            cx.simulate_input("Updated ");
+            browser.update(cx, |view, cx| {
+                view.manual_draft_mut()
+                    .append_step_to(
+                        first,
+                        "g3",
+                        "Earlier process append".into(),
+                        None,
+                        Pairing::Pending,
+                    )
+                    .unwrap();
+                cx.notify();
             });
             cx.run_until_parked();
+            let order = [
+                "manual-process-title-1",
+                "Pending capture",
+                "Earlier process append",
+                "manual-process-title-2",
+                "Captured",
+            ]
+            .map(|selector| cx.debug_bounds(selector).expect(selector).top());
+            assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
+            click_manual(cx, "manual-editor-notes-step-g3");
+            cx.simulate_input("Only the earlier process append");
+            cx.run_until_parked();
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                let first = draft.process(first).unwrap();
+                let second = draft.process(second).unwrap();
+                assert_eq!(
+                    (first.title.as_str(), first.description.as_str()),
+                    ("Updated First", "Updated Welcome")
+                );
+                assert_eq!(
+                    (second.title.as_str(), second.description.as_str()),
+                    ("Second", "Finish")
+                );
+                assert_eq!(
+                    draft
+                        .steps()
+                        .iter()
+                        .map(|step| step.notes.as_str())
+                        .collect::<Vec<_>>(),
+                    ["", "", "Only the earlier process append"]
+                );
+            });
             assert!(
                 cx.debug_bounds(crate::shared::i18n::t("Pending pairing"))
                     .is_some()
@@ -3107,8 +3187,9 @@ pub(super) mod tests {
                 cx.debug_bounds(crate::shared::i18n::t("No image"))
                     .is_some()
             );
+            assert!(cx.debug_bounds("manual-step-preview-step-g3").is_none());
             let before = cx
-                .debug_bounds("manual-step-preview")
+                .debug_bounds("manual-step-preview-step-g2")
                 .expect("captured step preview");
             assert!(before.size.width > px(0.) && before.size.width <= px(360.));
             assert_eq!(before.size.height, before.size.width / 2.);
@@ -3126,14 +3207,14 @@ pub(super) mod tests {
             browser.update(cx, |view, cx| {
                 assert!(
                     view.manual_draft_mut()
-                        .annotate_step(&id, Some(crop), vec![mark])
+                        .annotate_step("step-g2", Some(crop), vec![mark])
                         .unwrap()
                 );
                 cx.notify();
             });
             cx.run_until_parked();
             let after = cx
-                .debug_bounds("manual-step-preview")
+                .debug_bounds("manual-step-preview-step-g2")
                 .expect("updated preview");
             assert_eq!(after.size.width, before.size.width);
             assert_eq!(after.size.height, after.size.width);

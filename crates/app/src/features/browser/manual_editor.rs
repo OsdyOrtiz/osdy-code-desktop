@@ -8,12 +8,13 @@ mod store;
 pub(in crate::features) use store::tests::TestDraftData;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use gentle_core::manual::{Draft, Pairing};
+use gentle_core::manual::{Draft, Pairing, Process, Step};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -127,12 +128,18 @@ pub(in crate::features) struct ManualEditor {
     browser: WeakEntity<BrowserView>,
     focus: FocusHandle,
     title: Entity<InputState>,
-    intro: Entity<TextareaState>,
-    steps: Vec<StepInputs>,
+    processes: HashMap<u64, ProcessInputs>,
+    steps: HashMap<String, StepInputs>,
     error: Option<&'static str>,
     exporting_pdf: bool,
     drafts: Option<(PathBuf, Vec<store::SavedDraft>)>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 3],
+}
+
+struct ProcessInputs {
+    title: Entity<InputState>,
+    description: Entity<TextareaState>,
+    _subscriptions: [Subscription; 2],
 }
 
 struct StepInputs {
@@ -150,26 +157,24 @@ impl ManualEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let draft = browser.read(cx).manual_draft();
-        let (title, intro) = (draft.title().to_owned(), draft.intro().to_owned());
+        let title = browser.read(cx).manual_draft().title().to_owned();
         let title = cx.new(|cx| InputState::new(window, cx).default_value(title));
-        let intro = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 4)
-                .default_value(intro)
-        });
         let subscriptions = [
             cx.observe(browser, |_, _, cx| cx.notify()),
-            cx.subscribe(&title, |this, _, event, cx| this.edit_header(event, cx)),
-            cx.subscribe(&intro, |this, _, event, cx| this.edit_header(event, cx)),
+            cx.subscribe(&title, |this, input, event, cx| {
+                if let InputEvent::Change = event {
+                    let title = input.read(cx).value().to_string();
+                    this.edit_draft(cx, |draft| draft.edit_title(title));
+                }
+            }),
             cx.on_release_in(window, |this, window, _| this.drop_previews(window)),
         ];
         Self {
             browser: browser.downgrade(),
             focus: cx.focus_handle(),
             title,
-            intro,
-            steps: Vec::new(),
+            processes: HashMap::new(),
+            steps: HashMap::new(),
             error: None,
             exporting_pdf: false,
             drafts: None,
@@ -177,16 +182,43 @@ impl ManualEditor {
         }
     }
 
-    fn edit_header(&self, event: &InputEvent, cx: &mut Context<Self>) {
+    fn process_inputs(
+        Process {
+            id,
+            title,
+            description,
+        }: Process,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ProcessInputs {
+        let title = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let description = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 4)
+                .default_value(description)
+        });
+        let subscriptions = [
+            cx.subscribe(&title, move |this, _, event, cx| {
+                this.edit_process(id, event, cx)
+            }),
+            cx.subscribe(&description, move |this, _, event, cx| {
+                this.edit_process(id, event, cx)
+            }),
+        ];
+        ProcessInputs {
+            title,
+            description,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn edit_process(&self, id: u64, event: &InputEvent, cx: &mut Context<Self>) {
         if let InputEvent::Change = event {
-            let title = self.title.read(cx).value().to_string();
-            let intro = self.intro.read(cx).value().to_string();
+            let inputs = &self.processes[&id];
+            let title = inputs.title.read(cx).value().to_string();
+            let description = inputs.description.read(cx).value().to_string();
             self.edit_draft(cx, |draft| {
-                if draft.processes().len() > 1 {
-                    draft.edit_title(title);
-                } else {
-                    draft.edit_manual_text(title, intro);
-                }
+                draft.edit_process(id, title, description);
             });
         }
     }
@@ -237,7 +269,7 @@ impl ManualEditor {
     }
 
     fn drop_previews(&mut self, window: &mut Window) {
-        for image in self.steps.iter_mut().filter_map(|step| step.image.take()) {
+        for image in self.steps.values_mut().filter_map(|step| step.image.take()) {
             let _ = window.drop_image(image);
         }
     }
@@ -382,6 +414,57 @@ impl ManualEditor {
         cx.notify();
     }
 
+    fn process_section(&self, draft: &Draft, process: &Process) -> impl IntoElement {
+        let id = process.id;
+        let inputs = &self.processes[&id];
+        v_flex()
+            .gap_3()
+            .p_3()
+            .rounded_xl()
+            .bg(ui::surface())
+            .child(field(
+                "Process title",
+                ui::field()
+                    .debug_selector(|| format!("manual-process-title-{id}"))
+                    .child(Input::new(&inputs.title).appearance(false)),
+            ))
+            .child(field(
+                "Process description",
+                div()
+                    .debug_selector(|| format!("manual-process-description-{id}"))
+                    .child(Textarea::new(&inputs.description)),
+            ))
+            .children(draft.steps_in_process(id).map(|step| self.step_row(step)))
+    }
+
+    fn step_row(&self, step: &Step) -> impl IntoElement {
+        let inputs = &self.steps[&step.id];
+        let (label, tone) = match step.pairing {
+            Pairing::Pending => (t("Pending pairing"), ui::warning()),
+            Pairing::Confirmed => (t("Confirmed pairing"), ui::success()),
+        };
+        v_flex()
+            .gap_1()
+            .child(field(
+                "Instruction",
+                div()
+                    .debug_selector(|| step.instruction.clone())
+                    .child(Textarea::new(&inputs.instruction)),
+            ))
+            .child(field(
+                "Notes",
+                div()
+                    .debug_selector(|| format!("manual-editor-notes-{}", step.id))
+                    .child(Textarea::new(&inputs.notes)),
+            ))
+            .child(div().child(ui::chip(label, tone).debug_selector(|| label.into())))
+            .child(preview::step(
+                &step.id,
+                step.capture.as_ref(),
+                inputs.image.as_ref(),
+            ))
+    }
+
     fn draft_list(&self, drafts: &[store::SavedDraft], cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("manual-draft-list")
@@ -436,13 +519,18 @@ impl Render for ManualEditor {
         let browser = self.browser.upgrade();
         if let Some(browser) = &browser {
             // Keep inputs and decoded originals when steps append or annotations change.
-            // Opening another draft rebuilds the editor and its step state.
-            let missing: Vec<_> = browser
-                .read(cx)
-                .manual_draft()
+            // Opening a saved draft rebuilds the editor, even if IDs match.
+            let draft = browser.read(cx).manual_draft();
+            let missing_processes: Vec<_> = draft
+                .processes()
+                .iter()
+                .filter(|process| !self.processes.contains_key(&process.id))
+                .cloned()
+                .collect();
+            let missing_steps: Vec<_> = draft
                 .steps()
                 .iter()
-                .skip(self.steps.len())
+                .filter(|step| !self.steps.contains_key(&step.id))
                 .map(|step| {
                     (
                         step.id.clone(),
@@ -454,13 +542,16 @@ impl Render for ManualEditor {
                     )
                 })
                 .collect();
-            for (id, instruction, notes, image) in missing {
-                self.steps
-                    .push(Self::step_inputs(id, instruction, notes, image, window, cx));
+            for process in missing_processes {
+                self.processes
+                    .insert(process.id, Self::process_inputs(process, window, cx));
+            }
+            for (id, instruction, notes, image) in missing_steps {
+                let inputs = Self::step_inputs(id.clone(), instruction, notes, image, window, cx);
+                self.steps.insert(id, inputs);
             }
         }
         let draft = browser.as_ref().map(|view| view.read(cx).manual_draft());
-        let steps = draft.map_or(&[][..], Draft::steps);
         let dirty = draft.is_some_and(Draft::is_dirty);
         let status = if let Some(error) = self.error {
             Some((t(error), ui::danger()))
@@ -486,18 +577,15 @@ impl Render for ManualEditor {
                             .debug_selector(|| "manual-editor-title".into())
                             .child(Input::new(&self.title).appearance(false)),
                     ))
-                    .when(
-                        !draft.is_some_and(|draft| draft.processes().len() > 1),
-                        |body| {
-                            body.child(field(
-                                "Introduction",
-                                div()
-                                    .debug_selector(|| "manual-editor-intro".into())
-                                    .child(Textarea::new(&self.intro)),
-                            ))
-                        },
-                    )
-                    .when(steps.is_empty(), |body| {
+                    .when_some(draft, |body, draft| {
+                        body.children(
+                            draft
+                                .processes()
+                                .iter()
+                                .map(|process| self.process_section(draft, process)),
+                        )
+                    })
+                    .when(draft.is_none_or(|draft| draft.steps().is_empty()), |body| {
                         let label = t("No recorded steps yet.");
                         body.child(
                             div()
@@ -505,31 +593,7 @@ impl Render for ManualEditor {
                                 .text_color(ui::muted())
                                 .child(label),
                         )
-                    })
-                    .children(steps.iter().zip(&self.steps).map(|(step, inputs)| {
-                        let (label, tone) = match step.pairing {
-                            Pairing::Pending => (t("Pending pairing"), ui::warning()),
-                            Pairing::Confirmed => (t("Confirmed pairing"), ui::success()),
-                        };
-                        v_flex()
-                            .gap_1()
-                            .child(field(
-                                "Instruction",
-                                div()
-                                    .debug_selector(|| step.instruction.clone())
-                                    .child(Textarea::new(&inputs.instruction)),
-                            ))
-                            .child(field(
-                                "Notes",
-                                div()
-                                    .debug_selector(|| "manual-editor-notes".into())
-                                    .child(Textarea::new(&inputs.notes)),
-                            ))
-                            .child(
-                                div().child(ui::chip(label, tone).debug_selector(|| label.into())),
-                            )
-                            .child(preview::step(step.capture.as_ref(), inputs.image.as_ref()))
-                    })),
+                    }),
             );
         let body = if let Some((_, drafts)) = &self.drafts {
             self.draft_list(drafts, cx).into_any_element()

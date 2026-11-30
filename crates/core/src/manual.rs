@@ -24,8 +24,8 @@ impl Draft {
         &self.title
     }
 
-    /// Compatibility for the ungrouped editor and exporters: there is no
-    /// manual-wide introduction, only a description on a sole process.
+    /// Compatibility for the legacy exporters: there is no manual-wide
+    /// introduction, only a description on a sole process.
     pub fn intro(&self) -> &str {
         match self.processes.as_slice() {
             [process] => &process.description,
