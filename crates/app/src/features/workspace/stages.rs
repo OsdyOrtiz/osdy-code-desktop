@@ -831,8 +831,11 @@ impl Workspace {
                                     result["step"] = json!({ "id": step_id, "paired": paired });
                                 }
                             }
-                            // The header follows where the agent took the page.
-                            if let Some(url) = answer["ok"]["url"].as_str() {
+                            // The header follows where the agent took the page
+                            // (a page between loads reports no web address).
+                            if let Some(url) = answer["ok"]["url"].as_str()
+                                && gentle_core::web_browsers::is_web_url(url)
+                            {
                                 let url = url.to_string();
                                 let _ = weak.update(cx, |panel, cx| panel.set_url(url, cx));
                             }

@@ -155,6 +155,17 @@ const ESCAPE_SCRIPT: &str = r#"addEventListener("keydown",function(e){if(e.key==
 /// The message [`ESCAPE_SCRIPT`] posts.
 const ESCAPE_MESSAGE: &str = "gentle:escape";
 
+/// Tell the card the web address a page finished loading. A blank
+/// completion (a view being dropped or rebuilt) is not an address: queued, it
+/// would replace the latest one and the tab would rebuild blank next time it
+/// shows.
+fn relay_page_load(loads: &async_channel::Sender<String>, event: wry::PageLoadEvent, url: String) {
+    if matches!(event, wry::PageLoadEvent::Finished) && gentle_core::web_browsers::is_web_url(&url)
+    {
+        let _ = loads.force_send(url);
+    }
+}
+
 /// `builder` handing `relays` what the page asks for: new-window requests,
 /// instead of opening a window (a sandbox's own rule, set after, still
 /// denies them), and Esc the page didn't use. Any page could post that
@@ -170,11 +181,7 @@ fn relay<'a>(builder: wry::WebViewBuilder<'a>, relays: Relays) -> wry::WebViewBu
         None => builder,
     };
     let builder = if let Some(loads) = relays.page_loads {
-        builder.with_on_page_load_handler(move |event, url| {
-            if matches!(event, wry::PageLoadEvent::Finished) && tab::allowed_address(&url) {
-                let _ = loads.force_send(url);
-            }
-        })
+        builder.with_on_page_load_handler(move |event, url| relay_page_load(&loads, event, url))
     } else {
         builder
     };
@@ -1447,5 +1454,17 @@ mod tests {
         assert_eq!(design_slug("http://127.0.0.1:1/tok/"), None);
         assert_eq!(host_label("http://localhost:3000/app"), "localhost:3000");
         assert_eq!(host_label("https://example.com/"), "example.com");
+    }
+
+    #[test]
+    fn a_blank_completion_never_replaces_the_pending_web_address() {
+        use wry::PageLoadEvent::Finished;
+
+        let (tx, rx) = async_channel::bounded(1);
+        super::relay_page_load(&tx, Finished, "https://example.com/next".into());
+        super::relay_page_load(&tx, Finished, "about:blank".into());
+
+        assert_eq!(rx.try_recv().unwrap(), "https://example.com/next");
+        assert_eq!(rx.try_recv(), Err(async_channel::TryRecvError::Empty));
     }
 }
