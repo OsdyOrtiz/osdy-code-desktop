@@ -202,20 +202,20 @@ pub fn attach_sidebar(
         let shown = workspace.read(cx).files_sidebar_visible();
         let tree = sidebar_tree(root.clone(), previous, shown, window, cx);
         let tabs = workspace.read(cx).worktree_agent_tabs();
-        let compact = workspace.read(cx).files_sidebar_compact();
+        let compact = workspace.read(cx).files_dock_is_rail();
+        let can_collapse = workspace.read(cx).files_rail_expanded();
         let agent_tabs = tree.update(cx, |tree, cx| {
             tree.set_agent_tabs(tabs, cx);
-            tree.set_compact(compact, cx);
+            tree.set_dock_style(compact, can_collapse, cx);
             cx.observe(workspace, |tree, workspace, cx| {
-                let (tabs, compact) = {
-                    let workspace = workspace.read(cx);
-                    (
-                        workspace.worktree_agent_tabs(),
-                        workspace.files_sidebar_compact(),
-                    )
-                };
+                let workspace = workspace.read(cx);
+                let (tabs, compact, can_collapse) = (
+                    workspace.worktree_agent_tabs(),
+                    workspace.files_dock_is_rail(),
+                    workspace.files_rail_expanded(),
+                );
                 tree.set_agent_tabs(tabs, cx);
-                tree.set_compact(compact, cx);
+                tree.set_dock_style(compact, can_collapse, cx);
             })
         });
         let target = workspace.downgrade();
@@ -262,7 +262,8 @@ pub fn attach_sidebar(
                     FileTreeEvent::ChooseFolder => workspace.choose_root(window, cx),
                     FileTreeEvent::SearchFiles => workspace.search_files(window, cx),
                     FileTreeEvent::OpenSessions => workspace.open_sessions(window, cx),
-                    FileTreeEvent::ExpandDock => workspace.set_files_sidebar_compact(false, cx),
+                    FileTreeEvent::ExpandDock => workspace.set_files_rail_expanded(true, cx),
+                    FileTreeEvent::CollapseDock => workspace.set_files_rail_expanded(false, cx),
                 });
             })
             .detach();

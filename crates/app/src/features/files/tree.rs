@@ -25,6 +25,7 @@ use super::refs::{RefsEvent, RefsView};
 use super::{FileDrag, file_icon, status_color};
 use crate::features::git::GitSnapshot;
 use crate::features::history::HistoryView;
+use crate::features::workspace::sidebar_compact_button;
 use crate::platform::ides;
 use crate::shared::i18n::{language, sync_placeholder, t};
 use crate::shared::{themes, ui};
@@ -148,8 +149,10 @@ pub enum FileTreeEvent {
     SearchFiles,
     /// The sidebar Sessions button: open the owner's session picker.
     OpenSessions,
-    /// A section was picked in the icon rail: the owner should expand the dock.
+    /// A section or the expand control was clicked in the icon rail.
     ExpandDock,
+    /// The expanded dock should return to its configured rail.
+    CollapseDock,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,6 +223,7 @@ pub struct FileTreeView {
     visible: bool,
     /// Drawn as the narrow icon rail of its sections.
     compact: bool,
+    can_collapse_dock: bool,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     changes: Entity<ChangesView>,
@@ -323,6 +327,7 @@ impl FileTreeView {
             dirty_dirs: HashSet::new(),
             visible: true,
             compact: false,
+            can_collapse_dock: false,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             changes,
@@ -390,12 +395,15 @@ impl FileTreeView {
     /// Switch between the full dock and its icon rail. The rail draws no
     /// section body, so Branches and History stop reading while it shows;
     /// Changes keeps polling for its badge.
-    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
-        if self.compact == compact {
+    pub fn set_dock_style(&mut self, compact: bool, can_collapse: bool, cx: &mut Context<Self>) {
+        if self.compact == compact && self.can_collapse_dock == can_collapse {
             return;
         }
-        self.compact = compact;
-        self.sync_panels(cx);
+        if self.compact != compact {
+            self.compact = compact;
+            self.sync_panels(cx);
+        }
+        self.can_collapse_dock = can_collapse;
         cx.notify();
     }
 
@@ -1645,8 +1653,16 @@ impl FileTreeView {
             .debug_selector(|| "file-tree-rail".into())
             .size_full()
             .items_center()
-            .pt_2()
+            .py_2()
             .gap_1()
+            .child(
+                sidebar_compact_button(
+                    "file-tree-expand-dock",
+                    IconName::PanelRightOpen,
+                    t("Expand Files sidebar"),
+                )
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(FileTreeEvent::ExpandDock))),
+            )
             .children(sections.map(|(tab, icon, label, count)| {
                 let active = self.tab == tab;
                 div()
@@ -1765,6 +1781,16 @@ impl Render for FileTreeView {
                             }
                             None => menu,
                         }),
+                )
+            })
+            .when(self.can_collapse_dock, |d| {
+                d.child(
+                    sidebar_compact_button(
+                        "file-tree-collapse-dock",
+                        IconName::PanelRightClose,
+                        t("Compact Files sidebar"),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(FileTreeEvent::CollapseDock))),
                 )
             });
         let change_count = self.change_count(cx);
@@ -2324,17 +2350,15 @@ mod drag_tests {
         let dir = folder();
         let (host, cx) = host(cx, dir.clone());
         let tree = host.read_with(cx, |host, _| host.tree.clone());
-        let expands = Rc::new(RefCell::new(0));
-        let seen = expands.clone();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
         cx.update(|_, cx| {
             cx.subscribe(&tree, move |_, event: &FileTreeEvent, _| {
-                if *event == FileTreeEvent::ExpandDock {
-                    *seen.borrow_mut() += 1;
-                }
+                seen.borrow_mut().push(event.clone());
             })
             .detach();
         });
-        tree.update(cx, |tree, cx| tree.set_compact(true, cx));
+        tree.update(cx, |tree, cx| tree.set_dock_style(true, false, cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("file-tree-rail").is_some());
         assert!(cx.debug_bounds("file-tree-changes").is_none());
@@ -2344,18 +2368,31 @@ mod drag_tests {
         cx.simulate_click(history, Modifiers::none());
         cx.run_until_parked();
         assert!(tree.read_with(cx, |tree, _| tree.tab == Tab::History));
-        assert_eq!(*expands.borrow(), 1);
+        assert_eq!(&*events.borrow(), &[FileTreeEvent::ExpandDock]);
 
         // The open section asks to expand too.
         let history = bounds(cx, "file-tree-rail-history").center();
         cx.simulate_click(history, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(*expands.borrow(), 2);
+        assert_eq!(&*events.borrow(), &[const { FileTreeEvent::ExpandDock }; 2]);
 
-        tree.update(cx, |tree, cx| tree.set_compact(false, cx));
+        let expand = bounds(cx, "file-tree-expand-dock").center();
+        cx.simulate_click(expand, Modifiers::none());
+        assert!(tree.read_with(cx, |tree, _| tree.tab == Tab::History));
+        assert_eq!(&*events.borrow(), &[const { FileTreeEvent::ExpandDock }; 3]);
+
+        tree.update(cx, |tree, cx| tree.set_dock_style(false, true, cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("file-tree-rail").is_none());
         assert!(cx.debug_bounds("file-tree-history").is_some());
+        let collapse = bounds(cx, "file-tree-collapse-dock").center();
+        cx.simulate_click(collapse, Modifiers::none());
+        assert_eq!(events.borrow().len(), 4);
+        assert_eq!(events.borrow()[3], FileTreeEvent::CollapseDock);
+
+        tree.update(cx, |tree, cx| tree.set_dock_style(false, false, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("file-tree-collapse-dock").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1100,6 +1100,7 @@ pub(super) mod tests {
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         sidebar_compact: false,
                         files_sidebar_compact: false,
+                        files_rail_expanded: false,
                         badge_picker: None,
                         open_menu: None,
                         workspace_rename: None,
@@ -1931,10 +1932,10 @@ pub(super) mod tests {
         assert_eq!(panels(cx), (false, false));
         assert!(workspace.read_with(cx, |ws, _| ws.tabs_sidebar_visible()));
 
-        // The Files rail chosen elsewhere (a rail click expands it) shows here too.
-        workspace.update(cx, |ws, cx| ws.set_files_sidebar_compact(true, cx));
+        // A Files style change chosen elsewhere is reflected here too.
+        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(true, true, cx));
         assert!(view.read_with(cx, |view, _| view.files_sidebar_compact()));
-        workspace.update(cx, |ws, cx| ws.set_files_sidebar_compact(false, cx));
+        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(true, false, cx));
         assert!(!view.read_with(cx, |view, _| view.files_sidebar_compact()));
 
         for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
@@ -2013,6 +2014,8 @@ pub(super) mod tests {
             ("settings-tab-placement-options", 2),
             ("settings-navigator-style-options", 2),
             ("settings-files-options", 1),
+            // Re-selecting Icon rail asks the workspace to end any temporary expansion.
+            ("settings-files-options", 1),
             ("settings-files-options", 0),
             ("settings-tab-placement-options", 0),
             ("settings-files-options", 2),
@@ -2033,6 +2036,7 @@ pub(super) mod tests {
             [
                 "vertical",
                 "compact",
+                "files rail",
                 "files rail",
                 "expand files",
                 "horizontal",
@@ -2059,6 +2063,7 @@ pub(super) mod tests {
                     [true, false, false, false, false],
                     [false, true, false, false, false],
                     [false, false, true, false, false],
+                    [false, false, true, false, true],
                     [false, false, true, false, true],
                     [false, false, true, true, false],
                     [true, false, false, true, false],
@@ -2180,8 +2185,26 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn files_style_switches_between_expanded_rail_and_hidden(cx: &mut TestAppContext) {
-        let (workspace, mut visual) = test_workspace_row(cx);
+        use crate::features::{files::FileTreeView, git};
+        use gpui_kit::Modifiers;
+
+        let repo = git::branched_repo("files-icon-rail").expect("Git fixture");
+        let mut space = space_with("A", &[]);
+        space.root = repo.0.clone();
+        let (_, workspace) = test_workspace(cx, vec![space], 0);
+        let mut visual = workspace_visual(cx, &workspace);
         let cx = &mut visual;
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            FileTreeView::init_for_test(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.tabs_sidebar_width = 480.;
+                ws.files_sidebar_width = 480.;
+                ws.set_files_sidebar_style(true, false, cx);
+            });
+        });
         let files_width = |cx: &mut gpui_kit::VisualTestContext| {
             draw_workspace_row(cx, 1600.);
             cx.debug_bounds("files-slide-surface")
@@ -2208,17 +2231,74 @@ pub(super) mod tests {
         );
         assert_eq!(state(cx), (true, true, 480.));
 
-        // Hidden keeps the rail for the title-bar toggle and ⌘B to restore.
-        cx.update(|_, cx| cx.set_reduce_motion(true));
-        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(false, false, cx));
+        // The title bar can still hide and restore the rail itself.
+        workspace.update(cx, |ws, cx| ws.request_sidebar(cx));
         assert_eq!(state(cx), (false, true, 480.));
+        assert_eq!(files_width(cx), None);
+        workspace.update(cx, |ws, cx| ws.request_sidebar(cx));
+        assert_eq!(state(cx), (true, true, 480.));
+        assert_eq!(files_width(cx), Some(48.));
+
+        // The actual section click expands the dock without changing its setting.
+        let expand_section = |cx: &mut gpui_kit::VisualTestContext| {
+            let section = cx
+                .debug_bounds("file-tree-rail-files")
+                .expect("Files rail section");
+            cx.simulate_click(section.center(), Modifiers::none());
+            assert_eq!(files_width(cx), Some(480.));
+        };
+        expand_section(cx);
+        assert!(workspace.read_with(cx, |ws, cx| ws.snapshot(cx).files_sidebar_compact));
+        let settings = workspace.update_in(cx, |ws, window, cx| {
+            ws.open_settings(window, cx);
+            let Some((Overlay::Settings(view), _)) = &ws.overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            let view = view.clone();
+            ws.close_overlay(window, cx);
+            view
+        });
+        assert!(settings.read_with(cx, |view, _| view.files_sidebar()
+            && view.files_sidebar_compact()));
+        assert_eq!(files_width(cx), Some(480.));
+
+        workspace.update(cx, |ws, cx| ws.request_sidebar(cx));
+        assert_eq!(state(cx), (true, true, 480.));
+        assert_eq!(files_width(cx), Some(48.));
+
+        expand_section(cx);
         workspace.update(cx, |ws, cx| ws.toggle_sidebar(cx));
         assert_eq!(state(cx), (true, true, 480.));
+        assert_eq!(files_width(cx), Some(48.));
 
-        // Expanding (a rail section click) restores the saved width.
-        workspace.update(cx, |ws, cx| ws.set_files_sidebar_compact(false, cx));
+        let expand = cx
+            .debug_bounds("file-tree-expand-dock")
+            .expect("expand button");
+        cx.simulate_click(expand.center(), Modifiers::none());
         assert_eq!(files_width(cx), Some(480.));
-        assert!(!workspace.read_with(cx, |ws, cx| ws.snapshot(cx).files_sidebar_compact));
+        let collapse = cx
+            .debug_bounds("file-tree-collapse-dock")
+            .expect("collapse button");
+        cx.simulate_click(collapse.center(), Modifiers::none());
+        assert_eq!(files_width(cx), Some(48.));
+
+        expand_section(cx);
+        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(true, true, cx));
+        assert_eq!(files_width(cx), Some(48.));
+
+        expand_section(cx);
+        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(false, false, cx));
+        assert_eq!(state(cx), (false, true, 480.));
+        workspace.update(cx, |ws, cx| ws.request_sidebar(cx));
+        assert_eq!(files_width(cx), Some(48.));
+
+        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(true, false, cx));
+        assert_eq!(files_width(cx), Some(480.));
+        workspace.update(cx, |ws, cx| ws.request_sidebar(cx));
+        assert_eq!(state(cx), (false, false, 480.));
+        assert_eq!(files_width(cx), None);
+        workspace.update(cx, |ws, cx| ws.request_sidebar(cx));
+        assert_eq!(files_width(cx), Some(480.));
     }
 
     #[gpui::test]

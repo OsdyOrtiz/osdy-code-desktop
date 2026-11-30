@@ -23,20 +23,8 @@ impl Workspace {
         } else {
             (IconName::PanelLeftClose, t("Compact workspace sidebar"))
         };
-        h_flex()
-            .id("workspace-sidebar-compact-toggle")
-            .debug_selector(|| "workspace-sidebar-compact-toggle".into())
-            .size(rems(34. / 16.))
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .cursor_pointer()
-            .text_color(ui::muted())
-            .hover(|d| d.bg(ui::surface_hover()))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        super::super::sidebar_compact_button("workspace-sidebar-compact-toggle", icon, tip)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar_compact(cx)))
-            .child(Icon::new(icon))
     }
 
     /// The search field; it filters the tabs of every workspace.

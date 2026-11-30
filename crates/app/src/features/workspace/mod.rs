@@ -78,6 +78,27 @@ use crate::features::music::{Music, MusicChanged};
 use layout::*;
 use stages::Stage;
 
+/// The compact/expand control shared by the left and right sidebar headers and rails.
+pub(super) fn sidebar_compact_button(
+    id: &'static str,
+    icon: IconName,
+    tip: &'static str,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .size(rems(34. / 16.))
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .cursor_pointer()
+        .text_color(ui::muted())
+        .hover(|d| d.bg(ui::surface_hover()))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(Icon::new(icon))
+}
+
 actions!(
     gentle,
     [
@@ -458,8 +479,10 @@ pub struct Workspace {
     files_sidebar_motion: sidebar_motion::SidebarMotion,
     tab_layout: TabLayout,
     sidebar_compact: bool,
-    /// The right Files sidebar shows as its icon rail.
+    /// The configured style of the right Files sidebar.
     files_sidebar_compact: bool,
+    /// The configured rail is temporarily showing the full dock.
+    files_rail_expanded: bool,
     /// Width of the vertical tabs sidebar (px at 100 % interface size).
     tabs_sidebar_width: f32,
     /// Width of the right Files sidebar (px at 100 % interface size).
@@ -632,6 +655,7 @@ impl Workspace {
             tab_layout: saved.tab_layout,
             sidebar_compact: saved.sidebar_compact,
             files_sidebar_compact: saved.files_sidebar_compact,
+            files_rail_expanded: false,
             tabs_sidebar_width: gentle_core::workspaces::saved_sidebar_width(
                 saved.tabs_sidebar_width,
             ),
