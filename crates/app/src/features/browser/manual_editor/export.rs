@@ -36,6 +36,90 @@ pub(super) fn write(dest: &Path, draft: &Draft) -> io::Result<()> {
     result
 }
 
+pub(super) fn pdf_name(title: &str) -> String {
+    let stem: String = title
+        .trim()
+        .chars()
+        .take(60) // At most 240 UTF-8 bytes plus the extension.
+        .map(|ch| {
+            if ch.is_control() || "/\\:*?\"<>|".contains(ch) {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let stem = stem.trim_matches(['.', ' ']);
+    let device = stem
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].into_iter().any(|prefix| {
+            device.strip_prefix(prefix).is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        });
+    match (stem, reserved) {
+        ("", _) => "manual.pdf".into(),
+        (_, true) => format!("_{stem}.pdf"),
+        _ => format!("{stem}.pdf"),
+    }
+}
+
+pub(super) fn render_pdf(draft: &Draft, year: u16) -> io::Result<Vec<u8>> {
+    gentle_core::manual::pdf::pdf(draft, year).map_err(io::Error::other)
+}
+
+pub(super) fn write_pdf(
+    dest: &Path,
+    draft: &Draft,
+    confirms_replacement: bool,
+    render: fn(&Draft, u16) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    use gentle_core::usage::{stats::today, time::civil_from_days};
+
+    let parent = dest
+        .parent()
+        .filter(|_| dest.file_name().is_some())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    // Remember whether the selected path exists before the potentially slow render.
+    let replace = match fs::symlink_metadata(dest) {
+        Ok(meta) if confirms_replacement && meta.is_file() => true,
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    let (year, _, _) = civil_from_days(today(crate::features::usage::now_ms(), 0));
+    let bytes = render(draft, u16::try_from(year).map_err(io::Error::other)?)?;
+    let token = random_token().ok_or_else(|| io::Error::other("Could not name staging file"))?;
+    let staged = parent.join(format!(".manual-export-{token}.tmp"));
+    if let Err(err) = store::write(&staged, &bytes) {
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&staged);
+        }
+        return Err(err);
+    }
+    if replace {
+        let result = fs::rename(&staged, dest);
+        if result.is_err() {
+            let _ = fs::remove_file(&staged);
+        }
+        result
+    } else {
+        // Plain rename can replace a file created during rendering. Link is
+        // atomic too, but fails when the name already exists.
+        let result = fs::hard_link(&staged, dest);
+        let cleanup = fs::remove_file(&staged);
+        result.and(cleanup)
+    }
+}
+
 fn check_destination(dest: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(dest) {
         Ok(meta) if meta.is_dir() && fs::read_dir(dest)?.next().transpose()?.is_none() => Ok(true),
@@ -84,6 +168,12 @@ fn write_image(path: &Path, capture: &Capture) -> io::Result<()> {
         .map_err(io::Error::other)?;
     file.sync_all()
 }
+
+#[cfg(test)]
+pub(super) struct PdfRenderer(pub fn(&Draft, u16) -> io::Result<Vec<u8>>);
+
+#[cfg(test)]
+impl gpui_kit::Global for PdfRenderer {}
 
 #[cfg(test)]
 mod tests {
@@ -196,6 +286,132 @@ mod tests {
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
         assert!(draft.is_dirty());
         assert_eq!(draft.steps()[2].capture.as_ref().unwrap().png, b"broken");
+    }
+
+    #[gpui::test]
+    fn manual_export_pdf_footer_exports_the_same_clean_draft_as_markdown(cx: &mut TestAppContext) {
+        use gentle_core::manual::Mark;
+
+        let dir = TestDraftData::new();
+        cx.update(gpui_kit::init);
+        let mut browser = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| BrowserView::new(dir.0.clone(), window, cx));
+            view.update(cx, |view, _| {
+                let draft = view.manual_draft_mut();
+                draft.edit_manual_text("Synthetic guide".into(), "Overview".into());
+                for (i, instruction) in ["Open settings", "Choose a theme"].into_iter().enumerate()
+                {
+                    let mut png = io::Cursor::new(Vec::new());
+                    RgbaImage::from_pixel(80, 60, Rgba([i as u8, 2, 3, 255]))
+                        .write_to(&mut png, ImageFormat::Png)
+                        .unwrap();
+                    draft.append_step(
+                        &format!("g{}", i + 1),
+                        instruction.into(),
+                        Capture {
+                            png: png.into_inner(),
+                            dimensions: [80, 60],
+                            crop: Some(Rectangle {
+                                x: 0.1,
+                                y: 0.1,
+                                width: 0.8,
+                                height: 0.8,
+                            }),
+                            marks: vec![Mark::Arrow {
+                                from: [0.2, 0.3],
+                                to: [0.5, 0.6],
+                            }],
+                        },
+                    );
+                }
+                store::save(&dir.0, draft).unwrap();
+            });
+            browser = Some(view.clone());
+            ManualEditor::new(&view, window, cx)
+        });
+        let browser = browser.unwrap();
+        let snapshot = |cx: &mut VisualTestContext| {
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert!(!draft.is_dirty());
+                (
+                    draft.saved_id().unwrap().to_owned(),
+                    draft
+                        .encode_document(|capture| format!("capture-{:064x}.png", capture.png[0]))
+                        .unwrap(),
+                    draft
+                        .steps()
+                        .iter()
+                        .map(|step| step.capture.as_ref().unwrap().png.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        let before = snapshot(cx);
+        let markdown = dir.0.join("markdown");
+        click_export(cx, "manual-editor-export");
+        cx.simulate_new_path_selection(|_| Some(markdown.clone()));
+        cx.run_until_parked();
+        assert_eq!(
+            fs::read_to_string(markdown.join("manual.md")).unwrap(),
+            "# Synthetic guide\n\nOverview\n\n## 1. Open settings\n\n![Step 1](images/step-1.png)\n\n## 2. Choose a theme\n\n![Step 2](images/step-2.png)\n\n"
+        );
+        assert_eq!(fs::read_dir(markdown.join("images")).unwrap().count(), 2);
+        for step in 1..=2 {
+            assert!(markdown.join(step_image_path(step)).is_file());
+        }
+
+        let path = dir.0.join("guide.pdf");
+        click_export(cx, "manual-editor-export-pdf");
+        assert!(cx.did_prompt_for_new_path());
+        click_export(cx, "manual-editor-export-pdf");
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        cx.run_until_parked();
+        assert!(
+            !cx.did_prompt_for_new_path(),
+            "busy click queued a second picker"
+        );
+        assert!(fs::read(path).unwrap().starts_with(b"%PDF"));
+        assert_eq!(snapshot(cx), before);
+
+        click_export(cx, "manual-editor-export-pdf");
+        assert!(
+            cx.did_prompt_for_new_path(),
+            "export button should be ready again"
+        );
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
+        assert_eq!(snapshot(cx), before);
+    }
+
+    #[gpui::test]
+    fn manual_export_pdf_reports_render_failure_and_writes_nothing(cx: &mut TestAppContext) {
+        let dir = TestDraftData::new();
+        cx.update(gpui_kit::init);
+        let mut browser = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            cx.set_global(PdfRenderer(|_, _| Err(io::Error::other("render failed"))));
+            let view = cx.new(|cx| BrowserView::new(dir.0.clone(), window, cx));
+            // The editor holds the tab weakly; keep it alive like a real pane.
+            browser = Some(view.clone());
+            ManualEditor::new(&view, window, cx)
+        });
+        let _browser = browser;
+        click_export(cx, "manual-editor-export-pdf");
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| Some(dir.0.join("guide.pdf")));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Could not export manual.").is_some());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    fn click_export(cx: &mut VisualTestContext, id: &'static str) {
+        cx.run_until_parked();
+        let at = cx.debug_bounds(id).expect("manual export footer").center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
     }
 
     #[gpui::test]

@@ -32,7 +32,7 @@ Use this skill when asked to document a browser workflow as a user manual. Ask w
 
 ## Output Contract
 
-Summarize the draft and flag pending steps. Tell the user to review it in **Edit manual** and export from there: Markdown now, PDF later. Do not write export files yourself.
+Summarize the draft and flag pending steps. Tell the user to review it in **Edit manual** and export Markdown or PDF from there. Do not write export files yourself.
 
 ## References
 

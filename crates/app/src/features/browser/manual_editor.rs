@@ -36,6 +36,7 @@ fn draft_data(cx: &App) -> Option<PathBuf> {
 const SAVE_ERROR: &str = "Could not save manual draft.";
 const EXPORT_ERROR: &str = "Could not export manual.";
 const EXPORT_NOT_EMPTY: &str = "Manual export requires an empty folder.";
+const PDF_EXISTS: &str = "Choose a new file name to export the PDF.";
 pub(in crate::features) const UNSAVED_MESSAGE: &str = "The manual draft has unsaved changes.";
 
 fn save_draft(browser: &WeakEntity<BrowserView>, cx: &mut App) -> bool {
@@ -129,6 +130,7 @@ pub(in crate::features) struct ManualEditor {
     intro: Entity<TextareaState>,
     steps: Vec<StepInputs>,
     error: Option<&'static str>,
+    exporting_pdf: bool,
     drafts: Option<(PathBuf, Vec<store::SavedDraft>)>,
     _subscriptions: [Subscription; 4],
 }
@@ -169,6 +171,7 @@ impl ManualEditor {
             intro,
             steps: Vec::new(),
             error: None,
+            exporting_pdf: false,
             drafts: None,
             _subscriptions: subscriptions,
         }
@@ -270,6 +273,55 @@ impl ManualEditor {
         .detach();
     }
 
+    fn export_pdf(&mut self, cx: &mut Context<Self>) {
+        if self.exporting_pdf {
+            return;
+        }
+        let Some(browser) = self.browser.upgrade() else {
+            return;
+        };
+        let draft = gentle_core::manual::export::snapshot(browser.read(cx).manual_draft());
+        let directory = dirs::home_dir().unwrap_or_default();
+        let picked = cx.prompt_for_new_path(&directory, Some(&export::pdf_name(draft.title())));
+        #[cfg(test)]
+        let render = cx
+            .try_global::<export::PdfRenderer>()
+            .map_or(export::render_pdf as _, |renderer| renderer.0);
+        #[cfg(not(test))]
+        let render = export::render_pdf;
+
+        self.exporting_pdf = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |editor, cx| {
+            let error = match picked.await {
+                Ok(Ok(Some(dest))) => {
+                    // These native save dialogs confirm replacement; the Linux
+                    // portal gives GPUI no portable confirmation guarantee.
+                    let confirms = !cfg!(test) && cfg!(any(target_os = "macos", windows));
+                    cx.background_executor()
+                        .spawn(async move { export::write_pdf(&dest, &draft, confirms, render) })
+                        .await
+                        .err()
+                        .map(|err| match err.kind() {
+                            std::io::ErrorKind::AlreadyExists => PDF_EXISTS,
+                            _ => EXPORT_ERROR,
+                        })
+                }
+                Ok(Err(_)) => Some(EXPORT_ERROR),
+                _ => None,
+            };
+            let _ = editor.update(cx, |editor, cx| {
+                editor.exporting_pdf = false;
+                if let Some(error) = error {
+                    editor.error = Some(error);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn list_drafts(&mut self, data: Option<PathBuf>, cx: &mut Context<Self>) {
         self.drafts = data.and_then(|data| Some((data.clone(), store::list(&data).ok()?)));
         self.error = self
@@ -319,6 +371,7 @@ impl ManualEditor {
         self.drop_previews(window);
         let mut editor = Self::new(&browser, window, cx);
         editor.focus = self.focus.clone();
+        editor.exporting_pdf = self.exporting_pdf;
         *self = editor;
         cx.notify();
     }
@@ -519,16 +572,28 @@ impl Render for ManualEditor {
                             .py_3()
                             .gap_2()
                             .when(self.drafts.is_none(), |footer| {
-                                footer.child(
-                                    Button::new("manual-editor-export")
-                                        .debug_selector(|| "manual-editor-export".into())
-                                        .ghost()
-                                        .small()
-                                        .label(t("Export Markdown"))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.export_markdown(cx)),
-                                        ),
-                                )
+                                footer
+                                    .child(
+                                        Button::new("manual-editor-export")
+                                            .debug_selector(|| "manual-editor-export".into())
+                                            .ghost()
+                                            .small()
+                                            .label(t("Export Markdown"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.export_markdown(cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("manual-editor-export-pdf")
+                                            .debug_selector(|| "manual-editor-export-pdf".into())
+                                            .ghost()
+                                            .small()
+                                            .label(t("Export PDF"))
+                                            .loading(self.exporting_pdf)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.export_pdf(cx)),
+                                            ),
+                                    )
                             })
                             .child(div().flex_1().min_w_0().when_some(
                                 status,

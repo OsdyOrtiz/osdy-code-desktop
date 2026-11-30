@@ -3,13 +3,40 @@
 use std::fmt::Write as _;
 
 use super::{
-    Capture, Draft,
+    Capture, Draft, Step,
     preview::{FULL_IMAGE, mark_segments},
     validate_annotation,
 };
 
-// Fixed Gentle pink (the brand accent), regardless of the current editor theme.
+// Corporate template red (#D7282F), shared by the Markdown and PDF exports.
 const HIGHLIGHT: [u8; 4] = [0xd7, 0x28, 0x2f, 0xff];
+
+/// Copy the content needed by an export worker without sharing the live editor draft.
+pub fn snapshot(draft: &Draft) -> Draft {
+    Draft {
+        title: draft.title.clone(),
+        intro: draft.intro.clone(),
+        steps: draft
+            .steps
+            .iter()
+            .map(|step| Step {
+                id: step.id.clone(),
+                instruction: step.instruction.clone(),
+                notes: step.notes.clone(),
+                pairing: step.pairing,
+                capture: step.capture.as_ref().map(|capture| Capture {
+                    png: capture.png.clone(),
+                    dimensions: capture.dimensions,
+                    crop: capture.crop,
+                    marks: capture.marks.clone(),
+                }),
+            })
+            .collect(),
+        last_step_number: draft.last_step_number,
+        saved_id: draft.saved_id.clone(),
+        dirty: draft.dirty,
+    }
+}
 
 pub fn markdown(draft: &Draft) -> String {
     let mut out = String::from("# ");

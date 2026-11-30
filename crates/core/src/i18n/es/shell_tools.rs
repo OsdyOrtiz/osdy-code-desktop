@@ -37,6 +37,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Unsaved changes" => "Cambios sin guardar",
         "Could not save manual draft." => "No se pudo guardar el borrador del manual.",
         "Export Markdown" => "Exportar Markdown",
+        "Export PDF" => "Exportar PDF",
+        "Choose a new file name to export the PDF." => {
+            "Elige un nombre de archivo nuevo para exportar el PDF."
+        }
         "Could not export manual." => "No se pudo exportar el manual.",
         "Manual export requires an empty folder." => "La exportación requiere una carpeta vacía.",
         "Open draft" => "Abrir borrador",
