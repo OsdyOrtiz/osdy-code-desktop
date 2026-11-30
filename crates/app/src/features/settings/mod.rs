@@ -49,7 +49,7 @@ mod view;
 mod workspaces;
 
 pub use claude::forget_claude_auth;
-pub use events::SettingsEvent;
+pub use events::{FilesSidebarStyle, SettingsEvent};
 pub use snapshot::npm_name;
 
 use navigation::SettingsPage;
@@ -62,8 +62,9 @@ pub struct SettingsView {
     tab_layout: TabLayout,
     /// The vertical navigator's narrow icon rail, read from the workspace.
     sidebar_compact: bool,
-    /// The right Files sidebar, read from the workspace.
+    /// The right Files sidebar and its icon rail, read from the workspace.
     files_sidebar: bool,
+    files_sidebar_compact: bool,
     /// Re-reads the workspace's live panel state whenever it changes, so the
     /// controls never show a stale copy (the observer itself holds no strong
     /// reference back to the workspace).
@@ -174,10 +175,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         // The caller already holds the workspace lease while opening this overlay.
-        let (tab_layout, sidebar_compact, files_sidebar) = (
+        let (tab_layout, sidebar_compact, files_sidebar, files_sidebar_compact) = (
             initial.tab_layout(),
             initial.sidebar_compact(),
             initial.files_sidebar_visible(),
+            initial.files_sidebar_compact(),
         );
         let package = packages::PackageUiState::new(window, cx);
         let settings_search =
@@ -208,6 +210,7 @@ impl SettingsView {
             tab_layout,
             sidebar_compact,
             files_sidebar,
+            files_sidebar_compact,
             page: SettingsPage::default(),
             body_scroll: ScrollHandle::new(),
             settings_search,
@@ -258,19 +261,23 @@ impl SettingsView {
         workspace: Entity<crate::features::workspace::Workspace>,
         cx: &mut Context<Self>,
     ) {
-        let (tab_layout, sidebar_compact, files_sidebar) = workspace.update(cx, |this, _cx| {
-            (
-                this.tab_layout(),
-                this.sidebar_compact(),
-                this.files_sidebar_visible(),
-            )
-        });
+        let (tab_layout, sidebar_compact, files_sidebar, files_sidebar_compact) =
+            workspace.update(cx, |this, _cx| {
+                (
+                    this.tab_layout(),
+                    this.sidebar_compact(),
+                    this.files_sidebar_visible(),
+                    this.files_sidebar_compact(),
+                )
+            });
         let changed = tab_layout != self.tab_layout
             || sidebar_compact != self.sidebar_compact
-            || files_sidebar != self.files_sidebar;
+            || files_sidebar != self.files_sidebar
+            || files_sidebar_compact != self.files_sidebar_compact;
         self.tab_layout = tab_layout;
         self.sidebar_compact = sidebar_compact;
         self.files_sidebar = files_sidebar;
+        self.files_sidebar_compact = files_sidebar_compact;
         if changed {
             cx.notify();
         }
@@ -286,6 +293,11 @@ impl SettingsView {
     #[cfg(test)]
     pub fn files_sidebar(&self) -> bool {
         self.files_sidebar
+    }
+
+    #[cfg(test)]
+    pub fn files_sidebar_compact(&self) -> bool {
+        self.files_sidebar_compact
     }
 
     #[cfg(test)]

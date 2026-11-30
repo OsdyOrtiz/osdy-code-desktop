@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::layout::{control, section};
-use super::{SettingsEvent, SettingsView};
+use super::{FilesSidebarStyle, SettingsEvent, SettingsView};
 use crate::features::workspaces::TabLayout;
 use crate::shared::i18n::t;
 use crate::shared::ui;
@@ -68,10 +68,21 @@ impl SettingsView {
                 false,
                 ui::segmented(
                     "settings-files-sidebar",
-                    &[t("Show"), t("Hide")],
-                    Some(usize::from(!self.files_sidebar)),
+                    &[t("Expanded"), t("Icon rail"), t("Hidden")],
+                    Some(match self.files_style() {
+                        FilesSidebarStyle::Expanded => 0,
+                        FilesSidebarStyle::IconRail => 1,
+                        FilesSidebarStyle::Hidden => 2,
+                    }),
                     cx.listener(move |this, index: &usize, _, cx| {
-                        this.select_files_sidebar(*index == 0, cx)
+                        this.select_files_sidebar(
+                            match index {
+                                0 => FilesSidebarStyle::Expanded,
+                                1 => FilesSidebarStyle::IconRail,
+                                _ => FilesSidebarStyle::Hidden,
+                            },
+                            cx,
+                        )
                     }),
                 )
                 .debug_selector(|| "settings-files-options".into()),
@@ -82,7 +93,7 @@ impl SettingsView {
             .child(div().pt_2().child(layout_preview(
                 self.tab_layout,
                 self.sidebar_compact,
-                self.files_sidebar,
+                self.files_style(),
             )))
     }
 
@@ -104,12 +115,23 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn select_files_sidebar(&mut self, shown: bool, cx: &mut Context<Self>) {
-        if self.files_sidebar == shown {
+    fn files_style(&self) -> FilesSidebarStyle {
+        match (self.files_sidebar, self.files_sidebar_compact) {
+            (false, _) => FilesSidebarStyle::Hidden,
+            (true, false) => FilesSidebarStyle::Expanded,
+            (true, true) => FilesSidebarStyle::IconRail,
+        }
+    }
+
+    fn select_files_sidebar(&mut self, style: FilesSidebarStyle, cx: &mut Context<Self>) {
+        if self.files_style() == style {
             return;
         }
-        self.files_sidebar = shown;
-        cx.emit(SettingsEvent::FilesSidebarShown(shown));
+        self.files_sidebar = style != FilesSidebarStyle::Hidden;
+        if self.files_sidebar {
+            self.files_sidebar_compact = style == FilesSidebarStyle::IconRail;
+        }
+        cx.emit(SettingsEvent::FilesSidebarStyleChanged(style));
         cx.notify();
     }
 }
@@ -127,7 +149,7 @@ fn preview_icon(icon: IconName) -> Icon {
 }
 
 /// A schematic of the current panel settings, with no input of its own.
-fn layout_preview(tabs: TabLayout, compact: bool, files: bool) -> Div {
+fn layout_preview(tabs: TabLayout, compact: bool, files: FilesSidebarStyle) -> Div {
     let horizontal = tabs == TabLayout::Horizontal;
     v_flex()
         .debug_selector(|| "settings-layout-preview".into())
@@ -176,7 +198,12 @@ fn layout_preview(tabs: TabLayout, compact: bool, files: bool) -> Div {
                 .p_1()
                 .when(!horizontal, |body| body.child(preview_navigator(compact)))
                 .child(preview_chat())
-                .when(files, |body| body.child(preview_files())),
+                .when(files == FilesSidebarStyle::Expanded, |body| {
+                    body.child(preview_files())
+                })
+                .when(files == FilesSidebarStyle::IconRail, |body| {
+                    body.child(preview_files_rail())
+                }),
         )
 }
 
@@ -257,6 +284,27 @@ fn preview_chat() -> Div {
                         .xsmall()
                         .text_color(ui::accent()),
                 ),
+        )
+}
+
+fn preview_files_rail() -> Div {
+    v_flex()
+        .debug_selector(|| "layout-preview-files-rail".into())
+        .w(rems(28. / 16.))
+        .flex_none()
+        .items_center()
+        .p_1()
+        .gap_1()
+        .rounded_md()
+        .bg(ui::surface())
+        .children(
+            [
+                IconName::Files,
+                IconName::Diff,
+                IconName::GitBranch,
+                IconName::GitGraph,
+            ]
+            .map(preview_icon),
         )
 }
 

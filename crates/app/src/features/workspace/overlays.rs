@@ -583,10 +583,13 @@ impl Workspace {
                 SettingsEvent::SidebarCompactChanged(compact) => {
                     this.set_sidebar_compact(*compact, cx);
                 }
-                SettingsEvent::FilesSidebarShown(shown) => {
-                    if this.sidebar_visible != *shown {
-                        this.toggle_sidebar(cx);
-                    }
+                SettingsEvent::FilesSidebarStyleChanged(style) => {
+                    use crate::features::settings::FilesSidebarStyle;
+                    this.set_files_sidebar_style(
+                        *style != FilesSidebarStyle::Hidden,
+                        *style == FilesSidebarStyle::IconRail,
+                        cx,
+                    );
                 }
                 SettingsEvent::OpenProfiles => this.open_profiles(window, cx),
                 SettingsEvent::Changed => {

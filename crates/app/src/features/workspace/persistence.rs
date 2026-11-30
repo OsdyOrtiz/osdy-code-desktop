@@ -122,6 +122,7 @@ impl Workspace {
             tabs_sidebar_width: self.tabs_sidebar_width,
             files_sidebar_width: self.files_sidebar_width,
             sidebar_compact: self.sidebar_compact,
+            files_sidebar_compact: self.files_sidebar_compact,
         }
     }
 

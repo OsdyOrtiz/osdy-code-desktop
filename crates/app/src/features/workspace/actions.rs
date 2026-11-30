@@ -241,6 +241,37 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Configuration's Files style: the expanded dock, its icon rail, or
+    /// hidden. Hidden keeps the last style for the title-bar toggle and ⌘B.
+    pub(super) fn set_files_sidebar_style(
+        &mut self,
+        shown: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if shown {
+            self.set_files_sidebar_compact(compact, cx);
+        }
+        if self.sidebar_visible != shown {
+            self.toggle_sidebar(cx);
+        }
+    }
+
+    /// Switch the right dock between expanded and its icon rail.
+    pub fn set_files_sidebar_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.files_sidebar_compact == compact {
+            return;
+        }
+        self.files_sidebar_compact = compact;
+        self.files_sidebar_motion.revision += 1;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub fn files_sidebar_compact(&self) -> bool {
+        self.files_sidebar_compact
+    }
+
     /// The right Files sidebar polls only while it is visible, regardless
     /// of whether tabs are arranged horizontally or vertically.
     pub fn files_sidebar_visible(&self) -> bool {

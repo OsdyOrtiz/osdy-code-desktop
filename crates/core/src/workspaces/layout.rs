@@ -50,6 +50,8 @@ pub struct LayoutRequest {
     pub tabs: Option<TabsNavigator>,
     /// Saved width of the Files/Changes/Branches dock, or `None` if absent.
     pub right_dock: Option<f32>,
+    /// The right dock is shown as its fixed-width icon rail instead.
+    pub right_dock_compact: bool,
     pub auxiliary: AuxiliaryDocks,
     pub dock_priority: Option<DockPriority>,
     /// Combined horizontal space outside the row's contents.
@@ -125,12 +127,22 @@ pub fn allocate(request: &LayoutRequest) -> WidthAllocation {
     let devices_width = request.auxiliary.devices.unwrap_or(0.);
     let browser = PanelWidth::new(browser_width, gap);
     let devices = PanelWidth::new(devices_width, gap);
+    let right_min = if request.right_dock_compact {
+        COMPACT_TABS_WIDTH
+    } else {
+        SIDEBAR_MIN_WIDTH
+    };
     let right_dock = request.right_dock.map_or(PanelWidth::default(), |width| {
-        PanelWidth::new(shown_sidebar_width(width, window), gap)
+        let width = if request.right_dock_compact {
+            right_min
+        } else {
+            shown_sidebar_width(width, window)
+        };
+        PanelWidth::new(width, gap)
     });
     let (browser, devices, mut right_dock, overlay) = if let Some(priority) = request.dock_priority
     {
-        prioritize_docks(surplus, browser, devices, right_dock, priority)
+        prioritize_docks(surplus, browser, devices, right_dock, right_min, priority)
     } else {
         let aux_requested = browser.total() + devices.total();
         let fraction = if aux_requested > surplus {
@@ -157,7 +169,7 @@ pub fn allocate(request: &LayoutRequest) -> WidthAllocation {
         }
     });
     let excess = (tabs.total() + right_dock.total() - sidebar_budget).max(0.);
-    let right_shrink = excess.min((right_dock.width - SIDEBAR_MIN_WIDTH).max(0.));
+    let right_shrink = excess.min((right_dock.width - right_min).max(0.));
     right_dock.width -= right_shrink;
     let tabs_shrink = if tabs_compact {
         0.
@@ -193,13 +205,14 @@ fn prioritize_docks(
     mut browser: PanelWidth,
     mut devices: PanelWidth,
     mut right: PanelWidth,
+    right_min: f32,
     priority: DockPriority,
 ) -> (PanelWidth, PanelWidth, PanelWidth, Option<DockOverlay>) {
     let browser_min = browser.width.min(priority.browser_minimum);
     let mut docks = [
         (
             priority.right,
-            right.width.min(SIDEBAR_MIN_WIDTH),
+            right.width.min(right_min),
             &mut right,
             DockOverlay::Files,
         ),
@@ -465,6 +478,34 @@ mod tests {
             }
         );
         assert_eq!(tiny.right_dock, PanelWidth::default());
+    }
+
+    #[test]
+    fn a_compact_right_dock_is_a_fixed_rail_that_keeps_its_saved_width() {
+        let mut input = request(1600.);
+        input.right_dock_compact = true;
+        let a = allocate(&input);
+        assert_eq!(
+            a.right_dock,
+            PanelWidth {
+                width: COMPACT_TABS_WIDTH,
+                gap: 6.
+            }
+        );
+        assert_eq!(a.tabs.width, SIDEBAR_MAX_WIDTH);
+        assert_eq!(input.right_dock, Some(SIDEBAR_MAX_WIDTH));
+
+        input.tabs = None;
+        input.window_width = 566.;
+        let fits = allocate(&input);
+        assert_eq!(fits.right_dock.width, COMPACT_TABS_WIDTH);
+        assert_eq!(fits.chat_width, 500.);
+        input.window_width = 565.;
+        assert_eq!(allocate(&input).right_dock, PanelWidth::default());
+
+        input.window_width = 1600.;
+        input.right_dock_compact = false;
+        assert_eq!(allocate(&input).right_dock.width, SIDEBAR_MAX_WIDTH);
     }
 
     #[test]

@@ -331,6 +331,8 @@ There is no Hidden setting for tabs. A legacy hidden preference restores its sav
 
 Files, Changes and Branches follow the focused agent’s worktree automatically. Branches → Worktrees marks the current worktree inside the sidebar and uses compact file, upstream, and agent counts. In both tab layouts, an agent’s tab title adds its branch (or short detached HEAD) only in a linked worktree. There is no separate worktree indicator in the title bar. When the sidebar root stays the same, so do its scroll position and expanded folders.
 
+Configuration → Appearance → Panels & tabs sets its style: **Expanded**, **Icon rail** or **Hidden**. The icon rail is a fixed 48 px column of the Files, Changes, Branches and History buttons (Changes keeps its count); it cannot be resized and keeps the saved expanded width. Clicking a rail button opens that section and expands the dock. Hidden keeps the last style, so the title-bar button and ⌘B (Ctrl+B) bring the dock back as it was. In the dock width budget the rail takes the place of the expanded dock, with 48 px as its minimum.
+
 **History** sits beside Changes and Branches; the full History pane is still available. Docked rows use the workspace navigation typography (`ui::SIDEBAR_TEXT_SIZE` and `ui::SIDEBAR_METADATA_SIZE`) and keep the subject in view. The graph takes at most a quarter of the dock width. When lanes overflow, the arrows above the list pan all lanes together without moving subjects or metadata. The full pane still scrolls the entire list horizontally when needed.
 
 ### Dock width and priority

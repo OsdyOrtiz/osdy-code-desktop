@@ -148,6 +148,8 @@ pub enum FileTreeEvent {
     SearchFiles,
     /// The sidebar Sessions button: open the owner's session picker.
     OpenSessions,
+    /// A section was picked in the icon rail: the owner should expand the dock.
+    ExpandDock,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,6 +218,8 @@ pub struct FileTreeView {
     changed: HashMap<PathBuf, char>,
     dirty_dirs: HashSet<PathBuf>,
     visible: bool,
+    /// Drawn as the narrow icon rail of its sections.
+    compact: bool,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     changes: Entity<ChangesView>,
@@ -318,6 +322,7 @@ impl FileTreeView {
             changed: HashMap::new(),
             dirty_dirs: HashSet::new(),
             visible: true,
+            compact: false,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             changes,
@@ -382,6 +387,18 @@ impl FileTreeView {
         }
     }
 
+    /// Switch between the full dock and its icon rail. The rail draws no
+    /// section body, so Branches and History stop reading while it shows;
+    /// Changes keeps polling for its badge.
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.compact == compact {
+            return;
+        }
+        self.compact = compact;
+        self.sync_panels(cx);
+        cx.notify();
+    }
+
     pub(crate) fn history_selected(&self) -> bool {
         self.tab == Tab::History
     }
@@ -393,11 +410,11 @@ impl FileTreeView {
     /// Only the shown Git panel reads the repository.
     fn sync_panels(&mut self, cx: &mut Context<Self>) {
         let changes = self.visible && self.tab == Tab::Changes;
-        let refs = self.visible && self.tab == Tab::Branches;
+        let refs = self.visible && !self.compact && self.tab == Tab::Branches;
         self.changes
             .update(cx, |view, cx| view.set_visible(changes, cx));
         self.refs.update(cx, |view, cx| view.set_visible(refs, cx));
-        if !self.visible || self.tab != Tab::History {
+        if !self.visible || self.compact || self.tab != Tab::History {
             self.pause_history(cx);
         }
     }
@@ -1604,6 +1621,77 @@ impl FileTreeView {
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
     }
+
+    /// Only the visible tab polls git, so the badge reads whichever one is
+    /// live: the Changes view on its tab, the tree's own snapshot elsewhere.
+    fn change_count(&self, cx: &App) -> usize {
+        match (&self.tab, &self.git) {
+            (Tab::Changes, _) | (_, None) => self.changes.read(cx).change_count(),
+            (_, Some(state)) => state.as_ref().map_or(0, |s| s.snapshot.files.len()),
+        }
+    }
+
+    /// The icon rail: one button per section. A click opens the section and
+    /// asks the owner to expand the dock, even for the section already open.
+    fn render_rail(&self, cx: &mut Context<Self>) -> Div {
+        let change_count = self.change_count(cx);
+        let sections = [
+            (Tab::Files, IconName::Files, t("Files"), 0),
+            (Tab::Changes, IconName::Diff, t("Changes"), change_count),
+            (Tab::Branches, IconName::GitBranch, t("Branches"), 0),
+            (Tab::History, IconName::GitGraph, t("History"), 0),
+        ];
+        v_flex()
+            .debug_selector(|| "file-tree-rail".into())
+            .size_full()
+            .items_center()
+            .pt_2()
+            .gap_1()
+            .children(sections.map(|(tab, icon, label, count)| {
+                let active = self.tab == tab;
+                div()
+                    .id(label)
+                    .debug_selector(move || match tab {
+                        Tab::Files => "file-tree-rail-files".into(),
+                        Tab::Changes => "file-tree-rail-changes".into(),
+                        Tab::Branches => "file-tree-rail-branches".into(),
+                        Tab::History => "file-tree-rail-history".into(),
+                    })
+                    .relative()
+                    .size(rems(32. / 16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(ui::surface_hover()))
+                    .when(!active, |d| {
+                        d.hover(|s| s.bg(ui::surface_hover().opacity(0.6)))
+                    })
+                    .child(Icon::new(icon).small().text_color(if active {
+                        ui::fg()
+                    } else {
+                        ui::faint()
+                    }))
+                    .when(count > 0, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .font_family(ui::mono())
+                                .text_size(ui::code_rems(9.))
+                                .text_color(ui::warning())
+                                .child(count.to_string()),
+                        )
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_tab(tab, window, cx);
+                        cx.emit(FileTreeEvent::ExpandDock);
+                    }))
+            }))
+    }
 }
 
 impl Render for FileTreeView {
@@ -1616,6 +1704,9 @@ impl Render for FileTreeView {
                 window,
                 cx,
             );
+        }
+        if self.compact {
+            return self.render_rail(cx).into_any_element();
         }
         let files = self.tab == Tab::Files;
         let tree = cx.entity().downgrade();
@@ -1676,12 +1767,7 @@ impl Render for FileTreeView {
                         }),
                 )
             });
-        // Only the visible tab polls git, so the badge reads whichever one is
-        // live: the Changes view on its tab, the tree's own snapshot elsewhere.
-        let change_count = match (&self.tab, &self.git) {
-            (Tab::Changes, _) | (_, None) => self.changes.read(cx).change_count(),
-            (_, Some(state)) => state.as_ref().map_or(0, |s| s.snapshot.files.len()),
-        };
+        let change_count = self.change_count(cx);
         let tabs = h_flex()
             .flex_none()
             .px_2()
@@ -1839,6 +1925,7 @@ impl Render for FileTreeView {
                     .into_any_element(),
             })
             .children(footer)
+            .into_any_element()
     }
 }
 
@@ -2230,6 +2317,46 @@ mod drag_tests {
             1
         );
         assert!(tree.read_with(cx, |tree, _| tree.tab == Tab::Changes));
+    }
+
+    #[gpui::test]
+    fn rail_sections_switch_tabs_and_ask_to_expand(cx: &mut TestAppContext) {
+        let dir = folder();
+        let (host, cx) = host(cx, dir.clone());
+        let tree = host.read_with(cx, |host, _| host.tree.clone());
+        let expands = Rc::new(RefCell::new(0));
+        let seen = expands.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&tree, move |_, event: &FileTreeEvent, _| {
+                if *event == FileTreeEvent::ExpandDock {
+                    *seen.borrow_mut() += 1;
+                }
+            })
+            .detach();
+        });
+        tree.update(cx, |tree, cx| tree.set_compact(true, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("file-tree-rail").is_some());
+        assert!(cx.debug_bounds("file-tree-changes").is_none());
+        assert!(cx.debug_bounds("file-tree-sessions").is_none());
+
+        let history = bounds(cx, "file-tree-rail-history").center();
+        cx.simulate_click(history, Modifiers::none());
+        cx.run_until_parked();
+        assert!(tree.read_with(cx, |tree, _| tree.tab == Tab::History));
+        assert_eq!(*expands.borrow(), 1);
+
+        // The open section asks to expand too.
+        let history = bounds(cx, "file-tree-rail-history").center();
+        cx.simulate_click(history, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(*expands.borrow(), 2);
+
+        tree.update(cx, |tree, cx| tree.set_compact(false, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("file-tree-rail").is_none());
+        assert!(cx.debug_bounds("file-tree-history").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The tree's own gesture still works beside the drag: a click opens the

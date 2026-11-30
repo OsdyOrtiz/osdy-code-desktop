@@ -463,6 +463,9 @@ pub struct SavedState {
     /// Whether the vertical navigator uses its narrow icon rail.
     #[serde(default)]
     pub sidebar_compact: bool,
+    /// Whether the right Files sidebar uses its narrow icon rail.
+    #[serde(default)]
+    pub files_sidebar_compact: bool,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -486,6 +489,8 @@ struct SavedStateOnDisk {
     files_sidebar_width: f32,
     #[serde(default)]
     sidebar_compact: bool,
+    #[serde(default)]
+    files_sidebar_compact: bool,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -502,6 +507,7 @@ impl From<SavedStateOnDisk> for SavedState {
                 .unwrap_or_else(default_sidebar_width),
             files_sidebar_width: state.files_sidebar_width,
             sidebar_compact: state.sidebar_compact,
+            files_sidebar_compact: state.files_sidebar_compact,
         }
     }
 }
@@ -527,6 +533,7 @@ impl Default for SavedState {
             tabs_sidebar_width: default_sidebar_width(),
             files_sidebar_width: default_sidebar_width(),
             sidebar_compact: false,
+            files_sidebar_compact: false,
         }
     }
 }

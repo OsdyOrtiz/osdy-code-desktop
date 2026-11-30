@@ -71,6 +71,7 @@ impl Workspace {
             }),
             right_dock: (self.sidebar.is_some() && (self.sidebar_visible || files_fraction > 0.))
                 .then_some(self.files_sidebar_width),
+            right_dock_compact: self.files_sidebar_compact,
             outer_gaps: 2. * ROW_GAP,
             panel_gap: ROW_GAP,
             auxiliary: AuxiliaryDocks {
