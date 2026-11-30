@@ -1,21 +1,63 @@
 //! Versioned metadata; the original PNGs are stored separately.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    io::{self, Write},
+};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Capture, Draft, Mark, Pairing, Rectangle, Step, validate_annotation};
+use super::{
+    Capture, Draft, MAX_MARKS, MAX_PROCESSES, Mark, Pairing, Process, Rectangle, Step,
+    validate_annotation,
+};
 
-pub const MAX_DOCUMENT: usize = 1024 * 1024;
+const MAX_V1_DOCUMENT: usize = 1024 * 1024;
+const MAX_STEPS: usize = 1024;
+// A v1 title can occupy all the space not taken by the minimal v1 document.
+const MAX_V1_TITLE: usize =
+    MAX_V1_DOCUMENT - br#"{"version":1,"title":"","intro":"","steps":[]}"#.len();
+const U64_JSON_DIGITS: usize = 20;
+const PROCESS_ENVELOPE: usize = br#"{"id":,"title":"","description":""},"#.len() + U64_JSON_DIGITS;
+const STEP_MEMBERSHIP: usize = br#""process_id":,"#.len() + U64_JSON_DIGITS;
+// A v1 step may omit capture, or spell each of the four coordinates in a
+// crop or mark with as little as one byte. Compact binary64 JSON uses up to
+// 25 bytes per coordinate. This also covers the shorter null capture field.
+const STEP_NORMALIZATION: usize = (1 + MAX_MARKS) * 4 * (25 - 1);
+pub const MAX_DOCUMENT: usize = MAX_V1_DOCUMENT
+    + MAX_V1_TITLE
+    + br#","processes":[]"#.len()
+    + MAX_PROCESSES * PROCESS_ENVELOPE
+    + MAX_STEPS * (STEP_MEMBERSHIP + STEP_NORMALIZATION);
 const MAX_PNG: usize = 32 * 1024 * 1024;
 const MAX_CAPTURES: usize = 256 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Version {
+    version: u8,
+}
+
+#[derive(Deserialize)]
+struct LegacyDocument<'a> {
+    title: Cow<'a, str>,
+    intro: Cow<'a, str>,
+    steps: Vec<StepDocument<'a>>,
+}
 
 #[derive(Deserialize, Serialize)]
 struct Document<'a> {
     version: u8,
     title: Cow<'a, str>,
-    intro: Cow<'a, str>,
-    steps: Vec<StepDocument<'a>>,
+    processes: Cow<'a, [Process]>,
+    steps: Vec<GroupedStep<'a>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct GroupedStep<'a> {
+    process_id: u64,
+    #[serde(flatten)]
+    step: StepDocument<'a>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -34,6 +76,38 @@ struct Image<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     crop: Option<Rectangle>,
     marks: Cow<'a, [Mark]>,
+}
+
+// Check the bytes v2 actually writes. Loading can check without buffering them.
+fn write_document(doc: &Document<'_>, output: impl Write) -> Option<()> {
+    struct Bounded<W> {
+        output: W,
+        remaining: usize,
+    }
+
+    impl<W: Write> Write for Bounded<W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or(io::ErrorKind::FileTooLarge)?;
+            self.output.write_all(bytes)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+
+    serde_json::to_writer(
+        Bounded {
+            output,
+            remaining: MAX_DOCUMENT,
+        },
+        doc,
+    )
+    .ok()
 }
 
 fn capture_name(name: &str) -> bool {
@@ -58,8 +132,40 @@ pub(super) fn valid_capture(capture: &Capture) -> bool {
         && validate_annotation(capture.crop, &capture.marks).is_ok()
 }
 
+// Validate the metadata on both sides of the storage boundary before handling PNGs.
+fn validate_steps<'a>(
+    processes: &[Process],
+    steps: impl ExactSizeIterator<Item = (&'a str, u64)>,
+) -> Option<u64> {
+    if steps.len() > MAX_STEPS || processes.len() > MAX_PROCESSES {
+        return None;
+    }
+    let mut process_ids = HashSet::new();
+    if !processes
+        .iter()
+        .all(|p| p.id != 0 && process_ids.insert(p.id))
+    {
+        return None;
+    }
+    let mut step_ids = HashSet::new();
+    let mut last = 0;
+    for (id, process_id) in steps {
+        let digits = id.strip_prefix("step-g")?;
+        let number = digits.parse::<u64>().ok()?;
+        if !(1..=i64::MAX as u64).contains(&number)
+            || digits != number.to_string()
+            || !step_ids.insert(number)
+            || !process_ids.contains(&process_id)
+        {
+            return None;
+        }
+        last = last.max(number);
+    }
+    Some(last)
+}
+
 impl Draft {
-    /// Restore a complete version-1 draft. The reader verifies each original
+    /// Restore a complete v1 or v2 draft. The reader verifies each original
     /// against its content-addressed name and decodes it at the given size.
     pub fn decode_document(
         id: String,
@@ -69,25 +175,49 @@ impl Draft {
         if bytes.len() > MAX_DOCUMENT {
             return None;
         }
-        let doc: Document<'_> = serde_json::from_slice(bytes).ok()?;
-        if doc.version != 1 || doc.steps.len() > 1024 {
-            return None;
-        }
-        let mut draft = Self::default();
-        let mut ids = HashSet::new();
-        let mut remaining = MAX_CAPTURES;
-        for step in &doc.steps {
-            let digits = step.id.strip_prefix("step-g")?;
-            let number = digits.parse::<u64>().ok()?;
-            if !(1..=i64::MAX as u64).contains(&number)
-                || digits != number.to_string()
-                || !ids.insert(&step.id)
-            {
-                return None;
+        let version: Version = serde_json::from_slice(bytes).ok()?;
+        let doc: Document<'_> = match version.version {
+            1 if bytes.len() <= MAX_V1_DOCUMENT => {
+                let old: LegacyDocument<'_> = serde_json::from_slice(bytes).ok()?;
+                Document {
+                    version: 1,
+                    processes: vec![Process {
+                        id: 1,
+                        title: old.title.to_string(),
+                        description: old.intro.into_owned(),
+                    }]
+                    .into(),
+                    title: old.title,
+                    steps: old
+                        .steps
+                        .into_iter()
+                        .map(|step| GroupedStep {
+                            process_id: 1,
+                            step,
+                        })
+                        .collect(),
+                }
             }
-            draft.last_step_number = draft.last_step_number.max(number);
+            2 => serde_json::from_slice(bytes).ok()?,
+            _ => return None,
+        };
+        let last_step_number = validate_steps(
+            &doc.processes,
+            doc.steps
+                .iter()
+                .map(|step| (step.step.id.as_ref(), step.process_id)),
+        )?;
+        if version.version == 2 {
+            write_document(&doc, io::sink())?;
         }
-        for step in doc.steps {
+        let mut draft = Self {
+            title: doc.title.into_owned(),
+            processes: doc.processes.into_owned(),
+            last_step_number,
+            ..Self::default()
+        };
+        let mut remaining = MAX_CAPTURES;
+        for GroupedStep { process_id, step } in doc.steps {
             let capture = if let Some(image) = step.capture {
                 if !capture_name(&image.file)
                     || !image.dimensions.iter().all(|n| (1..=8192).contains(n))
@@ -111,36 +241,32 @@ impl Draft {
             };
             draft.steps.push(Step {
                 id: step.id.into_owned(),
+                process_id,
                 instruction: step.instruction.into_owned(),
                 notes: step.notes.into_owned(),
                 capture,
                 pairing: step.pairing,
             });
         }
-        draft.edit_manual_text(doc.title.into_owned(), doc.intro.into_owned());
         draft.mark_saved(id);
         Some(draft)
     }
 
-    /// Serialize version 1. `file_name` assigns generated PNG names to captures;
+    /// Serialize version 2. `file_name` assigns generated PNG names to captures;
     /// the caller publishes their unchanged bytes before publishing this JSON.
     pub fn encode_document<'a>(
         &'a self,
         mut file_name: impl FnMut(&'a Capture) -> String,
     ) -> Option<Vec<u8>> {
-        let mut text_bytes = self.title().len().saturating_add(self.intro().len());
+        validate_steps(
+            self.processes(),
+            self.steps()
+                .iter()
+                .map(|step| (step.id.as_str(), step.process_id)),
+        )?;
         let mut png_bytes = 0usize;
-        if self.steps().len() > 1024 || text_bytes > MAX_DOCUMENT {
-            return None;
-        }
         let mut steps = Vec::with_capacity(self.steps().len());
         for step in self.steps() {
-            text_bytes = text_bytes
-                .saturating_add(step.instruction.len())
-                .saturating_add(step.notes.len());
-            if text_bytes > MAX_DOCUMENT {
-                return None;
-            }
             let capture = if let Some(capture) = &step.capture {
                 png_bytes = png_bytes.saturating_add(capture.png.len());
                 if png_bytes > MAX_CAPTURES || !valid_capture(capture) {
@@ -159,21 +285,27 @@ impl Draft {
             } else {
                 None
             };
-            steps.push(StepDocument {
-                id: step.id.as_str().into(),
-                instruction: step.instruction.as_str().into(),
-                notes: step.notes.as_str().into(),
-                pairing: step.pairing,
-                capture,
+            steps.push(GroupedStep {
+                process_id: step.process_id,
+                step: StepDocument {
+                    id: step.id.as_str().into(),
+                    instruction: step.instruction.as_str().into(),
+                    notes: step.notes.as_str().into(),
+                    pairing: step.pairing,
+                    capture,
+                },
             });
         }
-        let json = serde_json::to_vec(&Document {
-            version: 1,
-            title: self.title().into(),
-            intro: self.intro().into(),
-            steps,
-        })
-        .ok()?;
-        (json.len() <= MAX_DOCUMENT).then_some(json)
+        let mut json = Vec::new();
+        write_document(
+            &Document {
+                version: 2,
+                title: self.title().into(),
+                processes: self.processes().into(),
+                steps,
+            },
+            &mut json,
+        )?;
+        Some(json)
     }
 }

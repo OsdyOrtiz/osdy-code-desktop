@@ -181,7 +181,13 @@ impl ManualEditor {
         if let InputEvent::Change = event {
             let title = self.title.read(cx).value().to_string();
             let intro = self.intro.read(cx).value().to_string();
-            self.edit_draft(cx, |draft| draft.edit_manual_text(title, intro));
+            self.edit_draft(cx, |draft| {
+                if draft.processes().len() > 1 {
+                    draft.edit_title(title);
+                } else {
+                    draft.edit_manual_text(title, intro);
+                }
+            });
         }
     }
 
@@ -480,12 +486,17 @@ impl Render for ManualEditor {
                             .debug_selector(|| "manual-editor-title".into())
                             .child(Input::new(&self.title).appearance(false)),
                     ))
-                    .child(field(
-                        "Introduction",
-                        div()
-                            .debug_selector(|| "manual-editor-intro".into())
-                            .child(Textarea::new(&self.intro)),
-                    ))
+                    .when(
+                        !draft.is_some_and(|draft| draft.processes().len() > 1),
+                        |body| {
+                            body.child(field(
+                                "Introduction",
+                                div()
+                                    .debug_selector(|| "manual-editor-intro".into())
+                                    .child(Textarea::new(&self.intro)),
+                            ))
+                        },
+                    )
                     .when(steps.is_empty(), |body| {
                         let label = t("No recorded steps yet.");
                         body.child(

@@ -534,6 +534,14 @@ impl Workspace {
                         {
                             return Err(denied());
                         }
+                        // Legacy captures cannot select a destination in a grouped draft.
+                        // Inspect runs before native capture and in the update that appends.
+                        if view.read(cx).manual_draft().processes().len() > 1 {
+                            return Err(error(
+                                "unsupported",
+                                format!("{name} does not support manuals with multiple processes"),
+                            ));
+                        }
                         if w.current != location.0
                             || w.space().active != location.1
                             || w.overlay.is_some()
@@ -1770,6 +1778,12 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[gpui::test]
+    fn legacy_manual_capture_rejects_multiple_processes(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("grouped"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
     fn manual_step_ids_do_not_alias_across_tabs(cx: &mut TestAppContext) {
         test_manual_dispatch(cx, Some("cross-tab"));
     }
@@ -1909,6 +1923,76 @@ pub(super) mod tests {
                     "op":"capture_step", "tab":tab, "target":"#next", "instruction":" Open the next page. "
                 })
             };
+            if rule == "grouped" {
+                use gentle_core::manual::Draft;
+
+                let grouped = || {
+                    let mut draft = Draft::default();
+                    for title in ["First", "Second"] {
+                        draft.create_process(title.into(), String::new());
+                    }
+                    draft.mark_saved("grouped-fixture".into());
+                    draft
+                };
+                let unchanged = |cx: &VisualTestContext| {
+                    view.read_with(cx, |view, _| {
+                        let draft = view.manual_draft();
+                        assert_eq!(draft.saved_id(), Some("grouped-fixture"));
+                        assert!(!draft.is_dirty());
+                        assert_eq!(draft.processes().len(), 2);
+                        assert!(draft.steps().is_empty());
+                        assert_eq!(draft.last_step_number(), 0);
+                    });
+                };
+                for (name_of_op, prepare) in [
+                    ("record_step", "manualPrepare"),
+                    ("capture_step", "capturePrepare"),
+                ] {
+                    let mut op = capture(&name);
+                    op["op"] = json!(name_of_op);
+                    let denied = json!({"error":{"kind":"not_paired",
+                        "message":format!("{name_of_op} requires the live paired browser tab")}});
+                    let unsupported = json!({"error":{"kind":"unsupported",
+                        "message":format!("{name_of_op} does not support manuals with multiple processes")}});
+                    view.update(&mut cx, |view, _| *view.manual_draft_mut() = grouped());
+                    assert_eq!(
+                        dispatch(op.clone(), Some("old-grant"), &mut cx).try_recv(),
+                        Ok(denied)
+                    );
+                    let answer = dispatch(op.clone(), Some("paired-grant"), &mut cx).try_recv();
+                    assert!(
+                        fixture.borrow().operations.is_empty(),
+                        "{name_of_op}: started native capture: {:?}",
+                        fixture.borrow().operations
+                    );
+                    assert_eq!(answer, Ok(unsupported.clone()));
+                    unchanged(&cx);
+
+                    view.update(&mut cx, |view, _| {
+                        *view.manual_draft_mut() = Draft::default()
+                    });
+                    let measurement = if name_of_op == "capture_step" {
+                        json!({"context":{"document":"document-1","url":"https://example.dev/",
+                            "scroll":[0.,80.],"viewport":[200.,100.,200.,100.,0.,0.,1.,2.],"revision":0},
+                            "mark":before})
+                    } else {
+                        before.clone()
+                    };
+                    fixture.borrow_mut().before = measurement.clone();
+                    fixture.borrow_mut().after = measurement;
+                    let answer = dispatch(op, Some("paired-grant"), &mut cx);
+                    assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+                    assert_eq!(fixture.borrow().operations, [prepare, "screenshot"]);
+                    view.update(&mut cx, |view, _| *view.manual_draft_mut() = grouped());
+                    finish(valid.clone(), &mut cx);
+                    assert_eq!(answer.try_recv(), Ok(unsupported));
+                    assert_eq!(fixture.borrow().operations, [prepare, "screenshot"]);
+                    unchanged(&cx);
+                    fixture.borrow_mut().operations.clear();
+                }
+                backend.stop(&session, &mut cx);
+                return;
+            }
             if rule == "cross-tab" {
                 let answer = request(&name, "paired-grant", &mut cx);
                 finish(valid.clone(), &mut cx);

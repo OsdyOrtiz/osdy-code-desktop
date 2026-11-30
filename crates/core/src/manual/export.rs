@@ -15,12 +15,13 @@ const HIGHLIGHT: [u8; 4] = [0xd7, 0x28, 0x2f, 0xff];
 pub fn snapshot(draft: &Draft) -> Draft {
     Draft {
         title: draft.title.clone(),
-        intro: draft.intro.clone(),
+        processes: draft.processes.clone(),
         steps: draft
             .steps
             .iter()
             .map(|step| Step {
                 id: step.id.clone(),
+                process_id: step.process_id,
                 instruction: step.instruction.clone(),
                 notes: step.notes.clone(),
                 pairing: step.pairing,

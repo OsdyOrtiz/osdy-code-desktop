@@ -270,9 +270,9 @@ pub(super) mod tests {
             folder.file_name().unwrap().to_str(),
             Some(saved_id.as_str())
         );
-        assert_eq!(json["version"], 1);
+        assert_eq!(json["version"], 2);
         assert_eq!(json["title"], "Setup");
-        assert_eq!(json["intro"], "Start here");
+        assert_eq!(json["processes"][0]["description"], "Start here");
         assert_eq!(json["steps"][0]["id"], step);
         assert_eq!(json["steps"][0]["instruction"], "Select Next");
         assert_eq!(json["steps"][0]["notes"], "First page");
@@ -374,6 +374,381 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn manual_store_resaves_a_v2_draft_with_a_two_mib_description() {
+        let dir = Temp::new();
+        let id = "v".repeat(43);
+        let folder = dir.0.join("manual-drafts").join(&id);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(MANIFEST);
+        let description = "x".repeat(2 * 1024 * 1024);
+        let mut manifest = serde_json::json!({
+            "version": 2, "title": "A", "processes": [
+                {"id": 1, "title": "First", "description": description},
+                {"id": 2, "title": "Second", "description": ""}
+            ], "steps": []
+        });
+        let original = serde_json::to_vec(&manifest).unwrap();
+        assert!(original.len() < MAX_DOCUMENT);
+        fs::write(&path, &original).unwrap();
+
+        let mut draft = load(&dir.0, &id).unwrap();
+        assert_eq!(draft.title(), "A");
+        assert!(!draft.is_dirty());
+        draft.edit_title("B".into());
+        assert!(draft.is_dirty());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        save(&dir.0, &mut draft).unwrap();
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.saved_id(), Some(id.as_str()));
+
+        manifest["title"] = "B".into();
+        let saved = fs::read(&path).unwrap();
+        assert_eq!(saved.len(), original.len());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&saved).unwrap(),
+            manifest
+        );
+        let reopened = load(&dir.0, &id).unwrap();
+        assert_eq!(reopened.saved_id(), Some(id.as_str()));
+        assert!(!reopened.is_dirty());
+        assert_eq!(
+            reopened.encode_document(|_| panic!("unexpected capture")),
+            Some(saved)
+        );
+    }
+
+    #[test]
+    fn manual_store_rejects_v2_that_only_fits_before_serialization() {
+        let dir = Temp::new();
+        let id = "v".repeat(43);
+        let folder = dir.0.join("manual-drafts").join(&id);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(MANIFEST);
+        let mut manifest = serde_json::json!({
+            "version": 2, "title": "A", "processes": [
+                {"id": 1, "title": "First", "description": ""}
+            ], "steps": [
+                {"id": "step-g1", "process_id": 1, "instruction": "Open", "notes": "", "pairing": "pending"}
+            ]
+        });
+        let empty_len = serde_json::to_vec(&manifest).unwrap().len();
+        // This file fits on disk only because its step omits `"capture":null`.
+        manifest["processes"][0]["description"] = "x".repeat(MAX_DOCUMENT - empty_len).into();
+        let original = serde_json::to_vec(&manifest).unwrap();
+        assert_eq!(original.len(), MAX_DOCUMENT);
+        fs::write(&path, &original).unwrap();
+        let err = load(&dir.0, &id)
+            .err()
+            .expect("cannot be saved within the bound");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "Invalid manual draft or capture");
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn manual_store_upgrades_near_limit_v1_after_an_edit() {
+        let dir = Temp::new();
+        let id = "v".repeat(43);
+        let folder = dir.0.join("manual-drafts").join(&id);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(MANIFEST);
+        let notes = "x".repeat(935);
+        let steps: Vec<_> = (1..=1024)
+            .map(|number| {
+                serde_json::json!({
+                    "id": format!("step-g{number}"), "instruction": "Open",
+                    "notes": notes, "pairing": "pending", "capture": null
+                })
+            })
+            .collect();
+        let v1 = serde_json::json!({
+            "version": 1, "title": "Setup", "intro": "Overview", "steps": steps
+        });
+        let bytes = serde_json::to_vec(&v1).unwrap();
+        assert_eq!(bytes.len(), 1_045_479);
+        fs::write(&path, &bytes).unwrap();
+
+        let mut draft = load(&dir.0, &id).unwrap();
+        assert!(!draft.is_dirty());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        draft.edit_manual_text("Start".into(), "Overview".into());
+        assert!(draft.is_dirty());
+        save(&dir.0, &mut draft).unwrap();
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.saved_id(), Some(id.as_str()));
+
+        let saved = fs::read(&path).unwrap();
+        assert_eq!(saved.len(), 1_060_884);
+        let v2: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(v2["version"], 2);
+        assert_eq!(v2["title"], "Start");
+        assert_eq!(
+            v2["processes"],
+            serde_json::json!([{"id": 1, "title": "Setup", "description": "Overview"}])
+        );
+        let mut original_steps = v1["steps"].clone();
+        for step in original_steps.as_array_mut().unwrap() {
+            step["process_id"] = 1.into();
+        }
+        assert_eq!(v2["steps"], original_steps);
+        let reopened = load(&dir.0, &id).unwrap();
+        assert_eq!(reopened.saved_id(), Some(id.as_str()));
+        assert_eq!(reopened.last_step_number(), 1024);
+        assert!(!reopened.is_dirty());
+        assert_eq!(
+            reopened.encode_document(|_| panic!("unexpected capture")),
+            Some(saved)
+        );
+    }
+
+    #[test]
+    fn manual_store_upgrades_v1_with_the_largest_accepted_cover_title() {
+        let dir = Temp::new();
+        let id = "v".repeat(43);
+        let folder = dir.0.join("manual-drafts").join(&id);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(MANIFEST);
+        let empty = br#"{"version":1,"title":"","intro":"","steps":[]}"#;
+        let title = "x".repeat(1024 * 1024 - empty.len());
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "title": title, "intro": "", "steps": []
+        }))
+        .unwrap();
+        assert_eq!(bytes.len(), 1024 * 1024);
+        let mut oversized = bytes.clone();
+        oversized.push(b' ');
+        fs::write(&path, oversized).unwrap();
+        assert_eq!(
+            load(&dir.0, &id).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&path, &bytes).unwrap();
+
+        let mut draft = load(&dir.0, &id).unwrap();
+        assert_eq!(draft.title(), title);
+        draft.edit_manual_text(format!("A{}", &title[1..]), String::new());
+        save(&dir.0, &mut draft).unwrap();
+        let reopened = load(&dir.0, &id).unwrap();
+        assert_eq!(reopened.title(), draft.title());
+        assert_eq!(reopened.processes()[0].title, title);
+        assert!(!reopened.is_dirty());
+    }
+
+    #[test]
+    fn manual_store_rejects_v2_with_more_than_1024_processes() {
+        let dir = Temp::new();
+        let id = "v".repeat(43);
+        let folder = dir.0.join("manual-drafts").join(&id);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(MANIFEST);
+        let mut processes: Vec<_> = (1..=1024)
+            .map(|id| serde_json::json!({"id": id, "title": "", "description": ""}))
+            .collect();
+        let manifest = |processes: &[_]| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2, "title": "Cover", "processes": processes, "steps": []
+            }))
+            .unwrap()
+        };
+        fs::write(&path, manifest(&processes)).unwrap();
+        let mut draft = load(&dir.0, &id).unwrap();
+        assert_eq!(draft.processes().len(), 1024);
+        save(&dir.0, &mut draft).unwrap();
+
+        processes.push(serde_json::json!({"id": 1025, "title": "", "description": ""}));
+        let rejected = manifest(&processes);
+        fs::write(&path, &rejected).unwrap();
+        assert!(load(&dir.0, &id).is_err());
+        assert_eq!(fs::read(&path).unwrap(), rejected);
+    }
+
+    #[test]
+    fn manual_store_upgrades_v1_only_on_explicit_save() {
+        let dir = Temp::new();
+        let id = "v".repeat(43);
+        let folder = dir.0.join("manual-drafts").join(&id);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(MANIFEST);
+        let mut png = io::Cursor::new(Vec::new());
+        image::GrayImage::new(1, 1)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let image = capture_filename(&png);
+        fs::write(folder.join(&image), &png).unwrap();
+        let v1 = serde_json::json!({"version":1,"title":"Cover","intro":"Old intro","steps":[
+            {"id":"step-g47","instruction":"Open","notes":"Keep this","pairing":"confirmed",
+             "capture":{"file":image,"dimensions":[1,1],"crop":{"x":0.0,"y":0.0,"w":0.5,"h":1.0},
+                        "marks":[{"kind":"arrow","from":[0.0,0.0],"to":[0.5,1.0]}]}},
+            {"id":"step-g3","instruction":"Review","notes":"","pairing":"pending"}
+        ]});
+        let bytes = serde_json::to_vec_pretty(&v1).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        let listed = list(&dir.0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((&listed[0].id, listed[0].title.as_str()), (&id, "Cover"));
+        let mut draft = load(&dir.0, &id).unwrap();
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.saved_id(), Some(id.as_str()));
+        assert_eq!(draft.last_step_number(), 47);
+        let [process] = draft.processes() else {
+            panic!("expected a single imported process")
+        };
+        assert_eq!(
+            (process.title.as_str(), draft.intro()),
+            ("Cover", "Old intro")
+        );
+        assert_eq!(
+            gentle_core::manual::export::markdown(&draft)
+                .matches("Old intro")
+                .count(),
+            1
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        save(&dir.0, &mut draft).unwrap();
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.saved_id(), Some(id.as_str()));
+        let mut v2: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(v2["version"], 2);
+        assert_eq!(v2["title"], "Cover");
+        assert!(v2.get("intro").is_none());
+        assert_eq!(
+            v2["processes"],
+            serde_json::json!([
+                {"id":1,"title":"Cover","description":"Old intro"}
+            ])
+        );
+        for step in v2["steps"].as_array_mut().unwrap() {
+            assert_eq!(
+                step.as_object_mut().unwrap().remove("process_id").unwrap(),
+                1
+            );
+        }
+        let mut original_steps = v1["steps"].clone();
+        original_steps[1]["capture"] = serde_json::Value::Null;
+        assert_eq!(v2["steps"], original_steps);
+        assert_eq!(fs::read(folder.join(image)).unwrap(), png);
+        let reopened = load(&dir.0, &id).unwrap();
+        assert_eq!(reopened.last_step_number(), 47);
+        assert!(!reopened.is_dirty());
+    }
+
+    #[test]
+    fn manual_store_round_trips_interleaved_process_steps() {
+        let dir = Temp::new();
+        let id = "p".repeat(43);
+        let folder = dir.0.join("manual-drafts").join(&id);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(MANIFEST);
+        let step = |id: &str, process_id| {
+            serde_json::json!({
+                "id": id, "process_id": process_id, "instruction":"", "notes":"",
+                "capture":null,"pairing":"pending"
+            })
+        };
+        let v2 = serde_json::json!({"version":2,"title":"Cover","processes":[
+            {"id":8,"title":"First","description":"A"}, {"id":2,"title":"Second","description":"B"}
+        ],"steps":[step("step-g4",2),step("step-g9",8),step("step-g12",2)]});
+        fs::write(&path, serde_json::to_vec(&v2).unwrap()).unwrap();
+        let mut draft = load(&dir.0, &id).unwrap();
+        save(&dir.0, &mut draft).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&saved).unwrap(),
+            v2
+        );
+        assert_eq!(draft.saved_id(), Some(id.as_str()));
+        assert_eq!(draft.last_step_number(), 12);
+        assert!(!draft.is_dirty());
+        assert!(
+            draft
+                .append_step_to(999, "g13", "Ignored".into(), None, Pairing::Pending)
+                .is_none()
+        );
+        assert!(!draft.edit_process(999, "Ignored".into(), String::new()));
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.last_step_number(), 12);
+        assert_eq!(draft.steps().len(), 3);
+        let mut invalid = gentle_core::manual::export::snapshot(&draft);
+        invalid
+            .append_step_to(8, "g4", "Duplicate".into(), None, Pairing::Pending)
+            .unwrap();
+        let err = save(&dir.0, &mut invalid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "Invalid draft or draft exceeds storage limits"
+        );
+        assert!(invalid.is_dirty());
+        assert_eq!(invalid.saved_id(), Some(id.as_str()));
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(fs::read_dir(folder.parent().unwrap()).unwrap().count(), 1);
+
+        let added = draft.create_process("Third".into(), "C".into()).unwrap();
+        assert!(draft.edit_process(8, "Renamed".into(), "New description".into()));
+        let last = draft
+            .append_step_to(added, "g13", "Finish".into(), None, Pairing::Pending)
+            .unwrap();
+        let mut snapshot = gentle_core::manual::export::snapshot(&draft);
+        save(&dir.0, &mut snapshot).unwrap();
+        let reopened = load(&dir.0, &id).unwrap();
+        assert_eq!(reopened.title(), "Cover");
+        assert_eq!(
+            reopened
+                .processes()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            [8, 2, added]
+        );
+        let renamed = reopened.process(8).unwrap();
+        assert_eq!(
+            (renamed.title.as_str(), renamed.description.as_str()),
+            ("Renamed", "New description")
+        );
+        let steps = |id| {
+            reopened
+                .steps_in_process(id)
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(steps(2), ["step-g4", "step-g12"]);
+        assert_eq!(steps(added), [last.as_str()]);
+
+        for (pointer, invalid) in [
+            ("/version", serde_json::json!(3)),
+            ("/processes/0/id", serde_json::json!(0)),
+            ("/processes/1/id", serde_json::json!(8)),
+            ("/steps/0/process_id", serde_json::json!(5)),
+            ("/steps/0/id", serde_json::json!("step-g01")),
+            ("/steps/0/id", serde_json::json!("step-g9")),
+            (
+                "/steps",
+                serde_json::json!(
+                    (1..=1025)
+                        .map(|i| step(
+                            format!("step-g{i}").as_str(),
+                            if i % 2 == 0 { 2 } else { 8 }
+                        ))
+                        .collect::<Vec<_>>()
+                ),
+            ),
+        ] {
+            let mut invalid_doc = v2.clone();
+            *invalid_doc.pointer_mut(pointer).unwrap() = invalid;
+            let bytes = serde_json::to_vec(&invalid_doc).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let err = load(&dir.0, &id).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{pointer}");
+            assert_eq!(err.to_string(), "Invalid manual draft or capture");
+            assert!(list(&dir.0).unwrap().is_empty());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn manual_store_lists_newest_first_and_skips_broken_drafts() {
         use std::time::{Duration, UNIX_EPOCH};
         let dir = Temp::new();
@@ -415,6 +790,9 @@ pub(super) mod tests {
     fn manual_store_rejects_untrusted_documents() {
         let dir = Temp::new();
         let mut current = Draft::default();
+        let process_id = current
+            .create_process("Prior process".into(), String::new())
+            .unwrap();
         save(&dir.0, &mut current).unwrap();
         let id = current.saved_id().unwrap().to_owned();
         current.edit_manual_text("Unsaved".into(), "Keep this".into());
@@ -425,7 +803,8 @@ pub(super) mod tests {
         let name = "capture-".to_string() + &"0".repeat(64) + ".png";
         let step = |file: &str, dims, marks| {
             serde_json::json!({
-                "id":"step-g1", "instruction":"Next", "notes":"", "pairing":"confirmed",
+                "id":"step-g1", "process_id":process_id,
+                "instruction":"Next", "notes":"", "pairing":"confirmed",
                 "capture":{"file":file, "dimensions":dims, "marks":marks}
             })
         };
@@ -451,7 +830,7 @@ pub(super) mod tests {
         let empty = serde_json::json!([]);
         reject(&mut current, b"{".to_vec());
         let mut oversized = valid;
-        oversized.resize(1024 * 1024 + 1, b' ');
+        oversized.resize(MAX_DOCUMENT + 1, b' ');
         reject(&mut current, oversized);
         reject(
             &mut current,
@@ -497,6 +876,66 @@ pub(super) mod tests {
         let name = capture_filename(truncated);
         fs::write(folder.join(&name), truncated).unwrap();
         reject(&mut current, with_step(step(&name, [1, 1], empty)));
+    }
+
+    #[gpui::test]
+    fn manual_editor_grouped_draft_saves_title_without_offering_an_introduction(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::{BrowserView, ManualEditor};
+        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+
+        let dir = Temp::new();
+        let data = dir.0.clone();
+        let mut draft = Draft::default();
+        draft.create_process("First".into(), "First description".into());
+        draft.create_process("Second".into(), "Second description".into());
+        save(&data, &mut draft).unwrap();
+        let id = draft.saved_id().unwrap().to_owned();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(dir);
+        });
+
+        let mut browser = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| BrowserView::new(data.clone(), window, cx));
+            browser = Some(view.clone());
+            ManualEditor::new(&view, window, cx)
+        });
+        let click = |cx: &mut VisualTestContext, selector| {
+            cx.run_until_parked();
+            let at = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        };
+        click(cx, "manual-editor-open");
+        click(cx, "manual-draft-row-0");
+        let browser = browser.unwrap();
+        browser.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert_eq!(draft.saved_id(), Some(id.as_str()));
+            assert_eq!(draft.processes().len(), 2);
+            assert!(!draft.is_dirty());
+        });
+        let intro_visible = cx.debug_bounds("manual-editor-intro").is_some();
+        click(cx, "manual-editor-title");
+        cx.simulate_input("Updated cover");
+        click(cx, "manual-editor-save");
+        let reopened = load(&data, &id).unwrap();
+        assert_eq!(reopened.title(), "Updated cover");
+        assert_eq!(
+            reopened
+                .processes()
+                .iter()
+                .map(|process| (process.title.as_str(), process.description.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("First", "First description"),
+                ("Second", "Second description")
+            ]
+        );
+        assert!(!intro_visible, "grouped drafts must not offer Introduction");
     }
 
     #[gpui::test]

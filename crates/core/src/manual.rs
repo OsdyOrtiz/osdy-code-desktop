@@ -6,10 +6,13 @@ pub mod pdf;
 pub mod preview;
 pub use document::MAX_DOCUMENT;
 
+const MAX_PROCESSES: usize = 1024;
+const MAX_MARKS: usize = 16;
+
 #[derive(Default)]
 pub struct Draft {
     title: String,
-    intro: String,
+    processes: Vec<Process>,
     steps: Vec<Step>,
     last_step_number: u64,
     saved_id: Option<String>,
@@ -21,14 +24,77 @@ impl Draft {
         &self.title
     }
 
+    /// Compatibility for the ungrouped editor and exporters: there is no
+    /// manual-wide introduction, only a description on a sole process.
     pub fn intro(&self) -> &str {
-        &self.intro
+        match self.processes.as_slice() {
+            [process] => &process.description,
+            _ => "",
+        }
     }
 
-    pub fn edit_manual_text(&mut self, title: String, intro: String) {
-        self.dirty |= self.title != title || self.intro != intro;
+    pub fn edit_title(&mut self, title: String) {
+        self.dirty |= self.title != title;
         self.title = title;
-        self.intro = intro;
+    }
+
+    /// Returns false without editing when an introduction has no sole destination.
+    pub fn edit_manual_text(&mut self, title: String, intro: String) -> bool {
+        if self.processes.len() > 1 && !intro.is_empty() {
+            return false;
+        }
+        self.edit_title(title);
+        match self.processes.as_mut_slice() {
+            [] if !self.title.is_empty() || !intro.is_empty() => {
+                self.create_process(self.title.clone(), intro);
+            }
+            [process] => {
+                self.dirty |= process.description != intro;
+                process.description = intro;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub fn processes(&self) -> &[Process] {
+        &self.processes
+    }
+
+    pub fn process(&self, id: u64) -> Option<&Process> {
+        self.processes.iter().find(|process| process.id == id)
+    }
+
+    pub fn create_process(&mut self, title: String, description: String) -> Option<u64> {
+        if self.processes.len() >= MAX_PROCESSES {
+            return None;
+        }
+        // No process is removed or renumbered. A loaded list need not have
+        // contiguous IDs, so even the next position may already be in use.
+        let id = (self.processes.len() as u64 + 1..)
+            .find(|&id| self.process(id).is_none())
+            .expect("finite process list");
+        self.processes.push(Process {
+            id,
+            title,
+            description,
+        });
+        self.dirty = true;
+        Some(id)
+    }
+
+    pub fn edit_process(&mut self, id: u64, title: String, description: String) -> bool {
+        let Some(process) = self.processes.iter_mut().find(|process| process.id == id) else {
+            return false;
+        };
+        self.dirty |= process.title != title || process.description != description;
+        process.title = title;
+        process.description = description;
+        true
+    }
+
+    pub fn steps_in_process(&self, id: u64) -> impl Iterator<Item = &Step> {
+        self.steps.iter().filter(move |step| step.process_id == id)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -53,26 +119,44 @@ impl Draft {
         self.last_step_number
     }
 
+    /// Legacy single-process append. Grouped callers must supply a process ID.
     pub fn append_step(&mut self, key: &str, instruction: String, capture: Capture) -> String {
-        self.append(key, instruction, Some(capture), Pairing::Confirmed)
+        let id = self.sole_or_default_process();
+        self.append_step_to(id, key, instruction, Some(capture), Pairing::Confirmed)
+            .expect("existing process")
     }
 
+    /// Legacy single-process append. Grouped callers must supply a process ID.
     pub fn append_pending_step(
         &mut self,
         key: &str,
         instruction: String,
         capture: Option<Capture>,
     ) -> String {
-        self.append(key, instruction, capture, Pairing::Pending)
+        let id = self.sole_or_default_process();
+        self.append_step_to(id, key, instruction, capture, Pairing::Pending)
+            .expect("existing process")
     }
 
-    fn append(
+    fn sole_or_default_process(&mut self) -> u64 {
+        match self.processes.as_slice() {
+            [] => self
+                .create_process(self.title.clone(), String::new())
+                .expect("empty process list"),
+            [process] => process.id,
+            _ => panic!("An explicit process ID is required for a grouped manual"),
+        }
+    }
+
+    pub fn append_step_to(
         &mut self,
+        process_id: u64,
         key: &str,
         instruction: String,
         capture: Option<Capture>,
         pairing: Pairing,
-    ) -> String {
+    ) -> Option<String> {
+        self.process(process_id)?;
         let number = key.strip_prefix('g').and_then(|digits| digits.parse().ok());
         self.last_step_number = self
             .last_step_number
@@ -81,12 +165,13 @@ impl Draft {
         self.dirty = true;
         self.steps.push(Step {
             id: id.clone(),
+            process_id,
             instruction,
             notes: String::new(),
             capture,
             pairing,
         });
-        id
+        Some(id)
     }
 
     pub fn confirm_step(&mut self, id: &str) {
@@ -133,8 +218,16 @@ impl Draft {
     }
 }
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct Process {
+    pub id: u64,
+    pub title: String,
+    pub description: String,
+}
+
 pub struct Step {
     pub id: String,
+    process_id: u64,
     pub instruction: String,
     pub notes: String,
     pub capture: Option<Capture>,
@@ -195,7 +288,7 @@ pub(crate) fn validate_annotation(
     if crop.is_some_and(|rect| !rect.in_bounds()) {
         return Err("annotate_step needs an in-bounds, non-empty crop");
     }
-    if marks.len() > 16 {
+    if marks.len() > MAX_MARKS {
         return Err("annotate_step accepts at most 16 marks");
     }
     if !marks.iter().all(|mark| match *mark {
@@ -214,6 +307,40 @@ fn unit(value: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Capture, Draft, Mark, Rectangle};
+
+    #[test]
+    fn a_grouped_manual_rejects_an_introduction_edit_without_changing_the_title() {
+        let mut draft = Draft::default();
+        draft.edit_manual_text("Cover".into(), "First description".into());
+        draft.create_process("Second".into(), "Second description".into());
+        draft.mark_saved("saved".into());
+        assert!(!draft.edit_manual_text("Changed cover".into(), "Unassignable intro".into()));
+        assert_eq!(draft.title(), "Cover");
+        assert_eq!(draft.process(1).unwrap().description, "First description");
+        assert_eq!(draft.process(2).unwrap().description, "Second description");
+        assert!(!draft.is_dirty());
+    }
+
+    #[test]
+    fn process_creation_at_the_limit_leaves_the_draft_unchanged() {
+        let mut draft = Draft::default();
+        for index in 1..=1024 {
+            assert_eq!(
+                draft.create_process(index.to_string(), String::new()),
+                Some(index)
+            );
+        }
+        draft.mark_saved("saved".into());
+        assert_eq!(
+            draft.create_process("Overflow".into(), "Must not be added".into()),
+            None
+        );
+        assert_eq!(draft.processes().len(), 1024);
+        assert_eq!(draft.process(1024).unwrap().title, "1024");
+        assert_eq!(draft.saved_id(), Some("saved"));
+        assert_eq!(draft.last_step_number(), 0);
+        assert!(!draft.is_dirty());
+    }
 
     #[test]
     fn loaded_manual_numbers_continue_after_the_maximum_not_the_last_row() {
