@@ -1,6 +1,7 @@
 //! Manual draft owned by one browser tab.
 
 mod document;
+pub mod preview;
 pub use document::MAX_DOCUMENT;
 
 #[derive(Default)]

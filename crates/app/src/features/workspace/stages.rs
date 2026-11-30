@@ -2525,7 +2525,7 @@ pub(super) mod tests {
         // synthetic draft change through the same BrowserView update boundary.
         let evidence = (
             Capture {
-                png: vec![], // The read-only list never decodes the image.
+                png: vec![], // This test only exercises the step text and pairing.
                 dimensions: [400, 200],
                 crop: None,
                 marks: vec![],
@@ -2616,6 +2616,86 @@ pub(super) mod tests {
         let (workspace, window) = setup.unwrap();
         let mut cx = gpui_kit::VisualTestContext::from_window(window, cx);
         test(&workspace, &path, &mut cx);
+    }
+
+    #[gpui::test]
+    fn manual_editor_previews_captures_and_updates_when_annotated(cx: &mut TestAppContext) {
+        use gentle_core::manual::{Capture, Mark, Rectangle};
+        use gpui_kit::px;
+        use image::ImageEncoder as _;
+
+        with_manual_workspace(cx, |workspace, _, cx| {
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&[64; 8], 2, 1, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            let (browser, id) = workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                let browser = w.browser_view(pane).unwrap();
+                let id = browser.update(cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    draft.append_pending_step("g1", "Pending capture".into(), None);
+                    draft.append_step(
+                        "g2",
+                        "Captured".into(),
+                        Capture {
+                            png: png.clone(),
+                            dimensions: [2, 1],
+                            crop: None,
+                            marks: vec![],
+                        },
+                    )
+                });
+                w.open_manual_editor(pane, window, cx);
+                (browser, id)
+            });
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds(crate::shared::i18n::t("Pending pairing"))
+                    .is_some()
+            );
+            assert!(
+                cx.debug_bounds(crate::shared::i18n::t("No image"))
+                    .is_some()
+            );
+            let before = cx
+                .debug_bounds("manual-step-preview")
+                .expect("captured step preview");
+            assert!(before.size.width > px(0.) && before.size.width <= px(360.));
+            assert_eq!(before.size.height, before.size.width / 2.);
+
+            let crop = Rectangle {
+                x: 0.5,
+                y: 0.,
+                width: 0.5,
+                height: 1.,
+            };
+            let mark = Mark::Arrow {
+                from: [0.25, 0.25],
+                to: [0.75, 0.75],
+            };
+            browser.update(cx, |view, cx| {
+                assert!(
+                    view.manual_draft_mut()
+                        .annotate_step(&id, Some(crop), vec![mark])
+                        .unwrap()
+                );
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let after = cx
+                .debug_bounds("manual-step-preview")
+                .expect("updated preview");
+            assert_eq!(after.size.width, before.size.width);
+            assert_eq!(after.size.height, after.size.width);
+            browser.read_with(cx, |view, _| {
+                let capture = view.manual_draft().steps()[1].capture.as_ref().unwrap();
+                assert_eq!(capture.png, png);
+                assert_eq!(capture.crop, Some(crop));
+                assert_eq!(capture.marks, [mark]);
+            });
+        });
     }
 
     fn click_manual(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {

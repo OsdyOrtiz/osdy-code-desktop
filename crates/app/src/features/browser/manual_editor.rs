@@ -1,5 +1,6 @@
 //! Entry screen for the manual draft owned by a browser tab.
 
+mod preview;
 mod store;
 
 #[cfg(test)]
@@ -8,6 +9,7 @@ pub(in crate::features) use store::tests::TestDraftData;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use gentle_core::manual::{Draft, Pairing};
@@ -125,12 +127,13 @@ pub(in crate::features) struct ManualEditor {
     steps: Vec<StepInputs>,
     error: Option<&'static str>,
     drafts: Option<(PathBuf, Vec<store::SavedDraft>)>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 struct StepInputs {
     instruction: Entity<TextareaState>,
     notes: Entity<TextareaState>,
+    image: Option<Arc<RenderImage>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -154,6 +157,7 @@ impl ManualEditor {
             cx.observe(browser, |_, _, cx| cx.notify()),
             cx.subscribe(&title, |this, _, event, cx| this.edit_header(event, cx)),
             cx.subscribe(&intro, |this, _, event, cx| this.edit_header(event, cx)),
+            cx.on_release_in(window, |this, window, _| this.drop_previews(window)),
         ];
         Self {
             browser: browser.downgrade(),
@@ -186,6 +190,7 @@ impl ManualEditor {
         id: String,
         instruction: String,
         notes: String,
+        image: Option<Arc<RenderImage>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> StepInputs {
@@ -214,7 +219,14 @@ impl ManualEditor {
         StepInputs {
             instruction,
             notes,
+            image,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn drop_previews(&mut self, window: &mut Window) {
+        for image in self.steps.iter_mut().filter_map(|step| step.image.take()) {
+            let _ = window.drop_image(image);
         }
     }
 
@@ -273,6 +285,7 @@ impl ManualEditor {
             browser.replace_manual_draft(loaded);
             cx.notify();
         });
+        self.drop_previews(window);
         let mut editor = Self::new(&browser, window, cx);
         editor.focus = self.focus.clone();
         *self = editor;
@@ -332,7 +345,8 @@ impl Render for ManualEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let browser = self.browser.upgrade();
         if let Some(browser) = &browser {
-            // Keep existing input entities and their focus when steps append.
+            // Keep inputs and decoded originals when steps append or annotations change.
+            // Opening another draft rebuilds the editor and its step state.
             let missing: Vec<_> = browser
                 .read(cx)
                 .manual_draft()
@@ -344,12 +358,15 @@ impl Render for ManualEditor {
                         step.id.clone(),
                         step.instruction.clone(),
                         step.notes.clone(),
+                        step.capture
+                            .as_ref()
+                            .and_then(|capture| preview::decode(&capture.png)),
                     )
                 })
                 .collect();
-            for (id, instruction, notes) in missing {
+            for (id, instruction, notes, image) in missing {
                 self.steps
-                    .push(Self::step_inputs(id, instruction, notes, window, cx));
+                    .push(Self::step_inputs(id, instruction, notes, image, window, cx));
             }
         }
         let draft = browser.as_ref().map(|view| view.read(cx).manual_draft());
@@ -416,6 +433,7 @@ impl Render for ManualEditor {
                             .child(
                                 div().child(ui::chip(label, tone).debug_selector(|| label.into())),
                             )
+                            .child(preview::step(step.capture.as_ref(), inputs.image.as_ref()))
                     })),
             );
         let body = if let Some((_, drafts)) = &self.drafts {
