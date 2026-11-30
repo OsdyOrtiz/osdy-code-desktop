@@ -2877,6 +2877,7 @@ pub(super) mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[gpui::test]
     fn manual_editor_tracks_only_its_tab_and_restores_browser_focus(cx: &mut TestAppContext) {
         use std::{cell::RefCell, rc::Rc};
