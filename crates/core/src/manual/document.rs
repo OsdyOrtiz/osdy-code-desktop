@@ -78,8 +78,16 @@ struct Image<'a> {
     marks: Cow<'a, [Mark]>,
 }
 
-// Check the bytes v2 actually writes. Loading can check without buffering them.
+// Check the metadata and bytes v2 actually writes. Loading can check without buffering them.
 fn write_document(doc: &Document<'_>, output: impl Write) -> Option<()> {
+    if doc
+        .steps
+        .iter()
+        .any(|row| row.step.pairing == Pairing::UserConfirmed && row.step.capture.is_none())
+    {
+        return None;
+    }
+
     struct Bounded<W> {
         output: W,
         remaining: usize,
@@ -179,6 +187,13 @@ impl Draft {
         let doc: Document<'_> = match version.version {
             1 if bytes.len() <= MAX_V1_DOCUMENT => {
                 let old: LegacyDocument<'_> = serde_json::from_slice(bytes).ok()?;
+                if old
+                    .steps
+                    .iter()
+                    .any(|step| step.pairing == Pairing::UserConfirmed)
+                {
+                    return None;
+                }
                 Document {
                     version: 1,
                     processes: vec![Process {
@@ -307,5 +322,72 @@ impl Draft {
             &mut json,
         )?;
         Some(json)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_document_round_trips_v2_capture_verification_states() {
+        let mut doc = serde_json::json!({
+            "version": 2,
+            "title": "Manual",
+            "processes": [{"id": 1, "title": "Process", "description": ""}],
+            "steps": [
+                {"id":"step-g1","process_id":1,"instruction":"First","notes":"","pairing":"pending"},
+                {"id":"step-g2","process_id":1,"instruction":"Second","notes":"","pairing":"confirmed"}
+            ]
+        });
+        let decode = |doc: &serde_json::Value| {
+            Draft::decode_document(
+                "saved".into(),
+                &serde_json::to_vec(doc).unwrap(),
+                |_, _, _| Some(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01".to_vec()),
+            )
+        };
+        let old = decode(&doc).expect("existing v2 document");
+        assert_eq!(old.steps()[0].pairing, Pairing::Pending);
+        assert_eq!(old.steps()[1].pairing, Pairing::Confirmed);
+        assert!(!old.is_dirty());
+
+        let file = format!("capture-{}.png", "a".repeat(64));
+        doc["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id":"step-g3", "process_id":1, "instruction":"Third", "notes":"",
+                "pairing":"by_user",
+                "capture":{"file":file,"dimensions":[1,1],"marks":[]}
+            }));
+        let draft = decode(&doc).expect("v2 document with user confirmation");
+        let bytes = draft.encode_document(|_| file.clone()).unwrap();
+        let encoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(encoded["version"], 2);
+        for (actual, expected) in encoded["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(doc["steps"].as_array().unwrap())
+        {
+            assert_eq!(actual["pairing"], expected["pairing"]);
+        }
+        let reopened = decode(&encoded).unwrap();
+        assert_eq!(reopened.steps().len(), 3);
+        assert_eq!(reopened.steps()[2].pairing, draft.steps()[2].pairing);
+        assert_ne!(reopened.steps()[2].pairing, Pairing::Pending);
+        assert_ne!(reopened.steps()[2].pairing, Pairing::Confirmed);
+        assert!(!reopened.is_dirty());
+
+        let legacy = serde_json::json!({
+            "version": 1, "title": "Manual", "intro": "", "steps": [doc["steps"][2].clone()]
+        });
+        assert!(decode(&legacy).is_none());
+
+        for invalid in ["unknown", "user_confirmed"] {
+            doc["steps"][2]["pairing"] = invalid.into();
+            assert!(decode(&doc).is_none());
+        }
     }
 }

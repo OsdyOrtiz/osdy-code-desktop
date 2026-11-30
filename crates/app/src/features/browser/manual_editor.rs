@@ -414,7 +414,12 @@ impl ManualEditor {
         cx.notify();
     }
 
-    fn process_section(&self, draft: &Draft, process: &Process) -> impl IntoElement {
+    fn process_section(
+        &self,
+        draft: &Draft,
+        process: &Process,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let id = process.id;
         let inputs = &self.processes[&id];
         v_flex()
@@ -434,14 +439,32 @@ impl ManualEditor {
                     .debug_selector(|| format!("manual-process-description-{id}"))
                     .child(Textarea::new(&inputs.description)),
             ))
-            .children(draft.steps_in_process(id).map(|step| self.step_row(step)))
+            .children(
+                draft
+                    .steps_in_process(id)
+                    .map(|step| self.step_row(step, cx)),
+            )
     }
 
-    fn step_row(&self, step: &Step) -> impl IntoElement {
+    fn step_row(&self, step: &Step, cx: &Context<Self>) -> impl IntoElement {
         let inputs = &self.steps[&step.id];
         let (label, tone) = match step.pairing {
-            Pairing::Pending => (t("Pending pairing"), ui::warning()),
-            Pairing::Confirmed => (t("Confirmed pairing"), ui::success()),
+            Pairing::Pending => (t("Pending verification"), ui::warning()),
+            Pairing::Confirmed => (t("Verified automatically"), ui::success()),
+            Pairing::UserConfirmed => (t("Verified by you"), ui::success()),
+        };
+        let action = match step.pairing {
+            Pairing::Pending if step.capture.is_some() => Some((
+                "manual-confirm-capture",
+                t("Confirm this capture"),
+                Draft::confirm_capture as fn(&mut Draft, &str) -> bool,
+            )),
+            Pairing::UserConfirmed => Some((
+                "manual-remove-confirmation",
+                t("Remove confirmation"),
+                Draft::remove_capture_confirmation as fn(&mut Draft, &str) -> bool,
+            )),
+            _ => None,
         };
         v_flex()
             .gap_1()
@@ -457,7 +480,34 @@ impl ManualEditor {
                     .debug_selector(|| format!("manual-editor-notes-{}", step.id))
                     .child(Textarea::new(&inputs.notes)),
             ))
-            .child(div().child(ui::chip(label, tone).debug_selector(|| label.into())))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| t("Capture verification").into())
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(t("Capture verification")),
+                    )
+                    .child(ui::chip(label, tone).debug_selector(|| label.into()))
+                    .when_some(action, |row, (key, label, change)| {
+                        let step_id = step.id.clone();
+                        let id = format!("{key}-{step_id}");
+                        row.child(
+                            Button::new(SharedString::from(id.clone()))
+                                .debug_selector(|| id)
+                                .ghost()
+                                .xsmall()
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.edit_draft(cx, |draft| {
+                                        change(draft, &step_id);
+                                    });
+                                })),
+                        )
+                    }),
+            )
             .child(preview::step(
                 &step.id,
                 step.capture.as_ref(),
@@ -582,7 +632,7 @@ impl Render for ManualEditor {
                             draft
                                 .processes()
                                 .iter()
-                                .map(|process| self.process_section(draft, process)),
+                                .map(|process| self.process_section(draft, process, cx)),
                         )
                     })
                     .when(draft.is_none_or(|draft| draft.steps().is_empty()), |body| {

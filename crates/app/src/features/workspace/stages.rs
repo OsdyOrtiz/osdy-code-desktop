@@ -2937,8 +2937,8 @@ pub(super) mod tests {
         const CLOSE: &str = "manual-editor-close";
         const STEP: &str = "Open the next page.";
         let blank = t("No recorded steps yet.");
-        let pending = t("Pending pairing");
-        let confirmed = t("Confirmed pairing");
+        let pending = t("Pending verification");
+        let confirmed = t("Verified automatically");
 
         cx.run_until_parked();
         let browser_focus = browser.read_with(&cx, |browser, cx| browser.focus_handle(cx));
@@ -2993,7 +2993,21 @@ pub(super) mod tests {
         assert!(!drawn(&mut cx, blank));
         assert!(!drawn(&mut cx, confirmed));
 
+        click(
+            &mut cx,
+            Box::leak(format!("manual-confirm-capture-{id}").into_boxed_str()),
+        );
+        assert!(drawn(&mut cx, t("Verified by you")));
+        click(
+            &mut cx,
+            Box::leak(format!("manual-remove-confirmation-{id}").into_boxed_str()),
+        );
+        assert!(drawn(&mut cx, pending));
         browser.update(&mut cx, |browser, cx| {
+            assert!(matches!(
+                browser.take_pending_capture(&id, "grant", 1),
+                Some(Some(_))
+            ));
             assert!(browser.confirm_manual_step(&id, browser.manual_generation()));
             cx.notify();
         });
@@ -3180,7 +3194,7 @@ pub(super) mod tests {
                 );
             });
             assert!(
-                cx.debug_bounds(crate::shared::i18n::t("Pending pairing"))
+                cx.debug_bounds(crate::shared::i18n::t("Pending verification"))
                     .is_some()
             );
             assert!(
@@ -3223,6 +3237,82 @@ pub(super) mod tests {
                 assert_eq!(capture.png, png);
                 assert_eq!(capture.crop, Some(crop));
                 assert_eq!(capture.marks, [mark]);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn manual_editor_verifies_a_capture_and_reopens_it_after_save(cx: &mut TestAppContext) {
+        use crate::shared::i18n::t;
+        use gentle_core::manual::{Capture, Pairing};
+        use image::ImageEncoder as _;
+
+        with_manual_workspace(cx, |workspace, _, cx| {
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&[64; 16], 4, 1, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            let capture = || Capture {
+                png: png.clone(),
+                dimensions: [4, 1],
+                crop: None,
+                marks: vec![],
+            };
+            let browser = workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                let browser = w.browser_view(pane).unwrap();
+                browser.update(cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    draft.append_pending_step("g1", "Needs checking".into(), Some(capture()));
+                    draft.append_pending_step("g2", "No capture".into(), None);
+                    draft.append_step("g3", "Matched automatically".into(), capture());
+                });
+                w.open_manual_editor(pane, window, cx);
+                browser
+            });
+            click_manual(cx, "manual-editor-save");
+            let shown = |cx: &mut gpui_kit::VisualTestContext, selector| {
+                cx.debug_bounds(selector).is_some()
+            };
+            let verify = "manual-confirm-capture-step-g1";
+            let undo = "manual-remove-confirmation-step-g1";
+            assert!(shown(cx, t("Capture verification")));
+            assert!(shown(cx, t("Pending verification")));
+            assert!(shown(cx, t("Verified automatically")));
+            for selector in [
+                "manual-confirm-capture-step-g2",
+                "manual-remove-confirmation-step-g2",
+                "manual-confirm-capture-step-g3",
+                "manual-remove-confirmation-step-g3",
+                undo,
+            ] {
+                assert!(!shown(cx, selector), "unexpected {selector}");
+            }
+            assert!(!browser.read_with(cx, |view, _| view.manual_draft().is_dirty()));
+
+            click_manual(cx, verify);
+            assert!(shown(cx, t("Verified by you")));
+            assert!(!shown(cx, verify));
+            assert!(browser.read_with(cx, |view, _| view.manual_draft().is_dirty()));
+            click_manual(cx, undo);
+            assert!(!shown(cx, t("Verified by you")));
+            assert!(shown(cx, verify));
+            assert!(!shown(cx, undo));
+            assert!(browser.read_with(cx, |view, _| view.manual_draft().is_dirty()));
+
+            click_manual(cx, verify);
+            click_manual(cx, "manual-editor-save");
+            click_manual(cx, "manual-editor-open");
+            click_manual(cx, "manual-draft-row-0");
+            assert!(shown(cx, t("Verified by you")));
+            assert!(shown(cx, undo));
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert!(!draft.is_dirty());
+                assert_eq!(draft.steps()[0].capture.as_ref().unwrap().png, png);
+                assert_eq!(draft.steps()[1].pairing, Pairing::Pending);
+                assert_eq!(draft.steps()[2].pairing, Pairing::Confirmed);
             });
         });
     }

@@ -24,7 +24,7 @@ Use this skill when asked to document a browser workflow as a user manual. Ask w
 | Evidence | What to do |
 | --- | --- |
 | No image or reliable target rectangle | Keep the step; do not guess a crop or highlight. |
-| Pairing unconfirmed (`paired: false` or no matching action) | Leave the step pending for human review. |
+| Pairing unconfirmed (`paired: false` or no matching action) | Leave the step pending; only the user can manually verify an existing capture in **Edit manual**. |
 
 ## Execution Steps
 

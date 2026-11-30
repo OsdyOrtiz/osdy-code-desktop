@@ -838,6 +838,24 @@ pub(super) mod tests {
             assert!(current.steps().is_empty());
         };
         let empty = serde_json::json!([]);
+        for omit in [false, true] {
+            let mut verified = step(&name, [1, 1], empty.clone());
+            verified["pairing"] = "by_user".into();
+            if omit {
+                verified.as_object_mut().unwrap().remove("capture");
+            } else {
+                verified["capture"] = serde_json::Value::Null;
+            }
+            let bytes = with_step(verified);
+            fs::write(&path, &bytes).unwrap();
+            let err = load(&dir.0, &id)
+                .err()
+                .expect("image-less verification was accepted");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), "Invalid manual draft or capture");
+            assert!(list(&dir.0).unwrap().is_empty());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
         reject(&mut current, b"{".to_vec());
         let mut oversized = valid;
         oversized.resize(MAX_DOCUMENT + 1, b' ');
@@ -886,6 +904,90 @@ pub(super) mod tests {
         let name = capture_filename(truncated);
         fs::write(folder.join(&name), truncated).unwrap();
         reject(&mut current, with_step(step(&name, [1, 1], empty)));
+    }
+
+    #[test]
+    fn manual_store_refuses_to_publish_user_verification_without_a_capture() {
+        use gentle_core::manual::Pairing;
+
+        let dir = Temp::new();
+        let mut draft = Draft::default();
+        let process = draft
+            .create_process("Process".into(), String::new())
+            .unwrap();
+        save(&dir.0, &mut draft).unwrap();
+        let id = draft.saved_id().unwrap().to_owned();
+        let path = dir.0.join("manual-drafts").join(&id).join(MANIFEST);
+        let original = fs::read(&path).unwrap();
+        draft
+            .append_step_to(
+                process,
+                "g1",
+                "No image".into(),
+                None,
+                Pairing::UserConfirmed,
+            )
+            .unwrap();
+
+        let err = save(&dir.0, &mut draft).expect_err("image-less verification was published");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "Invalid draft or draft exceeds storage limits"
+        );
+        assert!(draft.is_dirty());
+        assert_eq!(draft.saved_id(), Some(id.as_str()));
+        assert_eq!(draft.steps()[0].pairing, Pairing::UserConfirmed);
+        assert_eq!(draft.last_step_number(), 1);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(load(&dir.0, &id).unwrap().steps().is_empty());
+        assert_eq!(list(&dir.0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn manual_store_capture_verification_preserves_manifest_size_at_the_cap() {
+        use gentle_core::manual::{Capture, Pairing};
+
+        let dir = Temp::new();
+        let mut png = io::Cursor::new(Vec::new());
+        image::GrayImage::new(1, 1)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let mut draft = Draft::default();
+        let step = draft.append_pending_step(
+            "g1",
+            "Next".into(),
+            Some(Capture {
+                png: png.into_inner(),
+                dimensions: [1, 1],
+                crop: None,
+                marks: vec![],
+            }),
+        );
+        save(&dir.0, &mut draft).unwrap();
+        let id = draft.saved_id().unwrap().to_owned();
+        let path = dir.0.join("manual-drafts").join(&id).join(MANIFEST);
+        let bytes = fs::metadata(&path).unwrap().len() as usize;
+        draft.edit_title("x".repeat(MAX_DOCUMENT - bytes));
+        save(&dir.0, &mut draft).unwrap();
+        let pending = fs::read(&path).unwrap();
+        assert_eq!(pending.len(), MAX_DOCUMENT);
+
+        assert!(draft.confirm_capture(&step));
+        save(&dir.0, &mut draft).expect("confirm must fit at the unchanged cap");
+        let verified = fs::read(&path).unwrap();
+        assert_eq!(verified.len(), pending.len());
+        let json: serde_json::Value = serde_json::from_slice(&verified).unwrap();
+        assert_eq!(json["steps"][0]["pairing"], "by_user");
+        let mut reopened = load(&dir.0, &id).unwrap();
+        assert_eq!(reopened.steps()[0].pairing, Pairing::UserConfirmed);
+        assert!(reopened.remove_capture_confirmation(&step));
+        save(&dir.0, &mut reopened).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), pending);
+        assert_eq!(
+            load(&dir.0, &id).unwrap().steps()[0].pairing,
+            Pairing::Pending
+        );
     }
 
     #[gpui::test]

@@ -157,6 +157,32 @@ impl Draft {
         }
     }
 
+    /// Verify a pending capture without consuming its pending action pairing.
+    pub fn confirm_capture(&mut self, id: &str) -> bool {
+        let Some(step) = self.steps.iter_mut().find(|step| {
+            step.id == id && step.pairing == Pairing::Pending && step.capture.is_some()
+        }) else {
+            return false;
+        };
+        step.pairing = Pairing::UserConfirmed;
+        self.dirty = true;
+        true
+    }
+
+    /// Undo only an editor confirmation, never an automatic one.
+    pub fn remove_capture_confirmation(&mut self, id: &str) -> bool {
+        let Some(step) = self
+            .steps
+            .iter_mut()
+            .find(|step| step.id == id && step.pairing == Pairing::UserConfirmed)
+        else {
+            return false;
+        };
+        step.pairing = Pairing::Pending;
+        self.dirty = true;
+        true
+    }
+
     /// Replace only the annotation on a captured step of this draft.
     pub fn annotate_step(
         &mut self,
@@ -211,6 +237,9 @@ pub struct Step {
 pub enum Pairing {
     Pending,
     Confirmed,
+    // Same serialized length as "pending" so confirm/undo still fit at the cap.
+    #[serde(rename = "by_user")]
+    UserConfirmed,
 }
 
 pub struct Capture {
@@ -278,7 +307,69 @@ fn unit(value: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Capture, Draft, Mark, Rectangle};
+    use super::{Capture, Draft, Mark, Pairing, Rectangle};
+
+    #[test]
+    fn manual_capture_verification_only_changes_eligible_steps_and_dirty_state() {
+        let crop = Rectangle {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        };
+        let marks = vec![Mark::Rect(crop)];
+        let capture = || Capture {
+            png: vec![1, 2, 3],
+            dimensions: [4, 8],
+            crop: Some(crop),
+            marks: marks.clone(),
+        };
+        let mut draft = Draft::default();
+        let pending = draft.append_pending_step("g1", "Inspect".into(), Some(capture()));
+        let missing_image = draft.append_pending_step("g2", "No image".into(), None);
+        let automatic = draft.append_step("g3", "Already verified".into(), capture());
+        let check = |draft: &Draft, state, dirty| {
+            assert_eq!(draft.is_dirty(), dirty);
+            assert_eq!(draft.saved_id(), Some("saved"));
+            assert_eq!(draft.last_step_number(), 3);
+            let [step, without_image, matched] = draft.steps() else {
+                panic!("expected three steps");
+            };
+            assert_eq!(step.id, pending);
+            assert_eq!(step.instruction, "Inspect");
+            assert_eq!(step.pairing, state);
+            let image = step.capture.as_ref().unwrap();
+            assert_eq!(image.png, [1, 2, 3]);
+            assert_eq!(image.dimensions, [4, 8]);
+            assert_eq!(image.crop, Some(crop));
+            assert_eq!(image.marks, marks);
+            assert_eq!(without_image.pairing, Pairing::Pending);
+            assert!(without_image.capture.is_none());
+            assert_eq!(matched.pairing, Pairing::Confirmed);
+        };
+        draft.mark_saved("saved".into());
+        for id in ["missing", &missing_image, &automatic] {
+            assert!(!draft.confirm_capture(id));
+            assert!(!draft.remove_capture_confirmation(id));
+        }
+        assert!(!draft.remove_capture_confirmation(&pending));
+        check(&draft, Pairing::Pending, false);
+
+        assert!(draft.confirm_capture(&pending));
+        check(&draft, Pairing::UserConfirmed, true);
+        draft.mark_saved("saved".into());
+        assert!(!draft.confirm_capture(&pending));
+        check(&draft, Pairing::UserConfirmed, false);
+        assert!(draft.remove_capture_confirmation(&pending));
+        check(&draft, Pairing::Pending, true);
+
+        // A later paired action still records automatic confirmation.
+        assert!(draft.confirm_capture(&pending));
+        draft.mark_saved("saved".into());
+        draft.confirm_step(&pending);
+        assert!(!draft.remove_capture_confirmation(&pending));
+        check(&draft, Pairing::Confirmed, true);
+    }
 
     #[test]
     fn process_creation_at_the_limit_leaves_the_draft_unchanged() {
