@@ -2587,10 +2587,12 @@ dependencies = [
  "image",
  "markdown",
  "regex",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "typst",
  "typst-pdf",
+ "zip",
 ]
 
 [[package]]

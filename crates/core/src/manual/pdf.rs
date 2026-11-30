@@ -117,7 +117,7 @@ fn layout(draft: &Draft, year: u16) -> Result<PagedDocument, PdfError> {
         .map_err(typst_error)
 }
 
-fn render_capture(capture: &Capture) -> Option<(Vec<u8>, f64)> {
+pub(super) fn render_capture(capture: &Capture) -> Option<(Vec<u8>, f64)> {
     if !valid_capture(capture) {
         return None;
     }

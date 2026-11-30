@@ -1,6 +1,7 @@
 //! Manual draft owned by one browser tab.
 
 mod document;
+pub mod docx;
 pub mod export;
 pub mod pdf;
 pub mod preview;

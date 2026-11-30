@@ -1371,7 +1371,7 @@ mod tests {
         assert_eq!(pasted.text, text);
         assert_eq!(pasted.lines, 3);
         assert_eq!(
-            pasted.preview.as_ref(),
+            pasted.preview.as_str(),
             format!("  fn main() {{\n{}\n}}", "x".repeat(PREVIEW_COLUMNS))
         );
         let long = (0..40).map(|i| format!("{i}\n")).collect::<String>();
