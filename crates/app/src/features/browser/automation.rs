@@ -111,6 +111,7 @@ pub(in crate::features) async fn run(
         | Op::Tabs
         | Op::Close { .. }
         | Op::Release { .. }
+        | Op::BeginProcess { .. }
         | Op::CaptureStep { .. }
         | Op::AnnotateStep { .. }
         | Op::RecordStep { .. } => Err(error("bad_op", "the window answers this one")),

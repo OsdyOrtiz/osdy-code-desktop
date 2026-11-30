@@ -952,7 +952,8 @@ pub(super) mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| BrowserView::new(dir.0.clone(), window, cx));
             ids = Some(view.update(cx, |view, _| {
-                let step = view.append_pending_capture("Previous step".into(), None, "grant", 1);
+                let step =
+                    view.append_pending_capture(None, "Previous step".into(), None, "grant", 1);
                 save(&dir.0, view.manual_draft_mut()).unwrap();
                 (step, view.manual_draft().saved_id().unwrap().to_owned())
             }));
@@ -976,7 +977,7 @@ pub(super) mod tests {
             assert_eq!(view.manual_draft().saved_id(), Some(id.as_str()));
             assert!(view.take_pending_capture(&step, "grant", 1).is_none());
             assert!(!view.confirm_manual_step(&step, generation));
-            let next = view.append_pending_capture("Continued".into(), None, "grant", 1);
+            let next = view.append_pending_capture(None, "Continued".into(), None, "grant", 1);
             let number = |id: &str| id.strip_prefix("step-g").unwrap().parse::<u64>().unwrap();
             assert!(number(&next) > number(&step));
         });

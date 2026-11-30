@@ -451,12 +451,18 @@ impl Workspace {
             )
         };
         match op {
-            op @ (Op::RecordStep { .. } | Op::CaptureStep { .. } | Op::AnnotateStep { .. }) => {
+            op @ (Op::BeginProcess { .. }
+            | Op::RecordStep { .. }
+            | Op::CaptureStep { .. }
+            | Op::AnnotateStep { .. }) => {
                 use crate::features::browser::manual;
-                use gentle_core::browser::{Target, capture_instruction, manual_target};
+                use gentle_core::browser::{
+                    Target, capture_instruction, manual_target, validate_process_text,
+                };
                 use gentle_core::manual::Mark;
 
                 let (name, tab) = match &op {
+                    Op::BeginProcess { tab, .. } => ("begin_process", tab),
                     Op::RecordStep { tab, .. } => ("record_step", tab),
                     Op::CaptureStep { tab, .. } => ("capture_step", tab),
                     Op::AnnotateStep { tab, .. } => ("annotate_step", tab),
@@ -479,7 +485,28 @@ impl Workspace {
                     let _ = reply.send(denied());
                     return;
                 };
-                let (target, instruction, strict) = match op {
+                let (target, instruction, requested_process, strict) = match op {
+                    Op::BeginProcess {
+                        title, description, ..
+                    } => {
+                        let answer = view.update(cx, |view, cx| {
+                            if let Err(message) = validate_process_text(&title, &description) {
+                                return error("bad_op", message);
+                            }
+                            match view.manual_draft_mut().create_process(title, description) {
+                                Some(id) => {
+                                    cx.notify();
+                                    ok(json!({"process_id":id}))
+                                }
+                                None => error(
+                                    "bad_op",
+                                    "This manual already has the maximum number of processes",
+                                ),
+                            }
+                        });
+                        let _ = reply.send(answer);
+                        return;
+                    }
                     Op::AnnotateStep {
                         step_id,
                         crop,
@@ -504,13 +531,15 @@ impl Workspace {
                     Op::RecordStep {
                         target,
                         instruction,
+                        process_id,
                         ..
-                    } => (Some(target), instruction, true),
+                    } => (Some(target), instruction, process_id, true),
                     Op::CaptureStep {
                         target,
                         instruction,
+                        process_id,
                         ..
-                    } => (target, instruction, false),
+                    } => (target, instruction, process_id, false),
                     _ => unreachable!(),
                 };
                 let target = match if strict {
@@ -524,7 +553,31 @@ impl Workspace {
                         return;
                     }
                 };
-                let surface = view.read(cx).panel().read(cx).surface().clone();
+                let browser = view.read(cx);
+                let draft = browser.manual_draft();
+                let generation = browser.manual_generation();
+                // An empty draft has no destination yet. Create the default only
+                // on append, or reuse the sole process if another capture got there first.
+                let destination = match (requested_process, draft.processes()) {
+                    (Some(id), _) if draft.process(id).is_some() => Some(id),
+                    (Some(_), _) => {
+                        let _ =
+                            reply.send(error("not_found", "no manual process matches process_id"));
+                        return;
+                    }
+                    (None, []) => None,
+                    (None, [process]) => Some(process.id),
+                    (None, _) => {
+                        let _ = reply.send(error(
+                            "unsupported",
+                            format!(
+                                "{name} requires process_id when the manual has multiple processes"
+                            ),
+                        ));
+                        return;
+                    }
+                };
+                let surface = browser.panel().read(cx).surface().clone();
                 cx.spawn_in(window, async move |workspace, cx| {
                     let inspect = |w: &Self, window: &mut Window, cx: &mut App| {
                         if w.pane_location(pane) != Some(location)
@@ -534,13 +587,15 @@ impl Workspace {
                         {
                             return Err(denied());
                         }
-                        // Legacy captures cannot select a destination in a grouped draft.
-                        // Inspect runs before native capture and in the update that appends.
-                        if view.read(cx).manual_draft().processes().len() > 1 {
-                            return Err(error(
-                                "unsupported",
-                                format!("{name} does not support manuals with multiple processes"),
-                            ));
+                        let browser = view.read(cx);
+                        let draft = browser.manual_draft();
+                        if browser.manual_generation() != generation
+                            || !destination.map_or_else(
+                                || draft.processes().len() <= 1,
+                                |id| draft.process(id).is_some(),
+                            )
+                        {
+                            return Err(error("changed", "The manual draft or destination changed during capture"));
                         }
                         if w.current != location.0
                             || w.space().active != location.1
@@ -588,6 +643,7 @@ impl Workspace {
                                     view.update(cx, |view, cx| {
                                         let answer = if strict {
                                             let id = view.append_manual_step(
+                                                destination,
                                                 instruction,
                                                 capture.expect("strict capture"),
                                             );
@@ -604,6 +660,7 @@ impl Workspace {
                                                 }
                                             });
                                             let id = view.append_pending_capture(
+                                                destination,
                                                 instruction,
                                                 evidence,
                                                 &grant,
@@ -1784,6 +1841,24 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[gpui::test]
+    fn manual_begin_process_is_grant_bound_create_only_and_bounded(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("begin"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn manual_parallel_legacy_captures_share_the_default_process(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("parallel-legacy"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn manual_capture_routes_to_explicit_processes(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("routes"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
     fn manual_step_ids_do_not_alias_across_tabs(cx: &mut TestAppContext) {
         test_manual_dispatch(cx, Some("cross-tab"));
     }
@@ -1923,6 +1998,257 @@ pub(super) mod tests {
                     "op":"capture_step", "tab":tab, "target":"#next", "instruction":" Open the next page. "
                 })
             };
+            let begin = |tab: &str| json!({"op":"begin_process","tab":tab,"title":"Setup","description":"For operators"});
+            if rule == "begin" {
+                let other_view =
+                    workspace.read_with(&cx, |w, _| w.named_browser_view(&other).unwrap().1);
+                let other_session = other_view.update_in(&mut cx, |view, window, cx| {
+                    view.test_manual_pair(window, cx)
+                });
+                let other_backend = TestBackend::start(&other_session, &mut cx);
+                other_session.read_with(&cx, |session, _| session.test_manual_grant("other-grant"));
+                let denied = json!({"error":{"kind":"not_paired",
+                    "message":"begin_process requires the live paired browser tab"}});
+                for (tab, grant) in [
+                    (&*name, None),
+                    (&*name, Some("old-grant")),
+                    (&*name, Some("other-grant")),
+                    (&*other, Some("paired-grant")),
+                    ("1", Some("paired-grant")),
+                ] {
+                    assert_eq!(
+                        dispatch(begin(tab), grant, &mut cx).try_recv(),
+                        Ok(denied.clone())
+                    );
+                    view.read_with(&cx, |view, _| {
+                        let draft = view.manual_draft();
+                        assert!(draft.processes().is_empty());
+                        assert!(!draft.is_dirty());
+                        assert_eq!(draft.last_step_number(), 0);
+                    });
+                }
+                let create = |cx: &mut VisualTestContext| {
+                    dispatch(begin(&name), Some("paired-grant"), cx)
+                        .try_recv()
+                        .unwrap()
+                };
+                let mut invalid = begin(&name);
+                invalid["title"] = json!(" ");
+                assert_eq!(
+                    dispatch(invalid, Some("paired-grant"), &mut cx).try_recv(),
+                    Ok(json!({"error":{"kind":"bad_op","message":"begin_process needs a title"}}))
+                );
+                assert_eq!(create(&mut cx), json!({"ok":{"process_id":1}}));
+                let mut targeted = begin(&name);
+                targeted["process_id"] = json!(1);
+                targeted["title"] = json!("Do not replace");
+                targeted["description"] = json!("Do not add");
+                view.update(&mut cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    assert!(draft.is_dirty());
+                    draft.mark_saved("fixture".into());
+                });
+                assert_eq!(
+                    dispatch(targeted, Some("paired-grant"), &mut cx).try_recv(),
+                    Ok(
+                        json!({"error":{"kind":"bad_op","message":"begin_process does not accept process_id"}})
+                    )
+                );
+                view.update(&mut cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    assert_eq!(draft.processes().len(), 1);
+                    assert!(draft.steps().is_empty());
+                    assert_eq!(draft.last_step_number(), 0);
+                    assert!(!draft.is_dirty());
+                    assert_eq!(
+                        (
+                            draft.process(1).unwrap().title.as_str(),
+                            draft.process(1).unwrap().description.as_str()
+                        ),
+                        ("Setup", "For operators")
+                    );
+                    assert!(draft.edit_process(
+                        1,
+                        "Edited setup".into(),
+                        "Edited description".into()
+                    ));
+                    for _ in 2..1024 {
+                        draft.create_process("Other".into(), String::new()).unwrap();
+                    }
+                });
+                assert_eq!(create(&mut cx), json!({"ok":{"process_id":1024}}));
+                let snapshot = |cx: &VisualTestContext| {
+                    view.read_with(cx, |view, _| {
+                        let draft = view.manual_draft();
+                        assert!(draft.steps().is_empty());
+                        assert_eq!(draft.last_step_number(), 0);
+                        (
+                            draft
+                                .processes()
+                                .iter()
+                                .map(|process| {
+                                    (
+                                        process.id,
+                                        process.title.clone(),
+                                        process.description.clone(),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                            draft.is_dirty(),
+                        )
+                    })
+                };
+                view.update(&mut cx, |view, _| {
+                    view.manual_draft_mut().mark_saved("full".into())
+                });
+                let before = snapshot(&cx);
+                assert_eq!(before.0.len(), 1024);
+                assert_eq!(
+                    before.0[0],
+                    (1, "Edited setup".into(), "Edited description".into())
+                );
+                assert_eq!(
+                    create(&mut cx),
+                    json!({"error":{"kind":"bad_op",
+                    "message":"This manual already has the maximum number of processes"}})
+                );
+                assert_eq!(snapshot(&cx), before);
+                other_view.read_with(&cx, |view, _| {
+                    assert!(view.manual_draft().processes().is_empty());
+                    assert!(!view.manual_draft().is_dirty());
+                    assert_eq!(view.manual_draft().last_step_number(), 0);
+                });
+                assert!(fixture.borrow().operations.is_empty());
+                other_backend.stop(&other_session, &mut cx);
+                backend.stop(&session, &mut cx);
+                return;
+            }
+            if rule == "parallel-legacy" {
+                let prepared = json!({"context":{"document":"document-1","url":"https://example.dev/",
+                    "scroll":[0.,80.],"viewport":[200.,100.,200.,100.,0.,0.,1.,2.],"revision":0},
+                    "mark":before});
+                fixture.borrow_mut().before = prepared.clone();
+                fixture.borrow_mut().after = prepared;
+                let start = |cx: &mut VisualTestContext| {
+                    let answer = dispatch(capture(&name), Some("paired-grant"), cx);
+                    assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+                    answer
+                };
+                let first = start(&mut cx);
+                let first_shot = fixture.borrow_mut().shot.take().unwrap();
+                let second = start(&mut cx);
+                view.read_with(&cx, |view, _| {
+                    assert!(view.manual_draft().processes().is_empty());
+                    assert!(view.manual_draft().steps().is_empty());
+                });
+                assert_eq!(
+                    fixture.borrow().operations,
+                    [
+                        "capturePrepare",
+                        "screenshot",
+                        "capturePrepare",
+                        "screenshot"
+                    ]
+                );
+                first_shot(Ok(valid.clone()));
+                cx.run_until_parked();
+                finish(valid.clone(), &mut cx);
+                let ids = [first, second].map(|answer| {
+                    let answer = answer.try_recv().unwrap();
+                    let id = answer["ok"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("capture failed: {answer}"));
+                    assert_eq!(
+                        answer,
+                        json!({"ok":id,"dimensions":[401,200],
+                        "target_rect":{"x":0.1,"y":0.1,"w":0.2,"h":0.2}})
+                    );
+                    id.to_owned()
+                });
+                assert_ne!(ids[0], ids[1]);
+                view.read_with(&cx, |view, _| {
+                    let draft = view.manual_draft();
+                    let [process] = draft.processes() else {
+                        panic!("expected one default process")
+                    };
+                    assert_eq!(
+                        draft
+                            .steps_in_process(process.id)
+                            .map(|step| step.id.as_str())
+                            .collect::<Vec<_>>(),
+                        ids
+                    );
+                });
+                backend.stop(&session, &mut cx);
+                return;
+            }
+            if rule == "routes" {
+                let ids = view.update(&mut cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    [
+                        draft
+                            .create_process("Setup".into(), "For operators".into())
+                            .unwrap(),
+                        draft
+                            .create_process("Review".into(), "For reviewers".into())
+                            .unwrap(),
+                    ]
+                });
+                for (op, process_id, strict) in [
+                    ("capture_step", ids[0], false),
+                    ("record_step", ids[1], true),
+                    ("capture_step", ids[0], false),
+                    ("capture_step", ids[1], false),
+                ] {
+                    let mut request = capture(&name);
+                    request["op"] = json!(op);
+                    request["process_id"] = json!(process_id);
+                    let measurement = if strict {
+                        before.clone()
+                    } else {
+                        json!({"context":{"document":"document-1","url":"https://example.dev/",
+                            "scroll":[0.,80.],"viewport":[200.,100.,200.,100.,0.,0.,1.,2.],"revision":0},
+                            "mark":before})
+                    };
+                    fixture.borrow_mut().before = measurement.clone();
+                    fixture.borrow_mut().after = measurement;
+                    let answer = dispatch(request, Some("paired-grant"), &mut cx);
+                    assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+                    view.update(&mut cx, |view, _| {
+                        assert!(view.manual_draft_mut().edit_process(
+                            ids[0],
+                            "Edited setup".into(),
+                            "Edited description".into()
+                        ));
+                    });
+                    finish(valid.clone(), &mut cx);
+                    let reply = answer.try_recv().unwrap();
+                    view.read_with(&cx, |view, _| {
+                        let draft = view.manual_draft();
+                        let step = draft.steps().last().unwrap();
+                        assert!(draft.steps_in_process(process_id).any(|routed| routed.id == step.id));
+                        assert_eq!(step.pairing, if strict { Pairing::Confirmed } else { Pairing::Pending });
+                        assert_eq!(step.capture.as_ref().unwrap().png, valid);
+                        assert_eq!(draft.process(ids[0]).unwrap().title, "Edited setup");
+                        assert_eq!(draft.process(ids[0]).unwrap().description, "Edited description");
+                        let expected = if strict { json!({"ok":step.id}) } else {
+                            json!({"ok":step.id,"dimensions":[401,200],"target_rect":
+                                step.capture.as_ref().unwrap().marks.first().and_then(|mark| match mark {
+                                    Mark::Rect(rect) => Some(rect), _ => None
+                                })})
+                        };
+                        assert_eq!(reply, expected);
+                    });
+                }
+                view.read_with(&cx, |view, _| {
+                    let draft = view.manual_draft();
+                    assert_eq!(draft.processes().len(), 2);
+                    assert_eq!(draft.steps_in_process(ids[0]).count(), 2);
+                    assert_eq!(draft.steps_in_process(ids[1]).count(), 2);
+                });
+                backend.stop(&session, &mut cx);
+                return;
+            }
             if rule == "grouped" {
                 use gentle_core::manual::Draft;
 
@@ -1953,7 +2279,7 @@ pub(super) mod tests {
                     let denied = json!({"error":{"kind":"not_paired",
                         "message":format!("{name_of_op} requires the live paired browser tab")}});
                     let unsupported = json!({"error":{"kind":"unsupported",
-                        "message":format!("{name_of_op} does not support manuals with multiple processes")}});
+                        "message":format!("{name_of_op} requires process_id when the manual has multiple processes")}});
                     view.update(&mut cx, |view, _| *view.manual_draft_mut() = grouped());
                     assert_eq!(
                         dispatch(op.clone(), Some("old-grant"), &mut cx).try_recv(),
@@ -1965,12 +2291,20 @@ pub(super) mod tests {
                         "{name_of_op}: started native capture: {:?}",
                         fixture.borrow().operations
                     );
-                    assert_eq!(answer, Ok(unsupported.clone()));
+                    assert_eq!(answer, Ok(unsupported));
+                    unchanged(&cx);
+                    op["process_id"] = json!(99);
+                    assert_eq!(
+                        dispatch(op.clone(), Some("paired-grant"), &mut cx).try_recv(),
+                        Ok(
+                            json!({"error":{"kind":"not_found","message":"no manual process matches process_id"}})
+                        )
+                    );
+                    assert!(fixture.borrow().operations.is_empty());
                     unchanged(&cx);
 
-                    view.update(&mut cx, |view, _| {
-                        *view.manual_draft_mut() = Draft::default()
-                    });
+                    // The reopened draft may reuse the same process IDs.
+                    op["process_id"] = json!(1);
                     let measurement = if name_of_op == "capture_step" {
                         json!({"context":{"document":"document-1","url":"https://example.dev/",
                             "scroll":[0.,80.],"viewport":[200.,100.,200.,100.,0.,0.,1.,2.],"revision":0},
@@ -1983,9 +2317,13 @@ pub(super) mod tests {
                     let answer = dispatch(op, Some("paired-grant"), &mut cx);
                     assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
                     assert_eq!(fixture.borrow().operations, [prepare, "screenshot"]);
-                    view.update(&mut cx, |view, _| *view.manual_draft_mut() = grouped());
+                    view.update(&mut cx, |view, _| view.replace_manual_draft(grouped()));
                     finish(valid.clone(), &mut cx);
-                    assert_eq!(answer.try_recv(), Ok(unsupported));
+                    assert_eq!(
+                        answer.try_recv(),
+                        Ok(json!({"error":{"kind":"changed",
+                        "message":"The manual draft or destination changed during capture"}}))
+                    );
                     assert_eq!(fixture.borrow().operations, [prepare, "screenshot"]);
                     unchanged(&cx);
                     fixture.borrow_mut().operations.clear();
@@ -2010,6 +2348,7 @@ pub(super) mod tests {
                         other.update(cx, |view, _| {
                             (
                                 view.append_manual_step(
+                                    None,
                                     "Different step".into(),
                                     gentle_core::manual::Capture {
                                         png: valid.clone(),
@@ -2018,7 +2357,13 @@ pub(super) mod tests {
                                         marks: marks.clone(),
                                     },
                                 ),
-                                view.append_pending_capture("Pending".into(), None, "other", 1),
+                                view.append_pending_capture(
+                                    None,
+                                    "Pending".into(),
+                                    None,
+                                    "other",
+                                    1,
+                                ),
                             )
                         })
                     })
@@ -2137,10 +2482,12 @@ pub(super) mod tests {
                 });
                 let check = |id: &str, confirmed: bool, cx: &VisualTestContext| {
                     view.read_with(cx, |view, _| {
-                        let step = view
-                            .manual_draft()
-                            .steps()
-                            .iter()
+                        let draft = view.manual_draft();
+                        let [process] = draft.processes() else {
+                            panic!("expected one process")
+                        };
+                        let step = draft
+                            .steps_in_process(process.id)
                             .find(|step| step.id == id)
                             .unwrap();
                         assert_eq!(step.instruction, "Open the next page.");
@@ -2177,6 +2524,7 @@ pub(super) mod tests {
                             (
                                 view.update(cx, |view, _| {
                                     let id = view.append_pending_capture(
+                                        None,
                                         "No image".into(),
                                         None,
                                         "paired-grant",
@@ -2186,7 +2534,13 @@ pub(super) mod tests {
                                     id
                                 }),
                                 other.update(cx, |view, _| {
-                                    view.append_pending_capture("Foreign".into(), None, "other", 1)
+                                    view.append_pending_capture(
+                                        None,
+                                        "Foreign".into(),
+                                        None,
+                                        "other",
+                                        1,
+                                    )
                                 }),
                             )
                         })
@@ -2490,6 +2844,13 @@ pub(super) mod tests {
         assert_eq!(current_conversation, json!({"ok":id}));
         assert!(number(id) > first_number);
         assert_eq!(steps(&cx), 2);
+        view.read_with(&cx, |view, _| {
+            let draft = view.manual_draft();
+            let [process] = draft.processes() else {
+                panic!("expected one process")
+            };
+            assert_eq!(draft.steps_in_process(process.id).count(), 2);
+        });
         assert_eq!(
             request(&name, "next-grant", &mut cx).try_recv().unwrap(),
             denied
@@ -2548,7 +2909,7 @@ pub(super) mod tests {
                 w.open_browser_tab(window, cx);
                 let other = w.browser_view(w.focused_pane().unwrap()).unwrap();
                 other.update(cx, |browser, _| {
-                    browser.append_pending_capture("Different tab".into(), None, "grant", 1);
+                    browser.append_pending_capture(None, "Different tab".into(), None, "grant", 1);
                 });
                 w.open_browser_tab(window, cx);
                 let browser = w.browser_view(w.focused_pane().unwrap()).unwrap();
@@ -2624,7 +2985,7 @@ pub(super) mod tests {
             .unwrap(),
         );
         let id = browser.update(&mut cx, |browser, cx| {
-            let id = browser.append_pending_capture(STEP.into(), Some(evidence), "grant", 1);
+            let id = browser.append_pending_capture(None, STEP.into(), Some(evidence), "grant", 1);
             cx.notify();
             id
         });
@@ -2818,7 +3179,7 @@ pub(super) mod tests {
                 });
             };
             browser.update(cx, |view, _| {
-                view.append_pending_capture("Keep my work".into(), None, "grant", 1);
+                view.append_pending_capture(None, "Keep my work".into(), None, "grant", 1);
             });
 
             workspace.update_in(cx, |w, window, cx| w.on_close_pane(&ClosePane, window, cx));
@@ -2886,7 +3247,7 @@ pub(super) mod tests {
                 w.open_browser_tab(window, cx);
                 let browser = w.browser_view(w.focused_pane().unwrap()).unwrap();
                 browser.update(cx, |view, _| {
-                    view.append_pending_capture("Save my work".into(), None, "grant", 1);
+                    view.append_pending_capture(None, "Save my work".into(), None, "grant", 1);
                 });
                 w.close_tab(0, window, cx);
             });

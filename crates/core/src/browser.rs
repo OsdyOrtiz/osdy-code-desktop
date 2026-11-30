@@ -88,12 +88,26 @@ pub enum Op {
     Screenshot {
         tab: String,
     },
+    /// Create a process in the live paired workspace browser tab's draft.
+    BeginProcess {
+        tab: String,
+        title: String,
+        description: String,
+        #[serde(
+            default,
+            skip_serializing,
+            deserialize_with = "reject_begin_process_id"
+        )]
+        process_id: (),
+    },
     /// Append pre-action evidence on the live paired workspace browser tab.
     CaptureStep {
         tab: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
         instruction: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        process_id: Option<u64>,
     },
     /// Replace crop and highlights on an existing step of the live pair.
     AnnotateStep {
@@ -108,6 +122,8 @@ pub enum Op {
         tab: String,
         target: String,
         instruction: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        process_id: Option<u64>,
     },
     /// Wait for the user to click an element; the answer is its ref.
     Pick {
@@ -120,6 +136,12 @@ pub enum Op {
     Release {
         tab: String,
     },
+}
+
+fn reject_begin_process_id<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "begin_process does not accept process_id",
+    ))
 }
 
 fn yes() -> bool {
@@ -158,7 +180,10 @@ impl Action {
 impl Op {
     pub fn uses_manual_grant(&self) -> bool {
         match self {
-            Self::CaptureStep { .. } | Self::AnnotateStep { .. } | Self::RecordStep { .. } => true,
+            Self::BeginProcess { .. }
+            | Self::CaptureStep { .. }
+            | Self::AnnotateStep { .. }
+            | Self::RecordStep { .. } => true,
             Self::Act {
                 action,
                 step_id: Some(_),
@@ -182,6 +207,7 @@ impl Op {
             | Op::Act { tab, .. }
             | Op::Wait { tab, .. }
             | Op::Screenshot { tab }
+            | Op::BeginProcess { tab, .. }
             | Op::CaptureStep { tab, .. }
             | Op::AnnotateStep { tab, .. }
             | Op::RecordStep { tab, .. }
@@ -199,6 +225,7 @@ impl Op {
                 | Op::State { .. }
                 | Op::Snapshot { .. }
                 | Op::Screenshot { .. }
+                | Op::BeginProcess { .. }
                 | Op::CaptureStep { .. }
                 | Op::AnnotateStep { .. }
                 | Op::RecordStep { .. }
@@ -568,6 +595,20 @@ pub fn capture_instruction(instruction: &str) -> Result<&str, &'static str> {
     }
 }
 
+/// Shared argument validation for the CLI and direct IPC requests.
+pub fn validate_process_text(title: &str, description: &str) -> Result<(), &'static str> {
+    if title.trim().is_empty() {
+        return Err("begin_process needs a title");
+    }
+    if title.len() > 256 {
+        return Err("begin_process title exceeds 256 bytes");
+    }
+    if description.len() > 4096 {
+        return Err("begin_process description exceeds 4096 bytes");
+    }
+    Ok(())
+}
+
 pub const USAGE: &str = "\
 gentle-browser: drive a page in the Osdy Code Desktop browser
 
@@ -583,6 +624,8 @@ gentle-browser: drive a page in the Osdy Code Desktop browser
   gentle-browser eval <tab> <js>          screenshot <tab>      pick <tab>
   gentle-browser capture_step <tab> <instruction> [<target>]  (paired local chat; capture before acting)
   gentle-browser record_step <tab> <selector> <instruction>   (paired local chat only; optional strict shortcut; does not click)
+  JSON begin_process {tab, title, description} creates a process in the live pair (title 256 bytes; description 4096 bytes).
+  Pass its numeric process_id to JSON capture_step or record_step; required for a manual with multiple processes.
   Pass the capture's step_id on a JSON act (click, fill, press, select, check or uncheck) to pair it.
   capture_step also returns dimensions [width,height] and target_rect (or null).
   JSON annotate_step {tab, step_id, crop?, marks} replaces the crop and highlights on a captured step of the live pair.
@@ -630,6 +673,9 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
     if let Some(json) = flag("--json") {
         let op = serde_json::from_str(json).map_err(|e| format!("--json: {e}"))?;
         match &op {
+            Op::BeginProcess {
+                title, description, ..
+            } => validate_process_text(title, description)?,
             Op::RecordStep {
                 instruction,
                 target,
@@ -692,6 +738,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 tab: tab()?,
                 instruction: capture_instruction(word(2)?)?.to_owned(),
                 target: words.get(3).map(|target| (*target).to_owned()),
+                process_id: None,
             })
         }
         "record_step" => {
@@ -702,6 +749,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 tab: tab()?,
                 target,
                 instruction,
+                process_id: None,
             })
         }
         "pick" => Ok(Op::Pick { tab: tab()? }),
@@ -930,6 +978,54 @@ mod tests {
             Err("capture_step needs an instruction".into())
         );
         assert!(parse_args(&args("capture_step t instruction #next")).is_ok());
+    }
+
+    #[test]
+    fn manual_begin_process_and_capture_destination_parse() {
+        let input = |value: Value| parse_args(&["--json".into(), value.to_string()]);
+        let begin = |title: &str, description: &str| json!({"op":"begin_process","tab":"t","title":title,"description":description});
+        let valid = begin(&"é".repeat(128), &"é".repeat(2048));
+        let op = input(valid.clone()).unwrap();
+        assert!(op.uses_manual_grant());
+        assert_eq!(op.tab(), Some("t"));
+        assert!(!op.drives());
+        assert_eq!(serde_json::to_value(op).unwrap(), valid);
+        for (op, message) in [
+            (begin("  ", ""), "begin_process needs a title"),
+            (
+                begin(&"é".repeat(129), ""),
+                "begin_process title exceeds 256 bytes",
+            ),
+            (
+                begin("Setup", &"é".repeat(2049)),
+                "begin_process description exceeds 4096 bytes",
+            ),
+        ] {
+            assert_eq!(input(op), Err(message.into()));
+        }
+        for process_id in [json!(1), Value::Null] {
+            let mut invalid = begin("Setup", "");
+            invalid["process_id"] = process_id;
+            assert_eq!(
+                input(invalid),
+                Err("--json: begin_process does not accept process_id".into())
+            );
+        }
+        let mut missing = begin("Setup", "");
+        missing.as_object_mut().unwrap().remove("description");
+        assert_eq!(
+            input(missing),
+            Err("--json: missing field `description`".into())
+        );
+        for name in ["capture_step", "record_step"] {
+            let mut capture =
+                json!({"op":name,"tab":"t","target":"#next","instruction":"Open","process_id":42});
+            let op = input(capture.clone()).unwrap();
+            assert!(op.uses_manual_grant());
+            assert_eq!(serde_json::to_value(op).unwrap(), capture);
+            capture["process_id"] = json!("42");
+            assert!(input(capture).unwrap_err().contains("expected u64"));
+        }
     }
 
     #[test]

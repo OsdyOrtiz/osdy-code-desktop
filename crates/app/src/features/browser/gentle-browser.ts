@@ -60,11 +60,14 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 					"instead of opening a new card. Don't use gentle-open here: it opens a separate card."
 				: "") +
 			(canRecord
-				? " Call capture_step {instruction, target?} before each meaningful action to save the original viewport in this tab's manual draft. The optional target may scroll into view; an uncertain mark does not reject the step. Pass the returned ID as step_id to the next click, fill, press, select, check or uncheck. Unknown, consumed, or foreign IDs are rejected as not_found without acting. A successful action with step_id returns step: {id, paired}; paired: false means the step stays pending. Never replace its image with a post-action screenshot. capture_step returns the ID in ok, dimensions [width, height] (null without an image), and the normalized target_rect (null if unavailable). After capturing, use annotate_step {step_id, crop?, marks} to replace the crop and highlights when assembling the draft. Use target_rect as a guide. Crop and up to 16 marks use 0..1 coordinates on the original image, not the crop. Omit crop or pass empty marks to clear them. record_step {target, instruction} is an optional strict shortcut and needs a stable top-document selector, not an e12 ref."
+				? " Call begin_process {title, description} once for each new process; use its process_id on every step in that process. Call capture_step {instruction, target?, process_id?} before each meaningful action to save the original viewport in this tab's manual draft. The optional target may scroll into view; an uncertain mark does not reject the step. Pass the returned ID as step_id to the next click, fill, press, select, check or uncheck. Unknown, consumed, or foreign IDs are rejected as not_found without acting. A successful action with step_id returns step: {id, paired}; paired: false means the step stays pending. Never replace its image with a post-action screenshot. capture_step returns the ID in ok, dimensions [width, height] (null without an image), and the normalized target_rect (null if unavailable). After capturing, use annotate_step {step_id, crop?, marks} to replace the crop and highlights when assembling the draft. Use target_rect as a guide. Crop and up to 16 marks use 0..1 coordinates on the original image, not the crop. Omit crop or pass empty marks to clear them. record_step {target, instruction, process_id?} is an optional strict shortcut and needs a stable top-document selector, not an e12 ref."
 				: ""),
 		parameters: Type.Object({
-			op: StringEnum(canRecord ? [...OPS, "capture_step", "annotate_step", "record_step"] : OPS, { description: "What to do" }),
+			op: StringEnum(canRecord ? [...OPS, "begin_process", "capture_step", "annotate_step", "record_step"] : OPS, { description: "What to do" }),
 			...(canRecord ? {
+				title: Type.Optional(Type.String({ description: "begin_process: process title (up to 256 UTF-8 bytes)" })),
+				description: Type.Optional(Type.String({ description: "begin_process: process description (up to 4096 UTF-8 bytes)" })),
+				process_id: Type.Optional(Type.Integer({ minimum: 1, description: "Process ID from begin_process; required for capture_step and record_step when there are multiple processes" })),
 				instruction: Type.Optional(Type.String({ description: "capture_step or record_step: the instruction to show in the manual" })),
 				step_id: Type.Optional(Type.String({ description: "The step ID to annotate or pair with the next click, fill, press, select, check or uncheck" })),
 				crop: Type.Optional(Type.Object(rect, { description: "annotate_step: crop in original-image coordinates" })),
@@ -97,7 +100,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 					: p.op === "tabs"
 						? { ...p, op: p.op }
 						: (p.op === "capture_step" || p.op === "record_step") && "instruction" in p
-							? { op: p.op, tab, target: p.target, instruction: p.instruction }
+							? { op: p.op, tab, target: p.target, instruction: p.instruction, process_id: "process_id" in p ? p.process_id : undefined }
 							: { ...p, op: p.op, tab };
 			delete op.hidden;
 			const answer = await run(op, signal);
