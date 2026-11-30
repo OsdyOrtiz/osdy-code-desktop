@@ -1,5 +1,6 @@
 //! Entry screen for the manual draft owned by a browser tab.
 
+mod export;
 mod preview;
 mod store;
 
@@ -33,6 +34,8 @@ fn draft_data(cx: &App) -> Option<PathBuf> {
 }
 
 const SAVE_ERROR: &str = "Could not save manual draft.";
+const EXPORT_ERROR: &str = "Could not export manual.";
+const EXPORT_NOT_EMPTY: &str = "Manual export requires an empty folder.";
 pub(in crate::features) const UNSAVED_MESSAGE: &str = "The manual draft has unsaved changes.";
 
 fn save_draft(browser: &WeakEntity<BrowserView>, cx: &mut App) -> bool {
@@ -237,6 +240,34 @@ impl ManualEditor {
     fn save(&mut self, cx: &mut Context<Self>) {
         self.error = (!save_draft(&self.browser, cx)).then_some(SAVE_ERROR);
         cx.notify();
+    }
+
+    fn export_markdown(&self, cx: &mut Context<Self>) {
+        let directory = dirs::home_dir().unwrap_or_default();
+        let picked = cx.prompt_for_new_path(&directory, Some("manual"));
+        cx.spawn(async move |editor, cx| {
+            let selection = match picked.await {
+                Ok(Ok(Some(path))) => Ok(path),
+                Ok(Err(_)) => Err(EXPORT_ERROR),
+                _ => return, // Cancelled.
+            };
+            let _ = editor.update(cx, |editor, cx| {
+                editor.error = (|| {
+                    let dest = selection?;
+                    let browser = editor.browser.upgrade().ok_or(EXPORT_ERROR)?;
+                    export::write(&dest, browser.read(cx).manual_draft()).map_err(|err| {
+                        match err.kind() {
+                            std::io::ErrorKind::AlreadyExists
+                            | std::io::ErrorKind::DirectoryNotEmpty => EXPORT_NOT_EMPTY,
+                            _ => EXPORT_ERROR,
+                        }
+                    })
+                })()
+                .err();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn list_drafts(&mut self, data: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -487,9 +518,28 @@ impl Render for ManualEditor {
                             .px_4()
                             .py_3()
                             .gap_2()
-                            .child(div().flex_1().when_some(status, |d, (label, color)| {
-                                d.text_xs().text_color(color).child(label)
-                            }))
+                            .when(self.drafts.is_none(), |footer| {
+                                footer.child(
+                                    Button::new("manual-editor-export")
+                                        .debug_selector(|| "manual-editor-export".into())
+                                        .ghost()
+                                        .small()
+                                        .label(t("Export Markdown"))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.export_markdown(cx)),
+                                        ),
+                                )
+                            })
+                            .child(div().flex_1().min_w_0().when_some(
+                                status,
+                                |d, (label, color)| {
+                                    d.debug_selector(move || label.into())
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(color)
+                                        .child(label)
+                                },
+                            ))
                             .child(
                                 Button::new("manual-editor-open")
                                     .debug_selector(|| "manual-editor-open".into())

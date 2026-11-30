@@ -176,7 +176,7 @@ fn capture_filename(png: &[u8]) -> String {
     format!("capture-{hash}.png")
 }
 
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::File::create_new(path)?;
     file.write_all(bytes)?;
     file.sync_all()
