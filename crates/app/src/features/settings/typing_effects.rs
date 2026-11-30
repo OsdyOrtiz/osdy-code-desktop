@@ -1,6 +1,7 @@
 //! The Appearance card for the composer's independent keystroke effects.
 
 use gentle_core::typing_effects::{TypingEffect, TypingEffects};
+use gentle_core::typing_kisses::TypingKisses;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
@@ -19,6 +20,41 @@ impl SettingsView {
             .child(div().text_xs().text_color(ui::muted()).child(t(
                 "Select any combination. Effects pause when Reduce Motion is on.",
             )))
+            .child({
+                // The keystroke particles (paws and notes) are the main typing
+                // animation, so the choice lives here with the other typing
+                // effects, not down in the Theme section.
+                let choice = kisses::typing(cx);
+                let labels = TypingKisses::ALL.map(|choice| t(choice.label()));
+                h_flex()
+                    .pb_2()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(rems(120. / 16.))
+                            .text_sm()
+                            .text_color(ui::muted())
+                            .child(t("Typing paws & notes")),
+                    )
+                    .child(ui::segmented(
+                        "typing-paws-notes",
+                        &labels,
+                        TypingKisses::ALL.iter().position(|c| *c == choice),
+                        cx.listener(|_, index: &usize, _, cx| {
+                            kisses::set_typing(TypingKisses::ALL[*index], cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(ui::faint())
+                            .child(t(choice.summary())),
+                    )
+            })
             .child(
                 h_flex()
                     .items_stretch()
