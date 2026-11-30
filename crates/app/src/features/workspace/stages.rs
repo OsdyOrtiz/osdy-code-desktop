@@ -451,27 +451,16 @@ impl Workspace {
             )
         };
         match op {
-            op @ (Op::RecordStep { .. } | Op::CaptureStep { .. }) => {
+            op @ (Op::RecordStep { .. } | Op::CaptureStep { .. } | Op::AnnotateStep { .. }) => {
                 use crate::features::browser::manual;
                 use gentle_core::browser::{Target, capture_instruction, manual_target};
+                use gentle_core::manual::Mark;
 
-                let (tab, target, instruction, strict) = match op {
-                    Op::RecordStep {
-                        tab,
-                        target,
-                        instruction,
-                    } => (tab, Some(target), instruction, true),
-                    Op::CaptureStep {
-                        tab,
-                        target,
-                        instruction,
-                    } => (tab, target, instruction, false),
+                let (name, tab) = match &op {
+                    Op::RecordStep { tab, .. } => ("record_step", tab),
+                    Op::CaptureStep { tab, .. } => ("capture_step", tab),
+                    Op::AnnotateStep { tab, .. } => ("annotate_step", tab),
                     _ => unreachable!(),
-                };
-                let name = if strict {
-                    "record_step"
-                } else {
-                    "capture_step"
                 };
                 let denied = move || {
                     error(
@@ -481,7 +470,7 @@ impl Workspace {
                 };
                 let Some((grant, pane, view, location, conversation)) =
                     manual_grant.and_then(|grant| {
-                        let (pane, view) = self.named_browser_view(&tab)?;
+                        let (pane, view) = self.named_browser_view(tab)?;
                         let location = self.pane_location(pane)?;
                         let conversation = view.read(cx).manual_conversation(pane, &grant, cx)?;
                         Some((grant, pane, view, location, conversation))
@@ -489,6 +478,40 @@ impl Workspace {
                 else {
                     let _ = reply.send(denied());
                     return;
+                };
+                let (target, instruction, strict) = match op {
+                    Op::AnnotateStep {
+                        step_id,
+                        crop,
+                        marks,
+                        ..
+                    } => {
+                        let answer = view.update(cx, |view, cx| {
+                            match view.manual_draft_mut().annotate_step(&step_id, crop, marks) {
+                                Ok(true) => {
+                                    cx.notify();
+                                    ok(json!(step_id))
+                                }
+                                Ok(false) => {
+                                    error("not_found", "no captured manual step matches step_id")
+                                }
+                                Err(message) => error("bad_op", message),
+                            }
+                        });
+                        let _ = reply.send(answer);
+                        return;
+                    }
+                    Op::RecordStep {
+                        target,
+                        instruction,
+                        ..
+                    } => (Some(target), instruction, true),
+                    Op::CaptureStep {
+                        target,
+                        instruction,
+                        ..
+                    } => (target, instruction, false),
+                    _ => unreachable!(),
                 };
                 let target = match if strict {
                     manual_target(&instruction, target.as_deref().unwrap_or_default()).map(Some)
@@ -554,27 +577,35 @@ impl Workspace {
                             .update_in(cx, |w, window, cx| match inspect(w, window, cx) {
                                 Ok(now) if !strict || now == placement => {
                                     let instruction = instruction.trim().to_owned();
-                                    let id = view.update(cx, |view, cx| {
-                                        let id = if strict {
-                                            view.append_manual_step(
+                                    view.update(cx, |view, cx| {
+                                        let answer = if strict {
+                                            let id = view.append_manual_step(
                                                 instruction,
                                                 capture.expect("strict capture"),
-                                            )
+                                            );
+                                            ok(json!(id))
                                         } else {
                                             let evidence = (now == placement)
                                                 .then(|| capture.zip(context))
                                                 .flatten();
-                                            view.append_pending_capture(
+                                            let dimensions = evidence.as_ref().map(|(capture, _)| capture.dimensions);
+                                            let target_rect = evidence.as_ref().and_then(|(capture, _)| {
+                                                match capture.marks.first() {
+                                                    Some(Mark::Rect(rect)) => Some(*rect),
+                                                    _ => None,
+                                                }
+                                            });
+                                            let id = view.append_pending_capture(
                                                 instruction,
                                                 evidence,
                                                 &grant,
                                                 conversation,
-                                            )
+                                            );
+                                            json!({"ok":id, "dimensions":dimensions, "target_rect":target_rect})
                                         };
                                         cx.notify();
-                                        id
-                                    });
-                                    ok(json!(id))
+                                        answer
+                                    })
                                 }
                                 Ok(_) => manual::changed(),
                                 Err(answer) => answer,
@@ -1729,13 +1760,25 @@ pub(super) mod tests {
     }
 
     #[cfg(unix)]
+    #[gpui::test]
+    fn annotate_step_replaces_annotations_only_on_its_paired_draft(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("annotate"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn manual_step_ids_do_not_alias_across_tabs(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("cross-tab"));
+    }
+
+    #[cfg(unix)]
     fn test_manual_dispatch(cx: &mut TestAppContext, capture_rule: Option<&str>) {
         use std::{cell::RefCell, io::Cursor, rc::Rc};
 
         use crate::features::{
             browser::manual::Fixture, session::TestBackend, workspace::NewBrowserTab,
         };
-        use gentle_core::manual::{Pairing, Rectangle};
+        use gentle_core::manual::{Mark, Pairing, Rectangle};
         use gpui_kit::VisualTestContext;
         use serde_json::json;
 
@@ -1863,6 +1906,67 @@ pub(super) mod tests {
                     "op":"capture_step", "tab":tab, "target":"#next", "instruction":" Open the next page. "
                 })
             };
+            if rule == "cross-tab" {
+                let answer = request(&name, "paired-grant", &mut cx);
+                finish(valid.clone(), &mut cx);
+                let answer = answer.try_recv().unwrap();
+                let local = answer["ok"].as_str().expect("record_step ID");
+                let (marks, before) = view.update(&mut cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    draft.mark_saved("fixture".into());
+                    let capture = draft.steps()[0].capture.as_ref().unwrap();
+                    (capture.marks.clone(), draft.last_step_number())
+                });
+                let (foreign_record, foreign_capture) = cx.update(|_, cx| {
+                    workspace.update(cx, |w, cx| {
+                        let (_, other) = w.named_browser_view(&other).unwrap();
+                        other.update(cx, |view, _| {
+                            (
+                                view.append_manual_step(
+                                    "Different step".into(),
+                                    gentle_core::manual::Capture {
+                                        png: valid.clone(),
+                                        dimensions: [401, 200],
+                                        crop: None,
+                                        marks: marks.clone(),
+                                    },
+                                ),
+                                view.append_pending_capture("Pending".into(), None, "other", 1),
+                            )
+                        })
+                    })
+                });
+                let answer = dispatch(
+                    json!({"op":"annotate_step","tab":name,"step_id":foreign_record,
+                        "crop":{"x":0.25,"y":0.25,"w":0.5,"h":0.5}, "marks":[]}),
+                    Some("paired-grant"),
+                    &mut cx,
+                )
+                .try_recv()
+                .unwrap();
+                backend.stop(&session, &mut cx);
+                assert_eq!(
+                    answer,
+                    json!({"error":{"kind":"not_found","message":"no captured manual step matches step_id"}})
+                );
+                view.read_with(&cx, |view, _| {
+                    let draft = view.manual_draft();
+                    let [step] = draft.steps() else {
+                        panic!("expected one step")
+                    };
+                    assert_eq!(step.id, local);
+                    let unchanged = step.capture.as_ref().unwrap();
+                    assert_eq!(unchanged.png, valid);
+                    assert_eq!(unchanged.crop, None);
+                    assert_eq!(unchanged.marks, marks);
+                    assert!(!draft.is_dirty());
+                    assert_eq!(draft.last_step_number(), before);
+                });
+                assert_ne!(local, foreign_record);
+                assert_ne!(local, foreign_capture);
+                assert_ne!(foreign_record, foreign_capture);
+                return;
+            }
             if rule == "grant" {
                 let denied = json!({"error":{"kind":"not_paired","message":"capture_step requires the live paired browser tab"}});
                 for (tab, grant) in [
@@ -1905,7 +2009,24 @@ pub(super) mod tests {
                     assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
                     finish(valid.clone(), cx);
                     let answer = answer.try_recv().unwrap();
-                    answer["ok"].as_str().expect("a step ID").to_owned()
+                    let id = answer["ok"].as_str().expect("a step ID");
+                    let dimensions = if rule == "drift" {
+                        json!(null)
+                    } else {
+                        json!([401, 200])
+                    };
+                    let target = if matches!(rule, "drift" | "unmarked") {
+                        json!(null)
+                    } else {
+                        json!({"x":0.1,"y":0.1,"w":0.2,"h":0.2})
+                    };
+                    if rule != "annotate" {
+                        assert_eq!(
+                            answer,
+                            json!({"ok":id,"dimensions":dimensions,"target_rect":target})
+                        );
+                    }
+                    id.to_owned()
                 };
                 let foreign = if rule == "ids" {
                     set_grant("old-grant", &mut cx);
@@ -1921,12 +2042,12 @@ pub(super) mod tests {
                     &fixture.borrow().operations[if foreign.is_some() { 3 } else { 0 }..],
                     ["capturePrepare", "screenshot", "captureRecheck"]
                 );
-                let rectangle = Rectangle {
+                let rectangle = Mark::Rect(Rectangle {
                     x: 0.1,
                     y: 0.1,
                     width: 0.2,
                     height: 0.2,
-                };
+                });
                 let check = |id: &str, confirmed: bool, cx: &VisualTestContext| {
                     view.read_with(cx, |view, _| {
                         let step = view
@@ -1962,6 +2083,127 @@ pub(super) mod tests {
                     });
                 };
                 check(&id, false, &cx);
+                if rule == "annotate" {
+                    let (no_image, foreign) = cx.update(|_, cx| {
+                        workspace.update(cx, |w, cx| {
+                            let (_, other) = w.named_browser_view(&other).unwrap();
+                            (
+                                view.update(cx, |view, _| {
+                                    let id = view.append_pending_capture(
+                                        "No image".into(),
+                                        None,
+                                        "paired-grant",
+                                        1,
+                                    );
+                                    view.manual_draft_mut().mark_saved("fixture".into());
+                                    id
+                                }),
+                                other.update(cx, |view, _| {
+                                    view.append_pending_capture("Foreign".into(), None, "other", 1)
+                                }),
+                            )
+                        })
+                    });
+                    let crop = json!({"x":0.125,"y":0.25,"w":0.75,"h":0.5});
+                    let marks = json!([
+                        {"kind":"rect","x":0.25,"y":0.25,"w":0.5,"h":0.25},
+                        {"kind":"arrow","from":[0.0,0.0],"to":[1.0,1.0]}
+                    ]);
+                    let annotate = |tab: &str, step_id: &str| {
+                        json!({"op":"annotate_step","tab":tab,
+                        "step_id":step_id,"crop":crop,"marks":marks})
+                    };
+                    let snapshot = |cx: &VisualTestContext| {
+                        view.read_with(cx, |v, _| {
+                            let draft = v.manual_draft();
+                            (
+                                draft
+                                    .encode_document(|_| format!("capture-{}.png", "0".repeat(64))),
+                                draft.is_dirty(),
+                                draft.last_step_number(),
+                            )
+                        })
+                    };
+                    let before = snapshot(&cx);
+                    assert!(!before.1);
+                    let rejected = |kind, message| json!({"error":{"kind":kind,"message":message}});
+                    let denied = rejected(
+                        "not_paired",
+                        "annotate_step requires the live paired browser tab",
+                    );
+                    let missing = rejected("not_found", "no captured manual step matches step_id");
+                    let mut malformed = annotate(&name, &id);
+                    malformed["crop"]["w"] = json!(1);
+                    let operations = fixture.borrow().operations.clone();
+                    for (op, grant, expected) in [
+                        (annotate(&name, &id), None, denied.clone()),
+                        (annotate(&name, &id), Some("old-grant"), denied.clone()),
+                        (annotate(&other, &id), Some("paired-grant"), denied),
+                        (
+                            annotate(&name, &foreign),
+                            Some("paired-grant"),
+                            missing.clone(),
+                        ),
+                        (
+                            annotate(&name, "unknown"),
+                            Some("paired-grant"),
+                            missing.clone(),
+                        ),
+                        (annotate(&name, &no_image), Some("paired-grant"), missing),
+                        (
+                            malformed,
+                            Some("paired-grant"),
+                            rejected("bad_op", "annotate_step needs an in-bounds, non-empty crop"),
+                        ),
+                    ] {
+                        assert_eq!(dispatch(op, grant, &mut cx).try_recv().unwrap(), expected);
+                        assert_eq!(snapshot(&cx), before);
+                        check(&id, false, &cx);
+                    }
+                    for (x, y, w, h) in [(1.0, 0.0, 1e-16, 1.0), (0.0, 1.0, 1.0, 1e-16)] {
+                        let mut bad_crop = annotate(&name, &id);
+                        bad_crop["crop"] = json!({"x":x,"y":y,"w":w,"h":h});
+                        let mut bad_mark = annotate(&name, &id);
+                        bad_mark["marks"] = json!([{"kind":"rect","x":x,"y":y,"w":w,"h":h}]);
+                        for (op, message) in [
+                            (bad_crop, "annotate_step needs an in-bounds, non-empty crop"),
+                            (bad_mark, "annotate_step needs in-bounds, non-empty marks"),
+                        ] {
+                            assert_eq!(
+                                dispatch(op, Some("paired-grant"), &mut cx)
+                                    .try_recv()
+                                    .unwrap(),
+                                rejected("bad_op", message)
+                            );
+                            assert_eq!(snapshot(&cx), before);
+                            check(&id, false, &cx);
+                        }
+                    }
+                    assert_eq!(
+                        dispatch(annotate(&name, &id), Some("paired-grant"), &mut cx)
+                            .try_recv()
+                            .unwrap(),
+                        json!({"ok":id})
+                    );
+                    let (document, dirty, count) = snapshot(&cx);
+                    assert!(dirty);
+                    assert_eq!(count, before.2);
+                    let mut expected: serde_json::Value =
+                        serde_json::from_slice(&before.0.unwrap()).unwrap();
+                    expected["steps"][0]["capture"]["crop"] = crop;
+                    expected["steps"][0]["capture"]["marks"] = marks;
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&document.unwrap()).unwrap(),
+                        expected
+                    );
+                    view.read_with(&cx, |v, _| {
+                        assert_eq!(
+                            v.manual_draft().steps()[0].capture.as_ref().unwrap().png,
+                            valid
+                        );
+                    });
+                    assert_eq!(fixture.borrow().operations, operations);
+                }
                 if rule == "conversation" {
                     let answer = dispatch(capture(&name), Some("paired-grant"), &mut cx);
                     assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
@@ -2063,7 +2305,11 @@ pub(super) mod tests {
         assert_eq!(steps(&cx), 0);
         assert_eq!(fixture.borrow().operations, ["manualPrepare", "screenshot"]);
         finish(valid.clone(), &mut cx);
-        assert_eq!(answer.try_recv().unwrap(), json!({"ok":"step-1"}));
+        let answer = answer.try_recv().unwrap();
+        let id = answer["ok"].as_str().expect("record_step ID");
+        let number = |id: &str| id.strip_prefix("step-g").unwrap().parse::<u64>().unwrap();
+        let first_number = number(id);
+        assert_eq!(answer, json!({"ok":id}));
         assert_eq!(
             fixture.borrow().operations,
             ["manualPrepare", "screenshot", "manualRecheck"]
@@ -2072,7 +2318,7 @@ pub(super) mod tests {
             let [step] = view.manual_draft().steps() else {
                 panic!("expected one complete step")
             };
-            assert_eq!(step.id, "step-1");
+            assert_eq!(step.id, id);
             assert_eq!(step.instruction, "Open the next page.");
             assert_eq!(step.pairing, Pairing::Confirmed);
             let capture = step.capture.as_ref().unwrap();
@@ -2080,12 +2326,12 @@ pub(super) mod tests {
             assert_eq!(capture.dimensions, [401, 200]);
             assert_eq!(
                 capture.marks,
-                [Rectangle {
+                [Mark::Rect(Rectangle {
                     x: 0.1,
                     y: 0.1,
                     width: 0.2,
                     height: 0.2,
-                }]
+                })]
             );
         });
 
@@ -2153,7 +2399,9 @@ pub(super) mod tests {
         backend.stop(&session, &mut cx);
         assert_eq!(stale_conversation, denied);
         assert_eq!(steps_after_switch, 1);
-        assert_eq!(current_conversation, json!({"ok":"step-2"}));
+        let id = current_conversation["ok"].as_str().expect("record_step ID");
+        assert_eq!(current_conversation, json!({"ok":id}));
+        assert!(number(id) > first_number);
         assert_eq!(steps(&cx), 2);
         assert_eq!(
             request(&name, "next-grant", &mut cx).try_recv().unwrap(),
@@ -2279,6 +2527,7 @@ pub(super) mod tests {
             Capture {
                 png: vec![], // The read-only list never decodes the image.
                 dimensions: [400, 200],
+                crop: None,
                 marks: vec![],
             },
             serde_json::from_value(json!({

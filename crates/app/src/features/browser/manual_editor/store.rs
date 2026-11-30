@@ -197,7 +197,7 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use gentle_core::manual::{Capture, Pairing, Rectangle};
+    use gentle_core::manual::{Capture, Mark, Pairing, Rectangle};
     use std::path::PathBuf;
 
     pub(in crate::features) struct TestDraftData(pub PathBuf);
@@ -238,11 +238,13 @@ pub(super) mod tests {
         let mut draft = Draft::default();
         draft.edit_manual_text("Setup".into(), "Start here".into());
         let step = draft.append_step(
+            "g1",
             "Click Next".into(),
             Capture {
                 png: png.to_vec(),
                 dimensions: [1, 1],
-                marks: vec![mark],
+                crop: None,
+                marks: vec![Mark::Rect(mark)],
             },
         );
         draft.append_pending_step("g47", "Needs review".into(), None);
@@ -281,6 +283,54 @@ pub(super) mod tests {
         );
         assert_eq!(json["steps"][1]["pairing"], "pending");
         assert!(json["steps"][1]["capture"].is_null());
+        let mut annotated = json.clone();
+        let crop = serde_json::json!({"x":0.1,"y":0.2,"w":0.8,"h":0.7});
+        let marks = serde_json::json!([
+            {"kind":"rect","x":0.1,"y":0.2,"w":0.3,"h":0.4},
+            {"kind":"arrow","from":[0.0,0.0],"to":[1.0,1.0]}
+        ]);
+        annotated["steps"][0]["capture"]["crop"] = crop;
+        annotated["steps"][0]["capture"]["marks"] = marks;
+        let path = folder.join(MANIFEST);
+        for (field, invalid) in [
+            ("crop", serde_json::json!({"x":0,"y":0,"w":1,"h":1.1})),
+            ("crop", serde_json::json!({"x":1,"y":0,"w":1e-16,"h":1})),
+            ("crop", serde_json::json!({"x":0,"y":1,"w":1,"h":1e-16})),
+            (
+                "marks",
+                serde_json::json!([{"kind":"rect","x":1,"y":0,"w":1e-16,"h":1}]),
+            ),
+            (
+                "marks",
+                serde_json::json!([{"kind":"rect","x":0,"y":1,"w":1,"h":1e-16}]),
+            ),
+            (
+                "marks",
+                serde_json::json!([{"kind":"rect","x":0.9,"y":0,"w":0.2,"h":1}]),
+            ),
+            (
+                "marks",
+                serde_json::json!([{"kind":"arrow","from":[0,0],"to":[1,1.1]}]),
+            ),
+            (
+                "marks",
+                serde_json::json!([{"kind":"ellipse","x":0,"y":0,"w":1,"h":1}]),
+            ),
+        ] {
+            let mut invalid_doc = annotated.clone();
+            invalid_doc["steps"][0]["capture"][field] = invalid;
+            fs::write(&path, serde_json::to_vec(&invalid_doc).unwrap()).unwrap();
+            assert_eq!(
+                load(&dir.0, &saved_id).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        fs::write(&path, serde_json::to_vec(&annotated).unwrap()).unwrap();
+        let mut reopened = load(&dir.0, &saved_id).unwrap();
+        save(&dir.0, &mut reopened).unwrap();
+        assert_eq!(manifest(), annotated);
+        assert_eq!(fs::read(folder.join(image)).unwrap(), png);
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         let mut draft = load(&dir.0, &saved_id).unwrap();
         assert!(!draft.is_dirty());
         assert_eq!(draft.saved_id(), Some(saved_id.as_str()));
@@ -297,7 +347,7 @@ pub(super) mod tests {
         let capture = first.capture.as_ref().unwrap();
         assert_eq!(capture.png, png);
         assert_eq!(capture.dimensions, [1, 1]);
-        assert_eq!(capture.marks, [mark]);
+        assert_eq!(capture.marks, [Mark::Rect(mark)]);
         assert_eq!(pending.id, "step-g47");
         assert_eq!(pending.instruction, "Needs review");
         assert_eq!(pending.pairing, Pairing::Pending);
@@ -305,9 +355,13 @@ pub(super) mod tests {
         let capture = Capture {
             png: png.to_vec(),
             dimensions: [1, 1],
+            crop: None,
             marks: vec![],
         };
-        assert_eq!(draft.append_step("Continue".into(), capture), "step-48");
+        assert_eq!(
+            draft.append_step("g48", "Continue".into(), capture),
+            "step-g48"
+        );
         draft.edit_manual_text("Updated".into(), "Start here".into());
         assert!(draft.is_dirty());
         assert_eq!(manifest(), json);
@@ -371,7 +425,7 @@ pub(super) mod tests {
         let name = "capture-".to_string() + &"0".repeat(64) + ".png";
         let step = |file: &str, dims, marks| {
             serde_json::json!({
-                "id":"step-1", "instruction":"Next", "notes":"", "pairing":"confirmed",
+                "id":"step-g1", "instruction":"Next", "notes":"", "pairing":"confirmed",
                 "capture":{"file":file, "dimensions":dims, "marks":marks}
             })
         };
@@ -435,7 +489,7 @@ pub(super) mod tests {
                 &correct_name,
                 [1, 1],
                 serde_json::json!([
-                    {"x":0.8,"y":0.1,"width":0.3,"height":0.5}
+                    {"kind":"rect","x":0.8,"y":0.1,"w":0.3,"h":0.5}
                 ]),
             )),
         );

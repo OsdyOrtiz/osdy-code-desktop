@@ -11,6 +11,10 @@ import { promises as fs } from "node:fs";
 // The app's executable, filled in when the app writes this file.
 const APP = __GENTLE_APP__;
 
+const coordinate = Type.Number({ minimum: 0, maximum: 1 });
+const rect = { x: coordinate, y: coordinate, w: coordinate, h: coordinate };
+const point = Type.Tuple([coordinate, coordinate]);
+
 const ACTIONS = ["click", "fill", "type", "press", "select", "check", "uncheck", "hover", "focus", "scroll"];
 const OPS = [
 	"open", "tabs", "goto", "back", "forward", "reload", "state", "eval", "snapshot",
@@ -55,13 +59,18 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 					"instead of opening a new card. Don't use gentle-open here: it opens a separate card."
 				: "") +
 			(canRecord
-				? " Call capture_step {instruction, target?} before each meaningful action to save the original viewport in this tab's manual draft. The optional target may scroll into view; an uncertain mark does not reject the step. Pass the returned ID as step_id to the next click, fill, press, select, check or uncheck. Unknown, consumed, or foreign IDs are rejected as not_found without acting. A successful action with step_id returns step: {id, paired}; paired: false means the step stays pending. Never replace its image with a post-action screenshot. record_step {target, instruction} is an optional strict shortcut and needs a stable top-document selector, not an e12 ref."
+				? " Call capture_step {instruction, target?} before each meaningful action to save the original viewport in this tab's manual draft. The optional target may scroll into view; an uncertain mark does not reject the step. Pass the returned ID as step_id to the next click, fill, press, select, check or uncheck. Unknown, consumed, or foreign IDs are rejected as not_found without acting. A successful action with step_id returns step: {id, paired}; paired: false means the step stays pending. Never replace its image with a post-action screenshot. capture_step returns the ID in ok, dimensions [width, height] (null without an image), and the normalized target_rect (null if unavailable). After capturing, use annotate_step {step_id, crop?, marks} to replace the crop and highlights when assembling the draft. Use target_rect as a guide. Crop and up to 16 marks use 0..1 coordinates on the original image, not the crop. Omit crop or pass empty marks to clear them. record_step {target, instruction} is an optional strict shortcut and needs a stable top-document selector, not an e12 ref."
 				: ""),
 		parameters: Type.Object({
-			op: StringEnum(canRecord ? [...OPS, "capture_step", "record_step"] : OPS, { description: "What to do" }),
+			op: StringEnum(canRecord ? [...OPS, "capture_step", "annotate_step", "record_step"] : OPS, { description: "What to do" }),
 			...(canRecord ? {
 				instruction: Type.Optional(Type.String({ description: "capture_step or record_step: the instruction to show in the manual" })),
-				step_id: Type.Optional(Type.String({ description: "The capture_step ID to pair with this click, fill, press, select, check or uncheck" })),
+				step_id: Type.Optional(Type.String({ description: "The step ID to annotate or pair with the next click, fill, press, select, check or uncheck" })),
+				crop: Type.Optional(Type.Object(rect, { description: "annotate_step: crop in original-image coordinates" })),
+				marks: Type.Optional(Type.Array(Type.Union([
+					Type.Object({ kind: Type.Literal("rect"), ...rect }),
+					Type.Object({ kind: Type.Literal("arrow"), from: point, to: point }),
+				]), { maxItems: 16, description: "annotate_step: replacement highlights (required; can be empty)" })),
 			} : {}),
 			tab: Type.Optional(Type.String({ description: "The page identifier from tabs: a card name or number, or tab-<pane id>" })),
 			url: Type.Optional(Type.String()),
@@ -104,7 +113,9 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 					details: undefined,
 				};
 			}
-			const text = typeof ok === "string" ? ok : JSON.stringify(ok, null, 1);
+			const text = p.op === "capture_step"
+				? JSON.stringify(answer, null, 1)
+				: typeof ok === "string" ? ok : JSON.stringify(ok, null, 1);
 			return { content: [{ type: "text", text }], details: undefined };
 		},
 	});

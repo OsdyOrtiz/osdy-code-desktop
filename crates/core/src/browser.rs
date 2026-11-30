@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::manual::{Mark, Rectangle, validate_annotation};
+
 /// What one `gentle-browser` call asks the app's browser to do. `tab` names
 /// a card by name or number, or a workspace browser tab by `tab-<pane id>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,6 +95,14 @@ pub enum Op {
         target: Option<String>,
         instruction: String,
     },
+    /// Replace crop and highlights on an existing step of the live pair.
+    AnnotateStep {
+        tab: String,
+        step_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        crop: Option<Rectangle>,
+        marks: Vec<Mark>,
+    },
     /// Strict record-only shortcut on the live paired workspace browser tab.
     RecordStep {
         tab: String,
@@ -148,7 +158,7 @@ impl Action {
 impl Op {
     pub fn uses_manual_grant(&self) -> bool {
         match self {
-            Self::CaptureStep { .. } | Self::RecordStep { .. } => true,
+            Self::CaptureStep { .. } | Self::AnnotateStep { .. } | Self::RecordStep { .. } => true,
             Self::Act {
                 action,
                 step_id: Some(_),
@@ -173,6 +183,7 @@ impl Op {
             | Op::Wait { tab, .. }
             | Op::Screenshot { tab }
             | Op::CaptureStep { tab, .. }
+            | Op::AnnotateStep { tab, .. }
             | Op::RecordStep { tab, .. }
             | Op::Pick { tab }
             | Op::Close { tab }
@@ -189,6 +200,7 @@ impl Op {
                 | Op::Snapshot { .. }
                 | Op::Screenshot { .. }
                 | Op::CaptureStep { .. }
+                | Op::AnnotateStep { .. }
                 | Op::RecordStep { .. }
                 | Op::Release { .. }
         )
@@ -572,6 +584,10 @@ gentle-browser: drive a page in the Osdy Code Desktop browser
   gentle-browser capture_step <tab> <instruction> [<target>]  (paired local chat; capture before acting)
   gentle-browser record_step <tab> <selector> <instruction>   (paired local chat only; optional strict shortcut; does not click)
   Pass the capture's step_id on a JSON act (click, fill, press, select, check or uncheck) to pair it.
+  capture_step also returns dimensions [width,height] and target_rect (or null).
+  JSON annotate_step {tab, step_id, crop?, marks} replaces the crop and highlights on a captured step of the live pair.
+  Crop: {x,y,w,h}. Up to 16 marks: {kind:\"rect\",x,y,w,h} or {kind:\"arrow\",from:[x,y],to:[x,y]}.
+  Coordinates are normalized to the original PNG (0..1); omit crop or use empty marks to clear them.
   gentle-browser --json '<op>'            any op as JSON
 
 Pages: use the identifier reported by tabs: a card name or number, or tab-<pane id>.
@@ -624,6 +640,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             Op::CaptureStep { instruction, .. } => {
                 capture_instruction(instruction)?;
             }
+            Op::AnnotateStep { crop, marks, .. } => validate_annotation(*crop, marks)?,
             _ => {}
         }
         return Ok(op);
@@ -913,6 +930,55 @@ mod tests {
             Err("capture_step needs an instruction".into())
         );
         assert!(parse_args(&args("capture_step t instruction #next")).is_ok());
+    }
+
+    #[test]
+    fn annotate_step_parses_and_validates_geometry() {
+        let input = |value: Value| parse_args(&["--json".into(), value.to_string()]);
+        let rect = json!({"x":0.25,"y":0.5,"w":0.75,"h":0.5});
+        let arrow = json!({"kind":"arrow","from":[0.0,0.0],"to":[1.0,1.0]});
+        let mut mark = rect.clone();
+        mark["kind"] = json!("rect");
+        let valid = json!({"op":"annotate_step","tab":"t","step_id":"step-g1",
+            "crop":rect,"marks":[mark,arrow]});
+        let op = input(valid.clone()).unwrap();
+        assert!(op.uses_manual_grant());
+        assert!(!op.drives());
+        assert_eq!(op.tab(), Some("t"));
+        assert_eq!(serde_json::to_value(op).unwrap(), valid);
+        assert!(
+            input(json!({"op":"annotate_step","tab":"t","step_id":"step-g1","marks":[]})).is_ok()
+        );
+        for (field, value) in [
+            ("crop", json!({"x":0,"y":0,"w":0,"h":1})),
+            ("crop", json!({"x":1,"y":0,"w":1e-16,"h":1})),
+            (
+                "marks",
+                json!([{"kind":"rect","x":0,"y":1,"w":1,"h":1e-16}]),
+            ),
+            ("crop", json!({"x":0.9,"y":0,"w":0.2,"h":1})),
+            ("crop", json!({"x":0,"y":-0.1,"w":1,"h":1})),
+            ("crop", json!({"x":"NaN","y":0,"w":1,"h":1})),
+            ("marks", json!([{"kind":"rect","x":0,"y":0,"w":1,"h":0}])),
+            (
+                "marks",
+                json!([{"kind":"rect","x":0,"y":0.9,"w":1,"h":0.2}]),
+            ),
+            ("marks", json!([{"kind":"arrow","from":[0,0],"to":[0,0]}])),
+            ("marks", json!([{"kind":"arrow","from":[0,0],"to":[1,1.1]}])),
+            ("marks", json!([{"kind":"arrow","from":[0],"to":[1,1]}])),
+            ("marks", json!([{"kind":"ellipse","x":0,"y":0,"w":1,"h":1}])),
+            ("marks", json!(vec![arrow; 17])),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            assert!(input(invalid.clone()).is_err(), "{invalid}");
+        }
+        for field in ["tab", "step_id", "marks"] {
+            let mut invalid = valid.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(input(invalid).is_err());
+        }
     }
 
     #[test]

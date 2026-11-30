@@ -50,9 +50,8 @@ impl Draft {
         self.last_step_number
     }
 
-    pub fn append_step(&mut self, instruction: String, capture: Capture) -> String {
-        let id = format!("step-{}", self.last_step_number + 1);
-        self.append(id, instruction, Some(capture), Pairing::Confirmed)
+    pub fn append_step(&mut self, key: &str, instruction: String, capture: Capture) -> String {
+        self.append(key, instruction, Some(capture), Pairing::Confirmed)
     }
 
     pub fn append_pending_step(
@@ -61,22 +60,21 @@ impl Draft {
         instruction: String,
         capture: Option<Capture>,
     ) -> String {
-        self.append(
-            format!("step-{key}"),
-            instruction,
-            capture,
-            Pairing::Pending,
-        )
+        self.append(key, instruction, capture, Pairing::Pending)
     }
 
     fn append(
         &mut self,
-        id: String,
+        key: &str,
         instruction: String,
         capture: Option<Capture>,
         pairing: Pairing,
     ) -> String {
-        self.last_step_number += 1;
+        let number = key.strip_prefix('g').and_then(|digits| digits.parse().ok());
+        self.last_step_number = self
+            .last_step_number
+            .max(number.expect("allocated manual step key"));
+        let id = format!("step-{key}");
         self.dirty = true;
         self.steps.push(Step {
             id: id.clone(),
@@ -97,6 +95,28 @@ impl Draft {
             self.dirty |= step.pairing != Pairing::Confirmed;
             step.pairing = Pairing::Confirmed;
         }
+    }
+
+    /// Replace only the annotation on a captured step of this draft.
+    pub fn annotate_step(
+        &mut self,
+        id: &str,
+        crop: Option<Rectangle>,
+        marks: Vec<Mark>,
+    ) -> Result<bool, &'static str> {
+        validate_annotation(crop, &marks)?;
+        let Some(capture) = self
+            .steps
+            .iter_mut()
+            .find(|step| step.id == id)
+            .and_then(|step| step.capture.as_mut())
+        else {
+            return Ok(false);
+        };
+        capture.crop = crop;
+        capture.marks = marks;
+        self.dirty = true;
+        Ok(true)
     }
 
     pub fn edit_step_text(&mut self, id: &str, instruction: String, notes: String) -> bool {
@@ -128,8 +148,9 @@ pub enum Pairing {
 pub struct Capture {
     pub png: Vec<u8>,
     pub dimensions: [u32; 2],
-    /// Marks are stored separately; the PNG itself is not annotated.
-    pub marks: Vec<Rectangle>,
+    /// Crop and marks use the original PNG's coordinates and never alter it.
+    pub crop: Option<Rectangle>,
+    pub marks: Vec<Mark>,
 }
 
 /// Coordinates and extents as fractions of the image width or height.
@@ -137,13 +158,59 @@ pub struct Capture {
 pub struct Rectangle {
     pub x: f64,
     pub y: f64,
+    #[serde(rename = "w")]
     pub width: f64,
+    #[serde(rename = "h")]
     pub height: f64,
+}
+
+impl Rectangle {
+    pub fn in_bounds(self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .into_iter()
+            .all(unit)
+            && self.x < 1.0
+            && self.y < 1.0
+            && self.width > 0.0
+            && self.height > 0.0
+            && self.x + self.width <= 1.0
+            && self.y + self.height <= 1.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Mark {
+    Rect(Rectangle),
+    Arrow { from: [f64; 2], to: [f64; 2] },
+}
+
+pub(crate) fn validate_annotation(
+    crop: Option<Rectangle>,
+    marks: &[Mark],
+) -> Result<(), &'static str> {
+    if crop.is_some_and(|rect| !rect.in_bounds()) {
+        return Err("annotate_step needs an in-bounds, non-empty crop");
+    }
+    if marks.len() > 16 {
+        return Err("annotate_step accepts at most 16 marks");
+    }
+    if !marks.iter().all(|mark| match *mark {
+        Mark::Rect(rect) => rect.in_bounds(),
+        Mark::Arrow { from, to } => from != to && from.into_iter().chain(to).all(unit),
+    }) {
+        return Err("annotate_step needs in-bounds, non-empty marks");
+    }
+    Ok(())
+}
+
+fn unit(value: f64) -> bool {
+    (0.0..=1.0).contains(&value)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Capture, Draft, Rectangle};
+    use super::{Capture, Draft, Mark, Rectangle};
 
     #[test]
     fn loaded_manual_numbers_continue_after_the_maximum_not_the_last_row() {
@@ -160,21 +227,24 @@ mod tests {
                 |_, _, _| panic!("unexpected capture"),
             )
         };
-        let mut draft = decode([row("step-g100"), row("step-3")]).unwrap();
+        let mut draft = decode([row("step-g100"), row("step-g3")]).unwrap();
         assert_eq!(draft.last_step_number(), 100);
         assert_eq!(
             draft.append_step(
+                "g101",
                 "Next".into(),
                 Capture {
                     png: vec![],
                     dimensions: [1, 1],
+                    crop: None,
                     marks: vec![]
                 }
             ),
-            "step-101"
+            "step-g101"
         );
-        assert!(decode([row("step-1"), row("step-1")]).is_none());
-        assert!(decode([row("step-18446744073709551615"), row("step-2")]).is_none());
+        assert_eq!(draft.last_step_number(), 101);
+        assert!(decode([row("step-g1"), row("step-g1")]).is_none());
+        assert!(decode([row("step-g18446744073709551615"), row("step-g2")]).is_none());
     }
 
     #[test]
@@ -194,12 +264,13 @@ mod tests {
         let capture = || Capture {
             png: png.to_vec(),
             dimensions: [1, 1],
-            marks: vec![rectangle],
+            crop: None,
+            marks: vec![Mark::Rect(rectangle)],
         };
 
         let mut draft = Draft::default();
         assert!(!draft.is_dirty());
-        let first = draft.append_step("Choose Next.".into(), capture());
+        let first = draft.append_step("g1", "Choose Next.".into(), capture());
         assert!(draft.is_dirty());
         draft.mark_saved("saved".into());
         assert!(!draft.is_dirty());
@@ -216,12 +287,12 @@ mod tests {
             "No changes are saved yet.".into()
         ));
         assert!(draft.is_dirty());
-        let second = draft.append_step("Review the summary.".into(), capture());
+        let second = draft.append_step("g2", "Review the summary.".into(), capture());
 
         assert_eq!(draft.title(), "Account setup");
         assert_eq!(draft.intro(), "Start on the welcome page.");
-        assert_eq!(first, "step-1");
-        assert_eq!(second, "step-2");
+        assert_eq!(first, "step-g1");
+        assert_eq!(second, "step-g2");
         let [step, next] = draft.steps() else {
             panic!("expected two ordered steps");
         };
@@ -232,7 +303,7 @@ mod tests {
         let capture = step.capture.as_ref().unwrap();
         assert_eq!(capture.png, png);
         assert_eq!(capture.dimensions, [1, 1]);
-        assert_eq!(capture.marks, [rectangle]);
+        assert_eq!(capture.marks, [Mark::Rect(rectangle)]);
         assert_eq!(next.id, second);
         assert_eq!(next.instruction, "Review the summary.");
         assert!(next.notes.is_empty());

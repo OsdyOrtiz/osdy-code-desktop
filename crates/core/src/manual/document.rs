@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Capture, Draft, Pairing, Rectangle, Step};
+use super::{Capture, Draft, Mark, Pairing, Rectangle, Step, validate_annotation};
 
 pub const MAX_DOCUMENT: usize = 1024 * 1024;
 const MAX_PNG: usize = 32 * 1024 * 1024;
@@ -31,7 +31,9 @@ struct StepDocument<'a> {
 struct Image<'a> {
     file: String,
     dimensions: [u32; 2],
-    marks: Cow<'a, [Rectangle]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crop: Option<Rectangle>,
+    marks: Cow<'a, [Mark]>,
 }
 
 fn capture_name(name: &str) -> bool {
@@ -53,16 +55,7 @@ fn valid_capture(capture: &Capture) -> bool {
         && png.get(16..20) == Some(&w)
         && png.get(20..24) == Some(&h)
         && capture.dimensions.iter().all(|n| (1..=8192).contains(n))
-        && capture.marks.len() <= 64
-        && capture.marks.iter().all(|mark| {
-            [mark.x, mark.y, mark.width, mark.height]
-                .iter()
-                .all(|n| (0.0..=1.0).contains(n))
-                && mark.width > 0.0
-                && mark.height > 0.0
-                && mark.x + mark.width <= 1.0 + f64::EPSILON
-                && mark.y + mark.height <= 1.0 + f64::EPSILON
-        })
+        && validate_annotation(capture.crop, &capture.marks).is_ok()
 }
 
 impl Draft {
@@ -84,8 +77,7 @@ impl Draft {
         let mut ids = HashSet::new();
         let mut remaining = MAX_CAPTURES;
         for step in &doc.steps {
-            let number = step.id.strip_prefix("step-")?;
-            let digits = number.strip_prefix('g').unwrap_or(number);
+            let digits = step.id.strip_prefix("step-g")?;
             let number = digits.parse::<u64>().ok()?;
             if !(1..=i64::MAX as u64).contains(&number)
                 || digits != number.to_string()
@@ -95,7 +87,6 @@ impl Draft {
             }
             draft.last_step_number = draft.last_step_number.max(number);
         }
-        draft.last_step_number = draft.last_step_number.max(doc.steps.len() as u64);
         for step in doc.steps {
             let capture = if let Some(image) = step.capture {
                 if !capture_name(&image.file)
@@ -108,6 +99,7 @@ impl Draft {
                 let capture = Capture {
                     png,
                     dimensions: image.dimensions,
+                    crop: image.crop,
                     marks: image.marks.into_owned(),
                 };
                 if !valid_capture(&capture) {
@@ -161,6 +153,7 @@ impl Draft {
                 Some(Image {
                     file,
                     dimensions: capture.dimensions,
+                    crop: capture.crop,
                     marks: (&capture.marks[..]).into(),
                 })
             } else {

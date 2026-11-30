@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use gentle_core::browser::{Target, error};
-use gentle_core::manual::{Capture, Rectangle};
+use gentle_core::manual::{Capture, Mark, Rectangle};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -105,12 +105,19 @@ impl Measurement {
         {
             return Err(hidden("record_step"));
         }
-        Ok(Rectangle {
-            x: left / w,
-            y: top / h,
-            width: width / w,
-            height: height / h,
-        })
+        let x = (left / w).clamp(0., 1.);
+        let y = (top / h).clamp(0., 1.);
+        // Separately dividing the origin and extent can round their sum above 1.
+        let mark = Rectangle {
+            x,
+            y,
+            width: (width / w).min(1. - x),
+            height: (height / h).min(1. - y),
+        };
+        if !mark.in_bounds() {
+            return Err(hidden("record_step"));
+        }
+        Ok(mark)
     }
 }
 
@@ -133,7 +140,8 @@ fn viewport_png(png: Vec<u8>, viewport: [f64; 2], marks: Vec<Rectangle>) -> Resu
     Ok(Capture {
         png,
         dimensions,
-        marks,
+        crop: None,
+        marks: marks.into_iter().map(Mark::Rect).collect(),
     })
 }
 
@@ -300,4 +308,54 @@ async fn measure<T: DeserializeOwned>(
     }
     let answer = automation::call(surface, name, args, deadline, cx).await?;
     serde_json::from_value(answer["ok"].clone()).map_err(|_| hidden(op))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Measurement, Placement, viewport_png};
+    use gentle_core::manual::{Draft, Mark};
+    use std::io::Cursor;
+
+    #[test]
+    fn manual_edge_aligned_capture_remains_saveable() {
+        let measurement = Measurement {
+            viewport: [320., 200.],
+            rect: [0.9, 20., 319.1, 40.],
+            view: [320., 200., 0., 0., 1.],
+        };
+        let mark = measurement
+            .mark(Placement {
+                epoch: 0,
+                frame: [0., 0., 320., 200.],
+            })
+            .unwrap();
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(320, 200)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let capture = viewport_png(png.clone(), measurement.viewport, vec![mark]).unwrap();
+        let mut draft = Draft::default();
+        let id = draft.append_step("g1", "Continue".into(), capture);
+        let file = format!("capture-{}.png", "0".repeat(64));
+        let bytes = draft
+            .encode_document(|_| file.clone())
+            .expect("edge-touching capture can be saved");
+        let reopened = Draft::decode_document("fixture".into(), &bytes, |name, size, _| {
+            assert_eq!(name, file);
+            assert_eq!(size, [320, 200]);
+            Some(png.clone())
+        })
+        .expect("saved edge-touching capture can be reopened");
+        let [step] = reopened.steps() else {
+            panic!("expected one step");
+        };
+        assert_eq!(step.id, id);
+        let capture = step.capture.as_ref().unwrap();
+        assert_eq!(capture.png, png);
+        let [Mark::Rect(rect)] = capture.marks.as_slice() else {
+            panic!("expected the measured rectangle");
+        };
+        assert_eq!(rect.x + rect.width, 1.);
+    }
 }
