@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use super::{
-    Capture, Draft, Step,
+    Capture, Draft, Process, Step,
     preview::{FULL_IMAGE, mark_segments},
     validate_annotation,
 };
@@ -39,19 +39,40 @@ pub fn snapshot(draft: &Draft) -> Draft {
     }
 }
 
+/// Process order, then each process's step order, with a manual-wide number
+/// for each step (including those without a capture).
+pub fn grouped_steps(draft: &Draft) -> impl Iterator<Item = (&Process, Vec<(usize, &Step)>)> {
+    draft.processes().iter().scan(0, |number, process| {
+        let steps = draft
+            .steps_in_process(process.id)
+            .map(|step| {
+                *number += 1;
+                (*number, step)
+            })
+            .collect();
+        Some((process, steps))
+    })
+}
+
 pub fn markdown(draft: &Draft) -> String {
     let mut out = String::from("# ");
     literal(&mut out, draft.title());
     out.push_str("\n\n");
-    paragraph(&mut out, draft.intro());
-    for (index, step) in draft.steps().iter().enumerate() {
-        let number = index + 1;
-        let _ = write!(out, "## {number}. ");
-        literal(&mut out, &step.instruction);
+    for (process_index, (process, steps)) in grouped_steps(draft).enumerate() {
+        let process_number = process_index + 1;
+        let _ = write!(out, "## {process_number}. ");
+        literal(&mut out, &process.title);
         out.push_str("\n\n");
-        paragraph(&mut out, &step.notes);
-        if step.capture.is_some() {
-            let _ = write!(out, "![Step {number}]({})\n\n", step_image_path(number));
+        paragraph(&mut out, &process.description);
+        for (step_index, (number, step)) in steps.into_iter().enumerate() {
+            let step_number = step_index + 1;
+            let _ = write!(out, "### {process_number}.{step_number}. ");
+            literal(&mut out, &step.instruction);
+            out.push_str("\n\n");
+            paragraph(&mut out, &step.notes);
+            if step.capture.is_some() {
+                let _ = write!(out, "![Step {number}]({})\n\n", step_image_path(number));
+            }
         }
     }
     out
@@ -143,7 +164,10 @@ mod tests {
     #[test]
     fn manual_export_markdown_keeps_order_and_user_text_literal() {
         let mut draft = Draft::default();
-        draft.edit_manual_text("Pay #1\n# fake".into(), "<script> &copy;".into());
+        draft.edit_title("Pay #1\n# fake".into());
+        draft
+            .create_process("*Setup*".into(), "<script> &copy;".into())
+            .unwrap();
         let first = draft.append_pending_step("g19", "[click](javascript:bad)".into(), None);
         draft.edit_step_text(
             &first,
@@ -166,10 +190,11 @@ mod tests {
             output,
             concat!(
                 "# Pay \\#1 \\# fake\n\n",
+                "## 1. \\*Setup\\*\n\n",
                 "\\<script\\> \\&copy\\;\n\n",
-                "## 1. \\[click\\]\\(javascript\\:bad\\)\n\n",
+                "### 1.1. \\[click\\]\\(javascript\\:bad\\)\n\n",
                 "\\> \\*note\\* https\\:\\/\\/bad\\.example\n\n",
-                "## 2. Done\n\n",
+                "### 1.2. Done\n\n",
                 "![Step 2](images/step-2.png)\n\n",
             )
         );
@@ -177,7 +202,8 @@ mod tests {
         assert!(!html.contains("<a "));
         assert!(!html.contains("<script>"));
         assert_eq!(html.matches("<h1>").count(), 1);
-        assert_eq!(html.matches("<h2>").count(), 2);
+        assert_eq!(html.matches("<h2>").count(), 1);
+        assert_eq!(html.matches("<h3>").count(), 2);
         assert!(html.contains("src=\"images/step-2.png\""));
     }
 

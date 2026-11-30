@@ -4,7 +4,7 @@ use std::{fs, io, path::Path};
 
 use gentle_core::manual::{
     Capture, Draft,
-    export::{compose_rgba, markdown, step_image_path},
+    export::{compose_rgba, grouped_steps, markdown, step_image_path},
 };
 use image::{DynamicImage, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReader};
 
@@ -23,9 +23,11 @@ pub(super) fn write(dest: &Path, draft: &Draft) -> io::Result<()> {
     let result = (|| {
         store::write(&staged.join("manual.md"), markdown(draft).as_bytes())?;
         fs::create_dir(staged.join("images"))?;
-        for (index, step) in draft.steps().iter().enumerate() {
-            if let Some(capture) = &step.capture {
-                write_image(&staged.join(step_image_path(index + 1)), capture)?;
+        for (_, steps) in grouped_steps(draft) {
+            for (number, step) in steps {
+                if let Some(capture) = &step.capture {
+                    write_image(&staged.join(step_image_path(number)), capture)?;
+                }
             }
         }
         publish(&staged, dest)
@@ -227,7 +229,7 @@ mod tests {
         write(&dest, &draft).unwrap();
         assert_eq!(
             fs::read_to_string(dest.join("manual.md")).unwrap(),
-            "# \n\n## 1. Open settings\n\n## 2. Choose a theme\n\n![Step 2](images/step-2.png)\n\n"
+            "# \n\n## 1. \n\n### 1.1. Open settings\n\n### 1.2. Choose a theme\n\n![Step 2](images/step-2.png)\n\n"
         );
         assert_eq!(fs::read_dir(dest.join("images")).unwrap().count(), 1);
         let image = image::open(dest.join("images/step-2.png"))
@@ -240,6 +242,79 @@ mod tests {
         assert!(!draft.is_dirty());
         assert_eq!(draft.saved_id(), Some(id));
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn manual_export_images_match_grouped_markdown_and_not_capture_order() {
+        use gentle_core::manual::Pairing;
+
+        let dir = TestDraftData::new();
+        let dest = dir.0.join("export");
+        let mut draft = Draft::default();
+        draft.edit_title("Guide".into());
+        let first = draft
+            .create_process("Setup".into(), "Prepare.".into())
+            .unwrap();
+        let second = draft
+            .create_process("Review".into(), "Check.".into())
+            .unwrap();
+        let capture = |color| {
+            let mut png = io::Cursor::new(Vec::new());
+            RgbaImage::from_pixel(1, 1, Rgba(color))
+                .write_to(&mut png, ImageFormat::Png)
+                .unwrap();
+            Capture {
+                png: png.into_inner(),
+                dimensions: [1, 1],
+                crop: None,
+                marks: vec![],
+            }
+        };
+        let blue = [0, 0, 255, 255];
+        let red = [255, 0, 0, 255];
+        draft
+            .append_step_to(
+                second,
+                "g1",
+                "Review summary".into(),
+                Some(capture(blue)),
+                Pairing::Confirmed,
+            )
+            .unwrap();
+        draft
+            .append_step_to(first, "g2", "Open settings".into(), None, Pairing::Pending)
+            .unwrap();
+        draft
+            .append_step_to(
+                first,
+                "g3",
+                "Choose theme".into(),
+                Some(capture(red)),
+                Pairing::Confirmed,
+            )
+            .unwrap();
+
+        write(&dest, &draft).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("manual.md")).unwrap(),
+            concat!(
+                "# Guide\n\n## 1. Setup\n\nPrepare\\.\n\n",
+                "### 1.1. Open settings\n\n### 1.2. Choose theme\n\n",
+                "![Step 2](images/step-2.png)\n\n",
+                "## 2. Review\n\nCheck\\.\n\n### 2.1. Review summary\n\n",
+                "![Step 3](images/step-3.png)\n\n",
+            ),
+        );
+        assert_eq!(fs::read_dir(dest.join("images")).unwrap().count(), 2);
+        for (number, color) in [(2, red), (3, blue)] {
+            let png = image::open(dest.join(step_image_path(number)))
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(*png.get_pixel(0, 0), Rgba(color));
+        }
+        assert!(draft.is_dirty());
+        assert_eq!(draft.saved_id(), None);
+        assert_eq!(draft.last_step_number(), 3);
     }
 
     #[test]
@@ -299,7 +374,10 @@ mod tests {
             let view = cx.new(|cx| BrowserView::new(dir.0.clone(), window, cx));
             view.update(cx, |view, _| {
                 let draft = view.manual_draft_mut();
-                draft.edit_manual_text("Synthetic guide".into(), "Overview".into());
+                draft.edit_title("Synthetic guide".into());
+                draft
+                    .create_process("Settings".into(), "Overview".into())
+                    .unwrap();
                 for (i, instruction) in ["Open settings", "Choose a theme"].into_iter().enumerate()
                 {
                     let mut png = io::Cursor::new(Vec::new());
@@ -355,7 +433,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             fs::read_to_string(markdown.join("manual.md")).unwrap(),
-            "# Synthetic guide\n\nOverview\n\n## 1. Open settings\n\n![Step 1](images/step-1.png)\n\n## 2. Choose a theme\n\n![Step 2](images/step-2.png)\n\n"
+            "# Synthetic guide\n\n## 1. Settings\n\nOverview\n\n### 1.1. Open settings\n\n![Step 1](images/step-1.png)\n\n### 1.2. Choose a theme\n\n![Step 2](images/step-2.png)\n\n"
         );
         assert_eq!(fs::read_dir(markdown.join("images")).unwrap().count(), 2);
         for step in 1..=2 {
@@ -424,9 +502,12 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| BrowserView::new(dir.0.clone(), window, cx));
             view.update(cx, |view, _| {
-                view.manual_draft_mut()
-                    .edit_manual_text("Edited title".into(), "Intro".into());
-                captured_step(view.manual_draft_mut());
+                let draft = view.manual_draft_mut();
+                draft.edit_title("Edited title".into());
+                draft
+                    .create_process("Settings".into(), "Overview".into())
+                    .unwrap();
+                captured_step(draft);
             });
             browser = Some(view.clone());
             ManualEditor::new(&view, window, cx)
@@ -454,7 +535,7 @@ mod tests {
         assert!(
             fs::read_to_string(dest.join("manual.md"))
                 .unwrap()
-                .starts_with("# Edited title\n\nIntro\n")
+                .starts_with("# Edited title\n\n## 1. Settings\n\nOverview\n")
         );
         assert!(dest.join("images/step-2.png").is_file());
         click(cx);

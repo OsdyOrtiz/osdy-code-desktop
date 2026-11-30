@@ -37,17 +37,19 @@
 #show heading.where(level: 1, numbering: "1.1"): it => numbered-heading(it, 16pt, 26pt, rgb("#D7282F"))
 #show heading.where(level: 2, numbering: "1.1"): it => numbered-heading(it, 12pt, 12pt, rgb("#76777A"))
 
-#outline(title: image("contents.jpeg", width: 80mm), depth: 2)
-#pagebreak()
-#image("intro.png", width: 80mm)
-#if draft.intro != "" [
-  #par(text(draft.intro))
-]
-#heading(level: 1, numbering: "1.1", text(draft.title))
-#for step in draft.steps [
-  #heading(level: 2, numbering: "1.1", text(step.instruction))
-  #if step.notes != "" [#par(text(step.notes))]
-  #if step.image != none [
-    #align(center, image(step.image.path, width: calc.min(155.9mm, 200mm * step.image.aspect)))
+#outline(title: image("contents.jpeg", width: 80mm), depth: 1)
+#if draft.processes.len() > 0 [
+  #pagebreak()
+  #image("intro.png", width: 80mm)
+  #for process in draft.processes [
+    #heading(level: 1, numbering: "1.1", text(process.title))
+    #if process.description != "" [#par(text(process.description))]
+    #for step in process.steps [
+      #heading(level: 2, numbering: "1.1", text(step.instruction))
+      #if step.notes != "" [#par(text(step.notes))]
+      #if step.image != none [
+        #align(center, image(step.image.path, width: calc.min(155.9mm, 200mm * step.image.aspect)))
+      ]
+    ]
   ]
 ]

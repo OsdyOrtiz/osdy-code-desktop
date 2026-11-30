@@ -77,22 +77,28 @@ fn layout(draft: &Draft, year: u16) -> Result<PagedDocument, PdfError> {
         .into_iter()
         .map(|(name, bytes)| (file_id(name), Bytes::new(bytes)))
         .collect();
-    let mut steps = Vec::with_capacity(draft.steps().len());
-    for (index, step) in draft.steps().iter().enumerate() {
-        let mut image = Value::Null;
-        if let Some(capture) = &step.capture {
-            let number = index + 1;
-            let (png, aspect) = render_capture(capture).ok_or(PdfError::Capture(number))?;
-            let path = export::step_image_path(number);
-            assets.insert(file_id(&path), Bytes::new(png));
-            image = json!({"path": path, "aspect": aspect});
+    let mut processes = Vec::with_capacity(draft.processes().len());
+    for (process, grouped_steps) in export::grouped_steps(draft) {
+        let mut steps = Vec::with_capacity(grouped_steps.len());
+        for (number, step) in grouped_steps {
+            let mut image = Value::Null;
+            if let Some(capture) = &step.capture {
+                let (png, aspect) = render_capture(capture).ok_or(PdfError::Capture(number))?;
+                let path = export::step_image_path(number);
+                assets.insert(file_id(&path), Bytes::new(png));
+                image = json!({"path": path, "aspect": aspect});
+            }
+            steps.push(
+                json!({"instruction": step.instruction, "notes": step.notes, "image": image}),
+            );
         }
-        steps.push(json!({"instruction": step.instruction, "notes": step.notes, "image": image}));
+        processes.push(
+            json!({"title": process.title, "description": process.description, "steps": steps}),
+        );
     }
     // Draft text remains data: the static template reads JSON and only uses
     // strings as text, never as Typst source, filenames, or markup.
-    let data =
-        json!({"title": draft.title(), "intro": draft.intro(), "year": year, "steps": steps});
+    let data = json!({"title": draft.title(), "year": year, "processes": processes});
     assets.insert(
         file_id("draft.json"),
         Bytes::new(data.to_string().into_bytes()),

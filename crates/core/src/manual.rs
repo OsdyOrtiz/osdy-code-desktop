@@ -24,37 +24,9 @@ impl Draft {
         &self.title
     }
 
-    /// Compatibility for the legacy exporters: there is no manual-wide
-    /// introduction, only a description on a sole process.
-    pub fn intro(&self) -> &str {
-        match self.processes.as_slice() {
-            [process] => &process.description,
-            _ => "",
-        }
-    }
-
     pub fn edit_title(&mut self, title: String) {
         self.dirty |= self.title != title;
         self.title = title;
-    }
-
-    /// Returns false without editing when an introduction has no sole destination.
-    pub fn edit_manual_text(&mut self, title: String, intro: String) -> bool {
-        if self.processes.len() > 1 && !intro.is_empty() {
-            return false;
-        }
-        self.edit_title(title);
-        match self.processes.as_mut_slice() {
-            [] if !self.title.is_empty() || !intro.is_empty() => {
-                self.create_process(self.title.clone(), intro);
-            }
-            [process] => {
-                self.dirty |= process.description != intro;
-                process.description = intro;
-            }
-            _ => {}
-        }
-        true
     }
 
     pub fn processes(&self) -> &[Process] {
@@ -309,19 +281,6 @@ mod tests {
     use super::{Capture, Draft, Mark, Rectangle};
 
     #[test]
-    fn a_grouped_manual_rejects_an_introduction_edit_without_changing_the_title() {
-        let mut draft = Draft::default();
-        draft.edit_manual_text("Cover".into(), "First description".into());
-        draft.create_process("Second".into(), "Second description".into());
-        draft.mark_saved("saved".into());
-        assert!(!draft.edit_manual_text("Changed cover".into(), "Unassignable intro".into()));
-        assert_eq!(draft.title(), "Cover");
-        assert_eq!(draft.process(1).unwrap().description, "First description");
-        assert_eq!(draft.process(2).unwrap().description, "Second description");
-        assert!(!draft.is_dirty());
-    }
-
-    #[test]
     fn process_creation_at_the_limit_leaves_the_draft_unchanged() {
         let mut draft = Draft::default();
         for index in 1..=1024 {
@@ -408,7 +367,13 @@ mod tests {
         assert!(draft.edit_step_text(&first, "Choose Next.".into(), String::new()));
         draft.confirm_step(&first);
         assert!(!draft.is_dirty());
-        draft.edit_manual_text("Account setup".into(), "Start on the welcome page.".into());
+        draft.edit_title("Account setup".into());
+        let process = draft.processes()[0].id;
+        assert!(draft.edit_process(
+            process,
+            "Welcome".into(),
+            "Start on the welcome page.".into()
+        ));
         assert!(draft.is_dirty());
         draft.mark_saved("saved".into());
         assert!(draft.edit_step_text(
@@ -420,7 +385,10 @@ mod tests {
         let second = draft.append_step("g2", "Review the summary.".into(), capture());
 
         assert_eq!(draft.title(), "Account setup");
-        assert_eq!(draft.intro(), "Start on the welcome page.");
+        assert_eq!(
+            draft.process(process).unwrap().description,
+            "Start on the welcome page."
+        );
         assert_eq!(first, "step-g1");
         assert_eq!(second, "step-g2");
         let [step, next] = draft.steps() else {

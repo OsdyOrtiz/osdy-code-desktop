@@ -236,7 +236,10 @@ pub(super) mod tests {
             height: 0.4,
         };
         let mut draft = Draft::default();
-        draft.edit_manual_text("Setup".into(), "Start here".into());
+        draft.edit_title("Setup".into());
+        draft
+            .create_process("Setup".into(), "Start here".into())
+            .unwrap();
         let step = draft.append_step(
             "g1",
             "Click Next".into(),
@@ -334,7 +337,8 @@ pub(super) mod tests {
         let mut draft = load(&dir.0, &saved_id).unwrap();
         assert!(!draft.is_dirty());
         assert_eq!(draft.saved_id(), Some(saved_id.as_str()));
-        assert_eq!((draft.title(), draft.intro()), ("Setup", "Start here"));
+        assert_eq!(draft.title(), "Setup");
+        assert_eq!(draft.processes()[0].description, "Start here");
         let [first, pending] = draft.steps() else {
             panic!("expected two steps")
         };
@@ -362,7 +366,7 @@ pub(super) mod tests {
             draft.append_step("g48", "Continue".into(), capture),
             "step-g48"
         );
-        draft.edit_manual_text("Updated".into(), "Start here".into());
+        draft.edit_title("Updated".into());
         assert!(draft.is_dirty());
         assert_eq!(manifest(), json);
         save(&dir.0, &mut draft).unwrap();
@@ -471,7 +475,7 @@ pub(super) mod tests {
         let mut draft = load(&dir.0, &id).unwrap();
         assert!(!draft.is_dirty());
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        draft.edit_manual_text("Start".into(), "Overview".into());
+        draft.edit_title("Start".into());
         assert!(draft.is_dirty());
         save(&dir.0, &mut draft).unwrap();
         assert!(!draft.is_dirty());
@@ -526,7 +530,7 @@ pub(super) mod tests {
 
         let mut draft = load(&dir.0, &id).unwrap();
         assert_eq!(draft.title(), title);
-        draft.edit_manual_text(format!("A{}", &title[1..]), String::new());
+        draft.edit_title(format!("A{}", &title[1..]));
         save(&dir.0, &mut draft).unwrap();
         let reopened = load(&dir.0, &id).unwrap();
         assert_eq!(reopened.title(), draft.title());
@@ -596,7 +600,7 @@ pub(super) mod tests {
             panic!("expected a single imported process")
         };
         assert_eq!(
-            (process.title.as_str(), draft.intro()),
+            (process.title.as_str(), process.description.as_str()),
             ("Cover", "Old intro")
         );
         assert_eq!(
@@ -754,7 +758,10 @@ pub(super) mod tests {
         let dir = Temp::new();
         let mut draft = Draft::default();
         for (title, time) in [("Latest", 30), ("Older", 10), ("Broken", 20)] {
-            draft.edit_manual_text(title.into(), String::new());
+            draft.edit_title(title.into());
+            if draft.processes().is_empty() {
+                draft.create_process(title.into(), String::new()).unwrap();
+            }
             save(&dir.0, &mut draft).unwrap();
             let path = dir
                 .0
@@ -795,7 +802,9 @@ pub(super) mod tests {
             .unwrap();
         save(&dir.0, &mut current).unwrap();
         let id = current.saved_id().unwrap().to_owned();
-        current.edit_manual_text("Unsaved".into(), "Keep this".into());
+        current.edit_title("Unsaved".into());
+        let process = current.processes()[0].id;
+        assert!(current.edit_process(process, "Prior process".into(), "Keep this".into()));
         let folder = dir.0.join("manual-drafts").join(&id);
         let path = folder.join(MANIFEST);
         let valid = fs::read(&path).unwrap();
@@ -822,7 +831,8 @@ pub(super) mod tests {
                 }
                 Err(err) => assert_ne!(err.kind(), io::ErrorKind::Unsupported),
             }
-            assert_eq!((current.title(), current.intro()), ("Unsaved", "Keep this"));
+            assert_eq!(current.title(), "Unsaved");
+            assert_eq!(current.process(process).unwrap().description, "Keep this");
             assert_eq!(current.saved_id(), Some(id.as_str()));
             assert!(current.is_dirty());
             assert!(current.steps().is_empty());
@@ -1053,13 +1063,16 @@ pub(super) mod tests {
         let blocked = dir.0.join("not-a-directory");
         fs::write(&blocked, b"keep").unwrap();
         let mut draft = Draft::default();
-        draft.edit_manual_text("Unsaved".into(), "Still here".into());
+        draft.edit_title("Unsaved".into());
+        draft
+            .create_process("Unsaved".into(), "Still here".into())
+            .unwrap();
         assert_ne!(
             save(&blocked, &mut draft).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
         assert_eq!(draft.title(), "Unsaved");
-        assert_eq!(draft.intro(), "Still here");
+        assert_eq!(draft.processes()[0].description, "Still here");
         assert!(draft.is_dirty());
         assert!(draft.saved_id().is_none());
         assert_eq!(fs::read(&blocked).unwrap(), b"keep");
