@@ -44,6 +44,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "browser",
 		label: "Browser",
+		promptGuidelines: canRecord ? [__BROWSER_MANUAL_SKILL__] : [],
 		description:
 			"Drive a web page in the Osdy Code Desktop browser, where the user watches it. " +
 			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). " +

@@ -48,15 +48,25 @@ pub use tab::{BrowserTabChanged, BrowserView};
 /// the app's extensions folder with this executable's path in it.
 pub fn install_extension() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let source = include_str!("gentle-browser.ts").replace(
-        "__GENTLE_APP__",
-        &serde_json::Value::from(exe.to_string_lossy()).to_string(),
-    );
+    let source = extension_source(&exe);
     let path = crate::shared::data_dir::app()?
         .join("extensions")
         .join("gentle-browser.ts");
     crate::features::genui::write_if_changed(&path, &source)?;
     Some(path)
+}
+
+fn extension_source(exe: &std::path::Path) -> String {
+    let skill = include_str!("../../../../../assets/skills/manual-desde-navegador/SKILL.md");
+    include_str!("gentle-browser.ts")
+        .replace(
+            "__BROWSER_MANUAL_SKILL__",
+            &serde_json::Value::from(skill).to_string(),
+        )
+        .replace(
+            "__GENTLE_APP__",
+            &serde_json::Value::from(exe.to_string_lossy()).to_string(),
+        )
 }
 
 /// What the profile chooser shows (in place of the page).
@@ -1338,6 +1348,39 @@ mod tests {
     use super::{
         BrowserPanel, CONTEXT, CanvasNotice, RestoreCard, canvas_notice, design_slug, host_label,
     };
+
+    #[test]
+    fn browser_extension_ships_the_manual_skill_only_with_manual_capture() {
+        let source = super::extension_source(std::path::Path::new("desktop"));
+        let (registration, _) = source
+            .split_once("promptGuidelines: canRecord ? [")
+            .and_then(|(_, tail)| tail.split_once("] : [],"))
+            .expect("the browser tool should offer the skill only when manual capture is enabled");
+        let skill: String = serde_json::from_str(registration).expect("embedded skill string");
+        let (frontmatter, _) = skill
+            .strip_prefix("---\n")
+            .and_then(|text| text.split_once("\n---\n"))
+            .expect("skill frontmatter");
+        let lines: Vec<_> = frontmatter.lines().collect();
+        let [name, description, license, metadata, author, version] = lines.as_slice() else {
+            panic!("unexpected frontmatter: {frontmatter}");
+        };
+        assert_eq!(*name, "name: manual-desde-navegador");
+        let description: String =
+            serde_json::from_str(description.strip_prefix("description: ").unwrap())
+                .expect("one double-quoted, YAML-safe description line");
+        let (trigger, purpose) = description
+            .strip_prefix("Trigger: ")
+            .and_then(|rest| rest.split_once(". "))
+            .expect("description should start with a trigger followed by its purpose");
+        assert!(trigger.contains("manual desde navegador"));
+        assert!(!purpose.trim_end_matches('.').trim().is_empty() && purpose.ends_with('.'));
+        assert!(!description.contains(['\r', '\n']) && description.chars().count() <= 250);
+        assert_eq!(*license, "license: Apache-2.0");
+        assert_eq!(*metadata, "metadata:");
+        assert_eq!(*author, "  author: Osdy Code Desktop");
+        assert_eq!(*version, "  version: \"1.0\"");
+    }
 
     /// Esc on a maximized card restores it and goes no further; on a card
     /// at its size it goes on to the window (whose Esc closes a screen).
