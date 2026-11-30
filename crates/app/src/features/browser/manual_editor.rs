@@ -2,19 +2,116 @@
 
 mod store;
 
-use std::path::PathBuf;
+#[cfg(test)]
+pub(in crate::features) use store::tests::TestDraftData;
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
 use gentle_core::manual::{Draft, Pairing};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::BrowserView;
 use crate::shared::{i18n::t, ui};
+
+fn draft_data(cx: &App) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(data) = cx.try_global::<TestDraftData>() {
+        return Some(data.0.clone());
+    }
+    let _ = cx;
+    crate::shared::data_dir::app()
+}
+
+const SAVE_ERROR: &str = "Could not save manual draft.";
+pub(in crate::features) const UNSAVED_MESSAGE: &str = "The manual draft has unsaved changes.";
+
+fn save_draft(browser: &WeakEntity<BrowserView>, cx: &mut App) -> bool {
+    let Some(data) = draft_data(cx) else {
+        return false;
+    };
+    browser
+        .update(cx, |browser, cx| {
+            let saved = store::save(&data, browser.manual_draft_mut()).is_ok();
+            cx.notify();
+            saved
+        })
+        .unwrap_or(false)
+}
+
+pub(in crate::features) fn confirm_unsaved(
+    browser: WeakEntity<BrowserView>,
+    discard: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    then: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let then = Rc::new(then);
+    let failed = Rc::new(Cell::new(false));
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (save, discard_draft) = (then.clone(), then.clone());
+        let (browser, failed) = (browser.clone(), failed.clone());
+        dialog
+            .title(t("Unsaved changes"))
+            .child(t(UNSAVED_MESSAGE))
+            .when(failed.get(), |dialog| {
+                dialog.child(
+                    div()
+                        .debug_selector(|| "manual-unsaved-save-error".into())
+                        .text_color(ui::danger())
+                        .child(t(SAVE_ERROR)),
+                )
+            })
+            .footer(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("manual-unsaved-cancel")
+                            .debug_selector(|| "manual-unsaved-cancel".into())
+                            .ghost()
+                            .small()
+                            .label(t("Cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("manual-unsaved-discard")
+                            .debug_selector(|| "manual-unsaved-discard".into())
+                            .danger()
+                            .small()
+                            .label(t(discard))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                discard_draft(window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("manual-unsaved-save")
+                            .debug_selector(|| "manual-unsaved-save".into())
+                            .primary()
+                            .small()
+                            .label(t("Save"))
+                            .on_click(move |_, window, cx| {
+                                if save_draft(&browser, cx) {
+                                    window.close_dialog(cx);
+                                    save(window, cx);
+                                } else {
+                                    failed.set(true);
+                                    window.refresh();
+                                }
+                            }),
+                    ),
+            )
+    });
+}
 
 pub(in crate::features) enum ManualEditorEvent {
     Close,
@@ -121,12 +218,12 @@ impl ManualEditor {
         }
     }
 
+    pub(in crate::features) fn edits(&self, browser: &WeakEntity<BrowserView>) -> bool {
+        &self.browser == browser
+    }
+
     fn save(&mut self, cx: &mut Context<Self>) {
-        let mut saved = false;
-        if let Some(data) = crate::shared::data_dir::app() {
-            self.edit_draft(cx, |draft| saved = store::save(&data, draft).is_ok());
-        }
-        self.error = (!saved).then_some("Could not save manual draft.");
+        self.error = (!save_draft(&self.browser, cx)).then_some(SAVE_ERROR);
         cx.notify();
     }
 
@@ -144,11 +241,29 @@ impl ManualEditor {
         else {
             return;
         };
+        let data = data.clone();
         if browser.read(cx).manual_draft().is_dirty() {
-            self.error = Some("Save the current draft before opening another.");
-            cx.notify();
-            return;
+            let editor = cx.entity().downgrade();
+            let id = id.to_owned();
+            confirm_unsaved(
+                self.browser.clone(),
+                "Open without saving",
+                window,
+                cx,
+                move |window, cx| {
+                    let _ =
+                        editor.update(cx, |editor, cx| editor.open_draft(&data, &id, window, cx));
+                },
+            );
+        } else {
+            self.open_draft(&data, id, window, cx);
         }
+    }
+
+    fn open_draft(&mut self, data: &Path, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(browser) = self.browser.upgrade() else {
+            return;
+        };
         let Ok(loaded) = store::load(data, id) else {
             self.error = Some("Could not open manual draft.");
             cx.notify();
@@ -372,7 +487,7 @@ impl Render for ManualEditor {
                                             this.error = None;
                                             cx.notify();
                                         } else {
-                                            this.list_drafts(crate::shared::data_dir::app(), cx);
+                                            this.list_drafts(draft_data(cx), cx);
                                         }
                                     })),
                             )

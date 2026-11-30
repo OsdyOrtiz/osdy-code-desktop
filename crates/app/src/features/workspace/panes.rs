@@ -1096,6 +1096,13 @@ impl Workspace {
     /// Close `pane`, asking first when it holds unsaved edits or its agent
     /// is working or waiting on you.
     pub(super) fn close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        // A browser always occupies a whole tab, including for Close Pane.
+        if self.pane_kind(pane) == Some(PaneKind::Browser)
+            && let Some((space, index)) = self.pane_location(pane)
+        {
+            self.close_tab_in_space(space, index, window, cx);
+            return;
+        }
         let unsaved = self.unsaved_titles([pane], cx);
         let busy = self.busy_titles([pane]);
         if unsaved.is_empty() && busy.is_empty() {
@@ -1288,6 +1295,39 @@ impl Workspace {
             return;
         }
         let leaves = tab.leaves();
+        if let [pane] = leaves.as_slice()
+            && let Some(browser) = self.browser_view(*pane)
+            && browser.read(cx).manual_draft().is_dirty()
+        {
+            use crate::features::browser::manual_editor::confirm_unsaved;
+
+            let (id, pane) = (tab.id, *pane);
+            let workspace = cx.entity().downgrade();
+            let browser = browser.downgrade();
+            confirm_unsaved(
+                browser.clone(),
+                "Close without saving",
+                window,
+                cx,
+                move |window, cx| {
+                    let _ = workspace.update(cx, |this, cx| {
+                        let Some((space, index)) = this.pane_location(pane) else {
+                            return;
+                        };
+                        if this.spaces[space].tabs[index].id != id {
+                            return;
+                        }
+                        if let Some((Overlay::ManualEditor(editor), _)) = &this.overlay
+                            && editor.read(cx).edits(&browser)
+                        {
+                            this.close_overlay(window, cx);
+                        }
+                        this.close_tab_now_in_space(space, index, window, cx);
+                    });
+                },
+            );
+            return;
+        }
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves);
         if unsaved.is_empty() && busy.is_empty() {

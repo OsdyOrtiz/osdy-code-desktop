@@ -195,15 +195,17 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use gentle_core::manual::{Capture, Pairing, Rectangle};
     use std::path::PathBuf;
 
-    struct Temp(PathBuf);
+    pub(in crate::features) struct TestDraftData(pub PathBuf);
 
-    impl Temp {
-        fn new() -> Self {
+    impl gpui_kit::Global for TestDraftData {}
+
+    impl TestDraftData {
+        pub(in crate::features) fn new() -> Self {
             let path =
                 std::env::temp_dir().join(format!("manual-store-{}", random_token().unwrap()));
             fs::create_dir(&path).unwrap();
@@ -211,11 +213,13 @@ mod tests {
         }
     }
 
-    impl Drop for Temp {
+    impl Drop for TestDraftData {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
+
+    use TestDraftData as Temp;
 
     #[test]
     fn manual_store_saves_original_png_and_updates_one_draft_only_on_save() {
@@ -442,7 +446,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn manual_editor_opens_only_clean_drafts_and_invalidates_old_pairings(
+    fn manual_editor_reopens_a_saved_draft_and_invalidates_old_pairings(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::super::{BrowserView, ManualEditor};
@@ -454,15 +458,11 @@ mod tests {
         let mut ids = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| BrowserView::new(dir.0.clone(), window, cx));
-            let (step, id) = view.update(cx, |view, _| {
+            ids = Some(view.update(cx, |view, _| {
                 let step = view.append_pending_capture("Previous step".into(), None, "grant", 1);
                 save(&dir.0, view.manual_draft_mut()).unwrap();
-                let id = view.manual_draft().saved_id().unwrap().to_owned();
-                view.manual_draft_mut()
-                    .edit_manual_text("Unsaved".into(), String::new());
-                (step, id)
-            });
-            ids = Some((step, id));
+                (step, view.manual_draft().saved_id().unwrap().to_owned())
+            }));
             browser = Some(view.clone());
             let mut editor = ManualEditor::new(&view, window, cx);
             editor.list_drafts(Some(dir.0.clone()), cx);
@@ -476,17 +476,11 @@ mod tests {
             cx.simulate_click(at, Modifiers::none());
             cx.run_until_parked();
         };
-        click(cx);
-        browser.update(cx, |view, _| {
-            assert!(view.manual_draft().is_dirty());
-            assert_eq!(view.manual_draft().title(), "Unsaved");
-            view.manual_draft_mut().mark_saved(id.clone());
-        });
         let generation = browser.read_with(cx, |view, _| view.manual_generation());
         click(cx);
         browser.update(cx, |view, _| {
             assert!(!view.manual_draft().is_dirty());
-            assert_eq!(view.manual_draft().title(), "");
+            assert_eq!(view.manual_draft().saved_id(), Some(id.as_str()));
             assert!(view.take_pending_capture(&step, "grant", 1).is_none());
             assert!(!view.confirm_manual_step(&step, generation));
             let next = view.append_pending_capture("Continued".into(), None, "grant", 1);

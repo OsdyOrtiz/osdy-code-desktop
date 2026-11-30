@@ -734,7 +734,17 @@ impl Workspace {
                             BrowserPage::Card(id) => self.remove_stage(id, window, cx),
                             BrowserPage::Tab(id) => {
                                 if let Some((space, index)) = self.pane_location(id) {
+                                    let dirty = self.browser_view(id).is_some_and(|browser| {
+                                        browser.read(cx).manual_draft().is_dirty()
+                                    });
                                     self.close_tab_in_space(space, index, window, cx);
+                                    if dirty {
+                                        let _ = reply.send(error(
+                                            "confirmation_required",
+                                            crate::features::browser::manual_editor::UNSAVED_MESSAGE,
+                                        ));
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -2328,6 +2338,237 @@ pub(super) mod tests {
         cx.update(|window, cx| {
             assert!(workspace.read(cx).overlay.is_none());
             assert!(browser_focus.is_focused(window));
+        });
+    }
+
+    fn with_manual_workspace(
+        cx: &mut TestAppContext,
+        test: impl FnOnce(&Entity<Workspace>, &std::path::Path, &mut gpui_kit::VisualTestContext),
+    ) {
+        use crate::features::browser::manual_editor::TestDraftData;
+
+        let data = TestDraftData::new();
+        let path = data.0.clone();
+        let mut setup = None;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            crate::app::integration::register(cx);
+            cx.set_global(data);
+            window.replace_root(cx, |window, cx| {
+                gpui_kit::base::Root::new(workspace.clone(), window, cx)
+            });
+            setup = Some((workspace.clone(), window.window_handle()));
+        });
+        let (workspace, window) = setup.unwrap();
+        let mut cx = gpui_kit::VisualTestContext::from_window(window, cx);
+        test(&workspace, &path, &mut cx);
+    }
+
+    fn click_manual(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
+        cx.run_until_parked();
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn manual_dirty_tab_close_preserves_or_drops_the_draft_as_chosen(cx: &mut TestAppContext) {
+        use crate::features::workspace::{ClosePane, CloseTab};
+        use gpui_kit::component::WindowExt as _;
+
+        with_manual_workspace(cx, |workspace, data, cx| {
+            let browser = workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                w.browser_view(w.focused_pane().unwrap()).unwrap()
+            });
+            let open = |cx: &mut gpui_kit::VisualTestContext| {
+                workspace.read_with(cx, |w, _| !w.space().tabs.is_empty())
+            };
+            let asking = |cx: &mut gpui_kit::VisualTestContext| {
+                cx.run_until_parked();
+                cx.update(|window, cx| window.has_active_dialog(cx))
+            };
+            let drafts = data.join("manual-drafts");
+            let dirty = |cx: &gpui_kit::VisualTestContext| {
+                browser.read_with(cx, |view, _| {
+                    assert_eq!(view.manual_draft().steps()[0].instruction, "Keep my work");
+                    assert!(view.manual_draft().is_dirty());
+                    assert!(view.manual_draft().saved_id().is_none());
+                });
+            };
+            browser.update(cx, |view, _| {
+                view.append_pending_capture("Keep my work".into(), None, "grant", 1);
+            });
+
+            workspace.update_in(cx, |w, window, cx| w.on_close_pane(&ClosePane, window, cx));
+            assert!(
+                asking(cx),
+                "Close Pane must ask before closing a dirty browser tab"
+            );
+            click_manual(cx, "manual-unsaved-cancel");
+            assert!(!asking(cx));
+            assert!(open(cx));
+            dirty(cx);
+            assert!(!drafts.exists());
+
+            let (reply, answer) = std::sync::mpsc::channel();
+            workspace.update_in(cx, |w, window, cx| {
+                w.browser_request(
+                    serde_json::json!({"op": "close", "tab": format!("tab-{}", w.focused_pane().unwrap())}),
+                    reply, window, cx,
+                );
+            });
+            assert!(asking(cx));
+            assert_eq!(
+                answer.try_recv().unwrap(),
+                gentle_core::browser::error(
+                    "confirmation_required",
+                    "The manual draft has unsaved changes.",
+                )
+            );
+            cx.simulate_keystrokes("escape");
+            assert!(!asking(cx));
+            assert!(open(cx));
+            dirty(cx);
+            assert!(!drafts.exists());
+
+            std::fs::write(&drafts, "not a directory").unwrap();
+            workspace.update_in(cx, |w, window, cx| w.on_close_tab(&CloseTab, window, cx));
+            assert!(asking(cx));
+            click_manual(cx, "manual-unsaved-save");
+            assert!(open(cx));
+            dirty(cx);
+            assert_eq!(std::fs::read_to_string(&drafts).unwrap(), "not a directory");
+            assert!(cx.debug_bounds("manual-unsaved-save-error").is_some());
+            cx.simulate_keystrokes("escape");
+            assert!(!asking(cx));
+
+            workspace.update_in(cx, |w, window, cx| {
+                w.close_tab_by_id(w.tab().unwrap().id, window, cx);
+            });
+            assert!(asking(cx));
+            click_manual(cx, "manual-unsaved-discard");
+            assert!(!asking(cx));
+            assert!(!open(cx));
+            assert_eq!(std::fs::read_to_string(&drafts).unwrap(), "not a directory");
+            workspace.update_in(cx, |w, window, cx| w.reopen_closed(window, cx));
+            workspace.update_in(cx, |w, window, cx| {
+                let browser = w.browser_view(w.focused_pane().unwrap()).unwrap();
+                assert!(browser.read(cx).manual_draft().steps().is_empty());
+                w.close_tab(0, window, cx);
+            });
+            assert!(!asking(cx));
+            assert!(!open(cx));
+
+            std::fs::remove_file(&drafts).unwrap();
+            workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                let browser = w.browser_view(w.focused_pane().unwrap()).unwrap();
+                browser.update(cx, |view, _| {
+                    view.append_pending_capture("Save my work".into(), None, "grant", 1);
+                });
+                w.close_tab(0, window, cx);
+            });
+            assert!(asking(cx));
+            click_manual(cx, "manual-unsaved-save");
+            assert!(!asking(cx));
+            assert!(!open(cx));
+            let entries: Vec<_> = std::fs::read_dir(drafts)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(entries.len(), 1);
+            let saved: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(entries[0].path().join("draft.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved["steps"][0]["instruction"], "Save my work");
+        });
+    }
+
+    #[gpui::test]
+    fn manual_non_browser_tab_closes_without_a_dialog(cx: &mut TestAppContext) {
+        use crate::features::workspace::{PaneFactories, PaneItem, PaneKind};
+        use gpui_kit::component::WindowExt as _;
+
+        with_manual_workspace(cx, |workspace, data, cx| {
+            cx.update(|_, cx| {
+                cx.set_global(PaneFactories {
+                    file: Some(std::rc::Rc::new(|_, _, cx| PaneItem {
+                        kind: PaneKind::File,
+                        view: cx.new(|_| Invisible).into(),
+                        focus: cx.focus_handle(),
+                        title: std::rc::Rc::new(|_| "Preview".into()),
+                        unsaved: None,
+                    })),
+                    ..PaneFactories::get(cx)
+                });
+            });
+            workspace.update_in(cx, |w, window, cx| {
+                w.open_file(data.join("preview.txt"), window, cx);
+                assert_eq!(w.space().tabs.len(), 1);
+                w.close_tab(0, window, cx);
+                assert!(w.space().tabs.is_empty());
+            });
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            assert!(!data.join("manual-drafts").exists());
+        });
+    }
+
+    #[gpui::test]
+    fn manual_open_over_dirty_draft_uses_the_same_three_choices(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        with_manual_workspace(cx, |workspace, data, cx| {
+            let edit = |title: &str, cx: &mut gpui_kit::VisualTestContext| {
+                let browser = workspace.update_in(cx, |w, window, cx| {
+                    w.open_browser_tab(window, cx);
+                    let pane = w.focused_pane().unwrap();
+                    w.open_manual_editor(pane, window, cx);
+                    w.browser_view(pane).unwrap()
+                });
+                click_manual(cx, "manual-editor-title");
+                cx.simulate_input(title);
+                cx.run_until_parked();
+                browser
+            };
+            edit("Saved target", cx);
+            click_manual(cx, "manual-editor-save");
+            let count = || {
+                std::fs::read_dir(data.join("manual-drafts"))
+                    .unwrap()
+                    .count()
+            };
+            assert_eq!(count(), 1);
+            for (choice, title, is_dirty, saved) in [
+                ("escape", "Current edits", true, 1),
+                ("manual-unsaved-discard", "Saved target", false, 1),
+                ("manual-unsaved-save", "Saved target", false, 2),
+            ] {
+                let browser = edit("Current edits", cx);
+                click_manual(cx, "manual-editor-open");
+                click_manual(cx, "manual-draft-row-0");
+                cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+                if choice == "escape" {
+                    cx.simulate_keystrokes(choice);
+                    cx.run_until_parked();
+                } else {
+                    click_manual(cx, choice);
+                }
+                cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+                browser.read_with(cx, |view, _| {
+                    assert_eq!(view.manual_draft().title(), title);
+                    assert_eq!(view.manual_draft().is_dirty(), is_dirty);
+                });
+                assert_eq!(count(), saved);
+                assert_eq!(cx.debug_bounds("manual-draft-row-0").is_some(), is_dirty);
+                click_manual(cx, "manual-editor-close");
+            }
         });
     }
 
