@@ -38,7 +38,27 @@ fn draft_data(cx: &App) -> Option<PathBuf> {
 const SAVE_ERROR: &str = "Could not save manual draft.";
 const EXPORT_ERROR: &str = "Could not export manual.";
 const EXPORT_NOT_EMPTY: &str = "Manual export requires an empty folder.";
-const PDF_EXISTS: &str = "Choose a new file name to export the PDF.";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileExport {
+    Pdf,
+    Word,
+}
+
+impl FileExport {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Word => "docx",
+        }
+    }
+
+    fn exists_error(self) -> &'static str {
+        match self {
+            Self::Pdf => "Choose a new file name to export the PDF.",
+            Self::Word => "Choose a new file name to export the Word document.",
+        }
+    }
+}
 pub(in crate::features) const UNSAVED_MESSAGE: &str = "The manual draft has unsaved changes.";
 
 fn save_draft(browser: &WeakEntity<BrowserView>, cx: &mut App) -> bool {
@@ -134,7 +154,7 @@ pub(in crate::features) struct ManualEditor {
     generation: u64,
     image_edit: Option<image_edit::ImageEdit>,
     error: Option<&'static str>,
-    exporting_pdf: bool,
+    exporting_file: Option<FileExport>,
     drafts: Option<(PathBuf, Vec<store::SavedDraft>)>,
     _subscriptions: [Subscription; 3],
 }
@@ -181,7 +201,7 @@ impl ManualEditor {
             generation: browser.read(cx).manual_generation(),
             image_edit: None,
             error: None,
-            exporting_pdf: false,
+            exporting_file: None,
             drafts: None,
             _subscriptions: subscriptions,
         }
@@ -316,8 +336,8 @@ impl ManualEditor {
         .detach();
     }
 
-    fn export_pdf(&mut self, cx: &mut Context<Self>) {
-        if self.exporting_pdf {
+    fn export_file(&mut self, format: FileExport, cx: &mut Context<Self>) {
+        if self.exporting_file.is_some() {
             return;
         }
         let Some(browser) = self.browser.upgrade() else {
@@ -325,7 +345,8 @@ impl ManualEditor {
         };
         let draft = gentle_core::manual::export::snapshot(browser.read(cx).manual_draft());
         let directory = dirs::home_dir().unwrap_or_default();
-        let picked = cx.prompt_for_new_path(&directory, Some(&export::pdf_name(draft.title())));
+        let name = export::file_name(draft.title(), format.extension());
+        let picked = cx.prompt_for_new_path(&directory, Some(&name));
         #[cfg(test)]
         let render = cx
             .try_global::<export::PdfRenderer>()
@@ -333,7 +354,7 @@ impl ManualEditor {
         #[cfg(not(test))]
         let render = export::render_pdf;
 
-        self.exporting_pdf = true;
+        self.exporting_file = Some(format);
         self.error = None;
         cx.notify();
         cx.spawn(async move |editor, cx| {
@@ -343,11 +364,18 @@ impl ManualEditor {
                     // portal gives GPUI no portable confirmation guarantee.
                     let confirms = !cfg!(test) && cfg!(any(target_os = "macos", windows));
                     cx.background_executor()
-                        .spawn(async move { export::write_pdf(&dest, &draft, confirms, render) })
+                        .spawn(async move {
+                            match format {
+                                FileExport::Pdf => {
+                                    export::write_pdf(&dest, &draft, confirms, render)
+                                }
+                                FileExport::Word => export::write_docx(&dest, &draft, confirms),
+                            }
+                        })
                         .await
                         .err()
                         .map(|err| match err.kind() {
-                            std::io::ErrorKind::AlreadyExists => PDF_EXISTS,
+                            std::io::ErrorKind::AlreadyExists => format.exists_error(),
                             _ => EXPORT_ERROR,
                         })
                 }
@@ -355,7 +383,7 @@ impl ManualEditor {
                 _ => None,
             };
             let _ = editor.update(cx, |editor, cx| {
-                editor.exporting_pdf = false;
+                editor.exporting_file = None;
                 if let Some(error) = error {
                     editor.error = Some(error);
                 }
@@ -415,7 +443,7 @@ impl ManualEditor {
         self.drop_previews(window);
         let mut editor = Self::new(&browser, window, cx);
         editor.focus = self.focus.clone();
-        editor.exporting_pdf = self.exporting_pdf;
+        editor.exporting_file = self.exporting_file;
         *self = editor;
         cx.notify();
     }
@@ -726,10 +754,21 @@ impl Render for ManualEditor {
                                             .ghost()
                                             .small()
                                             .label(t("Export PDF"))
-                                            .loading(self.exporting_pdf)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.export_pdf(cx)),
-                                            ),
+                                            .loading(self.exporting_file == Some(FileExport::Pdf))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.export_file(FileExport::Pdf, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("manual-editor-export-word")
+                                            .debug_selector(|| "manual-editor-export-word".into())
+                                            .ghost()
+                                            .small()
+                                            .label(t("Export Word"))
+                                            .loading(self.exporting_file == Some(FileExport::Word))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.export_file(FileExport::Word, cx)
+                                            })),
                                     )
                             })
                             .child(div().flex_1().min_w_0().when_some(

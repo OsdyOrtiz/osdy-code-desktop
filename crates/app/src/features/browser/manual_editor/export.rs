@@ -38,7 +38,7 @@ pub(super) fn write(dest: &Path, draft: &Draft) -> io::Result<()> {
     result
 }
 
-pub(super) fn pdf_name(title: &str) -> String {
+pub(super) fn file_name(title: &str, extension: &str) -> String {
     let stem: String = title
         .trim()
         .chars()
@@ -68,9 +68,9 @@ pub(super) fn pdf_name(title: &str) -> String {
             })
         });
     match (stem, reserved) {
-        ("", _) => "manual.pdf".into(),
-        (_, true) => format!("_{stem}.pdf"),
-        _ => format!("{stem}.pdf"),
+        ("", _) => format!("manual.{extension}"),
+        (_, true) => format!("_{stem}.{extension}"),
+        _ => format!("{stem}.{extension}"),
     }
 }
 
@@ -86,6 +86,35 @@ pub(super) fn write_pdf(
 ) -> io::Result<()> {
     use gentle_core::usage::{stats::today, time::civil_from_days};
 
+    write_file(dest, confirms_replacement, || {
+        let (year, _, _) = civil_from_days(today(crate::features::usage::now_ms(), 0));
+        render(draft, u16::try_from(year).map_err(io::Error::other)?)
+    })
+}
+
+pub(super) fn write_docx(dest: &Path, draft: &Draft, confirms_replacement: bool) -> io::Result<()> {
+    let render = || gentle_core::manual::docx::docx(draft);
+    if dest
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+    {
+        write_file(dest, confirms_replacement, render)
+    } else {
+        let mut name = dest
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_os_string();
+        name.push(".docx");
+        // The dialog did not confirm replacement at this adjusted path.
+        write_file(&dest.with_file_name(name), false, render)
+    }
+}
+
+fn write_file(
+    dest: &Path,
+    confirms_replacement: bool,
+    render: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
     let parent = dest
         .parent()
         .filter(|_| dest.file_name().is_some())
@@ -97,8 +126,7 @@ pub(super) fn write_pdf(
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
     };
-    let (year, _, _) = civil_from_days(today(crate::features::usage::now_ms(), 0));
-    let bytes = render(draft, u16::try_from(year).map_err(io::Error::other)?)?;
+    let bytes = render()?;
     let token = random_token().ok_or_else(|| io::Error::other("Could not name staging file"))?;
     let staged = parent.join(format!(".manual-export-{token}.tmp"));
     if let Err(err) = store::write(&staged, &bytes) {
@@ -483,6 +511,81 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("Could not export manual.").is_some());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[gpui::test]
+    fn manual_export_word_uses_click_time_draft_through_picker(cx: &mut TestAppContext) {
+        let dir = TestDraftData::new();
+        cx.update(gpui_kit::init);
+        let mut browser = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| BrowserView::new(dir.0.clone(), window, cx));
+            view.update(cx, |view, _| {
+                let draft = view.manual_draft_mut();
+                draft.edit_title("Unsaved guide".into());
+                captured_step(draft);
+            });
+            browser = Some(view.clone());
+            ManualEditor::new(&view, window, cx)
+        });
+        let browser = browser.unwrap();
+        let click = |cx: &mut VisualTestContext| {
+            click_export(cx, "manual-editor-export-word");
+            assert!(cx.did_prompt_for_new_path());
+        };
+        click(cx);
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+
+        click(cx);
+        let snapshot = browser.read_with(cx, |view, _| {
+            gentle_core::manual::export::snapshot(view.manual_draft())
+        });
+        browser.update(cx, |view, _| {
+            view.manual_draft_mut().edit_title("Later edit".into());
+        });
+        let dest = dir.0.join("guide.docx");
+        cx.simulate_new_path_selection(|_| Some(dir.0.join("guide")));
+        cx.run_until_parked();
+        let bytes = fs::read(&dest).unwrap();
+        assert_eq!(bytes, gentle_core::manual::docx::docx(&snapshot).unwrap());
+
+        click(cx);
+        cx.simulate_new_path_selection(|_| Some(dest.clone()));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("Choose a new file name to export the Word document.")
+                .is_some()
+        );
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        browser.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert!(draft.is_dirty());
+            assert_eq!(draft.saved_id(), None);
+            assert_eq!(draft.title(), "Later edit");
+            assert_eq!(draft.steps().len(), 2);
+        });
+
+        browser.update(cx, |view, _| {
+            view.manual_draft_mut().append_step(
+                "g18",
+                "Invalid capture".into(),
+                Capture {
+                    png: b"broken".to_vec(),
+                    dimensions: [8, 8],
+                    crop: None,
+                    marks: vec![],
+                },
+            );
+        });
+        click(cx);
+        cx.simulate_new_path_selection(|_| Some(dir.0.join("invalid.docx")));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Could not export manual.").is_some());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        assert_eq!(fs::read(dest).unwrap(), bytes);
     }
 
     fn click_export(cx: &mut VisualTestContext, id: &'static str) {
