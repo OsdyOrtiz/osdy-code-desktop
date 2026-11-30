@@ -57,7 +57,9 @@ pub fn install_extension() -> Option<std::path::PathBuf> {
 }
 
 fn extension_source(exe: &std::path::Path) -> String {
-    let skill = include_str!("../../../../../assets/skills/manual-desde-navegador/SKILL.md");
+    // A Windows checkout may embed CRLF; ship the same skill text on every OS.
+    let skill = include_str!("../../../../../assets/skills/manual-desde-navegador/SKILL.md")
+        .replace("\r\n", "\n");
     include_str!("gentle-browser.ts")
         .replace(
             "__BROWSER_MANUAL_SKILL__",
