@@ -9,8 +9,11 @@ publish.workspace = true
 name = "gentle_core"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 # A sent message's HTML fragments, found as the Markdown renderer sees them.
 markdown = "1"
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+typst = "=0.13.1"
+typst-pdf = "=0.13.1"

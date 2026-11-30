@@ -9,7 +9,7 @@ use super::{
 };
 
 // Fixed Gentle pink (the brand accent), regardless of the current editor theme.
-const HIGHLIGHT: [u8; 4] = [0xf0, 0x95, 0xc8, 0xff];
+const HIGHLIGHT: [u8; 4] = [0xd7, 0x28, 0x2f, 0xff];
 
 pub fn markdown(draft: &Draft) -> String {
     let mut out = String::from("# ");
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(dimensions, [32, 32]);
         let at = |x: usize, y: usize| &cropped[(y * 32 + x) * 4..][..4];
         for (x, y) in [(8, 10), (12, 8), (18, 24), (20, 20), (20, 28)] {
-            assert_eq!(at(x, y), [0xf0, 0x95, 0xc8, 0xff], "({x}, {y})");
+            assert_eq!(at(x, y), [0xd7, 0x28, 0x2f, 0xff], "({x}, {y})");
         }
         assert_eq!(at(0, 0), [16, 16, 0, 255]);
         assert_eq!(at(31, 31), [47, 47, 0, 255]);

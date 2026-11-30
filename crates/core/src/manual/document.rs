@@ -47,7 +47,7 @@ fn capture_name(name: &str) -> bool {
         })
 }
 
-fn valid_capture(capture: &Capture) -> bool {
+pub(super) fn valid_capture(capture: &Capture) -> bool {
     let [w, h] = capture.dimensions.map(u32::to_be_bytes);
     let png = &capture.png;
     png.len() <= MAX_PNG

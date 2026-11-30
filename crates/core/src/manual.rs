@@ -2,6 +2,7 @@
 
 mod document;
 pub mod export;
+pub mod pdf;
 pub mod preview;
 pub use document::MAX_DOCUMENT;
 
