@@ -1,6 +1,7 @@
 //! Entry screen for the manual draft owned by a browser tab.
 
 mod export;
+mod image_edit;
 mod preview;
 mod store;
 
@@ -130,6 +131,8 @@ pub(in crate::features) struct ManualEditor {
     title: Entity<InputState>,
     processes: HashMap<u64, ProcessInputs>,
     steps: HashMap<String, StepInputs>,
+    generation: u64,
+    image_edit: Option<image_edit::ImageEdit>,
     error: Option<&'static str>,
     exporting_pdf: bool,
     drafts: Option<(PathBuf, Vec<store::SavedDraft>)>,
@@ -175,6 +178,8 @@ impl ManualEditor {
             title,
             processes: HashMap::new(),
             steps: HashMap::new(),
+            generation: browser.read(cx).manual_generation(),
+            image_edit: None,
             error: None,
             exporting_pdf: false,
             drafts: None,
@@ -361,6 +366,7 @@ impl ManualEditor {
     }
 
     fn list_drafts(&mut self, data: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.image_edit = None;
         self.drafts = data.and_then(|data| Some((data.clone(), store::list(&data).ok()?)));
         self.error = self
             .drafts
@@ -507,6 +513,12 @@ impl ManualEditor {
                                 })),
                         )
                     }),
+            )
+            .children(
+                step.capture
+                    .as_ref()
+                    .zip(inputs.image.as_ref())
+                    .map(|(capture, image)| self.image_controls(&step.id, capture, image, cx)),
             )
             .child(preview::step(
                 &step.id,
