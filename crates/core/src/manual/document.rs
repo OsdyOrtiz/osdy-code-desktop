@@ -1,35 +1,37 @@
 //! Versioned metadata; the original PNGs are stored separately.
 
-use serde::Serialize;
+use std::{borrow::Cow, collections::HashSet};
 
-use super::{Capture, Draft, Pairing, Rectangle};
+use serde::{Deserialize, Serialize};
 
-const MAX_DOCUMENT: usize = 1024 * 1024;
+use super::{Capture, Draft, Pairing, Rectangle, Step};
+
+pub const MAX_DOCUMENT: usize = 1024 * 1024;
 const MAX_PNG: usize = 32 * 1024 * 1024;
 const MAX_CAPTURES: usize = 256 * 1024 * 1024;
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Document<'a> {
     version: u8,
-    title: &'a str,
-    intro: &'a str,
-    steps: Vec<Step<'a>>,
+    title: Cow<'a, str>,
+    intro: Cow<'a, str>,
+    steps: Vec<StepDocument<'a>>,
 }
 
-#[derive(Serialize)]
-struct Step<'a> {
-    id: &'a str,
-    instruction: &'a str,
-    notes: &'a str,
+#[derive(Deserialize, Serialize)]
+struct StepDocument<'a> {
+    id: Cow<'a, str>,
+    instruction: Cow<'a, str>,
+    notes: Cow<'a, str>,
     pairing: Pairing,
     capture: Option<Image<'a>>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Image<'a> {
     file: String,
     dimensions: [u32; 2],
-    marks: &'a [Rectangle],
+    marks: Cow<'a, [Rectangle]>,
 }
 
 fn capture_name(name: &str) -> bool {
@@ -64,6 +66,70 @@ fn valid_capture(capture: &Capture) -> bool {
 }
 
 impl Draft {
+    /// Restore a complete version-1 draft. The reader verifies each original
+    /// against its content-addressed name and decodes it at the given size.
+    pub fn decode_document(
+        id: String,
+        bytes: &[u8],
+        mut read_png: impl FnMut(&str, [u32; 2], usize) -> Option<Vec<u8>>,
+    ) -> Option<Self> {
+        if bytes.len() > MAX_DOCUMENT {
+            return None;
+        }
+        let doc: Document<'_> = serde_json::from_slice(bytes).ok()?;
+        if doc.version != 1 || doc.steps.len() > 1024 {
+            return None;
+        }
+        let mut draft = Self::default();
+        let mut ids = HashSet::new();
+        let mut remaining = MAX_CAPTURES;
+        for step in &doc.steps {
+            let number = step.id.strip_prefix("step-")?;
+            let digits = number.strip_prefix('g').unwrap_or(number);
+            let number = digits.parse::<u64>().ok()?;
+            if !(1..=i64::MAX as u64).contains(&number)
+                || digits != number.to_string()
+                || !ids.insert(&step.id)
+            {
+                return None;
+            }
+            draft.last_step_number = draft.last_step_number.max(number);
+        }
+        draft.last_step_number = draft.last_step_number.max(doc.steps.len() as u64);
+        for step in doc.steps {
+            let capture = if let Some(image) = step.capture {
+                if !capture_name(&image.file)
+                    || !image.dimensions.iter().all(|n| (1..=8192).contains(n))
+                {
+                    return None;
+                }
+                let png = read_png(&image.file, image.dimensions, remaining.min(MAX_PNG))?;
+                remaining = remaining.checked_sub(png.len())?;
+                let capture = Capture {
+                    png,
+                    dimensions: image.dimensions,
+                    marks: image.marks.into_owned(),
+                };
+                if !valid_capture(&capture) {
+                    return None;
+                }
+                Some(capture)
+            } else {
+                None
+            };
+            draft.steps.push(Step {
+                id: step.id.into_owned(),
+                instruction: step.instruction.into_owned(),
+                notes: step.notes.into_owned(),
+                capture,
+                pairing: step.pairing,
+            });
+        }
+        draft.edit_manual_text(doc.title.into_owned(), doc.intro.into_owned());
+        draft.mark_saved(id);
+        Some(draft)
+    }
+
     /// Serialize version 1. `file_name` assigns generated PNG names to captures;
     /// the caller publishes their unchanged bytes before publishing this JSON.
     pub fn encode_document<'a>(
@@ -95,23 +161,23 @@ impl Draft {
                 Some(Image {
                     file,
                     dimensions: capture.dimensions,
-                    marks: &capture.marks,
+                    marks: (&capture.marks[..]).into(),
                 })
             } else {
                 None
             };
-            steps.push(Step {
-                id: &step.id,
-                instruction: &step.instruction,
-                notes: &step.notes,
+            steps.push(StepDocument {
+                id: step.id.as_str().into(),
+                instruction: step.instruction.as_str().into(),
+                notes: step.notes.as_str().into(),
                 pairing: step.pairing,
                 capture,
             });
         }
         let json = serde_json::to_vec(&Document {
             version: 1,
-            title: self.title(),
-            intro: self.intro(),
+            title: self.title().into(),
+            intro: self.intro().into(),
             steps,
         })
         .ok()?;

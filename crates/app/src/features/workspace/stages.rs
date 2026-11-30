@@ -711,7 +711,16 @@ impl Workspace {
                             .send(error("not_found", "no pending manual step matches step_id"));
                         return;
                     };
-                    Some((pane, view, grant, conversation, step_id.clone(), context))
+                    let generation = view.read(cx).manual_generation();
+                    Some((
+                        pane,
+                        view,
+                        grant,
+                        conversation,
+                        step_id.clone(),
+                        context,
+                        generation,
+                    ))
                 } else {
                     None
                 };
@@ -755,7 +764,9 @@ impl Workspace {
                                 cx,
                             )
                             .await;
-                            if let Some((pane, view, grant, conversation, step_id, _)) = pair {
+                            if let Some((pane, view, grant, conversation, step_id, _, generation)) =
+                                pair
+                            {
                                 paired = paired
                                     && workspace
                                         .update(cx, |w, cx| {
@@ -768,10 +779,11 @@ impl Workspace {
                                                 return false;
                                             }
                                             view.update(cx, |view, cx| {
-                                                view.confirm_manual_step(&step_id);
+                                                let confirmed =
+                                                    view.confirm_manual_step(&step_id, generation);
                                                 cx.notify();
-                                            });
-                                            true
+                                                confirmed
+                                            })
                                         })
                                         .unwrap_or(false);
                                 if let Some(result) = answer.get_mut("ok") {
@@ -2277,7 +2289,7 @@ pub(super) mod tests {
         assert!(!drawn(&mut cx, confirmed));
 
         browser.update(&mut cx, |browser, cx| {
-            browser.confirm_manual_step(&id);
+            assert!(browser.confirm_manual_step(&id, browser.manual_generation()));
             cx.notify();
         });
         cx.run_until_parked();

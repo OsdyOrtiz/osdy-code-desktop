@@ -1,13 +1,14 @@
 //! Manual draft owned by one browser tab.
 
 mod document;
+pub use document::MAX_DOCUMENT;
 
 #[derive(Default)]
 pub struct Draft {
     title: String,
     intro: String,
     steps: Vec<Step>,
-    last_step_number: usize,
+    last_step_number: u64,
     saved_id: Option<String>,
     dirty: bool,
 }
@@ -43,6 +44,10 @@ impl Draft {
 
     pub fn steps(&self) -> &[Step] {
         &self.steps
+    }
+
+    pub fn last_step_number(&self) -> u64 {
+        self.last_step_number
     }
 
     pub fn append_step(&mut self, instruction: String, capture: Capture) -> String {
@@ -113,7 +118,7 @@ pub struct Step {
     pub pairing: Pairing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pairing {
     Pending,
@@ -128,7 +133,7 @@ pub struct Capture {
 }
 
 /// Coordinates and extents as fractions of the image width or height.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Rectangle {
     pub x: f64,
     pub y: f64,
@@ -139,6 +144,38 @@ pub struct Rectangle {
 #[cfg(test)]
 mod tests {
     use super::{Capture, Draft, Rectangle};
+
+    #[test]
+    fn loaded_manual_numbers_continue_after_the_maximum_not_the_last_row() {
+        let row = |id| {
+            serde_json::json!({
+                "id":id, "instruction":"", "notes":"", "pairing":"pending"
+            })
+        };
+        let decode = |steps| {
+            let doc = serde_json::json!({"version":1,"title":"","intro":"","steps":steps});
+            Draft::decode_document(
+                "saved".into(),
+                &serde_json::to_vec(&doc).unwrap(),
+                |_, _, _| panic!("unexpected capture"),
+            )
+        };
+        let mut draft = decode([row("step-g100"), row("step-3")]).unwrap();
+        assert_eq!(draft.last_step_number(), 100);
+        assert_eq!(
+            draft.append_step(
+                "Next".into(),
+                Capture {
+                    png: vec![],
+                    dimensions: [1, 1],
+                    marks: vec![]
+                }
+            ),
+            "step-101"
+        );
+        assert!(decode([row("step-1"), row("step-1")]).is_none());
+        assert!(decode([row("step-18446744073709551615"), row("step-2")]).is_none());
+    }
 
     #[test]
     fn editing_manual_text_keeps_the_capture_and_ordered_step_ids() {

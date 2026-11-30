@@ -5,9 +5,11 @@ use std::{
     fs,
     io::{self, Read as _, Write as _},
     path::Path,
+    time::SystemTime,
 };
 
-use gentle_core::manual::Draft;
+use gentle_core::manual::{Draft, MAX_DOCUMENT};
+use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
 use sha2::{Digest as _, Sha256};
 
 use super::super::manual::new_grant as random_token;
@@ -18,11 +20,7 @@ pub(super) fn save(data: &Path, draft: &mut Draft) -> io::Result<()> {
     let mut images = BTreeMap::new();
     let manifest = draft
         .encode_document(|capture| {
-            let hash: String = Sha256::digest(&capture.png)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            let name = format!("capture-{hash}.png");
+            let name = capture_filename(&capture.png);
             images.insert(name.clone(), capture.png.as_slice());
             name
         })
@@ -30,11 +28,7 @@ pub(super) fn save(data: &Path, draft: &mut Draft) -> io::Result<()> {
     let nonce =
         random_token().ok_or_else(|| io::Error::other("Could not generate a draft token"))?;
     let id = draft.saved_id().unwrap_or(&nonce).to_owned();
-    if id.len() != 43
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-    {
+    if !valid_id(&id) {
         return Err(invalid("Invalid draft ID"));
     }
     let root = data.join("manual-drafts");
@@ -90,6 +84,98 @@ pub(super) fn save(data: &Path, draft: &mut Draft) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn load(data: &Path, id: &str) -> io::Result<Draft> {
+    let root = data.join("manual-drafts");
+    require_directory(&root)?;
+    read_draft(&root.canonicalize()?, id).map(|(draft, _)| draft)
+}
+
+pub(super) struct SavedDraft {
+    pub id: String,
+    pub title: String,
+    pub saved_at: SystemTime,
+}
+
+pub(super) fn list(data: &Path) -> io::Result<Vec<SavedDraft>> {
+    let root = data.join("manual-drafts");
+    match require_directory(&root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result?,
+    }
+    let root = root.canonicalize()?;
+    let mut drafts: Vec<_> = fs::read_dir(&root)?
+        .filter_map(|entry| {
+            let id = entry.ok()?.file_name().into_string().ok()?;
+            let (draft, saved_at) = read_draft(&root, &id).ok()?;
+            Some(SavedDraft {
+                id,
+                title: draft.title().into(),
+                saved_at,
+            })
+        })
+        .collect();
+    drafts.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(drafts)
+}
+
+fn read_draft(root: &Path, id: &str) -> io::Result<(Draft, SystemTime)> {
+    if !valid_id(id) {
+        return Err(invalid("Invalid draft ID"));
+    }
+    let folder = root.join(id);
+    require_directory(&folder)?;
+    if folder.canonicalize()? != folder {
+        return Err(invalid("Invalid manual drafts folder"));
+    }
+    let (manifest, saved_at) = read_file(&folder.join(MANIFEST), MAX_DOCUMENT)?;
+    let draft = Draft::decode_document(id.to_owned(), &manifest, |name, dimensions, limit| {
+        let (png, _) = read_file(&folder.join(name), limit).ok()?;
+        if capture_filename(&png) != name {
+            return None;
+        }
+        let decoder = ImageReader::with_format(io::Cursor::new(&png), ImageFormat::Png)
+            .into_decoder()
+            .ok()?;
+        if decoder.dimensions() != (dimensions[0], dimensions[1]) {
+            return None;
+        }
+        DynamicImage::from_decoder(decoder).ok()?;
+        Some(png)
+    })
+    .ok_or_else(|| invalid("Invalid manual draft or capture"))?;
+    Ok((draft, saved_at))
+}
+
+fn read_file(path: &Path, limit: usize) -> io::Result<(Vec<u8>, SystemTime)> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > limit as u64 || path.canonicalize()? != path {
+        return Err(invalid("Invalid manual draft file"));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(invalid("Manual draft file exceeds storage limits"));
+    }
+    Ok((bytes, meta.modified()?))
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 43
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn capture_filename(png: &[u8]) -> String {
+    let hash: String = Sha256::digest(png)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("capture-{hash}.png")
+}
+
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::File::create_new(path)?;
     file.write_all(bytes)?;
@@ -111,7 +197,7 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gentle_core::manual::Capture;
+    use gentle_core::manual::{Capture, Pairing, Rectangle};
     use std::path::PathBuf;
 
     struct Temp(PathBuf);
@@ -139,6 +225,12 @@ mod tests {
             8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 252, 255, 31,
             0, 3, 3, 2, 0, 239, 162, 167, 91, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
         ];
+        let mark = Rectangle {
+            x: 0.1,
+            y: 0.2,
+            width: 0.3,
+            height: 0.4,
+        };
         let mut draft = Draft::default();
         draft.edit_manual_text("Setup".into(), "Start here".into());
         let step = draft.append_step(
@@ -146,10 +238,10 @@ mod tests {
             Capture {
                 png: png.to_vec(),
                 dimensions: [1, 1],
-                marks: vec![],
+                marks: vec![mark],
             },
         );
-        draft.append_pending_step("g1", "Needs review".into(), None);
+        draft.append_pending_step("g47", "Needs review".into(), None);
         assert!(draft.edit_step_text(&step, "Select Next".into(), "First page".into()));
         assert!(draft.is_dirty());
         assert!(draft.saved_id().is_none());
@@ -185,6 +277,33 @@ mod tests {
         );
         assert_eq!(json["steps"][1]["pairing"], "pending");
         assert!(json["steps"][1]["capture"].is_null());
+        let mut draft = load(&dir.0, &saved_id).unwrap();
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.saved_id(), Some(saved_id.as_str()));
+        assert_eq!((draft.title(), draft.intro()), ("Setup", "Start here"));
+        let [first, pending] = draft.steps() else {
+            panic!("expected two steps")
+        };
+        assert_eq!(first.id, step);
+        assert_eq!(
+            (&*first.instruction, &*first.notes),
+            ("Select Next", "First page")
+        );
+        assert_eq!(first.pairing, Pairing::Confirmed);
+        let capture = first.capture.as_ref().unwrap();
+        assert_eq!(capture.png, png);
+        assert_eq!(capture.dimensions, [1, 1]);
+        assert_eq!(capture.marks, [mark]);
+        assert_eq!(pending.id, "step-g47");
+        assert_eq!(pending.instruction, "Needs review");
+        assert_eq!(pending.pairing, Pairing::Pending);
+        assert!(pending.capture.is_none());
+        let capture = Capture {
+            png: png.to_vec(),
+            dimensions: [1, 1],
+            marks: vec![],
+        };
+        assert_eq!(draft.append_step("Continue".into(), capture), "step-48");
         draft.edit_manual_text("Updated".into(), "Start here".into());
         assert!(draft.is_dirty());
         assert_eq!(manifest(), json);
@@ -194,6 +313,186 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
         assert_eq!(manifest()["title"], "Updated");
+    }
+
+    #[test]
+    fn manual_store_lists_newest_first_and_skips_broken_drafts() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = Temp::new();
+        let mut draft = Draft::default();
+        for (title, time) in [("Latest", 30), ("Older", 10), ("Broken", 20)] {
+            draft.edit_manual_text(title.into(), String::new());
+            save(&dir.0, &mut draft).unwrap();
+            let path = dir
+                .0
+                .join("manual-drafts")
+                .join(draft.saved_id().unwrap())
+                .join(MANIFEST);
+            if title == "Broken" {
+                fs::write(&path, b"{").unwrap();
+            }
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(time))
+                .unwrap();
+            draft = Draft::default();
+        }
+        let drafts = list(&dir.0).unwrap();
+        assert_eq!(
+            drafts
+                .iter()
+                .map(|item| (
+                    item.title.as_str(),
+                    item.saved_at.duration_since(UNIX_EPOCH).unwrap().as_secs()
+                ))
+                .collect::<Vec<_>>(),
+            [("Latest", 30), ("Older", 10)]
+        );
+        assert_eq!(load(&dir.0, &drafts[0].id).unwrap().title(), "Latest");
+    }
+
+    #[test]
+    fn manual_store_rejects_untrusted_documents() {
+        let dir = Temp::new();
+        let mut current = Draft::default();
+        save(&dir.0, &mut current).unwrap();
+        let id = current.saved_id().unwrap().to_owned();
+        current.edit_manual_text("Unsaved".into(), "Keep this".into());
+        let folder = dir.0.join("manual-drafts").join(&id);
+        let path = folder.join(MANIFEST);
+        let valid = fs::read(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        let name = "capture-".to_string() + &"0".repeat(64) + ".png";
+        let step = |file: &str, dims, marks| {
+            serde_json::json!({
+                "id":"step-1", "instruction":"Next", "notes":"", "pairing":"confirmed",
+                "capture":{"file":file, "dimensions":dims, "marks":marks}
+            })
+        };
+        let with_step = |step| {
+            let mut json = json.clone();
+            json["steps"] = serde_json::json!([step]);
+            serde_json::to_vec(&json).unwrap()
+        };
+        let reject = |current: &mut Draft, bytes| {
+            fs::write(&path, bytes).unwrap();
+            match load(&dir.0, &id) {
+                Ok(loaded) => {
+                    *current = loaded;
+                    panic!("accepted invalid draft");
+                }
+                Err(err) => assert_ne!(err.kind(), io::ErrorKind::Unsupported),
+            }
+            assert_eq!((current.title(), current.intro()), ("Unsaved", "Keep this"));
+            assert_eq!(current.saved_id(), Some(id.as_str()));
+            assert!(current.is_dirty());
+            assert!(current.steps().is_empty());
+        };
+        let empty = serde_json::json!([]);
+        reject(&mut current, b"{".to_vec());
+        let mut oversized = valid;
+        oversized.resize(1024 * 1024 + 1, b' ');
+        reject(&mut current, oversized);
+        reject(
+            &mut current,
+            br#"{"version":2,"title":"","intro":"","steps":[]}"#.to_vec(),
+        );
+        reject(
+            &mut current,
+            br#"{"title":"","intro":"","steps":[]}"#.to_vec(),
+        );
+        reject(
+            &mut current,
+            with_step(step("../capture.png", [1, 1], empty.clone())),
+        );
+        reject(
+            &mut current,
+            with_step(step("capture.png", [1, 1], empty.clone())),
+        );
+        reject(&mut current, with_step(step(&name, [1, 1], empty.clone())));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        fs::write(folder.join(&name), &png).unwrap();
+        reject(&mut current, with_step(step(&name, [1, 1], empty.clone())));
+        let correct_name = capture_filename(&png);
+        fs::write(folder.join(&correct_name), &png).unwrap();
+        reject(
+            &mut current,
+            with_step(step(&correct_name, [2, 1], empty.clone())),
+        );
+        reject(
+            &mut current,
+            with_step(step(
+                &correct_name,
+                [1, 1],
+                serde_json::json!([
+                    {"x":0.8,"y":0.1,"width":0.3,"height":0.5}
+                ]),
+            )),
+        );
+        let truncated = &png[..33];
+        let name = capture_filename(truncated);
+        fs::write(folder.join(&name), truncated).unwrap();
+        reject(&mut current, with_step(step(&name, [1, 1], empty)));
+    }
+
+    #[gpui::test]
+    fn manual_editor_opens_only_clean_drafts_and_invalidates_old_pairings(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::{BrowserView, ManualEditor};
+        use gpui_kit::{AppContext as _, Modifiers, VisualTestContext};
+
+        let dir = Temp::new();
+        cx.update(gpui_kit::init);
+        let mut browser = None;
+        let mut ids = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| BrowserView::new(dir.0.clone(), window, cx));
+            let (step, id) = view.update(cx, |view, _| {
+                let step = view.append_pending_capture("Previous step".into(), None, "grant", 1);
+                save(&dir.0, view.manual_draft_mut()).unwrap();
+                let id = view.manual_draft().saved_id().unwrap().to_owned();
+                view.manual_draft_mut()
+                    .edit_manual_text("Unsaved".into(), String::new());
+                (step, id)
+            });
+            ids = Some((step, id));
+            browser = Some(view.clone());
+            let mut editor = ManualEditor::new(&view, window, cx);
+            editor.list_drafts(Some(dir.0.clone()), cx);
+            editor
+        });
+        let browser = browser.unwrap();
+        let (step, id) = ids.unwrap();
+        let click = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let at = cx.debug_bounds("manual-draft-row-0").unwrap().center();
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        };
+        click(cx);
+        browser.update(cx, |view, _| {
+            assert!(view.manual_draft().is_dirty());
+            assert_eq!(view.manual_draft().title(), "Unsaved");
+            view.manual_draft_mut().mark_saved(id.clone());
+        });
+        let generation = browser.read_with(cx, |view, _| view.manual_generation());
+        click(cx);
+        browser.update(cx, |view, _| {
+            assert!(!view.manual_draft().is_dirty());
+            assert_eq!(view.manual_draft().title(), "");
+            assert!(view.take_pending_capture(&step, "grant", 1).is_none());
+            assert!(!view.confirm_manual_step(&step, generation));
+            let next = view.append_pending_capture("Continued".into(), None, "grant", 1);
+            let number = |id: &str| id.strip_prefix("step-g").unwrap().parse::<u64>().unwrap();
+            assert!(number(&next) > number(&step));
+        });
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub struct BrowserView {
     agent: Option<FloatingAgent>,
     agent_resume: Option<PathBuf>,
     manual_draft: Draft,
+    manual_generation: u64,
     pending_captures: HashMap<String, PendingCapture>,
     _observe: Subscription,
 }
@@ -73,6 +74,7 @@ impl BrowserView {
             agent: None,
             agent_resume: None,
             manual_draft: Draft::default(),
+            manual_generation: 0,
             pending_captures: HashMap::new(),
             _observe: observe,
         }
@@ -136,9 +138,10 @@ impl BrowserView {
         let (capture, context) = evidence.unzip();
         // Operation IDs are process-wide; a different tab's step ID cannot
         // alias a local pending capture even if the drafts are the same size.
-        let id =
-            self.manual_draft
-                .append_pending_step(&automation::next_id(), instruction, capture);
+        let key = automation::next_id_after(self.manual_draft.last_step_number());
+        let id = self
+            .manual_draft
+            .append_pending_step(&key, instruction, capture);
         self.pending_captures
             .retain(|_, pending| pending.grant == grant && pending.conversation == conversation);
         self.pending_captures.insert(
@@ -167,8 +170,22 @@ impl BrowserView {
             .map(|pending| pending.context)
     }
 
-    pub(in crate::features) fn confirm_manual_step(&mut self, id: &str) {
+    pub(in crate::features) fn manual_generation(&self) -> u64 {
+        self.manual_generation
+    }
+
+    pub(in crate::features) fn confirm_manual_step(&mut self, id: &str, generation: u64) -> bool {
+        if generation != self.manual_generation {
+            return false;
+        }
         self.manual_draft.confirm_step(id);
+        true
+    }
+
+    pub(super) fn replace_manual_draft(&mut self, draft: Draft) {
+        self.pending_captures.clear();
+        self.manual_generation += 1;
+        self.manual_draft = draft;
     }
 
     pub(in crate::features) fn manual_draft(&self) -> &Draft {

@@ -120,6 +120,11 @@ pub(in crate::features) async fn run(
 pub(super) fn next_id() -> String {
     format!("g{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
+pub(super) fn next_id_after(floor: u64) -> String {
+    NEXT.fetch_max(floor + 1, Ordering::Relaxed);
+    next_id()
+}
+
 /// A page an agent just opened: wait until it loaded; its state.
 pub async fn opened(surface: Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Value {
     if let Err(answer) = running(&surface, cx).await {

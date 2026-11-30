@@ -2,6 +2,9 @@
 
 mod store;
 
+use std::path::PathBuf;
+use std::time::UNIX_EPOCH;
+
 use gentle_core::manual::{Draft, Pairing};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -23,7 +26,8 @@ pub(in crate::features) struct ManualEditor {
     title: Entity<InputState>,
     intro: Entity<TextareaState>,
     steps: Vec<StepInputs>,
-    save_failed: bool,
+    error: Option<&'static str>,
+    drafts: Option<(PathBuf, Vec<store::SavedDraft>)>,
     _subscriptions: [Subscription; 3],
 }
 
@@ -60,7 +64,8 @@ impl ManualEditor {
             title,
             intro,
             steps: Vec::new(),
-            save_failed: false,
+            error: None,
+            drafts: None,
             _subscriptions: subscriptions,
         }
     }
@@ -121,8 +126,77 @@ impl ManualEditor {
         if let Some(data) = crate::shared::data_dir::app() {
             self.edit_draft(cx, |draft| saved = store::save(&data, draft).is_ok());
         }
-        self.save_failed = !saved;
+        self.error = (!saved).then_some("Could not save manual draft.");
         cx.notify();
+    }
+
+    fn list_drafts(&mut self, data: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.drafts = data.and_then(|data| Some((data.clone(), store::list(&data).ok()?)));
+        self.error = self
+            .drafts
+            .is_none()
+            .then_some("Could not list manual drafts.");
+        cx.notify();
+    }
+
+    fn choose_draft(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(browser), Some((data, _))) = (self.browser.upgrade(), self.drafts.as_ref())
+        else {
+            return;
+        };
+        if browser.read(cx).manual_draft().is_dirty() {
+            self.error = Some("Save the current draft before opening another.");
+            cx.notify();
+            return;
+        }
+        let Ok(loaded) = store::load(data, id) else {
+            self.error = Some("Could not open manual draft.");
+            cx.notify();
+            return;
+        };
+        browser.update(cx, |browser, cx| {
+            browser.replace_manual_draft(loaded);
+            cx.notify();
+        });
+        let mut editor = Self::new(&browser, window, cx);
+        editor.focus = self.focus.clone();
+        *self = editor;
+        cx.notify();
+    }
+
+    fn draft_list(&self, drafts: &[store::SavedDraft], cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("manual-draft-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .when(drafts.is_empty(), |body| {
+                body.text_color(ui::muted())
+                    .child(t("No saved manual drafts."))
+            })
+            .children(drafts.iter().enumerate().map(|(index, draft)| {
+                let day = draft.saved_at.duration_since(UNIX_EPOCH).map_or_else(
+                    |err| -((err.duration().as_secs() / 86400) as i64) - 1,
+                    |age| (age.as_secs() / 86400) as i64,
+                );
+                let date = gentle_core::genui::timeline::date_of(day);
+                let title = if draft.title.trim().is_empty() {
+                    t("Untitled draft")
+                } else {
+                    &draft.title
+                };
+                let id = draft.id.clone();
+                Button::new(SharedString::from(id.clone()))
+                    .debug_selector(|| format!("manual-draft-row-{index}"))
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .label(format!("{title} · {date}"))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.choose_draft(&id, window, cx)),
+                    )
+            }))
     }
 }
 
@@ -166,8 +240,8 @@ impl Render for ManualEditor {
         let draft = browser.as_ref().map(|view| view.read(cx).manual_draft());
         let steps = draft.map_or(&[][..], Draft::steps);
         let dirty = draft.is_some_and(Draft::is_dirty);
-        let status = if self.save_failed {
-            Some((t("Could not save manual draft."), ui::danger()))
+        let status = if let Some(error) = self.error {
+            Some((t(error), ui::danger()))
         } else if dirty {
             Some((t("Unsaved changes"), ui::muted()))
         } else if draft.is_some_and(|draft| draft.saved_id().is_some()) {
@@ -175,7 +249,7 @@ impl Render for ManualEditor {
         } else {
             None
         };
-        let body = div()
+        let steps_view = div()
             .id("manual-editor-steps")
             .flex_1()
             .min_h_0()
@@ -229,6 +303,11 @@ impl Render for ManualEditor {
                             )
                     })),
             );
+        let body = if let Some((_, drafts)) = &self.drafts {
+            self.draft_list(drafts, cx).into_any_element()
+        } else {
+            steps_view.into_any_element()
+        };
         let (backdrop, panel) = ui::screen(Some(760.));
         backdrop
             .occlude()
@@ -247,7 +326,11 @@ impl Render for ManualEditor {
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ui::fg())
-                                    .child(t("Edit manual")),
+                                    .child(t(if self.drafts.is_some() {
+                                        "Open draft"
+                                    } else {
+                                        "Edit manual"
+                                    })),
                             )
                             .child(
                                 Button::new("manual-editor-close")
@@ -275,14 +358,35 @@ impl Render for ManualEditor {
                                 d.text_xs().text_color(color).child(label)
                             }))
                             .child(
-                                Button::new("manual-editor-save")
-                                    .debug_selector(|| "manual-editor-save".into())
-                                    .primary()
+                                Button::new("manual-editor-open")
+                                    .debug_selector(|| "manual-editor-open".into())
+                                    .ghost()
                                     .small()
-                                    .label(t("Save"))
-                                    .disabled(!dirty)
-                                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                            ),
+                                    .label(t(if self.drafts.is_some() {
+                                        "Back"
+                                    } else {
+                                        "Open draft"
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.drafts.take().is_some() {
+                                            this.error = None;
+                                            cx.notify();
+                                        } else {
+                                            this.list_drafts(crate::shared::data_dir::app(), cx);
+                                        }
+                                    })),
+                            )
+                            .when(self.drafts.is_none(), |footer| {
+                                footer.child(
+                                    Button::new("manual-editor-save")
+                                        .debug_selector(|| "manual-editor-save".into())
+                                        .primary()
+                                        .small()
+                                        .label(t("Save"))
+                                        .disabled(!dirty)
+                                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                                )
+                            }),
                     ),
             ))
     }
