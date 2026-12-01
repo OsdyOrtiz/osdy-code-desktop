@@ -23,12 +23,17 @@ use ::windows::{
             Console::{
                 GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
             },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, SetInformationJobObject,
+            },
             Threading::{
-                CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
                 EXTENDED_STARTUPINFO_PRESENT, INFINITE, InitializeProcThreadAttributeList,
                 LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                PROCESS_INFORMATION, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-                WaitForSingleObject,
+                PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
+                UpdateProcThreadAttribute, WaitForSingleObject,
             },
         },
     },
@@ -43,8 +48,9 @@ pub(in crate::features::browser::chrome) fn spawn(
     program: &Path,
     profile: &Path,
     url: &str,
+    broker_program: &Path,
 ) -> io::Result<(process::Child, ChildStdout, ChildStdin)> {
-    let mut child = pi_rpc::command(std::env::current_exe()?)
+    let mut child = pi_rpc::command(broker_program)
         .arg(BROKER_FLAG)
         .arg(program)
         .arg(profile)
@@ -72,7 +78,10 @@ pub(crate) fn run_broker(mut args: impl Iterator<Item = OsString>) -> i32 {
     else {
         return 2;
     };
-    if !program.is_file() || profile.as_os_str().is_empty() {
+    if !program.is_file()
+        || profile.as_os_str().is_empty()
+        || profile.metadata().is_ok_and(|metadata| !metadata.is_dir())
+    {
         return 2;
     }
     match broker(program, profile, url) {
@@ -89,14 +98,17 @@ fn broker(program: &Path, profile: &Path, url: &str) -> io::Result<()> {
     let stdout = take_stdio(STD_OUTPUT_HANDLE)?;
     let (browser_read, broker_write) = io::pipe()?;
     let (broker_read, browser_write) = io::pipe()?;
-    let child = launch(program, profile, url, browser_read, browser_write)?;
+    // Keep the only job handle in the broker, even while draining stdout.
+    let (child, _job) = launch(program, profile, url, browser_read, browser_write)?;
 
+    let (drained, output_finished) = mpsc::channel();
     let result = (|| {
         let (done, finished) = mpsc::channel();
         let output_done = done.clone();
         thread::Builder::new().spawn(move || {
-            // `relay` owns stdout so the app gets EOF before Chrome is reaped.
-            let _ = output_done.send(relay(broker_read, stdout));
+            let result = relay(broker_read, stdout);
+            let _ = drained.send(());
+            let _ = output_done.send(result);
         })?;
         thread::Builder::new().spawn(move || {
             // An app-side EOF closes Chrome's input before asking it to exit.
@@ -115,9 +127,10 @@ fn broker(program: &Path, profile: &Path, url: &str) -> io::Result<()> {
             }
         }
     })();
-    // Do not join the other relay: it can still be blocked on a pipe. The
-    // broker exits after Chrome is gone and the OS closes remaining streams.
     child.finish()?;
+    // Flush already-written CDP bytes, but do not wait indefinitely for a
+    // blocked reader or a descendant that still holds a pipe open.
+    let _ = output_finished.recv_timeout(Duration::from_secs(1));
     result
 }
 
@@ -141,7 +154,7 @@ fn launch(
     url: &str,
     read: PipeReader,
     write: PipeWriter,
-) -> io::Result<Child> {
+) -> io::Result<(Child, OwnedHandle)> {
     let handles = [HANDLE(read.as_raw_handle()), HANDLE(write.as_raw_handle())];
     let program_wide = nul_terminated(program.as_os_str())?;
     let cwd = pi_rpc::neutral_dir()
@@ -190,6 +203,26 @@ fn launch(
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.lpAttributeList = attrs.0;
+
+    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(win_error)?;
+    let owned_job = unsafe { OwnedHandle::from_raw_handle(job.0) };
+    let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+            LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    }
+    .map_err(win_error)?;
+
     let mut process = PROCESS_INFORMATION::default();
     let result = unsafe {
         (|| {
@@ -202,7 +235,7 @@ fn launch(
                 None,
                 None,
                 true,
-                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
                 None,
                 PCWSTR(cwd.as_ref().map_or(std::ptr::null(), |cwd| cwd.as_ptr())),
                 &startup.StartupInfo,
@@ -214,10 +247,18 @@ fn launch(
     drop(read);
     drop(write);
     result.map_err(win_error)?;
-    unsafe {
-        drop(OwnedHandle::from_raw_handle(process.hThread.0));
-        Ok(Child(OwnedHandle::from_raw_handle(process.hProcess.0)))
+    let child = Child(unsafe { OwnedHandle::from_raw_handle(process.hProcess.0) });
+    let _thread = unsafe { OwnedHandle::from_raw_handle(process.hThread.0) };
+    // Chrome must not run or spawn children until it belongs to the job.
+    if let Err(error) = unsafe { AssignProcessToJobObject(job, process.hProcess) } {
+        child.terminate()?;
+        return Err(win_error(error));
     }
+    if unsafe { ResumeThread(process.hThread) } == u32::MAX {
+        // Dropping the job on this error also terminates the suspended child.
+        return Err(io::Error::last_os_error());
+    }
+    Ok((child, owned_job))
 }
 
 fn nul_terminated(value: &OsStr) -> io::Result<Vec<u16>> {
@@ -282,15 +323,20 @@ impl Child {
 
     fn finish(self) -> io::Result<()> {
         if !self.exited(1_000)? {
-            let handle = HANDLE(self.0.as_raw_handle());
-            // Chrome may exit between the timed wait and TerminateProcess.
-            if let Err(error) = unsafe { TerminateProcess(handle, 1) }
-                && !self.exited(0)?
-            {
-                return Err(win_error(error));
-            }
-            self.exited(INFINITE)?;
+            self.terminate()?;
         }
+        Ok(())
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        let handle = HANDLE(self.0.as_raw_handle());
+        // Chrome may already have exited when TerminateProcess is called.
+        if let Err(error) = unsafe { TerminateProcess(handle, 1) }
+            && !self.exited(0)?
+        {
+            return Err(win_error(error));
+        }
+        self.exited(INFINITE)?;
         Ok(())
     }
 }

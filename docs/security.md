@@ -21,7 +21,7 @@ The app controls the browser over a pair of Chrome DevTools Protocol (CDP) pipes
 
 A brief inheritance window is accepted. On macOS, a process the app spawns concurrently between `pipe()` and setting close-on-exec could inherit a pipe end; the agent's RPC stdio pipes have the same exposure.
 
-On Windows the app starts a hidden broker process. The broker creates the CDP pipes, launches Chrome with a handle allowlist, and relays the bytes over its own stdin and stdout. Only the broker ever holds inheritable CDP pipe handles, and it spawns no other children. Rust's standard library creates the broker's stdio pipes under its spawn lock, with the same inheritance exposure as the agent's RPC stdio pipes.
+On Windows the app starts a hidden broker process. The broker creates the CDP pipes, launches Chrome with a handle allowlist, and relays the bytes over its own stdin and stdout. Only the broker ever holds inheritable CDP pipe handles, and it spawns no other children. Chrome starts suspended and must join the broker's kill-on-close job before it can run. The job ends Chrome and its descendants when the broker exits, even if the app has to terminate the broker. Rust's standard library creates the broker's stdio pipes under its spawn lock, with the same inheritance exposure as the agent's RPC stdio pipes.
 
 ## Automatic checks
 

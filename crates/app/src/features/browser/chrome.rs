@@ -254,7 +254,22 @@ pub(super) async fn start(
             Message::new("Could not find the app data directory for the manual browser.")
         })?
         .join("manual-browser");
-    Chrome::launch(&program, &profile, url, navigation).await
+    Chrome::launch(
+        &program,
+        &profile,
+        url,
+        navigation,
+        #[cfg(windows)]
+        &std::env::current_exe().map_err(launch_error)?,
+    )
+    .await
+}
+
+fn launch_error(error: io::Error) -> Message {
+    Message::with_error(
+        "Could not launch the external manual browser: {error}",
+        error,
+    )
 }
 
 impl Chrome {
@@ -280,15 +295,17 @@ impl Chrome {
         profile_dir: &Path,
         url: &str,
         navigation: Sender<String>,
+        #[cfg(windows)] broker_program: &Path,
     ) -> Result<Self, Message> {
         let profile = Profile::acquire()?;
-        let (mut child, read, write) =
-            pipes::spawn(program, profile_dir, url).map_err(|error| {
-                Message::with_error(
-                    "Could not launch the external manual browser: {error}",
-                    error,
-                )
-            })?;
+        let (mut child, read, write) = pipes::spawn(
+            program,
+            profile_dir,
+            url,
+            #[cfg(windows)]
+            broker_program,
+        )
+        .map_err(launch_error)?;
         let wire = Wire::new(read, write, navigation);
         let watcher = wire.clone();
         let (done, stopped) = async_channel::bounded(1);
@@ -559,6 +576,15 @@ mod tests {
         std::fs::create_dir(&scratch.0).unwrap();
         let program = crate::platform::browsers::locate_manual(None)
             .expect("install a supported Chromium browser");
+        // Cargo also builds the app for integration tests; this unit test
+        // runs from the profile's deps directory, not from the app binary.
+        #[cfg(windows)]
+        let broker_program = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .and_then(Path::parent)
+            .expect("Cargo test profile directory")
+            .join("gentle-shell-gpui.exe");
         cx.update(gpui_kit::init);
         let executor = cx.executor();
         // Real CDP replies and timers wake GPUI tasks from outside the test thread.
@@ -571,9 +597,16 @@ mod tests {
             let scratch_path = scratch.0.clone();
             window.spawn(cx, async move |cx| {
                 let navigation = async_channel::bounded(1);
-                let browser = Chrome::launch(&program, &scratch_path, "about:blank", navigation.0.clone())
-                    .await
-                    .unwrap();
+                let browser = Chrome::launch(
+                    &program,
+                    &scratch_path,
+                    "about:blank",
+                    navigation.0.clone(),
+                    #[cfg(windows)]
+                    &broker_program,
+                )
+                .await
+                .unwrap();
                 let page = browser.page.clone();
                 entity.update(cx, |surface, cx| surface.set_external(browser, navigation, cx));
                 let dimensions = page
