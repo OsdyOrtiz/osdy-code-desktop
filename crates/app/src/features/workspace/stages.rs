@@ -17,11 +17,6 @@ use gentle_core::workspaces::layout::{DockOverlay, WidthAllocation};
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::{ActiveTheme as _, Selectable};
 
-// The title bar's Browser button: a child of this module so it reuses the
-// private stage operations (showing a card, its summary).
-#[path = "browser_launcher.rs"]
-mod browser_launcher;
-
 /// One web page, shown (floating, or docked in the window's right column) or
 /// kept in the tray.
 pub(super) struct Stage {

@@ -498,7 +498,6 @@ impl Render for Workspace {
                                         devices_docked || devices_floating || devices_overlay,
                                         cx,
                                     ))
-                                    .child(self.render_browser_button(cx))
                                     .children(self.render_tray(cx))
                                     .child({
                                         let weak = cx.entity().downgrade();
