@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use gentle_core::background::{Background, Light};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
@@ -839,6 +840,34 @@ pub fn screen(width: Option<f32>) -> (Div, Div) {
         .shadow_2xl()
         .overflow_hidden();
     (backdrop, panel)
+}
+
+/// Activate a button in the external-browser workflow even if AppKit only
+/// delivers the focusing press. Normal mouse and keyboard activation stay on
+/// Button's click path. Pass false for disabled or busy actions.
+pub fn click_through(
+    button: Button,
+    enabled: bool,
+    action: impl Fn(&(), &mut Window, &mut App) + 'static,
+) -> Button {
+    if !enabled {
+        return button;
+    }
+    let action = std::rc::Rc::new(action);
+    let press = action.clone();
+    button
+        .on_mouse_down(gpui_kit::MouseButton::Left, move |event, window, cx| {
+            if event.first_mouse {
+                window.prevent_default();
+                cx.stop_propagation();
+                press(&(), window, cx);
+            }
+        })
+        .on_click(move |event, window, cx| {
+            if !event.first_focus() {
+                action(&(), window, cx);
+            }
+        })
 }
 
 /// Header row for [`screen`] panels.

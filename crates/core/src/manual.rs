@@ -205,6 +205,41 @@ impl Draft {
         true
     }
 
+    /// Move a step into a gap in the destination process, indexed before removal.
+    pub fn move_step_to(&mut self, id: &str, process: u64, gap: usize) -> bool {
+        if self.process(process).is_none() {
+            return false;
+        }
+        let Some(source) = self.steps.iter().position(|step| step.id == id) else {
+            return false;
+        };
+        let mut destination = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| (step.process_id == process).then_some(index));
+        let mut previous = None;
+        for _ in 0..gap {
+            let Some(index) = destination.next() else {
+                return false;
+            };
+            previous = Some(index);
+        }
+        let next = destination.next();
+        if previous == Some(source) || next == Some(source) {
+            return false;
+        }
+        let insertion = next
+            .or_else(|| previous.map(|last| last + 1))
+            .unwrap_or(source);
+        let mut step = self.steps.remove(source);
+        step.process_id = process;
+        self.steps
+            .insert(insertion - usize::from(insertion > source), step);
+        self.dirty = true;
+        true
+    }
+
     pub fn delete_step(&mut self, id: &str) -> bool {
         let Some(index) = self.steps.iter().position(|step| step.id == id) else {
             return false;
@@ -529,6 +564,57 @@ mod tests {
             crop: None,
             marks: vec![],
         }
+    }
+
+    #[test]
+    fn arbitrary_step_moves_preserve_identity_and_use_process_local_gaps() {
+        let mut draft = Draft::default();
+        let first = draft.create_process("First".into(), String::new()).unwrap();
+        let second = draft
+            .create_process("Second".into(), String::new())
+            .unwrap();
+        let empty = draft.create_process("Empty".into(), String::new()).unwrap();
+        let a = draft
+            .append_step_to(first, "g1", "A".into(), Some(capture()), Pairing::Confirmed)
+            .unwrap();
+        let c = draft
+            .append_step_to(second, "g2", "C".into(), None, Pairing::Pending)
+            .unwrap();
+        let b = draft
+            .append_step_to(first, "g3", "B".into(), None, Pairing::Pending)
+            .unwrap();
+        draft.edit_step_text(&a, "A".into(), "Keep notes".into());
+        draft.mark_saved("saved".into());
+
+        for (id, process, gap) in [
+            ("unknown", first, 0),
+            (&a, 0, 0),
+            (&a, first, 0),
+            (&a, first, 1),
+            (&a, second, 2),
+        ] {
+            assert!(!draft.move_step_to(id, process, gap));
+        }
+        assert_eq!(instructions(&draft, first), ["A", "B"]);
+        assert_eq!(instructions(&draft, second), ["C"]);
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.last_step_number(), 3);
+
+        assert!(draft.move_step_to(&a, first, 2));
+        assert_eq!(instructions(&draft, first), ["B", "A"]);
+        assert!(draft.move_step_to(&a, second, 0));
+        assert!(draft.move_step_to(&b, second, 1));
+        assert_eq!(instructions(&draft, second), ["A", "B", "C"]);
+        assert!(draft.move_step_to(&c, empty, 0));
+        assert_eq!(instructions(&draft, empty), ["C"]);
+        let kept = draft.steps_in_process(second).next().unwrap();
+        assert_eq!(
+            (&kept.id, kept.pairing, kept.notes.as_str()),
+            (&a, Pairing::Confirmed, "Keep notes")
+        );
+        assert!(kept.capture.is_some());
+        assert_eq!(draft.last_step_number(), 3);
+        assert!(draft.is_dirty());
     }
 
     fn instructions(draft: &Draft, process: u64) -> Vec<&str> {

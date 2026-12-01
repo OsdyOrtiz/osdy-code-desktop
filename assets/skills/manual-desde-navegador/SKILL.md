@@ -25,7 +25,7 @@ Use this skill when asked to document a browser workflow as a user manual. Ask w
 | --- | --- |
 | Fixable `mark_skipped` (e.g. `outside_viewport`) | Bring the control fully into view or fix the target, then capture again before acting. Use the new ID; flag the earlier pending step for cleanup. |
 | No image or reliable target rectangle after correction | Keep the step; do not guess a crop or highlight. |
-| Pairing unconfirmed (`paired: false` or no matching action) | Leave the step pending; only the user can manually verify an existing capture in **Edit manual**. |
+| Pairing unconfirmed (`paired: false` or no matching action) | Keep the step as is; the user reviews, replaces or deletes captures in the manual editor. |
 
 ## Execution Steps
 

@@ -16,9 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use gentle_core::manual::{
-    Capture, Draft, MAX_CAPTURE_DIMENSION, MAX_PNG, Pairing, Process, Step, StepDirection,
-};
+use gentle_core::manual::{Capture, Draft, MAX_CAPTURE_DIMENSION, MAX_PNG, Process, Step};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -155,41 +153,46 @@ pub(in crate::features) fn confirm_unsaved(
                     .w_full()
                     .gap_2()
                     .justify_end()
-                    .child(
+                    .child(ui::click_through(
                         Button::new("manual-unsaved-cancel")
                             .debug_selector(|| "manual-unsaved-cancel".into())
-                            .ghost()
+                            .secondary()
                             .small()
-                            .label(t("Cancel"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
+                            .label(t("Cancel")),
+                        true,
+                        |_, window, cx| window.close_dialog(cx),
+                    ))
+                    .child(ui::click_through(
                         Button::new("manual-unsaved-discard")
                             .debug_selector(|| "manual-unsaved-discard".into())
                             .danger()
                             .small()
-                            .label(t(discard))
-                            .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                discard_draft(window, cx);
-                            }),
-                    )
-                    .child(
+                            .icon(Icon::new(IconName::Trash))
+                            .label(t(discard)),
+                        true,
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            discard_draft(window, cx);
+                        },
+                    ))
+                    .child(ui::click_through(
                         Button::new("manual-unsaved-save")
                             .debug_selector(|| "manual-unsaved-save".into())
                             .primary()
                             .small()
-                            .label(t("Save"))
-                            .on_click(move |_, window, cx| {
-                                if save_draft(&browser, cx) {
-                                    window.close_dialog(cx);
-                                    save(window, cx);
-                                } else {
-                                    failed.set(true);
-                                    window.refresh();
-                                }
-                            }),
-                    ),
+                            .icon(Icon::new(IconName::Save))
+                            .label(t("Save")),
+                        true,
+                        move |_, window, cx| {
+                            if save_draft(&browser, cx) {
+                                window.close_dialog(cx);
+                                save(window, cx);
+                            } else {
+                                failed.set(true);
+                                window.refresh();
+                            }
+                        },
+                    )),
             )
     });
 }
@@ -207,6 +210,8 @@ pub(in crate::features) struct ManualEditor {
     generation: u64,
     embedded: bool,
     selected_step: Option<String>,
+    editing_step: Option<String>,
+    storyboard: Option<WeakEntity<Self>>,
     storyboard_scroll: ScrollHandle,
     image_edit: Option<image_edit::ImageEdit>,
     error: Option<&'static str>,
@@ -222,10 +227,31 @@ struct ProcessInputs {
 }
 
 struct StepInputs {
+    scroll_anchor: ScrollAnchor,
     instruction: Entity<TextareaState>,
     notes: Entity<TextareaState>,
     image: Option<Arc<RenderImage>>,
     _subscriptions: [Subscription; 2],
+}
+
+#[derive(Clone)]
+struct StepDrag {
+    editor: EntityId,
+    generation: u64,
+    step: String,
+    title: String,
+}
+
+struct DraggedStep(String);
+
+impl Render for DraggedStep {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        ui::card()
+            .w(rems(10.))
+            .text_xs()
+            .truncate()
+            .child(self.0.clone())
+    }
 }
 
 impl EventEmitter<ManualEditorEvent> for ManualEditor {}
@@ -257,6 +283,8 @@ impl ManualEditor {
             generation: browser.read(cx).manual_generation(),
             embedded: false,
             selected_step: None,
+            editing_step: None,
+            storyboard: None,
             storyboard_scroll: ScrollHandle::new(),
             image_edit: None,
             error: None,
@@ -334,33 +362,43 @@ impl ManualEditor {
                         .w_full()
                         .gap_2()
                         .justify_end()
-                        .child(
+                        .child(ui::click_through(
                             Button::new("manual-delete-step-cancel")
                                 .debug_selector(|| "manual-delete-step-cancel".into())
-                                .ghost()
+                                .secondary()
                                 .small()
-                                .label(t("Cancel"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
+                                .label(t("Cancel")),
+                            true,
+                            |_, window, cx| window.close_dialog(cx),
+                        ))
+                        .child(ui::click_through(
                             Button::new("manual-delete-step-confirm")
                                 .debug_selector(|| "manual-delete-step-confirm".into())
                                 .danger()
                                 .small()
-                                .label(t("Delete step"))
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let _ = editor.update(cx, |editor, cx| {
-                                        let _ = editor.browser.update(cx, |browser, cx| {
-                                            if browser.manual_generation() == generation
-                                                && browser.delete_manual_step(&step)
-                                            {
+                                .icon(Icon::new(IconName::Trash))
+                                .label(t("Delete step")),
+                            true,
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = editor.update(cx, |editor, cx| {
+                                    let deleted = editor
+                                        .browser
+                                        .update(cx, |browser, cx| {
+                                            let deleted = browser.manual_generation() == generation
+                                                && browser.delete_manual_step(&step);
+                                            if deleted {
                                                 cx.notify();
                                             }
-                                        });
-                                    });
-                                }),
-                        ),
+                                            deleted
+                                        })
+                                        .unwrap_or(false);
+                                    if deleted {
+                                        editor.back_to_storyboard(window, cx);
+                                    }
+                                });
+                            },
+                        )),
                 )
         });
     }
@@ -398,6 +436,10 @@ impl ManualEditor {
                 if browser.read(cx).manual_generation() != generation {
                     return;
                 }
+                let replace = match &action {
+                    CaptureImport::Replace(step) => Some(step.clone()),
+                    CaptureImport::Add(_) => None,
+                };
                 editor.error = capture
                     .and_then(|capture| {
                         browser.update(cx, |browser, cx| {
@@ -416,18 +458,12 @@ impl ManualEditor {
                                     if !browser.replace_manual_capture(&step, capture) {
                                         return Err(import_error);
                                     }
-                                    if let Some(inputs) = editor.steps.get_mut(&step)
-                                        && let Some(old) = inputs.image.replace(image)
-                                    {
-                                        let _ = window.drop_image(old);
-                                    }
-                                    // The old image's editing session (including undo/redo) cannot apply here.
-                                    if editor
-                                        .image_edit
-                                        .as_ref()
-                                        .is_some_and(|edit| edit.step == step)
-                                    {
-                                        editor.image_edit = None;
+                                    editor.replace_preview(&step, image.clone(), window);
+                                    if let Some(storyboard) = &editor.storyboard {
+                                        let _ = storyboard.update(cx, |storyboard, cx| {
+                                            storyboard.replace_preview(&step, image, window);
+                                            cx.notify();
+                                        });
                                     }
                                 }
                             }
@@ -436,13 +472,29 @@ impl ManualEditor {
                         })
                     })
                     .err();
+                if editor.error.is_none()
+                    && let Some(step) =
+                        replace.filter(|step| editor.editing_step.as_ref() == Some(step))
+                {
+                    // Undo/redo for the previous original must not apply to its replacement.
+                    editor.start_image_edit(&step, window, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
+    fn replace_preview(&mut self, step: &str, image: Arc<RenderImage>, window: &mut Window) {
+        if let Some(inputs) = self.steps.get_mut(step)
+            && let Some(old) = inputs.image.replace(image)
+        {
+            let _ = window.drop_image(old);
+        }
+    }
+
     fn step_inputs(
+        &self,
         id: String,
         instruction: String,
         notes: String,
@@ -473,6 +525,7 @@ impl ManualEditor {
             })
         });
         StepInputs {
+            scroll_anchor: ScrollAnchor::for_handle(self.storyboard_scroll.clone()),
             instruction,
             notes,
             image,
@@ -493,6 +546,20 @@ impl ManualEditor {
     fn save(&mut self, cx: &mut Context<Self>) {
         self.error = (!save_draft(&self.browser, cx)).then_some(SAVE_ERROR);
         cx.notify();
+    }
+
+    fn save_button(id: &'static str, dirty: bool, cx: &Context<Self>) -> Button {
+        ui::click_through(
+            Button::new(id)
+                .debug_selector(|| id.into())
+                .primary()
+                .small()
+                .icon(Icon::new(IconName::Save))
+                .label(t("Save"))
+                .disabled(!dirty),
+            dirty,
+            cx.listener(|this, _, _, cx| this.save(cx)),
+        )
     }
 
     fn export_markdown(&self, cx: &mut Context<Self>) {
@@ -640,8 +707,9 @@ impl ManualEditor {
     ) -> impl IntoElement {
         let id = process.id;
         let inputs = &self.processes[&id];
-        let mut steps = draft.steps_in_process(id).peekable();
-        let empty = steps.peek().is_none();
+        let steps: Vec<_> = draft.steps_in_process(id).collect();
+        let empty = steps.is_empty();
+        let end = self.drop_gap(id, steps.len(), None, cx);
         v_flex()
             .flex_grow(1.)
             .flex_basis(rems(19.))
@@ -667,63 +735,168 @@ impl ManualEditor {
                     .debug_selector(|| format!("manual-process-description-{id}"))
                     .child(Textarea::new(&inputs.description)),
             ))
-            .child(
-                h_flex().flex_wrap().items_start().gap_2().children(
-                    steps
-                        .enumerate()
-                        .map(|(index, step)| self.step_card(step, index + 1, cx)),
-                ),
-            )
-            .when(empty, |section| {
-                section.child(
+            .child(h_flex().flex_wrap().items_start().gap_y_2().children(
+                steps.into_iter().enumerate().map(|(index, step)| {
+                    h_flex()
+                        .items_stretch()
+                        .max_w_full()
+                        .child(self.drop_gap(id, index, Some(&step.id), cx))
+                        .child(self.step_card(step, index + 1, cx))
+                }),
+            ))
+            .when(empty, |body| {
+                body.child(
                     div()
                         .text_xs()
                         .text_color(ui::muted())
                         .child(t("No recorded steps yet.")),
                 )
             })
+            .child(end)
     }
 
-    fn verification(step: &Step) -> (&'static str, Hsla) {
-        match step.pairing {
-            Pairing::Pending => (t("Pending verification"), ui::warning()),
-            Pairing::Confirmed => (t("Verified automatically"), ui::success()),
-            Pairing::UserConfirmed => (t("Verified by you"), ui::success()),
+    fn open_step(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_step = Some(id.into());
+        if self.embedded {
+            let _ = self.browser.update(cx, |_, cx| {
+                cx.emit(super::BrowserTabChanged::EditManualStep(id.into()));
+            });
+        } else {
+            self.begin_step(id, window, cx);
         }
+        cx.notify();
+    }
+
+    pub(in crate::features) fn begin_step(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_step = Some(id.into());
+        self.editing_step = Some(id.into());
+        self.start_image_edit(id, window, cx);
+        if self.image_edit.is_none() {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::features) fn returning_to(mut self, storyboard: WeakEntity<Self>) -> Self {
+        self.storyboard = Some(storyboard);
+        self
+    }
+
+    fn back_to_storyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.editing_step.take() else {
+            return;
+        };
+        self.finish_image_edit(&step, window, cx);
+        if let Some(storyboard) = &self.storyboard {
+            let _ = storyboard.update(cx, |storyboard, cx| {
+                storyboard.reveal_step(&step, window, cx);
+            });
+            cx.emit(ManualEditorEvent::Close);
+        } else {
+            self.reveal_step(&step, window, cx);
+        }
+    }
+
+    fn reveal_step(&self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(inputs) = self.steps.get(step) {
+            inputs.scroll_anchor.scroll_to(window, cx);
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn drop_gap(
+        &self,
+        process: u64,
+        gap: usize,
+        before: Option<&str>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let selector = before.map_or_else(
+            || format!("manual-drop-end-{process}"),
+            |id| format!("manual-drop-before-{id}"),
+        );
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(|| selector)
+            .min_h(rems(2.))
+            .w_2()
+            .self_stretch()
+            .flex_none()
+            .when(before.is_none(), |gap| gap.w_full())
+            .rounded_md()
+            .drag_over::<StepDrag>(|style, _, _, _| style.bg(ui::accent()))
+            .on_drop(cx.listener(move |this, drag: &StepDrag, _, cx| {
+                if drag.editor == cx.entity_id() && drag.generation == this.generation {
+                    this.edit_draft(cx, |draft| {
+                        draft.move_step_to(&drag.step, process, gap);
+                    });
+                }
+            }))
     }
 
     fn step_card(&self, step: &Step, position: usize, cx: &Context<Self>) -> impl IntoElement {
         let id = step.id.clone();
+        let edit_id = id.clone();
+        let add_id = id.clone();
         let selected = self.selected_step.as_ref() == Some(&id);
-        let (badge, tone) = Self::verification(step);
+        let title = step
+            .instruction
+            .lines()
+            .next()
+            .filter(|line| !line.trim().is_empty())
+            .unwrap_or_else(|| t("Untitled step"))
+            .to_owned();
+        let drag = StepDrag {
+            editor: cx.entity_id(),
+            generation: self.generation,
+            step: id.clone(),
+            title: title.clone(),
+        };
+        let inputs = &self.steps[&step.id];
         v_flex()
             .id(SharedString::from(format!("step-card-{id}")))
             .debug_selector(|| format!("manual-step-card-{id}"))
-            .w(rems(9.5))
+            .anchor_scroll(Some(inputs.scroll_anchor.clone()))
+            .w(rems(10.))
             .max_w_full()
             .min_w_0()
-            .gap_1()
+            .gap_2()
             .p_2()
             .rounded_lg()
             .cursor_pointer()
             .bg(if selected { ui::raised() } else { ui::well() })
             .hover(|card| card.bg(ui::surface_hover()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.selected_step.as_ref() != Some(&id) {
+            .on_drag(drag, |drag, _, _, cx| {
+                cx.new(|_| DraggedStep(drag.title.clone()))
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() >= 2 {
+                    this.open_step(&id, window, cx);
+                } else {
                     this.selected_step = Some(id.clone());
-                    this.image_edit = None;
                     cx.notify();
                 }
             }))
             .child(preview::thumbnail(
                 &step.id,
                 step.capture.as_ref(),
-                self.steps[&step.id].image.as_ref(),
+                inputs.image.as_ref(),
             ))
             .child(
                 h_flex()
                     .min_w_0()
                     .gap_1()
+                    .child(
+                        Icon::new(IconName::GripVertical)
+                            .xsmall()
+                            .text_color(ui::muted()),
+                    )
                     .child(
                         div()
                             .font_family(ui::mono())
@@ -737,153 +910,55 @@ impl ManualEditor {
                             .truncate()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(
-                                step.instruction
-                                    .lines()
-                                    .next()
-                                    .filter(|line| !line.trim().is_empty())
-                                    .unwrap_or_else(|| t("Untitled step"))
-                                    .to_owned(),
-                            ),
+                            .debug_selector(|| title.clone())
+                            .child(title),
                     ),
             )
-            .child(ui::chip(badge, tone).debug_selector(|| badge.into()))
-    }
-
-    fn step_detail(&self, step: &Step, position: usize, cx: &Context<Self>) -> impl IntoElement {
-        let inputs = &self.steps[&step.id];
-        let (label, tone) = Self::verification(step);
-        let action = match step.pairing {
-            Pairing::Pending if step.capture.is_some() => Some((
-                "manual-confirm-capture",
-                t("Confirm this capture"),
-                Draft::confirm_capture as fn(&mut Draft, &str) -> bool,
-            )),
-            Pairing::UserConfirmed => Some((
-                "manual-remove-confirmation",
-                t("Remove confirmation"),
-                Draft::remove_capture_confirmation as fn(&mut Draft, &str) -> bool,
-            )),
-            _ => None,
-        };
-        let step_id = &step.id;
-        let controls = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .children(
-                [
-                    ("manual-move-up", "Move up", StepDirection::Up),
-                    ("manual-move-down", "Move down", StepDirection::Down),
-                ]
-                .map(|(key, label, direction)| {
-                    let id = format!("{key}-{step_id}");
-                    let step_id = step_id.clone();
-                    Button::new(SharedString::from(id.clone()))
-                        .debug_selector(|| id)
-                        .ghost()
-                        .xsmall()
-                        .label(t(label))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.edit_draft(cx, |draft| {
-                                draft.move_step(&step_id, direction);
-                            });
-                        }))
-                }),
-            )
-            .children(
-                [
-                    (
-                        "manual-add-capture",
-                        "Add capture below",
-                        CaptureImport::Add(Some(step_id.clone())),
-                    ),
-                    (
-                        "manual-replace-capture",
-                        "Replace capture",
-                        CaptureImport::Replace(step_id.clone()),
-                    ),
-                ]
-                .map(|(key, label, action)| {
-                    let id = format!("{key}-{step_id}");
-                    Button::new(SharedString::from(id.clone()))
-                        .debug_selector(|| id)
-                        .ghost()
-                        .xsmall()
-                        .label(t(label))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.import_capture(action.clone(), window, cx)
-                        }))
-                }),
-            )
-            .child({
-                let step_id = step_id.clone();
-                let id = format!("manual-delete-step-{step_id}");
-                Button::new(SharedString::from(id.clone()))
-                    .debug_selector(|| id)
-                    .ghost()
-                    .xsmall()
-                    .label(t("Delete step"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.confirm_delete_step(step_id.clone(), window, cx)
-                    }))
-            });
-        let image = step.capture.as_ref().zip(inputs.image.as_ref());
-        let editing = self
-            .image_edit
-            .as_ref()
-            .is_some_and(|edit| edit.step == step.id);
-        let preview = v_flex()
-            .flex_grow(1.)
-            .flex_basis(rems(if editing { 23. } else { 17. }))
-            .min_w_0()
-            .gap_2()
-            .children(
-                image.map(|(capture, image)| self.image_controls(&step.id, capture, image, cx)),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(ui::section_label(t("Result preview")))
-                    .child(preview::step(
-                        &step.id,
-                        step.capture.as_ref(),
-                        inputs.image.as_ref(),
-                    )),
-            );
-        let fields = v_flex()
-            .flex_grow(1.)
-            .flex_basis(rems(14.))
-            .min_w_0()
-            .gap_2()
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_1()
                     .flex_wrap()
-                    .child(
-                        div()
-                            .debug_selector(|| t("Capture verification").into())
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(t("Capture verification")),
-                    )
-                    .child(ui::chip(label, tone).debug_selector(|| label.into()))
-                    .when_some(action, |row, (key, label, change)| {
-                        let step_id = step.id.clone();
-                        let id = format!("{key}-{step_id}");
-                        row.child(
-                            Button::new(SharedString::from(id.clone()))
-                                .debug_selector(|| id)
-                                .ghost()
-                                .xsmall()
-                                .label(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.edit_draft(cx, |draft| {
-                                        change(draft, &step_id);
-                                    });
-                                })),
-                        )
-                    }),
+                    .child(ui::click_through(
+                        Button::new(SharedString::from(format!("edit-step-{}", step.id)))
+                            .debug_selector(|| format!("manual-image-edit-{}", step.id))
+                            .secondary()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Pencil))
+                            .label(t("Edit")),
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_step(&edit_id, window, cx);
+                        }),
+                    ))
+                    .child(ui::click_through(
+                        Button::new(SharedString::from(format!("add-after-{}", step.id)))
+                            .debug_selector(|| format!("manual-add-capture-{}", step.id))
+                            .secondary()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Plus))
+                            .tooltip(t("Add capture below")),
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.import_capture(
+                                CaptureImport::Add(Some(add_id.clone())),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )),
             )
+    }
+
+    fn step_detail(&self, step: &Step, cx: &Context<Self>) -> impl IntoElement {
+        let inputs = &self.steps[&step.id];
+        let replace_id = step.id.clone();
+        let delete_id = step.id.clone();
+        let fields = ui::card()
+            .border_0()
+            .p_3()
+            .gap_2()
             .child(field(
                 "Instruction",
                 div()
@@ -895,26 +970,56 @@ impl ManualEditor {
                 div()
                     .debug_selector(|| format!("manual-editor-notes-{}", step.id))
                     .child(Textarea::new(&inputs.notes)),
-            ));
-        v_flex()
-            .gap_3()
-            .p_3()
-            .rounded_xl()
-            .bg(ui::surface())
-            .child(ui::section_label(format!(
-                "{} · {} {position:02}",
-                t("Selected step"),
-                t("Step")
-            )))
-            .child(controls)
+            ))
             .child(
                 h_flex()
+                    .gap_2()
                     .flex_wrap()
-                    .items_start()
-                    .gap_3()
-                    .child(preview)
-                    .child(fields),
-            )
+                    .child(ui::click_through(
+                        Button::new("manual-replace-capture")
+                            .debug_selector(|| format!("manual-replace-capture-{}", step.id))
+                            .secondary()
+                            .small()
+                            .icon(Icon::new(IconName::Image))
+                            .label(t("Replace capture")),
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            this.import_capture(
+                                CaptureImport::Replace(replace_id.clone()),
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(ui::click_through(
+                        Button::new("manual-delete-step")
+                            .debug_selector(|| format!("manual-delete-step-{}", step.id))
+                            .danger()
+                            .outline()
+                            .small()
+                            .icon(Icon::new(IconName::Trash))
+                            .label(t("Delete step")),
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            this.confirm_delete_step(delete_id.clone(), window, cx);
+                        }),
+                    )),
+            );
+        let result = ui::card()
+            .border_0()
+            .p_3()
+            .gap_2()
+            .child(ui::section_label(t("Result preview")))
+            .child(preview::step(
+                &step.id,
+                step.capture.as_ref(),
+                inputs.image.as_ref(),
+            ));
+        if let Some((capture, image)) = step.capture.as_ref().zip(inputs.image.as_ref()) {
+            self.image_controls(&step.id, capture, image, fields, result, cx)
+        } else {
+            v_flex().gap_3().child(fields).child(result)
+        }
     }
 
     fn draft_list(&self, drafts: &[store::SavedDraft], cx: &mut Context<Self>) -> impl IntoElement {
@@ -940,15 +1045,16 @@ impl ManualEditor {
                     &draft.title
                 };
                 let id = draft.id.clone();
-                Button::new(SharedString::from(id.clone()))
-                    .debug_selector(|| format!("manual-draft-row-{index}"))
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .label(format!("{title} · {date}"))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.choose_draft(&id, window, cx)),
-                    )
+                ui::click_through(
+                    Button::new(SharedString::from(id.clone()))
+                        .debug_selector(|| format!("manual-draft-row-{index}"))
+                        .secondary()
+                        .small()
+                        .w_full()
+                        .label(format!("{title} · {date}")),
+                    true,
+                    cx.listener(move |this, _, window, cx| this.choose_draft(&id, window, cx)),
+                )
             }))
     }
 }
@@ -972,6 +1078,11 @@ impl Render for ManualEditor {
         if let Some(browser) = &browser {
             if self.generation != browser.read(cx).manual_generation() {
                 self.drop_previews(window);
+                if self.storyboard.is_some() {
+                    self.editing_step = None;
+                    cx.emit(ManualEditorEvent::Close);
+                    return div().into_any_element();
+                }
                 let mut editor = Self::new(browser, window, cx);
                 if self.embedded {
                     editor = editor.embedded();
@@ -994,7 +1105,7 @@ impl Render for ManualEditor {
             if self
                 .image_edit
                 .as_ref()
-                .is_some_and(|edit| !self.steps.contains_key(&edit.step))
+                .is_some_and(|edit| !live_steps.contains(edit.step.as_str()))
             {
                 self.image_edit = None;
             }
@@ -1007,7 +1118,11 @@ impl Render for ManualEditor {
             let missing_steps: Vec<_> = draft
                 .steps()
                 .iter()
-                .filter(|step| !self.steps.contains_key(&step.id))
+                .filter(|step| {
+                    !self.steps.contains_key(&step.id)
+                        && (self.storyboard.is_none()
+                            || self.editing_step.as_ref() == Some(&step.id))
+                })
                 .map(|step| {
                     (
                         step.id.clone(),
@@ -1024,7 +1139,7 @@ impl Render for ManualEditor {
                     .insert(process.id, Self::process_inputs(process, window, cx));
             }
             for (id, instruction, notes, image) in missing_steps {
-                let inputs = Self::step_inputs(id.clone(), instruction, notes, image, window, cx);
+                let inputs = self.step_inputs(id.clone(), instruction, notes, image, window, cx);
                 self.steps.insert(id, inputs);
             }
         }
@@ -1054,27 +1169,73 @@ impl Render for ManualEditor {
         } else {
             None
         };
-        let mode = selected_id
-            .filter(|id| {
-                self.steps
-                    .get(*id)
-                    .is_some_and(|inputs| inputs.image.is_some())
-            })
-            .map(|step| {
-                let step = step.clone();
-                let generation = self.generation;
-                let editor = cx.entity();
-                ui::segmented(
-                    "manual-editor-mode",
-                    &[t("Whole manual"), t("Edit capture")],
-                    Some(usize::from(self.image_edit.is_some())),
-                    move |mode, window, cx| {
-                        editor.update(cx, |this, cx| {
-                            this.set_capture_mode(&step, generation, *mode == 1, window, cx)
-                        });
+        if let Some((index, step)) =
+            selected.filter(|(_, step)| self.editing_step.as_ref() == Some(&step.id))
+        {
+            let (backdrop, panel) = ui::screen(None);
+            return backdrop
+                .occlude()
+                .track_focus(&self.focus)
+                .child(ui::pop_in(
+                    "manual-step-screen",
+                    panel
+                        .child(
+                            ui::screen_header()
+                                .child(ui::click_through(
+                                    Button::new("manual-image-done")
+                                        .debug_selector(|| "manual-image-done".into())
+                                        .secondary()
+                                        .small()
+                                        .icon(Icon::new(IconName::ArrowLeft))
+                                        .label(t("Back")),
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.back_to_storyboard(window, cx)
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!(
+                                            "{} · {} {:02}",
+                                            t("Edit step"),
+                                            t("Step"),
+                                            index + 1
+                                        )),
+                                )
+                                .child(Self::save_button("manual-step-save", dirty, cx)),
+                        )
+                        .child(
+                            div()
+                                .id("manual-step-screen-body")
+                                .debug_selector(|| "manual-step-screen-body".into())
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .child(self.step_detail(step, cx))
+                                .when_some(self.error, |body, error| {
+                                    body.child(div().text_color(ui::danger()).child(t(error)))
+                                }),
+                        ),
+                ))
+                .on_action(cx.listener(
+                    |this, _: &crate::features::workspace::CloseOverlay, window, cx| {
+                        if window.has_active_dialog(cx) || this.cancel_image_gesture(window, cx) {
+                            if window.has_active_dialog(cx) {
+                                cx.propagate();
+                            }
+                            return;
+                        }
+                        this.back_to_storyboard(window, cx);
                     },
-                )
-            });
+                ))
+                .into_any_element();
+        }
         let steps_view = div()
             .id("manual-editor-steps")
             .flex_1()
@@ -1096,19 +1257,25 @@ impl Render for ManualEditor {
                             .flex_wrap()
                             .justify_between()
                             .gap_2()
-                            .children(mode)
-                            .child(
+                            .child(ui::section_label(t("Capture sequence")))
+                            .child(ui::click_through(
                                 Button::new("manual-editor-add-capture")
                                     .debug_selector(|| "manual-editor-add-capture".into())
-                                    .ghost()
+                                    .secondary()
                                     .small()
-                                    .label(t("Add capture"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.import_capture(CaptureImport::Add(None), window, cx)
-                                    })),
-                            ),
+                                    .icon(Icon::new(IconName::Plus))
+                                    .label(t("Add capture")),
+                                true,
+                                cx.listener(|this, _, window, cx| {
+                                    this.import_capture(CaptureImport::Add(None), window, cx);
+                                }),
+                            )),
                     )
-                    .child(ui::section_label(t("Capture sequence")))
+                    .when(selected.is_some(), |body| {
+                        body.child(div().text_xs().text_color(ui::muted()).child(t(
+                            "Drag cards to reorder steps or move them between processes.",
+                        )))
+                    })
                     .when_some(draft, |body, draft| {
                         body.child(
                             h_flex().flex_wrap().items_start().gap_3().children(
@@ -1131,10 +1298,6 @@ impl Render for ManualEditor {
                                 .child(label),
                         )
                     }),
-            )
-            .children(
-                selected
-                    .map(|(index, step)| div().pt_3().child(self.step_detail(step, index + 1, cx))),
             );
         let body = if let Some((_, drafts)) = &self.drafts {
             self.draft_list(drafts, cx).into_any_element()
@@ -1160,15 +1323,16 @@ impl Render for ManualEditor {
                                 "Edit manual"
                             })),
                     )
-                    .child(
+                    .child(ui::click_through(
                         Button::new("manual-editor-close")
                             .debug_selector(|| "manual-editor-close".into())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
-                            .tooltip(t("Close"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ManualEditorEvent::Close))),
-                    ),
+                            .tooltip(t("Close")),
+                        true,
+                        cx.listener(|_, _, _, cx| cx.emit(ManualEditorEvent::Close)),
+                    )),
             )
         };
         let panel = panel.child(body).child(
@@ -1184,36 +1348,38 @@ impl Render for ManualEditor {
                 .gap_2()
                 .when(self.drafts.is_none(), |footer| {
                     footer
-                        .child(
+                        .child(ui::click_through(
                             Button::new("manual-editor-export")
                                 .debug_selector(|| "manual-editor-export".into())
-                                .ghost()
+                                .secondary()
                                 .small()
-                                .label(t("Export Markdown"))
-                                .on_click(cx.listener(|this, _, _, cx| this.export_markdown(cx))),
-                        )
-                        .child(
+                                .icon(Icon::new(IconName::Download))
+                                .label(t("Export Markdown")),
+                            true,
+                            cx.listener(|this, _, _, cx| this.export_markdown(cx)),
+                        ))
+                        .child(ui::click_through(
                             Button::new("manual-editor-export-pdf")
                                 .debug_selector(|| "manual-editor-export-pdf".into())
-                                .ghost()
+                                .secondary()
                                 .small()
+                                .icon(Icon::new(IconName::Download))
                                 .label(t("Export PDF"))
-                                .loading(self.exporting_file == Some(FileExport::Pdf))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_file(FileExport::Pdf, cx)
-                                })),
-                        )
-                        .child(
+                                .loading(self.exporting_file == Some(FileExport::Pdf)),
+                            self.exporting_file.is_none(),
+                            cx.listener(|this, _, _, cx| this.export_file(FileExport::Pdf, cx)),
+                        ))
+                        .child(ui::click_through(
                             Button::new("manual-editor-export-word")
                                 .debug_selector(|| "manual-editor-export-word".into())
-                                .ghost()
+                                .secondary()
                                 .small()
+                                .icon(Icon::new(IconName::Download))
                                 .label(t("Export Word"))
-                                .loading(self.exporting_file == Some(FileExport::Word))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_file(FileExport::Word, cx)
-                                })),
-                        )
+                                .loading(self.exporting_file == Some(FileExport::Word)),
+                            self.exporting_file.is_none(),
+                            cx.listener(|this, _, _, cx| this.export_file(FileExport::Word, cx)),
+                        ))
                 })
                 .child(
                     div()
@@ -1227,44 +1393,39 @@ impl Render for ManualEditor {
                                 .child(label)
                         }),
                 )
-                .child(
+                .child(ui::click_through(
                     Button::new("manual-editor-open")
                         .debug_selector(|| "manual-editor-open".into())
-                        .ghost()
+                        .secondary()
                         .small()
+                        .icon(Icon::new(IconName::FolderOpen))
                         .label(t(if self.drafts.is_some() {
                             "Back"
                         } else {
                             "Open draft"
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.drafts.take().is_some() {
-                                this.error = None;
-                                cx.notify();
-                            } else {
-                                this.list_drafts(draft_data(cx), cx);
-                            }
                         })),
-                )
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        if this.drafts.take().is_some() {
+                            this.error = None;
+                            cx.notify();
+                        } else {
+                            this.list_drafts(draft_data(cx), cx);
+                        }
+                    }),
+                ))
                 .when(self.drafts.is_none(), |footer| {
-                    footer.child(
-                        Button::new("manual-editor-save")
-                            .debug_selector(|| "manual-editor-save".into())
-                            .primary()
-                            .small()
-                            .label(t("Save"))
-                            .disabled(!dirty)
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                    )
+                    footer.child(Self::save_button("manual-editor-save", dirty, cx))
                 }),
         );
         if self.embedded {
-            panel.track_focus(&self.focus)
+            panel.track_focus(&self.focus).into_any_element()
         } else {
             backdrop
                 .occlude()
                 .track_focus(&self.focus)
                 .child(ui::pop_in("manual-editor", panel))
+                .into_any_element()
         }
     }
 }

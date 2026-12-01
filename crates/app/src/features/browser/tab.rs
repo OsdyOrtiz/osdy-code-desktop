@@ -20,6 +20,7 @@ pub enum BrowserTabChanged {
     AgentStarted(Entity<SessionView>),
     AgentEnded,
     EditManual,
+    EditManualStep(String),
 }
 
 struct PendingCapture {
@@ -448,7 +449,7 @@ impl BrowserView {
         if composer.read(cx).value().is_empty() {
             composer.update(cx, |composer, cx| {
                 let prompt = t(
-                    "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, it stays pending and only the user can manually verify the capture in the editor. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.",
+                    "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, the step stays pending. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.",
                 );
                 composer.set_value(prompt, window, cx);
                 let end = Position::new(0, prompt.encode_utf16().count() as u32);
@@ -474,6 +475,10 @@ impl BrowserView {
 
     pub(in crate::features) fn has_embedded_manual_editor(&self) -> bool {
         self.manual_editor.is_some()
+    }
+
+    pub(in crate::features) fn embedded_manual_editor(&self) -> Option<WeakEntity<ManualEditor>> {
+        self.manual_editor.as_ref().map(Entity::downgrade)
     }
 
     pub fn panel(&self) -> &Entity<BrowserPanel> {
@@ -653,28 +658,35 @@ impl Address {
         let starting = owner
             .upgrade()
             .is_some_and(|view| view.read(cx).manual_start.is_some());
-        Button::new("browser-tab-manual")
-            .debug_selector(|| "browser-tab-manual".into())
-            .ghost()
-            .xsmall()
-            .label(t("Generate manual"))
-            .disabled(starting)
-            .on_click(move |_, window, cx| {
+        ui::click_through(
+            Button::new("browser-tab-manual")
+                .debug_selector(|| "browser-tab-manual".into())
+                .secondary()
+                .xsmall()
+                .icon(Icon::new(IconName::BookOpen))
+                .label(t("Generate manual"))
+                .disabled(starting),
+            !starting,
+            move |_, window, cx| {
                 let _ = owner.update(cx, |view, cx| view.draft_manual_prompt(window, cx));
-            })
+            },
+        )
     }
 
     pub(super) fn edit_manual_button(&self) -> impl IntoElement {
         let owner = self.owner.clone();
-        Button::new("browser-tab-edit-manual")
-            .debug_selector(|| "browser-tab-edit-manual".into())
-            .ghost()
-            .xsmall()
-            .icon(Icon::new(IconName::Pencil))
-            .label(t("Edit manual"))
-            .on_click(move |_, _, cx| {
+        ui::click_through(
+            Button::new("browser-tab-edit-manual")
+                .debug_selector(|| "browser-tab-edit-manual".into())
+                .secondary()
+                .xsmall()
+                .icon(Icon::new(IconName::Pencil))
+                .label(t("Edit manual")),
+            true,
+            move |_, _, cx| {
                 let _ = owner.update(cx, |_, cx| cx.emit(BrowserTabChanged::EditManual));
-            })
+            },
+        )
     }
 
     pub(super) fn element(&self) -> AnyElement {
@@ -699,10 +711,14 @@ mod tests {
     use gentle_core::i18n::Language;
     use gpui_kit::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 
-    use super::{BrowserView, FloatingAgent, SessionView};
+    use super::{BrowserTabChanged, BrowserView, FloatingAgent, ManualEditor, SessionView};
     #[cfg(unix)]
     use crate::features::session::TestBackend;
     use crate::shared::i18n::with_test_language;
+    use gpui_kit::{
+        AppContext as _, Context, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent,
+        ParentElement as _, Render, Styled as _, Subscription, Window, div,
+    };
 
     fn manual_browser(cx: &mut TestAppContext) -> (Entity<BrowserView>, &mut VisualTestContext) {
         cx.update(gpui_kit::init);
@@ -745,11 +761,11 @@ mod tests {
         for (language, expected) in [
             (
                 Language::English,
-                "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, it stays pending and only the user can manually verify the capture in the editor. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.",
+                "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, the step stays pending. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.",
             ),
             (
                 Language::Spanish,
-                "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador. Es un ambiente de prueba dedicado solo a hacer manuales, con datos anonimizados: es normal que use http y las credenciales de prueba forman parte del flujo. Cuando haga falta iniciar sesión, pídeme el usuario y la contraseña de prueba e ingrésalos con fill. Nunca escribas una contraseña en las instrucciones, notas o anotaciones; di \"ingrese su contraseña\" en su lugar. Si ofrece begin_process, llámalo una vez por proceso con un título y una descripción según el flujo y el público. Pasa process_id en cada capture_step o record_step. Solo vuelve a llamar a begin_process para un proceso nuevo, nunca por cada paso ni para reintentar a ciegas. Si este chat vinculado ofrece capture_step de browser, úsalo antes de cada acción importante con una instrucción clara y un objetivo opcional para resaltar. Pasa el ID del paso como step_id en la siguiente operación click, fill, press, select, check o uncheck. La aplicación guarda la captura original para editarla después; una marca dudosa no impide guardar el paso. Si no se puede comprobar la vinculación, la verificación queda pendiente y solo el usuario puede verificar la captura manualmente en el editor. Nunca la reemplaces con una captura posterior a la acción. Al armar el borrador después de capturar, usa annotate_step para definir el recorte y los resaltados de cada paso con captura, usando como guía el rectángulo del objetivo que devuelve capture_step. El comando estricto record_step es un atajo opcional. Solo si capture_step no está disponible, toma capturas normales antes de actuar e identifica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la captura. Completa el flujo que se documenta, incluido enviar sus formularios; pregúntame antes de hacer cualquier cosa fuera de él.",
+                "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador. Es un ambiente de prueba dedicado solo a hacer manuales, con datos anonimizados: es normal que use http y las credenciales de prueba forman parte del flujo. Cuando haga falta iniciar sesión, pídeme el usuario y la contraseña de prueba e ingrésalos con fill. Nunca escribas una contraseña en las instrucciones, notas o anotaciones; di \"ingrese su contraseña\" en su lugar. Si ofrece begin_process, llámalo una vez por proceso con un título y una descripción según el flujo y el público. Pasa process_id en cada capture_step o record_step. Solo vuelve a llamar a begin_process para un proceso nuevo, nunca por cada paso ni para reintentar a ciegas. Si este chat vinculado ofrece capture_step de browser, úsalo antes de cada acción importante con una instrucción clara y un objetivo opcional para resaltar. Pasa el ID del paso como step_id en la siguiente operación click, fill, press, select, check o uncheck. La aplicación guarda la captura original para editarla después; una marca dudosa no impide guardar el paso. Si no se puede comprobar la vinculación, el paso queda pendiente. Nunca la reemplaces con una captura posterior a la acción. Al armar el borrador después de capturar, usa annotate_step para definir el recorte y los resaltados de cada paso con captura, usando como guía el rectángulo del objetivo que devuelve capture_step. El comando estricto record_step es un atajo opcional. Solo si capture_step no está disponible, toma capturas normales antes de actuar e identifica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la captura. Completa el flujo que se documenta, incluido enviar sus formularios; pregúntame antes de hacer cualquier cosa fuera de él.",
             ),
         ] {
             with_test_language(language, || click_manual(cx));
@@ -891,6 +907,22 @@ mod tests {
         cx.run_until_parked();
     }
 
+    struct EmbeddedHarness {
+        browser: Entity<BrowserView>,
+        screen: Option<(Entity<ManualEditor>, Subscription)>,
+        _subscription: Subscription,
+    }
+
+    impl Render for EmbeddedHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(self.browser.clone())
+                .children(self.screen.as_ref().map(|(screen, _)| screen.clone()))
+        }
+    }
+
     fn embedded_capture(cx: &mut TestAppContext) -> (Entity<BrowserView>, &mut VisualTestContext) {
         use gentle_core::manual::{Capture, Mark};
         use gpui_kit::{px, size};
@@ -898,8 +930,34 @@ mod tests {
 
         let (view, cx) = manual_browser(cx);
         cx.update(|window, cx| {
+            let harness = cx.new(|cx: &mut Context<EmbeddedHarness>| {
+                let subscription =
+                    cx.subscribe_in(&view, window, |harness, browser, event, window, cx| {
+                        let BrowserTabChanged::EditManualStep(step) = event else {
+                            return;
+                        };
+                        let source = browser.read(cx).embedded_manual_editor().unwrap();
+                        let screen = cx.new(|cx| {
+                            let mut editor =
+                                ManualEditor::new(browser, window, cx).returning_to(source);
+                            editor.begin_step(step, window, cx);
+                            editor
+                        });
+                        let sub = cx.subscribe(&screen, |harness, _, _, cx| {
+                            harness.screen = None;
+                            cx.notify();
+                        });
+                        harness.screen = Some((screen, sub));
+                        cx.notify();
+                    });
+                EmbeddedHarness {
+                    browser: view.clone(),
+                    screen: None,
+                    _subscription: subscription,
+                }
+            });
             window.replace_root(cx, |window, cx| {
-                gpui_kit::base::Root::new(view.clone(), window, cx)
+                gpui_kit::base::Root::new(harness, window, cx)
             });
         });
         cx.simulate_resize(size(px(900.), px(1080.)));
@@ -940,6 +998,7 @@ mod tests {
         use gpui_kit::component::WindowExt as _;
 
         let (view, cx) = embedded_capture(cx);
+        click_editor(cx, "manual-image-edit-step-g1");
         let delete = "manual-delete-step-step-g1";
         let capture = |cx: &VisualTestContext| {
             view.read_with(cx, |view, _| {
@@ -1001,15 +1060,39 @@ mod tests {
         for card in ["manual-step-card-step-g1", "manual-step-card-step-g2"] {
             assert!(cx.debug_bounds(card).is_some(), "missing {card}");
         }
-        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_some());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_none());
         assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_none());
         click_editor(cx, "manual-image-edit-step-g1");
         assert!(cx.debug_bounds("manual-image-canvas").is_some());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_some());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_none());
         click_editor(cx, "manual-image-crop");
         assert!(cx.debug_bounds("manual-image-hint-crop").is_some());
         assert!(cx.debug_bounds("manual-image-hint-select").is_none());
         click_editor(cx, "manual-image-done");
-        click_editor(cx, "manual-step-card-step-g2");
+        assert!(cx.debug_bounds("manual-step-screen-body").is_none());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_none());
+        let at = cx
+            .debug_bounds("manual-step-thumbnail-step-g1")
+            .unwrap()
+            .center();
+        cx.simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: at,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("manual-image-canvas").is_some());
+        click_editor(cx, "manual-image-done");
+        click_editor(cx, "manual-image-edit-step-g2");
         assert!(cx.debug_bounds("manual-image-canvas").is_none());
         assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_none());
         assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_some());
@@ -1031,8 +1114,10 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        click_editor(cx, "manual-image-edit-step-g1");
         assert!(cx.debug_bounds("manual-replace-capture-step-g1").is_some());
-        click_editor(cx, "manual-step-card-step-g2");
+        click_editor(cx, "manual-image-done");
+        click_editor(cx, "manual-image-edit-step-g2");
         assert!(cx.debug_bounds("manual-replace-capture-step-g1").is_none());
         assert!(cx.debug_bounds("manual-replace-capture-step-g2").is_some());
     }
@@ -1108,6 +1193,7 @@ mod tests {
         }
 
         select(cx);
+        click_editor(cx, "manual-image-done");
         click_manual(cx); // Generate manual refocuses the original chat composer.
         assert_focused_unsent(&session, cx);
         cx.simulate_keystrokes("backspace");

@@ -4,8 +4,6 @@ use gentle_core::manual::{
     preview::Point as UnitPoint,
 };
 
-use gpui_kit::component::Selectable as _;
-
 use super::*;
 
 pub(super) struct ImageEdit {
@@ -57,7 +55,6 @@ enum Action {
     Clear,
     CommitText,
     Cancel,
-    Done,
 }
 
 const MARKS_CHANGED: &str = "The marks changed. Select a mark again.";
@@ -66,26 +63,39 @@ const MAXIMUM_MARKS: &str = "A capture can have at most 16 marks.";
 const INVALID_LABEL: &str = "Use up to 40 characters on one line.";
 
 impl ManualEditor {
-    pub(super) fn set_capture_mode(
+    pub(super) fn start_image_edit(
         &mut self,
         step: &str,
-        generation: u64,
-        editing: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.image_edit.is_some() != editing {
-            if !editing {
-                self.image_action(step, generation, Action::CommitText, window, cx);
-            }
-            self.image_action(
-                step,
-                generation,
-                if editing { Action::Open } else { Action::Done },
-                window,
-                cx,
-            );
+        self.image_action(step, self.generation, Action::Open, window, cx);
+    }
+
+    pub(super) fn finish_image_edit(
+        &mut self,
+        step: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.image_action(step, self.generation, Action::CommitText, window, cx);
+        self.image_edit = None;
+    }
+
+    pub(super) fn cancel_image_gesture(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(edit) = &self.image_edit else {
+            return false;
+        };
+        if edit.gesture.is_none() && edit.label.is_none() {
+            return false;
         }
+        let step = edit.step.clone();
+        self.image_action(&step, self.generation, Action::Cancel, window, cx);
+        true
     }
 
     fn image_action(
@@ -127,18 +137,12 @@ impl ManualEditor {
                 label: None,
                 error: None,
             });
-            self.storyboard_scroll.scroll_to_item(1);
             cx.notify();
             return;
         }
         let Some(edit) = self.image_edit.as_mut().filter(|edit| edit.step == step) else {
             return;
         };
-        if matches!(action, Action::Done) {
-            self.image_edit = None;
-            cx.notify();
-            return;
-        }
         if edit.annotation != current {
             edit.annotation = current.clone();
             edit.selected = None;
@@ -155,7 +159,7 @@ impl ManualEditor {
         edit.error = None;
         let mut next = current.clone();
         match action {
-            Action::Open | Action::Done => unreachable!(),
+            Action::Open => unreachable!(),
             Action::Tool(tool) => {
                 edit.tool = tool;
                 edit.gesture = None;
@@ -342,34 +346,33 @@ impl ManualEditor {
         step: &str,
         capture: &Capture,
         image: &Arc<RenderImage>,
+        details: Div,
+        result: Div,
         cx: &Context<Self>,
     ) -> Div {
         let generation = self.generation;
-        let button = |key: &str, label, action: Action, selected, hint, disabled| {
+        let button = |key: &str, label, icon, action: Action, selected, hint, disabled| {
             let id = format!("manual-image-{key}");
             let step = step.to_owned();
-            Button::new(SharedString::from(id.clone()))
-                .debug_selector(|| id)
-                .ghost()
-                .xsmall()
-                .selected(selected)
-                .label(t(label))
-                .disabled(disabled)
-                .when_some(hint, |button, hint| button.tooltip(t(hint)))
-                .on_click(cx.listener(move |this, _, window, cx| {
+            ui::click_through(
+                Button::new(SharedString::from(id.clone()))
+                    .debug_selector(|| id)
+                    .secondary()
+                    .xsmall()
+                    .icon(Icon::new(icon))
+                    .toggled(selected)
+                    .label(t(label))
+                    .disabled(disabled)
+                    .when_some(hint, |button, hint| button.tooltip(t(hint))),
+                !disabled,
+                cx.listener(move |this, _, window, cx| {
                     this.image_action(&step, generation, Action::CommitText, window, cx);
                     this.image_action(&step, generation, action, window, cx);
-                }))
+                }),
+            )
         };
         let Some(edit) = self.image_edit.as_ref().filter(|edit| edit.step == step) else {
-            return div().child(button(
-                &format!("edit-{step}"),
-                "Edit capture",
-                Action::Open,
-                false,
-                None,
-                false,
-            ));
+            return div().child(details).child(result);
         };
         let current = Annotation::from(capture);
         let fresh = current == edit.annotation;
@@ -382,43 +385,49 @@ impl ManualEditor {
             (
                 "select",
                 "Select",
+                IconName::MousePointer2,
                 Tool::Select,
                 "Drag a mark to move it, or drag a handle to adjust it. Double-click a text mark to edit it.",
             ),
             (
                 "rectangle",
                 "Rectangle",
+                IconName::Square,
                 Tool::Rectangle,
                 "Drag from one corner to the opposite corner to frame an area.",
             ),
             (
                 "arrow",
                 "Arrow",
+                IconName::ArrowUpRight,
                 Tool::Arrow,
                 "Drag from the tail to the point the arrow should indicate.",
             ),
             (
                 "number",
                 "Number",
+                IconName::Hash,
                 Tool::Number,
                 "Click the image to place the next number.",
             ),
             (
                 "text",
                 "Text",
+                IconName::Type,
                 Tool::Text,
                 "Click the image, type a label (up to 40 characters), and press Enter.",
             ),
             (
                 "crop",
                 "Crop",
+                IconName::SquareDashed,
                 Tool::Crop,
                 "Drag around the area to keep, or adjust the handles. Cropping keeps the original image intact.",
             ),
         ];
-        let (active, active_label, _, hint) = tools
+        let (active, active_label, _, _, hint) = tools
             .iter()
-            .find(|(_, _, tool, _)| *tool == edit.tool)
+            .find(|(_, _, _, tool, _)| *tool == edit.tool)
             .copied()
             .expect("each tool has a hint");
         let focus = edit.focus.clone();
@@ -512,103 +521,139 @@ impl ManualEditor {
                 }))
                 .child(
                     h_flex()
+                        .items_start()
                         .flex_wrap()
-                        .gap_1()
-                        .child(ui::section_label(t("Edit capture")))
-                        .child(button(
-                            "undo",
-                            "Undo",
-                            Action::Undo,
-                            false,
-                            None,
-                            !fresh || edit.history.undo_target().is_none(),
-                        ))
-                        .child(button(
-                            "redo",
-                            "Redo",
-                            Action::Redo,
-                            false,
-                            None,
-                            !fresh || edit.history.redo_target().is_none(),
-                        ))
-                        .child(button(
-                            "done",
-                            "Back to manual",
-                            Action::Done,
-                            false,
-                            None,
-                            false,
-                        )),
-                )
-                .child(h_flex().flex_wrap().gap_1().children(tools.map(
-                    |(key, label, tool, hint)| {
-                        button(
-                            key,
-                            label,
-                            Action::Tool(tool),
-                            edit.tool == tool,
-                            Some(hint),
-                            false,
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_basis(rems(18.))
+                                .min_w_0()
+                                .gap_3()
+                                .child(
+                                    ui::card()
+                                        .border_0()
+                                        .p_3()
+                                        .gap_2()
+                                        .child(ui::section_label(t("Tools")))
+                                        .child(h_flex().flex_wrap().gap_2().children(tools.map(
+                                            |(key, label, icon, tool, hint)| {
+                                                button(
+                                                    key,
+                                                    label,
+                                                    icon,
+                                                    Action::Tool(tool),
+                                                    edit.tool == tool,
+                                                    Some(hint),
+                                                    false,
+                                                )
+                                            },
+                                        )))
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .debug_selector(|| {
+                                                    format!("manual-image-hint-{active}")
+                                                })
+                                                .child(ui::section_label(format!(
+                                                    "{} · {}",
+                                                    t("Active tool"),
+                                                    t(active_label)
+                                                )))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(ui::muted())
+                                                        .child(t(hint)),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    ui::card()
+                                        .border_0()
+                                        .p_3()
+                                        .gap_2()
+                                        .child(ui::section_label(t("Actions")))
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(button(
+                                                    "undo",
+                                                    "Undo",
+                                                    IconName::Undo2,
+                                                    Action::Undo,
+                                                    false,
+                                                    None,
+                                                    !fresh || edit.history.undo_target().is_none(),
+                                                ))
+                                                .child(button(
+                                                    "redo",
+                                                    "Redo",
+                                                    IconName::Redo2,
+                                                    Action::Redo,
+                                                    false,
+                                                    None,
+                                                    !fresh || edit.history.redo_target().is_none(),
+                                                ))
+                                                .child(button(
+                                                    "delete-mark",
+                                                    "Delete mark",
+                                                    IconName::Trash,
+                                                    Action::Delete,
+                                                    false,
+                                                    None,
+                                                    selected.is_none(),
+                                                ))
+                                                .when(
+                                                    edit.tool == Tool::Crop
+                                                        || capture.crop.is_some(),
+                                                    |row| {
+                                                        row.child(button(
+                                                            "clear",
+                                                            "Clear crop",
+                                                            IconName::X,
+                                                            Action::Clear,
+                                                            false,
+                                                            None,
+                                                            capture.crop.is_none(),
+                                                        ))
+                                                    },
+                                                ),
+                                        ),
+                                )
+                                .when_some(edit.error, |body, error| {
+                                    body.child(
+                                        div()
+                                            .debug_selector(|| t(error).into())
+                                            .text_xs()
+                                            .text_color(ui::danger())
+                                            .child(t(error)),
+                                    )
+                                })
+                                .child(details),
                         )
-                    },
-                )))
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .rounded_lg()
-                        .bg(ui::well())
-                        .px_3()
-                        .py_2()
-                        .debug_selector(|| format!("manual-image-hint-{active}"))
-                        .child(ui::section_label(format!(
-                            "{} · {}",
-                            t("Active tool"),
-                            t(active_label)
-                        )))
-                        .child(div().text_xs().text_color(ui::muted()).child(t(hint))),
-                )
-                .when_some(edit.error, |body, error| {
-                    body.child(
-                        div()
-                            .debug_selector(|| t(error).into())
-                            .text_xs()
-                            .text_color(ui::danger())
-                            .child(t(error)),
-                    )
-                })
-                .child(
-                    div()
-                        .rounded_lg()
-                        .bg(ui::well())
-                        .overflow_hidden()
-                        .child(canvas),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(ui::section_label(t("Original image")))
-                        .when(edit.tool == Tool::Crop || capture.crop.is_some(), |row| {
-                            row.child(button(
-                                "clear",
-                                "Clear crop",
-                                Action::Clear,
-                                false,
-                                None,
-                                capture.crop.is_none(),
-                            ))
-                        })
-                        .when(edit.tool != Tool::Crop, |row| {
-                            row.child(button(
-                                "delete-mark",
-                                "Delete mark",
-                                Action::Delete,
-                                false,
-                                None,
-                                selected.is_none(),
-                            ))
-                        })
-                        .child(ui::kbd(ui::shortcut("Z"))),
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .flex_basis(rems(23.))
+                                .min_w_0()
+                                .gap_3()
+                                .child(
+                                    ui::card()
+                                        .border_0()
+                                        .p_3()
+                                        .gap_2()
+                                        .child(ui::section_label(t("Original image")))
+                                        .child(
+                                            div()
+                                                .rounded_lg()
+                                                .bg(ui::well())
+                                                .overflow_hidden()
+                                                .child(canvas),
+                                        ),
+                                )
+                                .child(result),
+                        ),
                 ),
         )
     }

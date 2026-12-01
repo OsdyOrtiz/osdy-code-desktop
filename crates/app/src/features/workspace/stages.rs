@@ -3100,7 +3100,7 @@ pub(super) mod tests {
             .debug_bounds("browser-tab-manual")
             .expect("Generate manual");
         assert!(cx.debug_bounds(EDIT).expect("Edit manual").left() >= generate.right());
-        click(&mut cx, EDIT);
+        first_manual_press(&mut cx, EDIT, |cx| assert!(drawn(cx, CLOSE)));
         assert!(drawn(&mut cx, blank));
         assert!(!drawn(&mut cx, "Different tab"));
         assert!(drawn(&mut cx, "manual-editor-save"));
@@ -3142,20 +3142,15 @@ pub(super) mod tests {
         });
         cx.run_until_parked();
         assert!(drawn(&mut cx, STEP));
-        assert!(drawn(&mut cx, pending));
+        assert!(!drawn(&mut cx, pending));
         assert!(!drawn(&mut cx, blank));
         assert!(!drawn(&mut cx, confirmed));
-
-        click(
-            &mut cx,
-            Box::leak(format!("manual-confirm-capture-{id}").into_boxed_str()),
-        );
-        assert!(drawn(&mut cx, t("Verified by you")));
-        click(
-            &mut cx,
-            Box::leak(format!("manual-remove-confirmation-{id}").into_boxed_str()),
-        );
-        assert!(drawn(&mut cx, pending));
+        browser.read_with(&cx, |view, _| {
+            assert_eq!(
+                view.manual_draft().steps()[0].pairing,
+                gentle_core::manual::Pairing::Pending
+            );
+        });
         browser.update(&mut cx, |browser, cx| {
             assert!(matches!(
                 browser.take_pending_capture(&id, "grant", 1),
@@ -3166,11 +3161,15 @@ pub(super) mod tests {
         });
         cx.run_until_parked();
         assert!(drawn(&mut cx, STEP));
-        assert!(drawn(&mut cx, confirmed));
+        assert!(!drawn(&mut cx, confirmed));
         assert!(!drawn(&mut cx, pending));
         click(&mut cx, "manual-process-description-1");
         cx.simulate_input("Start on the welcome page.");
         cx.run_until_parked();
+        click(
+            &mut cx,
+            Box::leak(format!("manual-image-edit-{id}").into_boxed_str()),
+        );
         let notes = Box::leak(format!("manual-editor-notes-{id}").into_boxed_str());
         click(&mut cx, notes);
         cx.simulate_input("Review this before publishing.");
@@ -3194,6 +3193,9 @@ pub(super) mod tests {
 
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
+        assert!(drawn(&mut cx, CLOSE));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
         assert!(!drawn(&mut cx, CLOSE));
         cx.update(|window, cx| {
             assert!(workspace.read(cx).overlay.is_none());
@@ -3202,7 +3204,11 @@ pub(super) mod tests {
         });
 
         click(&mut cx, EDIT);
-        assert!(drawn(&mut cx, confirmed));
+        assert!(
+            browser.read_with(&cx, |view, _| view.manual_draft().steps()[0].pairing
+                == gentle_core::manual::Pairing::Confirmed)
+        );
+        assert!(!drawn(&mut cx, confirmed));
         click(&mut cx, CLOSE);
         assert!(!drawn(&mut cx, CLOSE));
         cx.update(|window, cx| {
@@ -3323,7 +3329,7 @@ pub(super) mod tests {
                 "manual-step-card-step-g1",
                 "manual-step-card-step-g3"
             ));
-            click_manual(cx, "manual-step-card-step-g3");
+            click_manual(cx, "manual-image-edit-step-g3");
             click_manual(cx, "manual-editor-notes-step-g3");
             cx.simulate_input("Only the earlier process append");
             cx.run_until_parked();
@@ -3350,14 +3356,15 @@ pub(super) mod tests {
             });
             assert!(
                 cx.debug_bounds(crate::shared::i18n::t("Pending verification"))
-                    .is_some()
+                    .is_none()
             );
             assert!(
                 cx.debug_bounds(crate::shared::i18n::t("No image"))
                     .is_some()
             );
             assert!(cx.debug_bounds("manual-step-preview-step-g3").is_none());
-            click_manual(cx, "manual-step-card-step-g2");
+            click_manual(cx, "manual-image-done");
+            click_manual(cx, "manual-image-edit-step-g2");
             let before = cx
                 .debug_bounds("manual-step-preview-step-g2")
                 .expect("captured step preview");
@@ -3394,11 +3401,25 @@ pub(super) mod tests {
                 assert_eq!(capture.crop, Some(crop));
                 assert_eq!(capture.marks, [mark]);
             });
+            click_manual(cx, "manual-image-done");
+            drag_manual(cx, "manual-step-card-step-g3", "manual-drop-before-step-g2");
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                let ids = |process| {
+                    draft
+                        .steps_in_process(process)
+                        .map(|step| step.id.as_str())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(ids(first), ["step-g1"]);
+                assert_eq!(ids(second), ["step-g3", "step-g2"]);
+                assert_eq!(draft.last_step_number(), 3);
+            });
         });
     }
 
     #[gpui::test]
-    fn manual_editor_verifies_a_capture_and_reopens_it_after_save(cx: &mut TestAppContext) {
+    fn manual_editor_hides_verification_and_keeps_pairing_after_reopening(cx: &mut TestAppContext) {
         use crate::shared::i18n::t;
         use gentle_core::manual::{Capture, Pairing};
         use image::ImageEncoder as _;
@@ -3423,6 +3444,7 @@ pub(super) mod tests {
                     draft.append_pending_step("g1", "Needs checking".into(), Some(capture()));
                     draft.append_pending_step("g2", "No capture".into(), None);
                     draft.append_step("g3", "Matched automatically".into(), capture());
+                    assert!(draft.confirm_capture("step-g1"));
                 });
                 w.open_manual_editor(pane, window, cx);
                 browser
@@ -3431,42 +3453,32 @@ pub(super) mod tests {
             let shown = |cx: &mut gpui_kit::VisualTestContext, selector| {
                 cx.debug_bounds(selector).is_some()
             };
-            let verify = "manual-confirm-capture-step-g1";
-            let undo = "manual-remove-confirmation-step-g1";
-            assert!(shown(cx, t("Capture verification")));
-            assert!(shown(cx, t("Pending verification")));
-            assert!(shown(cx, t("Verified automatically")));
-            for selector in [
-                "manual-confirm-capture-step-g2",
-                "manual-remove-confirmation-step-g2",
-                "manual-confirm-capture-step-g3",
-                "manual-remove-confirmation-step-g3",
-                undo,
-            ] {
-                assert!(!shown(cx, selector), "unexpected {selector}");
-            }
-            assert!(!browser.read_with(cx, |view, _| view.manual_draft().is_dirty()));
-
-            click_manual(cx, verify);
-            assert!(shown(cx, t("Verified by you")));
-            assert!(!shown(cx, verify));
-            assert!(browser.read_with(cx, |view, _| view.manual_draft().is_dirty()));
-            click_manual(cx, undo);
-            assert!(!shown(cx, t("Verified by you")));
-            assert!(shown(cx, verify));
-            assert!(!shown(cx, undo));
-            assert!(browser.read_with(cx, |view, _| view.manual_draft().is_dirty()));
-
-            click_manual(cx, verify);
-            click_manual(cx, "manual-editor-save");
-            click_manual(cx, "manual-editor-open");
+            let assert_hidden = |cx: &mut gpui_kit::VisualTestContext| {
+                for selector in [
+                    t("Capture verification"),
+                    t("Pending verification"),
+                    t("Verified automatically"),
+                    t("Verified by you"),
+                    "manual-confirm-capture-step-g1",
+                    "manual-remove-confirmation-step-g1",
+                ] {
+                    assert!(!shown(cx, selector), "unexpected {selector}");
+                }
+            };
+            assert_hidden(cx);
+            click_manual(cx, "manual-image-edit-step-g1");
+            assert_hidden(cx);
+            click_manual(cx, "manual-image-done");
+            first_manual_press(cx, "manual-editor-open", |cx| {
+                assert!(shown(cx, "manual-draft-row-0"));
+            });
             click_manual(cx, "manual-draft-row-0");
-            assert!(shown(cx, t("Verified by you")));
-            assert!(shown(cx, undo));
+            assert_hidden(cx);
             browser.read_with(cx, |view, _| {
                 let draft = view.manual_draft();
                 assert!(!draft.is_dirty());
                 assert_eq!(draft.steps()[0].capture.as_ref().unwrap().png, png);
+                assert_eq!(draft.steps()[0].pairing, Pairing::UserConfirmed);
                 assert_eq!(draft.steps()[1].pairing, Pairing::Pending);
                 assert_eq!(draft.steps()[2].pairing, Pairing::Confirmed);
             });
@@ -3593,7 +3605,10 @@ pub(super) mod tests {
             click_manual(cx, "manual-image-clear");
             check(cx, Pairing::Pending, None, &original, true);
             click_manual(cx, "manual-image-done");
-            click_manual(cx, "manual-confirm-capture-step-g1");
+            browser.update(cx, |view, cx| {
+                assert!(view.manual_draft_mut().confirm_capture("step-g1"));
+                cx.notify();
+            });
             click_manual(cx, "manual-editor-save");
             click_manual(cx, "manual-image-edit-step-g1");
             let verified = Pairing::UserConfirmed;
@@ -3690,6 +3705,7 @@ pub(super) mod tests {
             click_manual(cx, "manual-editor-save");
             click_manual(cx, "manual-image-edit-step-g1");
             check(cx, verified, crop, &saved, false);
+            click_manual(cx, "manual-image-done");
             click_manual(cx, "manual-editor-open");
             click_manual(cx, "manual-draft-row-0");
             assert!(cx.debug_bounds("manual-image-canvas").is_none());
@@ -3719,13 +3735,14 @@ pub(super) mod tests {
                 );
                 cx.notify();
             });
-            click_manual(cx, "manual-editor-save");
+            click_manual(cx, "manual-step-save");
             release(cx, [0.5, 0.5]);
             assert!(
                 cx.debug_bounds(t("The marks changed. Select a mark again."))
                     .is_some()
             );
             check(cx, verified, crop, &reordered, false);
+            click_manual(cx, "manual-image-done");
             click_manual(cx, "manual-editor-close");
             workspace.update_in(cx, |w, window, cx| {
                 w.open_manual_editor(w.focused_pane().unwrap(), window, cx);
@@ -3739,6 +3756,67 @@ pub(super) mod tests {
         cx.run_until_parked();
         let at = cx.debug_bounds(selector).expect(selector).center();
         cx.simulate_click(at, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn first_manual_press(
+        cx: &mut gpui_kit::VisualTestContext,
+        selector: &'static str,
+        on_press: impl FnOnce(&mut gpui_kit::VisualTestContext),
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+
+        cx.run_until_parked();
+        let position = cx.debug_bounds(selector).expect(selector).center();
+        let modifiers = Modifiers::none();
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: true,
+        });
+        cx.run_until_parked();
+        on_press(cx);
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    }
+
+    fn drag_manual(
+        cx: &mut gpui_kit::VisualTestContext,
+        source: &'static str,
+        destination: &'static str,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+
+        cx.run_until_parked();
+        let from = cx.debug_bounds(source).expect(source).center();
+        let to = cx.debug_bounds(destination).expect(destination).center();
+        let modifiers = Modifiers::none();
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: from,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseMoveEvent {
+            position: to,
+            modifiers,
+            pressed_button: Some(MouseButton::Left),
+        });
+        cx.run_until_parked();
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: to,
+            modifiers,
+            click_count: 1,
+        });
         cx.run_until_parked();
     }
 
@@ -3760,8 +3838,8 @@ pub(super) mod tests {
                 w.open_manual_editor(pane, window, cx);
                 browser
             });
-            click_manual(cx, "manual-step-card-step-g2");
-            click_manual(cx, "manual-move-up-step-g2");
+            assert!(cx.debug_bounds("manual-delete-step-step-g2").is_none());
+            drag_manual(cx, "manual-step-card-step-g2", "manual-drop-before-step-g1");
             browser.update(cx, |view, cx| {
                 let draft = view.manual_draft_mut();
                 assert_eq!(draft.steps()[0].instruction, "Delete me");
@@ -3784,8 +3862,11 @@ pub(super) mod tests {
                     assert!(!draft.is_dirty());
                 });
             };
+            click_manual(cx, "manual-image-edit-step-g2");
             let delete = "manual-delete-step-step-g2";
-            click_manual(cx, delete);
+            first_manual_press(cx, delete, |cx| {
+                cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            });
             unchanged(cx);
             cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
             cx.simulate_keystrokes("escape");
