@@ -119,7 +119,37 @@ impl TaskSummary {
     }
 }
 
+/// Characters Gentle Shell keeps of a thread text item; a longer one is cut
+/// there and ends with `…` (see `pi_rpc::desktop_rpc::ThreadItem`).
+pub const THREAD_TEXT_LIMIT: usize = 2000;
+
+/// A thread text item ready to render as Markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadText {
+    pub markdown: String,
+    /// Gentle Shell cut the text at [`THREAD_TEXT_LIMIT`].
+    pub cut: bool,
+}
+
 impl ThreadItem {
+    /// The agent's text as Markdown. A cut that lands inside a fenced code
+    /// block closes the fence, so the rest of the thread is not swallowed
+    /// into it.
+    pub fn text_markdown(text: &str) -> ThreadText {
+        let cut = text.ends_with('…') && text.chars().count() > THREAD_TEXT_LIMIT;
+        let mut markdown = text.to_string();
+        if cut {
+            let fences = text
+                .lines()
+                .filter(|l| l.trim_start().starts_with("```"))
+                .count();
+            if fences % 2 == 1 {
+                markdown.push_str("\n```");
+            }
+        }
+        ThreadText { markdown, cut }
+    }
+
     /// The tool's most telling argument (`path`, `command`, …), for one-line rows.
     pub fn tool_subject(args: &str) -> String {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(args) else {
@@ -368,5 +398,37 @@ mod tests {
                 step: Some("running".into()),
             }
         );
+    }
+
+    #[test]
+    fn thread_text_under_the_limit_is_kept_as_is() {
+        let text = "**Hypothesis:** the API keeps it…";
+        assert_eq!(
+            ThreadItem::text_markdown(text),
+            ThreadText {
+                markdown: text.to_string(),
+                cut: false
+            }
+        );
+    }
+
+    #[test]
+    fn thread_text_cut_by_the_owner_is_flagged() {
+        let text = format!("{}…", "a".repeat(THREAD_TEXT_LIMIT));
+        let shown = ThreadItem::text_markdown(&text);
+        assert!(shown.cut);
+        assert_eq!(shown.markdown, text);
+    }
+
+    #[test]
+    fn thread_text_cut_inside_a_code_fence_closes_it() {
+        let head = "Intro\n\n```rust\nfn main() {\n";
+        let text = format!(
+            "{head}{}…",
+            "x".repeat(THREAD_TEXT_LIMIT - head.chars().count())
+        );
+        let shown = ThreadItem::text_markdown(&text);
+        assert!(shown.cut);
+        assert_eq!(shown.markdown, format!("{text}\n```"));
     }
 }

@@ -51,6 +51,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Back to agents" => "Volver a agentes",
         "Background job" => "Tarea en segundo plano",
         "Background jobs" => "Tareas en segundo plano",
+        "Gentle Shell shows only the first {count} characters of this reply." => {
+            "Gentle Shell muestra solo los primeros {count} caracteres de esta respuesta."
+        }
         "Balanced" => "Equilibrado",
         "Barely thinks before answering" => "Apenas razona antes de responder",
         "Better on hard problems; uses limits faster" => {
