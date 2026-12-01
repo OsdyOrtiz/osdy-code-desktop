@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read as _, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -29,7 +29,9 @@ pub(super) fn document(draft: &Draft) -> io::Result<(Vec<u8>, OriginalPngs<'_>)>
 }
 
 pub(super) fn save(data: &Path, draft: &mut Draft) -> io::Result<()> {
-    draft.mark_saved(publish(data, draft)?);
+    draft.mark_saved(with_created_directories(|created| {
+        publish(data, draft, created)
+    })?);
     Ok(())
 }
 
@@ -38,27 +40,72 @@ pub(super) fn import(
     draft: &mut Draft,
     current: Option<&mut Draft>,
 ) -> io::Result<()> {
-    let root = data.join("manual-drafts");
-    let fresh_root =
-        fs::symlink_metadata(&root).is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
-    let result = (|| {
-        let id = publish(data, draft)?;
-        if let Some(current) = current
-            && let Err(error) = save(data, current)
-        {
-            fs::remove_dir_all(root.join(&id))?;
-            return Err(error);
+    if draft.saved_id().is_some() {
+        return Err(invalid("Imported draft already has a saved ID"));
+    }
+    with_created_directories(|created| {
+        let id = publish(data, draft, created)?;
+        if let Some(current) = current {
+            match publish(data, current, created) {
+                Ok(current_id) => current.mark_saved(current_id),
+                Err(mut error) => {
+                    let target = data.join("manual-drafts").join(&id);
+                    report_cleanup(&mut error, &target, fs::remove_dir_all(&target));
+                    return Err(error);
+                }
+            }
         }
         draft.mark_saved(id);
         Ok(())
-    })();
-    if fresh_root && result.is_err() {
-        let _ = fs::remove_dir(root);
-    }
-    result
+    })
 }
 
-fn publish(data: &Path, draft: &Draft) -> io::Result<String> {
+fn with_created_directories<T>(
+    run: impl FnOnce(&mut Vec<PathBuf>) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut created = Vec::new();
+    run(&mut created).map_err(|mut error| {
+        for path in created.iter().rev() {
+            report_cleanup(&mut error, path, fs::remove_dir(path));
+        }
+        error
+    })
+}
+
+fn create_directories(path: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut result = fs::create_dir(path);
+    if result
+        .as_ref()
+        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+    {
+        create_directories(parent, created)?;
+        result = fs::create_dir(path);
+    }
+    match result {
+        Ok(()) => {
+            created.push(path.to_owned());
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && fs::metadata(path)?.is_dir() => {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn report_cleanup(error: &mut io::Error, path: &Path, result: io::Result<()>) {
+    if let Err(cleanup) = result
+        && cleanup.kind() != io::ErrorKind::NotFound
+    {
+        *error = io::Error::new(
+            error.kind(),
+            format!("{error}; could not roll back {}: {cleanup}", path.display()),
+        );
+    }
+}
+
+fn publish(data: &Path, draft: &Draft, created: &mut Vec<PathBuf>) -> io::Result<String> {
     let (manifest, images) = document(draft)?;
     let nonce =
         random_token().ok_or_else(|| io::Error::other("Could not generate a draft token"))?;
@@ -67,7 +114,7 @@ fn publish(data: &Path, draft: &Draft) -> io::Result<String> {
         return Err(invalid("Invalid draft ID"));
     }
     let root = data.join("manual-drafts");
-    fs::create_dir_all(&root)?;
+    create_directories(&root, created)?;
     require_directory(&root)?;
     let target = root.join(&id);
     let staged = root.join(format!(".{nonce}.tmp"));
@@ -113,13 +160,21 @@ fn publish(data: &Path, draft: &Draft) -> io::Result<String> {
         // file, after its referenced immutable assets are all present.
         fs::rename(staged.join(MANIFEST), target.join(MANIFEST))
     })();
-    if result.is_err() {
-        for path in added {
-            let _ = fs::remove_file(path);
+    match result {
+        Err(mut error) => {
+            for path in added {
+                report_cleanup(&mut error, &path, fs::remove_file(&path));
+            }
+            report_cleanup(&mut error, &staged, fs::remove_dir_all(&staged));
+            Err(error)
+        }
+        Ok(()) => {
+            if draft.saved_id().is_some() {
+                let _ = fs::remove_dir(&staged);
+            }
+            Ok(id)
         }
     }
-    let _ = fs::remove_dir_all(staged);
-    result.map(|()| id)
 }
 
 pub(super) fn load(data: &Path, id: &str) -> io::Result<Draft> {
@@ -239,7 +294,36 @@ fn invalid(message: &'static str) -> io::Error {
 pub(super) mod tests {
     use super::*;
     use gentle_core::manual::{Capture, Mark, Pairing, Rectangle};
-    use std::path::PathBuf;
+
+    #[test]
+    fn failed_import_and_save_remove_new_data_directories() {
+        let temp = TestDraftData::new();
+        let parent = temp.0.join("missing");
+        let data = parent.join("data");
+        let mut incoming = Draft::default();
+        incoming.edit_title("Imported".into());
+        let mut current = Draft::default();
+        let id = "a".repeat(43);
+        current.mark_saved(id.clone()); // Its saved folder does not exist.
+        current.edit_title("Keep edits".into());
+        let error = import(&data, &mut incoming, Some(&mut current)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!data.exists());
+        assert!(!parent.exists());
+        assert!(incoming.saved_id().is_none());
+        assert!(incoming.is_dirty());
+        assert_eq!(current.saved_id(), Some(id.as_str()));
+        assert!(current.is_dirty());
+        assert_eq!(current.title(), "Keep edits");
+
+        let error = save(&data, &mut current).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!data.exists());
+        assert!(!parent.exists());
+        assert!(temp.0.is_dir());
+        assert_eq!(current.saved_id(), Some(id.as_str()));
+        assert!(current.is_dirty());
+    }
 
     pub(in crate::features) struct TestDraftData(pub PathBuf);
 

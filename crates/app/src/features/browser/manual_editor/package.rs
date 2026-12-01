@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fs, io, io::Read as _, path::Path};
 
 use gentle_core::manual::{
     Draft,
-    package::{Budget, MANIFEST},
+    package::{Budget, MANIFEST, zip_directory},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -38,16 +38,21 @@ pub(super) fn read(path: &Path) -> io::Result<Draft> {
     {
         return Err(invalid());
     }
-    let mut archive = ZipArchive::new(fs::File::open(path)?)?;
+    let mut source = fs::File::open(path)?;
+    let directory = zip_directory(&mut source)?;
+    let mut archive = ZipArchive::new(source)?;
     let mut budget = Budget::new(archive.len()).ok_or_else(invalid)?;
-    if archive.has_duplicate_names() {
+    if archive.len() != directory.len() || archive.has_duplicate_names() {
         return Err(invalid());
     }
     let mut entries = BTreeMap::new();
-    for index in 0..archive.len() {
+    for (index, (pos, raw)) in directory.into_iter().enumerate() {
         let file = archive.by_index_raw(index)?;
-        let name = std::str::from_utf8(file.name_raw()).map_err(|_| invalid())?;
-        if !file.is_file()
+        let name = std::str::from_utf8(&raw).map_err(|_| invalid())?;
+        if file.central_header_start() != pos
+            || file.name_raw() != raw
+            || file.name()?.as_bytes() != raw
+            || !file.is_file()
             || file.encrypted()
             || file
                 .unix_mode()
@@ -280,6 +285,16 @@ mod tests {
         }
         reject("over aggregate limit", aggregate);
         reject("invalid document", zip(&[(MANIFEST, b"{}")]));
+        let missing_data = data.0.join("missing-data");
+        let error = read(&path)
+            .and_then(|mut draft| store::import(&missing_data, &mut draft, None))
+            .expect_err("invalid package was imported into a new data directory");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "Invalid manual draft package or size limit exceeded"
+        );
+        assert!(!missing_data.exists());
         reject("missing document", zip(&[(capture, b"")]));
         let draft = draft();
         let (_, images) = store::document(&draft).unwrap();
@@ -302,6 +317,136 @@ mod tests {
             "matching hash but invalid PNG",
             zip(&[(MANIFEST, &document), (&name, &broken)]),
         );
+    }
+
+    #[test]
+    fn rejects_oversized_zip_metadata_before_indexing() {
+        let data = store::tests::TestDraftData::new();
+        let mut baseline = Draft::default();
+        store::save(&data.0, &mut baseline).unwrap();
+        let root = data.0.join("manual-drafts");
+        let manifest = root.join(baseline.saved_id().unwrap()).join(MANIFEST);
+        let original = fs::read(&manifest).unwrap();
+        let path = data.0.join("untrusted.zip");
+        let valid = encode(&Draft::default()).unwrap();
+        let end = valid.len() - 22;
+        assert_eq!(&valid[end..end + 4], b"PK\x05\x06");
+        let count = (MAX_ENTRIES + 1) as u16;
+        let mut too_many = valid.clone();
+        too_many[end + 8..end + 10].copy_from_slice(&count.to_le_bytes());
+        too_many[end + 10..end + 12].copy_from_slice(&count.to_le_bytes());
+        let mut too_large = valid.clone();
+        too_large[end + 12..end + 16].copy_from_slice(&(8_u32 * 1024 * 1024).to_le_bytes());
+        let mut zip64 = valid[..end].to_vec();
+        zip64.extend_from_slice(b"PK\x06\x06");
+        zip64.extend_from_slice(&44_u64.to_le_bytes());
+        zip64.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for value in [
+            u64::from(count),
+            u64::from(count),
+            u64::from(u32::from_le_bytes(
+                valid[end + 12..end + 16].try_into().unwrap(),
+            )),
+            u64::from(u32::from_le_bytes(
+                valid[end + 16..end + 20].try_into().unwrap(),
+            )),
+        ] {
+            zip64.extend_from_slice(&value.to_le_bytes());
+        }
+        zip64.extend_from_slice(b"PK\x06\x07\0\0\0\0");
+        zip64.extend_from_slice(&(end as u64).to_le_bytes());
+        zip64.extend_from_slice(&1_u32.to_le_bytes());
+        zip64.extend_from_slice(&valid[end..]);
+        let mut valid_zip64 = zip64.clone();
+        valid_zip64[end + 24..end + 40]
+            .copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        fs::write(&path, &valid_zip64).unwrap();
+        assert!(read(&path).unwrap().saved_id().is_none());
+        let mut too_large64 = valid_zip64;
+        too_large64[end + 40..end + 48].copy_from_slice(&(8_u64 * 1024 * 1024).to_le_bytes());
+        for (label, bytes, len) in [
+            ("classic count", &too_many, None),
+            ("ZIP64 count", &zip64, None),
+            ("directory size", &too_large, None),
+            ("ZIP64 directory size", &too_large64, None),
+            ("file size", &valid, Some(265 * 1024 * 1024)),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            if let Some(len) = len {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(len)
+                    .unwrap();
+            }
+            let error = read(&path)
+                .and_then(|mut draft| store::import(&data.0, &mut draft, None))
+                .expect_err(label);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "{label}");
+            assert_eq!(fs::read(&manifest).unwrap(), original, "{label}");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{label}");
+            // This error comes from preflight; the fixtures need not be indexable.
+            assert_eq!(
+                error.to_string(),
+                "Manual draft ZIP exceeds archive limits",
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_zip_unicode_path_that_disagrees_with_raw_name() {
+        let data = store::tests::TestDraftData::new();
+        let path = data.0.join("untrusted.zip");
+        for (raw, resolved) in [(MANIFEST, "other.json"), ("other.json", MANIFEST)] {
+            let mut bytes = encode(&Draft::default()).unwrap();
+            let end = bytes.len() - 22;
+            let central =
+                u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+            assert_eq!(&bytes[central..central + 4], b"PK\x01\x02");
+            assert_eq!(&bytes[central + 30..central + 32], &[0, 0]);
+            assert_eq!(end, central + 46 + raw.len());
+            bytes[central + 46..end].copy_from_slice(raw.as_bytes());
+            let mut crc = flate2::Crc::new();
+            crc.update(raw.as_bytes());
+            let mut extra = vec![0x75, 0x70, 15, 0, 1]; // Info-ZIP Unicode Path extra field.
+            extra.extend_from_slice(&crc.sum().to_le_bytes());
+            extra.extend_from_slice(resolved.as_bytes());
+            bytes[central + 30..central + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+            let size = (end - central + extra.len()) as u32;
+            bytes[end + 12..end + 16].copy_from_slice(&size.to_le_bytes());
+            bytes.splice(end..end, extra.iter().copied());
+            // Match the local and central metadata so the alternate name,
+            // not a disagreement between headers, is the problem.
+            assert_eq!(&bytes[..4], b"PK\x03\x04");
+            assert_eq!(&bytes[28..30], &[0, 0]);
+            let local_end = 30 + raw.len();
+            bytes[30..local_end].copy_from_slice(raw.as_bytes());
+            bytes[28..30].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+            let end = end + extra.len();
+            let offset = (central + extra.len()) as u32;
+            bytes[end + 16..end + 20].copy_from_slice(&offset.to_le_bytes());
+            let extra_len = extra.len();
+            bytes.splice(local_end..local_end, extra);
+            let mut zip = ZipArchive::new(io::Cursor::new(&bytes)).unwrap();
+            let file = zip.by_index_raw(0).unwrap();
+            assert_eq!(file.name().unwrap(), resolved);
+            assert_eq!(
+                &bytes[central + extra_len + 46..central + extra_len + 46 + raw.len()],
+                raw.as_bytes()
+            );
+            fs::write(&path, &bytes).unwrap();
+
+            let result = read(&path).and_then(|mut draft| store::import(&data.0, &mut draft, None));
+            let error = result.expect_err("alternate ZIP name was accepted");
+            assert!(!data.0.join("manual-drafts").exists());
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                "Invalid manual draft package or size limit exceeded"
+            );
+        }
     }
 
     #[test]
