@@ -630,6 +630,64 @@ fn long_answer_code_card_can_expand_and_collapse(cx: &mut TestAppContext) {
     });
 }
 
+/// Selecting in an answer offers a Quote button where the mouse let go; it
+/// quotes the selection in the composer. A plain click offers nothing.
+#[gpui::test]
+fn selecting_in_an_answer_offers_to_quote_it(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::{AppContext as _, MouseButton, point, px};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut session = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text("The cause is the stale cache entry.".into())],
+                streaming: false,
+                error: None,
+            });
+            view.sync_view(cx);
+            view
+        });
+        session = Some(view.clone());
+        let selectable = cx.new(|_| Selectable(view));
+        gpui_kit::base::Root::new(selectable, window, cx)
+    });
+    let session = session.unwrap();
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("answer-text-0-0").unwrap();
+    let (start, end) = (
+        point(bounds.left() + px(2.), bounds.center().y),
+        point(bounds.right() - px(2.), bounds.center().y),
+    );
+
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
+    assert!(!drawn(cx, "quote-selection"), "a click selects nothing");
+
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, "quote-selection"), "a selection offers a quote");
+
+    click(cx, "quote-selection");
+    assert!(!drawn(cx, "quote-selection"), "the offer is taken");
+    assert_eq!(composer_text(&session, cx), "[Pasted text #1]\n");
+    session.read_with(cx, |view, _| {
+        assert!(view.pasted[0].quote);
+        assert!(
+            view.pasted[0].text.starts_with("> ") && view.pasted[0].text.contains("stale cache"),
+            "{:?}",
+            view.pasted[0].text
+        );
+    });
+}
+
 #[gpui::test]
 fn folded_code_card_copies_full_code_and_selects_only_visible_lines(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Block, Item};
@@ -4244,6 +4302,38 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
             0.."[Pasted text #1]".len(),
         )]
     );
+}
+
+/// A quoted selection is a `quote` chip on a line of its own, sent as a
+/// blockquote, and its card takes the chip away like a paste's.
+#[gpui::test]
+fn a_quoted_selection_is_a_chip_on_its_own_line(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    type_in_composer(&view, cx, "see");
+    view.update_in(cx, |view, window, cx| {
+        view.quote_selection("  ", window, cx);
+        view.quote_selection("first\nsecond", window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "see\n[Pasted text #1]\n");
+    let start = "see\n".len();
+    assert_eq!(
+        composer_tokens(&view, cx),
+        vec![(
+            "quote".to_string(),
+            "[Pasted text #1]".to_string(),
+            start..start + "[Pasted text #1]".len(),
+        )]
+    );
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.pasted.len(), 1, "a blank selection quotes nothing");
+        assert_eq!(view.pasted[0].text, "> first\n> second\n");
+    });
+
+    view.update_in(cx, |view, window, cx| view.remove_pasted(0, window, cx));
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "see\n");
+    assert!(composer_tokens(&view, cx).is_empty());
 }
 
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it

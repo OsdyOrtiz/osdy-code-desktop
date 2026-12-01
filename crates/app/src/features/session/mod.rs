@@ -193,6 +193,8 @@ pub struct SessionView {
     /// The `@` file menu's files and highlight (see `view::path_menu`):
     /// references are inline text, so nothing here becomes a tile.
     path_menu: view::PathMenu,
+    /// A selection in an answer being offered as a quote (see `view::quote`).
+    quoting: view::Quoting,
     /// Images waiting to go with the next prompt, shown as the numbered
     /// thumbnails of its strip and sent in that order.
     attachments: Vec<attachments::Attachment>,
@@ -443,6 +445,7 @@ impl SessionView {
             typing_pops: Vec::new(),
             composer_len: 0,
             path_menu: view::PathMenu::default(),
+            quoting: view::Quoting::default(),
             attachments: Vec::new(),
             files: Vec::new(),
             checking_files: false,
@@ -884,6 +887,7 @@ impl SessionView {
         // Esc's own press arms the stop (a held one is a repeat, never the
         // second press); any other key, Ctrl+C's copy included, starts over.
         if keystroke.key == "escape" {
+            self.dismiss_quote(cx);
             self.live.escape_repeat = std::mem::replace(&mut self.live.escape_held, true);
         } else if self.live.escape_stop.reset() {
             cx.notify();

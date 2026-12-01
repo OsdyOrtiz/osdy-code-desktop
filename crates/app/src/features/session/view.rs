@@ -41,6 +41,7 @@ mod path_menu;
 mod paths;
 mod permissions;
 mod plan_limits;
+mod quote;
 mod rail;
 mod review;
 mod slash_menu;
@@ -53,6 +54,7 @@ use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
 pub(super) use paths::PathLookup;
+pub(super) use quote::Quoting;
 pub(super) use transcript_list::TranscriptList;
 use transcript_list::{GroupRow, HeaderKey, Prepared, Row, Tail};
 
@@ -1254,6 +1256,14 @@ impl SessionView {
                             if let Some((state, ..)) = self.markdown.get(&(ix, block_ix)) {
                                 column = column.child(
                                     div()
+                                        .debug_selector(move || {
+                                            format!("answer-text-{ix}-{block_ix}")
+                                        })
+                                        // A selection that starts here can be quoted.
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| this.answer_press(cx)),
+                                        )
                                         .opacity(text_alpha)
                                         .when(std::mem::take(&mut after_thought), |d| {
                                             d.pt(rems(8. / 16.))
@@ -2506,7 +2516,17 @@ impl Render for SessionView {
                         .min_h_0()
                         // A wheel or trackpad scroll takes over from a glide and
                         // shows the rail's thumb.
-                        .on_scroll(cx.listener(|this, _, _, cx| this.on_user_scroll(cx)))
+                        .on_scroll(cx.listener(|this, _, _, cx| {
+                            this.dismiss_quote(cx);
+                            this.on_user_scroll(cx)
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                                this.answer_release(event.position, window, cx)
+                            }),
+                        )
+                        .children(self.render_quote_offer(cx))
                         .child(
                             list(
                                 self.list.state(),
