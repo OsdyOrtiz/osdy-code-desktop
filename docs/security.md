@@ -17,9 +17,11 @@ No tool detects malicious code reliably. The checks narrow down what a person mu
 
 ## External manual browser
 
-The app controls the browser over a pair of Chrome DevTools Protocol (CDP) pipes, not a network port. Chrome inherits only its two pipe ends (plus standard input, output and error directed to `/dev/null` on macOS and Linux). On Windows the app makes only those two handles inheritable just around the spawn, uses a handle allowlist, and closes its copies immediately.
+The app controls the browser over a pair of Chrome DevTools Protocol (CDP) pipes, not a network port. Chrome inherits only its two pipe ends (plus standard input, output and error directed to `/dev/null` on macOS and Linux).
 
-A brief inheritance window is accepted. On macOS, a process the app spawns concurrently between `pipe()` and setting close-on-exec could inherit a pipe end; the agent's RPC stdio pipes have the same exposure. On Windows, any process the app spawns concurrently with unrestricted handle inheritance, including an ordinary Rust `Command` spawn, could inherit a pipe end while the two handles are inheritable around the browser's launch. The allowlist limits what Chrome inherits, not what such a concurrent child inherits. This is wider than the agent's RPC stdio pipes, which Rust's standard library creates under its own spawn lock.
+A brief inheritance window is accepted. On macOS, a process the app spawns concurrently between `pipe()` and setting close-on-exec could inherit a pipe end; the agent's RPC stdio pipes have the same exposure.
+
+On Windows the app starts a hidden broker process. The broker creates the CDP pipes, launches Chrome with a handle allowlist, and relays the bytes over its own stdin and stdout. Only the broker ever holds inheritable CDP pipe handles, and it spawns no other children. Rust's standard library creates the broker's stdio pipes under its spawn lock, with the same inheritance exposure as the agent's RPC stdio pipes.
 
 ## Automatic checks
 

@@ -1,14 +1,17 @@
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
+    fs::File,
     io::{self, PipeReader, PipeWriter},
     mem::{size_of, size_of_val},
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::ExitStatusExt,
     },
     path::Path,
-    process::ExitStatus,
+    process::{self, ChildStdin, ChildStdout, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use ::windows::{
@@ -16,20 +19,123 @@ use ::windows::{
         Foundation::{
             HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
-        System::Threading::{
-            CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
-            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
-            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+        System::{
+            Console::{
+                GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+            },
+            Threading::{
+                CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
+                EXTENDED_STARTUPINFO_PRESENT, INFINITE, InitializeProcThreadAttributeList,
+                LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                PROCESS_INFORMATION, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+                WaitForSingleObject,
+            },
         },
     },
     core::{PCWSTR, PWSTR},
 };
 
-use super::launch_args;
+use gentle_core::manual_browser::{launch_args, relay};
 
-pub fn launch(
+pub(crate) const BROKER_FLAG: &str = "--manual-browser-broker";
+
+pub(in crate::features::browser::chrome) fn spawn(
+    program: &Path,
+    profile: &Path,
+    url: &str,
+) -> io::Result<(process::Child, ChildStdout, ChildStdin)> {
+    let mut child = pi_rpc::command(std::env::current_exe()?)
+        .arg(BROKER_FLAG)
+        .arg(program)
+        .arg(profile)
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let read = child.stdout.take().expect("piped broker stdout");
+    let write = child.stdin.take().expect("piped broker stdin");
+    Ok((child, read, write))
+}
+
+pub(crate) fn run_broker(mut args: impl Iterator<Item = OsString>) -> i32 {
+    let [Some(program), Some(profile), Some(url), None] =
+        [args.next(), args.next(), args.next(), args.next()]
+    else {
+        return 2;
+    };
+    let program = Path::new(&program);
+    let profile = Path::new(&profile);
+    let Some(url) = url
+        .to_str()
+        .filter(|url| crate::features::browser::tab::allowed_address(url))
+    else {
+        return 2;
+    };
+    if !program.is_file() || profile.as_os_str().is_empty() {
+        return 2;
+    }
+    match broker(program, profile, url) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Manual browser broker: {error}");
+            1
+        }
+    }
+}
+
+fn broker(program: &Path, profile: &Path, url: &str) -> io::Result<()> {
+    let stdin = take_stdio(STD_INPUT_HANDLE)?;
+    let stdout = take_stdio(STD_OUTPUT_HANDLE)?;
+    let (browser_read, broker_write) = io::pipe()?;
+    let (broker_read, browser_write) = io::pipe()?;
+    let child = launch(program, profile, url, browser_read, browser_write)?;
+
+    let result = (|| {
+        let (done, finished) = mpsc::channel();
+        let output_done = done.clone();
+        thread::Builder::new().spawn(move || {
+            // `relay` owns stdout so the app gets EOF before Chrome is reaped.
+            let _ = output_done.send(relay(broker_read, stdout));
+        })?;
+        thread::Builder::new().spawn(move || {
+            // An app-side EOF closes Chrome's input before asking it to exit.
+            let _ = done.send(relay(stdin, broker_write));
+        })?;
+        loop {
+            match finished.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => break result.map(|_| ()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Chrome can exit while a descendant still holds a pipe.
+                    if child.exited(0)? {
+                        break Ok(());
+                    }
+                }
+                Err(error) => break Err(io::Error::other(error)),
+            }
+        }
+    })();
+    // Do not join the other relay: it can still be blocked on a pipe. The
+    // broker exits after Chrome is gone and the OS closes remaining streams.
+    child.finish()?;
+    result
+}
+
+fn take_stdio(stream: STD_HANDLE) -> io::Result<File> {
+    let handle = unsafe { GetStdHandle(stream) }.map_err(win_error)?;
+    if handle.is_invalid() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Missing broker stdio",
+        ));
+    }
+    // The broker exclusively uses these streams. Take ownership rather than
+    // using Rust's global buffered stdio, so dropping the file closes the pipe.
+    unsafe { SetStdHandle(stream, HANDLE::default()) }.map_err(win_error)?;
+    Ok(unsafe { File::from_raw_handle(handle.0) })
+}
+
+fn launch(
     program: &Path,
     profile: &Path,
     url: &str,
@@ -162,32 +268,30 @@ fn win_error(error: ::windows::core::Error) -> io::Error {
     io::Error::other(error)
 }
 
-pub struct Child(OwnedHandle);
+struct Child(OwnedHandle);
 
 impl Child {
-    fn reap(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
+    fn exited(&self, timeout: u32) -> io::Result<bool> {
         let handle = HANDLE(self.0.as_raw_handle());
         match unsafe { WaitForSingleObject(handle, timeout) } {
-            WAIT_OBJECT_0 => {
-                let mut code = 0;
-                unsafe { GetExitCodeProcess(handle, &mut code) }.map_err(win_error)?;
-                Ok(Some(ExitStatus::from_raw(code)))
-            }
-            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
             _ => Err(io::Error::last_os_error()),
         }
     }
 
-    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.reap(0)
-    }
-
-    pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.reap(INFINITE).map(Option::unwrap)
-    }
-
-    pub fn kill(&mut self) -> io::Result<()> {
-        unsafe { TerminateProcess(HANDLE(self.0.as_raw_handle()), 1) }.map_err(win_error)
+    fn finish(self) -> io::Result<()> {
+        if !self.exited(1_000)? {
+            let handle = HANDLE(self.0.as_raw_handle());
+            // Chrome may exit between the timed wait and TerminateProcess.
+            if let Err(error) = unsafe { TerminateProcess(handle, 1) }
+                && !self.exited(0)?
+            {
+                return Err(win_error(error));
+            }
+            self.exited(INFINITE)?;
+        }
+        Ok(())
     }
 }
 

@@ -36,6 +36,8 @@ use crate::shared::ui;
 
 pub mod automation;
 pub(in crate::features) mod chrome;
+#[cfg(windows)]
+pub(crate) use chrome::{BROKER_FLAG, run_broker};
 pub mod cli;
 pub mod external;
 pub(in crate::features) mod manual;

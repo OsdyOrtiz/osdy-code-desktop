@@ -2,6 +2,7 @@
 
 use std::{
     ffi::OsString,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -93,6 +94,11 @@ pub fn launch_args(profile: &Path, url: &str, handles: Option<(usize, usize)>) -
         args.push(url.into());
     }
     args
+}
+
+/// Relay one CDP stream verbatim until its input closes, then drop the output.
+pub fn relay(mut input: impl Read, mut output: impl Write) -> io::Result<u64> {
+    io::copy(&mut input, &mut output)
 }
 
 pub fn encode(id: u64, method: &str, params: Value, session: Option<&str>) -> Vec<u8> {
@@ -264,6 +270,18 @@ mod tests {
             );
         }
         assert_eq!(VIEWPORT, [1440, 900]);
+    }
+
+    #[test]
+    fn broker_relay_copies_both_streams_until_eof_without_changing_bytes() {
+        for bytes in [b"request\0next\0".as_slice(), b"reply\0\xff\0"] {
+            let mut input = std::io::Cursor::new(bytes);
+            let mut output = Vec::new();
+            assert_eq!(relay(&mut input, &mut output).unwrap(), bytes.len() as u64);
+            assert_eq!(output, bytes);
+            assert_eq!(relay(&mut input, &mut output).unwrap(), 0);
+            assert_eq!(output, bytes);
+        }
     }
 
     #[test]

@@ -1,8 +1,10 @@
+#[cfg(unix)]
 use std::{
     io::{self, PipeReader, PipeWriter},
     path::Path,
 };
 
+#[cfg(unix)]
 use gentle_core::manual_browser::launch_args;
 
 #[cfg(target_os = "linux")]
@@ -16,8 +18,11 @@ use macos::{Child, launch};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::{Child, launch};
+pub(super) use windows::spawn;
+#[cfg(windows)]
+pub(crate) use windows::{BROKER_FLAG, run_broker};
 
+#[cfg(unix)]
 pub(super) fn spawn(
     program: &Path,
     profile: &Path,
@@ -25,15 +30,12 @@ pub(super) fn spawn(
 ) -> io::Result<(Child, PipeReader, PipeWriter)> {
     let (browser_read, app_write) = io::pipe()?;
     let (app_read, browser_write) = io::pipe()?;
-    #[cfg(unix)]
     let child = spawn_with_pipes(
         program,
         &launch_args(profile, url, None),
         browser_read,
         browser_write,
     )?;
-    #[cfg(windows)]
-    let child = launch(program, profile, url, browser_read, browser_write)?;
     Ok((child, app_read, app_write))
 }
 

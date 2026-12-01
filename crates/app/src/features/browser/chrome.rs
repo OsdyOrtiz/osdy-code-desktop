@@ -1,6 +1,8 @@
 //! One visible Chromium window for the manual tab, with CDP over private pipes.
 
 mod pipes;
+#[cfg(windows)]
+pub(crate) use pipes::{BROKER_FLAG, run_broker};
 
 use std::{
     collections::HashMap,
@@ -53,8 +55,8 @@ struct Wire {
 
 impl Wire {
     fn new(
-        mut read: io::PipeReader,
-        mut write: io::PipeWriter,
+        mut read: impl Read + Send + 'static,
+        mut write: impl Write + Send + 'static,
         navigation: Sender<String>,
     ) -> Arc<Self> {
         let state = Arc::new(Mutex::new(State::default()));
@@ -318,7 +320,13 @@ impl Chrome {
             });
             watcher.close();
             if !exited {
-                let until = Instant::now() + Duration::from_secs(2);
+                // Closing the write queue drops the pipe when the writer finishes.
+                // Give the Windows broker time to handle EOF and reap its browser.
+                #[cfg(windows)]
+                let grace = Duration::from_secs(4);
+                #[cfg(not(windows))]
+                let grace = Duration::from_secs(2);
+                let until = Instant::now() + grace;
                 loop {
                     match child.try_wait() {
                         Ok(Some(_)) => break,
