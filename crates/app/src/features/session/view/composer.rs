@@ -792,12 +792,7 @@ impl SessionView {
             .ghost()
             .xsmall()
             .text_color(ui::muted())
-            // Soft opens with a +, as its round controls do.
-            .icon(Icon::new(if style == InputStyle::Soft {
-                IconName::Plus
-            } else {
-                IconName::Paperclip
-            }))
+            .icon(Icon::new(IconName::Paperclip))
             .tooltip(t("Attach files or images (or paste / drop them)"))
             .disabled(!ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
