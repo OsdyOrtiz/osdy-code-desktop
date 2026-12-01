@@ -78,10 +78,47 @@ struct Image<'a> {
     dimensions: [u32; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     crop: Option<Rectangle>,
+    #[serde(deserialize_with = "read_marks")]
     marks: Cow<'a, [Mark]>,
 }
 
-// Check the metadata and bytes v2 actually writes. Loading can check without buffering them.
+fn read_marks<'de, 'a, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Cow<'a, [Mark]>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum LabelMark {
+        Number {
+            at: [f64; 2],
+            number: u16,
+        },
+        Text {
+            at: [f64; 2],
+            text: super::LabelText,
+        },
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredMark {
+        Browser(Mark),
+        Label(LabelMark),
+    }
+
+    let marks = Vec::<StoredMark>::deserialize(deserializer)?;
+    Ok(Cow::Owned(
+        marks
+            .into_iter()
+            .map(|mark| match mark {
+                StoredMark::Browser(mark) => mark,
+                StoredMark::Label(LabelMark::Number { at, number }) => Mark::Number { at, number },
+                StoredMark::Label(LabelMark::Text { at, text }) => Mark::Text { at, text },
+            })
+            .collect(),
+    ))
+}
+
+// Check the metadata and bytes the current writer actually writes. Loading can check without buffering them.
 fn write_document(doc: &Document<'_>, output: impl Write) -> Option<()> {
     if doc
         .steps
@@ -192,7 +229,7 @@ fn validate_steps<'a>(
 }
 
 impl Draft {
-    /// Restore a complete v1 or v2 draft. The reader verifies each original
+    /// Restore a complete v1, v2 or v3 draft. The reader verifies each original
     /// against its content-addressed name and decodes it at the given size.
     pub fn decode_document(
         id: String,
@@ -233,7 +270,7 @@ impl Draft {
                         .collect(),
                 }
             }
-            2 => serde_json::from_slice(bytes).ok()?,
+            2 | 3 => serde_json::from_slice(bytes).ok()?,
             _ => return None,
         };
         let highest_row = validate_steps(
@@ -246,7 +283,17 @@ impl Draft {
         if !(highest_row..=i64::MAX as u64).contains(&last_step_number) {
             return None;
         }
-        if version.version == 2 {
+        if version.version < 3
+            && doc.steps.iter().any(|row| {
+                row.step
+                    .capture
+                    .as_ref()
+                    .is_some_and(|image| image.marks.iter().any(Mark::needs_v3))
+            })
+        {
+            return None;
+        }
+        if version.version >= 2 {
             write_document(&doc, io::sink())?;
         }
         let mut draft = Self {
@@ -294,7 +341,7 @@ impl Draft {
         Some(draft)
     }
 
-    /// Serialize version 2. `file_name` assigns generated PNG names to captures;
+    /// Serialize v2 unless a number or text mark requires v3. `file_name` assigns generated PNG names;
     /// the caller publishes their unchanged bytes before publishing this JSON.
     pub fn encode_document<'a>(
         &'a self,
@@ -308,11 +355,15 @@ impl Draft {
         )?;
         let mut png_bytes = 0usize;
         let mut steps = Vec::with_capacity(self.steps().len());
+        let mut version = 2;
         for step in self.steps() {
             let capture = if let Some(capture) = &step.capture {
                 png_bytes = png_bytes.saturating_add(capture.png.len());
                 if png_bytes > MAX_CAPTURES || !valid_capture(capture) {
                     return None;
+                }
+                if capture.marks.iter().any(Mark::needs_v3) {
+                    version = 3;
                 }
                 let file = file_name(capture);
                 if !capture_name(&file) {
@@ -341,7 +392,7 @@ impl Draft {
         let mut json = Vec::new();
         write_document(
             &Document {
-                version: 2,
+                version,
                 title: self.title().into(),
                 processes: self.processes().into(),
                 // Omit the high-water mark unless deleting a step made it
@@ -359,6 +410,96 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_document_preserves_v2_and_round_trips_new_marks_as_v3() {
+        let file = format!("capture-{}.png", "a".repeat(64));
+        let original = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01".to_vec();
+        let mut doc = serde_json::json!({
+            "version": 2, "title": "Manual", "last_step_number": 7,
+            "processes": [{"id": 1, "title": "Process", "description": ""}],
+            "steps": [{"id":"step-g1","process_id":1,"instruction":"Click","notes":"","pairing":"confirmed",
+                "capture":{"file":file,"dimensions":[1,1],"marks":[{"kind":"rect","x":0.25,"y":0.25,"w":0.5,"h":0.5}]}}]
+        });
+        let decode = |doc: &serde_json::Value| {
+            Draft::decode_document(
+                "saved".into(),
+                &serde_json::to_vec(doc).unwrap(),
+                |_, _, _| Some(original.clone()),
+            )
+        };
+        let mut draft = decode(&doc).expect("existing v2 capture");
+        assert_eq!(draft.steps()[0].capture.as_ref().unwrap().marks.len(), 1);
+        let text = "á".repeat(super::super::MAX_MARK_TEXT);
+        let marks = vec![
+            Mark::Number {
+                at: [0.25, 0.25],
+                number: 1,
+            },
+            Mark::Text {
+                at: [0.5, 0.5],
+                text: super::super::LabelText::new(&text).unwrap(),
+            },
+        ];
+        for invalid in [
+            vec![Mark::Number {
+                at: [0.5, 0.5],
+                number: 0,
+            }],
+            vec![Mark::Number {
+                at: [1.01, 0.5],
+                number: 1,
+            }],
+        ] {
+            assert_eq!(
+                draft.annotate_step("step-g1", None, invalid),
+                Err("annotate_step needs in-bounds, non-empty marks")
+            );
+        }
+        assert_eq!(
+            draft.annotate_step("step-g1", None, vec![marks[0]; MAX_MARKS + 1]),
+            Err("annotate_step accepts at most 16 marks")
+        );
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.last_step_number(), 7);
+        assert_eq!(draft.steps()[0].capture.as_ref().unwrap().marks.len(), 1);
+        assert_eq!(
+            draft.annotate_step("step-g1", None, marks.clone()),
+            Ok(true)
+        );
+        let encoded = draft.encode_document(|_| file.clone()).unwrap();
+        let mut encoded: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(encoded["version"], 3); // The old decoder's version switch rejects this before opening PNGs.
+        let reopened = decode(&encoded).unwrap();
+        let capture = reopened.steps()[0].capture.as_ref().unwrap();
+        assert_eq!(capture.marks, marks);
+        assert_eq!(capture.png, original);
+        for kind in encoded["steps"][0]["capture"]["marks"].as_array().unwrap() {
+            let op = serde_json::json!({
+                "op":"annotate_step","tab":"t","step_id":"step-g1","marks":[kind]
+            });
+            let Err(error) = serde_json::from_value::<crate::browser::Op>(op) else {
+                panic!("editor-only mark accepted by browser command");
+            };
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "unknown variant `{}`, expected `rect` or `arrow`",
+                    kind["kind"].as_str().unwrap()
+                )
+            );
+        }
+        assert_eq!(reopened.last_step_number(), 7);
+        encoded["version"] = 2.into();
+        assert!(decode(&encoded).is_none());
+        encoded["version"] = 3.into();
+        for invalid in [text + "a", "  ".into(), "line\nbreak".into()] {
+            encoded["steps"][0]["capture"]["marks"][1]["text"] = invalid.into();
+            assert!(decode(&encoded).is_none());
+        }
+        doc["version"] = 4.into();
+        assert!(decode(&doc).is_none());
+    }
 
     #[test]
     fn manual_document_round_trips_v2_capture_verification_states() {

@@ -3443,8 +3443,8 @@ pub(super) mod tests {
     #[gpui::test]
     fn manual_editor_corrects_the_original_and_exports_the_saved_result(cx: &mut TestAppContext) {
         use crate::shared::i18n::t;
-        use gentle_core::manual::{Capture, Mark, Pairing, Rectangle};
-        use gpui_kit::{Modifiers, point, px, size};
+        use gentle_core::manual::{Capture, LabelText, Mark, Pairing, Rectangle};
+        use gpui_kit::{Modifiers, MouseButton, point, px, size};
         use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 
         with_manual_workspace(cx, |workspace, data, cx| {
@@ -3498,12 +3498,36 @@ pub(super) mod tests {
                 w.open_manual_editor(pane, window, cx);
                 browser
             });
-            let at = |cx: &mut gpui_kit::VisualTestContext, x, y| {
+            let position = |cx: &mut gpui_kit::VisualTestContext, [x, y]: [f32; 2]| {
                 let bounds = cx.debug_bounds("manual-image-canvas").unwrap();
                 assert_eq!(bounds.size.height, bounds.size.width / 2.);
-                let at = bounds.origin + point(bounds.size.width * x, bounds.size.height * y);
-                cx.simulate_click(at, Modifiers::none());
+                bounds.origin + point(bounds.size.width * x, bounds.size.height * y)
+            };
+            let press = |cx: &mut gpui_kit::VisualTestContext, from| {
+                let from = position(cx, from);
+                cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
                 cx.run_until_parked();
+            };
+            let release = |cx: &mut gpui_kit::VisualTestContext, to| {
+                let to = position(cx, to);
+                cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+                cx.run_until_parked();
+                cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+                cx.run_until_parked();
+            };
+            let drag = |cx: &mut gpui_kit::VisualTestContext, from, to| {
+                press(cx, from);
+                release(cx, to);
+            };
+            let undo = if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            };
+            let redo = if cfg!(target_os = "macos") {
+                "cmd-shift-z"
+            } else {
+                "ctrl-shift-z"
             };
             let check = |cx: &gpui_kit::VisualTestContext, pairing, crop, marks: &[Mark], dirty| {
                 browser.read_with(cx, |view, _| {
@@ -3525,114 +3549,114 @@ pub(super) mod tests {
                     assert!(missing.capture.is_none());
                 });
             };
-            cx.simulate_resize(size(px(360.), px(1080.)));
+            cx.simulate_resize(size(px(900.), px(1080.)));
             click_manual(cx, "manual-image-edit-step-g1");
             assert!(cx.debug_bounds("manual-image-edit-step-g3").is_none());
-            assert!(cx.debug_bounds("manual-image-canvas").unwrap().size.width < px(360.));
+            assert!(cx.debug_bounds("manual-image-canvas").unwrap().size.width > px(360.));
             click_manual(cx, "manual-image-crop");
-            at(cx, 0.25, 0.25);
-            at(cx, 0.75, 0.75);
-            browser.read_with(cx, |view, _| {
-                let draft = view.manual_draft();
-                assert!(draft.saved_id().is_none());
-                assert_eq!(draft.steps()[0].pairing, Pairing::Pending);
-                let crop = draft.steps()[0].capture.as_ref().unwrap().crop.unwrap();
-                assert!((crop.x - 0.25).abs() < 0.001 && (crop.width - 0.5).abs() < 0.001);
-                assert!((crop.y - 0.25).abs() < 0.001 && (crop.height - 0.5).abs() < 0.001);
-            });
+            drag(cx, [0.25, 0.25], [0.75, 0.75]);
+            let crop = Some(rect(0.25, 0.25, 0.5, 0.5));
+            check(cx, Pairing::Pending, crop, &original, true);
             click_manual(cx, "manual-image-clear");
             check(cx, Pairing::Pending, None, &original, true);
             click_manual(cx, "manual-image-done");
-            cx.simulate_resize(size(px(900.), px(1080.)));
             click_manual(cx, "manual-confirm-capture-step-g1");
             click_manual(cx, "manual-editor-save");
-
             click_manual(cx, "manual-image-edit-step-g1");
             let verified = Pairing::UserConfirmed;
-            click_manual(cx, "manual-image-crop");
-            at(cx, 0.25, 0.25);
-            assert!(cx.debug_bounds(t("Click the opposite corner.")).is_some());
-            check(cx, verified, None, &original, false);
-            at(cx, 0.25, 0.25);
-            assert!(
-                cx.debug_bounds(t("Choose two distinct points that make a non-empty shape."))
-                    .is_some()
-            );
-            check(cx, verified, None, &original, false);
-            click_manual(cx, "manual-image-cancel");
-            check(cx, verified, None, &original, false);
 
             click_manual(cx, "manual-image-crop");
-            at(cx, 0.75, 0.75);
-            at(cx, 0.125, 0.125);
+            press(cx, [0.25, 0.25]);
+            cx.simulate_keystrokes("escape");
+            release(cx, [0.75, 0.75]);
+            check(cx, verified, None, &original, false);
+            drag(cx, [0.25, 0.25], [0.875, 0.875]);
+            drag(cx, [0.875, 0.875], [0.75, 0.75]);
+            check(cx, verified, crop, &original, true);
+
+            click_manual(cx, "manual-image-select");
+            drag(cx, [0.125, 0.125], [0.5, 0.5]);
+            let rectangle = Mark::Rect(rect(0.375, 0.375, 0.25, 0.25));
+            let moved = [rectangle, original[1]];
+            check(cx, verified, crop, &moved, true);
+            drag(cx, [0.625, 0.625], [0.6875, 0.6875]);
+            let resized = [Mark::Rect(rect(0.375, 0.375, 0.3125, 0.3125)), original[1]];
+            check(cx, verified, crop, &resized, true);
+            cx.simulate_keystrokes(undo);
+            check(cx, verified, crop, &moved, true);
+            cx.simulate_keystrokes(redo);
+            check(cx, verified, crop, &resized, true);
+            cx.simulate_keystrokes(undo);
+
+            drag(cx, [0.125, 0.5], [0.125, 0.5]);
+            drag(cx, [0.25, 0.5], [0.3125, 0.625]);
             check(
                 cx,
                 verified,
-                Some(rect(0.125, 0.125, 0.625, 0.625)),
-                &original,
+                crop,
+                &[
+                    rectangle,
+                    Mark::Arrow {
+                        from: [0., 0.5],
+                        to: [0.3125, 0.625],
+                    },
+                ],
                 true,
             );
-            click_manual(cx, "manual-image-redraw-0");
-            at(cx, 0.375, 0.375);
-            // The paired agent may annotate the same capture between clicks.
-            let crop = Some(rect(0.25, 0.25, 0.5, 0.5));
-            let annotate_elsewhere = |cx: &mut gpui_kit::VisualTestContext, crop, marks| {
-                browser.update(cx, |view, cx| {
-                    assert!(
-                        view.manual_draft_mut()
-                            .annotate_step("step-g1", crop, marks)
-                            .unwrap()
-                    );
-                    cx.notify();
-                });
-                cx.run_until_parked();
-            };
-            annotate_elsewhere(cx, crop, original.to_vec());
-            at(cx, 0.625, 0.625);
-            let rectangle = Mark::Rect(rect(0.375, 0.375, 0.25, 0.25));
-            check(cx, verified, crop, &[rectangle, original[1]], true);
-            click_manual(cx, "manual-image-redraw-1");
-            at(cx, 0.5, 0.375);
-            at(cx, 0.5, 0.625);
+            cx.simulate_keystrokes("backspace");
+            check(cx, verified, crop, std::slice::from_ref(&rectangle), true);
+            click_manual(cx, "manual-image-arrow");
+            drag(cx, [0.5, 0.375], [0.5, 0.625]);
             let arrow = Mark::Arrow {
                 from: [0.5, 0.375],
                 to: [0.5, 0.625],
             };
+            click_manual(cx, "manual-image-rectangle");
+            drag(cx, [0.75, 0.375], [0.875, 0.625]);
+            check(
+                cx,
+                verified,
+                crop,
+                &[rectangle, arrow, Mark::Rect(rect(0.75, 0.375, 0.125, 0.25))],
+                true,
+            );
+            cx.simulate_keystrokes("delete");
             check(cx, verified, crop, &[rectangle, arrow], true);
-            for (action, added) in [
-                (
-                    "manual-image-add-rectangle",
-                    Mark::Rect(rect(0.375, 0.375, 0.125, 0.25)),
-                ),
-                (
-                    "manual-image-add-arrow",
-                    Mark::Arrow {
-                        from: [0.375, 0.375],
-                        to: [0.5, 0.625],
-                    },
-                ),
-            ] {
-                click_manual(cx, action);
-                at(cx, 0.375, 0.375);
-                at(cx, 0.5, 0.625);
-                check(cx, verified, crop, &[rectangle, arrow, added], true);
-                click_manual(cx, "manual-image-remove-2");
-                check(cx, verified, crop, &[rectangle, arrow], true);
-            }
+
+            click_manual(cx, "manual-image-number");
+            drag(cx, [0.125, 0.75], [0.125, 0.75]);
+            drag(cx, [0.875, 0.75], [0.875, 0.75]);
+            click_manual(cx, "manual-image-text");
+            drag(cx, [0.875, 0.5], [0.875, 0.5]);
+            assert!(cx.debug_bounds("manual-image-label-input").is_some());
+            cx.simulate_keystrokes("g o enter");
+            cx.run_until_parked();
+            let saved = [
+                rectangle,
+                arrow,
+                Mark::Number {
+                    at: [0.125, 0.75],
+                    number: 1,
+                },
+                Mark::Number {
+                    at: [0.875, 0.75],
+                    number: 2,
+                },
+                Mark::Text {
+                    at: [0.875, 0.5],
+                    text: LabelText::new("go").unwrap(),
+                },
+            ];
+            check(cx, verified, crop, &saved, true);
             click_manual(cx, "manual-image-done");
             assert!(cx.debug_bounds("manual-image-canvas").is_none());
             click_manual(cx, "manual-editor-save");
             click_manual(cx, "manual-image-edit-step-g1");
-            click_manual(cx, "manual-image-redraw-0");
-            at(cx, 0.375, 0.375);
-            at(cx, 0.625, 0.625);
-            check(cx, verified, crop, &[rectangle, arrow], false);
-            click_manual(cx, "manual-image-redraw-1");
-            at(cx, 0.5, 0.375);
+            check(cx, verified, crop, &saved, false);
             click_manual(cx, "manual-editor-open");
             click_manual(cx, "manual-draft-row-0");
             assert!(cx.debug_bounds("manual-image-canvas").is_none());
-            check(cx, verified, crop, &[rectangle, arrow], false);
+            check(cx, verified, crop, &saved, false);
 
             click_manual(cx, "manual-editor-export");
             let dest = data.join("edited-export");
@@ -3645,19 +3669,26 @@ pub(super) mod tests {
             assert_eq!(*image.get_pixel(2, 2), background);
             assert_ne!(*image.get_pixel(16, 10), background); // Rectangle's left edge.
             assert_ne!(*image.get_pixel(32, 16), background); // Arrow's shaft.
-            check(cx, verified, crop, &[rectangle, arrow], false);
+            check(cx, verified, crop, &saved, false);
 
             click_manual(cx, "manual-image-edit-step-g1");
-            click_manual(cx, "manual-image-redraw-0");
-            at(cx, 0.375, 0.375);
-            annotate_elsewhere(cx, crop, vec![arrow, rectangle]);
+            press(cx, [0.4, 0.4]);
+            let reordered = [arrow, rectangle];
+            browser.update(cx, |view, cx| {
+                assert!(
+                    view.manual_draft_mut()
+                        .annotate_step("step-g1", crop, reordered.to_vec())
+                        .unwrap()
+                );
+                cx.notify();
+            });
             click_manual(cx, "manual-editor-save");
-            at(cx, 0.5, 0.5);
+            release(cx, [0.5, 0.5]);
             assert!(
                 cx.debug_bounds(t("The marks changed. Select a mark again."))
                     .is_some()
             );
-            check(cx, verified, crop, &[arrow, rectangle], false);
+            check(cx, verified, crop, &reordered, false);
             click_manual(cx, "manual-editor-close");
             workspace.update_in(cx, |w, window, cx| {
                 w.open_manual_editor(w.focused_pane().unwrap(), window, cx);

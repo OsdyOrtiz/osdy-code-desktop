@@ -60,6 +60,13 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "No recorded steps yet." => "Todavía no hay pasos registrados.",
         "No image" => "Sin imagen",
         "Edit image" => "Editar imagen",
+        "Select" => "Seleccionar",
+        "Number" => "Número",
+        "Crop" => "Recorte",
+        "Text" => "Texto",
+        "Label text" => "Texto de la etiqueta",
+        "Use up to 40 characters on one line." => "Usá hasta 40 caracteres en una sola línea.",
+        "A capture can have at most 16 marks." => "Una captura admite hasta 16 marcas.",
         "Set crop" => "Definir recorte",
         "Redo crop" => "Rehacer recorte",
         "Clear crop" => "Quitar recorte",
@@ -327,6 +334,21 @@ mod tests {
     fn manual_editor_labels_translate_to_spanish() {
         for (english, spanish) in [
             ("Edit manual", "Editar manual"),
+            ("Select", "Seleccionar"),
+            ("Rectangle", "Rectángulo"),
+            ("Arrow", "Flecha"),
+            ("Number", "Número"),
+            ("Text", "Texto"),
+            ("Crop", "Recorte"),
+            ("Label text", "Texto de la etiqueta"),
+            (
+                "A capture can have at most 16 marks.",
+                "Una captura admite hasta 16 marcas.",
+            ),
+            (
+                "Use up to 40 characters on one line.",
+                "Usá hasta 40 caracteres en una sola línea.",
+            ),
             (
                 "No recorded steps yet.",
                 "Todavía no hay pasos registrados.",

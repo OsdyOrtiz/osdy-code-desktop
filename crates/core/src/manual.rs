@@ -2,13 +2,14 @@
 
 mod document;
 pub mod docx;
+pub mod edit;
 pub mod export;
 pub mod pdf;
 pub mod preview;
 pub use document::{MAX_CAPTURE_DIMENSION, MAX_DOCUMENT, MAX_PNG};
 
 const MAX_PROCESSES: usize = 1024;
-const MAX_MARKS: usize = 16;
+pub const MAX_MARKS: usize = 16;
 
 #[derive(Default)]
 pub struct Draft {
@@ -389,7 +390,78 @@ impl Rectangle {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Mark {
     Rect(Rectangle),
-    Arrow { from: [f64; 2], to: [f64; 2] },
+    Arrow {
+        from: [f64; 2],
+        to: [f64; 2],
+    },
+    // The browser command still accepts only rect/arrow; draft decoding opts in below.
+    #[serde(skip_deserializing)]
+    Number {
+        at: [f64; 2],
+        number: u16,
+    },
+    #[serde(skip_deserializing)]
+    Text {
+        at: [f64; 2],
+        text: LabelText,
+    },
+}
+
+const MAX_MARK_TEXT: usize = 40;
+
+/// A short UTF-8 label, stored inline so capture marks remain Copy.
+#[derive(Clone, Copy, PartialEq)]
+pub struct LabelText {
+    bytes: [u8; MAX_MARK_TEXT * 4],
+    len: u8,
+}
+
+impl LabelText {
+    pub fn new(text: &str) -> Option<Self> {
+        if text.trim().is_empty()
+            || text.chars().count() > MAX_MARK_TEXT
+            || text.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let mut bytes = [0; MAX_MARK_TEXT * 4];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Some(Self {
+            bytes,
+            len: text.len() as u8,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated label text")
+    }
+}
+
+impl std::fmt::Debug for LabelText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+
+impl serde::Serialize for LabelText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LabelText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(&text).ok_or_else(|| {
+            serde::de::Error::custom("label text must have 1–40 characters and no controls")
+        })
+    }
+}
+
+impl Mark {
+    fn needs_v3(&self) -> bool {
+        matches!(self, Self::Number { .. } | Self::Text { .. })
+    }
 }
 
 pub(crate) fn validate_annotation(
@@ -402,9 +474,11 @@ pub(crate) fn validate_annotation(
     if marks.len() > MAX_MARKS {
         return Err("annotate_step accepts at most 16 marks");
     }
-    if !marks.iter().all(|mark| match *mark {
+    if !marks.iter().all(|mark| match mark {
         Mark::Rect(rect) => rect.in_bounds(),
-        Mark::Arrow { from, to } => from != to && from.into_iter().chain(to).all(unit),
+        Mark::Arrow { from, to } => from != to && from.iter().chain(to).copied().all(unit),
+        Mark::Number { at, number } => *number != 0 && at.iter().copied().all(unit),
+        Mark::Text { at, .. } => at.iter().copied().all(unit),
     }) {
         return Err("annotate_step needs in-bounds, non-empty marks");
     }
