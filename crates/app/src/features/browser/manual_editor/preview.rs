@@ -33,12 +33,18 @@ pub(super) fn decode(png: &[u8]) -> Option<Arc<RenderImage>> {
 
 pub(super) fn step(id: &str, capture: Option<&Capture>, image: Option<&Arc<RenderImage>>) -> Div {
     let Some((capture, image)) = capture.zip(image) else {
-        let label = t("No image");
         return div()
-            .debug_selector(|| label.into())
+            .debug_selector(|| format!("manual-no-capture-preview-{id}"))
+            .rounded_lg()
+            .bg(ui::well())
+            .p_3()
             .text_xs()
             .text_color(ui::muted())
-            .child(label);
+            .child(t(if capture.is_none() {
+                "No capture"
+            } else {
+                "No image"
+            }));
     };
     let crop = capture.crop.unwrap_or(FULL_IMAGE);
     div()
@@ -89,7 +95,15 @@ pub(super) fn thumbnail(
                     )),
             );
     } else {
-        tile = tile.text_xs().text_color(ui::muted()).child(t("No image"));
+        tile = tile
+            .debug_selector(|| format!("manual-no-capture-thumbnail-{id}"))
+            .text_xs()
+            .text_color(ui::muted())
+            .child(t(if capture.is_none() {
+                "No capture"
+            } else {
+                "No image"
+            }));
     }
     tile
 }

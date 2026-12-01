@@ -249,6 +249,27 @@ impl Draft {
         true
     }
 
+    /// Append an empty card to an existing process using a freshly allocated step key.
+    pub fn add_empty_step(&mut self, process: u64, key: &str) -> Option<String> {
+        let digits = key.strip_prefix('g')?;
+        let number: u64 = digits.parse().ok()?;
+        if number <= self.last_step_number
+            || number > i64::MAX as u64
+            || digits != number.to_string()
+        {
+            return None;
+        }
+        let (last_number, dirty) = (self.last_step_number, self.dirty);
+        let id = self.append_step_to(process, key, String::new(), None, Pairing::Pending)?;
+        if !self.document_fits() {
+            self.steps.pop();
+            self.last_step_number = last_number;
+            self.dirty = dirty;
+            return None;
+        }
+        Some(id)
+    }
+
     /// Add a verified capture after a step, or at the end of the last process.
     pub fn add_capture(
         &mut self,
@@ -728,6 +749,58 @@ mod tests {
                 .as_deref(),
             Some("step-g12")
         );
+    }
+
+    #[test]
+    fn empty_cards_append_with_fresh_ids_and_can_receive_their_first_capture() {
+        let mut draft = Draft::default();
+        let first = draft.create_process("First".into(), String::new()).unwrap();
+        let second = draft
+            .create_process("Second".into(), String::new())
+            .unwrap();
+        assert_eq!(
+            draft.add_empty_step(first, "g1").as_deref(),
+            Some("step-g1")
+        );
+        assert_eq!(
+            draft.add_empty_step(second, "g2").as_deref(),
+            Some("step-g2")
+        );
+        assert_eq!(
+            draft.add_empty_step(first, "g3").as_deref(),
+            Some("step-g3")
+        );
+        assert!(draft.delete_step("step-g3"));
+        let bytes = draft.encode_document(|_| unreachable!()).unwrap();
+        let mut draft =
+            Draft::decode_document("draft".into(), &bytes, |_, _, _| unreachable!()).unwrap();
+        assert_eq!(draft.last_step_number(), 3);
+        assert_eq!(draft.add_empty_step(first, "g3"), None);
+        assert_eq!(draft.add_empty_step(first, "g04"), None);
+        assert_eq!(draft.add_empty_step(second + 1, "g4"), None);
+        assert_eq!(draft.encode_document(|_| unreachable!()).unwrap(), bytes);
+        assert!(!draft.is_dirty());
+        let id = draft.add_empty_step(first, "g4").unwrap();
+        assert_eq!(id, "step-g4");
+        let mut steps = draft.steps_in_process(first);
+        assert_eq!(steps.next().unwrap().id, "step-g1");
+        let added = steps.next().unwrap();
+        assert_eq!(added.id, id);
+        assert!(added.instruction.is_empty() && added.notes.is_empty() && added.capture.is_none());
+        assert!(steps.next().is_none());
+        drop(steps);
+        assert_eq!(draft.steps_in_process(second).next().unwrap().id, "step-g2");
+        assert!(draft.replace_capture(&id, capture()));
+        assert!(
+            draft
+                .steps_in_process(first)
+                .last()
+                .unwrap()
+                .capture
+                .is_some()
+        );
+        assert_eq!(draft.last_step_number(), 4);
+        assert!(draft.is_dirty());
     }
 
     #[test]

@@ -1046,6 +1046,137 @@ mod tests {
     }
 
     #[gpui::test]
+    fn embedded_storyboard_trash_confirms_before_mutating(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (view, cx) = embedded_capture(cx);
+        let trash = "manual-card-trash-step-g1";
+        for action in ["manual-delete-step-cancel", "manual-delete-step-confirm"] {
+            click_editor(cx, trash);
+            cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            view.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(draft.last_step_number(), 1);
+                assert_eq!(draft.steps()[0].instruction, "Captured step");
+                assert!(draft.steps()[0].capture.is_some());
+                assert!(!draft.is_dirty());
+            });
+            click_editor(cx, action);
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            assert!(cx.debug_bounds("manual-step-screen-body").is_none());
+        }
+        assert!(cx.debug_bounds(trash).is_none());
+        view.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert!(draft.steps().is_empty());
+            assert_eq!(draft.last_step_number(), 1);
+            assert!(draft.is_dirty());
+        });
+    }
+
+    #[gpui::test]
+    fn embedded_storyboard_adds_an_empty_card_to_its_process(cx: &mut TestAppContext) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            let draft = view.manual_draft_mut();
+            let second = draft
+                .create_process("Second".into(), String::new())
+                .unwrap();
+            draft
+                .append_step_to(
+                    second,
+                    "g2",
+                    "Other process".into(),
+                    None,
+                    gentle_core::manual::Pairing::Pending,
+                )
+                .unwrap();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_editor(cx, "manual-add-card-1");
+        let id = view.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            let mut steps = draft.steps_in_process(1);
+            assert_eq!(steps.next().unwrap().id, "step-g1");
+            let added = steps.next().unwrap();
+            assert!(steps.next().is_none());
+            assert!(added.instruction.is_empty() && added.notes.is_empty());
+            assert!(added.capture.is_none());
+            assert_eq!(draft.steps_in_process(2).count(), 1);
+            assert!(draft.last_step_number() > 2);
+            assert!(draft.is_dirty());
+            added.id.clone()
+        });
+        // GPUI test selectors accept only static strings; the live allocator sets this ID.
+        let selector = |prefix| &*Box::leak(format!("{prefix}-{id}").into_boxed_str());
+        assert!(cx.debug_bounds(selector("manual-editor-notes")).is_some());
+        assert!(
+            cx.debug_bounds(selector("manual-replace-capture"))
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds(selector("manual-no-capture-preview"))
+                .is_some()
+        );
+        click_editor(cx, "manual-image-done");
+        assert!(
+            cx.debug_bounds(selector("manual-no-capture-thumbnail"))
+                .is_some()
+        );
+        assert!(cx.debug_bounds(selector("manual-selected-card")).is_some());
+    }
+
+    #[gpui::test]
+    fn embedded_step_screen_navigates_manual_order_without_losing_edits(cx: &mut TestAppContext) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            use gentle_core::manual::Pairing;
+            let draft = view.manual_draft_mut();
+            draft.create_process("Empty".into(), String::new()).unwrap();
+            let last = draft.create_process("Last".into(), String::new()).unwrap();
+            draft
+                .append_step_to(last, "g2", "Last step".into(), None, Pairing::Pending)
+                .unwrap();
+            draft
+                .append_step_to(1, "g3", "Before last".into(), None, Pairing::Pending)
+                .unwrap();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_editor(cx, "manual-image-edit-step-g1");
+        click_editor(cx, "manual-step-previous");
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_some());
+        click_editor(cx, "manual-image-text");
+        click_editor(cx, "manual-image-canvas");
+        cx.simulate_input("Keep this label");
+        click_editor(cx, "manual-step-next");
+        assert!(cx.debug_bounds("manual-image-label-input").is_none());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g3").is_some());
+        click_editor(cx, "manual-step-next");
+        click_editor(cx, "manual-step-next");
+        assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_some());
+        click_editor(cx, "manual-step-previous");
+        assert!(cx.debug_bounds("manual-editor-notes-step-g3").is_some());
+        click_editor(cx, "manual-step-next");
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(720.)));
+        cx.run_until_parked();
+        let card_is_visible = |cx: &mut VisualTestContext| {
+            let viewport = cx.debug_bounds("manual-editor-steps").unwrap();
+            let card = cx.debug_bounds("manual-step-card-step-g2").unwrap();
+            viewport.contains(&card.center())
+        };
+        assert!(!card_is_visible(cx), "the final card starts offscreen");
+        click_editor(cx, "manual-image-done");
+        assert!(cx.debug_bounds("manual-selected-card-step-g2").is_some());
+        assert!(card_is_visible(cx), "Back scrolls to the last edited card");
+        view.read_with(cx, |view, _| {
+            let marks = &view.manual_draft().steps()[0].capture.as_ref().unwrap().marks;
+            assert!(marks.iter().any(|mark| matches!(mark, gentle_core::manual::Mark::Text { text, .. } if text.as_str() == "Keep this label")));
+        });
+    }
+
+    #[gpui::test]
     fn embedded_storyboard_keeps_cards_visible_and_edits_only_the_selected_step(
         cx: &mut TestAppContext,
     ) {

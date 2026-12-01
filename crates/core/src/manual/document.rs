@@ -367,6 +367,11 @@ impl Draft {
         Some(draft)
     }
 
+    pub(super) fn document_fits(&self) -> bool {
+        self.document(|_| Some(SIZE_CHECK_NAME.to_owned()), None)
+            .is_some_and(|doc| write_document(&doc, io::sink()).is_ok())
+    }
+
     pub(super) fn check_annotation_size(
         &self,
         step_id: &str,

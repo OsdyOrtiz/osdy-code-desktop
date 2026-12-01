@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -213,6 +213,8 @@ pub(in crate::features) struct ManualEditor {
     editing_step: Option<String>,
     storyboard: Option<WeakEntity<Self>>,
     storyboard_scroll: ScrollHandle,
+    reveal_selected: bool,
+    dragged_step: Weak<StepDrag>,
     image_edit: Option<image_edit::ImageEdit>,
     error: Option<&'static str>,
     exporting_file: Option<FileExport>,
@@ -227,7 +229,6 @@ struct ProcessInputs {
 }
 
 struct StepInputs {
-    scroll_anchor: ScrollAnchor,
     instruction: Entity<TextareaState>,
     notes: Entity<TextareaState>,
     image: Option<Arc<RenderImage>>,
@@ -239,19 +240,72 @@ struct StepDrag {
     editor: EntityId,
     generation: u64,
     step: String,
-    title: String,
 }
 
-struct DraggedStep(String);
+struct DraggedStep {
+    drag: Rc<StepDrag>,
+    browser: WeakEntity<BrowserView>,
+    image: Option<Arc<RenderImage>>,
+    title: SharedString,
+    position: usize,
+}
 
 impl Render for DraggedStep {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        ui::card()
-            .w(rems(10.))
-            .text_xs()
-            .truncate()
-            .child(self.0.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let browser = self.browser.upgrade();
+        let capture = browser.as_ref().and_then(|browser| {
+            let browser = browser.read(cx);
+            (browser.manual_generation() == self.drag.generation)
+                .then(|| {
+                    browser
+                        .manual_draft()
+                        .steps()
+                        .iter()
+                        .find(|step| step.id == self.drag.step)
+                })
+                .flatten()
+                .and_then(|step| step.capture.as_ref())
+        });
+        ui::island(cx)
+            .debug_selector(|| "manual-step-drag-preview".into())
+            .rounded_lg()
+            .border_0()
+            .w(rems(8.))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(preview::thumbnail(
+                &self.drag.step,
+                capture,
+                self.image.as_ref(),
+            ))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_family(ui::mono())
+                            .text_color(ui::muted())
+                            .child(format!("{:02}", self.position)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.title.clone()),
+                    ),
+            )
     }
+}
+
+fn storyboard_steps(draft: &Draft) -> impl Iterator<Item = (usize, &Step)> {
+    draft
+        .processes()
+        .iter()
+        .flat_map(|process| draft.steps_in_process(process.id).enumerate())
 }
 
 impl EventEmitter<ManualEditorEvent> for ManualEditor {}
@@ -286,6 +340,8 @@ impl ManualEditor {
             editing_step: None,
             storyboard: None,
             storyboard_scroll: ScrollHandle::new(),
+            reveal_selected: false,
+            dragged_step: Weak::new(),
             image_edit: None,
             error: None,
             exporting_file: None,
@@ -525,7 +581,6 @@ impl ManualEditor {
             })
         });
         StepInputs {
-            scroll_anchor: ScrollAnchor::for_handle(self.storyboard_scroll.clone()),
             instruction,
             notes,
             image,
@@ -703,13 +758,14 @@ impl ManualEditor {
         draft: &Draft,
         index: usize,
         process: &Process,
+        reveal_selected: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let id = process.id;
         let inputs = &self.processes[&id];
         let steps: Vec<_> = draft.steps_in_process(id).collect();
         let empty = steps.is_empty();
-        let end = self.drop_gap(id, steps.len(), None, cx);
+        let end = self.drop_gap(id, steps.len(), None, empty, cx);
         v_flex()
             .flex_grow(1.)
             .flex_basis(rems(19.))
@@ -740,8 +796,8 @@ impl ManualEditor {
                     h_flex()
                         .items_stretch()
                         .max_w_full()
-                        .child(self.drop_gap(id, index, Some(&step.id), cx))
-                        .child(self.step_card(step, index + 1, cx))
+                        .child(self.drop_gap(id, index, Some(&step.id), false, cx))
+                        .child(self.step_card(step, index + 1, reveal_selected, cx))
                 }),
             ))
             .when(empty, |body| {
@@ -753,6 +809,31 @@ impl ManualEditor {
                 )
             })
             .child(end)
+            .child(ui::click_through(
+                Button::new(SharedString::from(format!("manual-add-card-{id}")))
+                    .debug_selector(|| format!("manual-add-card-{id}"))
+                    .secondary()
+                    .small()
+                    .icon(Icon::new(IconName::Plus))
+                    .label(t("Add card")),
+                true,
+                cx.listener(move |this, _, window, cx| this.add_card(id, window, cx)),
+            ))
+    }
+
+    fn add_card(&mut self, process: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let mut added = None;
+        self.edit_draft(cx, |draft| {
+            let key = super::automation::next_id_after(draft.last_step_number());
+            added = draft.add_empty_step(process, &key);
+        });
+        self.error = if let Some(id) = added {
+            self.open_step(&id, window, cx);
+            None
+        } else {
+            Some("Could not add card.")
+        };
+        cx.notify();
     }
 
     fn open_step(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -773,6 +854,9 @@ impl ManualEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(step) = self.editing_step.take() {
+            self.finish_image_edit(&step, window, cx);
+        }
         self.selected_step = Some(id.into());
         self.editing_step = Some(id.into());
         self.start_image_edit(id, window, cx);
@@ -802,10 +886,9 @@ impl ManualEditor {
         }
     }
 
-    fn reveal_step(&self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(inputs) = self.steps.get(step) {
-            inputs.scroll_anchor.scroll_to(window, cx);
-        }
+    fn reveal_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_step = Some(step.into());
+        self.reveal_selected = true;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -815,22 +898,37 @@ impl ManualEditor {
         process: u64,
         gap: usize,
         before: Option<&str>,
+        empty: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let selector = before.map_or_else(
             || format!("manual-drop-end-{process}"),
             |id| format!("manual-drop-before-{id}"),
         );
+        let group = SharedString::from(selector.clone());
+        let dragging_card = cx.has_active_drag() && self.dragged_step.upgrade().is_some();
         div()
-            .id(SharedString::from(selector.clone()))
+            .id(group.clone())
+            .group(group.clone())
             .debug_selector(|| selector)
-            .min_h(rems(2.))
-            .w_2()
+            .flex()
+            .items_center()
+            .justify_center()
             .self_stretch()
             .flex_none()
-            .when(before.is_none(), |gap| gap.w_full())
             .rounded_md()
-            .drag_over::<StepDrag>(|style, _, _, _| style.bg(ui::accent()))
+            .when(before.is_some(), |gap| gap.w_3().py_1())
+            .when(before.is_none(), |gap| gap.w_full().h_3().px_2())
+            .when(empty, |gap| gap.h_8().bg(ui::well()))
+            .child(
+                div()
+                    .rounded_full()
+                    .when(before.is_some(), |bar| bar.h_full().w_1())
+                    .when(before.is_none(), |bar| bar.w_full().h_1())
+                    .when(dragging_card, |bar| {
+                        bar.group_drag_over::<StepDrag>(group, |style| style.bg(ui::accent()))
+                    }),
+            )
             .on_drop(cx.listener(move |this, drag: &StepDrag, _, cx| {
                 if drag.editor == cx.entity_id() && drag.generation == this.generation {
                     this.edit_draft(cx, |draft| {
@@ -840,10 +938,22 @@ impl ManualEditor {
             }))
     }
 
-    fn step_card(&self, step: &Step, position: usize, cx: &Context<Self>) -> impl IntoElement {
+    fn step_card(
+        &self,
+        step: &Step,
+        position: usize,
+        reveal_selected: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let id = step.id.clone();
         let edit_id = id.clone();
         let add_id = id.clone();
+        let delete_id = id.clone();
+        let dimmed = cx.has_active_drag()
+            && self
+                .dragged_step
+                .upgrade()
+                .is_some_and(|drag| drag.step == id);
         let selected = self.selected_step.as_ref() == Some(&id);
         let instruction = step.instruction.trim();
         let title = if instruction.is_empty() {
@@ -855,16 +965,22 @@ impl ManualEditor {
             editor: cx.entity_id(),
             generation: self.generation,
             step: id.clone(),
-            title: title.lines().next().unwrap_or(title).to_owned(),
         };
+        let drag_title = SharedString::from(title.lines().next().unwrap_or(title).to_owned());
         let title = SharedString::from(title.to_owned());
         let line_height = rems(15. / 16.);
         let preview_height = rems(30. / 16.);
         let inputs = &self.steps[&step.id];
+        let editor = cx.weak_entity();
+        let browser = self.browser.clone();
+        let image = inputs.image.clone();
         v_flex()
             .id(SharedString::from(format!("step-card-{id}")))
             .debug_selector(|| format!("manual-step-card-{id}"))
-            .anchor_scroll(Some(inputs.scroll_anchor.clone()))
+            .relative()
+            .when(selected && reveal_selected, |card| {
+                card.child(reveal_card(self.storyboard_scroll.clone()))
+            })
             .w(rems(10.))
             .max_w_full()
             .min_w_0()
@@ -874,8 +990,21 @@ impl ManualEditor {
             .cursor_pointer()
             .bg(if selected { ui::raised() } else { ui::well() })
             .hover(|card| card.bg(ui::surface_hover()))
-            .on_drag(drag, |drag, _, _, cx| {
-                cx.new(|_| DraggedStep(drag.title.clone()))
+            .when(dimmed, |card| card.opacity(0.45))
+            .on_drag(drag, move |drag, _, _, cx| {
+                // The preview owns the drag lifetime, including release outside a drop gap.
+                let drag = Rc::new(drag.clone());
+                let _ = editor.update(cx, |this, cx| {
+                    this.dragged_step = Rc::downgrade(&drag);
+                    cx.notify();
+                });
+                cx.new(|_| DraggedStep {
+                    drag,
+                    browser: browser.clone(),
+                    image: image.clone(),
+                    title: drag_title.clone(),
+                    position,
+                })
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() >= 2 {
@@ -885,13 +1014,22 @@ impl ManualEditor {
                     cx.notify();
                 }
             }))
-            .child(preview::thumbnail(
-                &step.id,
-                step.capture.as_ref(),
-                inputs.image.as_ref(),
-            ))
+            .child(
+                div()
+                    .when(dimmed, |tile| {
+                        tile.debug_selector(|| format!("manual-dimmed-card-{}", step.id))
+                    })
+                    .child(preview::thumbnail(
+                        &step.id,
+                        step.capture.as_ref(),
+                        inputs.image.as_ref(),
+                    )),
+            )
             .child(
                 h_flex()
+                    .when(selected, |body| {
+                        body.debug_selector(|| format!("manual-selected-card-{}", step.id))
+                    })
                     .min_w_0()
                     .h(preview_height)
                     .items_start()
@@ -956,8 +1094,64 @@ impl ManualEditor {
                                 cx,
                             );
                         }),
+                    ))
+                    .child(ui::click_through(
+                        Button::new(SharedString::from(format!("manual-card-trash-{}", step.id)))
+                            .debug_selector(|| format!("manual-card-trash-{}", step.id))
+                            .danger()
+                            .outline()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Trash))
+                            .tooltip(t("Delete step")),
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.confirm_delete_step(delete_id.clone(), window, cx);
+                        }),
                     )),
             )
+    }
+
+    fn step_navigation(&self, draft: &Draft, step: &Step, cx: &Context<Self>) -> impl IntoElement {
+        let mut steps = storyboard_steps(draft).map(|(_, step)| step);
+        let mut previous = None;
+        for candidate in steps.by_ref() {
+            if candidate.id == step.id {
+                break;
+            }
+            previous = Some(candidate.id.as_str());
+        }
+        let next = steps.next().map(|step| step.id.as_str());
+        h_flex().gap_2().children(
+            [
+                (
+                    "manual-step-previous",
+                    "Previous",
+                    IconName::ChevronLeft,
+                    previous,
+                ),
+                ("manual-step-next", "Next", IconName::ChevronRight, next),
+            ]
+            .map(|(selector, label, icon, target)| {
+                let target = target.map(str::to_owned);
+                let enabled = target.is_some();
+                ui::click_through(
+                    Button::new(selector)
+                        .debug_selector(|| selector.into())
+                        .secondary()
+                        .small()
+                        .icon(Icon::new(icon))
+                        .label(t(label))
+                        .disabled(!enabled),
+                    enabled,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(target) = &target {
+                            this.begin_step(target, window, cx);
+                        }
+                    }),
+                )
+            }),
+        )
     }
 
     fn step_detail(&self, step: &Step, cx: &Context<Self>) -> impl IntoElement {
@@ -1068,6 +1262,34 @@ impl ManualEditor {
     }
 }
 
+// Measure after the storyboard remounts: the last step may not have been laid out yet.
+fn reveal_card(scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        move |card, window, cx| {
+            let viewport = scroll.bounds();
+            let shift = if card.top() < viewport.top() || card.size.height > viewport.size.height {
+                viewport.top() - card.top()
+            } else {
+                (viewport.bottom() - card.bottom()).min(px(0.))
+            };
+            if shift != px(0.) {
+                let scroll = scroll.clone();
+                window.defer(cx, move |window, _| {
+                    let offset = scroll.offset();
+                    let y = (offset.y + shift).clamp(-scroll.max_offset().y, px(0.));
+                    scroll.set_offset(point(offset.x, y));
+                    window.refresh();
+                });
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 fn field(label: &'static str, input: impl IntoElement) -> impl IntoElement {
     v_flex()
         .gap_1()
@@ -1154,11 +1376,7 @@ impl Render for ManualEditor {
         }
         let draft = browser.as_ref().map(|view| view.read(cx).manual_draft());
         let selected = draft.and_then(|draft| {
-            let mut storyboard = draft
-                .processes()
-                .iter()
-                .flat_map(|process| draft.steps_in_process(process.id).enumerate())
-                .peekable();
+            let mut storyboard = storyboard_steps(draft).peekable();
             let first = storyboard.peek().copied();
             storyboard
                 .find(|(_, step)| Some(&step.id) == self.selected_step.as_ref())
@@ -1178,8 +1396,8 @@ impl Render for ManualEditor {
         } else {
             None
         };
-        if let Some((index, step)) =
-            selected.filter(|(_, step)| self.editing_step.as_ref() == Some(&step.id))
+        if let Some((draft, (index, step))) =
+            draft.zip(selected.filter(|(_, step)| self.editing_step.as_ref() == Some(&step.id)))
         {
             let (backdrop, panel) = ui::screen(None);
             return backdrop
@@ -1190,6 +1408,7 @@ impl Render for ManualEditor {
                     panel
                         .child(
                             ui::screen_header()
+                                .flex_wrap()
                                 .child(ui::click_through(
                                     Button::new("manual-image-done")
                                         .debug_selector(|| "manual-image-done".into())
@@ -1216,6 +1435,7 @@ impl Render for ManualEditor {
                                             index + 1
                                         )),
                                 )
+                                .child(self.step_navigation(draft, step, cx))
                                 .child(Self::save_button("manual-step-save", dirty, cx)),
                         )
                         .child(
@@ -1245,8 +1465,10 @@ impl Render for ManualEditor {
                 ))
                 .into_any_element();
         }
+        let reveal_selected = std::mem::take(&mut self.reveal_selected);
         let steps_view = div()
             .id("manual-editor-steps")
+            .debug_selector(|| "manual-editor-steps".into())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -1293,7 +1515,13 @@ impl Render for ManualEditor {
                                     .iter()
                                     .enumerate()
                                     .map(|(index, process)| {
-                                        self.process_section(draft, index, process, cx)
+                                        self.process_section(
+                                            draft,
+                                            index,
+                                            process,
+                                            reveal_selected,
+                                            cx,
+                                        )
                                     }),
                             ),
                         )

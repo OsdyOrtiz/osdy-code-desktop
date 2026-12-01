@@ -3360,7 +3360,7 @@ pub(super) mod tests {
                     .is_none()
             );
             assert!(
-                cx.debug_bounds(crate::shared::i18n::t("No image"))
+                cx.debug_bounds("manual-no-capture-preview-step-g3")
                     .is_some()
             );
             assert!(cx.debug_bounds("manual-step-preview-step-g3").is_none());
@@ -3863,6 +3863,71 @@ pub(super) mod tests {
             click_count: 1,
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn manual_storyboard_drag_previews_and_reorders_into_an_empty_process(cx: &mut TestAppContext) {
+        use gpui_kit::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, px, size,
+        };
+
+        with_manual_workspace(cx, |workspace, _, cx| {
+            cx.simulate_resize(size(px(1050.), px(1050.)));
+            let browser = workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                let browser = w.browser_view(pane).unwrap();
+                browser.update(cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    draft.append_pending_step("g1", "First".into(), None);
+                    draft.append_pending_step("g2", "Second".into(), None);
+                    draft.create_process("Empty".into(), String::new()).unwrap();
+                });
+                w.open_manual_editor(pane, window, cx);
+                browser
+            });
+            drag_manual(cx, "manual-step-card-step-g2", "manual-drop-before-step-g1");
+            browser.read_with(cx, |view, _| {
+                assert_eq!(view.manual_draft().steps()[0].id, "step-g2")
+            });
+
+            let from = cx
+                .debug_bounds("manual-step-card-step-g2")
+                .unwrap()
+                .center();
+            let to = cx.debug_bounds("manual-drop-end-2").unwrap().center();
+            let modifiers = Modifiers::none();
+            cx.simulate_event(MouseDownEvent {
+                position: from,
+                button: MouseButton::Left,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseMoveEvent {
+                position: to,
+                modifiers,
+                pressed_button: Some(MouseButton::Left),
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("manual-step-drag-preview").is_some());
+            assert!(cx.debug_bounds("manual-dimmed-card-step-g2").is_some());
+            cx.simulate_event(MouseUpEvent {
+                position: to,
+                button: MouseButton::Left,
+                modifiers,
+                click_count: 1,
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("manual-step-drag-preview").is_none());
+            assert!(cx.debug_bounds("manual-dimmed-card-step-g2").is_none());
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(draft.steps_in_process(1).next().unwrap().id, "step-g1");
+                assert_eq!(draft.steps_in_process(2).next().unwrap().id, "step-g2");
+                assert_eq!(draft.last_step_number(), 2);
+            });
+        });
     }
 
     #[gpui::test]
