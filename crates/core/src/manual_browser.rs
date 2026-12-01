@@ -144,6 +144,19 @@ pub fn evaluate_result(reply: &Value) -> Result<String, String> {
     Ok(value.get("value").unwrap_or(&Value::Null).to_string())
 }
 
+/// Suggest a crop around an in-bounds capture mark. Equal fractions on both
+/// axes preserve the original image aspect ratio, independent of DPR.
+pub fn suggested_crop(target: crate::manual::Rectangle) -> crate::manual::Rectangle {
+    let size = (target.width.max(target.height) + 0.16).clamp(0.25, 1.);
+    let origin = |start: f64, extent: f64| (start - (size - extent) / 2.).clamp(0., 1. - size);
+    crate::manual::Rectangle {
+        x: origin(target.x, target.width),
+        y: origin(target.y, target.height),
+        width: size,
+        height: size,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +288,37 @@ mod tests {
             );
         }
         assert_eq!(VIEWPORT, [1440, 900]);
+    }
+
+    #[test]
+    fn suggested_crop_keeps_context_and_page_aspect_at_corners_and_edges() {
+        use crate::manual::Rectangle;
+
+        for [x, y, width, height] in [
+            [0., 0., 0.02, 0.02],
+            [0.98, 0.98, 0.02, 0.02],
+            [0., 0.35, 0.05, 0.30],
+            [0.1, 0.1, 0.8, 0.8],
+        ] {
+            let target = Rectangle {
+                x,
+                y,
+                width,
+                height,
+            };
+            let crop = super::suggested_crop(target);
+            assert!(crop.in_bounds());
+            assert!(crop.x <= x && crop.y <= y);
+            assert!(crop.x + crop.width >= x + width && crop.y + crop.height >= y + height);
+            assert!((crop.width - crop.height).abs() < 1e-12);
+            assert!(crop.width >= 0.25);
+            assert!(crop.width > width && crop.height > height);
+            if width == 0.02 {
+                assert_eq!(crop.width, 0.25);
+                assert_eq!(crop.x, if x == 0. { 0. } else { 0.75 });
+                assert_eq!(crop.y, if y == 0. { 0. } else { 0.75 });
+            }
+        }
     }
 
     #[test]

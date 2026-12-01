@@ -670,6 +670,56 @@ mod tests {
                 let moving = manual::capture(&entity, Target::parse("#moving"), |_| Ok(place), cx).await
                     .map(|_| ());
 
+                page.evaluate(r#"
+                    document.getAnimations().forEach(a => a.cancel());
+                    document.documentElement.style.scrollBehavior = 'smooth';
+                    document.body.innerHTML = '<button id="below" style="position:absolute;left:32px;top:6000px;width:120px;height:40px;background:#ff0000;border:0"></button>';
+                    addEventListener('scroll', () => {
+                        const button = document.querySelector('#below');
+                        const animation = button.animate(
+                            [{transform:'translateX(0px)'},{transform:'translateX(200px)'}],
+                            {duration:200,fill:'forwards'});
+                        animation.onfinish = () => { button.id = 'retained'; };
+                    }, {once:true});
+                "#).await.unwrap();
+                let below = manual::capture_before_action(&entity, Some(Target::parse("#below")), |_| Ok(place), cx).await
+                    .map(|(_, evidence, skipped)| (evidence.map(|(capture, _)| capture), skipped));
+
+                page.evaluate(r#"
+                    const button = document.querySelector('#retained');
+                    if (button) {
+                        button.getBoundingClientRect = () => {
+                            delete button.getBoundingClientRect;
+                            button.animate([{opacity:1},{opacity:1}], 200).onfinish = () => {
+                                button.getBoundingClientRect = () => {
+                                    delete button.getBoundingClientRect;
+                                    throw new Error('inconclusive measurement');
+                                };
+                            };
+                            return button.getBoundingClientRect();
+                        };
+                    }
+                "#).await.unwrap();
+                let recovered = manual::capture_before_action(&entity, Some(Target::parse("#retained")), |_| Ok(place), cx).await
+                    .map(|(_, evidence, skipped)| (evidence.map(|(capture, _)| capture.marks), skipped));
+
+                page.evaluate(r#"
+                    document.body.innerHTML = `
+                        <button id="hidden" hidden>Hidden</button>
+                        <button id="covered" style="position:absolute;left:10px;top:10px">Covered</button>
+                        <div style="position:absolute;inset:0 0 auto;height:100px;background:white"></div>
+                        <button id="oversized" style="position:absolute;top:100px;height:2000px">Too tall</button>
+                        <iframe id="frame"></iframe>`;
+                    scrollTo({top:0,behavior:'instant'});
+                "#).await.unwrap();
+                let mut skipped_marks = Vec::new();
+                for target in ["#missing", "#hidden", "#covered", "#oversized", "#frame", "["] {
+                    let capture = manual::capture_before_action(&entity, Some(Target::parse(target)), |_| Ok(place), cx).await;
+                    skipped_marks.push(capture.map(|(_, evidence, skipped)| {
+                        (evidence.map(|(capture, _)| capture.marks.len()), skipped)
+                    }));
+                }
+
                 page.request("Page.close", json!({})).await.ok();
                 let until = Instant::now() + REQUEST_TIMEOUT;
                 while !page.is_closed() && Instant::now() < until {
@@ -681,11 +731,11 @@ mod tests {
                     smol::Timer::after(Duration::from_millis(25)).await;
                 }
                 let released = !PROFILE_IN_USE.load(Ordering::Acquire);
-                done.send((finite, moving, released)).unwrap();
+                done.send((finite, moving, below, recovered, skipped_marks, released)).unwrap();
             })
         });
         let timeout = Instant::now() + Duration::from_secs(50);
-        let (finite, moving, released) = loop {
+        let (finite, moving, below, recovered, skipped_marks, released) = loop {
             cx.run_until_parked();
             if let Ok(result) = result.try_recv() {
                 break result;
@@ -711,5 +761,29 @@ mod tests {
             panic!("expected one highlight");
         };
         assert_eq!(mark.x, 232. / f64::from(VIEWPORT[0]));
+        let (capture, skipped) = below.unwrap();
+        let capture = capture.expect("capture must retain its viewport");
+        assert_eq!(skipped, None);
+        let [gentle_core::manual::Mark::Rect(mark)] = capture.marks.as_slice() else {
+            panic!("expected a highlight on the below-fold button");
+        };
+        assert_eq!(mark.x, 232. / f64::from(VIEWPORT[0]));
+        assert_eq!(mark.width, 120. / f64::from(VIEWPORT[0]));
+        assert!((mark.height - 40. / f64::from(VIEWPORT[1])).abs() < 1e-12);
+        assert_eq!(recovered, Ok((Some(capture.marks.clone()), None)));
+        let image = image::load_from_memory_with_format(&capture.png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgb8();
+        let x = ((mark.x + mark.width / 2.) * f64::from(image.width())) as u32;
+        let y = ((mark.y + mark.height / 2.) * f64::from(image.height())) as u32;
+        // Chrome can color-convert the PNG to the attached display profile.
+        let [r, g, b] = image.get_pixel(x, y).0;
+        assert!(r > 200 && g < 80 && b < 80, "mark misses the red button");
+        use manual::MarkSkipped::*;
+        assert_eq!(
+            skipped_marks,
+            [NotFound, Hidden, Covered, OutsideViewport, Frame, BadTarget]
+                .map(|reason| Ok((Some(0), Some(reason))))
+        );
     }
 }

@@ -180,10 +180,24 @@ pub(in crate::features) struct CaptureContext {
     revision: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::features) enum MarkSkipped {
+    BadTarget,
+    NotFound,
+    Hidden,
+    Covered,
+    OutsideViewport,
+    Frame,
+    Changed,
+}
+
 #[derive(Deserialize)]
 struct Prepared {
     context: CaptureContext,
     mark: Option<Measurement>,
+    mark_skipped: Option<MarkSkipped>,
+    retained: Option<String>,
 }
 
 pub(in crate::features) async fn capture_before_action(
@@ -191,33 +205,50 @@ pub(in crate::features) async fn capture_before_action(
     target: Option<Target>,
     check: impl Fn(&mut AsyncWindowContext) -> Result<Placement, Value>,
     cx: &mut AsyncWindowContext,
-) -> Result<(Placement, Option<(Capture, CaptureContext)>), Value> {
+) -> Result<
+    (
+        Placement,
+        Option<(Capture, CaptureContext)>,
+        Option<MarkSkipped>,
+    ),
+    Value,
+> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let placement = check(cx)?;
     let target = target.map(|target| target.to_json());
     let mut before: Prepared =
         measure(surface, "capturePrepare", json!([target]), deadline, cx).await?;
+    let retained = before.retained.take();
     if let Placement::External(identity) = placement {
-        // The preparation may scroll the control into view. Measure its
-        // highlight after that scroll and its animations have settled.
         settle_animations(surface, identity, cx).await?;
+        let now = check(cx)?;
+        if now != placement {
+            return Ok((now, None, Some(MarkSkipped::Changed)));
+        }
         let settled: Prepared =
-            measure(surface, "capturePrepare", json!([target]), deadline, cx).await?;
+            measure(surface, "captureMeasure", json!([retained]), deadline, cx).await?;
         if settled.context.document != before.context.document
             || settled.context.url != before.context.url
         {
             return Err(changed());
         }
-        before = settled;
+        if settled.mark.is_some() || settled.mark_skipped.is_some() {
+            before = settled;
+        } else {
+            // No node or an inconclusive measurement. Keep any first
+            // candidate, but require the PNG recheck to confirm its exact
+            // geometry on the retained node in the settled context.
+            before.context = settled.context;
+        }
     }
     let now = check(cx)?;
     if now != placement {
-        return Ok((now, None));
+        return Ok((now, None, Some(MarkSkipped::Changed)));
     }
     let png = page_png(surface, "capture_step", placement, deadline, cx).await;
     let now = check(cx)?;
     if now != placement {
-        return Ok((now, None));
+        return Ok((now, None, Some(MarkSkipped::Changed)));
     }
     let [width, height, _, _, offset_x, offset_y, scale, dpr] = before.context.viewport;
     if matches!(placement, Placement::External(_))
@@ -227,20 +258,45 @@ pub(in crate::features) async fn capture_before_action(
     }
     let viewport = [width, height];
     let raster = placement.raster(viewport, dpr);
-    let marks = before.mark.and_then(|mark| mark.mark(placement).ok());
+    let mark = before
+        .mark
+        .as_ref()
+        .and_then(|mark| mark.mark(placement).ok());
     let capture = cx
         .background_executor()
-        .spawn(async move { viewport_png(png?, viewport, raster, marks.into_iter().collect()) })
+        .spawn(async move { viewport_png(png?, viewport, raster, mark.into_iter().collect()) })
         .await;
-    let after: Result<CaptureContext, _> =
-        measure(surface, "captureRecheck", json!([]), deadline, cx).await;
+    let retained =
+        retained.filter(|_| mark.is_some() && matches!(placement, Placement::External(_)));
+    let (after, same_mark) = if let Some(retained) = retained {
+        let after: Result<Prepared, _> =
+            measure(surface, "captureRecheck", json!([retained]), deadline, cx).await;
+        let same_mark = after.as_ref().is_ok_and(|after| after.mark == before.mark);
+        (after.map(|after| after.context), same_mark)
+    } else {
+        (
+            measure(surface, "captureRecheck", json!([]), deadline, cx).await,
+            true,
+        )
+    };
     let now = check(cx)?;
-    let evidence = if now == placement && after.as_ref() == Ok(&before.context) {
-        Some((capture?, before.context))
+    if now != placement || after.as_ref() != Ok(&before.context) {
+        return Ok((now, None, Some(MarkSkipped::Changed)));
+    }
+    let mut capture = capture?;
+    let mark_skipped = if !same_mark {
+        capture.marks.clear();
+        Some(MarkSkipped::Changed)
+    } else if mark.is_none() {
+        Some(before.mark_skipped.unwrap_or(if before.mark.is_some() {
+            MarkSkipped::OutsideViewport
+        } else {
+            MarkSkipped::Changed
+        }))
     } else {
         None
     };
-    Ok((now, evidence))
+    Ok((now, Some((capture, before.context)), mark_skipped))
 }
 
 /// Check the owning workspace, pair and actual placement at each boundary.

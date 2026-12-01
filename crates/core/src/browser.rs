@@ -628,6 +628,8 @@ gentle-browser: drive a page in the Osdy Code Desktop browser
   Pass its numeric process_id to JSON capture_step or record_step; required for a manual with multiple processes.
   Pass the capture's step_id on a JSON act (click, fill, press, select, check or uncheck) to pair it.
   capture_step also returns dimensions [width,height] and target_rect (or null).
+  With a saved target_rect, suggested_crop is a normalized {x,y,w,h} around the target and nearby context.
+  With a target but no saved mark, mark_skipped gives a reason; fix a recoverable issue and capture again before acting.
   JSON annotate_step {tab, step_id, crop?, marks} replaces the crop and highlights on a captured step of the live pair.
   Crop: {x,y,w,h}. Up to 16 marks: {kind:\"rect\",x,y,w,h} or {kind:\"arrow\",from:[x,y],to:[x,y]}.
   Coordinates are normalized to the original PNG (0..1); omit crop or use empty marks to clear them.

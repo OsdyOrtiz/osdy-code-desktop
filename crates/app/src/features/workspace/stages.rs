@@ -636,6 +636,7 @@ impl Workspace {
                             .update_in(cx, |w, window, cx| inspect(w, window, cx))
                             .unwrap_or_else(|_| Err(denied()))
                     };
+                    let targeted = target.is_some();
                     let capture = if strict {
                         manual::capture(
                             &surface,
@@ -644,17 +645,17 @@ impl Workspace {
                             cx,
                         )
                         .await
-                        .map(|(placement, capture)| (placement, Some(capture), None))
+                        .map(|(placement, capture)| (placement, Some(capture), None, None))
                     } else {
                         manual::capture_before_action(&surface, target, check, cx)
                             .await
-                            .map(|(placement, evidence)| {
+                            .map(|(placement, evidence, mark_skipped)| {
                                 let (capture, context) = evidence.unzip();
-                                (placement, capture, context)
+                                (placement, capture, context, mark_skipped)
                             })
                     };
                     let answer = match capture {
-                        Ok((placement, capture, context)) => workspace
+                        Ok((placement, capture, context, mark_skipped)) => workspace
                             .update_in(cx, |w, window, cx| match inspect(w, window, cx) {
                                 Ok(now) if !strict || now == placement => {
                                     let instruction = instruction.trim().to_owned();
@@ -684,7 +685,17 @@ impl Workspace {
                                                 &grant,
                                                 conversation,
                                             );
-                                            json!({"ok":id, "dimensions":dimensions, "target_rect":target_rect})
+                                            let mut reply = json!({"ok":id, "dimensions":dimensions, "target_rect":target_rect});
+                                            if let Some(target_rect) = target_rect {
+                                                reply["suggested_crop"] = json!(gentle_core::manual_browser::suggested_crop(target_rect));
+                                            } else if targeted {
+                                                reply["mark_skipped"] = json!(if now == placement {
+                                                    mark_skipped.unwrap_or(manual::MarkSkipped::Changed)
+                                                } else {
+                                                    manual::MarkSkipped::Changed
+                                                });
+                                            }
+                                            reply
                                         };
                                         cx.notify();
                                         answer
@@ -1856,6 +1867,12 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[gpui::test]
+    fn capture_step_omits_mark_fields_without_a_target(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("no-target"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
     fn capture_step_keeps_a_step_without_an_image_on_context_drift(cx: &mut TestAppContext) {
         test_manual_dispatch(cx, Some("drift"));
     }
@@ -2180,6 +2197,8 @@ pub(super) mod tests {
                 backend.stop(&session, &mut cx);
                 return;
             }
+            let suggested_crop =
+                json!({"x":0.020000000000000018,"y":0.020000000000000018,"w":0.36,"h":0.36});
             if rule == "parallel-legacy" {
                 let prepared = json!({"context":{"document":"document-1","url":"https://example.dev/",
                     "scroll":[0.,80.],"viewport":[200.,100.,200.,100.,0.,0.,1.,2.],"revision":0},
@@ -2218,7 +2237,8 @@ pub(super) mod tests {
                     assert_eq!(
                         answer,
                         json!({"ok":id,"dimensions":[401,200],
-                        "target_rect":{"x":0.1,"y":0.1,"w":0.2,"h":0.2}})
+                        "target_rect":{"x":0.1,"y":0.1,"w":0.2,"h":0.2},
+                        "suggested_crop":suggested_crop})
                     );
                     id.to_owned()
                 });
@@ -2292,7 +2312,7 @@ pub(super) mod tests {
                             json!({"ok":step.id,"dimensions":[401,200],"target_rect":
                                 step.capture.as_ref().unwrap().marks.first().and_then(|mark| match mark {
                                     Mark::Rect(rect) => Some(rect), _ => None
-                                })})
+                                }),"suggested_crop":suggested_crop})
                         };
                         assert_eq!(reply, expected);
                     });
@@ -2482,10 +2502,12 @@ pub(super) mod tests {
                 assert_eq!(steps(&cx), 0);
                 assert!(fixture.borrow().operations.is_empty());
             } else {
+                let mark_absent = matches!(rule, "unmarked" | "no-target");
                 let before = json!({
                     "context":{"document":"document-1","url":"https://example.dev/","scroll":[0.,80.],
                         "viewport":[200.,100.,200.,100.,0.,0.,1.,2.],"revision":0},
-                    "mark": if rule == "unmarked" { serde_json::Value::Null } else { before }
+                    "mark": if mark_absent { serde_json::Value::Null } else { before },
+                    "mark_skipped": if rule == "unmarked" { json!("covered") } else { json!(null) }
                 });
                 let mut after = before.clone();
                 if rule == "drift" {
@@ -2494,7 +2516,11 @@ pub(super) mod tests {
                 fixture.borrow_mut().before = before;
                 fixture.borrow_mut().after = after;
                 let start = |grant, cx: &mut VisualTestContext| {
-                    let answer = dispatch(capture(&name), Some(grant), cx);
+                    let mut request = capture(&name);
+                    if rule == "no-target" {
+                        request.as_object_mut().unwrap().remove("target");
+                    }
+                    let answer = dispatch(request, Some(grant), cx);
                     assert_eq!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
                     finish(valid.clone(), cx);
                     let answer = answer.try_recv().unwrap();
@@ -2504,16 +2530,21 @@ pub(super) mod tests {
                     } else {
                         json!([401, 200])
                     };
-                    let target = if matches!(rule, "drift" | "unmarked") {
+                    let target = if rule == "drift" || mark_absent {
                         json!(null)
                     } else {
                         json!({"x":0.1,"y":0.1,"w":0.2,"h":0.2})
                     };
                     if rule != "annotate" {
-                        assert_eq!(
-                            answer,
-                            json!({"ok":id,"dimensions":dimensions,"target_rect":target})
-                        );
+                        let mut expected =
+                            json!({"ok":id,"dimensions":dimensions,"target_rect":target});
+                        match rule {
+                            "unmarked" => expected["mark_skipped"] = json!("covered"),
+                            "drift" => expected["mark_skipped"] = json!("changed"),
+                            "no-target" => {}
+                            _ => expected["suggested_crop"] = suggested_crop.clone(),
+                        }
+                        assert_eq!(answer, expected);
                     }
                     id.to_owned()
                 };
@@ -2564,7 +2595,7 @@ pub(super) mod tests {
                             assert_eq!(capture.dimensions, [401, 200]);
                             assert_eq!(
                                 capture.marks.as_slice(),
-                                if rule == "unmarked" {
+                                if mark_absent {
                                     &[]
                                 } else {
                                     std::slice::from_ref(&rectangle)
