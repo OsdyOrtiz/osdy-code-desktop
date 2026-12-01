@@ -804,7 +804,7 @@ pub(super) mod tests {
         assert_eq!(steps(added), [last.as_str()]);
 
         for (pointer, invalid) in [
-            ("/version", serde_json::json!(3)),
+            ("/version", serde_json::json!(4)),
             ("/processes/0/id", serde_json::json!(0)),
             ("/processes/1/id", serde_json::json!(8)),
             ("/steps/0/process_id", serde_json::json!(5)),

@@ -1,50 +1,69 @@
-use gentle_core::manual::{Capture, Mark, Rectangle};
+use gentle_core::manual::{
+    Capture, LabelText, MAX_MARKS, Mark,
+    edit::{self, Annotation, Drag, History},
+    preview::Point as UnitPoint,
+};
+
+use gpui_kit::component::Selectable as _;
 
 use super::*;
 
 pub(super) struct ImageEdit {
     pub(super) step: String,
-    gesture: Option<(Tool, Option<[f64; 2]>)>,
+    focus: FocusHandle,
+    tool: Tool,
+    selected: Option<usize>,
+    annotation: Annotation,
+    history: History,
+    gesture: Option<Gesture>,
+    label: Option<TextEdit>,
     error: Option<&'static str>,
 }
 
-#[derive(Clone)]
+struct Gesture {
+    drag: Drag,
+    from: UnitPoint,
+    to: UnitPoint,
+    size: UnitPoint,
+}
+
+struct TextEdit {
+    at: UnitPoint,
+    index: Option<usize>,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Tool {
-    Crop,
+    #[default]
+    Select,
     Rectangle,
     Arrow,
-    Redraw(usize, Rc<[Mark]>),
+    Number,
+    Text,
+    Crop,
 }
 
-impl Tool {
-    fn is_arrow(&self) -> bool {
-        matches!(self, Self::Arrow)
-            || matches!(self, Self::Redraw(index, marks) if matches!(marks[*index], Mark::Arrow { .. }))
-    }
-
-    fn prompt(&self, has_first: bool) -> &'static str {
-        match (self.is_arrow(), has_first) {
-            (true, false) => "Click the arrow tail.",
-            (true, true) => "Click the arrow tip.",
-            (false, false) => "Click the first corner.",
-            (false, true) => "Click the opposite corner.",
-        }
-    }
-}
-
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Action {
     Open,
-    Start(Tool),
-    Point([f64; 2]),
+    Tool(Tool),
+    Press(UnitPoint, UnitPoint, usize),
+    Release(UnitPoint),
+    Delete,
+    Undo,
+    Redo,
     Clear,
-    Remove(usize, Rc<[Mark]>),
+    CommitText,
     Cancel,
     Done,
 }
 
 const MARKS_CHANGED: &str = "The marks changed. Select a mark again.";
-const INVALID_SHAPE: &str = "Choose two distinct points that make a non-empty shape.";
+const INVALID_EDIT: &str = "Could not apply the image edit.";
+const MAXIMUM_MARKS: &str = "A capture can have at most 16 marks.";
+const INVALID_LABEL: &str = "Use up to 40 characters on one line.";
 
 impl ManualEditor {
     fn image_action(
@@ -52,6 +71,7 @@ impl ManualEditor {
         step: &str,
         generation: u64,
         action: Action,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(browser) = self.browser.upgrade() else {
@@ -60,10 +80,29 @@ impl ManualEditor {
         if self.drafts.is_some() || generation != browser.read(cx).manual_generation() {
             return;
         }
+        let Some(capture) = browser
+            .read(cx)
+            .manual_draft()
+            .steps()
+            .iter()
+            .find(|entry| entry.id == step)
+            .and_then(|entry| entry.capture.as_ref())
+        else {
+            return;
+        };
+        let current = Annotation::from(capture);
         if matches!(action, Action::Open) {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
             self.image_edit = Some(ImageEdit {
                 step: step.into(),
+                focus,
+                tool: Tool::Select,
+                selected: None,
+                annotation: current,
+                history: History::default(),
                 gesture: None,
+                label: None,
                 error: None,
             });
             cx.notify();
@@ -72,88 +111,187 @@ impl ManualEditor {
         let Some(edit) = self.image_edit.as_mut().filter(|edit| edit.step == step) else {
             return;
         };
+        if matches!(action, Action::Done) {
+            self.image_edit = None;
+            cx.notify();
+            return;
+        }
+        if edit.annotation != current {
+            edit.annotation = current.clone();
+            edit.selected = None;
+            edit.history = History::default();
+            let gesturing = edit.gesture.take().is_some();
+            let typing = edit.label.take().is_some();
+            if gesturing || typing || matches!(action, Action::Undo | Action::Redo | Action::Delete)
+            {
+                edit.error = Some(MARKS_CHANGED);
+                cx.notify();
+                return;
+            }
+        }
         edit.error = None;
+        let mut next = current.clone();
         match action {
-            Action::Open => unreachable!(),
-            Action::Done => self.image_edit = None,
-            Action::Start(tool) => edit.gesture = Some((tool, None)),
-            Action::Cancel => edit.gesture = None,
-            action => {
-                let draft = browser.read(cx).manual_draft();
-                let Some(capture) = draft
-                    .steps()
-                    .iter()
-                    .find(|entry| entry.id == step)
-                    .and_then(|entry| entry.capture.as_ref())
-                else {
-                    return;
+            Action::Open | Action::Done => unreachable!(),
+            Action::Tool(tool) => {
+                edit.tool = tool;
+                edit.gesture = None;
+                window.focus(&edit.focus, cx);
+            }
+            Action::Cancel => {
+                edit.gesture = None;
+                edit.label = None;
+                window.focus(&edit.focus, cx);
+            }
+            Action::Clear => {
+                edit.gesture = None;
+                next.crop = None;
+                window.focus(&edit.focus, cx);
+            }
+            Action::Delete => {
+                edit.gesture = None;
+                if let Some(index) = edit.selected.take() {
+                    next.marks.remove(index);
+                }
+            }
+            Action::Undo | Action::Redo => {
+                edit.gesture = None;
+                let snapshot = if matches!(action, Action::Undo) {
+                    edit.history.undo(current.clone())
+                } else {
+                    edit.history.redo(current.clone())
                 };
-                let (mut crop, mut marks) = (capture.crop, capture.marks.clone());
-                match action {
-                    Action::Clear => crop = None,
-                    Action::Remove(index, expected) => {
-                        if marks != expected.as_ref() {
-                            edit.error = Some(MARKS_CHANGED);
-                            edit.gesture = None;
-                            cx.notify();
-                            return;
-                        }
-                        marks.remove(index);
-                    }
-                    Action::Point(to) => {
-                        let Some((tool, first)) = &mut edit.gesture else {
-                            return;
-                        };
-                        let Some(from) = *first else {
-                            *first = Some(to);
-                            cx.notify();
-                            return;
-                        };
-                        let rect = Rectangle {
-                            x: from[0].min(to[0]),
-                            y: from[1].min(to[1]),
-                            width: (from[0] - to[0]).abs(),
-                            height: (from[1] - to[1]).abs(),
-                        };
-                        let arrow = tool.is_arrow();
-                        if if arrow { from == to } else { !rect.in_bounds() } {
-                            edit.error = Some(INVALID_SHAPE);
-                            cx.notify();
-                            return;
-                        }
-                        let mark = if arrow {
-                            Mark::Arrow { from, to }
-                        } else {
-                            Mark::Rect(rect)
-                        };
-                        match tool {
-                            Tool::Crop => crop = Some(rect),
-                            Tool::Redraw(index, expected) if marks == expected.as_ref() => {
-                                marks[*index] = mark
-                            }
-                            Tool::Redraw(..) => {
-                                edit.error = Some(MARKS_CHANGED);
-                                edit.gesture = None;
-                                cx.notify();
-                                return;
-                            }
-                            _ => marks.push(mark),
-                        }
-                    }
-                    _ => unreachable!(),
+                let Some(snapshot) = snapshot else { return };
+                next = snapshot;
+                edit.selected = None;
+            }
+            Action::Press(at, size, clicks) => {
+                if edit.label.is_some() {
+                    window.focus(&edit.focus, cx); // Blur commits the label before another gesture.
+                    return;
                 }
                 edit.gesture = None;
-                if (capture.crop, &capture.marks) != (crop, &marks) {
-                    edit.error = browser.update(cx, |browser, cx| {
-                        match browser.manual_draft_mut().annotate_step(step, crop, marks) {
-                            Ok(true) => {
-                                cx.notify();
+                window.focus(&edit.focus, cx);
+                let drag = match edit.tool {
+                    Tool::Select => {
+                        let handle = edit.selected.and_then(|index| {
+                            edit::hit_handle(&edit::mark_handles(&current.marks[index]), at, size)
+                                .map(|handle| Drag::Resize(index, handle))
+                        });
+                        if let Some(handle) = handle {
+                            Some(handle)
+                        } else {
+                            edit.selected = edit::hit_mark(&current.marks, at, size);
+                            if clicks >= 2
+                                && let Some(index) = edit.selected
+                                && let Mark::Text { at, text } = &current.marks[index]
+                            {
+                                edit.start_label(
+                                    *at,
+                                    Some(index),
+                                    text.as_str().to_owned(),
+                                    generation,
+                                    window,
+                                    cx,
+                                );
                                 None
+                            } else {
+                                edit.selected.map(Drag::Move)
                             }
-                            Ok(false) => None,
-                            Err(_) => Some("Could not apply the image edit."),
                         }
-                    });
+                    }
+                    Tool::Crop => {
+                        edit.selected = None;
+                        Some(
+                            current
+                                .crop
+                                .and_then(|rect| {
+                                    edit::hit_handle(&edit::rect_handles(rect), at, size)
+                                })
+                                .map_or(Drag::Crop, Drag::ResizeCrop),
+                        )
+                    }
+                    _ if current.marks.len() == MAX_MARKS => {
+                        edit.error = Some(MAXIMUM_MARKS);
+                        None
+                    }
+                    Tool::Rectangle => Some(Drag::Rectangle),
+                    Tool::Arrow => Some(Drag::Arrow),
+                    Tool::Number => {
+                        if let Some(number) = current.next_number() {
+                            edit.selected = Some(next.marks.len());
+                            next.marks.push(Mark::Number { at, number });
+                        } else {
+                            edit.error = Some(INVALID_EDIT);
+                        }
+                        None
+                    }
+                    Tool::Text => {
+                        edit.selected = None;
+                        edit.start_label(at, None, String::new(), generation, window, cx);
+                        None
+                    }
+                };
+                edit.gesture = drag.map(|drag| Gesture {
+                    drag,
+                    from: at,
+                    to: at,
+                    size,
+                });
+            }
+            Action::Release(to) => {
+                let Some(gesture) = edit.gesture.take() else {
+                    return;
+                };
+                next = gesture.drag.apply(&current, gesture.from, to, gesture.size);
+                if next.marks.len() > current.marks.len() {
+                    edit.selected = Some(next.marks.len() - 1);
+                }
+            }
+            Action::CommitText => {
+                let Some(label) = edit.label.take() else {
+                    return;
+                };
+                if label.input.focus_handle(cx).is_focused(window) {
+                    window.focus(&edit.focus, cx);
+                }
+                let text = label.input.read(cx).value().trim().to_owned();
+                if !text.is_empty() {
+                    let Some(text) = LabelText::new(&text) else {
+                        edit.error = Some(INVALID_LABEL);
+                        cx.notify();
+                        return;
+                    };
+                    let mark = Mark::Text { at: label.at, text };
+                    if let Some(index) = label.index {
+                        next.marks[index] = mark;
+                    } else {
+                        edit.selected = Some(next.marks.len());
+                        next.marks.push(mark);
+                    }
+                }
+            }
+        }
+        if next != current {
+            match browser.update(cx, |browser, cx| {
+                let applied =
+                    browser
+                        .manual_draft_mut()
+                        .annotate_step(step, next.crop, next.marks.clone());
+                if applied == Ok(true) {
+                    cx.notify();
+                }
+                applied
+            }) {
+                Ok(true) => {
+                    if !matches!(action, Action::Undo | Action::Redo) {
+                        edit.history.record(current);
+                    }
+                    edit.annotation = next;
+                }
+                _ => {
+                    edit.selected = None;
+                    edit.error = Some(INVALID_EDIT);
                 }
             }
         }
@@ -168,104 +306,191 @@ impl ManualEditor {
         cx: &Context<Self>,
     ) -> Div {
         let generation = self.generation;
-        let button = |key: &str, label, action: Action| {
+        let button = |key: &str, label, action: Action, selected| {
             let id = format!("manual-image-{key}");
             let step = step.to_owned();
             Button::new(SharedString::from(id.clone()))
                 .debug_selector(|| id)
                 .ghost()
                 .xsmall()
+                .selected(selected)
                 .label(t(label))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.image_action(&step, generation, action.clone(), cx)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.image_action(&step, generation, Action::CommitText, window, cx);
+                    this.image_action(&step, generation, action, window, cx);
                 }))
         };
         let Some(edit) = self.image_edit.as_ref().filter(|edit| edit.step == step) else {
-            return div().child(button(&format!("edit-{step}"), "Edit image", Action::Open));
+            return div().child(button(
+                &format!("edit-{step}"),
+                "Edit image",
+                Action::Open,
+                false,
+            ));
         };
-        let (prompt, first) = edit
-            .gesture
-            .as_ref()
-            .map_or(("Choose a crop or mark to edit.", None), |(tool, first)| {
-                (tool.prompt(first.is_some()), *first)
-            });
-        let marks: Rc<[Mark]> = capture.marks.clone().into();
-        let step_id = step.to_owned();
-        let has_crop = capture.crop.is_some();
-        let crop_label = if has_crop { "Redo crop" } else { "Set crop" };
+        let current = Annotation::from(capture);
+        let fresh = current == edit.annotation;
+        let visible = edit.gesture.as_ref().filter(|_| fresh).map_or_else(
+            || current.clone(),
+            |g| g.drag.apply(&current, g.from, g.to, g.size),
+        );
+        let selected = edit.selected.filter(|_| fresh);
         let tools = [
-            (
-                "add-rectangle",
-                "Add rectangle",
-                Action::Start(Tool::Rectangle),
-            ),
-            ("add-arrow", "Add arrow", Action::Start(Tool::Arrow)),
-            ("done", "Done", Action::Done),
+            ("select", "Select", Tool::Select),
+            ("rectangle", "Rectangle", Tool::Rectangle),
+            ("arrow", "Arrow", Tool::Arrow),
+            ("number", "Number", Tool::Number),
+            ("text", "Text", Tool::Text),
+            ("crop", "Crop", Tool::Crop),
         ];
-        v_flex()
-            .gap_1()
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(button("crop", crop_label, Action::Start(Tool::Crop)))
-                    .when(has_crop, |row| {
-                        row.child(button("clear", "Clear crop", Action::Clear))
-                    })
-                    .children(
-                        tools
-                            .into_iter()
-                            .map(|(key, label, action)| button(key, label, action)),
+        let focus = edit.focus.clone();
+        let canvas_step = step.to_owned();
+        let key_step = step.to_owned();
+        let entity = cx.entity();
+        let label = edit
+            .label
+            .as_ref()
+            .map(|label| (label.at, label.input.clone()));
+        let canvas = preview::original(
+            capture.dimensions,
+            image,
+            preview::EditSurface {
+                annotation: visible,
+                overlay: preview::Overlay {
+                    selected,
+                    cropping: edit.tool == Tool::Crop,
+                },
+                gesturing: edit.gesture.is_some(),
+                label,
+            },
+            move |event, position, dimensions, window, cx| {
+                entity.update(cx, |this, cx| match event {
+                    preview::Pointer::Press(clicks) => this.image_action(
+                        &canvas_step,
+                        generation,
+                        Action::Press(position, dimensions, clicks),
+                        window,
+                        cx,
                     ),
-            )
-            .children(marks.iter().enumerate().map(|(index, mark)| {
-                let kind = t(match mark {
-                    Mark::Rect(_) => "Rectangle",
-                    Mark::Arrow { .. } => "Arrow",
+                    preview::Pointer::Release => this.image_action(
+                        &canvas_step,
+                        generation,
+                        Action::Release(position),
+                        window,
+                        cx,
+                    ),
+                    preview::Pointer::Move => {
+                        if let Some(gesture) = this
+                            .image_edit
+                            .as_mut()
+                            .filter(|e| e.step == canvas_step && this.generation == generation)
+                            .and_then(|e| e.gesture.as_mut())
+                        {
+                            gesture.to = position;
+                            cx.notify();
+                        }
+                    }
                 });
-                let redraw = Action::Start(Tool::Redraw(index, marks.clone()));
-                let remove = Action::Remove(index, marks.clone());
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .text_xs()
-                    .child(format!("{} · {kind}", index + 1))
-                    .child(button(&format!("redraw-{index}"), "Redraw", redraw))
-                    .child(button(&format!("remove-{index}"), "Remove", remove))
-            }))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .child(div().debug_selector(|| t(prompt).into()).child(t(prompt)))
-                    .when(edit.gesture.is_some(), |row| {
-                        row.child(button("cancel", "Cancel", Action::Cancel))
-                    }),
-            )
-            .when_some(edit.error, |body, error| {
-                body.child(
-                    div()
-                        .debug_selector(|| t(error).into())
-                        .text_xs()
-                        .text_color(ui::danger())
-                        .child(t(error)),
+            },
+        );
+        div().child(
+            v_flex()
+                .id("manual-image-editor")
+                .gap_1()
+                .track_focus(&focus)
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    let Some(edit) = &this.image_edit else { return };
+                    let ks = &event.keystroke;
+                    let action =
+                        if ks.key == "escape" && (edit.gesture.is_some() || edit.label.is_some()) {
+                            Action::Cancel
+                        } else if edit.label.is_some() || !edit.focus.is_focused(window) {
+                            return;
+                        } else if ks.key == "z"
+                            && if cfg!(target_os = "macos") {
+                                ks.modifiers.platform
+                            } else {
+                                ks.modifiers.control
+                            }
+                        {
+                            if ks.modifiers.shift {
+                                Action::Redo
+                            } else {
+                                Action::Undo
+                            }
+                        } else if !ks.modifiers.platform
+                            && !ks.modifiers.control
+                            && !ks.modifiers.alt
+                            && matches!(ks.key.as_str(), "delete" | "backspace")
+                        {
+                            Action::Delete
+                        } else {
+                            return;
+                        };
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.image_action(&key_step, generation, action, window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(tools.map(|(key, label, tool)| {
+                            button(key, label, Action::Tool(tool), edit.tool == tool)
+                        }))
+                        .when(capture.crop.is_some(), |row| {
+                            row.child(button("clear", "Clear crop", Action::Clear, false))
+                        })
+                        .child(button("done", "Done", Action::Done, false)),
                 )
-            })
-            .child(preview::original(
-                capture,
-                image,
-                first,
-                cx.listener(move |this, point, _, cx| {
-                    this.image_action(&step_id, generation, Action::Point(*point), cx);
-                }),
-            ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .child(t("Result preview")),
-            )
+                .when_some(edit.error, |body, error| {
+                    body.child(
+                        div()
+                            .debug_selector(|| t(error).into())
+                            .text_xs()
+                            .text_color(ui::danger())
+                            .child(t(error)),
+                    )
+                })
+                .child(canvas)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(t("Result preview")),
+                ),
+        )
+    }
+}
+
+impl ImageEdit {
+    fn start_label(
+        &mut self,
+        at: UnitPoint,
+        index: Option<usize>,
+        text: String,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<ManualEditor>,
+    ) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("Label text"))
+                .default_value(text)
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        window.prevent_default();
+        let step = self.step.clone();
+        let subscription = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                this.image_action(&step, generation, Action::CommitText, window, cx);
+            }
+        });
+        self.label = Some(TextEdit {
+            at,
+            index,
+            input,
+            _subscription: subscription,
+        });
     }
 }

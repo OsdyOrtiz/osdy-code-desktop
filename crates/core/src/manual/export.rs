@@ -4,12 +4,9 @@ use std::fmt::Write as _;
 
 use super::{
     Capture, Draft, Process, Step,
-    preview::{FULL_IMAGE, mark_segments},
+    preview::{FULL_IMAGE, HIGHLIGHT, LABEL_FONT, Label, mark_segments, mark_stroke},
     validate_annotation,
 };
-
-// Corporate template red (#D7282F), shared by the Markdown and PDF exports.
-const HIGHLIGHT: [u8; 4] = [0xd7, 0x28, 0x2f, 0xff];
 
 /// Copy the content needed by an export worker without sharing the live editor draft.
 pub fn snapshot(draft: &Draft) -> Draft {
@@ -131,24 +128,53 @@ pub fn compose_rgba(capture: &Capture, rgba: &[u8]) -> Option<([u32; 2], Vec<u8>
         );
     }
     let size = [f64::from(width), f64::from(height)];
-    for &mark in &capture.marks {
+    // Project onto the exact pixels copied above, not a second independently rounded crop.
+    let crop = super::Rectangle {
+        x: f64::from(left) / f64::from(w),
+        y: f64::from(top) / f64::from(h),
+        width: size[0] / f64::from(w),
+        height: size[1] / f64::from(h),
+    };
+    let stroke = mark_stroke(size[0]).round() as i64;
+    let mut raster = swash::scale::ScaleContext::new();
+    let mut shaping = swash::shape::ShapeContext::new();
+    for mark in &capture.marks {
+        if let Some(label) = Label::for_mark(mark, crop, size) {
+            paint_label(
+                &mut output,
+                [width, height],
+                label,
+                &mut raster,
+                &mut shaping,
+            );
+        }
         for [from, to] in mark_segments(mark, crop, size) {
-            // Walk the clipped line at <= 1 px per axis; use a 2 px brush
-            // centered on the path as in the preview.
-            let [dx, dy] = [to[0] - from[0], to[1] - from[1]];
-            let samples = dx.abs().max(dy.abs()).ceil() as u32;
-            for i in 0..=samples {
-                let t = f64::from(i) / f64::from(samples.max(1));
-                let [x, y] = [from[0] + dx * t, from[1] + dy * t].map(|v| (v - 0.5).floor() as i64);
-                for py in y..=y + 1 {
-                    for px in x..=x + 1 {
-                        if (0..i64::from(width)).contains(&px)
-                            && (0..i64::from(height)).contains(&py)
-                        {
-                            let index = (py as usize * width as usize + px as usize) * 4;
-                            output[index..index + 4].copy_from_slice(&HIGHLIGHT);
-                        }
-                    }
+            // Sweep a square brush along the visible segment. Each row is written once.
+            let half = (stroke - 1) as f64 / 2.;
+            let [a, b] = if from[1] <= to[1] {
+                [from, to]
+            } else {
+                [to, from]
+            };
+            let dy = b[1] - a[1];
+            let first = (a[1] - half).floor() as i64;
+            let last = (b[1] - half).floor() as i64 + stroke - 1;
+            for y in first.max(0)..=last.min(i64::from(height) - 1) {
+                let x_at = |y: f64| a[0] + (b[0] - a[0]) * ((y - a[1]) / dy).clamp(0., 1.);
+                let [x1, x2] = if dy > 0. {
+                    [
+                        x_at((y - stroke + 1) as f64 + half),
+                        x_at(y as f64 + half + 1.),
+                    ]
+                } else {
+                    [a[0], b[0]]
+                };
+                let left = ((x1.min(x2) - half).floor() as i64).max(0);
+                let right =
+                    ((x1.max(x2) - half).floor() as i64 + stroke - 1).min(i64::from(width) - 1);
+                for x in left..=right {
+                    let index = (y as usize * width as usize + x as usize) * 4;
+                    output[index..index + 4].copy_from_slice(&HIGHLIGHT);
                 }
             }
         }
@@ -156,10 +182,92 @@ pub fn compose_rgba(capture: &Capture, rgba: &[u8]) -> Option<([u32; 2], Vec<u8>
     Some(([width, height], output))
 }
 
+fn paint_label(
+    output: &mut [u8],
+    [width, height]: [u32; 2],
+    label: Label<'_>,
+    raster: &mut swash::scale::ScaleContext,
+    shaping: &mut swash::shape::ShapeContext,
+) {
+    use swash::{
+        scale::{Render, Source},
+        zeno::Format,
+    };
+
+    let [x, y] = label.origin;
+    let [w, h] = label.size;
+    let r = h / 2.;
+    let pixel = |px: i32, py: i32| {
+        if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
+            let i = (py as usize * width as usize + px as usize) * 4;
+            Some(i)
+        } else {
+            None
+        }
+    };
+    for py in y.floor() as i32..(y + h).ceil() as i32 {
+        for px in x.floor() as i32..(x + w).ceil() as i32 {
+            let mid = (f64::from(px) + 0.5).clamp(x + r, (x + w - r).max(x + r));
+            if (mid - f64::from(px) - 0.5).hypot(y + r - f64::from(py) - 0.5) <= r
+                && let Some(i) = pixel(px, py)
+            {
+                output[i..i + 4].copy_from_slice(&HIGHLIGHT);
+            }
+        }
+    }
+
+    let Some(font) = swash::FontRef::from_index(LABEL_FONT, 0) else {
+        return;
+    };
+    let font_size = label.font_size as f32;
+    let mut scaler = raster.builder(font).size(font_size).hint(true).build();
+    let mut shaper = shaping.builder(font).size(font_size).build();
+    shaper.add_str(&label.text);
+    let mut advance = 0.;
+    let mut glyphs = Vec::new();
+    shaper.shape_with(|cluster| {
+        for glyph in cluster.glyphs {
+            glyphs.push((glyph.id, advance + glyph.x, glyph.y));
+            advance += glyph.advance;
+        }
+    });
+    let metrics = font.metrics(&[]).scale(font_size);
+    let baseline = y + (h + f64::from(metrics.ascent - metrics.descent)) / 2.;
+    let start = x + (w - f64::from(advance)) / 2.;
+    for (id, gx, gy) in glyphs {
+        let Some(glyph) = Render::new(&[Source::Outline])
+            .format(Format::Alpha)
+            .render(&mut scaler, id)
+        else {
+            continue;
+        };
+        let left = (start + f64::from(gx)).round() as i32 + glyph.placement.left;
+        let top = (baseline - f64::from(gy)).round() as i32 - glyph.placement.top;
+        for (row, samples) in glyph
+            .data
+            .chunks(glyph.placement.width.max(1) as usize)
+            .enumerate()
+        {
+            for (col, &alpha) in samples.iter().enumerate() {
+                if alpha > 0
+                    && let Some(i) = pixel(left + col as i32, top + row as i32)
+                {
+                    for channel in &mut output[i..i + 3] {
+                        *channel = (u16::from(*channel)
+                            + (u16::from(255 - *channel) * u16::from(alpha)) / 255)
+                            as u8;
+                    }
+                    output[i + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manual::{Mark, Rectangle};
+    use crate::manual::{LabelText, Mark, Rectangle};
 
     #[test]
     fn manual_export_markdown_keeps_order_and_user_text_literal() {
@@ -205,6 +313,118 @@ mod tests {
         assert_eq!(html.matches("<h2>").count(), 1);
         assert_eq!(html.matches("<h3>").count(), 2);
         assert!(html.contains("src=\"images/step-2.png\""));
+    }
+
+    #[test]
+    fn manual_export_label_and_badge_bake_red_and_white_inside_the_crop() {
+        let marks = vec![
+            Mark::Text {
+                at: [0.4, 0.5],
+                text: LabelText::new("Aquí").unwrap(),
+            },
+            Mark::Number {
+                at: [0.65, 0.5],
+                number: 12,
+            },
+        ];
+        let capture = Capture {
+            png: vec![],
+            dimensions: [800, 400],
+            crop: Some(Rectangle {
+                x: 0.25,
+                y: 0.25,
+                width: 0.5,
+                height: 0.5,
+            }),
+            marks,
+        };
+        let background = [12, 18, 24, 255];
+        let ([w, h], pixels) = compose_rgba(&capture, &background.repeat(800 * 400)).unwrap();
+        assert_eq!([w, h], [400, 200]);
+        let regions = |left: usize, right: usize| {
+            let mut red = 0;
+            let mut white = 0;
+            for row in pixels.chunks_exact(w as usize * 4) {
+                for &color in row[left * 4..right * 4].as_chunks::<4>().0 {
+                    red += usize::from(color == HIGHLIGHT);
+                    white += usize::from(color == [255, 255, 255, 255]);
+                }
+            }
+            (red, white)
+        };
+        for (left, right) in [(60, 180), (260, 380)] {
+            let (red, white) = regions(left, right);
+            assert!(
+                red > 100 && white > 5,
+                "region {left}–{right}: {red} red, {white} white"
+            );
+        }
+        assert_eq!(regions(180, 260), (0, 0));
+        assert_eq!(&pixels[..4], background);
+    }
+
+    #[test]
+    fn manual_export_stroke_scales_with_rendered_width() {
+        for (width, stroke) in [
+            (128., 2.),
+            (400., 2.),
+            (600., 3.),
+            (1440., 7.2),
+            (2880., 14.4),
+        ] {
+            assert_eq!(mark_stroke(width), stroke);
+        }
+    }
+
+    #[test]
+    fn manual_export_projects_an_interior_rectangle_into_the_actual_rounded_crop() {
+        let capture = Capture {
+            png: vec![],
+            dimensions: [100, 100],
+            crop: Some(Rectangle {
+                x: 0.251,
+                y: 0.251,
+                width: 0.251,
+                height: 0.251,
+            }),
+            marks: vec![Mark::Rect(Rectangle {
+                x: 0.4048,
+                y: 0.31,
+                width: 0.07,
+                height: 0.16,
+            })],
+        };
+        let background = [82, 90, 95, 255];
+        let (dimensions, pixels) = compose_rgba(&capture, &background.repeat(100 * 100)).unwrap();
+        assert_eq!(dimensions, [26, 26]);
+        let at = |x: usize, y: usize| &pixels[(y * 26 + x) * 4..][..4];
+        assert_eq!(at(14, 13), HIGHLIGHT); // Left edge is centered at 15.48 in the copied raster.
+        assert_eq!(at(13, 13), background);
+        assert_eq!(at(18, 13), background);
+    }
+
+    #[test]
+    fn manual_export_dpr2_mark_survives_document_scaling() {
+        let capture = Capture {
+            png: vec![],
+            dimensions: [2880, 1800],
+            crop: None,
+            marks: vec![Mark::Rect(Rectangle {
+                x: 0.25,
+                y: 0.25,
+                width: 0.5,
+                height: 0.5,
+            })],
+        };
+        let (_, pixels) = compose_rgba(&capture, &vec![0; 2880 * 1800 * 4]).unwrap();
+        let thickness = pixels
+            .as_chunks::<{ 2880 * 4 }>()
+            .0
+            .iter()
+            .filter(|row| row[1440 * 4..1441 * 4] == HIGHLIGHT)
+            .count()
+            / 2;
+        assert!(thickness >= 12, "source stroke was {thickness} px");
     }
 
     #[test]
