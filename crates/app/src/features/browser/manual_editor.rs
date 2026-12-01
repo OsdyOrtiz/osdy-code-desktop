@@ -845,19 +845,21 @@ impl ManualEditor {
         let edit_id = id.clone();
         let add_id = id.clone();
         let selected = self.selected_step.as_ref() == Some(&id);
-        let title = step
-            .instruction
-            .lines()
-            .next()
-            .filter(|line| !line.trim().is_empty())
-            .unwrap_or_else(|| t("Untitled step"))
-            .to_owned();
+        let instruction = step.instruction.trim();
+        let title = if instruction.is_empty() {
+            t("Untitled step")
+        } else {
+            instruction
+        };
         let drag = StepDrag {
             editor: cx.entity_id(),
             generation: self.generation,
             step: id.clone(),
-            title: title.clone(),
+            title: title.lines().next().unwrap_or(title).to_owned(),
         };
+        let title = SharedString::from(title.to_owned());
+        let line_height = rems(15. / 16.);
+        let preview_height = rems(30. / 16.);
         let inputs = &self.steps[&step.id];
         v_flex()
             .id(SharedString::from(format!("step-card-{id}")))
@@ -891,6 +893,8 @@ impl ManualEditor {
             .child(
                 h_flex()
                     .min_w_0()
+                    .h(preview_height)
+                    .items_start()
                     .gap_1()
                     .child(
                         Icon::new(IconName::GripVertical)
@@ -901,16 +905,21 @@ impl ManualEditor {
                         div()
                             .font_family(ui::mono())
                             .text_xs()
+                            .line_height(line_height)
                             .text_color(ui::muted())
                             .child(format!("{position:02}")),
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .max_h(preview_height)
+                            .overflow_hidden()
+                            .line_clamp(2)
                             .text_xs()
+                            .line_height(line_height)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .debug_selector(|| title.clone())
+                            .debug_selector(|| title.to_string())
                             .child(title),
                     ),
             )

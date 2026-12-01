@@ -4,6 +4,8 @@ use gentle_core::manual::{
     preview::Point as UnitPoint,
 };
 
+use gpui_kit::component::Selectable as _;
+
 use super::*;
 
 pub(super) struct ImageEdit {
@@ -360,7 +362,9 @@ impl ManualEditor {
                     .secondary()
                     .xsmall()
                     .icon(Icon::new(icon))
-                    .toggled(selected)
+                    .when(selected, |button| {
+                        button.outline().selected(true).text_color(ui::accent())
+                    })
                     .label(t(label))
                     .disabled(disabled)
                     .when_some(hint, |button, hint| button.tooltip(t(hint))),

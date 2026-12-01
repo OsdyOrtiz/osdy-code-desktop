@@ -3472,7 +3472,8 @@ pub(super) mod tests {
             first_manual_press(cx, "manual-editor-open", |cx| {
                 assert!(shown(cx, "manual-draft-row-0"));
             });
-            click_manual(cx, "manual-draft-row-0");
+            click_focused_manual(cx, "manual-draft-row-0");
+            assert!(cx.debug_bounds("manual-draft-row-0").is_none());
             assert_hidden(cx);
             browser.read_with(cx, |view, _| {
                 let draft = view.manual_draft();
@@ -3759,6 +3760,34 @@ pub(super) mod tests {
         cx.run_until_parked();
     }
 
+    fn click_focused_manual(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
+        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+
+        let position = cx.debug_bounds(selector).expect(selector).center();
+        let modifiers = Modifiers::none();
+        cx.simulate_event(MouseMoveEvent {
+            position,
+            modifiers,
+            pressed_button: None,
+        });
+        cx.run_until_parked();
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    }
+
     fn first_manual_press(
         cx: &mut gpui_kit::VisualTestContext,
         selector: &'static str,
@@ -3821,18 +3850,61 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn manual_storyboard_has_a_fixed_two_line_instruction_preview(cx: &mut TestAppContext) {
+        with_manual_workspace(cx, |workspace, _, cx| {
+            let multiline =
+                "First line\nSecond line\nA third line that should not enlarge the card";
+            workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                w.browser_view(pane).unwrap().update(cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    draft.append_pending_step("g1", "Short".into(), None);
+                    draft.append_pending_step("g2", multiline.into(), None);
+                });
+                w.open_manual_editor(pane, window, cx);
+            });
+            let mut bounds = |selector| cx.debug_bounds(selector).expect(selector);
+            let short = bounds("Short");
+            let long = bounds(multiline);
+            assert_eq!(long.size.height, short.size.height * 2.);
+            assert_eq!(
+                bounds("manual-step-card-step-g1").size,
+                bounds("manual-step-card-step-g2").size,
+            );
+        });
+    }
+
+    #[gpui::test]
     fn manual_overlay_asks_before_deleting_a_step(cx: &mut TestAppContext) {
-        use gpui_kit::component::WindowExt as _;
+        use gentle_core::manual::Capture;
+        use gpui_kit::{component::WindowExt as _, px, size};
+        use image::ImageEncoder as _;
 
         with_manual_workspace(cx, |workspace, _, cx| {
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(&[64; 8], 2, 1, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            cx.simulate_resize(size(px(1050.), px(1050.)));
             let browser = workspace.update_in(cx, |w, window, cx| {
+                window.activate_window();
                 w.open_browser_tab(window, cx);
                 let pane = w.focused_pane().unwrap();
                 let browser = w.browser_view(pane).unwrap();
                 browser.update(cx, |view, _| {
                     let draft = view.manual_draft_mut();
                     draft.append_pending_step("g1", "Keep me".into(), None);
-                    draft.append_pending_step("g2", "Delete me".into(), None);
+                    draft.append_pending_step(
+                        "g2",
+                        "Delete me".into(),
+                        Some(Capture {
+                            png,
+                            dimensions: [2, 1],
+                            marks: vec![],
+                            crop: None,
+                        }),
+                    );
                     draft.mark_saved("saved".into());
                 });
                 w.open_manual_editor(pane, window, cx);
@@ -3864,6 +3936,26 @@ pub(super) mod tests {
             };
             click_manual(cx, "manual-image-edit-step-g2");
             let delete = "manual-delete-step-step-g2";
+            let screen_focus = cx.update(|window, cx| window.focused(cx));
+            click_focused_manual(cx, "manual-editor-notes-step-g2");
+            cx.update(|window, cx| {
+                assert!(window.is_window_active());
+                let focused = window.focused(cx);
+                assert!(focused.is_some());
+                assert_ne!(focused, screen_focus, "Notes should hold keyboard focus");
+            });
+            click_focused_manual(cx, delete);
+            cx.update(|window, cx| {
+                assert!(
+                    window.has_active_dialog(cx),
+                    "one focused click must open confirmation"
+                );
+            });
+            unchanged(cx);
+            click_focused_manual(cx, "manual-delete-step-cancel");
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            unchanged(cx);
+
             first_manual_press(cx, delete, |cx| {
                 cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
             });

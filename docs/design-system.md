@@ -16,9 +16,9 @@ These principles come from the current code. They are not aspirations.
 
 ### Manual editor storyboard
 
-The manual storyboard uses `surface` panels for processes. Read-only capture summaries use `well` cards, `raised` for the selected card and mono for the step number. An `accent` drop indicator marks the insertion gap while dragging. Secondary buttons with icons stand out from the cards and draft footer; Save is primary. The embedded footer separates by surface, while the storyboard overlay uses a thin footer rule.
+The manual storyboard uses `surface` panels for processes. Read-only capture summaries use `well` cards, `raised` for the selected card and mono for the step number. A fixed two-line slot lets longer instructions wrap without changing the card height. An `accent` drop indicator marks the insertion gap while dragging. Secondary buttons with icons stand out from the cards and draft footer; Save is primary. The embedded footer separates by surface, while the storyboard overlay uses a thin footer rule.
 
-Edit opens a separate window-wide overlay with `screen_header` and a Back action. The scrollable body groups tool icons and hints, undo and redo, and step fields in separate surface boxes beside the original canvas and result preview. The active tool uses the selected secondary button style. Destructive step deletion uses a danger outline before the confirmation and a danger button inside it.
+Edit opens a separate window-wide overlay with `screen_header` and a Back action. The scrollable body groups tool icons and hints, undo and redo, and step fields in separate surface boxes beside the original canvas and result preview. The active tool uses the selected outline button style with accent text. Destructive step deletion uses a danger outline before the confirmation and a danger button inside it.
 
 ## Color
 
