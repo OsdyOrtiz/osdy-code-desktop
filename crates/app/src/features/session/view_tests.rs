@@ -4336,6 +4336,28 @@ fn a_quoted_selection_is_a_chip_on_its_own_line(cx: &mut TestAppContext) {
     assert!(composer_tokens(&view, cx).is_empty());
 }
 
+/// S4: a sent quote is its selection with `> ` before every line.
+#[cfg(unix)]
+#[gpui::test]
+fn a_quote_sends_every_line_with_the_markdown_prefix(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    type_in_composer(&view, cx, "see");
+    view.update_in(cx, |view, window, cx| {
+        view.quote_selection("first  \n\nsecond", window, cx);
+        view.submit(window, cx);
+    });
+    backend.settle(&view, cx, |commands| commands.iter().any(|s| s == "prompt"));
+    let log = std::fs::read_to_string(&backend.log).unwrap();
+    backend.stop(&view, cx);
+    let prompt = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|command| command["type"] == "prompt")
+        .unwrap();
+    assert_eq!(prompt["message"], "see\n> first  \n> \n> second\n");
+}
+
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
 /// success; `get_messages` returns a conversation of one user message and

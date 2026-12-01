@@ -541,7 +541,7 @@ pub fn remove_token(text: &str, removed: usize) -> String {
         out.push_str(&text[last..range.start]);
         last = range.end;
         if number == removed {
-            let line_start = out.is_empty() || out.ends_with('\n');
+            let line_start = text[..range.start].is_empty() || text[..range.start].ends_with('\n');
             if (line_start && text[last..].starts_with('\n')) || text[last..].starts_with(' ') {
                 last += 1;
             } else if out.ends_with(' ') {
@@ -624,19 +624,15 @@ impl PastedText {
         }
     }
 
-    /// `selection` quoted: sent as a Markdown blockquote (`> ` on every
-    /// line, `>` on a blank one) ending in a line break, so what follows
-    /// its token starts after the quote. Blank lines around it are dropped.
+    /// `selection` quoted: sent as a Markdown blockquote (`> ` before every
+    /// line, as selected) ending in a line break, so what follows its token
+    /// starts after the quote. Blank lines around it are dropped.
     pub fn quote(selection: &str) -> Self {
         let selection = selection.trim();
         let mut text = String::with_capacity(selection.len() + 64);
         for line in selection.lines() {
-            let line = line.trim_end();
-            text.push('>');
-            if !line.is_empty() {
-                text.push(' ');
-                text.push_str(line);
-            }
+            text.push_str("> ");
+            text.push_str(line);
             text.push('\n');
         }
         Self {
@@ -1395,14 +1391,18 @@ mod tests {
 
     #[test]
     fn a_quote_sends_the_selection_as_a_markdown_blockquote() {
-        let quote = PastedText::quote("\n  First line\n\nsecond **bold**  \n\n");
+        let quote = PastedText::quote("\n  First line\n\nsecond **bold**  \nthird\n\n");
         assert!(quote.quote);
-        assert_eq!(quote.text, "> First line\n>\n> second **bold**\n");
+        assert_eq!(
+            quote.text,
+            "> First line\n> \n> second **bold**  \n> third\n"
+        );
+        let quote = PastedText::quote("\n  First line\n\nsecond **bold**\n\n");
         assert_eq!(quote.lines, 3);
         assert_eq!(quote.preview, "First line\n\nsecond **bold**");
         assert_eq!(
             expand("[Pasted text #1]\nwhy?", &[quote]),
-            "> First line\n>\n> second **bold**\n\nwhy?"
+            "> First line\n> \n> second **bold**\n\nwhy?"
         );
     }
 
@@ -1414,6 +1414,11 @@ mod tests {
         // Not alone on its line: only an adjoining space goes, as before.
         assert_eq!(remove("see [Pasted text #1]\nwhy?", 1), "see\nwhy?");
         assert_eq!(remove("see\n[Pasted text #1] why?", 1), "see\nwhy?");
+        // Only a token alone on its line in the text as typed: a second
+        // copy left alone by the first one's removal keeps the line break.
+        let t = token(1);
+        assert_eq!(remove(&format!("é\n{t}\n  猫"), 1), "é\n  猫");
+        assert_eq!(remove(&format!("a\n{t} {t}\nb"), 1), "a\n\nb");
     }
 
     #[test]
