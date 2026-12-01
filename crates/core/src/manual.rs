@@ -10,6 +10,8 @@ pub use document::{MAX_CAPTURE_DIMENSION, MAX_DOCUMENT, MAX_PNG};
 
 const MAX_PROCESSES: usize = 1024;
 pub const MAX_MARKS: usize = 16;
+pub const ANNOTATION_DOCUMENT_TOO_LARGE: &str =
+    "This edit would exceed the manual draft size limit.";
 
 #[derive(Default)]
 pub struct Draft {
@@ -296,14 +298,15 @@ impl Draft {
         marks: Vec<Mark>,
     ) -> Result<bool, &'static str> {
         validate_annotation(crop, &marks)?;
-        let Some(capture) = self
+        let Some(index) = self
             .steps
-            .iter_mut()
-            .find(|step| step.id == id)
-            .and_then(|step| step.capture.as_mut())
+            .iter()
+            .position(|step| step.id == id && step.capture.is_some())
         else {
             return Ok(false);
         };
+        self.check_annotation_size(id, crop, &marks)?;
+        let capture = self.steps[index].capture.as_mut().expect("captured step");
         capture.crop = crop;
         capture.marks = marks;
         self.dirty = true;
@@ -417,10 +420,16 @@ pub struct LabelText {
 }
 
 impl LabelText {
+    pub fn is_single_line(text: &str) -> bool {
+        !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    }
+
     pub fn new(text: &str) -> Option<Self> {
-        if text.trim().is_empty()
+        if !Self::is_single_line(text)
             || text.chars().count() > MAX_MARK_TEXT
-            || text.chars().any(char::is_control)
+            || text.trim().is_empty()
         {
             return None;
         }
@@ -453,7 +462,7 @@ impl<'de> serde::Deserialize<'de> for LabelText {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = <String as serde::Deserialize>::deserialize(deserializer)?;
         Self::new(&text).ok_or_else(|| {
-            serde::de::Error::custom("label text must have 1–40 characters and no controls")
+            serde::de::Error::custom("label text must have 1–40 characters on one line")
         })
     }
 }

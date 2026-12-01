@@ -1,5 +1,5 @@
 use gentle_core::manual::{
-    Capture, LabelText, MAX_MARKS, Mark,
+    ANNOTATION_DOCUMENT_TOO_LARGE, Capture, LabelText, MAX_MARKS, Mark,
     edit::{self, Annotation, Drag, History},
     preview::Point as UnitPoint,
 };
@@ -157,12 +157,12 @@ impl ManualEditor {
             Action::Undo | Action::Redo => {
                 edit.gesture = None;
                 let snapshot = if matches!(action, Action::Undo) {
-                    edit.history.undo(current.clone())
+                    edit.history.undo_target()
                 } else {
-                    edit.history.redo(current.clone())
+                    edit.history.redo_target()
                 };
                 let Some(snapshot) = snapshot else { return };
-                next = snapshot;
+                next = snapshot.clone();
                 edit.selected = None;
             }
             Action::Press(at, size, clicks) => {
@@ -255,13 +255,17 @@ impl ManualEditor {
                 if label.input.focus_handle(cx).is_focused(window) {
                     window.focus(&edit.focus, cx);
                 }
-                let text = label.input.read(cx).value().trim().to_owned();
-                if !text.is_empty() {
-                    let Some(text) = LabelText::new(&text) else {
+                let raw = label.input.read(cx).value();
+                let text = match LabelText::new(&raw) {
+                    Some(valid) => LabelText::new(valid.as_str().trim()),
+                    None if LabelText::is_single_line(&raw) && raw.trim().is_empty() => None,
+                    None => {
                         edit.error = Some(INVALID_LABEL);
                         cx.notify();
                         return;
-                    };
+                    }
+                };
+                if let Some(text) = text {
                     let mark = Mark::Text { at: label.at, text };
                     if let Some(index) = label.index {
                         next.marks[index] = mark;
@@ -284,14 +288,24 @@ impl ManualEditor {
                 applied
             }) {
                 Ok(true) => {
-                    if !matches!(action, Action::Undo | Action::Redo) {
-                        edit.history.record(current);
+                    match action {
+                        Action::Undo => {
+                            edit.history.undo(current);
+                        }
+                        Action::Redo => {
+                            edit.history.redo(current);
+                        }
+                        _ => edit.history.record(current),
                     }
                     edit.annotation = next;
                 }
-                _ => {
+                result => {
                     edit.selected = None;
-                    edit.error = Some(INVALID_EDIT);
+                    edit.error = Some(if result == Err(ANNOTATION_DOCUMENT_TOO_LARGE) {
+                        ANNOTATION_DOCUMENT_TOO_LARGE
+                    } else {
+                        INVALID_EDIT
+                    });
                 }
             }
         }
@@ -492,5 +506,124 @@ impl ImageEdit {
             input,
             _subscription: subscription,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, BrowserView, Capture, INVALID_LABEL, LabelText, ManualEditor, Mark};
+    use gentle_core::manual::MAX_DOCUMENT;
+    use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn manual_editor_rejects_invalid_labels_without_changing_annotation_or_history(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut browser = None;
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| BrowserView::new(std::env::temp_dir(), window, cx));
+            let editor = ManualEditor::new(&view, window, cx).embedded();
+            browser = Some(view);
+            editor
+        });
+        let browser = browser.unwrap();
+        let at = [0.5, 0.5];
+        let mark = |text| Mark::Text {
+            at,
+            text: LabelText::new(text).unwrap(),
+        };
+        let step = browser.update(cx, |view, cx| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::GrayImage::new(1, 1)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let draft = view.manual_draft_mut();
+            let step = draft.append_step(
+                "g1",
+                "Click".into(),
+                Capture {
+                    png: png.into_inner(),
+                    dimensions: [1, 1],
+                    crop: None,
+                    marks: vec![mark("a")],
+                },
+            );
+            let empty = draft
+                .encode_document(|_| format!("capture-{}.png", "a".repeat(64)))
+                .unwrap();
+            draft.edit_title("x".repeat(MAX_DOCUMENT - empty.len() - 4));
+            cx.notify();
+            step
+        });
+        // Let the editor cache the new step before opening its image tools.
+        cx.run_until_parked();
+        let act = |cx: &mut VisualTestContext, action| {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.image_action(&step, 0, action, window, cx);
+            });
+        };
+        let label = |cx: &mut VisualTestContext, raw: &str| {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.image_edit.as_mut().unwrap().start_label(
+                    at,
+                    Some(0),
+                    raw.into(),
+                    0,
+                    window,
+                    cx,
+                );
+                let input = &editor
+                    .image_edit
+                    .as_ref()
+                    .unwrap()
+                    .label
+                    .as_ref()
+                    .unwrap()
+                    .input;
+                assert_eq!(input.read(cx).value().as_str(), raw);
+                editor.image_action(&step, 0, Action::CommitText, window, cx);
+            });
+        };
+        let check = |cx: &VisualTestContext, text, dirty, error| {
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.image_edit.as_ref().unwrap().error, error);
+            });
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(draft.is_dirty(), dirty);
+                assert_eq!(
+                    draft.steps()[0].capture.as_ref().unwrap().marks,
+                    [mark(text)]
+                );
+            });
+        };
+        act(cx, Action::Open);
+        label(cx, "b");
+        label(cx, "c");
+        act(cx, Action::Undo);
+        browser.update(cx, |view, _| {
+            view.manual_draft_mut().mark_saved("saved".into())
+        });
+        check(cx, "b", false, None);
+        label(cx, &"x".repeat(40));
+        check(
+            cx,
+            "b",
+            false,
+            Some("This edit would exceed the manual draft size limit."),
+        );
+        // Use tabs for edge controls: InputState drops CR before exposing its value.
+        for invalid in ["\tlabel", "label\t", "l\u{2028}b", "l\u{2029}b"] {
+            label(cx, invalid);
+            check(cx, "b", false, Some(INVALID_LABEL));
+        }
+        act(cx, Action::Redo);
+        check(cx, "c", true, None);
+        act(cx, Action::Undo);
+        act(cx, Action::Undo);
+        check(cx, "a", true, None);
+        label(cx, " ok ");
+        check(cx, "ok", true, None);
     }
 }

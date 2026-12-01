@@ -85,6 +85,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "The marks changed. Select a mark again." => "Las marcas cambiaron. Volvé a elegir una.",
         "Could not apply the image edit." => "No se pudo aplicar el cambio en la imagen.",
+        "This edit would exceed the manual draft size limit." => {
+            "Este cambio superaría el límite de tamaño del borrador del manual."
+        }
         "Result preview" => "Vista previa del resultado",
         "Capture verification" => "Verificación de la captura",
         "Pending verification" => "Pendiente",
@@ -348,6 +351,10 @@ mod tests {
             (
                 "Use up to 40 characters on one line.",
                 "Usá hasta 40 caracteres en una sola línea.",
+            ),
+            (
+                "This edit would exceed the manual draft size limit.",
+                "Este cambio superaría el límite de tamaño del borrador del manual.",
             ),
             (
                 "No recorded steps yet.",

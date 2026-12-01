@@ -9,8 +9,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Capture, Draft, MAX_MARKS, MAX_PROCESSES, Mark, Pairing, Process, Rectangle, Step,
-    validate_annotation,
+    ANNOTATION_DOCUMENT_TOO_LARGE, Capture, Draft, MAX_MARKS, MAX_PROCESSES, Mark, Pairing,
+    Process, Rectangle, Step, validate_annotation,
 };
 
 const MAX_V1_DOCUMENT: usize = 1024 * 1024;
@@ -119,13 +119,13 @@ fn read_marks<'de, 'a, D: serde::Deserializer<'de>>(
 }
 
 // Check the metadata and bytes the current writer actually writes. Loading can check without buffering them.
-fn write_document(doc: &Document<'_>, output: impl Write) -> Option<()> {
+fn write_document(doc: &Document<'_>, output: impl Write) -> io::Result<()> {
     if doc
         .steps
         .iter()
         .any(|row| row.step.pairing == Pairing::UserConfirmed && row.step.capture.is_none())
     {
-        return None;
+        return Err(io::ErrorKind::InvalidData.into());
     }
 
     struct Bounded<W> {
@@ -155,7 +155,7 @@ fn write_document(doc: &Document<'_>, output: impl Write) -> Option<()> {
         },
         doc,
     )
-    .ok()
+    .map_err(io::Error::from)
 }
 
 fn capture_name(name: &str) -> bool {
@@ -294,7 +294,7 @@ impl Draft {
             return None;
         }
         if version.version >= 2 {
-            write_document(&doc, io::sink())?;
+            write_document(&doc, io::sink()).ok()?;
         }
         let mut draft = Self {
             title: doc.title.into_owned(),
@@ -341,39 +341,78 @@ impl Draft {
         Some(draft)
     }
 
+    pub(super) fn check_annotation_size(
+        &self,
+        step_id: &str,
+        crop: Option<Rectangle>,
+        marks: &[Mark],
+    ) -> Result<(), &'static str> {
+        const INVALID: &str = "annotate_step needs valid draft metadata";
+        // Stored capture names have a fixed width and need no JSON escaping.
+        const SIZE_CHECK_NAME: &str =
+            "capture-0000000000000000000000000000000000000000000000000000000000000000.png";
+        let doc = self
+            .document(
+                |_| Some(SIZE_CHECK_NAME.to_owned()),
+                Some((step_id, crop, marks)),
+            )
+            .ok_or(INVALID)?;
+        write_document(&doc, io::sink()).map_err(|err| match err.kind() {
+            io::ErrorKind::FileTooLarge => ANNOTATION_DOCUMENT_TOO_LARGE,
+            _ => INVALID,
+        })
+    }
+
     /// Serialize v2 unless a number or text mark requires v3. `file_name` assigns generated PNG names;
     /// the caller publishes their unchanged bytes before publishing this JSON.
     pub fn encode_document<'a>(
         &'a self,
         mut file_name: impl FnMut(&'a Capture) -> String,
     ) -> Option<Vec<u8>> {
+        let mut png_bytes = 0usize;
+        let doc = self.document(
+            |capture| {
+                png_bytes = png_bytes.saturating_add(capture.png.len());
+                if png_bytes > MAX_CAPTURES || !valid_capture(capture) {
+                    return None;
+                }
+                let file = file_name(capture);
+                capture_name(&file).then_some(file)
+            },
+            None,
+        )?;
+        let mut json = Vec::new();
+        write_document(&doc, &mut json).ok()?;
+        Some(json)
+    }
+
+    fn document<'a>(
+        &'a self,
+        mut file_name: impl FnMut(&'a Capture) -> Option<String>,
+        annotation: Option<(&str, Option<Rectangle>, &'a [Mark])>,
+    ) -> Option<Document<'a>> {
         let highest_row = validate_steps(
             self.processes(),
             self.steps()
                 .iter()
                 .map(|step| (step.id.as_str(), step.process_id)),
         )?;
-        let mut png_bytes = 0usize;
         let mut steps = Vec::with_capacity(self.steps().len());
         let mut version = 2;
         for step in self.steps() {
             let capture = if let Some(capture) = &step.capture {
-                png_bytes = png_bytes.saturating_add(capture.png.len());
-                if png_bytes > MAX_CAPTURES || !valid_capture(capture) {
-                    return None;
-                }
-                if capture.marks.iter().any(Mark::needs_v3) {
+                let (crop, marks) = match annotation {
+                    Some((id, crop, marks)) if step.id == id => (crop, marks),
+                    _ => (capture.crop, capture.marks.as_slice()),
+                };
+                if marks.iter().any(Mark::needs_v3) {
                     version = 3;
                 }
-                let file = file_name(capture);
-                if !capture_name(&file) {
-                    return None;
-                }
                 Some(Image {
-                    file,
+                    file: file_name(capture)?,
                     dimensions: capture.dimensions,
-                    crop: capture.crop,
-                    marks: (&capture.marks[..]).into(),
+                    crop,
+                    marks: marks.into(),
                 })
             } else {
                 None
@@ -389,27 +428,89 @@ impl Draft {
                 },
             });
         }
-        let mut json = Vec::new();
-        write_document(
-            &Document {
-                version,
-                title: self.title().into(),
-                processes: self.processes().into(),
-                // Omit the high-water mark unless deleting a step made it
-                // impossible to recover the allocator floor from the rows.
-                last_step_number: (self.last_step_number() > highest_row)
-                    .then(|| self.last_step_number()),
-                steps,
-            },
-            &mut json,
-        )?;
-        Some(json)
+        Some(Document {
+            version,
+            title: self.title().into(),
+            processes: self.processes().into(),
+            // Omit the high-water mark unless deleting a step made it
+            // impossible to recover the allocator floor from the rows.
+            last_step_number: (self.last_step_number() > highest_row)
+                .then(|| self.last_step_number()),
+            steps,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_document_rejects_an_annotation_that_exceeds_the_writer_limit() {
+        let file = format!("capture-{}.png", "a".repeat(64));
+        let mut png = io::Cursor::new(Vec::new());
+        image::GrayImage::new(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let original = png.into_inner();
+        let mut draft = Draft::default();
+        let original_mark = Mark::Rect(Rectangle {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        });
+        let step = draft.append_step(
+            "g1",
+            "Click".into(),
+            Capture {
+                png: original.clone(),
+                dimensions: [1, 1],
+                crop: None,
+                marks: vec![original_mark],
+            },
+        );
+        let empty = draft.encode_document(|_| file.clone()).unwrap();
+        draft.edit_title("x".repeat(MAX_DOCUMENT - empty.len() - 4));
+        let before = draft.encode_document(|_| file.clone()).unwrap();
+        assert_eq!(before.len(), MAX_DOCUMENT - 4);
+        assert_eq!(
+            serde_json::from_slice::<Version>(&before).unwrap().version,
+            2
+        );
+        let decode = |bytes: &[u8]| {
+            Draft::decode_document("saved".into(), bytes, |_, _, _| Some(original.clone())).unwrap()
+        };
+        let mut draft = decode(&before);
+        let label = |text: &str| Mark::Text {
+            at: [0.5, 0.5],
+            text: super::super::LabelText::new(text).unwrap(),
+        };
+        assert_eq!(
+            draft.annotate_step(&step, None, vec![label(&"x".repeat(40))]),
+            Err("This edit would exceed the manual draft size limit.")
+        );
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.last_step_number(), 1);
+        assert_eq!(draft.saved_id(), Some("saved"));
+        let capture = draft.steps()[0].capture.as_ref().unwrap();
+        assert_eq!(capture.crop, None);
+        assert_eq!(capture.marks, [original_mark]);
+        assert!(draft.encode_document(|_| file.clone()).unwrap() == before);
+
+        let small = label("OK");
+        assert_eq!(draft.annotate_step(&step, None, vec![small]), Ok(true));
+        assert!(draft.is_dirty());
+        let saved = draft.encode_document(|_| file.clone()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Version>(&saved).unwrap().version,
+            3
+        );
+        let reopened = decode(&saved);
+        let capture = reopened.steps()[0].capture.as_ref().unwrap();
+        assert_eq!(capture.marks, [small]);
+        assert_eq!(capture.png, original);
+    }
 
     #[test]
     fn manual_document_preserves_v2_and_round_trips_new_marks_as_v3() {
@@ -493,9 +594,17 @@ mod tests {
         encoded["version"] = 2.into();
         assert!(decode(&encoded).is_none());
         encoded["version"] = 3.into();
-        for invalid in [text + "a", "  ".into(), "line\nbreak".into()] {
-            encoded["steps"][0]["capture"]["marks"][1]["text"] = invalid.into();
-            assert!(decode(&encoded).is_none());
+        for invalid in [
+            text + "a",
+            "  ".into(),
+            "line\nbreak".into(),
+            "line\u{2028}break".into(),
+            "line\u{2029}break".into(),
+            "\tlabel".into(),
+            "label\r".into(),
+        ] {
+            encoded["steps"][0]["capture"]["marks"][1]["text"] = invalid.clone().into();
+            assert!(decode(&encoded).is_none(), "decoded {invalid:?}");
         }
         doc["version"] = 4.into();
         assert!(decode(&doc).is_none());

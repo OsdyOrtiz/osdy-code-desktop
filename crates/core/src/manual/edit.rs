@@ -46,6 +46,14 @@ impl History {
         self.redo.clear();
     }
 
+    pub fn undo_target(&self) -> Option<&Annotation> {
+        self.undo.last()
+    }
+
+    pub fn redo_target(&self) -> Option<&Annotation> {
+        self.redo.last()
+    }
+
     pub fn undo(&mut self, current: Annotation) -> Option<Annotation> {
         let previous = self.undo.pop()?;
         self.redo.push(current);
