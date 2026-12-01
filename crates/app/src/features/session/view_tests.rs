@@ -4652,6 +4652,80 @@ fn failed_markdown_export_keeps_existing_bytes(cx: &mut TestAppContext) {
 
 #[cfg(unix)]
 #[gpui::test]
+fn published_markdown_export_succeeds_if_staging_cleanup_fails(cx: &mut TestAppContext) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use gentle_core::transcript::{Item, NoticeLevel};
+    use std::{fs, io, os::unix::fs::PermissionsExt};
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let path = backend.dir.join("chat.md");
+    let images = backend.dir.join("chat-images");
+    let locked = images.join("old");
+    fs::write(&path, b"old document").unwrap();
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("old.png"), b"old image").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let unlink = fs::remove_file(locked.join("old.png"));
+    if !matches!(&unlink, Err(error) if error.kind() == io::ErrorKind::PermissionDenied) {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        backend.stop(&view, cx);
+        unlink.expect("probe should either succeed or fail with permission denied");
+        eprintln!("skipping: this runner can unlink from a 0o555 directory");
+        return;
+    }
+
+    view.update(cx, |view, cx| {
+        view.transcript
+            .load_messages(&[json!({"role": "user", "content": [
+                {"type": "text", "text": "New document"},
+                {"type": "image", "mimeType": "image/png", "data": STANDARD.encode(PNG)},
+            ]})]);
+        view.run_prompt(format!("/export {}", path.display()), cx);
+    });
+    let read = backend.settle(&view, cx, |_| true);
+    let notices = view.read_with(cx, |view, _| {
+        view.transcript
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Notice { level, text } => Some((*level, text.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    let expected_notice = crate::shared::i18n::t("Exported the conversation to {path}")
+        .replace("{path}", &path.display().to_string());
+    let markdown = fs::read_to_string(&path);
+    let image = fs::read(images.join("1.png"));
+    let staging = fs::read_dir(&backend.dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "tmp"));
+    let old_bytes = staging.as_ref().map(|staging| {
+        let moved = staging.join("previous-images/old");
+        if moved.is_dir() {
+            fs::set_permissions(&moved, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::read(moved.join("old.png"))
+    });
+    if locked.is_dir() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    backend.stop(&view, cx);
+
+    assert!(read.is_empty(), "unexpected RPC: {read:?}");
+    assert_eq!(notices, [(NoticeLevel::Info, expected_notice)]);
+    assert_eq!(
+        markdown.unwrap(),
+        "## You\n\nNew document\n\n![image 1](chat-images/1.png)\n\n"
+    );
+    assert_eq!(image.unwrap(), PNG);
+    assert_eq!(old_bytes.unwrap().unwrap(), b"old image");
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn export_save_dialog_dispatches_by_the_chosen_extension(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     let backend = Backend::start(&view, cx);

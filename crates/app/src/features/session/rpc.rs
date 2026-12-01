@@ -1566,13 +1566,10 @@ fn write_markdown(path: &Path, items: &[Item]) -> Result<()> {
         }
         return Err(error.into());
     }
-    // Staging now contains only the old image directory, if there was one.
-    fs::remove_dir_all(&staging).with_context(|| {
-        format!(
-            "export published, but could not clean staging at {}",
-            staging.display(),
-        )
-    })
+    // The export is already published. Removing the old image backup is
+    // best-effort and must not turn a successful save into an export error.
+    let _ = fs::remove_dir_all(&staging);
+    Ok(())
 }
 
 /// `~/x` → under the home folder; other paths as given.

@@ -68,17 +68,28 @@ pub fn format<'a>(items: &'a [Item], stem: &str) -> Export<'a> {
                 }
             }
             Item::Tool {
-                name, args, output, ..
+                name,
+                args,
+                details,
+                output,
+                ..
             } => {
-                match tool_argument(name, args) {
-                    Some(argument) if argument.contains(['\r', '\n']) => {
+                let subject = crate::tools::summarize(name, args, details).subject;
+                if subject.ends_with('…')
+                    && let Some(argument) = tool_argument(name, args)
+                {
+                    if argument.contains(['\r', '\n']) {
                         inline_code(&mut out, name);
                         code_block(&mut out, &argument);
-                    }
-                    Some(argument) if !argument.is_empty() => {
+                    } else {
                         inline_code(&mut out, &format!("{name} {argument}"));
                     }
-                    _ => inline_code(&mut out, name),
+                } else if !subject.is_empty() {
+                    inline_code(&mut out, &format!("{name} {subject}"));
+                } else if args.is_null() || args.as_object().is_some_and(|args| args.is_empty()) {
+                    inline_code(&mut out, name);
+                } else {
+                    inline_code(&mut out, &format!("{name} {args}"));
                 }
                 code_block(&mut out, output);
             }
@@ -319,6 +330,19 @@ mod tests {
     }
 
     #[test]
+    fn export_keeps_the_screen_click_summary() {
+        let click = tool_call(
+            "screen",
+            json!({"op": "click", "window": 885, "x": 36, "y": 212}),
+            "ok",
+        );
+        assert_eq!(
+            format(&[click], "chat").markdown,
+            "`screen click 885 · 36,212`\n\n```\nok\n```\n\n",
+        );
+    }
+
+    #[test]
     fn export_keeps_the_whole_main_bash_argument() {
         let bash =
             |command: &str| tool_call("bash", json!({"timeout": 5, "command": command}), "ok");
@@ -362,6 +386,27 @@ mod tests {
                 "```\ncustom code\n```\n\n*Done*\n\n",
             ),
         );
+    }
+
+    #[test]
+    fn only_spaces_and_tabs_can_follow_a_closing_fence() {
+        for (suffix, closer) in [("\u{a0}", "\n```"), (" \t", "")] {
+            let text = format!("```text\nexample\n```{suffix}");
+            let items = [
+                Item::User {
+                    text: text.clone(),
+                    images: vec![],
+                },
+                Item::Notice {
+                    level: NoticeLevel::Info,
+                    text: "Done".into(),
+                },
+            ];
+            assert_eq!(
+                format(&items, "chat").markdown,
+                format!("## You\n\n{text}{closer}\n\n*Done*\n\n"),
+            );
+        }
     }
 
     #[test]

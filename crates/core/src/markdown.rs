@@ -86,7 +86,9 @@ pub(crate) fn push_with_closed_fence(out: &mut String, text: &str) {
 }
 
 fn closes_fence(line: &str, marker: char, length: usize) -> bool {
-    fence_run(line).is_some_and(|(c, n, rest)| c == marker && n >= length && rest.trim().is_empty())
+    fence_run(line).is_some_and(|(c, n, rest)| {
+        c == marker && n >= length && rest.trim_matches([' ', '\t']).is_empty()
+    })
 }
 
 /// `(offset, line)` with each line's ending included.
