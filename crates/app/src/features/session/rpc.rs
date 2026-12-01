@@ -809,7 +809,7 @@ impl SessionView {
         self.request(
             json!({"type": "get_available_models"}),
             cx,
-            |this, result, _| {
+            |this, result, cx| {
                 this.models.loaded = true;
                 this.models.rev += 1;
                 if let Some(data) = this.report(result) {
@@ -819,6 +819,9 @@ impl SessionView {
                         .flatten()
                         .filter_map(ModelInfo::parse)
                         .collect();
+                    if let Some(backend) = &this.runs_on {
+                        super::known_models::remember(backend, &this.models.available, cx);
+                    }
                 }
             },
         );
