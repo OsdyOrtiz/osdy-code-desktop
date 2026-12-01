@@ -96,6 +96,7 @@ fn sample() -> SavedState {
         tabs_sidebar_width: 300.,
         files_sidebar_width: 350.,
         sidebar_compact: true,
+        files_sidebar_compact: true,
     }
 }
 
@@ -185,6 +186,16 @@ fn json_round_trip() {
     assert_eq!(minimal.tab_layout, TabLayout::Horizontal);
     assert!(!minimal.sidebar_compact);
     assert!(back.sidebar_compact);
+    // The Files icon rail round-trips; older files keep the expanded Files sidebar.
+    assert!(!minimal.files_sidebar_compact);
+    assert!(back.files_sidebar_compact);
+    for shown in [true, false] {
+        let old: SavedState = serde_json::from_value(serde_json::json!({
+            "workspaces": [], "sidebar": shown
+        }))
+        .unwrap();
+        assert_eq!((old.sidebar, old.files_sidebar_compact), (shown, false));
+    }
     assert!(minimal.workspaces[0].tabs.is_empty());
     assert!(back.workspaces[0].tabs[0].pinned);
     // Both sidebar widths round-trip and legacy files default to 260.

@@ -251,6 +251,16 @@ impl LastTabClose {
     }
 }
 
+/// Whether a newly created workspace opens with an agent tab, as chosen in
+/// Configuration and saved in the app's `settings.json`
+/// ([`NEW_WORKSPACE_AGENT_KEY`]).
+pub const NEW_WORKSPACE_AGENT_KEY: &str = "newWorkspaceAgent";
+
+/// The saved choice; only an explicit `false` starts new workspaces empty.
+pub fn new_workspace_agent_from_json(value: &Value) -> bool {
+    value.as_bool().unwrap_or(true)
+}
+
 /// A sidebar's width (px at 100 % interface size) before anyone drags it.
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 260.;
 /// Narrower than this, a sidebar's header no longer fits.
@@ -351,6 +361,14 @@ impl SidebarSlide {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_workspaces_open_an_agent_unless_turned_off() {
+        assert!(!new_workspace_agent_from_json(&Value::from(false)));
+        for on in [Value::from(true), Value::from("no"), Value::Null] {
+            assert!(new_workspace_agent_from_json(&on), "{on}");
+        }
+    }
 
     #[test]
     fn last_tab_close_round_trips_and_unknown_values_ask() {

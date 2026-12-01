@@ -5,14 +5,22 @@
 
 use crate::features::workspaces::TabLayout;
 
+/// How Configuration shows the right Files sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesSidebarStyle {
+    Expanded,
+    IconRail,
+    Hidden,
+}
+
 pub enum SettingsEvent {
     Close,
     /// Switch the current window's persisted tab placement.
     TabLayoutChanged(TabLayout),
     /// Toggle the left navigator's narrow icon rail.
     SidebarCompactChanged(bool),
-    /// Show or hide the right Files sidebar.
-    FilesSidebarShown(bool),
+    /// Show the right Files sidebar expanded or as its icon rail, or hide it.
+    FilesSidebarStyleChanged(FilesSidebarStyle),
     /// Open the application's full profile-routing editor.
     OpenProfiles,
     /// Packages or sign-ins changed: tabs should reload their backend.

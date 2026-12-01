@@ -3,3 +3,7 @@
 .agents/
 .codegraph/
 .atl/
+.DS_Store
+
+# Fake HOME left by a test run where `$(mktemp -d)` was not expanded
+/$(mktemp -d)/

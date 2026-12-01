@@ -22,6 +22,7 @@ mod builtins;
 mod events;
 pub(super) mod floating_agent;
 pub mod input_style;
+mod known_models;
 mod lifecycle;
 mod reads;
 mod rpc;

@@ -4248,13 +4248,15 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
 
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
-/// success; `get_messages` returns a conversation of one user message.
+/// success; `get_messages` returns a conversation of one user message and
+/// `get_available_models` one model.
 #[cfg(unix)]
 const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   printf '%s\n' "$line" >> "$1"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
+    *'"type":"get_available_models"'*) data='{"models":[{"provider":"anthropic","id":"claude","name":"Claude"}]}' ;;
     *) data='{}' ;;
   esac
   printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
@@ -4466,6 +4468,76 @@ fn a_backend_settles_once_it_answers_or_ends(cx: &mut TestAppContext) {
         view.backend.status = super::state::BackendStatus::Failed("not found".into());
     });
     assert!(settled(cx), "failed to start");
+}
+
+/// A tab whose backend is still booting shows the models the same backend
+/// answered last, not "Loading models…"; its own answer replaces them.
+#[cfg(unix)]
+#[gpui::test]
+fn a_booting_tab_shows_the_models_its_backend_answered_last(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let names = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.models
+                .available
+                .iter()
+                .map(|model| model.name.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let backend = Backend::start(&view, cx);
+    view.update(cx, |view, cx| {
+        view.runs_on = Some(gentle_core::backend::Backend::Local);
+        view.refresh_state(cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|command| command == "get_available_models")
+    });
+    assert_eq!(names(cx), ["Claude"]);
+    backend.stop(&view, cx);
+
+    // The next start on the same backend, before its answer.
+    view.update(cx, |view, cx| {
+        view.models = super::state::Models::default();
+        view.show_known_models(cx);
+    });
+    assert_eq!(names(cx), ["Claude"]);
+    assert!(
+        !view.read_with(cx, |view, _| view.models.loaded),
+        "still its own to load"
+    );
+
+    // Another backend answered nothing yet: nothing to show.
+    view.update(cx, |view, cx| {
+        view.models = super::state::Models::default();
+        view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+            distro: "Ubuntu".into(),
+        });
+        view.show_known_models(cx);
+    });
+    assert!(names(cx).is_empty());
+}
+
+/// A tab keeps the list it already has (a restart of the same tab) rather
+/// than taking another tab's.
+#[gpui::test]
+fn a_tab_keeps_its_own_models_over_the_known_ones(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let model = |name: &str| {
+        super::state::ModelInfo::parse(&json!({"provider": "p", "id": name, "name": name})).unwrap()
+    };
+    let local = gentle_core::backend::Backend::Local;
+    let (other, own) = (model("Other"), model("Own"));
+    view.update(cx, |view, cx| {
+        super::known_models::remember(&local, std::slice::from_ref(&other), cx);
+        view.runs_on = Some(local.clone());
+        view.models.available = vec![own.clone()];
+        view.show_known_models(cx);
+    });
+    assert_eq!(
+        view.read_with(cx, |view, _| view.models.available.clone()),
+        [own]
+    );
 }
 
 /// A restored tab shows the conversation its session file holds while its

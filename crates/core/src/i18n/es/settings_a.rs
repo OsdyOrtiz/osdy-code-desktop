@@ -94,6 +94,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Navigator style" => "Estilo del navegador",
         "Expanded" => "Expandido",
         "Icon rail" => "Barra de iconos",
+        "Hidden" => "Oculto",
         "Files" => "Archivos",
         "Tabs are always visible at the top or on the left. Files always opens on the right." => {
             "Las pestañas siempre están visibles arriba o a la izquierda. El panel de archivos siempre se abre a la derecha."

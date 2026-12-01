@@ -60,6 +60,7 @@ impl Workspace {
     ) {
         let index = self.push_space(name.filter(|n| !n.trim().is_empty()), root);
         self.switch_workspace(index, window, cx);
+        self.open_default_agent(window, cx);
     }
 
     /// Open a new tab in a specific workspace, using its root rather than

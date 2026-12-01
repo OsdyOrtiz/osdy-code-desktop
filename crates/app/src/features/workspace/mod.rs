@@ -56,6 +56,7 @@ mod commands;
 pub(crate) mod last_tab;
 mod layout;
 mod menu;
+pub(crate) mod new_agent;
 mod overlays;
 mod panes;
 mod persistence;
@@ -77,6 +78,27 @@ use crate::features::devices::{DevicePanel, DevicePanelEvent};
 use crate::features::music::{Music, MusicChanged};
 use layout::*;
 use stages::Stage;
+
+/// The compact/expand control shared by the left and right sidebar headers and rails.
+pub(super) fn sidebar_compact_button(
+    id: &'static str,
+    icon: IconName,
+    tip: &'static str,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .size(rems(34. / 16.))
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .cursor_pointer()
+        .text_color(ui::muted())
+        .hover(|d| d.bg(ui::surface_hover()))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(Icon::new(icon))
+}
 
 actions!(
     gentle,
@@ -458,6 +480,8 @@ pub struct Workspace {
     files_sidebar_motion: sidebar_motion::SidebarMotion,
     tab_layout: TabLayout,
     sidebar_compact: bool,
+    /// The right Files sidebar shows as its icon rail.
+    files_sidebar_compact: bool,
     /// Width of the vertical tabs sidebar (px at 100 % interface size).
     tabs_sidebar_width: f32,
     /// Width of the right Files sidebar (px at 100 % interface size).
@@ -629,6 +653,7 @@ impl Workspace {
             files_sidebar_motion: Default::default(),
             tab_layout: saved.tab_layout,
             sidebar_compact: saved.sidebar_compact,
+            files_sidebar_compact: saved.files_sidebar_compact,
             tabs_sidebar_width: gentle_core::workspaces::saved_sidebar_width(
                 saved.tabs_sidebar_width,
             ),
@@ -705,18 +730,22 @@ impl Workspace {
                 }
             }
         }
-        let target = match folder {
+        let (target, created) = match folder {
             Some(folder) => match this.spaces.iter().position(|s| s.root == folder) {
-                Some(index) => index,
-                None => this.push_space(None, folder),
+                Some(index) => (index, false),
+                None => (this.push_space(None, folder), true),
             },
-            None if this.spaces.is_empty() => this.push_space(None, crate::cli::default_cwd()),
-            None => this.current,
+            None if this.spaces.is_empty() => {
+                (this.push_space(None, crate::cli::default_cwd()), true)
+            }
+            None => (this.current, false),
         };
         this.current = target;
         if let Some(prompt) = prompt {
             let root = this.space().root.clone();
             this.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
+        } else if created && new_agent::enabled(cx) {
+            this.open_default_agent(window, cx);
         } else {
             let active = this.space().active;
             this.activate(active, window, cx);
@@ -794,12 +823,12 @@ impl Workspace {
             url,
             device,
         } = request;
-        if let Some(folder) = folder {
-            self.show_folder(folder, window, cx);
-        }
+        let created = folder.is_some_and(|folder| self.show_folder(folder, window, cx));
         if let Some(prompt) = prompt {
             let root = self.space().root.clone();
             self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
+        } else if created {
+            self.open_default_agent(window, cx);
         }
         if let Some(url) = url {
             self.open_agent_page(url, None, false, window, cx);

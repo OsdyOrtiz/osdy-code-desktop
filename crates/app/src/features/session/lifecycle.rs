@@ -472,6 +472,7 @@ impl SessionView {
                         this.manual_grant.replace(grant);
                         this.backend.startup.spawned(resolved, spawned_at);
                         this.runs_on = Some(runs_on);
+                        this.show_known_models(cx);
                         this.genui_mode = genui_mode;
                         this.sync_genui_mode(cx);
                         if let Some(path) = launched {
@@ -664,6 +665,26 @@ fn mode_action(report: Option<&Report>) -> ModeAction {
         None => ModeAction::Request,
         Some(Report::Unsupported) | Some(Report::UnsupportedMethod) => ModeAction::Legacy,
         Some(_) => ModeAction::Report,
+    }
+}
+
+impl SessionView {
+    /// While this tab's backend boots, the models the same backend answered
+    /// last (another tab's, earlier in this launch), so the picker isn't
+    /// stuck on "Loading models…"; `refresh_models` replaces them. A tab
+    /// that already has a list (a restart) keeps its own.
+    pub(super) fn show_known_models(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = &self.runs_on else {
+            return;
+        };
+        if !self.models.available.is_empty() {
+            return;
+        }
+        let known = super::known_models::known(backend, cx);
+        if !known.is_empty() {
+            self.models.available = known;
+            self.models.rev += 1;
+        }
     }
 }
 

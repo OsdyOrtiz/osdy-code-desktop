@@ -1099,6 +1099,7 @@ pub(super) mod tests {
                         tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         sidebar_compact: false,
+                        files_sidebar_compact: false,
                         badge_picker: None,
                         open_menu: None,
                         workspace_rename: None,
@@ -1461,6 +1462,29 @@ pub(super) mod tests {
                 assert!(!ws.panes.contains_key(&pane));
             },
         );
+    }
+
+    #[gpui::test]
+    fn a_new_workspace_opens_an_agent_unless_turned_off(cx: &mut TestAppContext) {
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            let root = std::env::temp_dir().join("gentle-new-workspace-agent");
+            ws.create_workspace(Some("B".into()), root.clone(), window, cx);
+            assert_eq!(ws.current, 1);
+            assert_eq!(ws.space().tabs.len(), 1);
+            let pane = ws.focused_pane().unwrap();
+            assert_eq!(ws.panes[&pane].item.kind, PaneKind::Agent);
+
+            cx.set_global(super::super::new_agent::Choice(false));
+            ws.create_workspace(Some("C".into()), root.clone(), window, cx);
+            assert_eq!(ws.current, 2);
+            assert!(ws.space().tabs.is_empty());
+
+            // Showing a folder that already has a workspace selects it as is.
+            cx.set_global(super::super::new_agent::Choice(true));
+            assert!(!ws.show_folder(std::env::temp_dir(), window, cx));
+            assert_eq!(ws.current, 0);
+            assert!(ws.space().tabs.is_empty());
+        });
     }
 
     #[gpui::test]
@@ -1918,8 +1942,8 @@ pub(super) mod tests {
         };
         assert_eq!(panels(cx), (true, true));
 
-        // The title bar toggles Files while the screen is open; the screen's
-        // cached flags must follow the workspace without affecting the tabs.
+        // A visibility change while Configuration is open updates its cached
+        // flags without affecting the tabs.
         workspace.update(cx, |ws, cx| ws.toggle_sidebar(cx));
         assert_eq!(panels(cx), (false, true));
         assert!(workspace.read_with(cx, |ws, _| ws.tabs_sidebar_visible()));
@@ -1929,6 +1953,12 @@ pub(super) mod tests {
         });
         assert_eq!(panels(cx), (false, false));
         assert!(workspace.read_with(cx, |ws, _| ws.tabs_sidebar_visible()));
+
+        // A Files style change chosen elsewhere is reflected here too.
+        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(true, true, cx));
+        assert!(view.read_with(cx, |view, _| view.files_sidebar_compact()));
+        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(true, false, cx));
+        assert!(!view.read_with(cx, |view, _| view.files_sidebar_compact()));
 
         for layout in [TabLayout::Horizontal, TabLayout::Vertical] {
             view.update(cx, |_, cx| cx.emit(SettingsEvent::TabLayoutChanged(layout)));
@@ -1948,7 +1978,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn settings_layout_preview_follows_panel_controls(cx: &mut TestAppContext) {
-        use crate::features::settings::{SettingsEvent, SettingsView};
+        use crate::features::settings::{FilesSidebarStyle, SettingsEvent, SettingsView};
         use gpui_kit::{Modifiers, point, px};
 
         let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
@@ -1965,8 +1995,15 @@ pub(super) mod tests {
                     SettingsEvent::TabLayoutChanged(TabLayout::Horizontal) => "horizontal",
                     SettingsEvent::SidebarCompactChanged(true) => "compact",
                     SettingsEvent::SidebarCompactChanged(false) => "expanded",
-                    SettingsEvent::FilesSidebarShown(true) => "show files",
-                    SettingsEvent::FilesSidebarShown(false) => "hide files",
+                    SettingsEvent::FilesSidebarStyleChanged(FilesSidebarStyle::Expanded) => {
+                        "expand files"
+                    }
+                    SettingsEvent::FilesSidebarStyleChanged(FilesSidebarStyle::IconRail) => {
+                        "files rail"
+                    }
+                    SettingsEvent::FilesSidebarStyleChanged(FilesSidebarStyle::Hidden) => {
+                        "hide files"
+                    }
                     _ => return,
                 };
                 seen.borrow_mut().push(event);
@@ -1986,6 +2023,7 @@ pub(super) mod tests {
                     "layout-preview-expanded",
                     "layout-preview-compact",
                     "layout-preview-files",
+                    "layout-preview-files-rail",
                 ]
                 .map(|selector| cx.debug_bounds(selector).is_some()),
             );
@@ -1993,20 +2031,24 @@ pub(super) mod tests {
         record(cx);
         let section = cx.debug_bounds("settings-panels-and-tabs").unwrap();
         let preview = cx.debug_bounds("settings-layout-preview");
-        for (options, second) in [
-            ("settings-tab-placement-options", true),
-            ("settings-navigator-style-options", true),
-            ("settings-files-options", false),
-            ("settings-tab-placement-options", false),
-            ("settings-files-options", true),
-            ("settings-tab-placement-options", true),
-            ("settings-navigator-style-options", false),
+        // Click the first (0), middle (1) or last (2) option of a control.
+        for (options, position) in [
+            ("settings-tab-placement-options", 2),
+            ("settings-navigator-style-options", 2),
+            ("settings-files-options", 1),
+            // Re-selecting the persisted style leaves the preview unchanged.
+            ("settings-files-options", 1),
+            ("settings-files-options", 0),
+            ("settings-tab-placement-options", 0),
+            ("settings-files-options", 2),
+            ("settings-tab-placement-options", 2),
+            ("settings-navigator-style-options", 0),
         ] {
             let bounds = cx.debug_bounds(options).expect(options);
-            let x = if second {
-                bounds.right() - px(12.)
-            } else {
-                bounds.left() + px(12.)
+            let x = match position {
+                0 => bounds.left() + px(12.),
+                1 => bounds.center().x,
+                _ => bounds.right() - px(12.),
             };
             cx.simulate_click(point(x, bounds.center().y), Modifiers::none());
             record(cx);
@@ -2016,13 +2058,14 @@ pub(super) mod tests {
             [
                 "vertical",
                 "compact",
-                "show files",
+                "files rail",
+                "expand files",
                 "horizontal",
                 "hide files",
                 "vertical",
                 "expanded"
             ],
-            "the original controls still emit their layout changes",
+            "the controls emit only actual layout changes",
         );
         assert_eq!(
             (
@@ -2038,14 +2081,16 @@ pub(super) mod tests {
             (
                 true,
                 vec![
-                    [true, false, false, false],
-                    [false, true, false, false],
-                    [false, false, true, false],
-                    [false, false, true, true],
-                    [true, false, false, true],
-                    [true, false, false, false],
-                    [false, false, true, false],
-                    [false, true, false, false],
+                    [true, false, false, false, false],
+                    [false, true, false, false, false],
+                    [false, false, true, false, false],
+                    [false, false, true, false, true],
+                    [false, false, true, false, true],
+                    [false, false, true, true, false],
+                    [true, false, false, true, false],
+                    [true, false, false, false, false],
+                    [false, false, true, false, false],
+                    [false, true, false, false, false],
                 ],
             ),
             "the miniature is inside Panels & tabs and follows every control on the next draw",
@@ -2157,6 +2202,132 @@ pub(super) mod tests {
         draw_workspace_row(cx, 1600.);
         assert_widths(cx, 480., 616., Some(480.));
         assert!(cx.debug_bounds("workspace-sidebar-search").is_some());
+    }
+
+    #[gpui::test]
+    fn files_style_switches_between_expanded_rail_and_hidden(cx: &mut TestAppContext) {
+        use crate::features::{files::FileTreeView, git};
+        use gpui_kit::Modifiers;
+
+        let repo = git::branched_repo("files-icon-rail").expect("Git fixture");
+        let mut space = space_with("A", &[]);
+        space.root = repo.0.clone();
+        let (_, workspace) = test_workspace(cx, vec![space], 0);
+        let mut visual = workspace_visual(cx, &workspace);
+        let cx = &mut visual;
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            FileTreeView::init_for_test(cx);
+            crate::features::history::init_for_dock_test(
+                repo.0.join(".git/test-settings.json"),
+                cx,
+            );
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.tabs_sidebar_width = 480.;
+                ws.files_sidebar_width = 480.;
+                ws.set_files_sidebar_style(true, false, cx);
+            });
+        });
+        let files_width = |cx: &mut gpui_kit::VisualTestContext| {
+            draw_workspace_row(cx, 1600.);
+            cx.debug_bounds("files-slide-surface")
+                .map(|b| f32::from(b.size.width))
+        };
+        let state = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, _| {
+                (
+                    ws.files_sidebar_visible(),
+                    ws.files_sidebar_compact(),
+                    ws.files_sidebar_width,
+                )
+            })
+        };
+        assert_eq!(files_width(cx), Some(480.));
+
+        // The rail is a fixed 48 px column; the saved expanded width is kept.
+        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(true, true, cx));
+        assert_eq!(files_width(cx), Some(48.));
+        assert_eq!(
+            cx.debug_bounds("sidebar-adjacent-body")
+                .map(|b| f32::from(b.size.width)),
+            Some(1048.)
+        );
+        assert_eq!(state(cx), (true, true, 480.));
+
+        let settings = workspace.update_in(cx, |ws, window, cx| {
+            let workspace = cx.entity();
+            cx.new(|cx| {
+                crate::features::settings::SettingsView::for_layout_test(workspace, ws, window, cx)
+            })
+        });
+        let click = |cx: &mut gpui_kit::VisualTestContext, selector| {
+            let button = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(button.center(), Modifiers::none());
+        };
+        let assert_style = |cx: &mut gpui_kit::VisualTestContext, width, shown, compact| {
+            assert_eq!(files_width(cx), width);
+            assert_eq!(state(cx), (shown, compact, 480.));
+            assert_eq!(
+                workspace.read_with(cx, |ws, cx| ws.snapshot(cx).files_sidebar_compact),
+                compact
+            );
+            assert_eq!(
+                settings.read_with(cx, |view, _| (
+                    view.files_sidebar(),
+                    view.files_sidebar_compact()
+                )),
+                (shown, compact)
+            );
+        };
+        let shortcut = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.update_in(cx, |ws, window, cx| ws.focus.focus(window, cx));
+            cx.update(|window, cx| window.dispatch_action(Box::new(super::ToggleSidebar), cx));
+        };
+
+        click(cx, "toggle-sidebar");
+        assert_style(cx, Some(480.), true, false);
+        click(cx, "toggle-sidebar");
+        assert_style(cx, Some(48.), true, true);
+
+        // Configuration can still hide the dock without losing the last style.
+        workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(false, false, cx));
+        assert_style(cx, None, false, true);
+        click(cx, "toggle-sidebar");
+        assert_style(cx, Some(48.), true, true);
+
+        shortcut(cx);
+        assert_style(cx, None, false, true);
+        shortcut(cx);
+        assert_style(cx, Some(48.), true, true);
+
+        click(cx, "file-tree-rail-history");
+        assert_style(cx, Some(480.), true, false);
+        workspace.read_with(cx, |ws, cx| {
+            let tree = ws
+                .sidebar
+                .clone()
+                .unwrap()
+                .downcast::<FileTreeView>()
+                .unwrap();
+            assert!(tree.read(cx).history_selected());
+        });
+
+        // The shortcut still hides and shows an expanded dock.
+        shortcut(cx);
+        assert_style(cx, None, false, false);
+        click(cx, "toggle-sidebar");
+        assert_style(cx, Some(480.), true, false);
+        shortcut(cx);
+        assert_style(cx, None, false, false);
+        shortcut(cx);
+        assert_style(cx, Some(480.), true, false);
+
+        click(cx, "file-tree-collapse-dock");
+        assert_style(cx, Some(48.), true, true);
+        click(cx, "file-tree-expand-dock");
+        assert_style(cx, Some(480.), true, false);
     }
 
     #[gpui::test]
