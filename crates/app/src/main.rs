@@ -11,6 +11,15 @@ use features::setup;
 use platform::instance;
 
 fn main() {
+    #[cfg(windows)]
+    {
+        use features::browser::{BROKER_FLAG, run_broker};
+
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == BROKER_FLAG) {
+            std::process::exit(run_broker(args));
+        }
+    }
     // What the diagnostics' startup steps count from.
     shared::diagnostics::mark_launch();
     // `gentle-device …`, `gentle-browser …` and `gentle-screen …` (the

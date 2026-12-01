@@ -595,26 +595,31 @@
 		return manualMeasurement(manual.element.deref());
 	}
 
+	const markFailure = (mark_skipped, message) =>
+		Object.assign(fail("unsupported", message), { mark_skipped });
+
 	function manualMeasurement(el) {
 		const v = window.visualViewport;
-		if (!v || v.scale !== 1 || v.offsetLeft !== 0 || v.offsetTop !== 0 ||
-			!visible(el) || el.ownerDocument !== document || el.getRootNode() !== document ||
-			!manualPainted(el) || getComputedStyle(el).contentVisibility === "hidden") {
-			throw fail("unsupported", "The target is not in the visible top-document viewport");
+		const notVisible = "The target is not in the visible top-document viewport";
+		if (!el?.isConnected) throw markFailure("changed", notVisible);
+		if (el.ownerDocument !== document || el.getRootNode() !== document) throw markFailure("frame", notVisible);
+		if (!v || v.scale !== 1 || v.offsetLeft !== 0 || v.offsetTop !== 0) throw markFailure("outside_viewport", notVisible);
+		if (!visible(el) || !manualPainted(el) || getComputedStyle(el).contentVisibility === "hidden") {
+			throw markFailure("hidden", notVisible);
 		}
 		const field = el.getBoundingClientRect();
 		const { left, top, right, bottom, width, height } = field;
 		const vw = innerWidth, vh = innerHeight;
 		if (left < 0 || top < 0 || right > v.width || bottom > v.height ||
 			el.getClientRects().length !== 1) {
-			throw fail("unsupported", "The target is clipped");
+			throw markFailure("outside_viewport", "The target is clipped");
 		}
 		const [[tlx, tly], [trx, try_], [blx, bly], [brx, bry]] = manualCornerInsets(el, width, height);
 		for (const [x, y] of [[left + tlx, top + tly], [right - trx, top + try_],
 			[left + blx, bottom - bly], [right - brx, bottom - bry],
 			[(left + right) / 2, (top + bottom) / 2]]) {
 			if (!el.contains(document.elementFromPoint(x, y))) {
-				throw fail("unsupported", "The target is covered or clipped");
+				throw markFailure("covered", "The target is covered or clipped");
 			}
 		}
 		// Hit-testing skips pointer-disabled layers even when they paint above
@@ -632,7 +637,7 @@
 					paddingIcon = layer;
 					continue;
 				}
-				throw fail("unsupported", "The target is covered or clipped");
+				throw markFailure("covered", "The target is covered or clipped");
 			}
 		}
 		return {
@@ -642,7 +647,12 @@
 		};
 	}
 
-	async function manualPrepare(id, target) {
+	async function scrollForCapture(element) {
+		element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+		await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+	}
+
+	async function manualPrepare(id, target, deferMeasurement) {
 		const element = find(target);
 		if (window !== window.top || !visible(element) || element.getRootNode() !== document ||
 			element.matches("iframe, frame, object, embed")) {
@@ -656,10 +666,9 @@
 		const r = element.getBoundingClientRect();
 		if (r.left < 0 || r.top < 0 || r.right > v.width || r.bottom > v.height ||
 			!element.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2))) {
-			element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-			await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+			await scrollForCapture(element);
 		}
-		return manualMeasure(id);
+		return deferMeasurement ? null : manualMeasure(id);
 	}
 
 	// Start observing before the PNG, then keep the same document revision
@@ -684,16 +693,38 @@
 		};
 	}
 
-	function capturePrepare(target) {
-		let mark;
-		if (target) {
-			try {
-				const el = find(target);
-				el.scrollIntoView({ block: "center", inline: "center" });
-				if (!el.matches("iframe, frame, object, embed")) mark = manualMeasurement(el);
-			} catch {} // An uncertain target is not a failed capture.
+	function captureMeasure(ref) {
+		if (!ref) return { context: captureContext() };
+		let mark, mark_skipped;
+		try {
+			mark = manualMeasurement(refs.get(ref)?.deref());
+		} catch (e) {
+			// No reason means the measurement was inconclusive, not that
+			// the target was proven to be missing or unsafe to mark.
+			mark_skipped = e?.mark_skipped;
 		}
-		return { context: captureContext(), mark };
+		return { context: captureContext(), mark, mark_skipped };
+	}
+
+	async function capturePrepare(target) {
+		if (!target) return { context: captureContext() };
+		let el;
+		try {
+			el = find(target);
+		} catch (e) {
+			return { context: captureContext(), mark_skipped: e?.kind === "not_found" ? "not_found" : "bad_target" };
+		}
+		if (!(el instanceof Element)) return { context: captureContext(), mark_skipped: "bad_target" };
+		if (window !== window.top || el.getRootNode() !== document || el.matches("iframe, frame, object, embed")) {
+			return { context: captureContext(), mark_skipped: "frame" };
+		}
+		const retained = refOf(el);
+		try {
+			await scrollForCapture(el);
+		} catch {
+			// Still measure the current viewport if scrolling isn't available.
+		}
+		return { ...captureMeasure(retained), retained };
 	}
 
 	function matchesCapture(expected) {
@@ -711,8 +742,10 @@
 
 	const fns = {
 		capturePrepare,
-		captureRecheck: captureContext,
+		captureMeasure,
+		captureRecheck: (ref) => ref ? captureMeasure(ref) : captureContext(),
 		manualPrepare,
+		manualMeasure,
 		manualRecheck: (id) => {
 			try {
 				return manualMeasure(id);

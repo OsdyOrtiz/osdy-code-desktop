@@ -14,6 +14,12 @@ These principles come from the current code. They are not aspirations.
 | **Petal as accent** | The brand pink (the theme's `accent`) is reserved for what is live and primary: the dot that pulses while the agent works, the paw and phase label above the composer, the focused panel, primary buttons and the welcome glow. It is not used as a background fill. |
 | **Dense but calm** | `text_xs` is the most used size and `muted` the most used color (more than `fg`). Semantic color goes on icons, chips and card borders, not on large blocks. Animations last 220–420 ms and overshoot by no more than ~3 %. |
 
+### Manual editor storyboard
+
+The manual storyboard uses `surface` panels for processes. Read-only capture summaries use `well` cards, `raised` for the selected card and mono for the step number. A fixed two-line slot lets longer instructions wrap without changing the card height. While dragging, a compact floating copy shows the thumbnail, number and instruction on the opaque island surface with its existing shadow. The source dims in place until there is a new insertion point; then its old slot collapses and nearby cards immediately reflow around a card-sized `raised` placeholder with an `accent` outline. Left and right card halves insert before and after; free space in the card area, including an empty process, appends. Leaving the storyboard or cancelling restores its original layout; releasing on the preview commits the shown position. The shared entrance animations do not reflow siblings, so this interaction adds no animation. **Add card** and capture actions are secondary buttons; the card’s **+** adds a capture below. **Download image** and **Duplicate card** use compact icons with tooltips on cards and labeled buttons on the step screen. Download is disabled without a capture. Save is primary. The embedded footer separates by surface, while the storyboard overlay uses a thin footer rule.
+
+Edit opens a separate window-wide overlay with `screen_header`, a Back action and Previous/Next controls, disabled at the ends. The scrollable body groups tool icons and hints, undo and redo, and step fields in separate surface boxes beside the original canvas and result preview. The active tool uses the selected outline button style with accent text. Destructive step deletion uses a danger outline (a trash icon on the card) before the shared confirmation and a danger button inside it. Steps without images show a **No capture** placeholder in both views.
+
 ## Color
 
 ### Where colors come from
@@ -382,6 +388,7 @@ backdrop.occlude().child(ui::pop_in(
 - Banner at scale 2.6, revealing the wordmark over `banner::WRITE` (2600 ms, as long as `INTRO` + `AFTER_INTRO`). Readiness changes the background glow, not the badge or wordmark colors. The heading (34 px `BOLD`) and footer enter with `appear_after` at `AFTER_INTRO` (1100 ms). If the screen is shown again, `intro_done` skips the reveal; the badge and cursor idle animations continue unless reduced motion is on.
 - The shipped Mapache Neon Tokyo backdrop holds the raccoon with the rose in its paw. Continue (or Skip for now) starts the entrance and resumes the scene if backdrop motion is enabled. Other themes, including imported copies, behave as usual.
 - Content centered with `max_w(px(680.))`; 88 px footer with `px_10`; ↵ runs the primary button.
+- **Also good to have** lists the browser for manuals as a compact extra. It names the browser the app would use or suggests installing Google Chrome, Microsoft Edge, Brave or Chromium. It has no install button and never holds up Continue.
 
 ### Drop target
 

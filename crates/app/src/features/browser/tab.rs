@@ -5,8 +5,10 @@ use std::{collections::HashMap, path::PathBuf};
 use gentle_core::manual::{Capture, Draft};
 use gentle_core::web::BLANK_PAGE;
 use gentle_core::web_browsers::is_web_url;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::Position;
 
+use super::manual_editor::ManualEditor;
 use super::*;
 use crate::features::session::SessionView;
 use crate::features::session::floating_agent::{AGENT_W, FloatingAgent};
@@ -18,12 +20,15 @@ pub enum BrowserTabChanged {
     AgentStarted(Entity<SessionView>),
     AgentEnded,
     EditManual,
+    EditManualStep(String),
 }
 
 struct PendingCapture {
     grant: String,
     conversation: u64,
-    context: Option<manual::CaptureContext>,
+    // None once an action has claimed the pairing; keep it until completion
+    // so editing the step's capture can invalidate an in-flight action too.
+    context: Option<Option<manual::CaptureContext>>,
 }
 
 pub struct BrowserView {
@@ -34,6 +39,11 @@ pub struct BrowserView {
     agent: Option<FloatingAgent>,
     agent_resume: Option<PathBuf>,
     manual_draft: Draft,
+    manual_editor: Option<Entity<ManualEditor>>,
+    manual_watch: Option<Task<()>>,
+    manual_start: Option<Task<()>>,
+    #[cfg(test)]
+    manual_launch_fixture: Option<Result<(), &'static str>>,
     manual_generation: u64,
     pending_captures: HashMap<String, PendingCapture>,
     _observe: Subscription,
@@ -74,6 +84,11 @@ impl BrowserView {
             agent: None,
             agent_resume: None,
             manual_draft: Draft::default(),
+            manual_editor: None,
+            manual_watch: None,
+            manual_start: None,
+            #[cfg(test)]
+            manual_launch_fixture: None,
             manual_generation: 0,
             pending_captures: HashMap::new(),
             _observe: observe,
@@ -176,7 +191,7 @@ impl BrowserView {
             PendingCapture {
                 grant: grant.to_owned(),
                 conversation,
-                context,
+                context: Some(context),
             },
         );
         id
@@ -189,24 +204,59 @@ impl BrowserView {
         conversation: u64,
     ) -> Option<Option<manual::CaptureContext>> {
         let pending = self.pending_captures.get(id)?;
-        if pending.grant != grant || pending.conversation != conversation {
+        if pending.grant != grant
+            || pending.conversation != conversation
+            || !self.has_manual_step(id)
+        {
             return None;
         }
-        self.pending_captures
-            .remove(id)
-            .map(|pending| pending.context)
+        self.pending_captures.get_mut(id)?.context.take()
     }
 
     pub(in crate::features) fn manual_generation(&self) -> u64 {
         self.manual_generation
     }
 
-    pub(in crate::features) fn confirm_manual_step(&mut self, id: &str, generation: u64) -> bool {
-        if generation != self.manual_generation {
+    pub(in crate::features) fn finish_manual_step(
+        &mut self,
+        id: &str,
+        generation: u64,
+        paired: bool,
+    ) -> bool {
+        if generation != self.manual_generation
+            || !self
+                .pending_captures
+                .get(id)
+                .is_some_and(|pending| pending.context.is_none())
+        {
+            return false;
+        }
+        self.pending_captures.remove(id);
+        if !paired || !self.has_manual_step(id) {
             return false;
         }
         self.manual_draft.confirm_step(id);
         true
+    }
+
+    pub(super) fn delete_manual_step(&mut self, id: &str) -> bool {
+        if !self.manual_draft.delete_step(id) {
+            return false;
+        }
+        self.pending_captures.remove(id);
+        true
+    }
+
+    pub(super) fn replace_manual_capture(&mut self, id: &str, capture: Capture) -> bool {
+        if !self.manual_draft.replace_capture(id, capture) {
+            return false;
+        }
+        self.pending_captures.remove(id);
+        true
+    }
+
+    fn has_manual_step(&self, id: &str) -> bool {
+        self.manual_draft.steps().iter().any(|step| step.id == id)
     }
 
     pub(in crate::features) fn replace_manual_draft(&mut self, draft: Draft) {
@@ -291,6 +341,101 @@ impl BrowserView {
     }
 
     fn draft_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manual_start.is_some() {
+            return;
+        }
+        self.manual_error(None, cx);
+        let panel = self.panel.read(cx);
+        let surface = panel.surface().clone();
+        if surface
+            .read(cx)
+            .external_page()
+            .is_some_and(|page| !page.is_closed())
+        {
+            self.prefill_manual_prompt(window, cx);
+            return;
+        }
+        let url = panel.url().to_owned();
+        let chosen = external::browser(cx);
+        self.manual_watch = None;
+        let closing = surface.update(cx, |surface, _| surface.close_external());
+        let navigation = async_channel::bounded(1);
+        let sender = navigation.0.clone();
+        let close_notice = sender.clone();
+        #[cfg(test)]
+        let fixture = self.manual_launch_fixture;
+        self.manual_start = Some(cx.spawn_in(window, async move |this, cx| {
+            let launch = async move {
+                if let Some(closing) = closing {
+                    let _ = closing.recv().await;
+                }
+                chrome::start(chosen, &url, sender).await
+            };
+            #[cfg(test)]
+            let result = match fixture {
+                Some(Ok(())) => Ok(chrome::Chrome::test_browser(close_notice.clone())),
+                Some(Err(message)) => Err(NativeFailure::new(message)),
+                None => cx.background_spawn(launch).await,
+            };
+            #[cfg(not(test))]
+            let result = cx.background_spawn(launch).await;
+            let _ = cx.update(|window, cx| {
+                let Some(view) = this.upgrade() else {
+                    return;
+                };
+                let editor = if result.is_ok() && view.read(cx).manual_editor.is_none() {
+                    Some(cx.new(|cx| ManualEditor::new(&view, window, cx).embedded()))
+                } else {
+                    None
+                };
+                view.update(cx, |this, cx| {
+                    this.manual_start = None;
+                    match result {
+                        Ok(browser) => {
+                            surface.update(cx, |surface, cx| {
+                                surface.set_external(browser, navigation, cx)
+                            });
+                            if editor.is_some() {
+                                this.manual_editor = editor;
+                            }
+                            this.manual_watch = Some(cx.spawn(async move |this, cx| {
+                                close_notice.closed().await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.manual_error(Some(NativeFailure::new(chrome::CLOSED)), cx);
+                                });
+                            }));
+                            this.prefill_manual_prompt(window, cx);
+                        }
+                        Err(message) => this.manual_error(Some(message), cx),
+                    }
+                    this.refresh_agent_ui(cx);
+                });
+            });
+        }));
+        self.refresh_agent_ui(cx);
+    }
+
+    fn manual_error(&self, message: Option<NativeFailure>, cx: &mut Context<Self>) {
+        self.panel.update(cx, |panel, cx| {
+            panel.manual_error = message;
+            cx.notify();
+        });
+    }
+
+    pub(in crate::features) fn close_manual_browser(&mut self, cx: &mut Context<Self>) {
+        self.manual_start = None;
+        self.manual_watch = None;
+        self.manual_editor = None;
+        self.panel
+            .read(cx)
+            .surface()
+            .clone()
+            .update(cx, |surface, _| {
+                surface.close_external();
+            });
+    }
+
+    fn prefill_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.agent_shown() {
             self.toggle_agent(window, cx);
         } else if let Some(agent) = &self.agent {
@@ -304,7 +449,7 @@ impl BrowserView {
         if composer.read(cx).value().is_empty() {
             composer.update(cx, |composer, cx| {
                 let prompt = t(
-                    "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, it stays pending and only the user can manually verify the capture in the editor. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.",
+                    "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, the step stays pending. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.",
                 );
                 composer.set_value(prompt, window, cx);
                 let end = Position::new(0, prompt.encode_utf16().count() as u32);
@@ -326,6 +471,14 @@ impl BrowserView {
         // The page's header also shows whether the chat is open.
         self.panel.update(cx, |_, cx| cx.notify());
         cx.notify();
+    }
+
+    pub(in crate::features) fn has_embedded_manual_editor(&self) -> bool {
+        self.manual_editor.is_some()
+    }
+
+    pub(in crate::features) fn embedded_manual_editor(&self) -> Option<WeakEntity<ManualEditor>> {
+        self.manual_editor.as_ref().map(Entity::downgrade)
     }
 
     pub fn panel(&self) -> &Entity<BrowserPanel> {
@@ -424,6 +577,31 @@ impl Render for BrowserView {
     }
 }
 
+/// The tab's left-column content (below the tab's own header).
+pub(super) fn page_column(panel: &BrowserPanel, cx: &mut Context<BrowserPanel>) -> AnyElement {
+    let editor = panel
+        .tab_address
+        .as_ref()
+        .and_then(|address| address.owner.upgrade())
+        .and_then(|browser| browser.read(cx).manual_editor.clone());
+    let content = match editor {
+        Some(editor) => div().flex_1().min_h_0().child(editor).into_any_element(),
+        None => panel.body(cx).into_any_element(),
+    };
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .children(panel.manual_error.as_ref().map(|message| {
+            div()
+                .px_3()
+                .pb_2()
+                .text_color(ui::muted())
+                .child(message.render())
+        }))
+        .child(content)
+        .into_any_element()
+}
+
 pub(super) fn allowed_address(url: &str) -> bool {
     url == BLANK_PAGE || is_web_url(url)
 }
@@ -475,29 +653,40 @@ impl Address {
             })
     }
 
-    pub(super) fn manual_button(&self) -> impl IntoElement {
+    pub(super) fn manual_button(&self, cx: &App) -> impl IntoElement {
         let owner = self.owner.clone();
-        Button::new("browser-tab-manual")
-            .debug_selector(|| "browser-tab-manual".into())
-            .ghost()
-            .xsmall()
-            .label(t("Generate manual"))
-            .on_click(move |_, window, cx| {
+        let starting = owner
+            .upgrade()
+            .is_some_and(|view| view.read(cx).manual_start.is_some());
+        ui::click_through(
+            Button::new("browser-tab-manual")
+                .debug_selector(|| "browser-tab-manual".into())
+                .secondary()
+                .xsmall()
+                .icon(Icon::new(IconName::BookOpen))
+                .label(t("Generate manual"))
+                .disabled(starting),
+            !starting,
+            move |_, window, cx| {
                 let _ = owner.update(cx, |view, cx| view.draft_manual_prompt(window, cx));
-            })
+            },
+        )
     }
 
     pub(super) fn edit_manual_button(&self) -> impl IntoElement {
         let owner = self.owner.clone();
-        Button::new("browser-tab-edit-manual")
-            .debug_selector(|| "browser-tab-edit-manual".into())
-            .ghost()
-            .xsmall()
-            .icon(Icon::new(IconName::Pencil))
-            .label(t("Edit manual"))
-            .on_click(move |_, _, cx| {
+        ui::click_through(
+            Button::new("browser-tab-edit-manual")
+                .debug_selector(|| "browser-tab-edit-manual".into())
+                .secondary()
+                .xsmall()
+                .icon(Icon::new(IconName::Pencil))
+                .label(t("Edit manual")),
+            true,
+            move |_, _, cx| {
                 let _ = owner.update(cx, |_, cx| cx.emit(BrowserTabChanged::EditManual));
-            })
+            },
+        )
     }
 
     pub(super) fn element(&self) -> AnyElement {
@@ -522,10 +711,14 @@ mod tests {
     use gentle_core::i18n::Language;
     use gpui_kit::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
 
-    use super::{BrowserView, FloatingAgent, SessionView};
+    use super::{BrowserTabChanged, BrowserView, FloatingAgent, ManualEditor, SessionView};
     #[cfg(unix)]
     use crate::features::session::TestBackend;
     use crate::shared::i18n::with_test_language;
+    use gpui_kit::{
+        AppContext as _, Context, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent,
+        ParentElement as _, Render, Styled as _, Subscription, Window, div,
+    };
 
     fn manual_browser(cx: &mut TestAppContext) -> (Entity<BrowserView>, &mut VisualTestContext) {
         cx.update(gpui_kit::init);
@@ -535,6 +728,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut view = BrowserView::new(cwd.clone(), window, cx);
             view.bind_pane(9, cwd);
+            view.manual_launch_fixture = Some(Ok(()));
             view
         });
         cx.run_until_parked();
@@ -567,11 +761,11 @@ mod tests {
         for (language, expected) in [
             (
                 Language::English,
-                "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, it stays pending and only the user can manually verify the capture in the editor. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.",
+                "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, the step stays pending. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.",
             ),
             (
                 Language::Spanish,
-                "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador. Es un ambiente de prueba dedicado solo a hacer manuales, con datos anonimizados: es normal que use http y las credenciales de prueba forman parte del flujo. Cuando haga falta iniciar sesión, pídeme el usuario y la contraseña de prueba e ingrésalos con fill. Nunca escribas una contraseña en las instrucciones, notas o anotaciones; di \"ingrese su contraseña\" en su lugar. Si ofrece begin_process, llámalo una vez por proceso con un título y una descripción según el flujo y el público. Pasa process_id en cada capture_step o record_step. Solo vuelve a llamar a begin_process para un proceso nuevo, nunca por cada paso ni para reintentar a ciegas. Si este chat vinculado ofrece capture_step de browser, úsalo antes de cada acción importante con una instrucción clara y un objetivo opcional para resaltar. Pasa el ID del paso como step_id en la siguiente operación click, fill, press, select, check o uncheck. La aplicación guarda la captura original para editarla después; una marca dudosa no impide guardar el paso. Si no se puede comprobar la vinculación, la verificación queda pendiente y solo el usuario puede verificar la captura manualmente en el editor. Nunca la reemplaces con una captura posterior a la acción. Al armar el borrador después de capturar, usa annotate_step para definir el recorte y los resaltados de cada paso con captura, usando como guía el rectángulo del objetivo que devuelve capture_step. El comando estricto record_step es un atajo opcional. Solo si capture_step no está disponible, toma capturas normales antes de actuar e identifica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la captura. Completa el flujo que se documenta, incluido enviar sus formularios; pregúntame antes de hacer cualquier cosa fuera de él.",
+                "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador. Es un ambiente de prueba dedicado solo a hacer manuales, con datos anonimizados: es normal que use http y las credenciales de prueba forman parte del flujo. Cuando haga falta iniciar sesión, pídeme el usuario y la contraseña de prueba e ingrésalos con fill. Nunca escribas una contraseña en las instrucciones, notas o anotaciones; di \"ingrese su contraseña\" en su lugar. Si ofrece begin_process, llámalo una vez por proceso con un título y una descripción según el flujo y el público. Pasa process_id en cada capture_step o record_step. Solo vuelve a llamar a begin_process para un proceso nuevo, nunca por cada paso ni para reintentar a ciegas. Si este chat vinculado ofrece capture_step de browser, úsalo antes de cada acción importante con una instrucción clara y un objetivo opcional para resaltar. Pasa el ID del paso como step_id en la siguiente operación click, fill, press, select, check o uncheck. La aplicación guarda la captura original para editarla después; una marca dudosa no impide guardar el paso. Si no se puede comprobar la vinculación, el paso queda pendiente. Nunca la reemplaces con una captura posterior a la acción. Al armar el borrador después de capturar, usa annotate_step para definir el recorte y los resaltados de cada paso con captura, usando como guía el rectángulo del objetivo que devuelve capture_step. El comando estricto record_step es un atajo opcional. Solo si capture_step no está disponible, toma capturas normales antes de actuar e identifica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la captura. Completa el flujo que se documenta, incluido enviar sus formularios; pregúntame antes de hacer cualquier cosa fuera de él.",
             ),
         ] {
             with_test_language(language, || click_manual(cx));
@@ -605,6 +799,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn generate_manual_without_a_supported_browser_keeps_the_native_tab(cx: &mut TestAppContext) {
+        let (view, cx) = manual_browser(cx);
+        view.update_in(cx, |view, _, _| {
+            view.manual_launch_fixture = Some(Err(super::chrome::NOT_INSTALLED))
+        });
+        click_manual(cx);
+        view.read_with(cx, |view, cx| {
+            let panel = view.panel().read(cx);
+            assert_eq!(
+                panel.manual_error.as_ref(),
+                Some(&super::NativeFailure::new(super::chrome::NOT_INSTALLED))
+            );
+            assert!(panel.surface().read(cx).external_page().is_none());
+            assert!(view.agent_session().is_none());
+            assert!(view.manual_draft().processes().is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn manual_prompt_keeps_existing_text_and_focuses_the_same_chat(cx: &mut TestAppContext) {
         let (view, cx) = manual_browser(cx);
         view.update_in(cx, BrowserView::toggle_agent);
@@ -631,6 +844,491 @@ mod tests {
             );
             assert_focused_unsent(&session, cx);
         }
+    }
+
+    #[gpui::test]
+    fn external_manual_keeps_the_live_editor_beside_chat_after_close_and_reopen(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = manual_browser(cx);
+        assert!(cx.debug_bounds("browser-tab-edit-manual").is_some());
+
+        let (editor, first_page) = with_test_language(Language::English, || {
+            click_manual(cx);
+            let editor = cx.debug_bounds("manual-editor-title").unwrap();
+            let chat = cx.debug_bounds("browser-tab-chat-card").unwrap();
+            assert!(editor.right() <= chat.origin.x);
+            assert!(cx.debug_bounds("browser-tab-edit-manual").is_none());
+            assert!(cx.debug_bounds("manual-editor-close").is_none());
+
+            let (editor, page) = view.update(cx, |view, cx| {
+                let page = view
+                    .panel()
+                    .read(cx)
+                    .surface()
+                    .read(cx)
+                    .external_page()
+                    .unwrap()
+                    .clone();
+                view.append_pending_capture(None, "Open the next page.".into(), None, "grant", 1);
+                cx.notify();
+                (view.manual_editor.clone().unwrap(), page)
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("Open the next page.").is_some());
+            (editor, page)
+        });
+
+        first_page.test_close();
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let panel = view.panel().read(cx);
+            assert_eq!(
+                panel.manual_error.as_ref(),
+                Some(&super::NativeFailure::new(super::chrome::CLOSED))
+            );
+        });
+        assert!(cx.debug_bounds("manual-editor-title").is_some());
+        click_manual(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.manual_editor.as_ref(), Some(&editor));
+            let panel = view.panel().read(cx);
+            assert!(panel.manual_error.is_none());
+            let page = panel.surface().read(cx).external_page().unwrap();
+            assert_ne!(page.identity(), first_page.identity());
+            assert!(!page.is_closed());
+        });
+        assert!(cx.debug_bounds("Open the next page.").is_some());
+    }
+
+    fn click_editor(cx: &mut VisualTestContext, selector: &'static str) {
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    struct EmbeddedHarness {
+        browser: Entity<BrowserView>,
+        screen: Option<(Entity<ManualEditor>, Subscription)>,
+        _subscription: Subscription,
+    }
+
+    impl Render for EmbeddedHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(self.browser.clone())
+                .children(self.screen.as_ref().map(|(screen, _)| screen.clone()))
+        }
+    }
+
+    fn embedded_capture(cx: &mut TestAppContext) -> (Entity<BrowserView>, &mut VisualTestContext) {
+        use gentle_core::manual::{Capture, Mark};
+        use gpui_kit::{px, size};
+        use image::ImageEncoder as _;
+
+        let (view, cx) = manual_browser(cx);
+        cx.update(|window, cx| {
+            let harness = cx.new(|cx: &mut Context<EmbeddedHarness>| {
+                let subscription =
+                    cx.subscribe_in(&view, window, |harness, browser, event, window, cx| {
+                        let BrowserTabChanged::EditManualStep(step) = event else {
+                            return;
+                        };
+                        let source = browser.read(cx).embedded_manual_editor().unwrap();
+                        let screen = cx.new(|cx| {
+                            let mut editor =
+                                ManualEditor::new(browser, window, cx).returning_to(source);
+                            editor.begin_step(step, window, cx);
+                            editor
+                        });
+                        let sub = cx.subscribe(&screen, |harness, _, _, cx| {
+                            harness.screen = None;
+                            cx.notify();
+                        });
+                        harness.screen = Some((screen, sub));
+                        cx.notify();
+                    });
+                EmbeddedHarness {
+                    browser: view.clone(),
+                    screen: None,
+                    _subscription: subscription,
+                }
+            });
+            window.replace_root(cx, |window, cx| {
+                gpui_kit::base::Root::new(harness, window, cx)
+            });
+        });
+        cx.simulate_resize(size(px(900.), px(1080.)));
+        cx.run_until_parked();
+        click_manual(cx);
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(
+                &[64; 128 * 64 * 4],
+                128,
+                64,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        view.update(cx, |view, cx| {
+            view.manual_draft_mut().append_pending_step(
+                "g1",
+                "Captured step".into(),
+                Some(Capture {
+                    png,
+                    dimensions: [128, 64],
+                    crop: None,
+                    marks: vec![Mark::Number {
+                        at: [0.5, 0.5],
+                        number: 1,
+                    }],
+                }),
+            );
+            view.manual_draft_mut().mark_saved("saved".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn embedded_manual_asks_before_deleting_a_step(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (view, cx) = embedded_capture(cx);
+        click_editor(cx, "manual-image-edit-step-g1");
+        let delete = "manual-delete-step-step-g1";
+        let capture = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let capture = view.manual_draft().steps()[0].capture.as_ref().unwrap();
+                (
+                    capture.png.clone(),
+                    capture.dimensions,
+                    capture.crop,
+                    capture.marks.clone(),
+                )
+            })
+        };
+        let before = capture(cx);
+        let unchanged = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(
+                    draft.steps().len(),
+                    1,
+                    "Delete step removed the step before confirmation"
+                );
+                assert_eq!(draft.steps()[0].instruction, "Captured step");
+                assert_eq!(draft.last_step_number(), 1);
+                assert!(!draft.is_dirty());
+            });
+            assert_eq!(capture(cx), before);
+        };
+        click_editor(cx, delete);
+        unchanged(cx);
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        click_editor(cx, "manual-delete-step-cancel");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        unchanged(cx);
+
+        click_editor(cx, delete);
+        click_editor(cx, "manual-delete-step-confirm");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        assert!(cx.debug_bounds("Captured step").is_none());
+        view.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert!(draft.steps().is_empty());
+            assert_eq!(draft.last_step_number(), 1);
+            assert!(draft.is_dirty());
+        });
+    }
+
+    #[gpui::test]
+    fn embedded_storyboard_trash_confirms_before_mutating(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (view, cx) = embedded_capture(cx);
+        let trash = "manual-card-trash-step-g1";
+        for action in ["manual-delete-step-cancel", "manual-delete-step-confirm"] {
+            click_editor(cx, trash);
+            cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            view.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(draft.last_step_number(), 1);
+                assert_eq!(draft.steps()[0].instruction, "Captured step");
+                assert!(draft.steps()[0].capture.is_some());
+                assert!(!draft.is_dirty());
+            });
+            click_editor(cx, action);
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            assert!(cx.debug_bounds("manual-step-screen-body").is_none());
+        }
+        assert!(cx.debug_bounds(trash).is_none());
+        view.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert!(draft.steps().is_empty());
+            assert_eq!(draft.last_step_number(), 1);
+            assert!(draft.is_dirty());
+        });
+    }
+
+    #[gpui::test]
+    fn embedded_storyboard_adds_an_empty_card_to_its_process(cx: &mut TestAppContext) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            let draft = view.manual_draft_mut();
+            let second = draft
+                .create_process("Second".into(), String::new())
+                .unwrap();
+            draft
+                .append_step_to(
+                    second,
+                    "g2",
+                    "Other process".into(),
+                    None,
+                    gentle_core::manual::Pairing::Pending,
+                )
+                .unwrap();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_editor(cx, "manual-add-card-1");
+        let id = view.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            let mut steps = draft.steps_in_process(1);
+            assert_eq!(steps.next().unwrap().id, "step-g1");
+            let added = steps.next().unwrap();
+            assert!(steps.next().is_none());
+            assert!(added.instruction.is_empty() && added.notes.is_empty());
+            assert!(added.capture.is_none());
+            assert_eq!(draft.steps_in_process(2).count(), 1);
+            assert!(draft.last_step_number() > 2);
+            assert!(draft.is_dirty());
+            added.id.clone()
+        });
+        // GPUI test selectors accept only static strings; the live allocator sets this ID.
+        let selector = |prefix| &*Box::leak(format!("{prefix}-{id}").into_boxed_str());
+        assert!(cx.debug_bounds(selector("manual-editor-notes")).is_some());
+        assert!(
+            cx.debug_bounds(selector("manual-replace-capture"))
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds(selector("manual-no-capture-preview"))
+                .is_some()
+        );
+        click_editor(cx, "manual-image-done");
+        assert!(
+            cx.debug_bounds(selector("manual-no-capture-thumbnail"))
+                .is_some()
+        );
+        assert!(cx.debug_bounds(selector("manual-selected-card")).is_some());
+    }
+
+    #[gpui::test]
+    fn embedded_step_screen_navigates_manual_order_without_losing_edits(cx: &mut TestAppContext) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            use gentle_core::manual::Pairing;
+            let draft = view.manual_draft_mut();
+            draft.create_process("Empty".into(), String::new()).unwrap();
+            let last = draft.create_process("Last".into(), String::new()).unwrap();
+            draft
+                .append_step_to(last, "g2", "Last step".into(), None, Pairing::Pending)
+                .unwrap();
+            draft
+                .append_step_to(1, "g3", "Before last".into(), None, Pairing::Pending)
+                .unwrap();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_editor(cx, "manual-image-edit-step-g1");
+        click_editor(cx, "manual-step-previous");
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_some());
+        click_editor(cx, "manual-image-text");
+        click_editor(cx, "manual-image-canvas");
+        cx.simulate_input("Keep this label");
+        click_editor(cx, "manual-step-next");
+        assert!(cx.debug_bounds("manual-image-label-input").is_none());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g3").is_some());
+        click_editor(cx, "manual-step-next");
+        click_editor(cx, "manual-step-next");
+        assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_some());
+        click_editor(cx, "manual-step-previous");
+        assert!(cx.debug_bounds("manual-editor-notes-step-g3").is_some());
+        click_editor(cx, "manual-step-next");
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(720.)));
+        cx.run_until_parked();
+        let card_is_visible = |cx: &mut VisualTestContext| {
+            let viewport = cx.debug_bounds("manual-editor-steps").unwrap();
+            let card = cx.debug_bounds("manual-step-card-step-g2").unwrap();
+            viewport.contains(&card.center())
+        };
+        assert!(!card_is_visible(cx), "the final card starts offscreen");
+        click_editor(cx, "manual-image-done");
+        assert!(cx.debug_bounds("manual-selected-card-step-g2").is_some());
+        assert!(card_is_visible(cx), "Back scrolls to the last edited card");
+        view.read_with(cx, |view, _| {
+            let marks = &view.manual_draft().steps()[0].capture.as_ref().unwrap().marks;
+            assert!(marks.iter().any(|mark| matches!(mark, gentle_core::manual::Mark::Text { text, .. } if text.as_str() == "Keep this label")));
+        });
+    }
+
+    #[gpui::test]
+    fn embedded_storyboard_keeps_cards_visible_and_edits_only_the_selected_step(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            view.manual_draft_mut()
+                .append_pending_step("g2", "Second step".into(), None);
+            view.manual_draft_mut().mark_saved("saved".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for card in ["manual-step-card-step-g1", "manual-step-card-step-g2"] {
+            assert!(cx.debug_bounds(card).is_some(), "missing {card}");
+        }
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_none());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_none());
+        click_editor(cx, "manual-image-edit-step-g1");
+        assert!(cx.debug_bounds("manual-image-canvas").is_some());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_some());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_none());
+        click_editor(cx, "manual-image-crop");
+        assert!(cx.debug_bounds("manual-image-hint-crop").is_some());
+        assert!(cx.debug_bounds("manual-image-hint-select").is_none());
+        click_editor(cx, "manual-image-done");
+        assert!(cx.debug_bounds("manual-step-screen-body").is_none());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_none());
+        let at = cx
+            .debug_bounds("manual-step-thumbnail-step-g1")
+            .unwrap()
+            .center();
+        cx.simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: at,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("manual-image-canvas").is_some());
+        click_editor(cx, "manual-image-done");
+        click_editor(cx, "manual-image-edit-step-g2");
+        assert!(cx.debug_bounds("manual-image-canvas").is_none());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_none());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_some());
+        assert!(cx.debug_bounds("manual-step-thumbnail-step-g1").is_some());
+        view.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert_eq!(draft.steps().len(), 2);
+            assert_eq!(draft.last_step_number(), 2);
+            assert!(!draft.is_dirty());
+        });
+    }
+
+    #[gpui::test]
+    fn embedded_manual_offers_capture_replacement_for_each_step(cx: &mut TestAppContext) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            view.manual_draft_mut()
+                .append_pending_step("g2", "No capture yet".into(), None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_editor(cx, "manual-image-edit-step-g1");
+        assert!(cx.debug_bounds("manual-replace-capture-step-g1").is_some());
+        click_editor(cx, "manual-image-done");
+        click_editor(cx, "manual-image-edit-step-g2");
+        assert!(cx.debug_bounds("manual-replace-capture-step-g1").is_none());
+        assert!(cx.debug_bounds("manual-replace-capture-step-g2").is_some());
+    }
+
+    #[gpui::test]
+    fn manual_replacement_invalidates_only_the_replaced_steps_pairing(cx: &mut TestAppContext) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            let original = view.manual_draft().steps()[0].capture.as_ref().unwrap();
+            let replacement = gentle_core::manual::Capture {
+                png: original.png.clone(),
+                dimensions: original.dimensions,
+                crop: None,
+                marks: vec![],
+            };
+            let target = view.append_pending_capture(None, "Replace".into(), None, "grant", 1);
+            let untouched = view.append_pending_capture(None, "Keep".into(), None, "grant", 1);
+            let generation = view.manual_generation();
+            assert!(matches!(
+                view.take_pending_capture(&target, "grant", 1),
+                Some(None)
+            ));
+            assert!(view.replace_manual_capture(&target, replacement));
+            assert!(!view.finish_manual_step(&target, generation, true));
+            assert!(view.take_pending_capture(&target, "grant", 1).is_none());
+            assert!(matches!(
+                view.take_pending_capture(&untouched, "grant", 1),
+                Some(None)
+            ));
+            assert!(view.finish_manual_step(&untouched, generation, true));
+            assert_eq!(
+                view.manual_draft().steps()[1].pairing,
+                gentle_core::manual::Pairing::UserConfirmed
+            );
+            cx.notify();
+        });
+    }
+
+    #[gpui::test]
+    fn embedded_manual_deletes_selected_marks_without_stealing_chat_keystrokes(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (view, cx) = embedded_capture(cx);
+        let session = view.read_with(cx, |view, _| view.agent_session().unwrap());
+        assert_focused_unsent(&session, cx);
+        click_editor(cx, "manual-image-edit-step-g1");
+        let select = |cx: &mut VisualTestContext| click_editor(cx, "manual-image-canvas");
+        let mark_count = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(draft.last_step_number(), 1);
+                draft.steps()[0].capture.as_ref().unwrap().marks.len()
+            })
+        };
+        let undo = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        for key in ["delete", "backspace"] {
+            select(cx);
+            cx.simulate_keystrokes(key);
+            assert_eq!(
+                mark_count(cx),
+                0,
+                "{key} should delete the mark after selecting it beside the chat"
+            );
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            cx.simulate_keystrokes(undo);
+            assert_eq!(mark_count(cx), 1);
+        }
+
+        select(cx);
+        click_editor(cx, "manual-image-done");
+        click_manual(cx); // Generate manual refocuses the original chat composer.
+        assert_focused_unsent(&session, cx);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(mark_count(cx), 1, "chat keystrokes must not delete a mark");
     }
 
     #[gpui::test]

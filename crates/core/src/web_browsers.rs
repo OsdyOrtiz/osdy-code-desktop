@@ -143,6 +143,17 @@ impl WebBrowser {
     pub fn lookups(&self, os: Os) -> Vec<Lookup> {
         app_lookups(os, self.mac, self.windows, self.linux)
     }
+
+    /// Flatpak launchers cannot pass the app's private pipes into the browser.
+    pub fn pipe_lookups(&self, os: Os) -> Vec<Lookup> {
+        let linux: Vec<_> = self
+            .linux
+            .iter()
+            .copied()
+            .filter(|spot| !matches!(spot, Spot::Flatpak(_)))
+            .collect();
+        app_lookups(os, self.mac, self.windows, &linux)
+    }
 }
 
 /// A Chromium-family browser installed per machine (`Program Files`) or per

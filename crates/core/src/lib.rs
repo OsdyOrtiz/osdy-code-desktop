@@ -35,6 +35,7 @@ pub mod ides;
 pub mod input_style;
 pub mod interface_size;
 pub mod manual;
+pub mod manual_browser;
 pub mod markdown;
 pub mod mcp_status;
 pub mod music;

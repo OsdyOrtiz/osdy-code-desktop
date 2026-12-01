@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use gentle_core::background::{Background, Light};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
@@ -839,6 +840,20 @@ pub fn screen(width: Option<f32>) -> (Div, Div) {
         .shadow_2xl()
         .overflow_hidden();
     (backdrop, panel)
+}
+
+/// Use the button's click path even when the press activates the window.
+/// Wait for release so that the same click cannot interact with UI it opens.
+/// Pass false for disabled or busy actions.
+pub fn click_through(
+    button: Button,
+    enabled: bool,
+    action: impl Fn(&(), &mut Window, &mut App) + 'static,
+) -> Button {
+    if !enabled {
+        return button;
+    }
+    button.on_click(move |_, window, cx| action(&(), window, cx))
 }
 
 /// Header row for [`screen`] panels.

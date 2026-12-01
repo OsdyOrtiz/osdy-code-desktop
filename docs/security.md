@@ -15,6 +15,16 @@ No tool detects malicious code reliably. The checks narrow down what a person mu
 | Releases | Pushing a `v*` tag publishes binaries that installed apps update to | Tag ruleset: only maintainers create `v*` tags |
 | Reviewers' eyes | Hidden Unicode that makes code read differently than it compiles | Review of the diff |
 
+## External manual browser
+
+The app controls the browser over a pair of Chrome DevTools Protocol (CDP) pipes, not a network port. Chrome inherits only its two pipe ends (plus standard input, output and error directed to `/dev/null` on macOS and Linux).
+
+A brief inheritance window is accepted. On macOS, a process the app spawns concurrently between `pipe()` and setting close-on-exec could inherit a pipe end; the agent's RPC stdio pipes have the same exposure.
+
+The manual browser's own profile does not upgrade or warn about plain `http://` pages (`--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable`), so manuals can document internal apps without HTTPS. Pages there load over HTTP exactly as their links say; the user's everyday browser profile is not affected.
+
+On Windows the app starts a hidden broker process. The broker creates the CDP pipes, launches Chrome with a handle allowlist, and relays the bytes over its own stdin and stdout. Only the broker ever holds inheritable CDP pipe handles, and it spawns no other children. Chrome is created inside the broker's kill-on-close job, so it never runs outside it. The job ends Chrome and its descendants when the broker exits, even if the app has to terminate the broker. Rust's standard library creates the broker's stdio pipes under its spawn lock, with the same inheritance exposure as the agent's RPC stdio pipes.
+
 ## Automatic checks
 
 The repository runs no automated security scanning for now (it is a personal project with a few users): no `cargo-deny`, dependency review, `zizmor` or risk report. CI only builds and tests.

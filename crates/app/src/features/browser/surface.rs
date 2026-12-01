@@ -14,7 +14,7 @@ use gentle_core::workspaces::layout::{BrowserFrame, exposed_browser_frame};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{NativeFailure, PUMP_EVERY, PUMP_IDLE, Sandbox, native, page_background};
+use super::{NativeFailure, PUMP_EVERY, PUMP_IDLE, Sandbox, chrome, native, page_background};
 use crate::shared::ui;
 
 thread_local! {
@@ -73,6 +73,7 @@ pub struct WebSurface {
     hidden: bool,
     /// The native web view, created after the surface is first laid out.
     view: Option<native::NativeView>,
+    external: Option<chrome::Chrome>,
     /// The view is being built (see `place`).
     creating: bool,
     failed: Option<NativeFailure>,
@@ -110,6 +111,7 @@ impl WebSurface {
             manual_fixture: None,
             hidden: false,
             view: None,
+            external: None,
             creating: false,
             failed: None,
             _pump: None,
@@ -142,7 +144,12 @@ impl WebSurface {
 
     pub(super) fn follow_navigation(&mut self, cx: &mut Context<Self>) {
         let (tx, rx) = async_channel::bounded(1);
-        let task = cx.spawn(async move |this, cx| {
+        let task = Self::watch_navigation(rx, cx);
+        self.page_loads = Some((tx, task));
+    }
+
+    fn watch_navigation(rx: async_channel::Receiver<String>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
             while let Ok(url) = rx.recv().await {
                 if this
                     .update(cx, |surface, cx| {
@@ -156,8 +163,44 @@ impl WebSurface {
                     return;
                 }
             }
-        });
-        self.page_loads = Some((tx, task));
+        })
+    }
+
+    pub(super) fn set_external(
+        &mut self,
+        browser: chrome::Chrome,
+        navigation: (
+            async_channel::Sender<String>,
+            async_channel::Receiver<String>,
+        ),
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate_manual_placement();
+        self.layout_bounds = None;
+        self.view = None;
+        self._pump = None;
+        self.failed = None;
+        self.external = Some(browser);
+        self.page_loads = Some((navigation.0, Self::watch_navigation(navigation.1, cx)));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(in crate::features) fn test_external(&mut self, cx: &mut Context<Self>) {
+        let navigation = async_channel::bounded(1);
+        self.set_external(
+            chrome::Chrome::test_browser(navigation.0.clone()),
+            navigation,
+            cx,
+        );
+    }
+
+    pub(in crate::features) fn external_page(&self) -> Option<&chrome::Page> {
+        self.external.as_ref().map(|browser| &browser.page)
+    }
+
+    pub(in crate::features) fn close_external(&mut self) -> Option<async_channel::Receiver<()>> {
+        self.external.as_mut().and_then(chrome::Chrome::close)
     }
 
     /// Send Esc the page didn't use to `escapes` (the browser card restores
@@ -188,7 +231,7 @@ impl WebSurface {
     /// Keep the page's data in `profile`: a different one starts the page
     /// again in that store.
     pub fn set_profile(&mut self, profile: Profile, cx: &mut Context<Self>) {
-        if self.profile != profile {
+        if self.external.is_none() && self.profile != profile {
             self.profile = profile;
             self.invalidate_manual_placement();
             self.view = None;
@@ -206,15 +249,17 @@ impl WebSurface {
         }
     }
 
-    /// The page runs: its native view exists.
+    /// The native or external page is available.
     pub fn is_running(&self) -> bool {
-        self.view.is_some()
+        self.external_page()
+            .map_or_else(|| self.view.is_some(), |page| !page.is_closed())
     }
 
     /// Make sure the page runs, even out of sight (an agent drives it): a
     /// view is built at [`PARKED`] size when none exists.
     pub fn ensure_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view.is_some() || self.creating || self.failed.is_some() {
+        if self.external.is_some() || self.view.is_some() || self.creating || self.failed.is_some()
+        {
             return;
         }
         let (w, h) = PARKED;
@@ -233,14 +278,42 @@ impl WebSurface {
             .map(|error| error.render_in(gentle_core::i18n::Language::English))
     }
 
-    /// Run `script`; `done` gets its value as JSON. False when no view runs.
-    pub fn evaluate_with(&self, script: &str, done: impl Fn(String) + Send + 'static) -> bool {
+    /// Run `script`; `done` gets its value as JSON text or an evaluation error.
+    /// False when no view runs.
+    pub fn evaluate_with(
+        &self,
+        script: &str,
+        done: impl Fn(Result<String, String>) + Send + 'static,
+    ) -> bool {
+        if let Some(page) = self.external_page().cloned() {
+            let script = script.to_owned();
+            smol::spawn(async move {
+                let result = page.evaluate(&script).await;
+                done(result);
+            })
+            .detach();
+            return true;
+        }
         match &self.view {
             Some(view) => {
-                view.evaluate_with(script, done);
+                view.evaluate_with(script, move |value| done(Ok(value)));
                 true
             }
             None => false,
+        }
+    }
+
+    pub(in crate::features) fn manual_browser_error(&self) -> Option<serde_json::Value> {
+        use gentle_core::browser::error;
+        match self.external_page() {
+            Some(page) if page.is_closed() => Some(error("closed", chrome::CLOSED)),
+            Some(_) => None,
+            #[cfg(all(test, unix))]
+            None if self.manual_fixture.is_some() => None,
+            None => Some(error(
+                "unsupported",
+                "Use Generate manual to open an external browser for this tab.",
+            )),
         }
     }
 
@@ -248,12 +321,16 @@ impl WebSurface {
         &self,
         window: &Window,
     ) -> Option<super::manual::Placement> {
+        if let Some(page) = self.external_page() {
+            return (!page.is_closed())
+                .then_some(super::manual::Placement::External(page.identity()));
+        }
         if self.hidden || self.covered {
             return None;
         }
         #[cfg(all(test, unix))]
         if self.manual_fixture.is_some() {
-            return Some(super::manual::Placement {
+            return Some(super::manual::Placement::Native {
                 epoch: self.manual_placement_epoch,
                 frame: [0., 0., 400., 200.],
             });
@@ -274,7 +351,7 @@ impl WebSurface {
         }
         let frame = self.view.as_ref()?.manual_frame(window, bounds)?;
         (frame.iter().all(|v| v.is_finite()) && frame[2] > 0. && frame[3] > 0.).then_some(
-            super::manual::Placement {
+            super::manual::Placement::Native {
                 epoch: self.manual_placement_epoch,
                 frame,
             },
@@ -287,6 +364,20 @@ impl WebSurface {
 
     /// A PNG of the page; false when no view runs.
     pub fn screenshot(&self, done: super::Shot) -> bool {
+        if let Some(page) = self.external_page().cloned() {
+            smol::spawn(async move {
+                let result = match page
+                    .evaluate(gentle_core::manual_browser::SETTLE_ANIMATIONS)
+                    .await
+                {
+                    Ok(_) => page.screenshot().await,
+                    Err(message) => Err(message),
+                };
+                done(result);
+            })
+            .detach();
+            return true;
+        }
         match &self.view {
             Some(view) => {
                 view.screenshot(done);
@@ -315,21 +406,24 @@ impl WebSurface {
 
     /// Show `url`, or reload when it is already showing.
     pub fn navigate(&mut self, url: String, cx: &mut Context<Self>) {
-        if let Some(view) = &self.view {
-            if url == self.url {
-                view.reload();
-            } else {
-                view.load_url(&url);
-            }
+        if url == self.url {
+            self.reload(cx);
+        } else {
+            self.load(url, cx);
         }
-        self.url = url;
-        cx.notify();
     }
 
     /// Load `url` even when it is the address showing (an agent's `goto`
     /// after a form posted there, a link opening in a new window): a
     /// fresh GET, not a reload.
     pub fn load(&mut self, url: String, cx: &mut Context<Self>) {
+        if let Some(page) = self.external_page().cloned() {
+            smol::spawn(async move {
+                let _ = page.navigate(&url).await;
+            })
+            .detach();
+            return;
+        }
         if let Some(view) = &self.view {
             view.load_url(&url);
         }
@@ -338,6 +432,13 @@ impl WebSurface {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.external_page().cloned() {
+            smol::spawn(async move {
+                let _ = page.reload().await;
+            })
+            .detach();
+            return;
+        }
         if let Some(view) = &self.view {
             view.reload();
         }
@@ -410,7 +511,7 @@ impl WebSurface {
     /// WebView2 pumps the thread's messages while it starts and GPUI's window
     /// procedure would re-enter a borrowed window and abort the app.
     fn place(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        if self.failed.is_some() || self.creating || self.hidden {
+        if self.external.is_some() || self.failed.is_some() || self.creating || self.hidden {
             return;
         }
         if self.layout_bounds != Some(bounds) {
@@ -480,7 +581,7 @@ impl WebSurface {
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |surface, cx| {
                     surface.creating = false;
-                    if surface.hidden && !surface.live {
+                    if surface.external.is_some() || (surface.hidden && !surface.live) {
                         return;
                     }
                     match view {

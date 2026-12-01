@@ -420,17 +420,53 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::features::browser::manual_editor::{ManualEditor, ManualEditorEvent};
+        use crate::features::browser::manual_editor::ManualEditor;
 
         let Some(browser) = self.browser_view(id) else {
             return;
         };
+        if browser.read(cx).has_embedded_manual_editor() {
+            return;
+        }
         let view = cx.new(|cx| ManualEditor::new(&browser, window, cx));
+        window.focus(&view.read(cx).focus_handle(cx), cx);
+        self.show_manual_editor(view, window, cx);
+    }
+
+    pub(super) fn open_manual_step(
+        &mut self,
+        id: PaneId,
+        step: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::browser::manual_editor::ManualEditor;
+
+        let Some(browser) = self.browser_view(id) else {
+            return;
+        };
+        let Some(storyboard) = browser.read(cx).embedded_manual_editor() else {
+            return;
+        };
+        let view = cx.new(|cx| {
+            let mut view = ManualEditor::new(&browser, window, cx).returning_to(storyboard);
+            view.begin_step(step, window, cx);
+            view
+        });
+        self.show_manual_editor(view, window, cx);
+    }
+
+    fn show_manual_editor(
+        &mut self,
+        view: Entity<crate::features::browser::manual_editor::ManualEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::browser::manual_editor::ManualEditorEvent;
         let subscription =
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
                 ManualEditorEvent::Close => this.close_overlay(window, cx),
             });
-        window.focus(&view.read(cx).focus_handle(cx), cx);
         self.overlay = Some((Overlay::ManualEditor(view), subscription));
         cx.notify();
     }

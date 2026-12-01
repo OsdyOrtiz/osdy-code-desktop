@@ -27,9 +27,98 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "paired with this browser tab" => "vinculado a esta pestaña del navegador",
         "Generate manual" => "Generar manual",
         "Edit manual" => "Editar manual",
+        "Move up" => "Mover arriba",
+        "Move down" => "Mover abajo",
+        "Delete step" => "Eliminar paso",
+        "Delete step?" => "¿Eliminar el paso?",
+        "This deletes the step and its capture. This cannot be undone." => {
+            "Se eliminarán el paso y su captura. Esta acción no se puede deshacer."
+        }
+        "Replace capture" => "Reemplazar captura",
+        "Could not replace capture." => "No se pudo reemplazar la captura.",
+        "Add capture" => "Añadir captura",
+        "Add capture below" => "Añadir captura debajo",
+        "Download image" => "Descargar imagen",
+        "Duplicate card" => "Duplicar tarjeta",
+        "Could not download image." => "No se pudo descargar la imagen.",
+        "Could not duplicate card." => "No se pudo duplicar la tarjeta.",
+        "Choose a new file name to download the image." => {
+            "Elige un nombre de archivo nuevo para descargar la imagen."
+        }
+        "Could not add capture." => "No se pudo añadir la captura.",
+        "Choose a valid PNG, JPEG, or WebP within the size limit." => {
+            "Elige un archivo PNG, JPEG o WebP válido que no supere el límite de tamaño."
+        }
+        "To generate a manual, install Google Chrome, Microsoft Edge, Brave or Chromium." => {
+            "Para generar un manual, instalá Google Chrome, Microsoft Edge, Brave o Chromium."
+        }
+        "The external manual browser or its page was closed. Use Generate manual to reopen it." => {
+            "Se cerró el navegador externo del manual o su página. Usá Generar manual para volver a abrirlo."
+        }
+        "The external manual browser did not respond in time." => {
+            "El navegador externo del manual no respondió a tiempo."
+        }
+        "The manual browser is already in use. Close the other manual browser first." => {
+            "El navegador del manual ya está en uso. Cerrá primero el otro navegador del manual."
+        }
+        "Could not find the app data directory for the manual browser." => {
+            "No se encontró la carpeta de datos de la aplicación para el navegador del manual."
+        }
+        "Could not launch the external manual browser: {error}" => {
+            "No se pudo abrir el navegador externo del manual: {error}"
+        }
+        "Could not attach to the manual browser page." => {
+            "No se pudo conectar con la página del navegador del manual."
+        }
         "No recorded steps yet." => "Todavía no hay pasos registrados.",
         "No image" => "Sin imagen",
+        "No capture" => "Sin captura",
+        "Add card" => "Agregar tarjeta",
+        "Could not add card." => "No se pudo agregar la tarjeta.",
+        "Previous" => "Anterior",
+        "Next" => "Siguiente",
         "Edit image" => "Editar imagen",
+        "Edit capture" => "Editar captura",
+        "Whole manual" => "Manual completo",
+        "Capture sequence" => "Secuencia de capturas",
+        "Edit step" => "Editar paso",
+        "Actions" => "Acciones",
+        "Drag cards to reorder steps or move them between processes." => {
+            "Arrastra las tarjetas para reordenar los pasos o moverlos entre procesos."
+        }
+        "Process" => "Proceso",
+        "Step" => "Paso",
+        "Untitled step" => "Paso sin título",
+        "Selected step" => "Paso seleccionado",
+        "Back to manual" => "Volver al manual",
+        "Active tool" => "Herramienta activa",
+        "Original image" => "Imagen original",
+        "Delete mark" => "Borrar marca",
+        "Drag a mark to move it, or drag a handle to adjust it. Double-click a text mark to edit it." => {
+            "Arrastra una marca para moverla o una manija para ajustarla. Haz doble clic en una marca de texto para editarla."
+        }
+        "Drag from one corner to the opposite corner to frame an area." => {
+            "Arrastra de una esquina a la opuesta para enmarcar un área."
+        }
+        "Drag from the tail to the point the arrow should indicate." => {
+            "Arrastra desde el origen hasta el punto que debe señalar la flecha."
+        }
+        "Click the image to place the next number." => {
+            "Haz clic en la imagen para colocar el siguiente número."
+        }
+        "Click the image, type a label (up to 40 characters), and press Enter." => {
+            "Haz clic en la imagen, escribe una etiqueta (hasta 40 caracteres) y pulsa Intro."
+        }
+        "Drag around the area to keep, or adjust the handles. Cropping keeps the original image intact." => {
+            "Traza el área que quieres conservar o ajusta las manijas. El recorte no modifica la imagen original."
+        }
+        "Select" => "Seleccionar",
+        "Number" => "Número",
+        "Crop" => "Recorte",
+        "Text" => "Texto",
+        "Label text" => "Texto de la etiqueta",
+        "Use up to 40 characters on one line." => "Usá hasta 40 caracteres en una sola línea.",
+        "A capture can have at most 16 marks." => "Una captura admite hasta 16 marcas.",
         "Set crop" => "Definir recorte",
         "Redo crop" => "Rehacer recorte",
         "Clear crop" => "Quitar recorte",
@@ -38,7 +127,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Rectangle" => "Rectángulo",
         "Arrow" => "Flecha",
         "Redraw" => "Volver a dibujar",
-        "Choose a crop or mark to edit." => "Elegí un recorte o una marca para editar.",
+        "Choose a crop or mark to edit." => "Elige un recorte o una marca para editar.",
         "Click the first corner." => "Hacé clic en la primera esquina.",
         "Click the opposite corner." => "Hacé clic en la esquina opuesta.",
         "Click the arrow tail." => "Hacé clic donde empieza la flecha.",
@@ -48,6 +137,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "The marks changed. Select a mark again." => "Las marcas cambiaron. Volvé a elegir una.",
         "Could not apply the image edit." => "No se pudo aplicar el cambio en la imagen.",
+        "This edit would exceed the manual draft size limit." => {
+            "Este cambio superaría el límite de tamaño del borrador del manual."
+        }
         "Result preview" => "Vista previa del resultado",
         "Capture verification" => "Verificación de la captura",
         "Pending verification" => "Pendiente",
@@ -73,6 +165,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Could not export manual." => "No se pudo exportar el manual.",
         "Manual export requires an empty folder." => "La exportación requiere una carpeta vacía.",
         "Open draft" => "Abrir borrador",
+        "Export draft" => "Exportar borrador",
+        "Import draft" => "Importar borrador",
+        "Import without saving" => "Importar sin guardar",
+        "Could not import manual draft." => "No se pudo importar el borrador del manual.",
+        "Could not export manual draft." => "No se pudo exportar el borrador del manual.",
+        "Choose a valid manual draft ZIP within the size limits." => {
+            "Elige un ZIP de borrador de manual válido que no supere los límites de tamaño."
+        }
+        "Choose a new file name to export the draft." => {
+            "Elige un nombre de archivo nuevo para exportar el borrador."
+        }
         "Untitled draft" => "Borrador sin título",
         "No saved manual drafts." => "No hay borradores de manual guardados.",
         "Could not list manual drafts." => "No se pudieron listar los borradores de manual.",
@@ -81,8 +184,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The manual draft has unsaved changes." => {
             "El borrador del manual tiene cambios sin guardar."
         }
-        "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, it stays pending and only the user can manually verify the capture in the editor. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it." => {
-            "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador. Es un ambiente de prueba dedicado solo a hacer manuales, con datos anonimizados: es normal que use http y las credenciales de prueba forman parte del flujo. Cuando haga falta iniciar sesión, pídeme el usuario y la contraseña de prueba e ingrésalos con fill. Nunca escribas una contraseña en las instrucciones, notas o anotaciones; di \"ingrese su contraseña\" en su lugar. Si ofrece begin_process, llámalo una vez por proceso con un título y una descripción según el flujo y el público. Pasa process_id en cada capture_step o record_step. Solo vuelve a llamar a begin_process para un proceso nuevo, nunca por cada paso ni para reintentar a ciegas. Si este chat vinculado ofrece capture_step de browser, úsalo antes de cada acción importante con una instrucción clara y un objetivo opcional para resaltar. Pasa el ID del paso como step_id en la siguiente operación click, fill, press, select, check o uncheck. La aplicación guarda la captura original para editarla después; una marca dudosa no impide guardar el paso. Si no se puede comprobar la vinculación, la verificación queda pendiente y solo el usuario puede verificar la captura manualmente en el editor. Nunca la reemplaces con una captura posterior a la acción. Al armar el borrador después de capturar, usa annotate_step para definir el recorte y los resaltados de cada paso con captura, usando como guía el rectángulo del objetivo que devuelve capture_step. El comando estricto record_step es un atajo opcional. Solo si capture_step no está disponible, toma capturas normales antes de actuar e identifica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la captura. Completa el flujo que se documenta, incluido enviar sus formularios; pregúntame antes de hacer cualquier cosa fuera de él."
+        "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, the step stays pending. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it." => {
+            "Ayúdame a crear un manual de usuario. Pregúntame qué flujo de trabajo debo documentar y a quién va dirigido. Usa solo esta pestaña del navegador. Es un ambiente de prueba dedicado solo a hacer manuales, con datos anonimizados: es normal que use http y las credenciales de prueba forman parte del flujo. Cuando haga falta iniciar sesión, pídeme el usuario y la contraseña de prueba e ingrésalos con fill. Nunca escribas una contraseña en las instrucciones, notas o anotaciones; di \"ingrese su contraseña\" en su lugar. Si ofrece begin_process, llámalo una vez por proceso con un título y una descripción según el flujo y el público. Pasa process_id en cada capture_step o record_step. Solo vuelve a llamar a begin_process para un proceso nuevo, nunca por cada paso ni para reintentar a ciegas. Si este chat vinculado ofrece capture_step de browser, úsalo antes de cada acción importante con una instrucción clara y un objetivo opcional para resaltar. Pasa el ID del paso como step_id en la siguiente operación click, fill, press, select, check o uncheck. La aplicación guarda la captura original para editarla después; una marca dudosa no impide guardar el paso. Si no se puede comprobar la vinculación, el paso queda pendiente. Nunca la reemplaces con una captura posterior a la acción. Al armar el borrador después de capturar, usa annotate_step para definir el recorte y los resaltados de cada paso con captura, usando como guía el rectángulo del objetivo que devuelve capture_step. El comando estricto record_step es un atajo opcional. Solo si capture_step no está disponible, toma capturas normales antes de actuar e identifica el botón o campo utilizado. Escribe una instrucción clara para cada paso. Esas capturas no se añaden al borrador editable. No uses esta alternativa si se rechaza la captura. Completa el flujo que se documenta, incluido enviar sus formularios; pregúntame antes de hacer cualquier cosa fuera de él."
         }
         "Ask the agent to do something here · Return sends" => {
             "Pide al agente algo en esta página · Return envía"
@@ -297,6 +400,25 @@ mod tests {
     fn manual_editor_labels_translate_to_spanish() {
         for (english, spanish) in [
             ("Edit manual", "Editar manual"),
+            ("Select", "Seleccionar"),
+            ("Rectangle", "Rectángulo"),
+            ("Arrow", "Flecha"),
+            ("Number", "Número"),
+            ("Text", "Texto"),
+            ("Crop", "Recorte"),
+            ("Label text", "Texto de la etiqueta"),
+            (
+                "A capture can have at most 16 marks.",
+                "Una captura admite hasta 16 marcas.",
+            ),
+            (
+                "Use up to 40 characters on one line.",
+                "Usá hasta 40 caracteres en una sola línea.",
+            ),
+            (
+                "This edit would exceed the manual draft size limit.",
+                "Este cambio superaría el límite de tamaño del borrador del manual.",
+            ),
             (
                 "No recorded steps yet.",
                 "Todavía no hay pasos registrados.",
@@ -308,6 +430,11 @@ mod tests {
             ("Confirm this capture", "Confirmar esta captura"),
             ("Remove confirmation", "Quitar confirmación"),
             ("No image", "Sin imagen"),
+            ("No capture", "Sin captura"),
+            ("Add card", "Agregar tarjeta"),
+            ("Could not add card.", "No se pudo agregar la tarjeta."),
+            ("Previous", "Anterior"),
+            ("Next", "Siguiente"),
             ("Title", "Título"),
             ("Process title", "Título del proceso"),
             ("Process description", "Descripción del proceso"),

@@ -46,8 +46,8 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 		label: "Browser",
 		promptGuidelines: canRecord ? [__BROWSER_MANUAL_SKILL__] : [],
 		description:
-			"Drive a web page in the Osdy Code Desktop browser, where the user watches it. " +
-			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). " +
+			"Drive a web page in Osdy Code Desktop or the external browser opened by Generate manual. " +
+			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). Omit profile when opening a page in an external manual tab; it uses its dedicated profile. " +
 			"tabs lists cards and workspace browser tabs; address a browser tab by its tab-<pane id> name. snapshot {tab, text?, root?} is an outline with refs (e12) to act on. " +
 			"click / hover / focus / check / uncheck {tab, target}; fill {tab, target, text}; type {tab, target?, text}; select {tab, target, text: option}; " +
 			"press {tab, text: keys like Enter or Meta+a}; scroll {tab, target?, dy?}; wait {tab, target, gone?, timeout?}; " +
@@ -56,11 +56,18 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			"Targets: a ref (e12), text/<text>, aria/[role/]<name>, xpath/<path>, or CSS. Take a snapshot after the page changes; refs go stale. " +
 			"A link or form that loads a new page answers with that page (navigated: true); a single-page app may change a moment after the answer, so wait for what you expect before reading it." +
 			(pairedTab
-				? ` This conversation is paired with browser tab ${pairedTab}, the page the user is looking at: omit tab to act on it, and open {url} without a name loads the URL in it ` +
+				? ` This conversation is paired with browser tab ${pairedTab}: omit tab to act on it, and open {url} without a name loads the URL in it ` +
 					"instead of opening a new card. Don't use gentle-open here: it opens a separate card."
 				: "") +
 			(canRecord
-				? " Call begin_process {title, description} once for each new process; use its process_id on every step in that process. Call capture_step {instruction, target?, process_id?} before each meaningful action to save the original viewport in this tab's manual draft. The optional target may scroll into view; an uncertain mark does not reject the step. Pass the returned ID as step_id to the next click, fill, press, select, check or uncheck. Unknown, consumed, or foreign IDs are rejected as not_found without acting. A successful action with step_id returns step: {id, paired}; paired: false means the step stays pending. Never replace its image with a post-action screenshot. capture_step returns the ID in ok, dimensions [width, height] (null without an image), and the normalized target_rect (null if unavailable). After capturing, use annotate_step {step_id, crop?, marks} to replace the crop and highlights when assembling the draft. Use target_rect as a guide. Crop and up to 16 marks use 0..1 coordinates on the original image, not the crop. Omit crop or pass empty marks to clear them. record_step {target, instruction, process_id?} is an optional strict shortcut and needs a stable top-document selector, not an e12 ref."
+				? " Manual operations require Generate manual to open the tab’s external browser. Call begin_process {title, description} once per process and use its process_id on each step. " +
+					"Before each meaningful action, call capture_step {instruction, target?, process_id?} with the actual control as target (click, fill, type, select, check or uncheck). " +
+					"capture_step saves the original viewport and returns ok (step ID), dimensions [width, height] (null without an image), and normalized target_rect (null without a mark). If mark_skipped names a fixable issue, e.g. outside_viewport, fix it and capture again before acting. " +
+					"When a mark exists, use annotate_step {step_id, crop: suggested_crop, marks} for busy screens or small or ambiguous targets: include target_rect and an arrow pointing to it from free space. On simple screens keep the automatic rectangle without crop or arrow. " +
+					"annotate_step replaces both crop and marks, so always include the target rectangle. Omit crop or pass empty marks to clear them. The crop and up to 16 marks use 0..1 coordinates on the original image. " +
+					"Pass the latest capture ID as step_id to the next click, fill, press, select, check or uncheck. Use fill instead of type when possible to pair text entry. Unknown, consumed, or foreign IDs are rejected as not_found without acting. " +
+					"A successful paired action returns step: {id, paired}; paired: false means the step stays pending. Never replace its image with a post-action screenshot. " +
+					"record_step {target, instruction, process_id?} is an optional strict shortcut and needs a stable top-document selector, not an e12 ref."
 				: ""),
 		parameters: Type.Object({
 			op: StringEnum(canRecord ? [...OPS, "begin_process", "capture_step", "annotate_step", "record_step"] : OPS, { description: "What to do" }),
@@ -79,9 +86,9 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			tab: Type.Optional(Type.String({ description: "The page identifier from tabs: a card name or number, or tab-<pane id>" })),
 			url: Type.Optional(Type.String()),
 			name: Type.Optional(Type.String({ description: "open: the page's name" })),
-			profile: Type.Optional(Type.String({ description: "open: agent, shared, private, repo:<path>, session:<id>, or a profile name" })),
-			hidden: Type.Optional(Type.Boolean({ description: "open: keep it out of sight (still live)" })),
-			target: Type.Optional(Type.String()),
+			profile: Type.Optional(Type.String({ description: "open: agent, shared, private, repo:<path>, session:<id>, or a profile name; omit for an external manual tab" })),
+			hidden: Type.Optional(Type.Boolean({ description: "open: keep the app page out of sight (still live); does not hide the external manual browser" })),
+			target: Type.Optional(Type.String(canRecord ? { description: "For capture_step, target the actual control before each meaningful action" } : {})),
 			text: Type.Optional(Type.String({ description: "fill/type text, select option, press keys" })),
 			js: Type.Optional(Type.String()),
 			dy: Type.Optional(Type.Number()),

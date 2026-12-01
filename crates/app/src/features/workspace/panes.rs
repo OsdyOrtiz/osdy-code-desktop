@@ -597,6 +597,9 @@ impl Workspace {
                 window,
                 move |this, _, event: &BrowserTabChanged, window, cx| match event {
                     BrowserTabChanged::EditManual => this.open_manual_editor(id, window, cx),
+                    BrowserTabChanged::EditManualStep(step) => {
+                        this.open_manual_step(id, step, window, cx)
+                    }
                     BrowserTabChanged::Page => {
                         this.refresh_titles(cx);
                         this.schedule_save(cx);
@@ -1405,6 +1408,9 @@ impl Workspace {
         self.remember_close(space, index, &leaves, cx);
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
+            if let Some(browser) = self.browser_view(pane) {
+                browser.update(cx, |browser, cx| browser.close_manual_browser(cx));
+            }
             self.panes.remove(&pane);
         }
         self.finish_tab_close(space, index, window, cx);

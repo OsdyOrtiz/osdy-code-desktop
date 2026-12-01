@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
+use gentle_core::manual_browser::setup_suggestion;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -83,7 +85,7 @@ impl OnboardingView {
                         .collect::<Vec<_>>(),
                 ),
             )
-            .when(!extras.is_empty(), |d| {
+            .when(!extras.is_empty() || self.manual_browser.is_some(), |d| {
                 d.child(self.render_extras(&extras, steps, cx))
             })
     }
@@ -239,72 +241,41 @@ impl OnboardingView {
         let rows = extras.iter().enumerate().map(|(i, check)| {
             let index = after + i;
             let step = self.step_of(check, false);
-            let icon = match step {
-                Step::Installing => Spinner::new()
-                    .xsmall()
-                    .color(night::blue())
-                    .into_any_element(),
-                Step::Done => Icon::new(IconName::CircleCheck)
-                    .xsmall()
-                    .text_color(done_ink())
-                    .into_any_element(),
-                Step::Failed => Icon::new(IconName::CircleX)
-                    .xsmall()
+            // A failed check says why where its summary sits (an ENGRAM_BIN
+            // that names nothing, say).
+            let detail = match &check.status {
+                Status::Failed(why) => div()
+                    .whitespace_normal()
                     .text_color(ui::danger())
-                    .into_any_element(),
-                Step::Waiting { .. } => Icon::new(IconName::Plus)
-                    .xsmall()
-                    .text_color(night::faint())
-                    .into_any_element(),
+                    .child(why.text(language())),
+                _ => div()
+                    .truncate()
+                    .text_color(night::muted())
+                    .child(t(check.summary)),
             };
-            v_flex()
-                .gap_1p5()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .bg(night::panel())
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_none()
-                                .size_4()
-                                .flex()
-                                .justify_center()
-                                .child(icon),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(night::text())
-                                .child(t(check.title)),
-                        )
-                        // A failed check says why where its summary sits
-                        // (an ENGRAM_BIN that names nothing, say): it has
-                        // no action, so the row is the only place to tell.
-                        .child(match &check.status {
-                            Status::Failed(why) => div()
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .text_xs()
-                                .text_color(ui::danger())
-                                .child(why.text(language())),
-                            _ => div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(night::muted())
-                                .child(t(check.summary)),
-                        })
-                        .children(self.render_action(check, index, cx)),
-                )
-                .when(step == Step::Installing, |d| d.child(shimmer(index)))
-                .children(self.render_log(check, LOG_LINES))
+            extra_row(
+                t(check.title),
+                step,
+                detail,
+                self.render_action(check, index, cx),
+            )
+            .when(step == Step::Installing, |d| d.child(shimmer(index)))
+            .children(self.render_log(check, LOG_LINES))
+        });
+        let browser = self.manual_browser.map(|browser| {
+            extra_row(
+                t("Browser for manuals"),
+                if browser.is_some() {
+                    Step::Done
+                } else {
+                    Step::Waiting { next: false }
+                },
+                div()
+                    .whitespace_normal()
+                    .text_color(night::muted())
+                    .child(setup_suggestion(browser, language())),
+                None,
+            )
         });
         ui::appear_after(
             "sequence-extras",
@@ -317,10 +288,60 @@ impl OnboardingView {
                         .px_1()
                         .child(ui::section_label(t("Also good to have"))),
                 )
-                .child(v_flex().gap_1().children(rows)),
+                .child(v_flex().gap_1().children(rows).children(browser)),
         )
         .into_any_element()
     }
+}
+
+/// One compact row under "Also good to have".
+fn extra_row(title: &'static str, step: Step, detail: Div, action: Option<Button>) -> Div {
+    let icon = match step {
+        Step::Installing => Spinner::new()
+            .xsmall()
+            .color(night::blue())
+            .into_any_element(),
+        Step::Done => Icon::new(IconName::CircleCheck)
+            .xsmall()
+            .text_color(done_ink())
+            .into_any_element(),
+        Step::Failed => Icon::new(IconName::CircleX)
+            .xsmall()
+            .text_color(ui::danger())
+            .into_any_element(),
+        Step::Waiting { .. } => Icon::new(IconName::Plus)
+            .xsmall()
+            .text_color(night::faint())
+            .into_any_element(),
+    };
+    v_flex()
+        .gap_1p5()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .bg(night::panel())
+        .child(
+            h_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .size_4()
+                        .flex()
+                        .justify_center()
+                        .child(icon),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(night::text())
+                        .child(title),
+                )
+                .child(detail.flex_1().min_w_0().text_xs())
+                .children(action),
+        )
 }
 
 /// The chip's color for `check` at `step`.
