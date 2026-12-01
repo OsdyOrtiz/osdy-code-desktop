@@ -2,13 +2,14 @@
 
 mod export;
 mod image_edit;
+mod package;
 mod preview;
 mod store;
 
 #[cfg(test)]
 pub(in crate::features) use store::tests::TestDraftData;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
@@ -42,6 +43,8 @@ const EXPORT_NOT_EMPTY: &str = "Manual export requires an empty folder.";
 const CAPTURE_READ_ERROR: &str = "Choose a valid PNG, JPEG, or WebP within the size limit.";
 const CAPTURE_ADD_ERROR: &str = "Could not add capture.";
 const CAPTURE_REPLACE_ERROR: &str = "Could not replace capture.";
+const IMPORT_DRAFT_ERROR: &str = "Could not import manual draft.";
+const INVALID_PACKAGE: &str = "Choose a valid manual draft ZIP within the size limits.";
 
 #[derive(Clone)]
 enum CaptureImport {
@@ -94,6 +97,7 @@ enum FileExport {
     Pdf,
     Word,
     Image,
+    Draft,
 }
 
 impl FileExport {
@@ -102,6 +106,7 @@ impl FileExport {
             Self::Pdf => "pdf",
             Self::Word => "docx",
             Self::Image => "png",
+            Self::Draft => "zip",
         }
     }
 
@@ -110,6 +115,7 @@ impl FileExport {
             Self::Pdf => "Choose a new file name to export the PDF.",
             Self::Word => "Choose a new file name to export the Word document.",
             Self::Image => "Choose a new file name to download the image.",
+            Self::Draft => "Choose a new file name to export the draft.",
         }
     }
 
@@ -117,6 +123,7 @@ impl FileExport {
         match self {
             Self::Pdf | Self::Word => EXPORT_ERROR,
             Self::Image => "Could not download image.",
+            Self::Draft => "Could not export manual draft.",
         }
     }
 }
@@ -142,20 +149,37 @@ pub(in crate::features) fn confirm_unsaved(
     cx: &mut App,
     then: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    unsaved_dialog(
+        discard,
+        window,
+        cx,
+        move |cx| save_draft(&browser, cx).then_some(()).ok_or(SAVE_ERROR),
+        move |_, window, cx| then(window, cx),
+    );
+}
+
+fn unsaved_dialog(
+    discard: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    save_current: impl Fn(&mut App) -> Result<(), &'static str> + 'static,
+    then: impl Fn(bool, &mut Window, &mut App) + 'static,
+) {
     let then = Rc::new(then);
-    let failed = Rc::new(Cell::new(false));
+    let save_current = Rc::new(save_current);
+    let failed = Rc::new(Cell::new(None));
     window.open_dialog(cx, move |dialog, _, _| {
         let (save, discard_draft) = (then.clone(), then.clone());
-        let (browser, failed) = (browser.clone(), failed.clone());
+        let (save_current, failed) = (save_current.clone(), failed.clone());
         dialog
             .title(t("Unsaved changes"))
             .child(t(UNSAVED_MESSAGE))
-            .when(failed.get(), |dialog| {
+            .when_some(failed.get(), |dialog, error| {
                 dialog.child(
                     div()
                         .debug_selector(|| "manual-unsaved-save-error".into())
                         .text_color(ui::danger())
-                        .child(t(SAVE_ERROR)),
+                        .child(t(error)),
                 )
             })
             .footer(
@@ -182,7 +206,7 @@ pub(in crate::features) fn confirm_unsaved(
                         true,
                         move |_, window, cx| {
                             window.close_dialog(cx);
-                            discard_draft(window, cx);
+                            discard_draft(false, window, cx);
                         },
                     ))
                     .child(ui::click_through(
@@ -193,12 +217,13 @@ pub(in crate::features) fn confirm_unsaved(
                             .icon(Icon::new(IconName::Save))
                             .label(t("Save")),
                         true,
-                        move |_, window, cx| {
-                            if save_draft(&browser, cx) {
+                        move |_, window, cx| match save_current(cx) {
+                            Ok(()) => {
                                 window.close_dialog(cx);
-                                save(window, cx);
-                            } else {
-                                failed.set(true);
+                                save(true, window, cx);
+                            }
+                            Err(error) => {
+                                failed.set(Some(error));
                                 window.refresh();
                             }
                         },
@@ -225,6 +250,8 @@ pub(in crate::features) struct ManualEditor {
     storyboard_scroll: ScrollHandle,
     reveal_selected: bool,
     dragged_step: Weak<StepDrag>,
+    insertion: Option<(Point<Pixels>, DropSite)>,
+    drag_layout: Option<(DropLayout, Bounds<Pixels>)>,
     image_edit: Option<image_edit::ImageEdit>,
     error: Option<&'static str>,
     exporting_file: Option<FileExport>,
@@ -250,6 +277,54 @@ struct StepDrag {
     editor: EntityId,
     generation: u64,
     step: String,
+    size: Rc<Cell<Size<Pixels>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DropSite {
+    process: u64,
+    gap: usize,
+}
+
+struct DropRegion {
+    bounds: Bounds<Pixels>,
+    site: DropSite,
+    card: bool,
+}
+
+#[derive(Clone, Default)]
+struct DropLayout(Rc<RefCell<Vec<DropRegion>>>);
+
+impl DropLayout {
+    fn measure(&self, site: DropSite, card: Option<Rc<Cell<Size<Pixels>>>>) -> impl IntoElement {
+        let layout = self.clone();
+        canvas(
+            move |bounds, _, _| {
+                if let Some(size) = &card {
+                    size.set(bounds.size);
+                }
+                layout.0.borrow_mut().push(DropRegion {
+                    bounds,
+                    site,
+                    card: card.is_some(),
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn at(&self, point: Point<Pixels>) -> Option<DropSite> {
+        // Card halves and narrow gaps take precedence over free process space.
+        self.0.borrow().iter().rev().find_map(|region| {
+            region.bounds.contains(&point).then(|| DropSite {
+                gap: region.site.gap
+                    + usize::from(region.card && point.x >= region.bounds.center().x),
+                ..region.site
+            })
+        })
+    }
 }
 
 struct DraggedStep {
@@ -352,6 +427,8 @@ impl ManualEditor {
             storyboard_scroll: ScrollHandle::new(),
             reveal_selected: false,
             dragged_step: Weak::new(),
+            insertion: None,
+            drag_layout: None,
             image_edit: None,
             error: None,
             exporting_file: None,
@@ -675,6 +752,11 @@ impl ManualEditor {
             FileExport::Pdf => export::write_pdf(dest, &draft, confirms, render),
             FileExport::Word => export::write_docx(dest, &draft, confirms),
             FileExport::Image => unreachable!("image exports use a single capture"),
+            FileExport::Draft => {
+                export::write_with_extension(dest, format.extension(), confirms, || {
+                    package::encode(&draft)
+                })
+            }
         });
     }
 
@@ -744,6 +826,116 @@ impl ManualEditor {
         .detach();
     }
 
+    fn import_draft(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("Import draft").into()),
+        });
+        cx.spawn_in(window, async move |editor, cx| {
+            let draft = match picked.await {
+                Ok(Ok(Some(paths))) => {
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    cx.background_executor()
+                        .spawn(async move { package::read(&path) })
+                        .await
+                        .map_err(|_| INVALID_PACKAGE)
+                }
+                Ok(Err(_)) => Err(IMPORT_DRAFT_ERROR),
+                _ => return,
+            };
+            let _ = editor.update_in(cx, |editor, window, cx| {
+                let Some(browser) = editor.browser.upgrade() else {
+                    return;
+                };
+                if browser.read(cx).manual_generation() != generation {
+                    return;
+                }
+                let (data, mut draft) = match draft
+                    .and_then(|draft| Ok((draft_data(cx).ok_or(IMPORT_DRAFT_ERROR)?, draft)))
+                {
+                    Ok(import) => import,
+                    Err(error) => {
+                        editor.error = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                };
+                if browser.read(cx).manual_draft().is_dirty() {
+                    let draft = Rc::new(RefCell::new(draft));
+                    let editor = cx.weak_entity();
+                    let (save_editor, save_data, save_draft) =
+                        (editor.clone(), data.clone(), draft.clone());
+                    unsaved_dialog(
+                        "Import without saving",
+                        window,
+                        cx,
+                        move |cx| {
+                            save_editor
+                                .update(cx, |editor, cx| {
+                                    editor.finish_import(
+                                        &save_data,
+                                        &mut save_draft.borrow_mut(),
+                                        generation,
+                                        true,
+                                        cx,
+                                    )
+                                })
+                                .unwrap_or(Err(IMPORT_DRAFT_ERROR))
+                        },
+                        move |saved, _, cx| {
+                            if !saved {
+                                let _ = editor.update(cx, |editor, cx| {
+                                    let _ = editor.finish_import(
+                                        &data,
+                                        &mut draft.borrow_mut(),
+                                        generation,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }
+                        },
+                    );
+                } else {
+                    let _ = editor.finish_import(&data, &mut draft, generation, false, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_import(
+        &mut self,
+        data: &Path,
+        draft: &mut Draft,
+        generation: u64,
+        save: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let browser = self.browser.upgrade().ok_or(IMPORT_DRAFT_ERROR)?;
+        let result = browser.update(cx, |browser, cx| {
+            if browser.manual_generation() != generation {
+                return Err(IMPORT_DRAFT_ERROR);
+            }
+            store::import(data, draft, save.then(|| browser.manual_draft_mut()))
+                .map_err(|_| IMPORT_DRAFT_ERROR)?;
+            browser.replace_manual_draft(std::mem::take(draft));
+            cx.notify();
+            Ok(())
+        });
+        self.error = result.err();
+        if result.is_ok() {
+            self.drafts = None;
+        }
+        cx.notify();
+        result
+    }
+
     fn list_drafts(&mut self, data: Option<PathBuf>, cx: &mut Context<Self>) {
         self.image_edit = None;
         self.drafts = data.and_then(|data| Some((data.clone(), store::list(&data).ok()?)));
@@ -800,16 +992,81 @@ impl ManualEditor {
         draft: &Draft,
         index: usize,
         process: &Process,
+        layout: &DropLayout,
         reveal_selected: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let id = process.id;
         let inputs = &self.processes[&id];
         let steps: Vec<_> = draft.steps_in_process(id).collect();
-        let empty = steps.is_empty();
-        let count = steps.len();
-        let end_id = SharedString::from(format!("manual-drop-end-{id}"));
-        let dragging_card = cx.has_active_drag() && self.dragged_step.upgrade().is_some();
+        let end = DropSite {
+            process: id,
+            gap: steps.len(),
+        };
+        let drag = self.dragged_step.upgrade().filter(|_| cx.has_active_drag());
+        let preview = drag
+            .as_ref()
+            .zip(self.insertion)
+            .filter(|(drag, (_, site))| {
+                // The two gaps adjacent to the source both mean "leave it here".
+                !draft
+                    .steps_in_process(site.process)
+                    .enumerate()
+                    .any(|(index, step)| {
+                        step.id == drag.step && (index == site.gap || index + 1 == site.gap)
+                    })
+            });
+        let placeholder = |drag: &StepDrag| {
+            let size = drag.size.get();
+            h_flex().max_w_full().child(div().w_3().flex_none()).child(
+                div()
+                    .relative()
+                    .w(size.width)
+                    .h(size.height)
+                    .min_w_0()
+                    .rounded_lg()
+                    .bg(ui::raised())
+                    .border_1()
+                    .border_color(ui::accent())
+                    .debug_selector(|| "manual-drop-preview".into()),
+            )
+        };
+        let mut cards = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let site = DropSite {
+                process: id,
+                gap: index,
+            };
+            if let Some((drag, (_, insertion))) = preview {
+                if insertion == site {
+                    cards.push(placeholder(drag).into_any_element());
+                }
+                if step.id == drag.step {
+                    continue;
+                }
+            }
+            cards.push(
+                h_flex()
+                    .items_stretch()
+                    .max_w_full()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w_3()
+                            .self_stretch()
+                            .debug_selector(|| format!("manual-drop-before-{}", step.id))
+                            .child(layout.measure(site, None)),
+                    )
+                    .child(self.step_card(step, site, layout, reveal_selected, cx))
+                    .into_any_element(),
+            );
+        }
+        if let Some((drag, (_, site))) = preview
+            && site == end
+        {
+            cards.push(placeholder(drag).into_any_element());
+        }
         v_flex()
             .flex_grow(1.)
             .flex_basis(rems(19.))
@@ -839,28 +1096,9 @@ impl ManualEditor {
                 v_flex()
                     .relative()
                     .gap_2()
-                    .when(dragging_card, |area| {
-                        area.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .id(end_id.clone())
-                                .group(end_id.clone())
-                                .on_drop(cx.listener(move |this, drag: &StepDrag, _, cx| {
-                                    this.drop_step(drag, id, count, cx)
-                                })),
-                        )
-                    })
-                    .child(h_flex().flex_wrap().items_start().gap_y_2().children(
-                        steps.into_iter().enumerate().map(|(index, step)| {
-                            h_flex()
-                                .items_stretch()
-                                .max_w_full()
-                                .child(self.drop_gap(id, index, &step.id, dragging_card, cx))
-                                .child(self.step_card(step, id, index, reveal_selected, cx))
-                        }),
-                    ))
-                    .when(empty, |body| {
+                    .child(layout.measure(end, None))
+                    .child(h_flex().flex_wrap().items_start().gap_y_2().children(cards))
+                    .when(steps.is_empty(), |body| {
                         body.child(
                             div()
                                 .text_xs()
@@ -869,22 +1107,12 @@ impl ManualEditor {
                         )
                     })
                     .child(
-                        h_flex()
-                            .items_center()
+                        div()
                             .w_full()
                             .h_3()
-                            .px_2()
                             .rounded_md()
-                            .debug_selector(|| end_id.to_string())
-                            .when(empty, |gap| gap.h_8().bg(ui::well()))
-                            .child(div().rounded_full().w_full().h_1().when(
-                                dragging_card,
-                                |bar| {
-                                    bar.group_drag_over::<StepDrag>(end_id, |style| {
-                                        style.bg(ui::accent())
-                                    })
-                                },
-                            )),
+                            .debug_selector(|| format!("manual-drop-end-{id}"))
+                            .when(steps.is_empty(), |gap| gap.h_8().bg(ui::well())),
                     ),
             )
             .child(ui::click_through(
@@ -971,56 +1199,32 @@ impl ManualEditor {
         cx.notify();
     }
 
-    fn drop_step(&self, drag: &StepDrag, process: u64, gap: usize, cx: &mut Context<Self>) {
-        if drag.editor == cx.entity_id() && drag.generation == self.generation {
-            self.edit_draft(cx, |draft| {
-                draft.move_step_to(&drag.step, process, gap);
-            });
+    fn drag_site(&self, position: Point<Pixels>) -> Option<DropSite> {
+        let (layout, origin) = self.drag_layout.as_ref()?;
+        let viewport = self.storyboard_scroll.bounds();
+        if !viewport.contains(&position) {
+            return None;
         }
+        // Target the original card halves. The layout changes made by the
+        // preview must not move the hit targets out from under the pointer.
+        let shift = viewport.origin + self.storyboard_scroll.offset() - origin.origin;
+        layout.at(position - shift)
     }
 
-    fn drop_gap(
-        &self,
-        process: u64,
-        gap: usize,
-        before: &str,
-        dragging_card: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let selector = format!("manual-drop-before-{before}");
-        let group = SharedString::from(selector.clone());
-        div()
-            .id(group.clone())
-            .group(group.clone())
-            .debug_selector(|| selector)
-            .flex()
-            .items_center()
-            .justify_center()
-            .self_stretch()
-            .flex_none()
-            .rounded_md()
-            .w_3()
-            .py_1()
-            .when(dragging_card, |target| target.occlude())
-            .child(
-                div()
-                    .rounded_full()
-                    .h_full()
-                    .w_1()
-                    .when(dragging_card, |bar| {
-                        bar.group_drag_over::<StepDrag>(group, |style| style.bg(ui::accent()))
-                    }),
-            )
-            .on_drop(cx.listener(move |this, drag: &StepDrag, _, cx| {
-                this.drop_step(drag, process, gap, cx)
-            }))
+    fn follow_step_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let site = self.drag_site(position);
+        let changed = self.insertion.map(|(_, site)| site) != site;
+        self.insertion = site.map(|site| (position, site));
+        if changed {
+            cx.notify();
+        }
     }
 
     fn step_card(
         &self,
         step: &Step,
-        process: u64,
-        index: usize,
+        site: DropSite,
+        layout: &DropLayout,
         reveal_selected: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -1028,7 +1232,7 @@ impl ManualEditor {
         let edit_id = id.clone();
         let add_id = id.clone();
         let delete_id = id.clone();
-        let position = index + 1;
+        let position = site.gap + 1;
         let active = self.dragged_step.upgrade().filter(|_| cx.has_active_drag());
         let dimmed = active.as_ref().is_some_and(|drag| drag.step == id);
         let selected = self.selected_step.as_ref() == Some(&id);
@@ -1042,6 +1246,7 @@ impl ManualEditor {
             editor: cx.entity_id(),
             generation: self.generation,
             step: id.clone(),
+            size: Rc::new(Cell::new(Size::default())),
         };
         let drag_title = SharedString::from(title.lines().next().unwrap_or(title).to_owned());
         let title = SharedString::from(title.to_owned());
@@ -1051,27 +1256,8 @@ impl ManualEditor {
         let editor = cx.weak_entity();
         let browser = self.browser.clone();
         let image = inputs.image.clone();
-        let drop_halves = active.map(|_| {
-            [false, true].map(|after| {
-                // Match the insertion marker to the same hitbox that accepts the drop.
-                // These overlays exist only during a drag, leaving the card buttons clickable.
-                let group = SharedString::from(format!("drop-half-{}-{after}", step.id));
-                let edge = |node: Div| {
-                    if after { node.right_0() } else { node.left_0() }
-                };
-                edge(div().absolute().top_0().h_full().w_1_2())
-                    .occlude()
-                    .id(group.clone())
-                    .group(group.clone())
-                    .child(
-                        edge(div().absolute().top_1().bottom_1().w_1().rounded_full())
-                            .group_drag_over::<StepDrag>(group, |style| style.bg(ui::accent())),
-                    )
-                    .on_drop(cx.listener(move |this, drag: &StepDrag, _, cx| {
-                        this.drop_step(drag, process, index + usize::from(after), cx);
-                    }))
-            })
-        });
+        let drag_layout = layout.clone();
+        let measure = layout.measure(site, Some(drag.size.clone()));
         v_flex()
             .id(SharedString::from(format!("step-card-{id}")))
             .debug_selector(|| format!("manual-step-card-{id}"))
@@ -1089,11 +1275,17 @@ impl ManualEditor {
             .bg(if selected { ui::raised() } else { ui::well() })
             .hover(|card| card.bg(ui::surface_hover()))
             .when(dimmed, |card| card.opacity(0.45))
-            .on_drag(drag, move |drag, _, _, cx| {
+            .on_drag(drag, move |drag, _, window, cx| {
                 // The preview owns the drag lifetime, including release outside a drop gap.
                 let drag = Rc::new(drag.clone());
                 let _ = editor.update(cx, |this, cx| {
+                    window.focus(&this.focus, cx);
                     this.dragged_step = Rc::downgrade(&drag);
+                    let mut viewport = this.storyboard_scroll.bounds();
+                    viewport.origin += this.storyboard_scroll.offset();
+                    this.drag_layout = Some((drag_layout.clone(), viewport));
+                    this.insertion = None;
+                    this.follow_step_drag(window.mouse_position(), cx);
                     cx.notify();
                 });
                 cx.new(|_| DraggedStep {
@@ -1209,7 +1401,7 @@ impl ManualEditor {
                         }),
                     )),
             )
-            .children(drop_halves.into_iter().flatten())
+            .child(measure)
     }
 
     fn step_actions(&self, step: &Step, detail: bool, cx: &Context<Self>) -> [impl IntoElement; 2] {
@@ -1613,13 +1805,51 @@ impl Render for ManualEditor {
                 .into_any_element();
         }
         let reveal_selected = std::mem::take(&mut self.reveal_selected);
+        let layout = DropLayout::default();
+        let drag_height = self
+            .dragged_step
+            .upgrade()
+            .filter(|_| cx.has_active_drag())
+            .and(self.drag_layout.as_ref())
+            .map(|(_, bounds)| bounds.size.height);
         let steps_view = div()
             .id("manual-editor-steps")
             .debug_selector(|| "manual-editor-steps".into())
             .flex_1()
+            .when_some(drag_height, |storyboard, height| {
+                storyboard.flex_none().h(height)
+            })
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.storyboard_scroll)
+            .on_drag_move::<StepDrag>(cx.listener(
+                |this, event: &DragMoveEvent<StepDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    if drag.editor == cx.entity_id() && drag.generation == this.generation {
+                        this.follow_step_drag(event.event.position, cx);
+                    }
+                },
+            ))
+            .on_drop(cx.listener(move |this, drag: &StepDrag, window, cx| {
+                if drag.editor == cx.entity_id() && drag.generation == this.generation {
+                    let position = window.mouse_position();
+                    let viewport = this.storyboard_scroll.bounds();
+                    // A stationary release must not hit-test the layout that the preview just moved.
+                    let site = this
+                        .insertion
+                        .take()
+                        .filter(|(last, _)| *last == position && viewport.contains(&position))
+                        .map(|(_, site)| site)
+                        .or_else(|| this.drag_site(position));
+                    this.drag_layout = None;
+                    if let Some(site) = site {
+                        this.edit_draft(cx, |draft| {
+                            draft.move_step_to(&drag.step, site.process, site.gap);
+                        });
+                    }
+                    cx.notify();
+                }
+            }))
             .p_4()
             .child(
                 v_flex()
@@ -1648,6 +1878,7 @@ impl Render for ManualEditor {
                                             draft,
                                             index,
                                             process,
+                                            &layout,
                                             reveal_selected,
                                             cx,
                                         )
@@ -1781,15 +2012,52 @@ impl Render for ManualEditor {
                     }),
                 ))
                 .when(self.drafts.is_none(), |footer| {
-                    footer.child(Self::save_button("manual-editor-save", dirty, cx))
+                    footer
+                        .child(ui::click_through(
+                            Button::new("manual-editor-export-draft")
+                                .debug_selector(|| "manual-editor-export-draft".into())
+                                .secondary()
+                                .small()
+                                .icon(Icon::new(IconName::Download))
+                                .label(t("Export draft"))
+                                .loading(self.exporting_file == Some(FileExport::Draft)),
+                            self.exporting_file.is_none(),
+                            cx.listener(|this, _, _, cx| this.export_file(FileExport::Draft, cx)),
+                        ))
+                        .child(ui::click_through(
+                            Button::new("manual-editor-import-draft")
+                                .debug_selector(|| "manual-editor-import-draft".into())
+                                .secondary()
+                                .small()
+                                .icon(Icon::new(IconName::FolderOpen))
+                                .label(t("Import draft")),
+                            true,
+                            cx.listener(|this, _, window, cx| this.import_draft(window, cx)),
+                        ))
+                        .child(Self::save_button("manual-editor-save", dirty, cx))
                 }),
         );
+        let cancel_drag = cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape"
+                && this.dragged_step.upgrade().is_some()
+                && cx.stop_active_drag(window)
+            {
+                this.insertion = None;
+                this.drag_layout = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+        });
         if self.embedded {
-            panel.track_focus(&self.focus).into_any_element()
+            panel
+                .track_focus(&self.focus)
+                .capture_key_down(cancel_drag)
+                .into_any_element()
         } else {
             backdrop
                 .occlude()
                 .track_focus(&self.focus)
+                .capture_key_down(cancel_drag)
                 .child(ui::pop_in("manual-editor", panel))
                 .into_any_element()
         }

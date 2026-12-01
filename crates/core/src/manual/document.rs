@@ -14,7 +14,7 @@ use super::{
 };
 
 const MAX_V1_DOCUMENT: usize = 1024 * 1024;
-const MAX_STEPS: usize = 1024;
+pub(super) const MAX_STEPS: usize = 1024;
 // A v1 title can occupy all the space not taken by the minimal v1 document.
 const MAX_V1_TITLE: usize =
     MAX_V1_DOCUMENT - br#"{"version":1,"title":"","intro":"","steps":[]}"#.len();
@@ -32,7 +32,7 @@ pub const MAX_DOCUMENT: usize = MAX_V1_DOCUMENT
     + MAX_STEPS * (STEP_MEMBERSHIP + STEP_NORMALIZATION);
 pub const MAX_CAPTURE_DIMENSION: u32 = 8192;
 pub const MAX_PNG: usize = 32 * 1024 * 1024;
-const MAX_CAPTURES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_CAPTURES: usize = 256 * 1024 * 1024;
 // Stored capture names have a fixed width and need no JSON escaping.
 const SIZE_CHECK_NAME: &str =
     "capture-0000000000000000000000000000000000000000000000000000000000000000.png";
@@ -161,7 +161,7 @@ fn write_document(doc: &Document<'_>, output: impl Write) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-fn capture_name(name: &str) -> bool {
+pub(super) fn capture_name(name: &str) -> bool {
     name.strip_prefix("capture-")
         .and_then(|name| name.strip_suffix(".png"))
         .is_some_and(|hash| {
@@ -259,6 +259,16 @@ impl Draft {
     /// against its content-addressed name and decodes it at the given size.
     pub fn decode_document(
         id: String,
+        bytes: &[u8],
+        read_png: impl FnMut(&str, [u32; 2], usize) -> Option<Vec<u8>>,
+    ) -> Option<Self> {
+        let mut draft = Self::decode_unsaved_document(bytes, read_png)?;
+        draft.mark_saved(id);
+        Some(draft)
+    }
+
+    /// Validate a portable document without attaching it to a stored draft ID.
+    pub fn decode_unsaved_document(
         bytes: &[u8],
         mut read_png: impl FnMut(&str, [u32; 2], usize) -> Option<Vec<u8>>,
     ) -> Option<Self> {
@@ -363,7 +373,6 @@ impl Draft {
                 pairing: step.pairing,
             });
         }
-        draft.mark_saved(id);
         Some(draft)
     }
 

@@ -3993,6 +3993,124 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn manual_storyboard_reflows_before_release(cx: &mut TestAppContext) {
+        use gpui_kit::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px, size,
+        };
+
+        with_manual_workspace(cx, |workspace, _, cx| {
+            cx.simulate_resize(size(px(1050.), px(1050.)));
+            let browser = workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                let browser = w.browser_view(pane).unwrap();
+                browser.update(cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    draft.append_pending_step("g1", "First".into(), None);
+                    let other = draft.create_process("Other".into(), String::new()).unwrap();
+                    for key in ["g2", "g3"] {
+                        draft
+                            .append_step_to(
+                                other,
+                                key,
+                                key.into(),
+                                None,
+                                gentle_core::manual::Pairing::Pending,
+                            )
+                            .unwrap();
+                    }
+                });
+                w.open_manual_editor(pane, window, cx);
+                browser
+            });
+            let source = "manual-step-card-step-g1";
+            let target = "manual-step-card-step-g2";
+            let original = cx.debug_bounds(target).unwrap();
+            let start = cx.debug_bounds(source).unwrap();
+            let from = point(start.center().x, start.origin.y + start.size.height * 0.25);
+            let to = point(original.origin.x + original.size.width * 0.25, from.y);
+            let modifiers = Modifiers::none();
+            let move_to = |cx: &mut gpui_kit::VisualTestContext, position, pressed_button| {
+                cx.simulate_event(MouseMoveEvent {
+                    position,
+                    modifiers,
+                    pressed_button,
+                });
+                cx.run_until_parked();
+            };
+            let start_drag = |cx: &mut gpui_kit::VisualTestContext| {
+                move_to(cx, from, None);
+                cx.simulate_event(MouseDownEvent {
+                    position: from,
+                    button: MouseButton::Left,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                });
+                move_to(cx, from + point(px(12.), px(0.)), Some(MouseButton::Left));
+                move_to(cx, to, Some(MouseButton::Left));
+            };
+            start_drag(cx);
+            let gap = cx
+                .debug_bounds("manual-drop-preview")
+                .expect("card-sized insertion gap");
+            let shifted = cx.debug_bounds(target).unwrap();
+            assert_eq!(gap.size, start.size);
+            assert_eq!(gap.origin, original.origin);
+            assert!(shifted.top() >= gap.bottom() || shifted.left() >= gap.right());
+            assert!(cx.debug_bounds(source).is_none());
+            browser.read_with(cx, |view, _| {
+                assert_eq!(
+                    view.manual_draft().steps_in_process(1).next().unwrap().id,
+                    "step-g1"
+                );
+            });
+            let after = point(original.origin.x + original.size.width * 0.75, from.y);
+            move_to(cx, after, Some(MouseButton::Left));
+            let later_gap = cx.debug_bounds("manual-drop-preview").unwrap();
+            let restored_target = cx.debug_bounds(target).unwrap();
+            let next_card = cx.debug_bounds("manual-step-card-step-g3").unwrap();
+            assert!(
+                later_gap.top() >= restored_target.bottom()
+                    || later_gap.left() >= restored_target.right()
+            );
+            assert!(next_card.top() >= later_gap.bottom() || next_card.left() >= later_gap.right());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("manual-step-drag-preview").is_none());
+            assert!(cx.debug_bounds("manual-drop-preview").is_none());
+            assert_eq!(cx.debug_bounds(source), Some(start));
+            start_drag(cx);
+            move_to(cx, point(px(5.), px(5.)), Some(MouseButton::Left));
+            assert!(cx.debug_bounds("manual-drop-preview").is_none());
+            assert_eq!(cx.debug_bounds(target), Some(original));
+            assert_eq!(cx.debug_bounds(source), Some(start));
+            move_to(cx, to, Some(MouseButton::Left));
+            assert_eq!(cx.debug_bounds("manual-drop-preview"), Some(gap));
+            cx.simulate_event(MouseUpEvent {
+                position: to,
+                button: MouseButton::Left,
+                modifiers,
+                click_count: 1,
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("manual-drop-preview").is_none());
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(draft.last_step_number(), 3);
+                assert_eq!(draft.steps_in_process(1).count(), 0);
+                assert_eq!(
+                    draft
+                        .steps_in_process(2)
+                        .map(|step| step.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["step-g1", "step-g2", "step-g3"]
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
     fn manual_storyboard_drag_previews_and_reorders_into_an_empty_process(cx: &mut TestAppContext) {
         use gpui_kit::{
             Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, px, size,
@@ -4038,7 +4156,8 @@ pub(super) mod tests {
             });
             cx.run_until_parked();
             assert!(cx.debug_bounds("manual-step-drag-preview").is_some());
-            assert!(cx.debug_bounds("manual-dimmed-card-step-g2").is_some());
+            assert!(cx.debug_bounds("manual-drop-preview").is_some());
+            assert!(cx.debug_bounds("manual-step-card-step-g2").is_none());
             cx.simulate_event(MouseUpEvent {
                 position: to,
                 button: MouseButton::Left,
@@ -4339,6 +4458,108 @@ pub(super) mod tests {
             });
             cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
             assert!(!data.join("manual-drafts").exists());
+        });
+    }
+
+    #[gpui::test]
+    fn manual_package_footer_exports_live_edits_and_imports_only_after_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+
+        with_manual_workspace(cx, |workspace, data, cx| {
+            let browser = workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                let browser = w.browser_view(pane).unwrap();
+                browser.update(cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    draft.edit_title("Setup: new".into());
+                    draft.append_pending_step("g1", "Click Next".into(), None);
+                });
+                w.open_manual_editor(pane, window, cx);
+                browser
+            });
+            let archive = data.join("export.zip");
+            click_manual(cx, "manual-editor-export-draft");
+            cx.simulate_new_path_selection(|_| Some(archive.clone()));
+            cx.run_until_parked();
+            assert!(archive.is_file());
+            let root = data.join("manual-drafts");
+            assert!(!root.exists());
+            browser.update(cx, |view, cx| {
+                let draft = view.manual_draft_mut();
+                assert!(draft.is_dirty());
+                assert!(draft.saved_id().is_none());
+                draft.edit_title("Keep me".into());
+                cx.notify();
+            });
+            let invalid = data.join("invalid.zip");
+            std::fs::write(&invalid, b"not a ZIP").unwrap();
+            let select = |cx: &mut gpui_kit::VisualTestContext, path: &std::path::Path| {
+                click_manual(cx, "manual-editor-import-draft");
+                assert!(cx.did_prompt_for_paths());
+                cx.simulate_path_prompt_response(|options| {
+                    assert!(options.files && !options.directories && !options.multiple);
+                    Some(vec![path.to_owned()])
+                });
+                cx.run_until_parked();
+            };
+            select(cx, &invalid);
+            assert!(
+                cx.debug_bounds("Choose a valid manual draft ZIP within the size limits.")
+                    .is_some()
+            );
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            assert!(!root.exists());
+            select(cx, &archive);
+            cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            click_manual(cx, "manual-unsaved-cancel");
+            assert!(!root.exists());
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert!(draft.is_dirty());
+                assert_eq!(draft.title(), "Keep me");
+                assert_eq!(draft.last_step_number(), 1);
+            });
+            select(cx, &archive);
+            click_manual(cx, "manual-unsaved-save");
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            let saved: Vec<_> = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(path.join("draft.json")).unwrap())
+                            .unwrap();
+                    json["title"].as_str().unwrap().to_owned()
+                })
+                .collect();
+            assert_eq!(saved.len(), 2);
+            assert!(saved.iter().any(|title| title == "Keep me"));
+            let id = browser.update(cx, |view, cx| {
+                let draft = view.manual_draft_mut();
+                assert_eq!(draft.title(), "Setup: new");
+                assert_eq!(draft.steps()[0].instruction, "Click Next");
+                assert!(!draft.is_dirty());
+                let id = draft.saved_id().unwrap().to_owned();
+                draft.edit_title("Discard me".into());
+                cx.notify();
+                id
+            });
+            select(cx, &archive);
+            click_manual(cx, "manual-unsaved-discard");
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(draft.title(), "Setup: new");
+                assert_ne!(draft.saved_id(), Some(id.as_str()));
+                assert!(!draft.is_dirty());
+            });
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
+            let old: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(root.join(id).join("draft.json")).unwrap())
+                    .unwrap();
+            assert_eq!(old["title"], "Setup: new");
         });
     }
 

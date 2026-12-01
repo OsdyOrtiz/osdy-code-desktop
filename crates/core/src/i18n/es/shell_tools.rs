@@ -165,6 +165,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Could not export manual." => "No se pudo exportar el manual.",
         "Manual export requires an empty folder." => "La exportación requiere una carpeta vacía.",
         "Open draft" => "Abrir borrador",
+        "Export draft" => "Exportar borrador",
+        "Import draft" => "Importar borrador",
+        "Import without saving" => "Importar sin guardar",
+        "Could not import manual draft." => "No se pudo importar el borrador del manual.",
+        "Could not export manual draft." => "No se pudo exportar el borrador del manual.",
+        "Choose a valid manual draft ZIP within the size limits." => {
+            "Elige un ZIP de borrador de manual válido que no supere los límites de tamaño."
+        }
+        "Choose a new file name to export the draft." => {
+            "Elige un nombre de archivo nuevo para exportar el borrador."
+        }
         "Untitled draft" => "Borrador sin título",
         "No saved manual drafts." => "No hay borradores de manual guardados.",
         "Could not list manual drafts." => "No se pudieron listar los borradores de manual.",

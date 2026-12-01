@@ -112,7 +112,7 @@ pub(super) fn write_png(
     })
 }
 
-fn write_with_extension(
+pub(super) fn write_with_extension(
     dest: &Path,
     extension: &str,
     confirms_replacement: bool,

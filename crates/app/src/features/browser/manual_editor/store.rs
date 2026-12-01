@@ -8,15 +8,15 @@ use std::{
     time::SystemTime,
 };
 
-use gentle_core::manual::{Draft, MAX_DOCUMENT};
+use gentle_core::manual::{Draft, MAX_DOCUMENT, package::MANIFEST};
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
 use sha2::{Digest as _, Sha256};
 
 use super::super::manual::new_grant as random_token;
 
-const MANIFEST: &str = "draft.json";
+type OriginalPngs<'a> = BTreeMap<String, &'a [u8]>;
 
-pub(super) fn save(data: &Path, draft: &mut Draft) -> io::Result<()> {
+pub(super) fn document(draft: &Draft) -> io::Result<(Vec<u8>, OriginalPngs<'_>)> {
     let mut images = BTreeMap::new();
     let manifest = draft
         .encode_document(|capture| {
@@ -25,6 +25,41 @@ pub(super) fn save(data: &Path, draft: &mut Draft) -> io::Result<()> {
             name
         })
         .ok_or_else(|| invalid("Invalid draft or draft exceeds storage limits"))?;
+    Ok((manifest, images))
+}
+
+pub(super) fn save(data: &Path, draft: &mut Draft) -> io::Result<()> {
+    draft.mark_saved(publish(data, draft)?);
+    Ok(())
+}
+
+pub(super) fn import(
+    data: &Path,
+    draft: &mut Draft,
+    current: Option<&mut Draft>,
+) -> io::Result<()> {
+    let root = data.join("manual-drafts");
+    let fresh_root =
+        fs::symlink_metadata(&root).is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
+    let result = (|| {
+        let id = publish(data, draft)?;
+        if let Some(current) = current
+            && let Err(error) = save(data, current)
+        {
+            fs::remove_dir_all(root.join(&id))?;
+            return Err(error);
+        }
+        draft.mark_saved(id);
+        Ok(())
+    })();
+    if fresh_root && result.is_err() {
+        let _ = fs::remove_dir(root);
+    }
+    result
+}
+
+fn publish(data: &Path, draft: &Draft) -> io::Result<String> {
+    let (manifest, images) = document(draft)?;
     let nonce =
         random_token().ok_or_else(|| io::Error::other("Could not generate a draft token"))?;
     let id = draft.saved_id().unwrap_or(&nonce).to_owned();
@@ -41,6 +76,11 @@ pub(super) fn save(data: &Path, draft: &mut Draft) -> io::Result<()> {
     let result = (|| {
         write(&staged.join(MANIFEST), &manifest)?;
         if draft.saved_id().is_none() {
+            match fs::symlink_metadata(&target) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            }
             for (file, png) in images {
                 write(&staged.join(file), png)?;
             }
@@ -79,9 +119,7 @@ pub(super) fn save(data: &Path, draft: &mut Draft) -> io::Result<()> {
         }
     }
     let _ = fs::remove_dir_all(staged);
-    result?;
-    draft.mark_saved(id);
-    Ok(())
+    result.map(|()| id)
 }
 
 pub(super) fn load(data: &Path, id: &str) -> io::Result<Draft> {
@@ -130,17 +168,7 @@ fn read_draft(root: &Path, id: &str) -> io::Result<(Draft, SystemTime)> {
     let (manifest, saved_at) = read_file(&folder.join(MANIFEST), MAX_DOCUMENT)?;
     let draft = Draft::decode_document(id.to_owned(), &manifest, |name, dimensions, limit| {
         let (png, _) = read_file(&folder.join(name), limit).ok()?;
-        if capture_filename(&png) != name {
-            return None;
-        }
-        let decoder = ImageReader::with_format(io::Cursor::new(&png), ImageFormat::Png)
-            .into_decoder()
-            .ok()?;
-        if decoder.dimensions() != (dimensions[0], dimensions[1]) {
-            return None;
-        }
-        DynamicImage::from_decoder(decoder).ok()?;
-        Some(png)
+        valid_png(name, dimensions, &png).then_some(png)
     })
     .ok_or_else(|| invalid("Invalid manual draft or capture"))?;
     Ok((draft, saved_at))
@@ -168,7 +196,20 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
-fn capture_filename(png: &[u8]) -> String {
+pub(super) fn valid_png(name: &str, dimensions: [u32; 2], png: &[u8]) -> bool {
+    if capture_filename(png) != name {
+        return false;
+    }
+    let Ok(decoder) =
+        ImageReader::with_format(io::Cursor::new(png), ImageFormat::Png).into_decoder()
+    else {
+        return false;
+    };
+    decoder.dimensions() == (dimensions[0], dimensions[1])
+        && DynamicImage::from_decoder(decoder).is_ok()
+}
+
+pub(super) fn capture_filename(png: &[u8]) -> String {
     let hash: String = Sha256::digest(png)
         .iter()
         .map(|b| format!("{b:02x}"))

@@ -4,6 +4,7 @@ mod document;
 pub mod docx;
 pub mod edit;
 pub mod export;
+pub mod package;
 pub mod pdf;
 pub mod preview;
 pub use document::{MAX_CAPTURE_DIMENSION, MAX_DOCUMENT, MAX_PNG};
