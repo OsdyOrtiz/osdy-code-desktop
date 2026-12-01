@@ -35,6 +35,7 @@ use crate::shared::i18n::{Message as NativeFailure, language, sync_placeholder, 
 use crate::shared::ui;
 
 pub mod automation;
+pub(in crate::features) mod chrome;
 pub mod cli;
 pub mod external;
 pub(in crate::features) mod manual;
@@ -312,7 +313,7 @@ fn page_background() -> (u8, u8, u8, u8) {
     (byte(well.r), byte(well.g), byte(well.b), 255)
 }
 
-/// Called once with a page's picture as PNG bytes (on the main thread).
+/// Called once with a page's picture as PNG bytes.
 type Shot = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
 
 /// Any picture a web view hands over (TIFF on macOS), as PNG bytes.
@@ -541,6 +542,7 @@ pub struct BrowserPanel {
     asking: Option<Asking>,
     /// A workspace tab replaces the card's static address with an input.
     tab_address: Option<tab::Address>,
+    manual_error: Option<String>,
     /// A screen covers the window (see [`Self::set_covered`]).
     screen_covered: bool,
     responsive_suspended: bool,
@@ -584,6 +586,7 @@ impl BrowserPanel {
             choosing: None,
             asking: None,
             tab_address: None,
+            manual_error: None,
             screen_covered: false,
             responsive_suspended: false,
             mode: if card_layout(cx).docked {
@@ -948,6 +951,7 @@ impl BrowserPanel {
         let docked = self.mode == Mode::Docked;
         let card = self.tab_address.is_none();
         let profile_label = self.profile(cx).localized_label(language());
+        let external = self.surface.read(cx).external_page().is_some();
         h_flex()
             .id("browser-header")
             .h(rems(floating::HEADER / 16.))
@@ -1003,7 +1007,11 @@ impl BrowserPanel {
                             .as_ref()
                             .map(|address| address.agent_button(cx)),
                     )
-                    .children(self.tab_address.as_ref().map(tab::Address::manual_button))
+                    .children(
+                        self.tab_address
+                            .as_ref()
+                            .map(|address| address.manual_button(cx)),
+                    )
                     .children(
                         self.tab_address
                             .as_ref()
@@ -1037,22 +1045,24 @@ impl BrowserPanel {
                                 .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx))),
                         )
                     })
-                    .child(
-                        Button::new("browser-profile")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::User))
-                            .label(profile_label.0)
-                            .tooltip(t("Where this page keeps its cookies and sign-ins"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = if this.choosing.is_some() {
-                                    None
-                                } else {
-                                    Some(Choosing::List)
-                                };
-                                this.choose(next, cx);
-                            })),
-                    )
+                    .when(!external, |row| {
+                        row.child(
+                            Button::new("browser-profile")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::User))
+                                .label(profile_label.0)
+                                .tooltip(t("Where this page keeps its cookies and sign-ins"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = if this.choosing.is_some() {
+                                        None
+                                    } else {
+                                        Some(Choosing::List)
+                                    };
+                                    this.choose(next, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("browser-reload")
                             .ghost()
@@ -1295,7 +1305,7 @@ impl Render for BrowserPanel {
                 .track_focus(&self.focus)
                 .size_full()
                 .child(self.header(cx))
-                .child(self.body(cx))
+                .child(tab::page_column(self, cx))
                 .into_any_element();
         }
         let ask_row = self.asking.as_ref().map(Self::ask_row);

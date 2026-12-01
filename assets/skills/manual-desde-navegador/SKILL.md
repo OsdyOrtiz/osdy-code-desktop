@@ -13,8 +13,8 @@ Use this skill when asked to document a browser workflow as a user manual. Ask w
 
 ## Hard Rules
 
-- Use only the paired browser tab. Omit `tab` from tool calls.
-- The tab shows a dedicated test environment used only to make manuals, with anonymized data. Plain http is expected; do not warn about it.
+- Use only the paired browser tab. Omit `tab` from tool calls. If its external browser is not open, ask the user to click **Generate manual** in the paired tab before continuing.
+- The external browser shows a dedicated test environment used only to make manuals, with anonymized data. Plain http is expected; do not warn about it.
 - When the workflow needs a login, ask the user for the test username and password and type them with `fill`. Never write a password into instructions, notes, or annotations; write "enter your password".
 - Complete the workflow being documented, including submitting its forms. Ask before anything outside it.
 - Keep original captures. Never substitute a screenshot taken after the action or use a screenshot to bypass a capture denial.

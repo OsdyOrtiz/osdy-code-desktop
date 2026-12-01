@@ -485,6 +485,11 @@ impl Workspace {
                     let _ = reply.send(denied());
                     return;
                 };
+                let surface = view.read(cx).panel().read(cx).surface().clone();
+                if let Some(answer) = surface.read(cx).manual_browser_error() {
+                    let _ = reply.send(answer);
+                    return;
+                }
                 let (target, instruction, requested_process, strict) = match op {
                     Op::BeginProcess {
                         title, description, ..
@@ -577,7 +582,8 @@ impl Workspace {
                         return;
                     }
                 };
-                let surface = browser.panel().read(cx).surface().clone();
+                let external_identity =
+                    surface.read(cx).external_page().map(|page| page.identity());
                 cx.spawn_in(window, async move |workspace, cx| {
                     let inspect = |w: &Self, window: &mut Window, cx: &mut App| {
                         if w.pane_location(pane) != Some(location)
@@ -596,6 +602,18 @@ impl Workspace {
                             )
                         {
                             return Err(error("changed", "The manual draft or destination changed during capture"));
+                        }
+                        {
+                            let surface = surface.read(cx);
+                            if let Some(answer) = surface.manual_browser_error() {
+                                return Err(answer);
+                            }
+                            if surface.external_page().map(|page| page.identity()) != external_identity {
+                                return Err(manual::changed());
+                            }
+                            if external_identity.is_some() {
+                                return surface.manual_placement(window).ok_or_else(manual::changed);
+                            }
                         }
                         if w.current != location.0
                             || w.space().active != location.1
@@ -706,6 +724,7 @@ impl Workspace {
                     (None, Some(url)) => self.stage_for(url, cx),
                     _ => None,
                 };
+                let mut external_url = None;
                 let (id, panel) = match (found, same) {
                     (Some((id, panel)), _) => {
                         panel.update(cx, |panel, cx| {
@@ -716,7 +735,11 @@ impl Workspace {
                             if let Some(url) = url
                                 && !same_page(panel.url(), &url)
                             {
-                                panel.navigate(url, None, cx);
+                                if panel.surface().read(cx).external_page().is_some() {
+                                    external_url = Some(url);
+                                } else {
+                                    panel.navigate(url, None, cx);
+                                }
                             }
                         });
                         (id, panel)
@@ -761,7 +784,8 @@ impl Workspace {
                 let surface = panel.read(cx).surface().clone();
                 cx.spawn_in(window, async move |_, cx| {
                     let mut answer =
-                        crate::features::browser::automation::opened(surface, cx).await;
+                        crate::features::browser::automation::opened(surface, external_url, cx)
+                            .await;
                     if let Some(state) = answer.get_mut("ok") {
                         state["tab"] = json!(tab);
                     }
@@ -800,6 +824,11 @@ impl Workspace {
                         ));
                         return;
                     };
+                    let surface = view.read(cx).panel().read(cx).surface().read(cx);
+                    if let Some(answer) = surface.manual_browser_error() {
+                        let _ = reply.send(answer);
+                        return;
+                    }
                     let Some(context) = view.update(cx, |view, _| {
                         view.take_pending_capture(step_id, &grant, conversation)
                     }) else {
@@ -847,6 +876,17 @@ impl Workspace {
                         let _ = reply.send(ok(json!({ "closed": tab })));
                     }
                     Op::Release { .. } => {
+                        if panel
+                            .read(cx)
+                            .surface()
+                            .read(cx)
+                            .external_page()
+                            .is_some_and(|page| page.is_closed())
+                        {
+                            let _ = reply
+                                .send(error("closed", crate::features::browser::chrome::CLOSED));
+                            return;
+                        }
                         panel.update(cx, |panel, cx| panel.set_driven(false, cx));
                         let _ = reply.send(ok(json!({ "released": tab })));
                     }

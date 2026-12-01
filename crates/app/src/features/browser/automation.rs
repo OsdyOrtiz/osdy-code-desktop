@@ -1,8 +1,7 @@
 //! Running a `gentle-browser` operation in a page: the page script
 //! (`automation.js`) is loaded on demand, an operation is started in it and
-//! its answer polled, since a page's promises can't be awaited from outside.
-//! What doesn't happen inside the page (navigating, the screenshot) goes
-//! through the native view. The window side (finding, opening and closing
+//! its answer polled after the immediate acknowledgment.
+//! Navigation and screenshots use the native view or the attached CDP page. The window side (finding, opening and closing
 //! pages) is `workspace::stages`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +11,7 @@ use gentle_core::browser::{Action, Op, Target, error, eval_script, ok, run_scrip
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use super::{WebSurface, manual::CaptureContext};
+use super::{WebSurface, chrome, manual::CaptureContext};
 
 const SCRIPT: &str = include_str!("automation.js");
 /// How often a running operation is asked for its answer.
@@ -56,7 +55,13 @@ pub(in crate::features) async fn run(
         Op::Forward { .. } => history(&surface, 1, deadline, cx).await,
         Op::Reload { .. } => match mark(&surface, cx).await {
             Ok(mark) => {
-                surface.update(cx, |s, cx| s.reload(cx));
+                if let Some(page) = surface.read_with(cx, |s, _| s.external_page().cloned()) {
+                    if let Err(message) = page.reload().await {
+                        return cdp_error(message);
+                    }
+                } else {
+                    surface.update(cx, |s, cx| s.reload(cx));
+                }
                 left(&surface, &mark, cx).await;
                 settle(&surface, deadline, cx).await.map(ok)
             }
@@ -128,15 +133,20 @@ pub(super) fn next_id_after(floor: u64) -> String {
 }
 
 /// A page an agent just opened: wait until it loaded; its state.
-pub async fn opened(surface: Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Value {
+pub async fn opened(
+    surface: Entity<WebSurface>,
+    url: Option<String>,
+    cx: &mut AsyncWindowContext,
+) -> Value {
     if let Err(answer) = running(&surface, cx).await {
         return answer;
     }
     let deadline = Instant::now() + Duration::from_secs(60);
-    settle(&surface, deadline, cx)
-        .await
-        .map(ok)
-        .unwrap_or_else(|answer| answer)
+    let result = match url {
+        Some(url) => goto(&surface, url, deadline, cx).await,
+        None => settle(&surface, deadline, cx).await.map(ok),
+    };
+    result.unwrap_or_else(|answer| answer)
 }
 
 fn needs_target(action: Action) -> bool {
@@ -149,22 +159,23 @@ async fn running(surface: &Entity<WebSurface>, cx: &mut AsyncWindowContext) -> R
     loop {
         let state = surface.update_in(cx, |s, window, cx| {
             s.ensure_running(window, cx);
-            (s.is_running(), s.failure())
+            (s.is_running(), s.failure(), s.external_page().is_some())
         });
         match state {
-            Ok((true, _)) => return Ok(()),
-            Ok((false, Some(failure))) => return Err(error("unsupported", failure)),
+            Ok((true, _, _)) => return Ok(()),
+            Ok((false, _, true)) => return Err(cdp_error(chrome::CLOSED.into())),
+            Ok((false, Some(failure), _)) => return Err(error("unsupported", failure)),
             Err(_) => return Err(error("closed", "the page was closed")),
-            Ok((false, None)) if Instant::now() > until => {
+            Ok((false, None, false)) if Instant::now() > until => {
                 return Err(error("timeout", "the page didn't start"));
             }
-            Ok((false, None)) => cx.background_executor().timer(POLL).await,
+            Ok((false, None, false)) => cx.background_executor().timer(POLL).await,
         }
     }
 }
 
 /// Run `script` in the page; its value, as JSON text.
-async fn evaluate(
+pub(super) async fn evaluate(
     surface: &Entity<WebSurface>,
     script: &str,
     cx: &mut AsyncWindowContext,
@@ -184,7 +195,25 @@ async fn evaluate(
         None
     })
     .await
-    .ok_or_else(|| error("timeout", "the page didn't answer (still loading?)"))
+    .ok_or_else(|| error("timeout", "the page didn't answer (still loading?)"))?
+    .map_err(cdp_error)
+}
+
+pub(super) fn cdp_error(message: String) -> Value {
+    error(
+        if message == chrome::CLOSED {
+            "closed"
+        } else {
+            "failed"
+        },
+        message,
+    )
+}
+
+fn external_closed(surface: &Entity<WebSurface>, cx: &AsyncWindowContext) -> bool {
+    surface.read_with(cx, |s, _| {
+        s.external_page().is_some_and(chrome::Page::is_closed)
+    })
 }
 
 /// The page script's string answer: the JSON value is a string.
@@ -229,6 +258,7 @@ async fn answer(
                     Err(json!({ "error": reply.get("error").cloned().unwrap_or(Value::Null) }))
                 };
             }
+            Err(_) if external_closed(surface, cx) => return Err(cdp_error(chrome::CLOSED.into())),
             // Still running; a page between loads doesn't answer at all.
             Ok(_) | Err(_) => {}
         }
@@ -298,6 +328,9 @@ async fn settle(
         {
             return Ok(reply["ok"].clone());
         }
+        if external_closed(surface, cx) {
+            return Err(cdp_error(chrome::CLOSED.into()));
+        }
         if Instant::now() > deadline {
             return Err(error("timeout", "the page didn't finish loading"));
         }
@@ -333,6 +366,9 @@ async fn left(surface: &Entity<WebSurface>, id: &str, cx: &mut AsyncWindowContex
         {
             return;
         }
+        if external_closed(surface, cx) {
+            return;
+        }
         cx.background_executor().timer(POLL).await;
     }
 }
@@ -347,7 +383,14 @@ async fn goto(
         return Err(error("bad_url", "only http(s) pages open here"));
     }
     let mark = mark(surface, cx).await?;
-    surface.update(cx, |s, cx| s.load(url, cx));
+    if let Some(page) = surface.read_with(cx, |s, _| s.external_page().cloned()) {
+        if !gentle_core::web_browsers::is_web_url(&url) {
+            return Err(error("bad_url", "only http(s) pages open here"));
+        }
+        page.navigate(&url).await.map_err(cdp_error)?;
+    } else {
+        surface.update(cx, |s, cx| s.load(url, cx));
+    }
     left(surface, &mark, cx).await;
     settle(surface, deadline, cx).await.map(ok)
 }
@@ -359,8 +402,12 @@ async fn history(
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, Value> {
     let mark = mark(surface, cx).await?;
-    let id = next_id();
-    start(surface, &run_script(&id, "history", &json!([step])), cx).await?;
+    if let Some(page) = surface.read_with(cx, |s, _| s.external_page().cloned()) {
+        page.history(step).await.map_err(cdp_error)?;
+    } else {
+        let id = next_id();
+        start(surface, &run_script(&id, "history", &json!([step])), cx).await?;
+    }
     left(surface, &mark, cx).await;
     settle(surface, deadline, cx).await.map(ok)
 }
@@ -386,7 +433,7 @@ async fn screenshot(
     })
     .await
     .ok_or_else(|| error("timeout", "no picture of the page came"))?
-    .map_err(|message| error("failed", message))?;
+    .map_err(cdp_error)?;
     let (width, height) = image::load_from_memory(&png)
         .map(|image| (image.width(), image.height()))
         .unwrap_or((0, 0));

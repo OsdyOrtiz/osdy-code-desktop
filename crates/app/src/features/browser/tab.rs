@@ -5,6 +5,7 @@ use std::{collections::HashMap, path::PathBuf};
 use gentle_core::manual::{Capture, Draft};
 use gentle_core::web::BLANK_PAGE;
 use gentle_core::web_browsers::is_web_url;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::Position;
 
 use super::*;
@@ -34,6 +35,9 @@ pub struct BrowserView {
     agent: Option<FloatingAgent>,
     agent_resume: Option<PathBuf>,
     manual_draft: Draft,
+    manual_start: Option<Task<()>>,
+    #[cfg(test)]
+    manual_launch_fixture: Option<Result<(), &'static str>>,
     manual_generation: u64,
     pending_captures: HashMap<String, PendingCapture>,
     _observe: Subscription,
@@ -74,6 +78,9 @@ impl BrowserView {
             agent: None,
             agent_resume: None,
             manual_draft: Draft::default(),
+            manual_start: None,
+            #[cfg(test)]
+            manual_launch_fixture: None,
             manual_generation: 0,
             pending_captures: HashMap::new(),
             _observe: observe,
@@ -291,6 +298,77 @@ impl BrowserView {
     }
 
     fn draft_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manual_start.is_some() {
+            return;
+        }
+        self.manual_error(None, cx);
+        #[cfg(test)]
+        if let Some(result) = self.manual_launch_fixture {
+            match result {
+                Ok(()) => self.prefill_manual_prompt(window, cx),
+                Err(message) => self.manual_error(Some(message.into()), cx),
+            }
+            return;
+        }
+        let panel = self.panel.read(cx);
+        let surface = panel.surface().clone();
+        if surface
+            .read(cx)
+            .external_page()
+            .is_some_and(|page| !page.is_closed())
+        {
+            self.prefill_manual_prompt(window, cx);
+            return;
+        }
+        let url = panel.url().to_owned();
+        let chosen = external::browser(cx);
+        let closing = surface.update(cx, |surface, _| surface.close_external());
+        let navigation = async_channel::bounded(1);
+        let sender = navigation.0.clone();
+        let launch = cx.background_spawn(async move {
+            if let Some(closing) = closing {
+                let _ = closing.recv().await;
+            }
+            chrome::start(chosen, &url, sender).await
+        });
+        self.manual_start = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = launch.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.manual_start = None;
+                match result {
+                    Ok(browser) => {
+                        surface.update(cx, |surface, cx| {
+                            surface.set_external(browser, navigation, cx)
+                        });
+                        this.prefill_manual_prompt(window, cx);
+                    }
+                    Err(message) => this.manual_error(Some(message), cx),
+                }
+                this.refresh_agent_ui(cx);
+            });
+        }));
+        self.refresh_agent_ui(cx);
+    }
+
+    fn manual_error(&self, message: Option<String>, cx: &mut Context<Self>) {
+        self.panel.update(cx, |panel, cx| {
+            panel.manual_error = message;
+            cx.notify();
+        });
+    }
+
+    pub(in crate::features) fn close_manual_browser(&mut self, cx: &mut Context<Self>) {
+        self.manual_start = None;
+        self.panel
+            .read(cx)
+            .surface()
+            .clone()
+            .update(cx, |surface, _| {
+                surface.close_external();
+            });
+    }
+
+    fn prefill_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.agent_shown() {
             self.toggle_agent(window, cx);
         } else if let Some(agent) = &self.agent {
@@ -424,6 +502,35 @@ impl Render for BrowserView {
     }
 }
 
+/// The tab's left-column content (below the tab's own header).
+pub(super) fn page_column(panel: &BrowserPanel, cx: &mut Context<BrowserPanel>) -> AnyElement {
+    let content = if panel.surface().read(cx).external_page().is_some() {
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .text_color(ui::muted())
+            .child(t("The manual page is in the external browser."))
+            .into_any_element()
+    } else {
+        panel.body(cx).into_any_element()
+    };
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .children(panel.manual_error.as_ref().map(|message| {
+            div()
+                .px_3()
+                .pb_2()
+                .text_color(ui::muted())
+                .child(message.clone())
+        }))
+        .child(content)
+        .into_any_element()
+}
+
 pub(super) fn allowed_address(url: &str) -> bool {
     url == BLANK_PAGE || is_web_url(url)
 }
@@ -475,13 +582,17 @@ impl Address {
             })
     }
 
-    pub(super) fn manual_button(&self) -> impl IntoElement {
+    pub(super) fn manual_button(&self, cx: &App) -> impl IntoElement {
         let owner = self.owner.clone();
+        let starting = owner
+            .upgrade()
+            .is_some_and(|view| view.read(cx).manual_start.is_some());
         Button::new("browser-tab-manual")
             .debug_selector(|| "browser-tab-manual".into())
             .ghost()
             .xsmall()
             .label(t("Generate manual"))
+            .disabled(starting)
             .on_click(move |_, window, cx| {
                 let _ = owner.update(cx, |view, cx| view.draft_manual_prompt(window, cx));
             })
@@ -535,6 +646,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut view = BrowserView::new(cwd.clone(), window, cx);
             view.bind_pane(9, cwd);
+            view.manual_launch_fixture = Some(Ok(()));
             view
         });
         cx.run_until_parked();
@@ -602,6 +714,25 @@ mod tests {
             view.update_in(cx, BrowserView::end_agent);
             cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    fn generate_manual_without_a_supported_browser_keeps_the_native_tab(cx: &mut TestAppContext) {
+        let (view, cx) = manual_browser(cx);
+        view.update_in(cx, |view, _, _| {
+            view.manual_launch_fixture = Some(Err(super::chrome::NOT_INSTALLED))
+        });
+        click_manual(cx);
+        view.read_with(cx, |view, cx| {
+            let panel = view.panel().read(cx);
+            assert_eq!(
+                panel.manual_error.as_deref(),
+                Some(super::chrome::NOT_INSTALLED)
+            );
+            assert!(panel.surface().read(cx).external_page().is_none());
+            assert!(view.agent_session().is_none());
+            assert!(view.manual_draft().processes().is_empty());
+        });
     }
 
     #[gpui::test]

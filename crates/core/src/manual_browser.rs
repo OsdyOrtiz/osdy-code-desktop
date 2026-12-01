@@ -1,0 +1,301 @@
+//! Chromium launch and CDP wire rules for browser manuals.
+
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+use serde_json::{Value, json};
+
+use crate::{
+    ides::Os,
+    web_browsers::{BROWSERS, WebBrowser, is_web_url},
+};
+
+pub const VIEWPORT: [u32; 2] = [1440, 900];
+
+/// Ignore infinite animations such as spinners. The deadline also covers
+/// pages where animation frames stop arriving.
+pub const SETTLE_ANIMATIONS: &str = r#"new Promise(resolve => {
+    let frameId;
+    const deadline = setTimeout(() => {
+        cancelAnimationFrame(frameId);
+        resolve();
+    }, 3000);
+    let quiet = 0;
+    function frame() {
+        const running = document.getAnimations().some(animation =>
+            animation.playState === "running" &&
+            Number.isFinite(animation.effect?.getComputedTiming().endTime));
+        quiet = running ? 0 : quiet + 1;
+        if (quiet > 2) {
+            clearTimeout(deadline);
+            resolve();
+        } else {
+            frameId = requestAnimationFrame(frame);
+        }
+    }
+    frame();
+})"#;
+
+pub fn candidates(chosen: Option<&WebBrowser>) -> Vec<&'static WebBrowser> {
+    let mut ids = ["chrome", "edge", "brave", "chromium"];
+    if let Some(index) = chosen.and_then(|browser| ids.iter().position(|id| *id == browser.id)) {
+        ids[..=index].rotate_right(1);
+    }
+    ids.iter()
+        .filter_map(|id| BROWSERS.iter().find(|browser| browser.id == *id))
+        .collect()
+}
+
+pub fn program(os: Os, found: &Path) -> PathBuf {
+    match (os, found.file_stem()) {
+        (Os::Mac, Some(executable)) => found.join("Contents/MacOS").join(executable),
+        _ => found.into(),
+    }
+}
+
+pub fn launch_args(profile: &Path, url: &str, handles: Option<(usize, usize)>) -> Vec<OsString> {
+    let mut args = vec![OsString::from("--remote-debugging-pipe")];
+    if let Some((read, write)) = handles {
+        args.push(format!("--remote-debugging-io-pipes={read},{write}").into());
+    }
+    let mut profile_arg = OsString::from("--user-data-dir=");
+    profile_arg.push(profile);
+    args.push(profile_arg);
+    args.extend(
+        [
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--window-size=1600,1050",
+        ]
+        .map(OsString::from),
+    );
+    if is_web_url(url) {
+        args.push(url.into());
+    }
+    args
+}
+
+pub fn encode(id: u64, method: &str, params: Value, session: Option<&str>) -> Vec<u8> {
+    let mut message = json!({"id": id, "method": method, "params": params});
+    if let Some(session) = session {
+        message["sessionId"] = json!(session);
+    }
+    let mut bytes = serde_json::to_vec(&message).expect("JSON value serializes");
+    bytes.push(0);
+    bytes
+}
+
+pub fn frames(pending: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
+    let mut messages = Vec::new();
+    let mut parts = chunk.split(|byte| *byte == 0);
+    let mut part = parts.next().unwrap_or_default();
+    for next in parts {
+        pending.extend_from_slice(part);
+        messages.push(std::mem::take(pending));
+        part = next;
+    }
+    pending.extend_from_slice(part);
+    messages
+}
+
+/// Chrome's result envelope, not the outer CDP reply with its request ID.
+pub fn evaluate_result(reply: &Value) -> Result<String, String> {
+    if let Some(exception) = reply.get("exceptionDetails") {
+        return Err(exception["exception"]["description"]
+            .as_str()
+            .or_else(|| exception["text"].as_str())
+            .unwrap_or("JavaScript evaluation failed")
+            .to_owned());
+    }
+    let value = reply
+        .get("result")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Invalid browser evaluation reply".to_owned())?;
+    Ok(value.get("value").unwrap_or(&Value::Null).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ides::{Base, Lookup},
+        web_browsers::choice,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn only_supported_browsers_with_the_chosen_one_first() {
+        let ids = |chosen| candidates(chosen).iter().map(|b| b.id).collect::<Vec<_>>();
+        let order = ["chrome", "edge", "brave", "chromium"];
+        assert_eq!(ids(None), order);
+        assert_eq!(ids(choice(&json!("firefox"))), order);
+        assert_eq!(
+            ids(choice(&json!("brave"))),
+            ["brave", "chrome", "edge", "chromium"]
+        );
+        let chrome = choice(&json!("chrome")).unwrap();
+        assert_eq!(
+            chrome.pipe_lookups(Os::Linux),
+            [
+                Lookup::Command("google-chrome"),
+                Lookup::Command("google-chrome-stable")
+            ]
+        );
+        assert_eq!(
+            chrome.pipe_lookups(Os::Mac)[0],
+            Lookup::Path(Base::Root, "Applications/Google Chrome.app".into())
+        );
+        assert_eq!(
+            chrome.pipe_lookups(Os::Windows),
+            chrome.lookups(Os::Windows)
+        );
+    }
+
+    #[test]
+    fn launch_runs_the_executable_and_passes_only_safe_arguments() {
+        for name in [
+            "Google Chrome",
+            "Microsoft Edge",
+            "Brave Browser",
+            "Chromium",
+        ] {
+            let bundle = format!("/Applications/{name}.app");
+            assert_eq!(
+                program(Os::Mac, Path::new(&bundle)),
+                PathBuf::from(format!("{bundle}/Contents/MacOS/{name}"))
+            );
+        }
+        for (os, exe) in [
+            (Os::Linux, "/usr/bin/chromium"),
+            (
+                Os::Windows,
+                "C:/Program Files/Google/Chrome/Application/chrome.exe",
+            ),
+        ] {
+            assert_eq!(program(os, Path::new(exe)), PathBuf::from(exe));
+        }
+        let profile = Path::new("App Data/manual-browser");
+        let common = [
+            "--user-data-dir=App Data/manual-browser",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--window-size=1600,1050",
+        ];
+        let web = "http://localhost:8000/";
+        assert_eq!(
+            launch_args(profile, web, None),
+            ["--remote-debugging-pipe"]
+                .into_iter()
+                .chain(common)
+                .chain([web])
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            launch_args(profile, web, Some((100, 200))),
+            [
+                "--remote-debugging-pipe",
+                "--remote-debugging-io-pipes=100,200"
+            ]
+            .into_iter()
+            .chain(common)
+            .chain([web])
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+        );
+        for url in [
+            "about:blank",
+            "--remote-debugging-port=9222",
+            "file:///some/file",
+            "https://example.org/ bad",
+        ] {
+            assert_eq!(
+                launch_args(profile, url, None),
+                ["--remote-debugging-pipe"]
+                    .into_iter()
+                    .chain(common)
+                    .map(OsString::from)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(VIEWPORT, [1440, 900]);
+    }
+
+    #[test]
+    fn cdp_is_json_with_nul_terminated_frames_across_partial_reads() {
+        let first = encode(1, "Target.getTargets", json!({}), None);
+        let second = encode(
+            2,
+            "Runtime.evaluate",
+            json!({"expression":"'a\0b'"}),
+            Some("s"),
+        );
+        assert_eq!(first.last(), Some(&0));
+        assert_eq!(second.last(), Some(&0));
+        let mut pending = vec![];
+        assert!(frames(&mut pending, &first[..3]).is_empty());
+        let mut middle = first[3..].to_vec();
+        middle.extend_from_slice(&second[..2]);
+        let decoded = frames(&mut pending, &middle);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&decoded[0]).unwrap(),
+            json!({"id":1,"method":"Target.getTargets","params":{}})
+        );
+        assert_eq!(pending, second[..2]);
+        let last = [&second[2..], &first].concat();
+        let decoded = frames(&mut pending, &last);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&decoded[0]).unwrap(),
+            json!({"id":2,"method":"Runtime.evaluate","params":{"expression":"'a\0b'"},"sessionId":"s"})
+        );
+        assert_eq!(decoded[1], first[..first.len() - 1]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn evaluate_normalizes_strings_values_undefined_and_exceptions() {
+        for value in [
+            json!("started"),
+            json!("started:paired"),
+            json!("a\"b\nc"),
+            json!({"ready":true}),
+            json!(123),
+            Value::Null,
+        ] {
+            assert_eq!(
+                evaluate_result(&json!({"result":{"value":value}})),
+                Ok(value.to_string())
+            );
+        }
+        for result in [
+            json!({"type":"undefined"}),
+            json!({"type":"number","unserializableValue":"NaN"}),
+        ] {
+            assert_eq!(
+                evaluate_result(&json!({"result":result})),
+                Ok("null".into())
+            );
+        }
+        assert_eq!(
+            evaluate_result(
+                &json!({"exceptionDetails":{"text":"Uncaught","exception":{"description":"Error: failed"}}})
+            ),
+            Err("Error: failed".into())
+        );
+        assert_eq!(
+            evaluate_result(&json!({"exceptionDetails":{"text":"Uncaught"}})),
+            Err("Uncaught".into())
+        );
+        assert!(evaluate_result(&json!({})).is_err());
+    }
+}

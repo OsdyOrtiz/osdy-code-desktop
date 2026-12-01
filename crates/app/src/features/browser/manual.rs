@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use gentle_core::browser::{Target, error};
 use gentle_core::manual::{Capture, Mark, Rectangle};
+use gentle_core::manual_browser::{SETTLE_ANIMATIONS, VIEWPORT};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -28,9 +29,18 @@ pub(in crate::features) fn new_grant() -> Option<String> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(in crate::features) struct Placement {
-    pub epoch: u64,
-    pub frame: [f64; 4],
+pub(in crate::features) enum Placement {
+    Native { epoch: u64, frame: [f64; 4] },
+    External(u64),
+}
+
+impl Placement {
+    fn raster(self, viewport: [f64; 2], dpr: f64) -> Option<[f64; 2]> {
+        match self {
+            Self::Native { .. } => None,
+            Self::External(_) => Some(viewport.map(|css| (css * dpr).round())),
+        }
+    }
 }
 
 pub(super) fn matching_frame(actual: [f64; 4], expected: Bounds<Pixels>, scale: f64) -> bool {
@@ -83,7 +93,13 @@ impl Measurement {
         let [w, h] = self.viewport;
         let [left, top, width, height] = self.rect;
         let [visual_w, visual_h, _, _, dpr] = self.view;
-        let [_, _, native_w, native_h] = place.frame;
+        let matches_viewport = match place {
+            Placement::Native {
+                frame: [_, _, native_w, native_h],
+                ..
+            } => proportional(self.viewport, [native_w, native_h]),
+            Placement::External(_) => self.viewport == VIEWPORT.map(f64::from),
+        };
         if !self
             .rect
             .iter()
@@ -101,7 +117,7 @@ impl Measurement {
             || height <= 0.
             || left + width > w.min(visual_w)
             || top + height > h.min(visual_h)
-            || !proportional(self.viewport, [native_w, native_h])
+            || !matches_viewport
         {
             return Err(hidden("record_step"));
         }
@@ -121,7 +137,12 @@ impl Measurement {
     }
 }
 
-fn viewport_png(png: Vec<u8>, viewport: [f64; 2], marks: Vec<Rectangle>) -> Result<Capture, Value> {
+fn viewport_png(
+    png: Vec<u8>,
+    viewport: [f64; 2],
+    raster: Option<[f64; 2]>,
+    marks: Vec<Rectangle>,
+) -> Result<Capture, Value> {
     let invalid = || {
         error(
             "unsupported",
@@ -133,7 +154,12 @@ fn viewport_png(png: Vec<u8>, viewport: [f64; 2], marks: Vec<Rectangle>) -> Resu
     let dimensions = [image.width(), image.height()];
     if viewport.iter().any(|size| !size.is_finite() || *size <= 0.)
         || dimensions.contains(&0)
-        || !proportional(viewport, dimensions.map(f64::from))
+        || match raster {
+            Some(raster) => {
+                viewport != VIEWPORT.map(f64::from) || raster != dimensions.map(f64::from)
+            }
+            None => !proportional(viewport, dimensions.map(f64::from)),
+        }
     {
         return Err(invalid());
     }
@@ -169,22 +195,42 @@ pub(in crate::features) async fn capture_before_action(
     let deadline = Instant::now() + Duration::from_secs(30);
     let placement = check(cx)?;
     let target = target.map(|target| target.to_json());
-    let before: Prepared =
+    let mut before: Prepared =
         measure(surface, "capturePrepare", json!([target]), deadline, cx).await?;
+    if let Placement::External(identity) = placement {
+        // The preparation may scroll the control into view. Measure its
+        // highlight after that scroll and its animations have settled.
+        settle_animations(surface, identity, cx).await?;
+        let settled: Prepared =
+            measure(surface, "capturePrepare", json!([target]), deadline, cx).await?;
+        if settled.context.document != before.context.document
+            || settled.context.url != before.context.url
+        {
+            return Err(changed());
+        }
+        before = settled;
+    }
     let now = check(cx)?;
     if now != placement {
         return Ok((now, None));
     }
-    let png = native_png(surface, "capture_step", deadline, cx).await;
+    let png = page_png(surface, "capture_step", placement, deadline, cx).await;
     let now = check(cx)?;
     if now != placement {
         return Ok((now, None));
     }
-    let [width, height, ..] = before.context.viewport;
+    let [width, height, _, _, offset_x, offset_y, scale, dpr] = before.context.viewport;
+    if matches!(placement, Placement::External(_))
+        && (scale != 1. || offset_x != 0. || offset_y != 0.)
+    {
+        return Err(changed());
+    }
+    let viewport = [width, height];
+    let raster = placement.raster(viewport, dpr);
     let marks = before.mark.and_then(|mark| mark.mark(placement).ok());
     let capture = cx
         .background_executor()
-        .spawn(async move { viewport_png(png?, [width, height], marks.into_iter().collect()) })
+        .spawn(async move { viewport_png(png?, viewport, raster, marks.into_iter().collect()) })
         .await;
     let after: Result<CaptureContext, _> =
         measure(surface, "captureRecheck", json!([]), deadline, cx).await;
@@ -229,15 +275,20 @@ pub(in crate::features) async fn capture(
     )
     .await?;
     still_placed(cx)?;
+    if let Placement::External(identity) = placement {
+        settle_animations(surface, identity, cx).await?;
+        still_placed(cx)?;
+    }
     let mark = before.mark(placement)?;
-    let png = native_png(surface, "record_step", deadline, cx).await?;
+    let png = page_png(surface, "record_step", placement, deadline, cx).await?;
     still_placed(cx)?;
     // Finish decoding before the final page check, so document drift while
     // decoding cannot pass it. The PNG never goes through a file.
     let viewport = before.viewport;
+    let raster = placement.raster(viewport, before.view[4]);
     let capture = cx
         .background_executor()
-        .spawn(async move { viewport_png(png, viewport, vec![mark]) })
+        .spawn(async move { viewport_png(png, viewport, raster, vec![mark]) })
         .await?;
     still_placed(cx)?;
     let after = measure(surface, "manualRecheck", json!([id]), deadline, cx).await?;
@@ -248,12 +299,54 @@ pub(in crate::features) async fn capture(
     Ok((placement, capture))
 }
 
-async fn native_png(
+fn external_page(
+    surface: &Entity<WebSurface>,
+    identity: u64,
+    cx: &AsyncWindowContext,
+) -> Result<super::chrome::Page, Value> {
+    surface
+        .read_with(cx, |surface, _| surface.external_page().cloned())
+        .filter(|page| page.identity() == identity)
+        .ok_or_else(changed)
+}
+
+async fn settle_animations(
+    surface: &Entity<WebSurface>,
+    identity: u64,
+    cx: &AsyncWindowContext,
+) -> Result<(), Value> {
+    let page = external_page(surface, identity, cx)?;
+    page.evaluate(SETTLE_ANIMATIONS)
+        .await
+        .map(|_| ())
+        .map_err(automation::cdp_error)
+}
+
+async fn page_png(
     surface: &Entity<WebSurface>,
     op: &str,
+    placement: Placement,
     deadline: Instant,
     cx: &mut AsyncWindowContext,
 ) -> Result<Vec<u8>, Value> {
+    if let Placement::External(identity) = placement {
+        let page = external_page(surface, identity, cx)?;
+        // Keep the screenshot on the original session, not its replacement.
+        let picture = cx
+            .background_executor()
+            .spawn(async move { page.screenshot().await });
+        let timer = cx
+            .background_executor()
+            .timer(deadline.saturating_duration_since(Instant::now()));
+        return smol::future::or(
+            async { picture.await.map_err(automation::cdp_error) },
+            async {
+                timer.await;
+                Err(error("timeout", "No picture of the manual step came"))
+            },
+        )
+        .await;
+    }
     let (tx, rx) = async_channel::bounded(1);
     let done: super::Shot = Box::new(move |png| {
         let _ = tx.try_send(png);
@@ -324,7 +417,7 @@ mod tests {
             view: [320., 200., 0., 0., 1.],
         };
         let mark = measurement
-            .mark(Placement {
+            .mark(Placement::Native {
                 epoch: 0,
                 frame: [0., 0., 320., 200.],
             })
@@ -334,7 +427,7 @@ mod tests {
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         let png = png.into_inner();
-        let capture = viewport_png(png.clone(), measurement.viewport, vec![mark]).unwrap();
+        let capture = viewport_png(png.clone(), measurement.viewport, None, vec![mark]).unwrap();
         let mut draft = Draft::default();
         let id = draft.append_step("g1", "Continue".into(), capture);
         let file = format!("capture-{}.png", "0".repeat(64));

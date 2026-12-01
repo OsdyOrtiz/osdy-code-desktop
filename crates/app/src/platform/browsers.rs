@@ -25,6 +25,19 @@ pub fn locate(browser: &'static WebBrowser) -> Option<Installed> {
     Some(Installed { browser, path })
 }
 
+/// An installed Chromium executable that can receive the private CDP pipes.
+pub fn locate_manual(chosen: Option<&WebBrowser>) -> Option<PathBuf> {
+    use gentle_core::manual_browser::{candidates, program};
+    candidates(chosen).into_iter().find_map(|browser| {
+        browser
+            .pipe_lookups(Os::CURRENT)
+            .iter()
+            .filter_map(find)
+            .map(|path| program(Os::CURRENT, &path))
+            .find(|path| path.is_file())
+    })
+}
+
 /// Every catalogued browser present here, in catalog order. Off the main
 /// thread, like [`locate`].
 pub fn detect() -> Vec<Installed> {

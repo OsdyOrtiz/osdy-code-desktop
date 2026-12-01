@@ -46,7 +46,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 		label: "Browser",
 		promptGuidelines: canRecord ? [__BROWSER_MANUAL_SKILL__] : [],
 		description:
-			"Drive a web page in the Osdy Code Desktop browser, where the user watches it. " +
+			"Drive a web page in Osdy Code Desktop or the external browser opened by Generate manual. " +
 			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). " +
 			"tabs lists cards and workspace browser tabs; address a browser tab by its tab-<pane id> name. snapshot {tab, text?, root?} is an outline with refs (e12) to act on. " +
 			"click / hover / focus / check / uncheck {tab, target}; fill {tab, target, text}; type {tab, target?, text}; select {tab, target, text: option}; " +
@@ -56,11 +56,11 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			"Targets: a ref (e12), text/<text>, aria/[role/]<name>, xpath/<path>, or CSS. Take a snapshot after the page changes; refs go stale. " +
 			"A link or form that loads a new page answers with that page (navigated: true); a single-page app may change a moment after the answer, so wait for what you expect before reading it." +
 			(pairedTab
-				? ` This conversation is paired with browser tab ${pairedTab}, the page the user is looking at: omit tab to act on it, and open {url} without a name loads the URL in it ` +
+				? ` This conversation is paired with browser tab ${pairedTab}: omit tab to act on it, and open {url} without a name loads the URL in it ` +
 					"instead of opening a new card. Don't use gentle-open here: it opens a separate card."
 				: "") +
 			(canRecord
-				? " Call begin_process {title, description} once for each new process; use its process_id on every step in that process. Call capture_step {instruction, target?, process_id?} before each meaningful action to save the original viewport in this tab's manual draft. The optional target may scroll into view; an uncertain mark does not reject the step. Pass the returned ID as step_id to the next click, fill, press, select, check or uncheck. Unknown, consumed, or foreign IDs are rejected as not_found without acting. A successful action with step_id returns step: {id, paired}; paired: false means the step stays pending. Never replace its image with a post-action screenshot. capture_step returns the ID in ok, dimensions [width, height] (null without an image), and the normalized target_rect (null if unavailable). After capturing, use annotate_step {step_id, crop?, marks} to replace the crop and highlights when assembling the draft. Use target_rect as a guide. Crop and up to 16 marks use 0..1 coordinates on the original image, not the crop. Omit crop or pass empty marks to clear them. record_step {target, instruction, process_id?} is an optional strict shortcut and needs a stable top-document selector, not an e12 ref."
+				? " Manual operations require Generate manual to open the tab’s external browser. Call begin_process {title, description} once for each new process; use its process_id on every step in that process. Call capture_step {instruction, target?, process_id?} before each meaningful action to save the original viewport in this tab's manual draft. The optional target may scroll into view; an uncertain mark does not reject the step. Pass the returned ID as step_id to the next click, fill, press, select, check or uncheck. Unknown, consumed, or foreign IDs are rejected as not_found without acting. A successful action with step_id returns step: {id, paired}; paired: false means the step stays pending. Never replace its image with a post-action screenshot. capture_step returns the ID in ok, dimensions [width, height] (null without an image), and the normalized target_rect (null if unavailable). After capturing, use annotate_step {step_id, crop?, marks} to replace the crop and highlights when assembling the draft. Use target_rect as a guide. Crop and up to 16 marks use 0..1 coordinates on the original image, not the crop. Omit crop or pass empty marks to clear them. record_step {target, instruction, process_id?} is an optional strict shortcut and needs a stable top-document selector, not an e12 ref."
 				: ""),
 		parameters: Type.Object({
 			op: StringEnum(canRecord ? [...OPS, "begin_process", "capture_step", "annotate_step", "record_step"] : OPS, { description: "What to do" }),
@@ -80,7 +80,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			url: Type.Optional(Type.String()),
 			name: Type.Optional(Type.String({ description: "open: the page's name" })),
 			profile: Type.Optional(Type.String({ description: "open: agent, shared, private, repo:<path>, session:<id>, or a profile name" })),
-			hidden: Type.Optional(Type.Boolean({ description: "open: keep it out of sight (still live)" })),
+			hidden: Type.Optional(Type.Boolean({ description: "open: keep the app page out of sight (still live); does not hide the external manual browser" })),
 			target: Type.Optional(Type.String()),
 			text: Type.Optional(Type.String({ description: "fill/type text, select option, press keys" })),
 			js: Type.Optional(Type.String()),
