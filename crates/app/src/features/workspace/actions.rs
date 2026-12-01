@@ -220,8 +220,7 @@ impl Workspace {
     }
 
     pub(super) fn request_sidebar(&mut self, cx: &mut Context<Self>) {
-        if self.sidebar_visible && self.files_sidebar_motion.suspended && !self.files_rail_expanded
-        {
+        if self.sidebar_visible && self.files_sidebar_motion.suspended {
             self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
             cx.notify();
         } else {
@@ -230,10 +229,6 @@ impl Workspace {
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        if self.files_rail_expanded {
-            self.set_files_rail_expanded(false, cx);
-            return;
-        }
         self.files_sidebar_motion
             .retarget(self.sidebar_visible, cx.reduce_motion());
         self.sidebar_visible = !self.sidebar_visible;
@@ -254,51 +249,31 @@ impl Workspace {
         compact: bool,
         cx: &mut Context<Self>,
     ) {
-        let was_rail = self.files_dock_is_rail();
-        let style_changed = shown && self.files_sidebar_compact != compact;
         if shown {
-            self.files_sidebar_compact = compact;
-        }
-        self.files_rail_expanded = false;
-        let rail_changed = was_rail != self.files_dock_is_rail();
-        if rail_changed {
-            self.files_sidebar_motion.revision += 1;
+            self.set_files_sidebar_compact(compact, cx);
         }
         if self.sidebar_visible != shown {
             self.toggle_sidebar(cx);
-        } else {
-            if style_changed {
-                self.schedule_save(cx);
-            }
-            if style_changed || rail_changed {
-                cx.notify();
-            }
         }
     }
 
-    /// Temporarily leave or return to the configured icon rail.
-    pub(crate) fn set_files_rail_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        if !self.files_sidebar_compact
-            || !self.sidebar_visible
-            || self.files_rail_expanded == expanded
-        {
+    pub(crate) fn toggle_files_sidebar_compact(&mut self, cx: &mut Context<Self>) {
+        self.set_files_sidebar_compact(!self.files_sidebar_compact, cx);
+    }
+
+    /// Keep the dock visible while switching between its full width and icon rail.
+    pub(crate) fn set_files_sidebar_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.files_sidebar_compact == compact {
             return;
         }
-        self.files_rail_expanded = expanded;
+        self.files_sidebar_compact = compact;
         self.files_sidebar_motion.revision += 1;
+        self.schedule_save(cx);
         cx.notify();
     }
 
     pub fn files_sidebar_compact(&self) -> bool {
         self.files_sidebar_compact
-    }
-
-    pub(crate) fn files_dock_is_rail(&self) -> bool {
-        self.files_sidebar_compact && !self.files_rail_expanded
-    }
-
-    pub(crate) fn files_rail_expanded(&self) -> bool {
-        self.files_rail_expanded
     }
 
     /// The right Files sidebar polls only while it is visible, regardless

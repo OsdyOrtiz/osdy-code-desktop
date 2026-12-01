@@ -353,7 +353,6 @@ mod tests {
                     files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                     sidebar_compact: false,
                     files_sidebar_compact: false,
-                    files_rail_expanded: false,
                     badge_picker: None,
                     open_menu: None,
                     workspace_rename: None,

@@ -168,11 +168,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Arrastra para cambiar el tamaño · haz doble clic para restablecerlo"
         }
         "Commands ({shortcut})" => "Comandos ({shortcut})",
-        "Hide Files sidebar ({shortcut})" => "Ocultar la barra de archivos ({shortcut})",
-        "Show Files sidebar ({shortcut})" => "Mostrar la barra de archivos ({shortcut})",
+        "Show Files sidebar" => "Mostrar la barra de archivos",
         "Expand Files sidebar" => "Expandir la barra de archivos",
         "Compact Files sidebar" => "Compactar la barra de archivos",
-        "Compact Files sidebar ({shortcut})" => "Compactar la barra de archivos ({shortcut})",
         "Devices: simulators and emulators" => "Dispositivos: simuladores y emuladores",
         "{activity} in background" => "{activity} en segundo plano",
         " and " => " y ",

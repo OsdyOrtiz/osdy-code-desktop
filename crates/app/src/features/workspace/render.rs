@@ -266,7 +266,7 @@ impl Render for Workspace {
             && devices.mode() == crate::shared::floating::Mode::Floating;
         let dock_overlay = match layout.overlay {
             Some(DockOverlay::Files) => self.sidebar.clone().map(|view| {
-                let width = if self.files_dock_is_rail() {
+                let width = if self.files_sidebar_compact {
                     gentle_core::workspaces::layout::COMPACT_TABS_WIDTH
                 } else {
                     self.files_sidebar_width
@@ -569,31 +569,40 @@ impl Render for Workspace {
                                     .child(self.render_screens_menu(cx))
                                     .when(has_files_sidebar, |d| {
                                         d.child(
-                                            Button::new("toggle-sidebar")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(
-                                                    if self.files_rail_expanded || files_shown {
-                                                        IconName::PanelRightClose
-                                                    } else {
-                                                        IconName::PanelRightOpen
-                                                    },
-                                                ))
-                                                .tooltip(
-                                                    crate::shared::i18n::t(
-                                                        if self.files_rail_expanded {
-                                                            "Compact Files sidebar ({shortcut})"
-                                                        } else if files_shown {
-                                                            "Hide Files sidebar ({shortcut})"
+                                            div().debug_selector(|| "toggle-sidebar".into()).child(
+                                                Button::new("toggle-sidebar")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(Icon::new(
+                                                        if !files_shown
+                                                            || self.files_sidebar_compact
+                                                        {
+                                                            IconName::PanelRightOpen
                                                         } else {
-                                                            "Show Files sidebar ({shortcut})"
+                                                            IconName::PanelRightClose
                                                         },
-                                                    )
-                                                    .replace("{shortcut}", &ui::shortcut("B")),
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.request_sidebar(cx)
-                                                })),
+                                                    ))
+                                                    .tooltip(crate::shared::i18n::t(
+                                                        if !files_shown {
+                                                            "Show Files sidebar"
+                                                        } else if self.files_sidebar_compact {
+                                                            "Expand Files sidebar"
+                                                        } else {
+                                                            "Compact Files sidebar"
+                                                        },
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if !files_shown {
+                                                                this.request_sidebar(cx);
+                                                            } else {
+                                                                this.toggle_files_sidebar_compact(
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            ),
                                         )
                                     }),
                             ),
@@ -669,7 +678,7 @@ impl Render for Workspace {
                                     view.cached(StyleRefinement::default().size_full()),
                                 ))
                                 .when(
-                                    !self.files_dock_is_rail()
+                                    !self.files_sidebar_compact
                                         && (files_resizing
                                             || (self.sidebar_visible && !files_moving)),
                                     |column| column.child(self.sidebar_handle(Side::Files, cx)),

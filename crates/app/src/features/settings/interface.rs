@@ -124,8 +124,7 @@ impl SettingsView {
     }
 
     fn select_files_sidebar(&mut self, style: FilesSidebarStyle, cx: &mut Context<Self>) {
-        // Selecting Icon rail again also ends a temporary expansion.
-        if self.files_style() == style && style != FilesSidebarStyle::IconRail {
+        if self.files_style() == style {
             return;
         }
         self.files_sidebar = style != FilesSidebarStyle::Hidden;
