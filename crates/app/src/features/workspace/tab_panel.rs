@@ -1466,6 +1466,29 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn a_new_workspace_opens_an_agent_unless_turned_off(cx: &mut TestAppContext) {
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            let root = std::env::temp_dir().join("gentle-new-workspace-agent");
+            ws.create_workspace(Some("B".into()), root.clone(), window, cx);
+            assert_eq!(ws.current, 1);
+            assert_eq!(ws.space().tabs.len(), 1);
+            let pane = ws.focused_pane().unwrap();
+            assert_eq!(ws.panes[&pane].item.kind, PaneKind::Agent);
+
+            cx.set_global(super::super::new_agent::Choice(false));
+            ws.create_workspace(Some("C".into()), root.clone(), window, cx);
+            assert_eq!(ws.current, 2);
+            assert!(ws.space().tabs.is_empty());
+
+            // Showing a folder that already has a workspace selects it as is.
+            cx.set_global(super::super::new_agent::Choice(true));
+            assert!(!ws.show_folder(std::env::temp_dir(), window, cx));
+            assert_eq!(ws.current, 0);
+            assert!(ws.space().tabs.is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn close_tab_by_id_leaves_other_workspaces_and_tabs_untouched(cx: &mut TestAppContext) {
         with_workspace(
             cx,

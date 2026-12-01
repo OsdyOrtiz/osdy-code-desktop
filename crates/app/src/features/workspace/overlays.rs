@@ -203,9 +203,12 @@ impl Workspace {
                 this.close_overlay(window, cx);
                 match event {
                     ExplorerEvent::OpenAgent(folder) => {
-                        this.show_folder(folder.clone(), window, cx)
+                        if this.show_folder(folder.clone(), window, cx) {
+                            this.open_default_agent(window, cx);
+                        }
                     }
                     ExplorerEvent::OpenTerminal(folder) => {
+                        // Its terminal is the new workspace's first tab.
                         this.show_folder(folder.clone(), window, cx);
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
@@ -218,20 +221,23 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Show the workspace rooted at `folder`, creating it (a new workspace
-    /// opens with an agent tab). `ocd <folder>` and the explorer both land here.
+    /// Show the workspace rooted at `folder`, creating it; whether it was
+    /// created, so the caller opens its first tab (`open_default_agent`
+    /// unless it opens another). `ocd <folder>` and the explorer land here.
     pub(super) fn show_folder(
         &mut self,
         folder: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let folder = workspaces::root_key(folder);
-        let index = match workspaces::find_root(self.spaces.iter().map(|s| &s.root), &folder) {
-            Some(index) => index,
-            None => self.push_space(None, folder),
-        };
+        let (index, created) =
+            match workspaces::find_root(self.spaces.iter().map(|s| &s.root), &folder) {
+                Some(index) => (index, false),
+                None => (self.push_space(None, folder), true),
+            };
         self.switch_workspace(index, window, cx);
+        created
     }
 
     /// Palette → Install `ocd` command; the result arrives as a notification.

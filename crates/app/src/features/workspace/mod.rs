@@ -56,6 +56,7 @@ mod commands;
 pub(crate) mod last_tab;
 mod layout;
 mod menu;
+pub(crate) mod new_agent;
 mod overlays;
 mod panes;
 mod persistence;
@@ -732,18 +733,22 @@ impl Workspace {
                 }
             }
         }
-        let target = match folder {
+        let (target, created) = match folder {
             Some(folder) => match this.spaces.iter().position(|s| s.root == folder) {
-                Some(index) => index,
-                None => this.push_space(None, folder),
+                Some(index) => (index, false),
+                None => (this.push_space(None, folder), true),
             },
-            None if this.spaces.is_empty() => this.push_space(None, crate::cli::default_cwd()),
-            None => this.current,
+            None if this.spaces.is_empty() => {
+                (this.push_space(None, crate::cli::default_cwd()), true)
+            }
+            None => (this.current, false),
         };
         this.current = target;
         if let Some(prompt) = prompt {
             let root = this.space().root.clone();
             this.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
+        } else if created && new_agent::enabled(cx) {
+            this.open_default_agent(window, cx);
         } else {
             let active = this.space().active;
             this.activate(active, window, cx);
@@ -821,12 +826,12 @@ impl Workspace {
             url,
             device,
         } = request;
-        if let Some(folder) = folder {
-            self.show_folder(folder, window, cx);
-        }
+        let created = folder.is_some_and(|folder| self.show_folder(folder, window, cx));
         if let Some(prompt) = prompt {
             let root = self.space().root.clone();
             self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
+        } else if created {
+            self.open_default_agent(window, cx);
         }
         if let Some(url) = url {
             self.open_agent_page(url, None, false, window, cx);

@@ -254,6 +254,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "All" => "Todo",
         "Commands" => "Comandos",
         "Workspaces" => "Espacios de trabajo",
+        "Open an agent" => "Abrir un agente",
+        "Start empty" => "Empezar vacío",
         "Last tab closes" => "Al cerrar la última pestaña",
         "Close workspace" => "Cerrar el espacio de trabajo",
         "Keep it open" => "Mantenerlo abierto",
