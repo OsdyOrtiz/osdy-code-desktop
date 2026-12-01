@@ -66,6 +66,28 @@ const MAXIMUM_MARKS: &str = "A capture can have at most 16 marks.";
 const INVALID_LABEL: &str = "Use up to 40 characters on one line.";
 
 impl ManualEditor {
+    pub(super) fn set_capture_mode(
+        &mut self,
+        step: &str,
+        generation: u64,
+        editing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.image_edit.is_some() != editing {
+            if !editing {
+                self.image_action(step, generation, Action::CommitText, window, cx);
+            }
+            self.image_action(
+                step,
+                generation,
+                if editing { Action::Open } else { Action::Done },
+                window,
+                cx,
+            );
+        }
+    }
+
     fn image_action(
         &mut self,
         step: &str,
@@ -105,6 +127,7 @@ impl ManualEditor {
                 label: None,
                 error: None,
             });
+            self.storyboard_scroll.scroll_to_item(1);
             cx.notify();
             return;
         }
@@ -150,12 +173,14 @@ impl ManualEditor {
             }
             Action::Delete => {
                 edit.gesture = None;
+                window.focus(&edit.focus, cx);
                 if let Some(index) = edit.selected.take() {
                     next.marks.remove(index);
                 }
             }
             Action::Undo | Action::Redo => {
                 edit.gesture = None;
+                window.focus(&edit.focus, cx);
                 let snapshot = if matches!(action, Action::Undo) {
                     edit.history.undo_target()
                 } else {
@@ -320,7 +345,7 @@ impl ManualEditor {
         cx: &Context<Self>,
     ) -> Div {
         let generation = self.generation;
-        let button = |key: &str, label, action: Action, selected| {
+        let button = |key: &str, label, action: Action, selected, hint, disabled| {
             let id = format!("manual-image-{key}");
             let step = step.to_owned();
             Button::new(SharedString::from(id.clone()))
@@ -329,6 +354,8 @@ impl ManualEditor {
                 .xsmall()
                 .selected(selected)
                 .label(t(label))
+                .disabled(disabled)
+                .when_some(hint, |button, hint| button.tooltip(t(hint)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.image_action(&step, generation, Action::CommitText, window, cx);
                     this.image_action(&step, generation, action, window, cx);
@@ -337,8 +364,10 @@ impl ManualEditor {
         let Some(edit) = self.image_edit.as_ref().filter(|edit| edit.step == step) else {
             return div().child(button(
                 &format!("edit-{step}"),
-                "Edit image",
+                "Edit capture",
                 Action::Open,
+                false,
+                None,
                 false,
             ));
         };
@@ -350,13 +379,48 @@ impl ManualEditor {
         );
         let selected = edit.selected.filter(|_| fresh);
         let tools = [
-            ("select", "Select", Tool::Select),
-            ("rectangle", "Rectangle", Tool::Rectangle),
-            ("arrow", "Arrow", Tool::Arrow),
-            ("number", "Number", Tool::Number),
-            ("text", "Text", Tool::Text),
-            ("crop", "Crop", Tool::Crop),
+            (
+                "select",
+                "Select",
+                Tool::Select,
+                "Drag a mark to move it, or drag a handle to adjust it. Double-click a text mark to edit it.",
+            ),
+            (
+                "rectangle",
+                "Rectangle",
+                Tool::Rectangle,
+                "Drag from one corner to the opposite corner to frame an area.",
+            ),
+            (
+                "arrow",
+                "Arrow",
+                Tool::Arrow,
+                "Drag from the tail to the point the arrow should indicate.",
+            ),
+            (
+                "number",
+                "Number",
+                Tool::Number,
+                "Click the image to place the next number.",
+            ),
+            (
+                "text",
+                "Text",
+                Tool::Text,
+                "Click the image, type a label (up to 40 characters), and press Enter.",
+            ),
+            (
+                "crop",
+                "Crop",
+                Tool::Crop,
+                "Drag around the area to keep, or adjust the handles. Cropping keeps the original image intact.",
+            ),
         ];
+        let (active, active_label, _, hint) = tools
+            .iter()
+            .find(|(_, _, tool, _)| *tool == edit.tool)
+            .copied()
+            .expect("each tool has a hint");
         let focus = edit.focus.clone();
         let canvas_step = step.to_owned();
         let key_step = step.to_owned();
@@ -375,6 +439,7 @@ impl ManualEditor {
                     cropping: edit.tool == Tool::Crop,
                 },
                 gesturing: edit.gesture.is_some(),
+                drawing: edit.tool != Tool::Select,
                 label,
             },
             move |event, position, dimensions, window, cx| {
@@ -449,13 +514,58 @@ impl ManualEditor {
                     h_flex()
                         .flex_wrap()
                         .gap_1()
-                        .children(tools.map(|(key, label, tool)| {
-                            button(key, label, Action::Tool(tool), edit.tool == tool)
-                        }))
-                        .when(capture.crop.is_some(), |row| {
-                            row.child(button("clear", "Clear crop", Action::Clear, false))
-                        })
-                        .child(button("done", "Done", Action::Done, false)),
+                        .child(ui::section_label(t("Edit capture")))
+                        .child(button(
+                            "undo",
+                            "Undo",
+                            Action::Undo,
+                            false,
+                            None,
+                            !fresh || edit.history.undo_target().is_none(),
+                        ))
+                        .child(button(
+                            "redo",
+                            "Redo",
+                            Action::Redo,
+                            false,
+                            None,
+                            !fresh || edit.history.redo_target().is_none(),
+                        ))
+                        .child(button(
+                            "done",
+                            "Back to manual",
+                            Action::Done,
+                            false,
+                            None,
+                            false,
+                        )),
+                )
+                .child(h_flex().flex_wrap().gap_1().children(tools.map(
+                    |(key, label, tool, hint)| {
+                        button(
+                            key,
+                            label,
+                            Action::Tool(tool),
+                            edit.tool == tool,
+                            Some(hint),
+                            false,
+                        )
+                    },
+                )))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .rounded_lg()
+                        .bg(ui::well())
+                        .px_3()
+                        .py_2()
+                        .debug_selector(|| format!("manual-image-hint-{active}"))
+                        .child(ui::section_label(format!(
+                            "{} · {}",
+                            t("Active tool"),
+                            t(active_label)
+                        )))
+                        .child(div().text_xs().text_color(ui::muted()).child(t(hint))),
                 )
                 .when_some(edit.error, |body, error| {
                     body.child(
@@ -466,12 +576,39 @@ impl ManualEditor {
                             .child(t(error)),
                     )
                 })
-                .child(canvas)
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(t("Result preview")),
+                        .rounded_lg()
+                        .bg(ui::well())
+                        .overflow_hidden()
+                        .child(canvas),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(ui::section_label(t("Original image")))
+                        .when(edit.tool == Tool::Crop || capture.crop.is_some(), |row| {
+                            row.child(button(
+                                "clear",
+                                "Clear crop",
+                                Action::Clear,
+                                false,
+                                None,
+                                capture.crop.is_none(),
+                            ))
+                        })
+                        .when(edit.tool != Tool::Crop, |row| {
+                            row.child(button(
+                                "delete-mark",
+                                "Delete mark",
+                                Action::Delete,
+                                false,
+                                None,
+                                selected.is_none(),
+                            ))
+                        })
+                        .child(ui::kbd(ui::shortcut("Z"))),
                 ),
         )
     }

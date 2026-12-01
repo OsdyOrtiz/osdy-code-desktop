@@ -206,6 +206,8 @@ pub(in crate::features) struct ManualEditor {
     steps: HashMap<String, StepInputs>,
     generation: u64,
     embedded: bool,
+    selected_step: Option<String>,
+    storyboard_scroll: ScrollHandle,
     image_edit: Option<image_edit::ImageEdit>,
     error: Option<&'static str>,
     exporting_file: Option<FileExport>,
@@ -254,6 +256,8 @@ impl ManualEditor {
             steps: HashMap::new(),
             generation: browser.read(cx).manual_generation(),
             embedded: false,
+            selected_step: None,
+            storyboard_scroll: ScrollHandle::new(),
             image_edit: None,
             error: None,
             exporting_file: None,
@@ -630,16 +634,27 @@ impl ManualEditor {
     fn process_section(
         &self,
         draft: &Draft,
+        index: usize,
         process: &Process,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let id = process.id;
         let inputs = &self.processes[&id];
+        let mut steps = draft.steps_in_process(id).peekable();
+        let empty = steps.peek().is_none();
         v_flex()
-            .gap_3()
+            .flex_grow(1.)
+            .flex_basis(rems(19.))
+            .min_w_0()
+            .gap_2()
             .p_3()
             .rounded_xl()
             .bg(ui::surface())
+            .child(ui::section_label(format!(
+                "{} {:02}",
+                t("Process"),
+                index + 1
+            )))
             .child(field(
                 "Process title",
                 ui::field()
@@ -652,20 +667,92 @@ impl ManualEditor {
                     .debug_selector(|| format!("manual-process-description-{id}"))
                     .child(Textarea::new(&inputs.description)),
             ))
-            .children(
-                draft
-                    .steps_in_process(id)
-                    .map(|step| self.step_row(step, cx)),
+            .child(
+                h_flex().flex_wrap().items_start().gap_2().children(
+                    steps
+                        .enumerate()
+                        .map(|(index, step)| self.step_card(step, index + 1, cx)),
+                ),
             )
+            .when(empty, |section| {
+                section.child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(t("No recorded steps yet.")),
+                )
+            })
     }
 
-    fn step_row(&self, step: &Step, cx: &Context<Self>) -> impl IntoElement {
-        let inputs = &self.steps[&step.id];
-        let (label, tone) = match step.pairing {
+    fn verification(step: &Step) -> (&'static str, Hsla) {
+        match step.pairing {
             Pairing::Pending => (t("Pending verification"), ui::warning()),
             Pairing::Confirmed => (t("Verified automatically"), ui::success()),
             Pairing::UserConfirmed => (t("Verified by you"), ui::success()),
-        };
+        }
+    }
+
+    fn step_card(&self, step: &Step, position: usize, cx: &Context<Self>) -> impl IntoElement {
+        let id = step.id.clone();
+        let selected = self.selected_step.as_ref() == Some(&id);
+        let (badge, tone) = Self::verification(step);
+        v_flex()
+            .id(SharedString::from(format!("step-card-{id}")))
+            .debug_selector(|| format!("manual-step-card-{id}"))
+            .w(rems(9.5))
+            .max_w_full()
+            .min_w_0()
+            .gap_1()
+            .p_2()
+            .rounded_lg()
+            .cursor_pointer()
+            .bg(if selected { ui::raised() } else { ui::well() })
+            .hover(|card| card.bg(ui::surface_hover()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.selected_step.as_ref() != Some(&id) {
+                    this.selected_step = Some(id.clone());
+                    this.image_edit = None;
+                    cx.notify();
+                }
+            }))
+            .child(preview::thumbnail(
+                &step.id,
+                step.capture.as_ref(),
+                self.steps[&step.id].image.as_ref(),
+            ))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_family(ui::mono())
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(format!("{position:02}")),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                step.instruction
+                                    .lines()
+                                    .next()
+                                    .filter(|line| !line.trim().is_empty())
+                                    .unwrap_or_else(|| t("Untitled step"))
+                                    .to_owned(),
+                            ),
+                    ),
+            )
+            .child(ui::chip(badge, tone).debug_selector(|| badge.into()))
+    }
+
+    fn step_detail(&self, step: &Step, position: usize, cx: &Context<Self>) -> impl IntoElement {
+        let inputs = &self.steps[&step.id];
+        let (label, tone) = Self::verification(step);
         let action = match step.pairing {
             Pairing::Pending if step.capture.is_some() => Some((
                 "manual-confirm-capture",
@@ -740,24 +827,38 @@ impl ManualEditor {
                         this.confirm_delete_step(step_id.clone(), window, cx)
                     }))
             });
-        v_flex()
-            .gap_1()
-            .child(controls)
-            .child(field(
-                "Instruction",
-                div()
-                    .debug_selector(|| step.instruction.clone())
-                    .child(Textarea::new(&inputs.instruction)),
-            ))
-            .child(field(
-                "Notes",
-                div()
-                    .debug_selector(|| format!("manual-editor-notes-{}", step.id))
-                    .child(Textarea::new(&inputs.notes)),
-            ))
+        let image = step.capture.as_ref().zip(inputs.image.as_ref());
+        let editing = self
+            .image_edit
+            .as_ref()
+            .is_some_and(|edit| edit.step == step.id);
+        let preview = v_flex()
+            .flex_grow(1.)
+            .flex_basis(rems(if editing { 23. } else { 17. }))
+            .min_w_0()
+            .gap_2()
+            .children(
+                image.map(|(capture, image)| self.image_controls(&step.id, capture, image, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(ui::section_label(t("Result preview")))
+                    .child(preview::step(
+                        &step.id,
+                        step.capture.as_ref(),
+                        inputs.image.as_ref(),
+                    )),
+            );
+        let fields = v_flex()
+            .flex_grow(1.)
+            .flex_basis(rems(14.))
+            .min_w_0()
+            .gap_2()
             .child(
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
                     .child(
                         div()
                             .debug_selector(|| t("Capture verification").into())
@@ -783,17 +884,37 @@ impl ManualEditor {
                         )
                     }),
             )
-            .children(
-                step.capture
-                    .as_ref()
-                    .zip(inputs.image.as_ref())
-                    .map(|(capture, image)| self.image_controls(&step.id, capture, image, cx)),
-            )
-            .child(preview::step(
-                &step.id,
-                step.capture.as_ref(),
-                inputs.image.as_ref(),
+            .child(field(
+                "Instruction",
+                div()
+                    .debug_selector(|| step.instruction.clone())
+                    .child(Textarea::new(&inputs.instruction)),
             ))
+            .child(field(
+                "Notes",
+                div()
+                    .debug_selector(|| format!("manual-editor-notes-{}", step.id))
+                    .child(Textarea::new(&inputs.notes)),
+            ));
+        v_flex()
+            .gap_3()
+            .p_3()
+            .rounded_xl()
+            .bg(ui::surface())
+            .child(ui::section_label(format!(
+                "{} · {} {position:02}",
+                t("Selected step"),
+                t("Step")
+            )))
+            .child(controls)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_3()
+                    .child(preview)
+                    .child(fields),
+            )
     }
 
     fn draft_list(&self, drafts: &[store::SavedDraft], cx: &mut Context<Self>) -> impl IntoElement {
@@ -908,6 +1029,21 @@ impl Render for ManualEditor {
             }
         }
         let draft = browser.as_ref().map(|view| view.read(cx).manual_draft());
+        let selected = draft.and_then(|draft| {
+            let mut storyboard = draft
+                .processes()
+                .iter()
+                .flat_map(|process| draft.steps_in_process(process.id).enumerate())
+                .peekable();
+            let first = storyboard.peek().copied();
+            storyboard
+                .find(|(_, step)| Some(&step.id) == self.selected_step.as_ref())
+                .or(first)
+        });
+        let selected_id = selected.map(|(_, step)| &step.id);
+        if self.selected_step.as_ref() != selected_id {
+            self.selected_step = selected_id.cloned();
+        }
         let dirty = draft.is_some_and(Draft::is_dirty);
         let status = if let Some(error) = self.error {
             Some((t(error), ui::danger()))
@@ -918,11 +1054,33 @@ impl Render for ManualEditor {
         } else {
             None
         };
+        let mode = selected_id
+            .filter(|id| {
+                self.steps
+                    .get(*id)
+                    .is_some_and(|inputs| inputs.image.is_some())
+            })
+            .map(|step| {
+                let step = step.clone();
+                let generation = self.generation;
+                let editor = cx.entity();
+                ui::segmented(
+                    "manual-editor-mode",
+                    &[t("Whole manual"), t("Edit capture")],
+                    Some(usize::from(self.image_edit.is_some())),
+                    move |mode, window, cx| {
+                        editor.update(cx, |this, cx| {
+                            this.set_capture_mode(&step, generation, *mode == 1, window, cx)
+                        });
+                    },
+                )
+            });
         let steps_view = div()
             .id("manual-editor-steps")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.storyboard_scroll)
             .p_4()
             .child(
                 v_flex()
@@ -934,26 +1092,37 @@ impl Render for ManualEditor {
                             .child(Input::new(&self.title).appearance(false)),
                     ))
                     .child(
-                        h_flex().child(
-                            Button::new("manual-editor-add-capture")
-                                .debug_selector(|| "manual-editor-add-capture".into())
-                                .ghost()
-                                .small()
-                                .label(t("Add capture"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.import_capture(CaptureImport::Add(None), window, cx)
-                                })),
-                        ),
+                        h_flex()
+                            .flex_wrap()
+                            .justify_between()
+                            .gap_2()
+                            .children(mode)
+                            .child(
+                                Button::new("manual-editor-add-capture")
+                                    .debug_selector(|| "manual-editor-add-capture".into())
+                                    .ghost()
+                                    .small()
+                                    .label(t("Add capture"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.import_capture(CaptureImport::Add(None), window, cx)
+                                    })),
+                            ),
                     )
+                    .child(ui::section_label(t("Capture sequence")))
                     .when_some(draft, |body, draft| {
-                        body.children(
-                            draft
-                                .processes()
-                                .iter()
-                                .map(|process| self.process_section(draft, process, cx)),
+                        body.child(
+                            h_flex().flex_wrap().items_start().gap_3().children(
+                                draft
+                                    .processes()
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, process)| {
+                                        self.process_section(draft, index, process, cx)
+                                    }),
+                            ),
                         )
                     })
-                    .when(draft.is_none_or(|draft| draft.steps().is_empty()), |body| {
+                    .when(selected.is_none(), |body| {
                         let label = t("No recorded steps yet.");
                         body.child(
                             div()
@@ -962,6 +1131,10 @@ impl Render for ManualEditor {
                                 .child(label),
                         )
                     }),
+            )
+            .children(
+                selected
+                    .map(|(index, step)| div().pt_3().child(self.step_detail(step, index + 1, cx))),
             );
         let body = if let Some((_, drafts)) = &self.drafts {
             self.draft_list(drafts, cx).into_any_element()
@@ -970,7 +1143,7 @@ impl Render for ManualEditor {
         };
         let (backdrop, panel) = ui::screen(Some(760.));
         let panel = if self.embedded {
-            v_flex().size_full().overflow_hidden()
+            v_flex().size_full().overflow_hidden().bg(ui::panel())
         } else {
             panel.w_full().max_w(rems(760. / 16.)).child(
                 ui::screen_header()
@@ -1000,9 +1173,12 @@ impl Render for ManualEditor {
         };
         let panel = panel.child(body).child(
             h_flex()
-                .when(self.embedded, |footer| footer.flex_wrap())
-                .border_t_1()
-                .border_color(ui::border())
+                .flex_wrap()
+                .flex_shrink_0()
+                .when(!self.embedded, |footer| {
+                    footer.border_t_1().border_color(ui::border())
+                })
+                .bg(ui::well())
                 .px_4()
                 .py_3()
                 .gap_2()

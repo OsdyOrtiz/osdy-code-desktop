@@ -3313,15 +3313,17 @@ pub(super) mod tests {
                 cx.notify();
             });
             cx.run_until_parked();
-            let order = [
-                "manual-process-title-1",
-                "Pending capture",
-                "Earlier process append",
-                "manual-process-title-2",
-                "Captured",
-            ]
-            .map(|selector| cx.debug_bounds(selector).expect(selector).top());
-            assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
+            let mut before = |a, b| {
+                let a = cx.debug_bounds(a).expect(a).origin;
+                let b = cx.debug_bounds(b).expect(b).origin;
+                (a.y, a.x) < (b.y, b.x)
+            };
+            assert!(before("manual-process-title-1", "manual-process-title-2"));
+            assert!(before(
+                "manual-step-card-step-g1",
+                "manual-step-card-step-g3"
+            ));
+            click_manual(cx, "manual-step-card-step-g3");
             click_manual(cx, "manual-editor-notes-step-g3");
             cx.simulate_input("Only the earlier process append");
             cx.run_until_parked();
@@ -3355,6 +3357,7 @@ pub(super) mod tests {
                     .is_some()
             );
             assert!(cx.debug_bounds("manual-step-preview-step-g3").is_none());
+            click_manual(cx, "manual-step-card-step-g2");
             let before = cx
                 .debug_bounds("manual-step-preview-step-g2")
                 .expect("captured step preview");
@@ -3612,6 +3615,10 @@ pub(super) mod tests {
             drag(cx, [0.625, 0.625], [0.6875, 0.6875]);
             let resized = [Mark::Rect(rect(0.375, 0.375, 0.3125, 0.3125)), original[1]];
             check(cx, verified, crop, &resized, true);
+            click_manual(cx, "manual-image-undo");
+            check(cx, verified, crop, &moved, true);
+            click_manual(cx, "manual-image-redo");
+            check(cx, verified, crop, &resized, true);
             cx.simulate_keystrokes(undo);
             check(cx, verified, crop, &moved, true);
             cx.simulate_keystrokes(redo);
@@ -3753,6 +3760,7 @@ pub(super) mod tests {
                 w.open_manual_editor(pane, window, cx);
                 browser
             });
+            click_manual(cx, "manual-step-card-step-g2");
             click_manual(cx, "manual-move-up-step-g2");
             browser.update(cx, |view, cx| {
                 let draft = view.manual_draft_mut();
@@ -3790,6 +3798,7 @@ pub(super) mod tests {
             cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
             assert!(cx.debug_bounds("Delete me").is_none());
             assert!(cx.debug_bounds("Keep me").is_some());
+            assert!(cx.debug_bounds("manual-step-card-step-g2").is_none());
             browser.read_with(cx, |view, _| {
                 let draft = view.manual_draft();
                 assert_eq!(draft.steps().len(), 1);

@@ -66,6 +66,35 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "No recorded steps yet." => "Todavía no hay pasos registrados.",
         "No image" => "Sin imagen",
         "Edit image" => "Editar imagen",
+        "Edit capture" => "Editar captura",
+        "Whole manual" => "Manual completo",
+        "Capture sequence" => "Secuencia de capturas",
+        "Process" => "Proceso",
+        "Step" => "Paso",
+        "Untitled step" => "Paso sin título",
+        "Selected step" => "Paso seleccionado",
+        "Back to manual" => "Volver al manual",
+        "Active tool" => "Herramienta activa",
+        "Original image" => "Imagen original",
+        "Delete mark" => "Borrar marca",
+        "Drag a mark to move it, or drag a handle to adjust it. Double-click a text mark to edit it." => {
+            "Arrastra una marca para moverla o una manija para ajustarla. Haz doble clic en una marca de texto para editarla."
+        }
+        "Drag from one corner to the opposite corner to frame an area." => {
+            "Arrastra de una esquina a la opuesta para enmarcar un área."
+        }
+        "Drag from the tail to the point the arrow should indicate." => {
+            "Arrastra desde el origen hasta el punto que debe señalar la flecha."
+        }
+        "Click the image to place the next number." => {
+            "Haz clic en la imagen para colocar el siguiente número."
+        }
+        "Click the image, type a label (up to 40 characters), and press Enter." => {
+            "Haz clic en la imagen, escribe una etiqueta (hasta 40 caracteres) y pulsa Intro."
+        }
+        "Drag around the area to keep, or adjust the handles. Cropping keeps the original image intact." => {
+            "Traza el área que quieres conservar o ajusta las manijas. El recorte no modifica la imagen original."
+        }
         "Select" => "Seleccionar",
         "Number" => "Número",
         "Crop" => "Recorte",

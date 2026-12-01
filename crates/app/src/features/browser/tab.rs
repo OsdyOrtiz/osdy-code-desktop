@@ -987,6 +987,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn embedded_storyboard_keeps_cards_visible_and_edits_only_the_selected_step(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            view.manual_draft_mut()
+                .append_pending_step("g2", "Second step".into(), None);
+            view.manual_draft_mut().mark_saved("saved".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for card in ["manual-step-card-step-g1", "manual-step-card-step-g2"] {
+            assert!(cx.debug_bounds(card).is_some(), "missing {card}");
+        }
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_some());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_none());
+        click_editor(cx, "manual-image-edit-step-g1");
+        assert!(cx.debug_bounds("manual-image-canvas").is_some());
+        click_editor(cx, "manual-image-crop");
+        assert!(cx.debug_bounds("manual-image-hint-crop").is_some());
+        assert!(cx.debug_bounds("manual-image-hint-select").is_none());
+        click_editor(cx, "manual-image-done");
+        click_editor(cx, "manual-step-card-step-g2");
+        assert!(cx.debug_bounds("manual-image-canvas").is_none());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g1").is_none());
+        assert!(cx.debug_bounds("manual-editor-notes-step-g2").is_some());
+        assert!(cx.debug_bounds("manual-step-thumbnail-step-g1").is_some());
+        view.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert_eq!(draft.steps().len(), 2);
+            assert_eq!(draft.last_step_number(), 2);
+            assert!(!draft.is_dirty());
+        });
+    }
+
+    #[gpui::test]
     fn embedded_manual_offers_capture_replacement_for_each_step(cx: &mut TestAppContext) {
         let (view, cx) = embedded_capture(cx);
         view.update(cx, |view, cx| {
@@ -995,12 +1031,10 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        for selector in [
-            "manual-replace-capture-step-g1",
-            "manual-replace-capture-step-g2",
-        ] {
-            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
-        }
+        assert!(cx.debug_bounds("manual-replace-capture-step-g1").is_some());
+        click_editor(cx, "manual-step-card-step-g2");
+        assert!(cx.debug_bounds("manual-replace-capture-step-g1").is_none());
+        assert!(cx.debug_bounds("manual-replace-capture-step-g2").is_some());
     }
 
     #[gpui::test]

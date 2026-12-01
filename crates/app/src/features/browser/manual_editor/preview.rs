@@ -55,6 +55,45 @@ pub(super) fn step(id: &str, capture: Option<&Capture>, image: Option<&Arc<Rende
         ))
 }
 
+pub(super) fn thumbnail(
+    id: &str,
+    capture: Option<&Capture>,
+    image: Option<&Arc<RenderImage>>,
+) -> Div {
+    let mut tile = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .h(rems(4.))
+        .rounded_md()
+        .overflow_hidden()
+        .bg(ui::panel());
+    if let Some((capture, image)) = capture.zip(image) {
+        let crop = capture.crop.unwrap_or(FULL_IMAGE);
+        let [width, height] = capture.dimensions.map(f64::from);
+        let ratio = (width * crop.width) / (height * crop.height);
+        tile = tile
+            .debug_selector(|| format!("manual-step-thumbnail-{id}"))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(rems((4. * ratio) as f32))
+                    .child(surface(
+                        capture.dimensions,
+                        image,
+                        Annotation::from(capture),
+                        crop,
+                        Overlay::default(),
+                        |_, _, _| {},
+                    )),
+            );
+    } else {
+        tile = tile.text_xs().text_color(ui::muted()).child(t("No image"));
+    }
+    tile
+}
+
 pub(super) enum Pointer {
     Press(usize),
     Move,
@@ -71,6 +110,7 @@ pub(super) struct EditSurface {
     pub annotation: Annotation,
     pub overlay: Overlay,
     pub gesturing: bool,
+    pub drawing: bool,
     pub label: Option<(UnitPoint, Entity<InputState>)>,
 }
 
@@ -90,6 +130,7 @@ pub(super) fn original(
         .debug_selector(|| "manual-image-canvas".into())
         .relative()
         .w_full()
+        .when(edit.drawing, |canvas| canvas.cursor_crosshair())
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             let bounds = press_bounds.get();
             if bounds.contains(&event.position)

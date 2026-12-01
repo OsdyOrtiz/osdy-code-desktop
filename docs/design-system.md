@@ -14,6 +14,10 @@ These principles come from the current code. They are not aspirations.
 | **Petal as accent** | The brand pink (the theme's `accent`) is reserved for what is live and primary: the dot that pulses while the agent works, the paw and phase label above the composer, the focused panel, primary buttons and the welcome glow. It is not used as a background fill. |
 | **Dense but calm** | `text_xs` is the most used size and `muted` the most used color (more than `fg`). Semantic color goes on icons, chips and card borders, not on large blocks. Animations last 220–420 ms and overshoot by no more than ~3 %. |
 
+### Manual editor storyboard
+
+The manual editor uses surface panels for processes and the selected-step detail below them. Capture cards use `well` and switch to `raised` when selected; numbered labels use the mono font and verification uses semantic chips. The capture editor puts a wrapping, labeled tool row above the original and uses a `well` for the active tool's instructions. The footer keeps draft actions outside the scrolling content: a thin rule separates it in the overlay, while the embedded editor uses a surface change.
+
 ## Color
 
 ### Where colors come from
