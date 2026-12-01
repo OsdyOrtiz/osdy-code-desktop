@@ -47,7 +47,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 		promptGuidelines: canRecord ? [__BROWSER_MANUAL_SKILL__] : [],
 		description:
 			"Drive a web page in Osdy Code Desktop or the external browser opened by Generate manual. " +
-			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). " +
+			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). Omit profile when opening a page in an external manual tab; it uses its dedicated profile. " +
 			"tabs lists cards and workspace browser tabs; address a browser tab by its tab-<pane id> name. snapshot {tab, text?, root?} is an outline with refs (e12) to act on. " +
 			"click / hover / focus / check / uncheck {tab, target}; fill {tab, target, text}; type {tab, target?, text}; select {tab, target, text: option}; " +
 			"press {tab, text: keys like Enter or Meta+a}; scroll {tab, target?, dy?}; wait {tab, target, gone?, timeout?}; " +
@@ -79,7 +79,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			tab: Type.Optional(Type.String({ description: "The page identifier from tabs: a card name or number, or tab-<pane id>" })),
 			url: Type.Optional(Type.String()),
 			name: Type.Optional(Type.String({ description: "open: the page's name" })),
-			profile: Type.Optional(Type.String({ description: "open: agent, shared, private, repo:<path>, session:<id>, or a profile name" })),
+			profile: Type.Optional(Type.String({ description: "open: agent, shared, private, repo:<path>, session:<id>, or a profile name; omit for an external manual tab" })),
 			hidden: Type.Optional(Type.Boolean({ description: "open: keep the app page out of sight (still live); does not hide the external manual browser" })),
 			target: Type.Optional(Type.String()),
 			text: Type.Optional(Type.String({ description: "fill/type text, select option, press keys" })),

@@ -6,7 +6,6 @@ use std::{
     collections::HashMap,
     io::{self, Read, Write},
     path::Path,
-    process::Child,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -238,8 +237,6 @@ impl Drop for Profile {
 
 pub(super) struct Chrome {
     pub page: Page,
-    child: Option<Child>,
-    profile: Option<Profile>,
     stopped: Option<Receiver<()>>,
 }
 
@@ -272,8 +269,6 @@ impl Chrome {
                 identity: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
                 session: String::new(),
             },
-            child: None,
-            profile: None,
             stopped: None,
         }
     }
@@ -285,21 +280,70 @@ impl Chrome {
         navigation: Sender<String>,
     ) -> Result<Self, Message> {
         let profile = Profile::acquire()?;
-        let (child, read, write) = pipes::spawn(program, profile_dir, url).map_err(|error| {
-            Message::with_error(
-                "Could not launch the external manual browser: {error}",
-                error,
-            )
-        })?;
+        let (mut child, read, write) =
+            pipes::spawn(program, profile_dir, url).map_err(|error| {
+                Message::with_error(
+                    "Could not launch the external manual browser: {error}",
+                    error,
+                )
+            })?;
+        let wire = Wire::new(read, write, navigation);
+        let watcher = wire.clone();
+        let (done, stopped) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            // EOF, a failed write and a detached target all close navigation.
+            // Check the process too, in case a descendant still holds a pipe.
+            let exited = smol::block_on(async {
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break true,
+                        Ok(None) => {}
+                        Err(_) => break false,
+                    }
+                    if smol::future::or(
+                        async {
+                            watcher.navigation.closed().await;
+                            true
+                        },
+                        async {
+                            smol::Timer::after(Duration::from_millis(100)).await;
+                            false
+                        },
+                    )
+                    .await
+                    {
+                        break false;
+                    }
+                }
+            });
+            watcher.close();
+            if !exited {
+                let until = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < until => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        Ok(None) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            drop(profile);
+            let _ = done.try_send(());
+        });
         let mut chrome = Self {
             page: Page {
-                wire: Wire::new(read, write, navigation),
+                wire,
                 identity: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
                 session: String::new(),
             },
-            child: Some(child),
-            profile: Some(profile),
-            stopped: None,
+            stopped: Some(stopped),
         };
         chrome
             .attach(url)
@@ -379,29 +423,8 @@ impl Chrome {
 
     /// A closed page can leave the Chromium process running (e.g. on macOS).
     pub fn close(&mut self) -> Option<Receiver<()>> {
-        if let Some(mut child) = self.child.take() {
+        if self.stopped.is_some() {
             self.page.wire.close();
-            let profile = self.profile.take();
-            let (tx, rx) = async_channel::bounded(1);
-            self.stopped = Some(rx);
-            std::thread::spawn(move || {
-                let until = Instant::now() + Duration::from_secs(2);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) if Instant::now() < until => {
-                            std::thread::sleep(Duration::from_millis(25));
-                        }
-                        _ => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
-                        }
-                    }
-                }
-                drop(profile);
-                let _ = tx.try_send(());
-            });
         }
         self.stopped.clone()
     }
@@ -502,9 +525,11 @@ impl Page {
 mod tests {
     use super::*;
 
-    #[test]
+    #[gpui::test]
     #[ignore = "requires an installed supported browser and a desktop display"]
-    fn real_manual_browser() {
+    fn real_manual_browser(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::{BrowserView, manual};
+        use gentle_core::browser::Target;
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
@@ -516,70 +541,134 @@ mod tests {
             }
         }
         let scratch = Scratch(std::env::temp_dir().join(format!(
-                "gentle-manual-browser-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )));
+            "gentle-manual-browser-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
         std::fs::create_dir(&scratch.0).unwrap();
         let program = crate::platform::browsers::locate_manual(None)
             .expect("install a supported Chromium browser");
-        smol::block_on(async {
-            let (navigation, _events) = async_channel::bounded(1);
-            let browser = Chrome::launch(&program, &scratch.0, "about:blank", navigation)
-                .await
-                .unwrap();
-            let page = &browser.page;
-            let dimensions = page
-                .evaluate("[innerWidth, innerHeight, devicePixelRatio]")
-                .await
-                .unwrap();
-            let [width, height, dpr]: [f64; 3] = serde_json::from_str(&dimensions).unwrap();
-            assert_eq!([width, height], VIEWPORT.map(f64::from));
-            let png = page.screenshot().await.unwrap();
-            let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
-            assert_eq!(
-                [image.width(), image.height()],
-                [(width * dpr).round() as u32, (height * dpr).round() as u32]
-            );
-            println!(
-                "{}: viewport {width}x{height} @ DPR {dpr}; PNG {}x{}",
-                program.display(),
-                image.width(),
-                image.height()
-            );
-            page.evaluate("document.body.animate([{opacity:1},{opacity:.5}], 250); document.body.animate([{opacity:1},{opacity:.5}], {duration:250,iterations:Infinity}); 'started'").await.unwrap();
-            page.evaluate(manual_browser::SETTLE_ANIMATIONS)
-                .await
-                .unwrap();
-            assert_eq!(
+        cx.update(gpui_kit::init);
+        let executor = cx.executor();
+        // Real CDP replies and timers wake GPUI tasks from outside the test thread.
+        executor.allow_parking();
+        let (tab, cx) =
+            cx.add_window_view(|window, cx| BrowserView::new(scratch.0.clone(), window, cx));
+        let (done, result) = std::sync::mpsc::channel();
+        let task = tab.update_in(cx, |tab, window, cx| {
+            let entity = tab.panel().read(cx).surface().clone();
+            let scratch_path = scratch.0.clone();
+            window.spawn(cx, async move |cx| {
+                let navigation = async_channel::bounded(1);
+                let browser = Chrome::launch(&program, &scratch_path, "about:blank", navigation.0.clone())
+                    .await
+                    .unwrap();
+                let page = browser.page.clone();
+                entity.update(cx, |surface, cx| surface.set_external(browser, navigation, cx));
+                let dimensions = page
+                    .evaluate("[innerWidth, innerHeight, devicePixelRatio]")
+                    .await
+                    .unwrap();
+                let [width, height, dpr]: [f64; 3] = serde_json::from_str(&dimensions).unwrap();
+                assert_eq!([width, height], VIEWPORT.map(f64::from));
+                let png = page.screenshot().await.unwrap();
+                let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+                assert_eq!(
+                    [image.width(), image.height()],
+                    [(width * dpr).round() as u32, (height * dpr).round() as u32]
+                );
+                println!(
+                    "{}: viewport {width}x{height} @ DPR {dpr}; PNG {}x{}",
+                    program.display(),
+                    image.width(),
+                    image.height()
+                );
                 page.evaluate(
-                    "document.getAnimations().filter(a => a.playState === 'running').length"
-                )
-                .await
-                .unwrap(),
-                "1"
-            );
-            page.evaluate("document.body.animate([{opacity:1},{opacity:0}], 10000); 'started'")
-                .await
-                .unwrap();
-            let before = Instant::now();
-            page.evaluate(manual_browser::SETTLE_ANIMATIONS)
-                .await
-                .unwrap();
-            assert!(before.elapsed() >= Duration::from_millis(2700));
-            println!(
-                "Animation settle ignored an infinite animation and resolved at its deadline after {:?}",
-                before.elapsed()
-            );
-            page.request("Page.close", json!({})).await.ok();
-            let until = Instant::now() + REQUEST_TIMEOUT;
-            while !page.is_closed() && Instant::now() < until {
-                smol::Timer::after(Duration::from_millis(25)).await;
-            }
-            assert_eq!(page.evaluate("true").await.unwrap_err(), CLOSED);
+                    "document.body.animate([{opacity:1},{opacity:.5}], 250);
+                     document.body.animate([{opacity:1},{opacity:.5}], {duration:250,iterations:Infinity});
+                     'started'",
+                ).await.unwrap();
+                page.evaluate(manual_browser::SETTLE_ANIMATIONS)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    page.evaluate(
+                        "document.getAnimations().filter(a => a.playState === 'running').length"
+                    )
+                    .await
+                    .unwrap(),
+                    "1"
+                );
+                page.evaluate("document.body.animate([{opacity:1},{opacity:0}], 10000); 'started'")
+                    .await
+                    .unwrap();
+                let before = Instant::now();
+                page.evaluate(manual_browser::SETTLE_ANIMATIONS)
+                    .await
+                    .unwrap();
+                assert!(before.elapsed() >= Duration::from_millis(2700));
+                println!(
+                    "Animation settle ignored an infinite animation and resolved at its deadline after {:?}",
+                    before.elapsed()
+                );
+                let finite_setup = r#"document.getAnimations().forEach(a => a.cancel());
+                    document.body.innerHTML = '<button id="moving" style="position:absolute;left:32px;top:32px">Continue</button>';
+                    document.querySelector('#moving').animate(
+                        [{transform:'translateX(0px)'},{transform:'translateX(200px)'}],
+                        {duration:600,fill:'forwards'}); 'started'"#;
+                page.evaluate(finite_setup).await.unwrap();
+                let place = manual::Placement::External(page.identity());
+                let finite = manual::capture(&entity, Target::parse("#moving"), |_| Ok(place), cx).await
+                    .map(|(_, capture)| capture.marks);
+                page.evaluate(r#"document.querySelector('#moving').animate(
+                    [{transform:'translateX(0px)'},{transform:'translateX(800px)'}],
+                    {duration:3000,direction:'alternate',iterations:Infinity}); 'started'"#).await.unwrap();
+                let moving = manual::capture(&entity, Target::parse("#moving"), |_| Ok(place), cx).await
+                    .map(|_| ());
+
+                page.request("Page.close", json!({})).await.ok();
+                let until = Instant::now() + REQUEST_TIMEOUT;
+                while !page.is_closed() && Instant::now() < until {
+                    smol::Timer::after(Duration::from_millis(25)).await;
+                }
+                assert_eq!(page.evaluate("true").await.unwrap_err(), CLOSED);
+                let until = Instant::now() + REQUEST_TIMEOUT;
+                while PROFILE_IN_USE.load(Ordering::Acquire) && Instant::now() < until {
+                    smol::Timer::after(Duration::from_millis(25)).await;
+                }
+                let released = !PROFILE_IN_USE.load(Ordering::Acquire);
+                done.send((finite, moving, released)).unwrap();
+            })
         });
+        let timeout = Instant::now() + Duration::from_secs(50);
+        let (finite, moving, released) = loop {
+            cx.run_until_parked();
+            if let Ok(result) = result.try_recv() {
+                break result;
+            }
+            assert!(
+                Instant::now() < timeout,
+                "real browser check did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            executor.advance_clock(Duration::from_millis(10));
+        };
+        drop(task);
+        tab.read_with(cx, |tab, cx| {
+            let surface = tab.panel().read(cx).surface().read(cx);
+            assert!(surface.external_page().is_some_and(Page::is_closed));
+        });
+        eprintln!("finite: {finite:?}; moving: {moving:?}; profile released: {released}");
+        assert_eq!(
+            (finite.as_ref().map(Vec::len), moving, released),
+            (Ok(1), Err(manual::changed()), true)
+        );
+        let [gentle_core::manual::Mark::Rect(mark)] = finite.as_ref().unwrap().as_slice() else {
+            panic!("expected one highlight");
+        };
+        assert_eq!(mark.x, 232. / f64::from(VIEWPORT[0]));
     }
 }

@@ -717,6 +717,16 @@ impl Workspace {
                 }
                 let profile = profile.as_deref().map(Profile::parse);
                 let found = name.as_deref().and_then(|name| self.find_stage(name, cx));
+                if profile.is_some()
+                    && let Some((BrowserPage::Tab(_), panel)) = &found
+                    && panel.read(cx).surface().read(cx).external_page().is_some()
+                {
+                    let _ = reply.send(error(
+                        "unsupported",
+                        "The external manual browser uses its own profile; omit profile from open.",
+                    ));
+                    return;
+                }
                 // No page by that name, but one already shows the URL (the
                 // design canvas, a `gentle-open` page): the agent takes that
                 // card instead of opening a second one on the same page.
@@ -4130,6 +4140,45 @@ pub(super) mod tests {
                 assert!(w.stages.is_empty(), "no floating card");
                 let panel = w.browser_view(id).unwrap().read(cx).panel().clone();
                 assert_eq!(panel.read(cx).url(), url);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn external_manual_open_rejects_profiles_before_mutating_the_tab(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let id = w.focused_pane().unwrap();
+                let name = crate::features::browser::BrowserView::tab_name(id);
+                let panel = w.browser_view(id).unwrap().read(cx).panel().clone();
+                let surface = panel.read(cx).surface().clone();
+                surface.update(cx, |surface, cx| surface.test_external(cx));
+                let identity = surface.read(cx).external_page().unwrap().identity();
+                let (reply, answer) = std::sync::mpsc::channel();
+                w.browser_request(
+                    json!({"op": "open", "name": name, "url": "https://example.invalid/", "profile": "shared"}),
+                    reply,
+                    window,
+                    cx,
+                );
+                assert_eq!(answer.try_recv(), Ok(json!({"error": {
+                    "kind": "unsupported",
+                    "message": "The external manual browser uses its own profile; omit profile from open."
+                }})));
+                assert!(w.stages.is_empty());
+                assert!(!panel.read(cx).is_driven());
+                assert_eq!(panel.read(cx).profile(cx).key(), "shared");
+                assert_eq!(panel.read(cx).url(), "about:blank");
+                assert_eq!(surface.read(cx).external_page().unwrap().identity(), identity);
+
+                let (reply, _answer) = std::sync::mpsc::channel();
+                w.browser_request(json!({"op": "open", "name": name}), reply, window, cx);
+                assert!(panel.read(cx).is_driven(), "open without profile takes the existing tab");
+                assert!(w.stages.is_empty());
+                assert_eq!(surface.read(cx).external_page().unwrap().identity(), identity);
             });
         });
     }

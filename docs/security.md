@@ -15,6 +15,12 @@ No tool detects malicious code reliably. The checks narrow down what a person mu
 | Releases | Pushing a `v*` tag publishes binaries that installed apps update to | Tag ruleset: only maintainers create `v*` tags |
 | Reviewers' eyes | Hidden Unicode that makes code read differently than it compiles | Review of the diff |
 
+## External manual browser
+
+The app controls the browser over a pair of Chrome DevTools Protocol (CDP) pipes, not a network port. Chrome inherits only its two pipe ends (plus standard input, output and error directed to `/dev/null` on macOS and Linux). On Windows the app makes only those two handles inheritable just around the spawn, uses a handle allowlist, and closes its copies immediately.
+
+One small inheritance window is accepted: on macOS, a process forked in the nanosecond window between `pipe()` and setting close-on-exec could inherit a pipe end. On Windows, a concurrent non-std spawner that allows unrestricted handle inheritance could inherit a pipe end while its handle is inheritable. This is the same exposure as the agent's RPC stdio pipes.
+
 ## Automatic checks
 
 The repository runs no automated security scanning for now (it is a personal project with a few users): no `cargo-deny`, dependency review, `zizmor` or risk report. CI only builds and tests.

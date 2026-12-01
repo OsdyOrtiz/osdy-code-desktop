@@ -185,6 +185,16 @@ impl WebSurface {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(in crate::features) fn test_external(&mut self, cx: &mut Context<Self>) {
+        let navigation = async_channel::bounded(1);
+        self.set_external(
+            chrome::Chrome::test_browser(navigation.0.clone()),
+            navigation,
+            cx,
+        );
+    }
+
     pub(in crate::features) fn external_page(&self) -> Option<&chrome::Page> {
         self.external.as_ref().map(|browser| &browser.page)
     }

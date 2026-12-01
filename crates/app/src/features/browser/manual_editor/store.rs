@@ -430,6 +430,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn manual_store_reopens_v2_with_or_without_a_step_high_water_mark() {
+        let dir = Temp::new();
+        let id = "v".repeat(43);
+        let folder = dir.0.join("manual-drafts").join(&id);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(MANIFEST);
+        let mut manifest = serde_json::json!({
+            "version": 2, "title": "Cover",
+            "processes": [{"id": 1, "title": "First", "description": ""}],
+            "steps": [{"id": "step-g47", "process_id": 1, "instruction": "Open",
+                       "notes": "", "pairing": "pending"}]
+        });
+        for high_water in [None, Some(91)] {
+            if let Some(number) = high_water {
+                manifest["last_step_number"] = number.into();
+            }
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            fs::write(&path, &bytes).unwrap();
+
+            let reopened = load(&dir.0, &id).unwrap();
+            assert_eq!(reopened.saved_id(), Some(id.as_str()));
+            assert_eq!(reopened.last_step_number(), high_water.unwrap_or(47));
+            assert_eq!(reopened.processes().len(), 1);
+            assert_eq!(reopened.steps()[0].id, "step-g47");
+            assert!(!reopened.is_dirty());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn manual_store_resaves_a_v2_draft_with_a_two_mib_description() {
         let dir = Temp::new();
         let id = "v".repeat(43);

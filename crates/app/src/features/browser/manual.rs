@@ -266,19 +266,29 @@ pub(in crate::features) async fn capture(
         Ok(())
     };
     let id = automation::next_id();
-    let before: Measurement = measure(
+    let prepared: Option<Measurement> = measure(
         surface,
         "manualPrepare",
-        json!([id, target.to_json()]),
+        json!([
+            id,
+            target.to_json(),
+            matches!(placement, Placement::External(_))
+        ]),
         deadline,
         cx,
     )
     .await?;
     still_placed(cx)?;
-    if let Placement::External(identity) = placement {
+    let before: Measurement = if let Placement::External(identity) = placement {
         settle_animations(surface, identity, cx).await?;
         still_placed(cx)?;
-    }
+        // Keep the original element and document for the final check.
+        let measured = measure(surface, "manualMeasure", json!([id]), deadline, cx).await?;
+        still_placed(cx)?;
+        measured
+    } else {
+        prepared.ok_or_else(|| hidden("record_step"))?
+    };
     let mark = before.mark(placement)?;
     let png = page_png(surface, "record_step", placement, deadline, cx).await?;
     still_placed(cx)?;

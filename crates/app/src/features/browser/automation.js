@@ -642,7 +642,7 @@
 		};
 	}
 
-	async function manualPrepare(id, target) {
+	async function manualPrepare(id, target, deferMeasurement) {
 		const element = find(target);
 		if (window !== window.top || !visible(element) || element.getRootNode() !== document ||
 			element.matches("iframe, frame, object, embed")) {
@@ -659,7 +659,7 @@
 			element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 			await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 		}
-		return manualMeasure(id);
+		return deferMeasurement ? null : manualMeasure(id);
 	}
 
 	// Start observing before the PNG, then keep the same document revision
@@ -713,6 +713,7 @@
 		capturePrepare,
 		captureRecheck: captureContext,
 		manualPrepare,
+		manualMeasure,
 		manualRecheck: (id) => {
 			try {
 				return manualMeasure(id);
