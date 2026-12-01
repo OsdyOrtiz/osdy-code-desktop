@@ -297,16 +297,15 @@ Assets produced by `release.yml`. The updater consumes the `gentle-shell-gpui-�
 | Platform | Runner / target | Assets |
 | --- | --- | --- |
 | macOS Apple silicon | `macos-latest`, `aarch64-apple-darwin` | `Osdy-Code-<v>-macos-aarch64.dmg`, `gentle-shell-gpui-<v>-macos-aarch64.zip` |
-| macOS Intel | `macos-latest` (cross-compiled), `x86_64-apple-darwin` | `Osdy-Code-<v>-macos-x86_64.dmg`, `gentle-shell-gpui-<v>-macos-x86_64.zip` |
 | Windows | `windows-latest`, `x86_64-pc-windows-msvc` | `gentle-shell-gpui-<v>-windows-x86_64.zip` (exe), `Osdy-Code-<v>-windows-x86_64-setup.exe` |
 | Linux | `ubuntu-22.04`, `x86_64-unknown-linux-gnu` | `gentle-shell-gpui-<v>-linux-x86_64.tar.gz` |
-| All | `ubuntu-latest` | `SHA256SUMS` (`sha256sum` of the seven assets) |
+| All | `ubuntu-latest` | `SHA256SUMS` (`sha256sum` of the five assets) |
 
 Workflow steps:
 
 1. `version`: reads `[workspace.package] version` from `Cargo.toml`. On a tag, it fails if `GITHUB_REF_NAME != v<version>`; on `workflow_dispatch`, the optional `version` input must match.
 2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, ad hoc signing `codesign --sign -`, zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`), `packaging/linux/package.sh <target> <v>` (binary, `io.github.osdyortiz.osdy-code-desktop.desktop`, `osdy-code-desktop.png`), and on Windows `cargo build --profile dist`, `Compress-Archive` and `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing).
-3. `release`: checks that all seven assets are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag --generate-notes`, title `Osdy Code Desktop <v>`. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
+3. `release`: checks that all five assets are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag --generate-notes`, title `Osdy Code Desktop <v>`. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
 
 ### Cutting a release
 
@@ -316,7 +315,7 @@ Workflow steps:
 4. Wait for CI on `main` to pass (and Cache warm, which triggers because `Cargo.lock` changed, so the tag reuses the cache).
 5. Optional: dry run from Actions → Release → Run workflow.
 6. `git tag vX.Y.Z && git push origin vX.Y.Z`.
-7. Check that the release has all eight files.
+7. Check that the release has all six files.
 
 ### How the updater consumes them
 
@@ -402,5 +401,5 @@ It runs `generate.py` to embed the raccoon in a squircle with a drop shadow and 
 - [ ] CI for that commit green (and Cache warm finished).
 - [ ] Optional: Release dry run.
 - [ ] Tag `vX.Y.Z` matching the workspace version, pushed.
-- [ ] Release published with 7 assets and `SHA256SUMS`; names unchanged.
+- [ ] Release published with 5 assets and `SHA256SUMS`; names unchanged.
 - [ ] If stable, the previously installed version offers the update (Settings → App → Check for updates).

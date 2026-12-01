@@ -58,11 +58,9 @@ jobs:
       matrix:
         include:
           # macos-14 is no longer offered; macos-latest is GitHub's Apple silicon image.
+          # Only Apple silicon is published; Intel builds stay local (bundle.sh).
           - os: macos-latest
             target: aarch64-apple-darwin
-          # Intel is cross-compiled on the (much faster) Apple silicon runner.
-          - os: macos-latest
-            target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: ubuntu-22.04
