@@ -33,17 +33,13 @@ pub fn mermaid_blocks(text: &str) -> Vec<MermaidBlock> {
         let Some((fence, count, info)) = fence(line) else {
             continue;
         };
-        let closes = |l: &str| {
-            fence_run(l)
-                .is_some_and(|(c, n, rest)| c == fence && n >= count && rest.trim().is_empty())
-        };
         let is_mermaid = info.split_whitespace().next() == Some("mermaid");
         let source_start = start + line.len();
         // Skip to this fence's end whatever its language, so a ```` ```mermaid ```` shown
         // inside a longer fence isn't taken for a diagram.
         let mut end = None;
         for (at, l) in lines.by_ref() {
-            if closes(l) {
+            if closes_fence(l, fence, count) {
                 end = Some((at, at + l.len()));
                 break;
             }
@@ -56,6 +52,41 @@ pub fn mermaid_blocks(text: &str) -> Vec<MermaidBlock> {
         }
     }
     blocks
+}
+
+/// Append a standalone Markdown fragment, closing any fence that would
+/// otherwise consume the next fragment. Fences inside list items, quotes or
+/// HTML aren't top-level code and don't need a closer at this boundary.
+pub(crate) fn push_with_closed_fence(out: &mut String, text: &str) {
+    out.push_str(text);
+    let Ok(root) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) else {
+        return;
+    };
+    let Some(markdown::mdast::Node::Code(code)) = root.children().and_then(|nodes| nodes.last())
+    else {
+        return;
+    };
+    let Some(position) = &code.position else {
+        return;
+    };
+    let Some(source) = text.get(position.start.offset..position.end.offset) else {
+        return;
+    };
+    let mut lines = source.lines();
+    let Some((marker, length, _)) = lines.next().and_then(fence) else {
+        return;
+    };
+    if lines.any(|line| closes_fence(line, marker, length)) {
+        return;
+    }
+    if !text.ends_with('\n') {
+        out.push('\n');
+    }
+    out.extend(std::iter::repeat_n(marker, length));
+}
+
+fn closes_fence(line: &str, marker: char, length: usize) -> bool {
+    fence_run(line).is_some_and(|(c, n, rest)| c == marker && n >= length && rest.trim().is_empty())
 }
 
 /// `(offset, line)` with each line's ending included.

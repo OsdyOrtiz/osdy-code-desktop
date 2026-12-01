@@ -5,6 +5,7 @@ use crate::shared::i18n::t;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 use anyhow::{Context as _, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1489,26 +1490,89 @@ impl SessionView {
 fn write_markdown(path: &Path, items: &[Item]) -> Result<()> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let export = transcript_markdown::format(items, &stem);
-    if !export.images.is_empty() {
-        // Decode before writing anything so malformed attachments leave the destination alone.
-        let images = export
-            .images
-            .iter()
-            .map(|(image, name)| {
-                let bytes = STANDARD
-                    .decode(image.data.as_bytes())
-                    .with_context(|| format!("invalid base64 for {name}"))?;
-                Ok((name, bytes))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let directory = path.with_file_name(export.image_directory);
-        std::fs::create_dir_all(&directory)?;
-        for (name, bytes) in images {
-            std::fs::write(directory.join(name), bytes)?;
+    // Decode before creating staging or touching an existing export.
+    let images = export
+        .images
+        .iter()
+        .map(|(image, name)| {
+            let bytes = STANDARD
+                .decode(image.data.as_bytes())
+                .with_context(|| format!("invalid base64 for {name}"))?;
+            Ok((name, bytes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let token =
+        crate::features::browser::manual::new_grant().context("Could not name staging folder")?;
+    let staging = parent.join(format!(".transcript-export-{token}.tmp"));
+    fs::create_dir(&staging)?;
+    let document = staging.join("chat.md");
+    let staged_images = staging.join("images");
+    let backup = staging.join("previous-images");
+    let destination_images = path.with_file_name(&export.image_directory);
+    let mut backed_up = false;
+    let mut installed = false;
+    let publish = (|| -> io::Result<()> {
+        fs::write(&document, export.markdown)?;
+        if !images.is_empty() {
+            fs::create_dir(&staged_images)?;
+            for (name, bytes) in images {
+                fs::write(staged_images.join(name), bytes)?;
+            }
+            match fs::symlink_metadata(&destination_images) {
+                Ok(meta) if meta.is_dir() => {
+                    fs::rename(&destination_images, &backup)?;
+                    backed_up = true;
+                }
+                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            fs::rename(&staged_images, &destination_images)?;
+            installed = true;
         }
+        fs::rename(&document, path)
+    })();
+
+    if let Err(error) = publish {
+        let rollback = (|| -> io::Result<()> {
+            if installed {
+                fs::rename(&destination_images, &staged_images)?;
+            }
+            if backed_up {
+                fs::rename(&backup, &destination_images)?;
+            }
+            Ok(())
+        })();
+        if let Err(restore_error) = rollback {
+            // Don't discard the backup if the filesystem also refuses rollback.
+            return Err(error).with_context(|| {
+                format!(
+                    "could not restore the previous export: {restore_error}; staging kept at {}",
+                    staging.display(),
+                )
+            });
+        }
+        if let Err(cleanup_error) = fs::remove_dir_all(&staging) {
+            return Err(error).with_context(|| {
+                format!(
+                    "could not clean staging at {}: {cleanup_error}",
+                    staging.display(),
+                )
+            });
+        }
+        return Err(error.into());
     }
-    std::fs::write(path, export.markdown)?;
-    Ok(())
+    // Staging now contains only the old image directory, if there was one.
+    fs::remove_dir_all(&staging).with_context(|| {
+        format!(
+            "export published, but could not clean staging at {}",
+            staging.display(),
+        )
+    })
 }
 
 /// `~/x` → under the home folder; other paths as given.

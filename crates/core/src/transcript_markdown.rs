@@ -1,6 +1,8 @@
 //! A conversation as Markdown and the user images it links to, without file I/O.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
+
+use serde_json::Value;
 
 use crate::transcript::{Block, Item, UserImage};
 
@@ -66,19 +68,17 @@ pub fn format<'a>(items: &'a [Item], stem: &str) -> Export<'a> {
                 }
             }
             Item::Tool {
-                name,
-                args,
-                details,
-                output,
-                ..
+                name, args, output, ..
             } => {
-                let subject = crate::tools::summarize(name, args, details).subject;
-                if !subject.is_empty() {
-                    inline_code(&mut out, &format!("{name} {subject}"));
-                } else if args.is_null() || args.as_object().is_some_and(|args| args.is_empty()) {
-                    inline_code(&mut out, name);
-                } else {
-                    inline_code(&mut out, &format!("{name} {args}"));
+                match tool_argument(name, args) {
+                    Some(argument) if argument.contains(['\r', '\n']) => {
+                        inline_code(&mut out, name);
+                        code_block(&mut out, &argument);
+                    }
+                    Some(argument) if !argument.is_empty() => {
+                        inline_code(&mut out, &format!("{name} {argument}"));
+                    }
+                    _ => inline_code(&mut out, name),
                 }
                 code_block(&mut out, output);
             }
@@ -105,9 +105,36 @@ pub fn format<'a>(items: &'a [Item], stem: &str) -> Export<'a> {
     }
 }
 
+fn tool_argument<'a>(name: &str, args: &'a Value) -> Option<Cow<'a, str>> {
+    let keys: &[&str] = match name {
+        "bash" => &["command"],
+        "read" | "write" | "edit" | "ls" => &["path"],
+        "grep" | "find" => &["pattern"],
+        "todo" => &["action"],
+        "browser" => &["url", "target", "js", "text", "op"],
+        "screen" => &["command", "text", "op"],
+        _ => &[
+            "path", "command", "query", "url", "pattern", "prompt", "task",
+        ],
+    };
+    let arg = |value: &Value| !value.is_null() && value.as_str() != Some("");
+    let value = if let Some(object) = args.as_object() {
+        keys.iter()
+            .find_map(|key| object.get(*key).filter(|value| arg(value)))
+            .or_else(|| object.values().find(|value| arg(value)))?
+    } else {
+        Some(args).filter(|value| arg(value))?
+    };
+    Some(
+        value
+            .as_str()
+            .map_or_else(|| Cow::Owned(value.to_string()), Cow::Borrowed),
+    )
+}
+
 fn paragraph(out: &mut String, text: &str) {
     if !text.trim().is_empty() {
-        out.push_str(text);
+        crate::markdown::push_with_closed_fence(out, text);
         out.push_str("\n\n");
     }
 }
@@ -133,10 +160,11 @@ fn backticks(text: &str, minimum: usize) -> String {
 }
 
 fn inline_code(out: &mut String, text: &str) {
-    let text = text.trim().replace(['\r', '\n'], " ");
+    let text = text.replace(['\r', '\n'], " ");
     let fence = backticks(&text, 1);
-    // A space separates literal backticks from a code span's delimiters.
-    let pad = if text.starts_with('`') || text.ends_with('`') {
+    // The parser removes one space on both ends; pad to keep literal
+    // backticks separate from delimiters and preserve boundary spaces.
+    let pad = if text.starts_with(['`', ' ']) || text.ends_with(['`', ' ']) {
         " "
     } else {
         ""
@@ -171,10 +199,14 @@ mod tests {
     use serde_json::{Value, json};
 
     fn tool(path: &str, output: &str) -> Item {
+        tool_call("read", json!({"path": path, "offset": 1}), output)
+    }
+
+    fn tool_call(name: &str, args: Value, output: &str) -> Item {
         Item::Tool {
-            call_id: "read-1".into(),
-            name: "read".into(),
-            args: json!({"path": path, "offset": 1}),
+            call_id: "tool-1".into(),
+            name: name.into(),
+            args,
             status: ToolStatus::Done,
             output: output.into(),
             images: vec![UserImage::new("image/png", "tool-image".into())],
@@ -283,6 +315,52 @@ mod tests {
                 "![image 3](my%20chat%20%231-images/3.gif)",
                 "![image 4](my%20chat%20%231-images/4.webp)",
             ]
+        );
+    }
+
+    #[test]
+    fn export_keeps_the_whole_main_bash_argument() {
+        let bash =
+            |command: &str| tool_call("bash", json!({"timeout": 5, "command": command}), "ok");
+        let single_line = format!("echo {} tail", "x".repeat(130));
+        let multi_line = "echo first\nprintf '```'\necho last";
+        assert_eq!(
+            format(&[bash(&single_line), bash(multi_line)], "chat").markdown,
+            format!(
+                "`bash {single_line}`\n\n```\nok\n```\n\n`bash`\n\n````\n{multi_line}\n````\n\n```\nok\n```\n\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn open_fences_do_not_hide_the_image_link_or_following_items() {
+        let items = [
+            Item::User {
+                text: "  ````md\n```\nuser code".into(),
+                images: vec![UserImage::new("image/png", "image".into())],
+            },
+            Item::Assistant {
+                blocks: vec![Block::Text("~~~sh\r\nagent code\r\n".into())],
+                streaming: false,
+                error: None,
+            },
+            Item::Custom {
+                kind: "helper".into(),
+                text: "```\ncustom code".into(),
+                details: Value::Null,
+            },
+            Item::Notice {
+                level: NoticeLevel::Info,
+                text: "Done".into(),
+            },
+        ];
+        assert_eq!(
+            format(&items, "chat").markdown,
+            concat!(
+                "## You\n\n  ````md\n```\nuser code\n````\n\n![image 1](chat-images/1.png)\n\n",
+                "## Agent\n\n~~~sh\r\nagent code\r\n~~~\n\n",
+                "```\ncustom code\n```\n\n*Done*\n\n",
+            ),
         );
     }
 

@@ -4510,10 +4510,19 @@ fn export_non_markdown_path_keeps_the_exact_html_rpc(cx: &mut TestAppContext) {
 fn export_markdown_writes_the_transcript_and_only_its_user_images(cx: &mut TestAppContext) {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    for with_image in [true, false] {
+    for (with_image, existing_export) in
+        [(true, false), (false, false), (true, true), (false, true)]
+    {
         let (view, cx) = tab(cx);
         let backend = Backend::start(&view, cx);
         let path = backend.dir.join("chat.md");
+        let image_directory = backend.dir.join("chat-images");
+        if existing_export {
+            std::fs::write(&path, b"original document").unwrap();
+            std::fs::create_dir(&image_directory).unwrap();
+            std::fs::write(image_directory.join("1.png"), b"original image").unwrap();
+            std::fs::write(image_directory.join("2.png"), b"old second image").unwrap();
+        }
         view.update(cx, |view, cx| {
             let mut content = vec![json!({"type": "text", "text": "Hello"})];
             if with_image {
@@ -4527,26 +4536,117 @@ fn export_markdown_writes_the_transcript_and_only_its_user_images(cx: &mut TestA
         });
         let read = backend.settle(&view, cx, |_| true);
         let markdown = std::fs::read_to_string(&path);
-        let image_directory = backend.dir.join("chat-images");
         let image = image_directory
             .exists()
             .then(|| std::fs::read(image_directory.join("1.png")));
+        let second = std::fs::read(image_directory.join("2.png")).ok();
+        let staging_exists = std::fs::read_dir(&backend.dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "tmp")
+        });
         backend.stop(&view, cx);
 
-        assert!(
-            !read.iter().any(|kind| kind == "export_html"),
-            "unexpected RPC: {read:?}"
-        );
+        assert!(read.is_empty(), "unexpected RPC: {read:?}");
+        assert!(!staging_exists);
         if with_image {
             assert_eq!(
                 markdown.unwrap(),
                 "## You\n\nHello\n\n![image 1](chat-images/1.png)\n\n"
             );
             assert_eq!(image.unwrap().unwrap(), PNG);
+            assert!(
+                second.is_none(),
+                "old images must not survive a replacement"
+            );
         } else {
             assert_eq!(markdown.unwrap(), "## You\n\nHello\n\n");
-            assert!(image.is_none());
+            if existing_export {
+                assert_eq!(image.unwrap().unwrap(), b"original image");
+                assert_eq!(second.as_deref(), Some(b"old second image".as_slice()));
+            } else {
+                assert!(image.is_none());
+            }
         }
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn failed_markdown_export_keeps_existing_bytes(cx: &mut TestAppContext) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use gentle_core::transcript::{Item, NoticeLevel};
+    use std::fs;
+
+    for malformed in [true, false] {
+        let (view, cx) = tab(cx);
+        let backend = Backend::start(&view, cx);
+        let path = backend.dir.join("chat.md");
+        let image_directory = backend.dir.join("chat-images");
+        fs::create_dir(&image_directory).unwrap();
+        fs::write(image_directory.join("1.png"), b"original image").unwrap();
+        let original_document = if malformed {
+            path.clone()
+        } else {
+            // An existing directory at the destination makes the final rename fail.
+            fs::create_dir(&path).unwrap();
+            path.join("original.md")
+        };
+        fs::write(&original_document, b"original document").unwrap();
+
+        let first = STANDARD.encode(PNG);
+        let second = if malformed {
+            "not base64!".into()
+        } else {
+            STANDARD.encode(PNG)
+        };
+        view.update(cx, |view, cx| {
+            view.transcript
+                .load_messages(&[json!({"role": "user", "content": [
+                    {"type": "text", "text": "New document"},
+                    {"type": "image", "mimeType": "image/png", "data": first},
+                    {"type": "image", "mimeType": "image/png", "data": second},
+                ]})]);
+            view.run_prompt(format!("/export {}", path.display()), cx);
+        });
+        let read = backend.settle(&view, cx, |_| true);
+        let notices = view.read_with(cx, |view, _| {
+            view.transcript
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Notice { level, text } => Some((*level, text.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        let markdown = fs::read(original_document);
+        let image = fs::read(image_directory.join("1.png"));
+        let second_exists = image_directory.join("2.png").exists();
+        let staging_exists = fs::read_dir(&backend.dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "tmp")
+        });
+        backend.stop(&view, cx);
+
+        assert!(read.is_empty(), "unexpected RPC: {read:?}");
+        let [(level, text)] = notices.as_slice() else {
+            panic!("expected one error notice: {notices:?}");
+        };
+        assert_eq!(*level, NoticeLevel::Error);
+        assert!(text.contains(&path.display().to_string()), "notice: {text}");
+        if malformed {
+            assert!(text.contains("invalid base64 for 2.png"), "notice: {text}");
+        }
+        assert_eq!(markdown.unwrap(), b"original document");
+        assert_eq!(image.unwrap(), b"original image");
+        assert!(!second_exists);
+        assert!(!staging_exists);
     }
 }
 

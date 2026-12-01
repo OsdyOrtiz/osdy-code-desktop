@@ -137,15 +137,11 @@ impl ThreadItem {
     /// into it.
     pub fn text_markdown(text: &str) -> ThreadText {
         let cut = text.ends_with('…') && text.chars().count() > THREAD_TEXT_LIMIT;
-        let mut markdown = text.to_string();
+        let mut markdown = String::with_capacity(text.len());
         if cut {
-            let fences = text
-                .lines()
-                .filter(|l| l.trim_start().starts_with("```"))
-                .count();
-            if fences % 2 == 1 {
-                markdown.push_str("\n```");
-            }
+            crate::markdown::push_with_closed_fence(&mut markdown, text);
+        } else {
+            markdown.push_str(text);
         }
         ThreadText { markdown, cut }
     }
