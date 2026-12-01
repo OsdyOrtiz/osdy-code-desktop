@@ -14,7 +14,7 @@ use super::ides::find;
 #[derive(Clone, Debug)]
 pub struct Installed {
     pub browser: &'static WebBrowser,
-    /// The app bundle (macOS) or the program to run.
+    /// The app bundle (macOS) or the program to run. For manuals, always the program.
     pub path: PathBuf,
 }
 
@@ -25,8 +25,13 @@ pub fn locate(browser: &'static WebBrowser) -> Option<Installed> {
     Some(Installed { browser, path })
 }
 
-/// An installed Chromium executable that can receive the private CDP pipes.
+/// The executable used for a manual.
 pub fn locate_manual(chosen: Option<&WebBrowser>) -> Option<PathBuf> {
+    detect_manual(chosen).map(|installed| installed.path)
+}
+
+/// The browser and executable a manual would use. Like [`locate`], blocking.
+pub fn detect_manual(chosen: Option<&WebBrowser>) -> Option<Installed> {
     use gentle_core::manual_browser::{candidates, program};
     candidates(chosen).into_iter().find_map(|browser| {
         browser
@@ -35,6 +40,7 @@ pub fn locate_manual(chosen: Option<&WebBrowser>) -> Option<PathBuf> {
             .filter_map(find)
             .map(|path| program(Os::CURRENT, &path))
             .find(|path| path.is_file())
+            .map(|path| Installed { browser, path })
     })
 }
 

@@ -95,6 +95,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Failed" => "Falló",
         "{done} of {steps} ready" => "Pasos completados: {done} de {steps}",
         "Also good to have" => "Extras útiles",
+        "Browser for manuals" => "Navegador para manuales",
+        "Manuals will use {browser}." => "Los manuales se generarán con {browser}.",
         "Agents on {backend}" => "Agentes en {backend}",
         "Runs Gentle Shell and its packages (22.19 or newer, with npm)." => {
             "Ejecuta Gentle Shell y sus paquetes (22.19 o posterior, con npm)."
@@ -585,6 +587,11 @@ mod tests {
             ("Loading providers…", "Cargando proveedores…"),
             ("Open verification page", "Abrir la página de verificación"),
             ("Go isn't installed", "Go no está instalado"),
+            ("Browser for manuals", "Navegador para manuales"),
+            (
+                "Manuals will use {browser}.",
+                "Los manuales se generarán con {browser}.",
+            ),
         ] {
             assert_eq!(tr(Language::Spanish, en), es);
             assert_eq!(tr(Language::English, en), en);

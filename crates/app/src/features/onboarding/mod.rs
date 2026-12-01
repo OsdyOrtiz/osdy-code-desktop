@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use gentle_core::backend::Backend;
+use gentle_core::{backend::Backend, web_browsers::WebBrowser};
 use gpui_kit::*;
 
 use crate::features::setup::{self, Check, CheckId, Detail};
@@ -150,6 +150,9 @@ pub struct OnboardingView {
     /// The provider check as the active agent tab's Gentle Shell answered
     /// it (`get_auth_status`), applied over every look at the machine.
     registry_sign_in: Option<Result<Detail, Detail>>,
+    /// Welcome-only suggestion: no result yet, or the browser a manual would use.
+    manual_browser: Option<Option<&'static WebBrowser>>,
+    _manual_browser_probe: Task<()>,
     _probe: Task<()>,
     _job: Task<()>,
 }
@@ -175,6 +178,8 @@ impl OnboardingView {
             failure: None,
             announce: false,
             registry_sign_in: None,
+            manual_browser: None,
+            _manual_browser_probe: Task::ready(()),
             _probe: Task::ready(()),
             _job: Task::ready(()),
         };
@@ -203,7 +208,25 @@ impl OnboardingView {
         let mut this = Self::new(probe, cx);
         this.mode = Mode::Sequence;
         this.entrance = entrance;
+        this.check_manual_browser(cx);
         this
+    }
+
+    fn check_manual_browser(&mut self, cx: &mut Context<Self>) {
+        let chosen = crate::features::browser::external::browser(cx);
+        // This suggestion never holds up the required checks or an install.
+        self._manual_browser_probe = cx.spawn(async move |this, cx| {
+            let browser = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::platform::browsers::detect_manual(chosen).map(|found| found.browser)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.manual_browser = Some(browser);
+                cx.notify();
+            });
+        });
     }
 
     /// Steps come in right away from now on (the intro already played).
@@ -266,6 +289,9 @@ impl OnboardingView {
     /// Look at the machine again.
     pub fn check_again(&mut self, cx: &mut Context<Self>) {
         self.refresh(cx);
+        if self.mode == Mode::Sequence {
+            self.check_manual_browser(cx);
+        }
     }
 
     /// Gentle Shell's model registry answered which providers have

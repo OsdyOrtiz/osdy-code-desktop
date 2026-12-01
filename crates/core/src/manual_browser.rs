@@ -8,6 +8,7 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::{
+    i18n::{Language, tr},
     ides::Os,
     web_browsers::{BROWSERS, WebBrowser, is_web_url},
 };
@@ -46,6 +47,20 @@ pub fn candidates(chosen: Option<&WebBrowser>) -> Vec<&'static WebBrowser> {
     ids.iter()
         .filter_map(|id| BROWSERS.iter().find(|browser| browser.id == *id))
         .collect()
+}
+
+/// Welcome copy for the browser selected by the manual launcher, if any.
+pub fn setup_suggestion(browser: Option<&WebBrowser>, language: Language) -> String {
+    match browser {
+        Some(browser) => {
+            tr(language, "Manuals will use {browser}.").replace("{browser}", browser.name)
+        }
+        None => tr(
+            language,
+            "To generate a manual, install Google Chrome, Microsoft Edge, Brave or Chromium.",
+        )
+        .into(),
+    }
 }
 
 pub fn program(os: Os, found: &Path) -> PathBuf {
@@ -153,6 +168,28 @@ mod tests {
         assert_eq!(
             chrome.pipe_lookups(Os::Windows),
             chrome.lookups(Os::Windows)
+        );
+    }
+
+    #[test]
+    fn welcome_names_the_manual_browser_or_suggests_supported_ones() {
+        let edge = choice(&json!("edge"));
+        assert!(edge.is_some());
+        assert_eq!(
+            setup_suggestion(edge, Language::English),
+            "Manuals will use Microsoft Edge."
+        );
+        assert_eq!(
+            setup_suggestion(edge, Language::Spanish),
+            "Los manuales se generarán con Microsoft Edge."
+        );
+        assert_eq!(
+            setup_suggestion(None, Language::English),
+            "To generate a manual, install Google Chrome, Microsoft Edge, Brave or Chromium."
+        );
+        assert_eq!(
+            setup_suggestion(None, Language::Spanish),
+            "Para generar un manual, instalá Google Chrome, Microsoft Edge, Brave o Chromium."
         );
     }
 

@@ -382,6 +382,7 @@ backdrop.occlude().child(ui::pop_in(
 - Banner at scale 2.6, revealing the wordmark over `banner::WRITE` (2600 ms, as long as `INTRO` + `AFTER_INTRO`). Readiness changes the background glow, not the badge or wordmark colors. The heading (34 px `BOLD`) and footer enter with `appear_after` at `AFTER_INTRO` (1100 ms). If the screen is shown again, `intro_done` skips the reveal; the badge and cursor idle animations continue unless reduced motion is on.
 - The shipped Mapache Neon Tokyo backdrop holds the raccoon with the rose in its paw. Continue (or Skip for now) starts the entrance and resumes the scene if backdrop motion is enabled. Other themes, including imported copies, behave as usual.
 - Content centered with `max_w(px(680.))`; 88 px footer with `px_10`; ↵ runs the primary button.
+- **Also good to have** lists the browser for manuals as a compact extra. It names the browser the app would use or suggests installing Google Chrome, Microsoft Edge, Brave or Chromium. It has no install button and never holds up Continue.
 
 ### Drop target
 
