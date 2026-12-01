@@ -24,16 +24,16 @@ use ::windows::{
                 GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
             },
             JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JobObjectExtendedLimitInformation, SetInformationJobObject,
             },
             Threading::{
-                CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
+                CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
                 EXTENDED_STARTUPINFO_PRESENT, INFINITE, InitializeProcThreadAttributeList,
                 LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
-                UpdateProcThreadAttribute, WaitForSingleObject,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
+                TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
             },
         },
     },
@@ -78,10 +78,13 @@ pub(crate) fn run_broker(mut args: impl Iterator<Item = OsString>) -> i32 {
     else {
         return 2;
     };
-    if !program.is_file()
-        || profile.as_os_str().is_empty()
-        || profile.metadata().is_ok_and(|metadata| !metadata.is_dir())
-    {
+    // The profile is a directory, or nothing yet (first run). A dangling link
+    // or an unreadable entry is neither.
+    let profile_ok = match profile.symlink_metadata() {
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+        Ok(_) => profile.metadata().is_ok_and(|metadata| metadata.is_dir()),
+    };
+    if !program.is_file() || profile.as_os_str().is_empty() || !profile_ok {
         return 2;
     }
     match broker(program, profile, url) {
@@ -174,11 +177,33 @@ fn launch(
     }
     command.push(0);
 
+    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(win_error)?;
+    let owned_job = unsafe { OwnedHandle::from_raw_handle(job.0) };
+    let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+            LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    }
+    .map_err(win_error)?;
+    // Chrome joins the job as it is created, so no broker exit can leave it
+    // outside the job.
+    let jobs = [job];
+
     let mut size = 0;
-    let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
+    let _ = unsafe { InitializeProcThreadAttributeList(None, 2, None, &mut size) };
     let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
     let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
-    unsafe { InitializeProcThreadAttributeList(Some(list), 1, None, &mut size) }
+    unsafe { InitializeProcThreadAttributeList(Some(list), 2, None, &mut size) }
         .map_err(win_error)?;
     struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
     impl Drop for Attributes {
@@ -199,29 +224,22 @@ fn launch(
         )
     }
     .map_err(win_error)?;
+    unsafe {
+        UpdateProcThreadAttribute(
+            attrs.0,
+            0,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+            Some(jobs.as_ptr().cast()),
+            size_of_val(&jobs),
+            None,
+            None,
+        )
+    }
+    .map_err(win_error)?;
 
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.lpAttributeList = attrs.0;
-
-    let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(win_error)?;
-    let owned_job = unsafe { OwnedHandle::from_raw_handle(job.0) };
-    let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-            LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&limits).cast(),
-            size_of_val(&limits) as u32,
-        )
-    }
-    .map_err(win_error)?;
 
     let mut process = PROCESS_INFORMATION::default();
     let result = unsafe {
@@ -235,7 +253,7 @@ fn launch(
                 None,
                 None,
                 true,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
                 None,
                 PCWSTR(cwd.as_ref().map_or(std::ptr::null(), |cwd| cwd.as_ptr())),
                 &startup.StartupInfo,
@@ -248,16 +266,7 @@ fn launch(
     drop(write);
     result.map_err(win_error)?;
     let child = Child(unsafe { OwnedHandle::from_raw_handle(process.hProcess.0) });
-    let _thread = unsafe { OwnedHandle::from_raw_handle(process.hThread.0) };
-    // Chrome must not run or spawn children until it belongs to the job.
-    if let Err(error) = unsafe { AssignProcessToJobObject(job, process.hProcess) } {
-        child.terminate()?;
-        return Err(win_error(error));
-    }
-    if unsafe { ResumeThread(process.hThread) } == u32::MAX {
-        // Dropping the job on this error also terminates the suspended child.
-        return Err(io::Error::last_os_error());
-    }
+    drop(unsafe { OwnedHandle::from_raw_handle(process.hThread.0) });
     Ok((child, owned_job))
 }
 
