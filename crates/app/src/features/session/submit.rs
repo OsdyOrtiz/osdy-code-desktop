@@ -317,7 +317,7 @@ impl SessionView {
             }
             builtins::Builtin::Name(name) => self.rename(name, cx),
             builtins::Builtin::Copy => self.copy_last_answer(cx),
-            builtins::Builtin::Export(path) => self.export_html(path, cx),
+            builtins::Builtin::Export(path) => self.export(path, cx),
             builtins::Builtin::Reload => self.reload(cx),
             builtins::Builtin::Web(url) => self.open_web(url, cx),
             builtins::Builtin::UiTemplate(name) => self.ui_template(&name, cx),

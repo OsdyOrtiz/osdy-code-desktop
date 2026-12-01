@@ -16,7 +16,10 @@ pub(super) const BUILTINS: &[(&str, &str)] = &[
     ),
     ("name", "Rename this session: /name <title>"),
     ("copy", "Copy the last answer to the clipboard"),
-    ("export", "Export the conversation as an HTML file"),
+    (
+        "export",
+        "Export the conversation as HTML, or Markdown with a .md path",
+    ),
     ("reload", "Restart Gentle Shell, keeping the conversation"),
     (
         "web",

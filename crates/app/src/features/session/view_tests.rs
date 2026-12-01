@@ -4394,9 +4394,13 @@ impl Backend {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("gs-fake-backend-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gs-fake-backend-{}-{nanos}-{next}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
         let log = dir.join("commands.jsonl");
         let spec = pi_rpc::LaunchSpec {
             program: "/bin/sh".into(),
@@ -4480,6 +4484,89 @@ impl Backend {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn export_non_markdown_path_keeps_the_exact_html_rpc(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let path = backend.dir.join("chat.txt");
+    view.update(cx, |view, cx| {
+        view.run_prompt(format!("/export {}", path.display()), cx);
+    });
+    let read = backend.settle(&view, cx, |_| true);
+    let log = std::fs::read_to_string(&backend.log).unwrap();
+    backend.stop(&view, cx);
+
+    assert_eq!(read, ["export_html"]);
+    let mut command: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert!(command.as_object_mut().unwrap().remove("id").is_some());
+    assert_eq!(command, json!({"type": "export_html", "outputPath": path}));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn export_markdown_writes_the_transcript_and_only_its_user_images(cx: &mut TestAppContext) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    for with_image in [true, false] {
+        let (view, cx) = tab(cx);
+        let backend = Backend::start(&view, cx);
+        let path = backend.dir.join("chat.md");
+        view.update(cx, |view, cx| {
+            let mut content = vec![json!({"type": "text", "text": "Hello"})];
+            if with_image {
+                content.push(
+                    json!({"type": "image", "mimeType": "image/png", "data": STANDARD.encode(PNG)}),
+                );
+            }
+            view.transcript
+                .load_messages(&[json!({"role": "user", "content": content})]);
+            view.run_prompt(format!("/export {}", path.display()), cx);
+        });
+        let read = backend.settle(&view, cx, |_| true);
+        let markdown = std::fs::read_to_string(&path);
+        let image_directory = backend.dir.join("chat-images");
+        let image = image_directory
+            .exists()
+            .then(|| std::fs::read(image_directory.join("1.png")));
+        backend.stop(&view, cx);
+
+        assert!(
+            !read.iter().any(|kind| kind == "export_html"),
+            "unexpected RPC: {read:?}"
+        );
+        if with_image {
+            assert_eq!(
+                markdown.unwrap(),
+                "## You\n\nHello\n\n![image 1](chat-images/1.png)\n\n"
+            );
+            assert_eq!(image.unwrap().unwrap(), PNG);
+        } else {
+            assert_eq!(markdown.unwrap(), "## You\n\nHello\n\n");
+            assert!(image.is_none());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn export_save_dialog_dispatches_by_the_chosen_extension(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let path = backend.dir.join("chat.md");
+    view.update(cx, |view, cx| view.run_prompt("/export".into(), cx));
+    let prompted = cx.did_prompt_for_new_path();
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    cx.run_until_parked();
+    let read = backend.settle(&view, cx, |_| true);
+    let markdown = std::fs::read_to_string(&path);
+    backend.stop(&view, cx);
+
+    assert!(prompted);
+    assert!(read.is_empty(), "unexpected RPC: {read:?}");
+    assert_eq!(markdown.unwrap(), "");
 }
 
 #[cfg(unix)]

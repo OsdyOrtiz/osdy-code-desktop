@@ -53,6 +53,7 @@ pub mod text;
 pub mod tools;
 pub mod tower;
 pub mod transcript;
+pub mod transcript_markdown;
 pub mod typing_effects;
 pub mod typing_kisses;
 pub mod usage;

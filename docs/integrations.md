@@ -391,7 +391,9 @@ The app-level live check `live_review_changes_and_external_config` (`session/sta
 | `compact` | `customInstructions?` | `compact` | `/compact` |
 | `set_auto_compaction` | `enabled` | `set_auto_compaction` | Context ring |
 | `get_last_assistant_text` | — | `copy_last_answer` | `/copy` |
-| `export_html` | `outputPath` | `export_to` | `/export` |
+| `export_html` | `outputPath` | `export_to` | `/export` to any path not ending in `.md` |
+
+**Conversation export.** `/export [path]` opens the native save dialog when no path is given and still suggests `<session>.html`. Type a `.md` path or choose one in the dialog to export the app's transcript as Markdown without an RPC. It includes user messages, agent answers, collapsed thinking, tool calls and their text output, shell commands and their output, and notices. User images are saved in a sibling `<name>-images/` folder and linked relatively; a transcript without user images writes only the Markdown file. Other paths keep Gentle Shell's HTML export. Both formats show a notice and reveal the file after a successful save.
 
 The window's model picker sends `set_model` and `set_thinking_level` with `SessionView::send_command(Value)`, which reports errors in the conversation and re-reads the model, the thinking level and the stats. It doesn't reload the conversation: a command that changes more than the model needs its own refresh.
 

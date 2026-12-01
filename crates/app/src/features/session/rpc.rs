@@ -2,11 +2,12 @@
 //! state it reads back, and the commands the UI and window run.
 
 use crate::shared::i18n::t;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::PiProcess;
@@ -27,7 +28,8 @@ use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
 };
 use gentle_core::codex_accounts::{self, USAGE_COMMAND, lists_extension_command};
-use gentle_core::transcript::NoticeLevel;
+use gentle_core::transcript::{Item, NoticeLevel};
+use gentle_core::transcript_markdown;
 
 /// How long a Desktop request may stay unanswered before the tab drops it.
 /// The extension answers from the same session, so this only fires when
@@ -1202,9 +1204,9 @@ impl SessionView {
         );
     }
 
-    /// `/export [path]`: RPC `export_html` to `path`, or where the save
-    /// dialog says (`~/Downloads/<session>.html` suggested), then reveal it.
-    pub(super) fn export_html(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+    /// `/export [path]`: choose Markdown or HTML by the destination's extension.
+    /// Without a path, the save dialog still suggests `<session>.html`.
+    pub(super) fn export(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         if let Some(path) = path {
             self.export_to(expand_home(&path), cx);
             return;
@@ -1224,20 +1226,52 @@ impl SessionView {
     }
 
     fn export_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if path.extension().is_some_and(|extension| extension == "md") {
+            let path = self.cwd.join(path);
+            let items = self.transcript.items.clone();
+            let write = cx.background_executor().spawn(async move {
+                let result = write_markdown(&path, &items);
+                (path, result)
+            });
+            cx.spawn(async move |this, cx| {
+                let (path, result) = write.await;
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => this.export_written(path, cx),
+                        Err(error) => this.localized_notice(NoticeLevel::Error, move || {
+                            t("Couldn't export the conversation to {path}: {error}")
+                                .replace("{path}", &path.display().to_string())
+                                .replace("{error}", &format!("{error:#}"))
+                        }),
+                    }
+                    this.sync_view(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let command = json!({"type": "export_html", "outputPath": path});
         self.request(command, cx, move |this, result, cx| {
             if let Some(data) = this.report(result) {
                 let written = data["path"].as_str().map_or(path, PathBuf::from);
-                cx.reveal_path(&written);
-                this.localized_note(
-                    move || {
-                        t("Exported the conversation to {path}")
-                            .replace("{path}", &written.display().to_string())
-                    },
-                    cx,
-                );
+                this.export_written(written, cx);
             }
         });
+    }
+
+    fn export_written(&mut self, written: PathBuf, cx: &mut Context<Self>) {
+        // GPUI's headless platform does not implement revealing files.
+        #[cfg(not(test))]
+        cx.reveal_path(&written);
+        self.localized_note(
+            move || {
+                t("Exported the conversation to {path}")
+                    .replace("{path}", &written.display().to_string())
+            },
+            cx,
+        );
     }
 
     pub(super) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
@@ -1450,6 +1484,31 @@ impl SessionView {
             }
         });
     }
+}
+
+fn write_markdown(path: &Path, items: &[Item]) -> Result<()> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let export = transcript_markdown::format(items, &stem);
+    if !export.images.is_empty() {
+        // Decode before writing anything so malformed attachments leave the destination alone.
+        let images = export
+            .images
+            .iter()
+            .map(|(image, name)| {
+                let bytes = STANDARD
+                    .decode(image.data.as_bytes())
+                    .with_context(|| format!("invalid base64 for {name}"))?;
+                Ok((name, bytes))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let directory = path.with_file_name(export.image_directory);
+        std::fs::create_dir_all(&directory)?;
+        for (name, bytes) in images {
+            std::fs::write(directory.join(name), bytes)?;
+        }
+    }
+    std::fs::write(path, export.markdown)?;
+    Ok(())
 }
 
 /// `~/x` → under the home folder; other paths as given.
