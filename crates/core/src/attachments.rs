@@ -626,9 +626,17 @@ impl PastedText {
 
     /// `selection` quoted: sent as a Markdown blockquote (`> ` before every
     /// line, as selected) ending in a line break, so what follows its token
-    /// starts after the quote. Blank lines around it are dropped.
+    /// starts after the quote. Only the blank lines around it are dropped.
     pub fn quote(selection: &str) -> Self {
-        let selection = selection.trim();
+        let lines: Vec<&str> = selection.lines().collect();
+        let blank = |line: &&str| line.trim().is_empty();
+        let first = lines.iter().position(|l| !blank(l)).unwrap_or(lines.len());
+        let last = lines
+            .iter()
+            .rposition(|l| !blank(l))
+            .map_or(first, |ix| ix + 1);
+        let selection = lines[first..last].join("\n");
+        let selection = selection.as_str();
         let mut text = String::with_capacity(selection.len() + 64);
         for line in selection.lines() {
             text.push_str("> ");
@@ -1391,13 +1399,15 @@ mod tests {
 
     #[test]
     fn a_quote_sends_the_selection_as_a_markdown_blockquote() {
-        let quote = PastedText::quote("\n  First line\n\nsecond **bold**  \nthird\n\n");
+        // Blank lines around the selection go; every other line is kept as
+        // selected, its spaces included, the last one's too.
+        let quote = PastedText::quote(" \n\n  First line\n\nsecond **bold**  \nthird  \n \n");
         assert!(quote.quote);
         assert_eq!(
             quote.text,
-            "> First line\n> \n> second **bold**  \n> third\n"
+            ">   First line\n> \n> second **bold**  \n> third  \n"
         );
-        let quote = PastedText::quote("\n  First line\n\nsecond **bold**\n\n");
+        let quote = PastedText::quote("\nFirst line\n\nsecond **bold**\n\n");
         assert_eq!(quote.lines, 3);
         assert_eq!(quote.preview, "First line\n\nsecond **bold**");
         assert_eq!(
@@ -1419,6 +1429,11 @@ mod tests {
         let t = token(1);
         assert_eq!(remove(&format!("é\n{t}\n  猫"), 1), "é\n  猫");
         assert_eq!(remove(&format!("a\n{t} {t}\nb"), 1), "a\n\nb");
+        let later = token(2);
+        assert_eq!(
+            remove(&format!("é\n{t} {t}\n\t{later}  fin"), 1),
+            format!("é\n\n\t{t}  fin")
+        );
     }
 
     #[test]

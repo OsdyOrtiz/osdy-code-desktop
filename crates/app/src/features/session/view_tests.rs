@@ -4344,7 +4344,7 @@ fn a_quote_sends_every_line_with_the_markdown_prefix(cx: &mut TestAppContext) {
     let backend = Backend::start(&view, cx);
     type_in_composer(&view, cx, "see");
     view.update_in(cx, |view, window, cx| {
-        view.quote_selection("first  \n\nsecond", window, cx);
+        view.quote_selection("\n  first  \n\nsecond  \n\n", window, cx);
         view.submit(window, cx);
     });
     backend.settle(&view, cx, |commands| commands.iter().any(|s| s == "prompt"));
@@ -4355,7 +4355,7 @@ fn a_quote_sends_every_line_with_the_markdown_prefix(cx: &mut TestAppContext) {
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .find(|command| command["type"] == "prompt")
         .unwrap();
-    assert_eq!(prompt["message"], "see\n> first  \n> \n> second\n");
+    assert_eq!(prompt["message"], "see\n>   first  \n> \n> second  \n");
 }
 
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
