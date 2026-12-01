@@ -3100,7 +3100,8 @@ pub(super) mod tests {
             .debug_bounds("browser-tab-manual")
             .expect("Generate manual");
         assert!(cx.debug_bounds(EDIT).expect("Edit manual").left() >= generate.right());
-        first_manual_press(&mut cx, EDIT, |cx| assert!(drawn(cx, CLOSE)));
+        first_manual_press(&mut cx, EDIT, |cx| assert!(!drawn(cx, CLOSE)));
+        assert!(drawn(&mut cx, CLOSE));
         assert!(drawn(&mut cx, blank));
         assert!(!drawn(&mut cx, "Different tab"));
         assert!(drawn(&mut cx, "manual-editor-save"));
@@ -3470,10 +3471,18 @@ pub(super) mod tests {
             assert_hidden(cx);
             click_manual(cx, "manual-image-done");
             first_manual_press(cx, "manual-editor-open", |cx| {
-                assert!(shown(cx, "manual-draft-row-0"));
+                assert!(!shown(cx, "manual-draft-row-0"));
             });
-            click_focused_manual(cx, "manual-draft-row-0");
+            assert!(shown(cx, "manual-draft-row-0"));
+            let generation = |cx: &gpui_kit::VisualTestContext| {
+                browser.read_with(cx, |view, _| view.manual_generation())
+            };
+            let before = generation(cx);
+            let mut on_down = before;
+            first_manual_press(cx, "manual-draft-row-0", |cx| on_down = generation(cx));
             assert!(cx.debug_bounds("manual-draft-row-0").is_none());
+            assert_eq!(generation(cx), before + 1, "one click loads the draft once");
+            assert_eq!(on_down, before, "the draft must not load on mouse-down");
             assert_hidden(cx);
             browser.read_with(cx, |view, _| {
                 let draft = view.manual_draft();
@@ -3793,11 +3802,17 @@ pub(super) mod tests {
         selector: &'static str,
         on_press: impl FnOnce(&mut gpui_kit::VisualTestContext),
     ) {
-        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
 
+        cx.deactivate_window();
         cx.run_until_parked();
         let position = cx.debug_bounds(selector).expect(selector).center();
         let modifiers = Modifiers::none();
+        cx.simulate_event(MouseMoveEvent {
+            position,
+            modifiers,
+            pressed_button: None,
+        });
         cx.simulate_event(MouseDownEvent {
             button: MouseButton::Left,
             position,
@@ -3805,6 +3820,7 @@ pub(super) mod tests {
             click_count: 1,
             first_mouse: true,
         });
+        cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         on_press(cx);
         cx.simulate_event(MouseUpEvent {
@@ -3956,11 +3972,19 @@ pub(super) mod tests {
             cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
             unchanged(cx);
 
+            let mut open_on_down = false;
             first_manual_press(cx, delete, |cx| {
-                cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+                open_on_down = cx.update(|window, cx| window.has_active_dialog(cx));
+                unchanged(cx);
             });
             unchanged(cx);
-            cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            cx.update(|window, cx| {
+                assert!(
+                    window.has_active_dialog(cx),
+                    "the confirmation must be open after the first click's mouse-up"
+                );
+            });
+            assert!(!open_on_down, "confirmation must not open on mouse-down");
             cx.simulate_keystrokes("escape");
             cx.run_until_parked();
             cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));

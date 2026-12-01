@@ -842,9 +842,9 @@ pub fn screen(width: Option<f32>) -> (Div, Div) {
     (backdrop, panel)
 }
 
-/// Activate a button in the external-browser workflow even if AppKit only
-/// delivers the focusing press. Normal mouse and keyboard activation stay on
-/// Button's click path. Pass false for disabled or busy actions.
+/// Use the button's click path even when the press activates the window.
+/// Wait for release so that the same click cannot interact with UI it opens.
+/// Pass false for disabled or busy actions.
 pub fn click_through(
     button: Button,
     enabled: bool,
@@ -853,21 +853,7 @@ pub fn click_through(
     if !enabled {
         return button;
     }
-    let action = std::rc::Rc::new(action);
-    let press = action.clone();
-    button
-        .on_mouse_down(gpui_kit::MouseButton::Left, move |event, window, cx| {
-            if event.first_mouse {
-                window.prevent_default();
-                cx.stop_propagation();
-                press(&(), window, cx);
-            }
-        })
-        .on_click(move |event, window, cx| {
-            if !event.first_focus() {
-                action(&(), window, cx);
-            }
-        })
+    button.on_click(move |_, window, cx| action(&(), window, cx))
 }
 
 /// Header row for [`screen`] panels.
