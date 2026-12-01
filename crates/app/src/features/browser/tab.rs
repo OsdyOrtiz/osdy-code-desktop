@@ -25,7 +25,9 @@ pub enum BrowserTabChanged {
 struct PendingCapture {
     grant: String,
     conversation: u64,
-    context: Option<manual::CaptureContext>,
+    // None once an action has claimed the pairing; keep it until completion
+    // so editing the step's capture can invalidate an in-flight action too.
+    context: Option<Option<manual::CaptureContext>>,
 }
 
 pub struct BrowserView {
@@ -188,7 +190,7 @@ impl BrowserView {
             PendingCapture {
                 grant: grant.to_owned(),
                 conversation,
-                context,
+                context: Some(context),
             },
         );
         id
@@ -207,20 +209,48 @@ impl BrowserView {
         {
             return None;
         }
-        self.pending_captures
-            .remove(id)
-            .map(|pending| pending.context)
+        self.pending_captures.get_mut(id)?.context.take()
     }
 
     pub(in crate::features) fn manual_generation(&self) -> u64 {
         self.manual_generation
     }
 
-    pub(in crate::features) fn confirm_manual_step(&mut self, id: &str, generation: u64) -> bool {
-        if generation != self.manual_generation || !self.has_manual_step(id) {
+    pub(in crate::features) fn finish_manual_step(
+        &mut self,
+        id: &str,
+        generation: u64,
+        paired: bool,
+    ) -> bool {
+        if generation != self.manual_generation
+            || !self
+                .pending_captures
+                .get(id)
+                .is_some_and(|pending| pending.context.is_none())
+        {
+            return false;
+        }
+        self.pending_captures.remove(id);
+        if !paired || !self.has_manual_step(id) {
             return false;
         }
         self.manual_draft.confirm_step(id);
+        true
+    }
+
+    pub(super) fn delete_manual_step(&mut self, id: &str) -> bool {
+        if !self.manual_draft.delete_step(id) {
+            return false;
+        }
+        self.pending_captures.remove(id);
+        true
+    }
+
+    pub(super) fn replace_manual_capture(&mut self, id: &str, capture: Capture) -> bool {
+        if !self.manual_draft.replace_capture(id, capture) {
+            return false;
+        }
+        self.pending_captures.remove(id);
         true
     }
 
@@ -853,6 +883,201 @@ mod tests {
             assert!(!page.is_closed());
         });
         assert!(cx.debug_bounds("Open the next page.").is_some());
+    }
+
+    fn click_editor(cx: &mut VisualTestContext, selector: &'static str) {
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn embedded_capture(cx: &mut TestAppContext) -> (Entity<BrowserView>, &mut VisualTestContext) {
+        use gentle_core::manual::{Capture, Mark};
+        use gpui_kit::{px, size};
+        use image::ImageEncoder as _;
+
+        let (view, cx) = manual_browser(cx);
+        cx.update(|window, cx| {
+            window.replace_root(cx, |window, cx| {
+                gpui_kit::base::Root::new(view.clone(), window, cx)
+            });
+        });
+        cx.simulate_resize(size(px(900.), px(1080.)));
+        cx.run_until_parked();
+        click_manual(cx);
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(
+                &[64; 128 * 64 * 4],
+                128,
+                64,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        view.update(cx, |view, cx| {
+            view.manual_draft_mut().append_pending_step(
+                "g1",
+                "Captured step".into(),
+                Some(Capture {
+                    png,
+                    dimensions: [128, 64],
+                    crop: None,
+                    marks: vec![Mark::Number {
+                        at: [0.5, 0.5],
+                        number: 1,
+                    }],
+                }),
+            );
+            view.manual_draft_mut().mark_saved("saved".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn embedded_manual_asks_before_deleting_a_step(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (view, cx) = embedded_capture(cx);
+        let delete = "manual-delete-step-step-g1";
+        let capture = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let capture = view.manual_draft().steps()[0].capture.as_ref().unwrap();
+                (
+                    capture.png.clone(),
+                    capture.dimensions,
+                    capture.crop,
+                    capture.marks.clone(),
+                )
+            })
+        };
+        let before = capture(cx);
+        let unchanged = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(
+                    draft.steps().len(),
+                    1,
+                    "Delete step removed the step before confirmation"
+                );
+                assert_eq!(draft.steps()[0].instruction, "Captured step");
+                assert_eq!(draft.last_step_number(), 1);
+                assert!(!draft.is_dirty());
+            });
+            assert_eq!(capture(cx), before);
+        };
+        click_editor(cx, delete);
+        unchanged(cx);
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+        click_editor(cx, "manual-delete-step-cancel");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        unchanged(cx);
+
+        click_editor(cx, delete);
+        click_editor(cx, "manual-delete-step-confirm");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        assert!(cx.debug_bounds("Captured step").is_none());
+        view.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert!(draft.steps().is_empty());
+            assert_eq!(draft.last_step_number(), 1);
+            assert!(draft.is_dirty());
+        });
+    }
+
+    #[gpui::test]
+    fn embedded_manual_offers_capture_replacement_for_each_step(cx: &mut TestAppContext) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            view.manual_draft_mut()
+                .append_pending_step("g2", "No capture yet".into(), None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for selector in [
+            "manual-replace-capture-step-g1",
+            "manual-replace-capture-step-g2",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+    }
+
+    #[gpui::test]
+    fn manual_replacement_invalidates_only_the_replaced_steps_pairing(cx: &mut TestAppContext) {
+        let (view, cx) = embedded_capture(cx);
+        view.update(cx, |view, cx| {
+            let original = view.manual_draft().steps()[0].capture.as_ref().unwrap();
+            let replacement = gentle_core::manual::Capture {
+                png: original.png.clone(),
+                dimensions: original.dimensions,
+                crop: None,
+                marks: vec![],
+            };
+            let target = view.append_pending_capture(None, "Replace".into(), None, "grant", 1);
+            let untouched = view.append_pending_capture(None, "Keep".into(), None, "grant", 1);
+            let generation = view.manual_generation();
+            assert!(matches!(
+                view.take_pending_capture(&target, "grant", 1),
+                Some(None)
+            ));
+            assert!(view.replace_manual_capture(&target, replacement));
+            assert!(!view.finish_manual_step(&target, generation, true));
+            assert!(view.take_pending_capture(&target, "grant", 1).is_none());
+            assert!(matches!(
+                view.take_pending_capture(&untouched, "grant", 1),
+                Some(None)
+            ));
+            assert!(view.finish_manual_step(&untouched, generation, true));
+            assert_eq!(
+                view.manual_draft().steps()[1].pairing,
+                gentle_core::manual::Pairing::UserConfirmed
+            );
+            cx.notify();
+        });
+    }
+
+    #[gpui::test]
+    fn embedded_manual_deletes_selected_marks_without_stealing_chat_keystrokes(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (view, cx) = embedded_capture(cx);
+        let session = view.read_with(cx, |view, _| view.agent_session().unwrap());
+        assert_focused_unsent(&session, cx);
+        click_editor(cx, "manual-image-edit-step-g1");
+        let select = |cx: &mut VisualTestContext| click_editor(cx, "manual-image-canvas");
+        let mark_count = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(draft.last_step_number(), 1);
+                draft.steps()[0].capture.as_ref().unwrap().marks.len()
+            })
+        };
+        let undo = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        for key in ["delete", "backspace"] {
+            select(cx);
+            cx.simulate_keystrokes(key);
+            assert_eq!(
+                mark_count(cx),
+                0,
+                "{key} should delete the mark after selecting it beside the chat"
+            );
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            cx.simulate_keystrokes(undo);
+            assert_eq!(mark_count(cx), 1);
+        }
+
+        select(cx);
+        click_manual(cx); // Generate manual refocuses the original chat composer.
+        assert_focused_unsent(&session, cx);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(mark_count(cx), 1, "chat keystrokes must not delete a mark");
     }
 
     #[gpui::test]

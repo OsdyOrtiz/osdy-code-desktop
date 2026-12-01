@@ -934,25 +934,24 @@ impl Workspace {
                             if let Some((pane, view, grant, conversation, step_id, _, generation)) =
                                 pair
                             {
-                                paired = paired
+                                let still_paired = paired
                                     && workspace
                                         .update(cx, |w, cx| {
-                                            if w.browser_view(pane).as_ref() != Some(&view)
-                                                || view
+                                            w.browser_view(pane).as_ref() == Some(&view)
+                                                && view
                                                     .read(cx)
                                                     .manual_conversation(pane, &grant, cx)
-                                                    != Some(conversation)
-                                            {
-                                                return false;
-                                            }
-                                            view.update(cx, |view, cx| {
-                                                let confirmed =
-                                                    view.confirm_manual_step(&step_id, generation);
-                                                cx.notify();
-                                                confirmed
-                                            })
+                                                    == Some(conversation)
                                         })
                                         .unwrap_or(false);
+                                paired = view.update(cx, |view, cx| {
+                                    let confirmed =
+                                        view.finish_manual_step(&step_id, generation, still_paired);
+                                    if confirmed {
+                                        cx.notify();
+                                    }
+                                    confirmed
+                                });
                                 if let Some(result) = answer.get_mut("ok") {
                                     result["step"] = json!({ "id": step_id, "paired": paired });
                                 }
@@ -3162,7 +3161,7 @@ pub(super) mod tests {
                 browser.take_pending_capture(&id, "grant", 1),
                 Some(Some(_))
             ));
-            assert!(browser.confirm_manual_step(&id, browser.manual_generation()));
+            assert!(browser.finish_manual_step(&id, browser.manual_generation(), true));
             cx.notify();
         });
         cx.run_until_parked();
@@ -3734,6 +3733,71 @@ pub(super) mod tests {
         let at = cx.debug_bounds(selector).expect(selector).center();
         cx.simulate_click(at, gpui_kit::Modifiers::none());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn manual_overlay_asks_before_deleting_a_step(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        with_manual_workspace(cx, |workspace, _, cx| {
+            let browser = workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                let browser = w.browser_view(pane).unwrap();
+                browser.update(cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    draft.append_pending_step("g1", "Keep me".into(), None);
+                    draft.append_pending_step("g2", "Delete me".into(), None);
+                    draft.mark_saved("saved".into());
+                });
+                w.open_manual_editor(pane, window, cx);
+                browser
+            });
+            click_manual(cx, "manual-move-up-step-g2");
+            browser.update(cx, |view, cx| {
+                let draft = view.manual_draft_mut();
+                assert_eq!(draft.steps()[0].instruction, "Delete me");
+                assert!(draft.is_dirty());
+                draft.mark_saved("saved".into());
+                cx.notify();
+            });
+
+            let unchanged = |cx: &gpui_kit::VisualTestContext| {
+                browser.read_with(cx, |view, _| {
+                    let draft = view.manual_draft();
+                    assert_eq!(
+                        draft.steps().len(),
+                        2,
+                        "Delete step removed the step before confirmation"
+                    );
+                    assert_eq!(draft.steps()[0].instruction, "Delete me");
+                    assert_eq!(draft.steps()[1].instruction, "Keep me");
+                    assert_eq!(draft.last_step_number(), 2);
+                    assert!(!draft.is_dirty());
+                });
+            };
+            let delete = "manual-delete-step-step-g2";
+            click_manual(cx, delete);
+            unchanged(cx);
+            cx.update(|window, cx| assert!(window.has_active_dialog(cx)));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            unchanged(cx);
+
+            click_manual(cx, delete);
+            click_manual(cx, "manual-delete-step-confirm");
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+            assert!(cx.debug_bounds("Delete me").is_none());
+            assert!(cx.debug_bounds("Keep me").is_some());
+            browser.read_with(cx, |view, _| {
+                let draft = view.manual_draft();
+                assert_eq!(draft.steps().len(), 1);
+                assert_eq!(draft.steps()[0].instruction, "Keep me");
+                assert_eq!(draft.last_step_number(), 2);
+                assert!(draft.is_dirty());
+            });
+        });
     }
 
     #[gpui::test]

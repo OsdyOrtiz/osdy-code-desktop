@@ -274,6 +274,66 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn manual_store_saves_and_exports_the_replacement_image() {
+        let dir = Temp::new();
+        let capture_from_file = |name, pixel, format| {
+            let path = dir.0.join(name);
+            let mut encoded = io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(8, 4, image::Rgb(pixel))
+                .write_to(&mut encoded, format)
+                .unwrap();
+            fs::write(&path, encoded.into_inner()).unwrap();
+            super::super::read_capture(&path).unwrap()
+        };
+        let mut old = capture_from_file("old.png", [255, 0, 0], ImageFormat::Png);
+        let unchanged = super::super::read_capture(&dir.0.join("old.png")).unwrap();
+        let crop = Rectangle {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        };
+        old.crop = Some(crop);
+        old.marks = vec![Mark::Rect(crop)];
+        let mut draft = Draft::default();
+        let step = draft.append_step("g1", "Replace me".into(), old);
+        let sibling_png = unchanged.png.clone();
+        draft.append_step("g2", "Keep me".into(), unchanged);
+        save(&dir.0, &mut draft).unwrap();
+        let id = draft.saved_id().unwrap().to_owned();
+        let replacement = capture_from_file("new.jpeg", [0, 255, 0], ImageFormat::Jpeg);
+        let png = replacement.png.clone();
+        assert!(draft.replace_capture(&step, replacement));
+        assert_eq!(
+            load(&dir.0, &id).unwrap().steps()[0]
+                .capture
+                .as_ref()
+                .unwrap()
+                .crop,
+            Some(crop)
+        );
+        let export = dir.0.join("export");
+        fs::create_dir(&export).unwrap();
+        super::super::export::write(&export, &draft).unwrap();
+        let exported = image::open(export.join("images/step-1.png"))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(exported, image::load_from_memory(&png).unwrap().to_rgb8());
+        save(&dir.0, &mut draft).unwrap();
+        let reopened = load(&dir.0, &id).unwrap();
+        let step = &reopened.steps()[0];
+        let saved = step.capture.as_ref().unwrap();
+        assert_eq!(saved.png, png);
+        assert!(saved.crop.is_none());
+        assert!(saved.marks.is_empty());
+        assert_eq!(step.pairing, Pairing::UserConfirmed);
+        assert_eq!(
+            reopened.steps()[1].capture.as_ref().unwrap().png,
+            sibling_png
+        );
+    }
+
+    #[test]
     fn manual_store_saves_original_png_and_updates_one_draft_only_on_save() {
         let dir = Temp::new();
         let png = [
@@ -1233,7 +1293,7 @@ pub(super) mod tests {
             assert!(!view.manual_draft().is_dirty());
             assert_eq!(view.manual_draft().saved_id(), Some(id.as_str()));
             assert!(view.take_pending_capture(&step, "grant", 1).is_none());
-            assert!(!view.confirm_manual_step(&step, generation));
+            assert!(!view.finish_manual_step(&step, generation, true));
             let next = view.append_pending_capture(None, "Continued".into(), None, "grant", 1);
             let number = |id: &str| id.strip_prefix("step-g").unwrap().parse::<u64>().unwrap();
             assert!(number(&next) > number(&step));

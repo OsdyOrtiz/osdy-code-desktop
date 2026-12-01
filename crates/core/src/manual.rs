@@ -253,6 +253,22 @@ impl Draft {
         Some(id)
     }
 
+    /// Replace a step's image (or supply its first one) without changing its text or order.
+    pub fn replace_capture(&mut self, id: &str, mut capture: Capture) -> bool {
+        let Some(index) = self.steps.iter().position(|step| step.id == id) else {
+            return false;
+        };
+        capture.crop = None;
+        capture.marks.clear();
+        if !document::can_replace_capture(self, index, &capture) {
+            return false;
+        }
+        self.steps[index].capture = Some(capture);
+        self.steps[index].pairing = Pairing::UserConfirmed;
+        self.dirty = true;
+        true
+    }
+
     pub fn confirm_step(&mut self, id: &str) {
         if let Some(step) = self
             .steps
@@ -673,6 +689,82 @@ mod tests {
         assert_eq!(draft.steps().len(), 4);
         assert_eq!(draft.last_step_number(), 4);
         assert!(!draft.is_dirty());
+    }
+
+    #[test]
+    fn replacing_a_capture_changes_only_the_target_image_and_verification() {
+        for already_captured in [true, false] {
+            let mut draft = Draft::default();
+            let mut old = capture();
+            let crop = Rectangle {
+                x: 0.25,
+                y: 0.25,
+                width: 0.5,
+                height: 0.5,
+            };
+            old.crop = Some(crop);
+            old.marks.push(Mark::Rect(crop));
+            let untouched = old.png.clone();
+            draft.append_step("g1", "Keep".into(), old);
+            let id =
+                draft.append_pending_step("g2", "Update".into(), already_captured.then(capture));
+            if already_captured {
+                assert!(
+                    draft
+                        .annotate_step(&id, Some(crop), vec![Mark::Rect(crop)])
+                        .unwrap()
+                );
+                draft.confirm_step(&id);
+            }
+            draft.edit_step_text(&id, "Update".into(), "My note".into());
+            draft.mark_saved("saved".into());
+            let process = draft.steps()[1].process_id;
+            let file = format!("capture-{}.png", "a".repeat(64));
+            let before = draft.encode_document(|_| file.clone()).unwrap();
+            let mut replacement = std::io::Cursor::new(Vec::new());
+            image::GrayImage::new(3, 2)
+                .write_to(&mut replacement, image::ImageFormat::Png)
+                .unwrap();
+            let png = replacement.into_inner();
+            let image = || Capture {
+                png: png.clone(),
+                dimensions: [3, 2],
+                crop: None,
+                marks: vec![],
+            };
+            assert!(!draft.replace_capture("missing", image()));
+            assert!(!draft.replace_capture(
+                &id,
+                Capture {
+                    dimensions: [2, 3],
+                    ..image()
+                }
+            ));
+            assert_eq!(draft.encode_document(|_| file.clone()).unwrap(), before);
+            assert!(!draft.is_dirty());
+            assert_eq!(draft.last_step_number(), 2);
+
+            assert!(draft.replace_capture(&id, image()));
+            let [keep, step] = draft.steps() else {
+                panic!("expected two steps")
+            };
+            assert_eq!(keep.capture.as_ref().unwrap().png, untouched);
+            assert_eq!(keep.capture.as_ref().unwrap().crop, Some(crop));
+            assert_eq!(keep.capture.as_ref().unwrap().marks, vec![Mark::Rect(crop)]);
+            assert_eq!(keep.pairing, Pairing::Confirmed);
+            assert_eq!(step.id, id);
+            assert_eq!(step.process_id, process);
+            assert_eq!((&*step.instruction, &*step.notes), ("Update", "My note"));
+            assert_eq!(step.pairing, Pairing::UserConfirmed);
+            let image = step.capture.as_ref().unwrap();
+            assert_eq!(image.png, png);
+            assert_eq!(image.dimensions, [3, 2]);
+            assert!(image.crop.is_none());
+            assert!(image.marks.is_empty());
+            assert!(draft.is_dirty());
+            assert_eq!(draft.last_step_number(), 2);
+            assert_eq!(draft.saved_id(), Some("saved"));
+        }
     }
 
     #[test]

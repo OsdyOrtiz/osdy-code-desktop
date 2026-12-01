@@ -43,6 +43,13 @@ const EXPORT_ERROR: &str = "Could not export manual.";
 const EXPORT_NOT_EMPTY: &str = "Manual export requires an empty folder.";
 const CAPTURE_READ_ERROR: &str = "Choose a valid PNG, JPEG, or WebP within the size limit.";
 const CAPTURE_ADD_ERROR: &str = "Could not add capture.";
+const CAPTURE_REPLACE_ERROR: &str = "Could not replace capture.";
+
+#[derive(Clone)]
+enum CaptureImport {
+    Add(Option<String>),
+    Replace(String),
+}
 
 fn read_capture(path: &Path) -> Option<Capture> {
     use image::{ImageFormat, ImageReader, Limits};
@@ -308,15 +315,65 @@ impl ManualEditor {
         });
     }
 
-    fn add_capture(&self, after: Option<String>, cx: &mut Context<Self>) {
+    fn confirm_delete_step(&self, step: String, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = cx.weak_entity();
         let generation = self.generation;
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (editor, step) = (editor.clone(), step.clone());
+            dialog
+                .title(t("Delete step?"))
+                .child(t(
+                    "This deletes the step and its capture. This cannot be undone.",
+                ))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("manual-delete-step-cancel")
+                                .debug_selector(|| "manual-delete-step-cancel".into())
+                                .ghost()
+                                .small()
+                                .label(t("Cancel"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("manual-delete-step-confirm")
+                                .debug_selector(|| "manual-delete-step-confirm".into())
+                                .danger()
+                                .small()
+                                .label(t("Delete step"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = editor.update(cx, |editor, cx| {
+                                        let _ = editor.browser.update(cx, |browser, cx| {
+                                            if browser.manual_generation() == generation
+                                                && browser.delete_manual_step(&step)
+                                            {
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn import_capture(&self, action: CaptureImport, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let (prompt, import_error) = match action {
+            CaptureImport::Add(_) => ("Add capture", CAPTURE_ADD_ERROR),
+            CaptureImport::Replace(_) => ("Replace capture", CAPTURE_REPLACE_ERROR),
+        };
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(t("Add capture").into()),
+            prompt: Some(t(prompt).into()),
         });
-        cx.spawn(async move |editor, cx| {
+        cx.spawn_in(window, async move |editor, cx| {
             let capture = match picked.await {
                 Ok(Ok(Some(paths))) => {
                     let Some(path) = paths.into_iter().next() else {
@@ -327,10 +384,10 @@ impl ManualEditor {
                         .await
                         .ok_or(CAPTURE_READ_ERROR)
                 }
-                Ok(Err(_)) => Err(CAPTURE_ADD_ERROR),
+                Ok(Err(_)) => Err(import_error),
                 _ => return,
             };
-            let _ = editor.update(cx, |editor, cx| {
+            let _ = editor.update_in(cx, |editor, window, cx| {
                 let Some(browser) = editor.browser.upgrade() else {
                     return;
                 };
@@ -340,11 +397,36 @@ impl ManualEditor {
                 editor.error = capture
                     .and_then(|capture| {
                         browser.update(cx, |browser, cx| {
-                            let draft = browser.manual_draft_mut();
-                            let key = super::automation::next_id_after(draft.last_step_number());
-                            draft
-                                .add_capture(after.as_deref(), &key, capture)
-                                .ok_or(CAPTURE_ADD_ERROR)?;
+                            match action {
+                                CaptureImport::Add(after) => {
+                                    let draft = browser.manual_draft_mut();
+                                    let key =
+                                        super::automation::next_id_after(draft.last_step_number());
+                                    draft
+                                        .add_capture(after.as_deref(), &key, capture)
+                                        .ok_or(import_error)?;
+                                }
+                                CaptureImport::Replace(step) => {
+                                    let image =
+                                        preview::decode(&capture.png).ok_or(import_error)?;
+                                    if !browser.replace_manual_capture(&step, capture) {
+                                        return Err(import_error);
+                                    }
+                                    if let Some(inputs) = editor.steps.get_mut(&step)
+                                        && let Some(old) = inputs.image.replace(image)
+                                    {
+                                        let _ = window.drop_image(old);
+                                    }
+                                    // The old image's editing session (including undo/redo) cannot apply here.
+                                    if editor
+                                        .image_edit
+                                        .as_ref()
+                                        .is_some_and(|edit| edit.step == step)
+                                    {
+                                        editor.image_edit = None;
+                                    }
+                                }
+                            }
                             cx.notify();
                             Ok(())
                         })
@@ -603,9 +685,8 @@ impl ManualEditor {
             .flex_wrap()
             .children(
                 [
-                    ("manual-move-up", "Move up", Some(StepDirection::Up)),
-                    ("manual-move-down", "Move down", Some(StepDirection::Down)),
-                    ("manual-delete-step", "Delete step", None),
+                    ("manual-move-up", "Move up", StepDirection::Up),
+                    ("manual-move-down", "Move down", StepDirection::Down),
                 ]
                 .map(|(key, label, direction)| {
                     let id = format!("{key}-{step_id}");
@@ -617,25 +698,46 @@ impl ManualEditor {
                         .label(t(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.edit_draft(cx, |draft| {
-                                if let Some(direction) = direction {
-                                    draft.move_step(&step_id, direction);
-                                } else {
-                                    draft.delete_step(&step_id);
-                                }
+                                draft.move_step(&step_id, direction);
                             });
+                        }))
+                }),
+            )
+            .children(
+                [
+                    (
+                        "manual-add-capture",
+                        "Add capture below",
+                        CaptureImport::Add(Some(step_id.clone())),
+                    ),
+                    (
+                        "manual-replace-capture",
+                        "Replace capture",
+                        CaptureImport::Replace(step_id.clone()),
+                    ),
+                ]
+                .map(|(key, label, action)| {
+                    let id = format!("{key}-{step_id}");
+                    Button::new(SharedString::from(id.clone()))
+                        .debug_selector(|| id)
+                        .ghost()
+                        .xsmall()
+                        .label(t(label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.import_capture(action.clone(), window, cx)
                         }))
                 }),
             )
             .child({
                 let step_id = step_id.clone();
-                let id = format!("manual-add-capture-{step_id}");
+                let id = format!("manual-delete-step-{step_id}");
                 Button::new(SharedString::from(id.clone()))
                     .debug_selector(|| id)
                     .ghost()
                     .xsmall()
-                    .label(t("Add capture below"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.add_capture(Some(step_id.clone()), cx)
+                    .label(t("Delete step"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_delete_step(step_id.clone(), window, cx)
                     }))
             });
         v_flex()
@@ -838,7 +940,9 @@ impl Render for ManualEditor {
                                 .ghost()
                                 .small()
                                 .label(t("Add capture"))
-                                .on_click(cx.listener(|this, _, _, cx| this.add_capture(None, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_capture(CaptureImport::Add(None), window, cx)
+                                })),
                         ),
                     )
                     .when_some(draft, |body, draft| {

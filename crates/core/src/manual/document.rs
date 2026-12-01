@@ -33,6 +33,9 @@ pub const MAX_DOCUMENT: usize = MAX_V1_DOCUMENT
 pub const MAX_CAPTURE_DIMENSION: u32 = 8192;
 pub const MAX_PNG: usize = 32 * 1024 * 1024;
 const MAX_CAPTURES: usize = 256 * 1024 * 1024;
+// Stored capture names have a fixed width and need no JSON escaping.
+const SIZE_CHECK_NAME: &str =
+    "capture-0000000000000000000000000000000000000000000000000000000000000000.png";
 
 #[derive(Deserialize)]
 struct Version {
@@ -184,16 +187,39 @@ pub(super) fn valid_capture(capture: &Capture) -> bool {
 }
 
 pub(super) fn can_add_capture(draft: &Draft, capture: &Capture) -> bool {
-    draft.steps().len() < MAX_STEPS
-        && valid_capture(capture)
+    draft.steps().len() < MAX_STEPS && capture_fits(draft, None, capture)
+}
+
+fn capture_fits(draft: &Draft, replaced: Option<usize>, capture: &Capture) -> bool {
+    valid_capture(capture)
         && draft
             .steps()
             .iter()
-            .filter_map(|step| step.capture.as_ref())
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != replaced)
+            .filter_map(|(_, step)| step.capture.as_ref())
             .try_fold(MAX_CAPTURES - capture.png.len(), |remaining, image| {
                 remaining.checked_sub(image.png.len())
             })
             .is_some()
+}
+
+pub(super) fn can_replace_capture(draft: &Draft, index: usize, capture: &Capture) -> bool {
+    if !capture_fits(draft, Some(index), capture) {
+        return false;
+    }
+    let Some(mut doc) = draft.document(|_| Some(SIZE_CHECK_NAME.to_owned()), None) else {
+        return false;
+    };
+    let step = &mut doc.steps[index].step;
+    step.pairing = Pairing::UserConfirmed;
+    step.capture = Some(Image {
+        file: SIZE_CHECK_NAME.to_owned(),
+        dimensions: capture.dimensions,
+        crop: None,
+        marks: Cow::Borrowed(&[]),
+    });
+    write_document(&doc, io::sink()).is_ok()
 }
 
 // Validate the metadata on both sides of the storage boundary before handling PNGs.
@@ -348,9 +374,6 @@ impl Draft {
         marks: &[Mark],
     ) -> Result<(), &'static str> {
         const INVALID: &str = "annotate_step needs valid draft metadata";
-        // Stored capture names have a fixed width and need no JSON escaping.
-        const SIZE_CHECK_NAME: &str =
-            "capture-0000000000000000000000000000000000000000000000000000000000000000.png";
         let doc = self
             .document(
                 |_| Some(SIZE_CHECK_NAME.to_owned()),

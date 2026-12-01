@@ -30,6 +30,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Move up" => "Mover arriba",
         "Move down" => "Mover abajo",
         "Delete step" => "Eliminar paso",
+        "Delete step?" => "¿Eliminar el paso?",
+        "This deletes the step and its capture. This cannot be undone." => {
+            "Se eliminarán el paso y su captura. Esta acción no se puede deshacer."
+        }
+        "Replace capture" => "Reemplazar captura",
+        "Could not replace capture." => "No se pudo reemplazar la captura.",
         "Add capture" => "Añadir captura",
         "Add capture below" => "Añadir captura debajo",
         "Could not add capture." => "No se pudo añadir la captura.",
