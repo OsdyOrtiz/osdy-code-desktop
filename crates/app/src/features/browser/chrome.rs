@@ -22,11 +22,14 @@ use gentle_core::{
 };
 use serde_json::{Value, json};
 
+use crate::shared::i18n::Message;
+
 pub(in crate::features) const CLOSED: &str =
     "The external manual browser or its page was closed. Use Generate manual to reopen it.";
 pub(super) const NOT_INSTALLED: &str =
     "To generate a manual, install Google Chrome, Microsoft Edge, Brave or Chromium.";
 const TIMEOUT: &str = "The external manual browser did not respond in time.";
+const ATTACH_FAILED: &str = "Could not attach to the manual browser page.";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 static PROFILE_IN_USE: AtomicBool = AtomicBool::new(false);
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -45,6 +48,7 @@ struct State {
 struct Wire {
     state: Arc<Mutex<State>>,
     writes: Sender<Vec<u8>>,
+    navigation: Sender<String>,
     next: AtomicU64,
 }
 
@@ -58,6 +62,8 @@ impl Wire {
         let (writes, queue) = async_channel::unbounded::<Vec<u8>>();
         let reader = state.clone();
         let stop_writes = writes.clone();
+        let reader_navigation = navigation.clone();
+        let writer_navigation = navigation.clone();
         std::thread::spawn(move || {
             let mut pending = Vec::new();
             let mut buf = [0; 65536];
@@ -72,10 +78,11 @@ impl Wire {
                     let Ok(message) = serde_json::from_slice::<Value>(&frame) else {
                         continue;
                     };
-                    receive(&mut reader.lock().unwrap(), message, &navigation);
+                    receive(&mut reader.lock().unwrap(), message, &reader_navigation);
                 }
             }
             disconnect(&reader);
+            reader_navigation.close();
             stop_writes.close();
         });
         let writer = state.clone();
@@ -83,6 +90,7 @@ impl Wire {
             while let Ok(bytes) = queue.recv_blocking() {
                 if write.write_all(&bytes).is_err() {
                     disconnect(&writer);
+                    writer_navigation.close();
                     queue.close();
                     break;
                 }
@@ -91,6 +99,7 @@ impl Wire {
         Arc::new(Self {
             state,
             writes,
+            navigation,
             next: AtomicU64::new(1),
         })
     }
@@ -138,6 +147,7 @@ impl Wire {
             .try_send(manual_browser::encode(id, "Browser.close", json!({}), None));
         self.writes.close();
         disconnect(&self.state);
+        self.navigation.close();
     }
 }
 
@@ -185,6 +195,7 @@ fn receive(state: &mut State, mut message: Value, navigation: &Sender<String>) {
     {
         state.target_closed = true;
         state.pending.clear();
+        navigation.close();
     } else if attached {
         let url = match method {
             Some("Page.frameNavigated") if params["frame"].get("parentId").is_none() => {
@@ -207,12 +218,14 @@ fn receive(state: &mut State, mut message: Value, navigation: &Sender<String>) {
 struct Profile;
 
 impl Profile {
-    fn acquire() -> Result<Self, String> {
+    fn acquire() -> Result<Self, Message> {
         PROFILE_IN_USE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| Self)
             .map_err(|_| {
-                "The manual browser is already in use. Close the other manual browser first.".into()
+                Message::new(
+                    "The manual browser is already in use. Close the other manual browser first.",
+                )
             })
     }
 }
@@ -234,24 +247,50 @@ pub(super) async fn start(
     chosen: Option<&'static WebBrowser>,
     url: &str,
     navigation: Sender<String>,
-) -> Result<Chrome, String> {
-    let program = crate::platform::browsers::locate_manual(chosen).ok_or(NOT_INSTALLED)?;
+) -> Result<Chrome, Message> {
+    let program = crate::platform::browsers::locate_manual(chosen)
+        .ok_or_else(|| Message::new(NOT_INSTALLED))?;
     let profile = crate::shared::data_dir::app()
-        .ok_or("Could not find the app data directory for the manual browser.")?
+        .ok_or_else(|| {
+            Message::new("Could not find the app data directory for the manual browser.")
+        })?
         .join("manual-browser");
     Chrome::launch(&program, &profile, url, navigation).await
 }
 
 impl Chrome {
+    #[cfg(test)]
+    pub(super) fn test_browser(navigation: Sender<String>) -> Self {
+        Self {
+            page: Page {
+                wire: Arc::new(Wire {
+                    state: Arc::default(),
+                    writes: async_channel::unbounded().0,
+                    navigation,
+                    next: AtomicU64::new(1),
+                }),
+                identity: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+                session: String::new(),
+            },
+            child: None,
+            profile: None,
+            stopped: None,
+        }
+    }
+
     async fn launch(
         program: &Path,
         profile_dir: &Path,
         url: &str,
         navigation: Sender<String>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Message> {
         let profile = Profile::acquire()?;
-        let (child, read, write) = pipes::spawn(program, profile_dir, url)
-            .map_err(|error| format!("Could not launch the external manual browser: {error}"))?;
+        let (child, read, write) = pipes::spawn(program, profile_dir, url).map_err(|error| {
+            Message::with_error(
+                "Could not launch the external manual browser: {error}",
+                error,
+            )
+        })?;
         let mut chrome = Self {
             page: Page {
                 wire: Wire::new(read, write, navigation),
@@ -262,7 +301,15 @@ impl Chrome {
             profile: Some(profile),
             stopped: None,
         };
-        chrome.attach(url).await?;
+        chrome
+            .attach(url)
+            .await
+            .map_err(|error| match error.as_str() {
+                CLOSED => Message::new(CLOSED),
+                TIMEOUT => Message::new(TIMEOUT),
+                ATTACH_FAILED => Message::new(ATTACH_FAILED),
+                _ => Message::raw(error),
+            })?;
         Ok(chrome)
     }
 
@@ -310,10 +357,7 @@ impl Chrome {
                 REQUEST_TIMEOUT,
             )
             .await?;
-        self.page.session = result["sessionId"]
-            .as_str()
-            .ok_or("Could not attach to the manual browser page.")?
-            .into();
+        self.page.session = result["sessionId"].as_str().ok_or(ATTACH_FAILED)?.into();
         wire.state.lock().unwrap().target = Some((target, self.page.session.clone()));
         self.page.request("Page.enable", json!({})).await?;
         if !gentle_core::web_browsers::is_web_url(url) {
@@ -377,6 +421,11 @@ pub(in crate::features) struct Page {
 }
 
 impl Page {
+    #[cfg(test)]
+    pub(super) fn test_close(&self) {
+        self.wire.close();
+    }
+
     pub fn identity(&self) -> u64 {
         self.identity
     }

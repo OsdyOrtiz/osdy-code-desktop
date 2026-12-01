@@ -425,6 +425,9 @@ impl Workspace {
         let Some(browser) = self.browser_view(id) else {
             return;
         };
+        if browser.read(cx).has_embedded_manual_editor() {
+            return;
+        }
         let view = cx.new(|cx| ManualEditor::new(&browser, window, cx));
         let subscription =
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {

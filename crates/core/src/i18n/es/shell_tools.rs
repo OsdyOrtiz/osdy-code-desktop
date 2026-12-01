@@ -27,6 +27,36 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "paired with this browser tab" => "vinculado a esta pestaña del navegador",
         "Generate manual" => "Generar manual",
         "Edit manual" => "Editar manual",
+        "Move up" => "Mover arriba",
+        "Move down" => "Mover abajo",
+        "Delete step" => "Eliminar paso",
+        "Add capture" => "Añadir captura",
+        "Add capture below" => "Añadir captura debajo",
+        "Could not add capture." => "No se pudo añadir la captura.",
+        "Choose a valid PNG, JPEG, or WebP within the size limit." => {
+            "Elegí un archivo PNG, JPEG o WebP válido que no supere el límite de tamaño."
+        }
+        "To generate a manual, install Google Chrome, Microsoft Edge, Brave or Chromium." => {
+            "Para generar un manual, instalá Google Chrome, Microsoft Edge, Brave o Chromium."
+        }
+        "The external manual browser or its page was closed. Use Generate manual to reopen it." => {
+            "Se cerró el navegador externo del manual o su página. Usá Generar manual para volver a abrirlo."
+        }
+        "The external manual browser did not respond in time." => {
+            "El navegador externo del manual no respondió a tiempo."
+        }
+        "The manual browser is already in use. Close the other manual browser first." => {
+            "El navegador del manual ya está en uso. Cerrá primero el otro navegador del manual."
+        }
+        "Could not find the app data directory for the manual browser." => {
+            "No se encontró la carpeta de datos de la aplicación para el navegador del manual."
+        }
+        "Could not launch the external manual browser: {error}" => {
+            "No se pudo abrir el navegador externo del manual: {error}"
+        }
+        "Could not attach to the manual browser page." => {
+            "No se pudo conectar con la página del navegador del manual."
+        }
         "No recorded steps yet." => "Todavía no hay pasos registrados.",
         "No image" => "Sin imagen",
         "Edit image" => "Editar imagen",

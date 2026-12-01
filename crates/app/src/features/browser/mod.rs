@@ -542,7 +542,7 @@ pub struct BrowserPanel {
     asking: Option<Asking>,
     /// A workspace tab replaces the card's static address with an input.
     tab_address: Option<tab::Address>,
-    manual_error: Option<String>,
+    manual_error: Option<NativeFailure>,
     /// A screen covers the window (see [`Self::set_covered`]).
     screen_covered: bool,
     responsive_suspended: bool,
@@ -1012,11 +1012,13 @@ impl BrowserPanel {
                             .as_ref()
                             .map(|address| address.manual_button(cx)),
                     )
-                    .children(
-                        self.tab_address
-                            .as_ref()
-                            .map(tab::Address::edit_manual_button),
-                    )
+                    .when(!external, |row| {
+                        row.children(
+                            self.tab_address
+                                .as_ref()
+                                .map(tab::Address::edit_manual_button),
+                        )
+                    })
                     .when(card, |row| {
                         row.child(
                             Button::new("browser-ask")

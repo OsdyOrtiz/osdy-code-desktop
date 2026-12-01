@@ -8,6 +8,7 @@ use gentle_core::web_browsers::is_web_url;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::Position;
 
+use super::manual_editor::ManualEditor;
 use super::*;
 use crate::features::session::SessionView;
 use crate::features::session::floating_agent::{AGENT_W, FloatingAgent};
@@ -35,6 +36,8 @@ pub struct BrowserView {
     agent: Option<FloatingAgent>,
     agent_resume: Option<PathBuf>,
     manual_draft: Draft,
+    manual_editor: Option<Entity<ManualEditor>>,
+    manual_watch: Option<Task<()>>,
     manual_start: Option<Task<()>>,
     #[cfg(test)]
     manual_launch_fixture: Option<Result<(), &'static str>>,
@@ -78,6 +81,8 @@ impl BrowserView {
             agent: None,
             agent_resume: None,
             manual_draft: Draft::default(),
+            manual_editor: None,
+            manual_watch: None,
             manual_start: None,
             #[cfg(test)]
             manual_launch_fixture: None,
@@ -196,7 +201,10 @@ impl BrowserView {
         conversation: u64,
     ) -> Option<Option<manual::CaptureContext>> {
         let pending = self.pending_captures.get(id)?;
-        if pending.grant != grant || pending.conversation != conversation {
+        if pending.grant != grant
+            || pending.conversation != conversation
+            || !self.has_manual_step(id)
+        {
             return None;
         }
         self.pending_captures
@@ -209,11 +217,15 @@ impl BrowserView {
     }
 
     pub(in crate::features) fn confirm_manual_step(&mut self, id: &str, generation: u64) -> bool {
-        if generation != self.manual_generation {
+        if generation != self.manual_generation || !self.has_manual_step(id) {
             return false;
         }
         self.manual_draft.confirm_step(id);
         true
+    }
+
+    fn has_manual_step(&self, id: &str) -> bool {
+        self.manual_draft.steps().iter().any(|step| step.id == id)
     }
 
     pub(in crate::features) fn replace_manual_draft(&mut self, draft: Draft) {
@@ -302,14 +314,6 @@ impl BrowserView {
             return;
         }
         self.manual_error(None, cx);
-        #[cfg(test)]
-        if let Some(result) = self.manual_launch_fixture {
-            match result {
-                Ok(()) => self.prefill_manual_prompt(window, cx),
-                Err(message) => self.manual_error(Some(message.into()), cx),
-            }
-            return;
-        }
         let panel = self.panel.read(cx);
         let surface = panel.surface().clone();
         if surface
@@ -322,35 +326,65 @@ impl BrowserView {
         }
         let url = panel.url().to_owned();
         let chosen = external::browser(cx);
+        self.manual_watch = None;
         let closing = surface.update(cx, |surface, _| surface.close_external());
         let navigation = async_channel::bounded(1);
         let sender = navigation.0.clone();
-        let launch = cx.background_spawn(async move {
-            if let Some(closing) = closing {
-                let _ = closing.recv().await;
-            }
-            chrome::start(chosen, &url, sender).await
-        });
+        let close_notice = sender.clone();
+        #[cfg(test)]
+        let fixture = self.manual_launch_fixture;
         self.manual_start = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = launch.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.manual_start = None;
-                match result {
-                    Ok(browser) => {
-                        surface.update(cx, |surface, cx| {
-                            surface.set_external(browser, navigation, cx)
-                        });
-                        this.prefill_manual_prompt(window, cx);
-                    }
-                    Err(message) => this.manual_error(Some(message), cx),
+            let launch = async move {
+                if let Some(closing) = closing {
+                    let _ = closing.recv().await;
                 }
-                this.refresh_agent_ui(cx);
+                chrome::start(chosen, &url, sender).await
+            };
+            #[cfg(test)]
+            let result = match fixture {
+                Some(Ok(())) => Ok(chrome::Chrome::test_browser(close_notice.clone())),
+                Some(Err(message)) => Err(NativeFailure::new(message)),
+                None => cx.background_spawn(launch).await,
+            };
+            #[cfg(not(test))]
+            let result = cx.background_spawn(launch).await;
+            let _ = cx.update(|window, cx| {
+                let Some(view) = this.upgrade() else {
+                    return;
+                };
+                let editor = if result.is_ok() && view.read(cx).manual_editor.is_none() {
+                    Some(cx.new(|cx| ManualEditor::new(&view, window, cx).embedded()))
+                } else {
+                    None
+                };
+                view.update(cx, |this, cx| {
+                    this.manual_start = None;
+                    match result {
+                        Ok(browser) => {
+                            surface.update(cx, |surface, cx| {
+                                surface.set_external(browser, navigation, cx)
+                            });
+                            if editor.is_some() {
+                                this.manual_editor = editor;
+                            }
+                            this.manual_watch = Some(cx.spawn(async move |this, cx| {
+                                close_notice.closed().await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.manual_error(Some(NativeFailure::new(chrome::CLOSED)), cx);
+                                });
+                            }));
+                            this.prefill_manual_prompt(window, cx);
+                        }
+                        Err(message) => this.manual_error(Some(message), cx),
+                    }
+                    this.refresh_agent_ui(cx);
+                });
             });
         }));
         self.refresh_agent_ui(cx);
     }
 
-    fn manual_error(&self, message: Option<String>, cx: &mut Context<Self>) {
+    fn manual_error(&self, message: Option<NativeFailure>, cx: &mut Context<Self>) {
         self.panel.update(cx, |panel, cx| {
             panel.manual_error = message;
             cx.notify();
@@ -359,6 +393,8 @@ impl BrowserView {
 
     pub(in crate::features) fn close_manual_browser(&mut self, cx: &mut Context<Self>) {
         self.manual_start = None;
+        self.manual_watch = None;
+        self.manual_editor = None;
         self.panel
             .read(cx)
             .surface()
@@ -404,6 +440,10 @@ impl BrowserView {
         // The page's header also shows whether the chat is open.
         self.panel.update(cx, |_, cx| cx.notify());
         cx.notify();
+    }
+
+    pub(in crate::features) fn has_embedded_manual_editor(&self) -> bool {
+        self.manual_editor.is_some()
     }
 
     pub fn panel(&self) -> &Entity<BrowserPanel> {
@@ -504,18 +544,14 @@ impl Render for BrowserView {
 
 /// The tab's left-column content (below the tab's own header).
 pub(super) fn page_column(panel: &BrowserPanel, cx: &mut Context<BrowserPanel>) -> AnyElement {
-    let content = if panel.surface().read(cx).external_page().is_some() {
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
-            .text_color(ui::muted())
-            .child(t("The manual page is in the external browser."))
-            .into_any_element()
-    } else {
-        panel.body(cx).into_any_element()
+    let editor = panel
+        .tab_address
+        .as_ref()
+        .and_then(|address| address.owner.upgrade())
+        .and_then(|browser| browser.read(cx).manual_editor.clone());
+    let content = match editor {
+        Some(editor) => div().flex_1().min_h_0().child(editor).into_any_element(),
+        None => panel.body(cx).into_any_element(),
     };
     v_flex()
         .flex_1()
@@ -525,7 +561,7 @@ pub(super) fn page_column(panel: &BrowserPanel, cx: &mut Context<BrowserPanel>) 
                 .px_3()
                 .pb_2()
                 .text_color(ui::muted())
-                .child(message.clone())
+                .child(message.render())
         }))
         .child(content)
         .into_any_element()
@@ -726,8 +762,8 @@ mod tests {
         view.read_with(cx, |view, cx| {
             let panel = view.panel().read(cx);
             assert_eq!(
-                panel.manual_error.as_deref(),
-                Some(super::chrome::NOT_INSTALLED)
+                panel.manual_error.as_ref(),
+                Some(&super::NativeFailure::new(super::chrome::NOT_INSTALLED))
             );
             assert!(panel.surface().read(cx).external_page().is_none());
             assert!(view.agent_session().is_none());
@@ -762,6 +798,61 @@ mod tests {
             );
             assert_focused_unsent(&session, cx);
         }
+    }
+
+    #[gpui::test]
+    fn external_manual_keeps_the_live_editor_beside_chat_after_close_and_reopen(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = manual_browser(cx);
+        assert!(cx.debug_bounds("browser-tab-edit-manual").is_some());
+
+        let (editor, first_page) = with_test_language(Language::English, || {
+            click_manual(cx);
+            let editor = cx.debug_bounds("manual-editor-title").unwrap();
+            let chat = cx.debug_bounds("browser-tab-chat-card").unwrap();
+            assert!(editor.right() <= chat.origin.x);
+            assert!(cx.debug_bounds("browser-tab-edit-manual").is_none());
+            assert!(cx.debug_bounds("manual-editor-close").is_none());
+
+            let (editor, page) = view.update(cx, |view, cx| {
+                let page = view
+                    .panel()
+                    .read(cx)
+                    .surface()
+                    .read(cx)
+                    .external_page()
+                    .unwrap()
+                    .clone();
+                view.append_pending_capture(None, "Open the next page.".into(), None, "grant", 1);
+                cx.notify();
+                (view.manual_editor.clone().unwrap(), page)
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("Open the next page.").is_some());
+            (editor, page)
+        });
+
+        first_page.test_close();
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let panel = view.panel().read(cx);
+            assert_eq!(
+                panel.manual_error.as_ref(),
+                Some(&super::NativeFailure::new(super::chrome::CLOSED))
+            );
+        });
+        assert!(cx.debug_bounds("manual-editor-title").is_some());
+        click_manual(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.manual_editor.as_ref(), Some(&editor));
+            let panel = view.panel().read(cx);
+            assert!(panel.manual_error.is_none());
+            let page = panel.surface().read(cx).external_page().unwrap();
+            assert_ne!(page.identity(), first_page.identity());
+            assert!(!page.is_closed());
+        });
+        assert!(cx.debug_bounds("Open the next page.").is_some());
     }
 
     #[gpui::test]

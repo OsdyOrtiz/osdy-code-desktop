@@ -1864,6 +1864,12 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[gpui::test]
+    fn capture_step_rejects_deleted_pending_id_without_dispatch(cx: &mut TestAppContext) {
+        test_manual_dispatch(cx, Some("deleted"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
     fn capture_step_does_not_append_after_a_conversation_change(cx: &mut TestAppContext) {
         test_manual_dispatch(cx, Some("conversation"));
     }
@@ -1946,7 +1952,7 @@ pub(super) mod tests {
                     w.find_stage(&name, cx),
                     Some((super::BrowserPage::Card(_), _))
                 ));
-                if matches!(capture_rule, Some("action" | "ids" | "drift")) {
+                if matches!(capture_rule, Some("action" | "ids" | "drift" | "deleted")) {
                     card.update(cx, |panel, cx| panel.set_name(None, cx));
                     let other_view = w.browser_view(other_id).unwrap();
                     let other_surface = other_view.read(cx).panel().read(cx).surface().clone();
@@ -2704,6 +2710,71 @@ pub(super) mod tests {
                     );
                     assert_eq!(steps(&cx), 1);
                     check(&id, false, &cx);
+                }
+                if rule == "deleted" {
+                    view.update(&mut cx, |view, cx| {
+                        assert!(view.manual_draft_mut().delete_step(&id));
+                        cx.notify();
+                    });
+                    let snapshot = |cx: &VisualTestContext| {
+                        view.read_with(cx, |view, _| {
+                            let draft = view.manual_draft();
+                            (
+                                draft.encode_document(|_| unreachable!()).unwrap(),
+                                draft.is_dirty(),
+                                draft.last_step_number(),
+                            )
+                        })
+                    };
+                    let before = snapshot(&cx);
+                    let operations = fixture.borrow().operations.clone();
+                    let action = |step_id| json!({"op":"act", "tab":name, "action":"click", "target":"#next", "step_id":step_id});
+                    let unknown = dispatch(action("unknown"), Some("paired-grant"), &mut cx)
+                        .try_recv()
+                        .unwrap();
+                    let deleted = dispatch(action(&id), Some("paired-grant"), &mut cx)
+                        .try_recv()
+                        .unwrap();
+                    assert_eq!(
+                        unknown,
+                        json!({"error":{"kind":"not_found","message":"no pending manual step matches step_id"}})
+                    );
+                    assert_eq!(snapshot(&cx), before);
+                    assert_eq!(
+                        (deleted, &fixture.borrow().operations),
+                        (unknown, &operations)
+                    );
+
+                    let in_flight = start("paired-grant", &mut cx);
+                    fixture.borrow_mut().after["action_matches"] = json!(true);
+                    let operations = fixture.borrow().operations.len();
+                    let (reply, answer) = std::sync::mpsc::channel();
+                    cx.update(|window, cx| {
+                        workspace.update(cx, |w, cx| {
+                            w.browser_request_with_grant(
+                                action(&in_flight),
+                                Some("paired-grant".into()),
+                                reply,
+                                window,
+                                cx,
+                            );
+                        });
+                        view.update(cx, |view, cx| {
+                            assert!(view.manual_draft_mut().delete_step(&in_flight));
+                            cx.notify();
+                        });
+                    });
+                    let after_deletion = snapshot(&cx);
+                    cx.run_until_parked();
+                    assert_eq!(
+                        answer.try_recv().unwrap(),
+                        json!({"ok":{
+                            "done":true,"url":"https://example.dev/","title":"Test",
+                            "step":{"id":in_flight,"paired":false}
+                        }})
+                    );
+                    assert_eq!(&fixture.borrow().operations[operations..], ["act:pair"]);
+                    assert_eq!(snapshot(&cx), after_deletion);
                 }
                 if matches!(rule, "action" | "ids" | "drift") {
                     let act = |id: Option<&str>, matches, cx: &mut VisualTestContext| {
