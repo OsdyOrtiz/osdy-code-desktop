@@ -222,6 +222,58 @@ pub(super) mod tests {
     use TestDraftData as Temp;
 
     #[test]
+    fn manual_store_round_trips_added_captures_and_exports_them() {
+        let dir = Temp::new();
+        let mut draft = Draft::default();
+        save(&dir.0, &mut draft).unwrap();
+        let id = draft.saved_id().unwrap().to_owned();
+        let folder = dir.0.join("manual-drafts").join(&id);
+        let mut after = None;
+        for (index, format) in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP]
+            .into_iter()
+            .enumerate()
+        {
+            let path = dir.0.join(format!("source-{index}"));
+            let mut encoded = io::Cursor::new(Vec::new());
+            let image = image::RgbImage::from_pixel(2, 3, image::Rgb([index as u8 * 50, 77, 93]));
+            image.write_to(&mut encoded, format).unwrap();
+            fs::write(&path, encoded.into_inner()).unwrap();
+            let capture = super::super::read_capture(&path).unwrap();
+            assert_eq!(capture.dimensions, [2, 3]);
+            assert!(capture.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let name = capture_filename(&capture.png);
+            assert!(!folder.join(&name).exists());
+            let key = format!("g{}", index + 1);
+            let png = capture.png.clone();
+            after = draft.add_capture(after.as_deref(), &key, capture);
+            assert_eq!(after.as_deref(), Some(format!("step-{key}").as_str()));
+            assert!(draft.edit_step_text(
+                after.as_deref().unwrap(),
+                format!("Capture {index}"),
+                "Notes".into()
+            ));
+            assert_eq!(load(&dir.0, &id).unwrap().steps().len(), index);
+            save(&dir.0, &mut draft).unwrap();
+            assert_eq!(fs::read(folder.join(name)).unwrap(), png);
+            let reopened = load(&dir.0, &id).unwrap();
+            assert!(!reopened.is_dirty());
+            assert_eq!(reopened.steps().len(), index + 1);
+            let step = &reopened.steps()[index];
+            assert_eq!(step.pairing, Pairing::UserConfirmed);
+            assert_eq!(step.instruction, format!("Capture {index}"));
+            assert_eq!(step.notes, "Notes");
+            assert_eq!(step.capture.as_ref().unwrap().png, png);
+            assert!(
+                gentle_core::manual::export::markdown(&reopened).contains(&format!(
+                    "![Step {}](images/step-{}.png)",
+                    index + 1,
+                    index + 1
+                ),)
+            );
+        }
+    }
+
+    #[test]
     fn manual_store_saves_original_png_and_updates_one_draft_only_on_save() {
         let dir = Temp::new();
         let png = [

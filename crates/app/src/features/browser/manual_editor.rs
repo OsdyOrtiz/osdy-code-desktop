@@ -9,13 +9,16 @@ mod store;
 pub(in crate::features) use store::tests::TestDraftData;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use gentle_core::manual::{Draft, Pairing, Process, Step};
+use gentle_core::manual::{
+    Capture, Draft, MAX_CAPTURE_DIMENSION, MAX_PNG, Pairing, Process, Step, StepDirection,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -38,6 +41,49 @@ fn draft_data(cx: &App) -> Option<PathBuf> {
 const SAVE_ERROR: &str = "Could not save manual draft.";
 const EXPORT_ERROR: &str = "Could not export manual.";
 const EXPORT_NOT_EMPTY: &str = "Manual export requires an empty folder.";
+const CAPTURE_READ_ERROR: &str = "Choose a valid PNG, JPEG, or WebP within the size limit.";
+const CAPTURE_ADD_ERROR: &str = "Could not add capture.";
+
+fn read_capture(path: &Path) -> Option<Capture> {
+    use image::{ImageFormat, ImageReader, Limits};
+
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_PNG as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_PNG as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_PNG {
+        return None;
+    }
+    let format = image::guess_format(&bytes).ok()?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_CAPTURE_DIMENSION);
+    limits.max_image_height = Some(MAX_CAPTURE_DIMENSION);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let mut png = Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).ok()?;
+    let png = png.into_inner();
+    (png.len() <= MAX_PNG).then_some(Capture {
+        png,
+        dimensions: [image.width(), image.height()],
+        crop: None,
+        marks: vec![],
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileExport {
     Pdf,
@@ -152,6 +198,7 @@ pub(in crate::features) struct ManualEditor {
     processes: HashMap<u64, ProcessInputs>,
     steps: HashMap<String, StepInputs>,
     generation: u64,
+    embedded: bool,
     image_edit: Option<image_edit::ImageEdit>,
     error: Option<&'static str>,
     exporting_file: Option<FileExport>,
@@ -199,12 +246,18 @@ impl ManualEditor {
             processes: HashMap::new(),
             steps: HashMap::new(),
             generation: browser.read(cx).manual_generation(),
+            embedded: false,
             image_edit: None,
             error: None,
             exporting_file: None,
             drafts: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(in crate::features) fn embedded(mut self) -> Self {
+        self.embedded = true;
+        self
     }
 
     fn process_inputs(
@@ -253,6 +306,54 @@ impl ManualEditor {
             edit(browser.manual_draft_mut());
             cx.notify();
         });
+    }
+
+    fn add_capture(&self, after: Option<String>, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("Add capture").into()),
+        });
+        cx.spawn(async move |editor, cx| {
+            let capture = match picked.await {
+                Ok(Ok(Some(paths))) => {
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    cx.background_executor()
+                        .spawn(async move { read_capture(&path) })
+                        .await
+                        .ok_or(CAPTURE_READ_ERROR)
+                }
+                Ok(Err(_)) => Err(CAPTURE_ADD_ERROR),
+                _ => return,
+            };
+            let _ = editor.update(cx, |editor, cx| {
+                let Some(browser) = editor.browser.upgrade() else {
+                    return;
+                };
+                if browser.read(cx).manual_generation() != generation {
+                    return;
+                }
+                editor.error = capture
+                    .and_then(|capture| {
+                        browser.update(cx, |browser, cx| {
+                            let draft = browser.manual_draft_mut();
+                            let key = super::automation::next_id_after(draft.last_step_number());
+                            draft
+                                .add_capture(after.as_deref(), &key, capture)
+                                .ok_or(CAPTURE_ADD_ERROR)?;
+                            cx.notify();
+                            Ok(())
+                        })
+                    })
+                    .err();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn step_inputs(
@@ -417,17 +518,16 @@ impl ManualEditor {
                 "Open without saving",
                 window,
                 cx,
-                move |window, cx| {
-                    let _ =
-                        editor.update(cx, |editor, cx| editor.open_draft(&data, &id, window, cx));
+                move |_, cx| {
+                    let _ = editor.update(cx, |editor, cx| editor.open_draft(&data, &id, cx));
                 },
             );
         } else {
-            self.open_draft(&data, id, window, cx);
+            self.open_draft(&data, id, cx);
         }
     }
 
-    fn open_draft(&mut self, data: &Path, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_draft(&mut self, data: &Path, id: &str, cx: &mut Context<Self>) {
         let Some(browser) = self.browser.upgrade() else {
             return;
         };
@@ -440,11 +540,8 @@ impl ManualEditor {
             browser.replace_manual_draft(loaded);
             cx.notify();
         });
-        self.drop_previews(window);
-        let mut editor = Self::new(&browser, window, cx);
-        editor.focus = self.focus.clone();
-        editor.exporting_file = self.exporting_file;
-        *self = editor;
+        self.drafts = None;
+        self.error = None;
         cx.notify();
     }
 
@@ -500,8 +597,50 @@ impl ManualEditor {
             )),
             _ => None,
         };
+        let step_id = &step.id;
+        let controls = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .children(
+                [
+                    ("manual-move-up", "Move up", Some(StepDirection::Up)),
+                    ("manual-move-down", "Move down", Some(StepDirection::Down)),
+                    ("manual-delete-step", "Delete step", None),
+                ]
+                .map(|(key, label, direction)| {
+                    let id = format!("{key}-{step_id}");
+                    let step_id = step_id.clone();
+                    Button::new(SharedString::from(id.clone()))
+                        .debug_selector(|| id)
+                        .ghost()
+                        .xsmall()
+                        .label(t(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.edit_draft(cx, |draft| {
+                                if let Some(direction) = direction {
+                                    draft.move_step(&step_id, direction);
+                                } else {
+                                    draft.delete_step(&step_id);
+                                }
+                            });
+                        }))
+                }),
+            )
+            .child({
+                let step_id = step_id.clone();
+                let id = format!("manual-add-capture-{step_id}");
+                Button::new(SharedString::from(id.clone()))
+                    .debug_selector(|| id)
+                    .ghost()
+                    .xsmall()
+                    .label(t("Add capture below"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_capture(Some(step_id.clone()), cx)
+                    }))
+            });
         v_flex()
             .gap_1()
+            .child(controls)
             .child(field(
                 "Instruction",
                 div()
@@ -608,9 +747,34 @@ impl Render for ManualEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let browser = self.browser.upgrade();
         if let Some(browser) = &browser {
-            // Keep inputs and decoded originals when steps append or annotations change.
-            // Opening a saved draft rebuilds the editor, even if IDs match.
+            if self.generation != browser.read(cx).manual_generation() {
+                self.drop_previews(window);
+                let mut editor = Self::new(browser, window, cx);
+                if self.embedded {
+                    editor = editor.embedded();
+                }
+                editor.focus = self.focus.clone();
+                editor.exporting_file = self.exporting_file;
+                *self = editor;
+            }
+            // Keep inputs and decoded originals for steps that survive an edit.
             let draft = browser.read(cx).manual_draft();
+            let live_steps: HashSet<_> =
+                draft.steps().iter().map(|step| step.id.as_str()).collect();
+            self.steps.retain(|id, inputs| {
+                let present = live_steps.contains(id.as_str());
+                if !present && let Some(image) = inputs.image.take() {
+                    let _ = window.drop_image(image);
+                }
+                present
+            });
+            if self
+                .image_edit
+                .as_ref()
+                .is_some_and(|edit| !self.steps.contains_key(&edit.step))
+            {
+                self.image_edit = None;
+            }
             let missing_processes: Vec<_> = draft
                 .processes()
                 .iter()
@@ -667,6 +831,16 @@ impl Render for ManualEditor {
                             .debug_selector(|| "manual-editor-title".into())
                             .child(Input::new(&self.title).appearance(false)),
                     ))
+                    .child(
+                        h_flex().child(
+                            Button::new("manual-editor-add-capture")
+                                .debug_selector(|| "manual-editor-add-capture".into())
+                                .ghost()
+                                .small()
+                                .label(t("Add capture"))
+                                .on_click(cx.listener(|this, _, _, cx| this.add_capture(None, cx))),
+                        ),
+                    )
                     .when_some(draft, |body, draft| {
                         body.children(
                             draft
@@ -691,127 +865,126 @@ impl Render for ManualEditor {
             steps_view.into_any_element()
         };
         let (backdrop, panel) = ui::screen(Some(760.));
-        backdrop
-            .occlude()
-            .track_focus(&self.focus)
-            .child(ui::pop_in(
-                "manual-editor",
-                panel
-                    .w_full()
-                    .max_w(rems(760. / 16.))
+        let panel = if self.embedded {
+            v_flex().size_full().overflow_hidden()
+        } else {
+            panel.w_full().max_w(rems(760. / 16.)).child(
+                ui::screen_header()
+                    .child(Icon::new(IconName::Pencil).small().text_color(ui::muted()))
                     .child(
-                        ui::screen_header()
-                            .child(Icon::new(IconName::Pencil).small().text_color(ui::muted()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ui::fg())
-                                    .child(t(if self.drafts.is_some() {
-                                        "Open draft"
-                                    } else {
-                                        "Edit manual"
-                                    })),
-                            )
-                            .child(
-                                Button::new("manual-editor-close")
-                                    .debug_selector(|| "manual-editor-close".into())
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::X))
-                                    .tooltip(t("Close"))
-                                    .on_click(
-                                        cx.listener(|_, _, _, cx| {
-                                            cx.emit(ManualEditorEvent::Close)
-                                        }),
-                                    ),
-                            ),
+                        div()
+                            .flex_1()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::fg())
+                            .child(t(if self.drafts.is_some() {
+                                "Open draft"
+                            } else {
+                                "Edit manual"
+                            })),
                     )
-                    .child(body)
                     .child(
-                        h_flex()
-                            .border_t_1()
-                            .border_color(ui::border())
-                            .px_4()
-                            .py_3()
-                            .gap_2()
-                            .when(self.drafts.is_none(), |footer| {
-                                footer
-                                    .child(
-                                        Button::new("manual-editor-export")
-                                            .debug_selector(|| "manual-editor-export".into())
-                                            .ghost()
-                                            .small()
-                                            .label(t("Export Markdown"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.export_markdown(cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("manual-editor-export-pdf")
-                                            .debug_selector(|| "manual-editor-export-pdf".into())
-                                            .ghost()
-                                            .small()
-                                            .label(t("Export PDF"))
-                                            .loading(self.exporting_file == Some(FileExport::Pdf))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.export_file(FileExport::Pdf, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("manual-editor-export-word")
-                                            .debug_selector(|| "manual-editor-export-word".into())
-                                            .ghost()
-                                            .small()
-                                            .label(t("Export Word"))
-                                            .loading(self.exporting_file == Some(FileExport::Word))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.export_file(FileExport::Word, cx)
-                                            })),
-                                    )
-                            })
-                            .child(div().flex_1().min_w_0().when_some(
-                                status,
-                                |d, (label, color)| {
-                                    d.debug_selector(move || label.into())
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(color)
-                                        .child(label)
-                                },
-                            ))
-                            .child(
-                                Button::new("manual-editor-open")
-                                    .debug_selector(|| "manual-editor-open".into())
-                                    .ghost()
-                                    .small()
-                                    .label(t(if self.drafts.is_some() {
-                                        "Back"
-                                    } else {
-                                        "Open draft"
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.drafts.take().is_some() {
-                                            this.error = None;
-                                            cx.notify();
-                                        } else {
-                                            this.list_drafts(draft_data(cx), cx);
-                                        }
-                                    })),
-                            )
-                            .when(self.drafts.is_none(), |footer| {
-                                footer.child(
-                                    Button::new("manual-editor-save")
-                                        .debug_selector(|| "manual-editor-save".into())
-                                        .primary()
-                                        .small()
-                                        .label(t("Save"))
-                                        .disabled(!dirty)
-                                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                                )
-                            }),
+                        Button::new("manual-editor-close")
+                            .debug_selector(|| "manual-editor-close".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::X))
+                            .tooltip(t("Close"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ManualEditorEvent::Close))),
                     ),
-            ))
+            )
+        };
+        let panel = panel.child(body).child(
+            h_flex()
+                .when(self.embedded, |footer| footer.flex_wrap())
+                .border_t_1()
+                .border_color(ui::border())
+                .px_4()
+                .py_3()
+                .gap_2()
+                .when(self.drafts.is_none(), |footer| {
+                    footer
+                        .child(
+                            Button::new("manual-editor-export")
+                                .debug_selector(|| "manual-editor-export".into())
+                                .ghost()
+                                .small()
+                                .label(t("Export Markdown"))
+                                .on_click(cx.listener(|this, _, _, cx| this.export_markdown(cx))),
+                        )
+                        .child(
+                            Button::new("manual-editor-export-pdf")
+                                .debug_selector(|| "manual-editor-export-pdf".into())
+                                .ghost()
+                                .small()
+                                .label(t("Export PDF"))
+                                .loading(self.exporting_file == Some(FileExport::Pdf))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_file(FileExport::Pdf, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("manual-editor-export-word")
+                                .debug_selector(|| "manual-editor-export-word".into())
+                                .ghost()
+                                .small()
+                                .label(t("Export Word"))
+                                .loading(self.exporting_file == Some(FileExport::Word))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_file(FileExport::Word, cx)
+                                })),
+                        )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when_some(status, |d, (label, color)| {
+                            d.debug_selector(move || label.into())
+                                .text_xs()
+                                .truncate()
+                                .text_color(color)
+                                .child(label)
+                        }),
+                )
+                .child(
+                    Button::new("manual-editor-open")
+                        .debug_selector(|| "manual-editor-open".into())
+                        .ghost()
+                        .small()
+                        .label(t(if self.drafts.is_some() {
+                            "Back"
+                        } else {
+                            "Open draft"
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.drafts.take().is_some() {
+                                this.error = None;
+                                cx.notify();
+                            } else {
+                                this.list_drafts(draft_data(cx), cx);
+                            }
+                        })),
+                )
+                .when(self.drafts.is_none(), |footer| {
+                    footer.child(
+                        Button::new("manual-editor-save")
+                            .debug_selector(|| "manual-editor-save".into())
+                            .primary()
+                            .small()
+                            .label(t("Save"))
+                            .disabled(!dirty)
+                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                    )
+                }),
+        );
+        if self.embedded {
+            panel.track_focus(&self.focus)
+        } else {
+            backdrop
+                .occlude()
+                .track_focus(&self.focus)
+                .child(ui::pop_in("manual-editor", panel))
+        }
     }
 }
