@@ -3865,6 +3865,133 @@ pub(super) mod tests {
         cx.run_until_parked();
     }
 
+    fn drag_onto_manual_card(
+        cx: &mut gpui_kit::VisualTestContext,
+        source: &'static str,
+        destination: &'static str,
+        after: bool,
+    ) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(destination).expect(destination);
+        let to = gpui_kit::point(
+            bounds.origin.x + bounds.size.width * if after { 0.75 } else { 0.25 },
+            bounds.origin.y + bounds.size.height * 0.25,
+        );
+        drag_manual_body_to(cx, source, to);
+    }
+
+    fn drag_manual_body_to(
+        cx: &mut gpui_kit::VisualTestContext,
+        source: &'static str,
+        to: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        use gpui_kit::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point,
+        };
+
+        let bounds = cx.debug_bounds(source).expect(source);
+        let from = point(
+            bounds.center().x,
+            bounds.origin.y + bounds.size.height * 0.25,
+        );
+        let modifiers = Modifiers::none();
+        cx.simulate_event(MouseMoveEvent {
+            position: from,
+            modifiers,
+            pressed_button: None,
+        });
+        cx.run_until_parked();
+        cx.simulate_event(MouseDownEvent {
+            position: from,
+            button: MouseButton::Left,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        for fraction in [0.04, 0.15, 0.4, 0.7, 1.] {
+            cx.simulate_event(MouseMoveEvent {
+                position: point(
+                    from.x + (to.x - from.x) * fraction,
+                    from.y + (to.y - from.y) * fraction,
+                ),
+                modifiers,
+                pressed_button: Some(MouseButton::Left),
+            });
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("manual-step-drag-preview").is_some());
+        cx.simulate_event(MouseUpEvent {
+            position: to,
+            button: MouseButton::Left,
+            modifiers,
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn manual_storyboard_drops_on_card_bodies(cx: &mut TestAppContext) {
+        use gentle_core::manual::Pairing;
+        use gpui_kit::{px, size};
+
+        with_manual_workspace(cx, |workspace, _, cx| {
+            cx.simulate_resize(size(px(1050.), px(1050.)));
+            let browser = workspace.update_in(cx, |w, window, cx| {
+                w.open_browser_tab(window, cx);
+                let pane = w.focused_pane().unwrap();
+                let browser = w.browser_view(pane).unwrap();
+                browser.update(cx, |view, _| {
+                    let draft = view.manual_draft_mut();
+                    draft.append_pending_step("g1", "First".into(), None);
+                    draft.append_pending_step("g2", "Second".into(), None);
+                    let other = draft.create_process("Other".into(), String::new()).unwrap();
+                    draft
+                        .append_step_to(other, "g3", "Third".into(), None, Pairing::Pending)
+                        .unwrap();
+                });
+                w.open_manual_editor(pane, window, cx);
+                browser
+            });
+            let order = |cx: &mut gpui_kit::VisualTestContext, process| {
+                browser.read_with(cx, |view, _| {
+                    view.manual_draft()
+                        .steps_in_process(process)
+                        .map(|step| step.id.clone())
+                        .collect::<Vec<_>>()
+                })
+            };
+            drag_onto_manual_card(
+                cx,
+                "manual-step-card-step-g2",
+                "manual-step-card-step-g1",
+                false,
+            );
+            let same_process = order(cx, 1);
+            drag_onto_manual_card(
+                cx,
+                "manual-step-card-step-g2",
+                "manual-step-card-step-g3",
+                true,
+            );
+            assert_eq!(
+                (same_process, order(cx, 1), order(cx, 2)),
+                (
+                    vec!["step-g2".to_owned(), "step-g1".to_owned()],
+                    vec!["step-g1".to_owned()],
+                    vec!["step-g3".to_owned(), "step-g2".to_owned()],
+                )
+            );
+
+            let card = cx.debug_bounds("manual-step-card-step-g1").unwrap();
+            let end = cx.debug_bounds("manual-drop-end-1").unwrap();
+            let unused = gpui_kit::point(end.origin.x + end.size.width - px(4.), card.center().y);
+            assert!(unused.x > card.origin.x + card.size.width);
+            drag_manual_body_to(cx, "manual-step-card-step-g2", unused);
+            assert_eq!(order(cx, 1), ["step-g1", "step-g2"]);
+            assert_eq!(order(cx, 2), ["step-g3"]);
+        });
+    }
+
     #[gpui::test]
     fn manual_storyboard_drag_previews_and_reorders_into_an_empty_process(cx: &mut TestAppContext) {
         use gpui_kit::{

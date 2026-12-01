@@ -249,24 +249,69 @@ impl Draft {
         true
     }
 
-    /// Append an empty card to an existing process using a freshly allocated step key.
-    pub fn add_empty_step(&mut self, process: u64, key: &str) -> Option<String> {
-        let digits = key.strip_prefix('g')?;
-        let number: u64 = digits.parse().ok()?;
-        if number <= self.last_step_number
-            || number > i64::MAX as u64
-            || digits != number.to_string()
-        {
-            return None;
-        }
+    fn is_fresh_step_key(&self, key: &str) -> bool {
+        key.strip_prefix('g').is_some_and(|digits| {
+            digits.parse::<u64>().is_ok_and(|number| {
+                number > self.last_step_number
+                    && number <= i64::MAX as u64
+                    && digits == number.to_string()
+            })
+        })
+    }
+
+    fn append_fitting_step(
+        &mut self,
+        append: impl FnOnce(&mut Self) -> Option<String>,
+    ) -> Option<String> {
         let (last_number, dirty) = (self.last_step_number, self.dirty);
-        let id = self.append_step_to(process, key, String::new(), None, Pairing::Pending)?;
+        let id = append(self)?;
         if !self.document_fits() {
             self.steps.pop();
             self.last_step_number = last_number;
             self.dirty = dirty;
             return None;
         }
+        Some(id)
+    }
+
+    /// Append an empty card to an existing process using a freshly allocated step key.
+    pub fn add_empty_step(&mut self, process: u64, key: &str) -> Option<String> {
+        if !self.is_fresh_step_key(key) {
+            return None;
+        }
+        self.append_fitting_step(|draft| {
+            draft.append_step_to(process, key, String::new(), None, Pairing::Pending)
+        })
+    }
+
+    /// Insert a user-created copy immediately after the original, in the same process.
+    pub fn duplicate_step(&mut self, id: &str, key: &str) -> Option<String> {
+        if !self.is_fresh_step_key(key) {
+            return None;
+        }
+        let index = self.steps.iter().position(|step| step.id == id)?;
+        let original = &self.steps[index];
+        if let Some(capture) = &original.capture
+            && !document::can_add_capture(self, capture)
+        {
+            return None;
+        }
+        let process = original.process_id;
+        let instruction = original.instruction.clone();
+        let notes = original.notes.clone();
+        let capture = original.capture.clone();
+        // A human copy does not inherit evidence of an agent action.
+        let pairing = if capture.is_some() {
+            Pairing::UserConfirmed
+        } else {
+            Pairing::Pending
+        };
+        let id = self.append_fitting_step(|draft| {
+            let id = draft.append_step_to(process, key, instruction, capture, pairing)?;
+            draft.steps.last_mut().expect("appended step").notes = notes;
+            Some(id)
+        })?;
+        self.steps[index + 1..].rotate_right(1);
         Some(id)
     }
 
@@ -277,13 +322,7 @@ impl Draft {
         key: &str,
         capture: Capture,
     ) -> Option<String> {
-        let digits = key.strip_prefix('g')?;
-        let number: u64 = digits.parse().ok()?;
-        if number <= self.last_step_number
-            || number > i64::MAX as u64
-            || digits != number.to_string()
-            || !document::can_add_capture(self, &capture)
-        {
+        if !self.is_fresh_step_key(key) || !document::can_add_capture(self, &capture) {
             return None;
         }
         let (process, insertion) = if let Some(after) = after {
@@ -428,6 +467,7 @@ pub enum Pairing {
     UserConfirmed,
 }
 
+#[derive(Clone)]
 pub struct Capture {
     pub png: Vec<u8>,
     pub dimensions: [u32; 2],
@@ -585,6 +625,85 @@ mod tests {
             crop: None,
             marks: vec![],
         }
+    }
+
+    #[test]
+    fn duplicate_step_preserves_content_and_process_and_never_reuses_an_id() {
+        let mut draft = Draft::default();
+        let first = draft.create_process("First".into(), String::new()).unwrap();
+        let second = draft
+            .create_process("Second".into(), String::new())
+            .unwrap();
+        let source = draft
+            .append_step_to(
+                second,
+                "g1",
+                "Open settings".into(),
+                Some(capture()),
+                Pairing::Confirmed,
+            )
+            .unwrap();
+        draft
+            .append_step_to(first, "g2", "Other process".into(), None, Pairing::Pending)
+            .unwrap();
+        let empty = draft
+            .append_step_to(second, "g3", "No capture".into(), None, Pairing::Pending)
+            .unwrap();
+        let crop = Some(Rectangle {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        });
+        let mark = Mark::Arrow {
+            from: [0.25, 0.5],
+            to: [0.75, 0.5],
+        };
+        assert_eq!(draft.annotate_step(&source, crop, vec![mark]), Ok(true));
+        draft.edit_step_text(&source, "Open settings".into(), "Keep these notes".into());
+        draft.mark_saved("saved".into());
+        let encode = |draft: &Draft| {
+            draft
+                .encode_document(|_| format!("capture-{:064x}.png", 0))
+                .unwrap()
+        };
+        let before = encode(&draft);
+        assert_eq!(draft.duplicate_step("missing", "g4"), None);
+        assert_eq!(draft.duplicate_step(&source, "g3"), None);
+        assert_eq!(draft.duplicate_step(&source, "g04"), None);
+        assert_eq!(draft.last_step_number(), 3);
+        assert!(!draft.is_dirty());
+        assert_eq!(encode(&draft), before);
+
+        let copy = draft.duplicate_step(&source, "g4").unwrap();
+        assert_eq!(copy, "step-g4");
+        assert!(draft.is_dirty());
+        assert_eq!(instructions(&draft, first), ["Other process"]);
+        let group = draft.steps_in_process(second).collect::<Vec<_>>();
+        assert_eq!(
+            group
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            [&source, &copy, &empty]
+        );
+        assert_eq!(group[1].instruction, "Open settings");
+        assert_eq!(group[1].notes, "Keep these notes");
+        let duplicated = group[1].capture.as_ref().unwrap();
+        assert_eq!(duplicated.crop, crop);
+        assert_eq!(duplicated.marks, [mark]);
+        assert_eq!(duplicated.png, group[0].capture.as_ref().unwrap().png);
+
+        assert!(draft.delete_step(&copy));
+        assert_eq!(draft.duplicate_step(&empty, "g4"), None);
+        assert_eq!(
+            draft.duplicate_step(&empty, "g5").as_deref(),
+            Some("step-g5")
+        );
+        let copy = draft.steps_in_process(second).last().unwrap();
+        assert_eq!(copy.instruction, "No capture");
+        assert!(copy.capture.is_none());
+        assert_eq!(draft.last_step_number(), 5);
     }
 
     #[test]

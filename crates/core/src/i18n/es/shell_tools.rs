@@ -38,9 +38,16 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Could not replace capture." => "No se pudo reemplazar la captura.",
         "Add capture" => "Añadir captura",
         "Add capture below" => "Añadir captura debajo",
+        "Download image" => "Descargar imagen",
+        "Duplicate card" => "Duplicar tarjeta",
+        "Could not download image." => "No se pudo descargar la imagen.",
+        "Could not duplicate card." => "No se pudo duplicar la tarjeta.",
+        "Choose a new file name to download the image." => {
+            "Elige un nombre de archivo nuevo para descargar la imagen."
+        }
         "Could not add capture." => "No se pudo añadir la captura.",
         "Choose a valid PNG, JPEG, or WebP within the size limit." => {
-            "Elegí un archivo PNG, JPEG o WebP válido que no supere el límite de tamaño."
+            "Elige un archivo PNG, JPEG o WebP válido que no supere el límite de tamaño."
         }
         "To generate a manual, install Google Chrome, Microsoft Edge, Brave or Chromium." => {
             "Para generar un manual, instalá Google Chrome, Microsoft Edge, Brave o Chromium."
@@ -120,7 +127,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Rectangle" => "Rectángulo",
         "Arrow" => "Flecha",
         "Redraw" => "Volver a dibujar",
-        "Choose a crop or mark to edit." => "Elegí un recorte o una marca para editar.",
+        "Choose a crop or mark to edit." => "Elige un recorte o una marca para editar.",
         "Click the first corner." => "Hacé clic en la primera esquina.",
         "Click the opposite corner." => "Hacé clic en la esquina opuesta.",
         "Click the arrow tail." => "Hacé clic donde empieza la flecha.",

@@ -93,6 +93,7 @@ fn read_capture(path: &Path) -> Option<Capture> {
 enum FileExport {
     Pdf,
     Word,
+    Image,
 }
 
 impl FileExport {
@@ -100,6 +101,7 @@ impl FileExport {
         match self {
             Self::Pdf => "pdf",
             Self::Word => "docx",
+            Self::Image => "png",
         }
     }
 
@@ -107,6 +109,14 @@ impl FileExport {
         match self {
             Self::Pdf => "Choose a new file name to export the PDF.",
             Self::Word => "Choose a new file name to export the Word document.",
+            Self::Image => "Choose a new file name to download the image.",
+        }
+    }
+
+    fn error(self) -> &'static str {
+        match self {
+            Self::Pdf | Self::Word => EXPORT_ERROR,
+            Self::Image => "Could not download image.",
         }
     }
 }
@@ -653,9 +663,7 @@ impl ManualEditor {
             return;
         };
         let draft = gentle_core::manual::export::snapshot(browser.read(cx).manual_draft());
-        let directory = dirs::home_dir().unwrap_or_default();
         let name = export::file_name(draft.title(), format.extension());
-        let picked = cx.prompt_for_new_path(&directory, Some(&name));
         #[cfg(test)]
         let render = cx
             .try_global::<export::PdfRenderer>()
@@ -663,6 +671,47 @@ impl ManualEditor {
         #[cfg(not(test))]
         let render = export::render_pdf;
 
+        self.pick_export(format, &name, cx, move |dest, confirms| match format {
+            FileExport::Pdf => export::write_pdf(dest, &draft, confirms, render),
+            FileExport::Word => export::write_docx(dest, &draft, confirms),
+            FileExport::Image => unreachable!("image exports use a single capture"),
+        });
+    }
+
+    fn download_step(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.exporting_file.is_some() {
+            return;
+        }
+        let Some(browser) = self.browser.upgrade() else {
+            return;
+        };
+        let Some((index, step)) =
+            storyboard_steps(browser.read(cx).manual_draft()).find(|(_, step)| step.id == id)
+        else {
+            return;
+        };
+        let Some(capture) = step.capture.clone() else {
+            return;
+        };
+        let format = FileExport::Image;
+        let name = export::file_name(
+            &format!("{} {} {}", t("Step"), index + 1, step.instruction),
+            format.extension(),
+        );
+        self.pick_export(format, &name, cx, move |dest, confirms| {
+            export::write_png(dest, &capture, confirms)
+        });
+    }
+
+    fn pick_export(
+        &mut self,
+        format: FileExport,
+        name: &str,
+        cx: &mut Context<Self>,
+        write: impl FnOnce(&Path, bool) -> std::io::Result<()> + Send + 'static,
+    ) {
+        let directory = dirs::home_dir().unwrap_or_default();
+        let picked = cx.prompt_for_new_path(&directory, Some(name));
         self.exporting_file = Some(format);
         self.error = None;
         cx.notify();
@@ -673,22 +722,15 @@ impl ManualEditor {
                     // portal gives GPUI no portable confirmation guarantee.
                     let confirms = !cfg!(test) && cfg!(any(target_os = "macos", windows));
                     cx.background_executor()
-                        .spawn(async move {
-                            match format {
-                                FileExport::Pdf => {
-                                    export::write_pdf(&dest, &draft, confirms, render)
-                                }
-                                FileExport::Word => export::write_docx(&dest, &draft, confirms),
-                            }
-                        })
+                        .spawn(async move { write(&dest, confirms) })
                         .await
                         .err()
                         .map(|err| match err.kind() {
                             std::io::ErrorKind::AlreadyExists => format.exists_error(),
-                            _ => EXPORT_ERROR,
+                            _ => format.error(),
                         })
                 }
-                Ok(Err(_)) => Some(EXPORT_ERROR),
+                Ok(Err(_)) => Some(format.error()),
                 _ => None,
             };
             let _ = editor.update(cx, |editor, cx| {
@@ -765,7 +807,9 @@ impl ManualEditor {
         let inputs = &self.processes[&id];
         let steps: Vec<_> = draft.steps_in_process(id).collect();
         let empty = steps.is_empty();
-        let end = self.drop_gap(id, steps.len(), None, empty, cx);
+        let count = steps.len();
+        let end_id = SharedString::from(format!("manual-drop-end-{id}"));
+        let dragging_card = cx.has_active_drag() && self.dragged_step.upgrade().is_some();
         v_flex()
             .flex_grow(1.)
             .flex_basis(rems(19.))
@@ -791,24 +835,58 @@ impl ManualEditor {
                     .debug_selector(|| format!("manual-process-description-{id}"))
                     .child(Textarea::new(&inputs.description)),
             ))
-            .child(h_flex().flex_wrap().items_start().gap_y_2().children(
-                steps.into_iter().enumerate().map(|(index, step)| {
-                    h_flex()
-                        .items_stretch()
-                        .max_w_full()
-                        .child(self.drop_gap(id, index, Some(&step.id), false, cx))
-                        .child(self.step_card(step, index + 1, reveal_selected, cx))
-                }),
-            ))
-            .when(empty, |body| {
-                body.child(
-                    div()
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(t("No recorded steps yet.")),
-                )
-            })
-            .child(end)
+            .child(
+                v_flex()
+                    .relative()
+                    .gap_2()
+                    .when(dragging_card, |area| {
+                        area.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .id(end_id.clone())
+                                .group(end_id.clone())
+                                .on_drop(cx.listener(move |this, drag: &StepDrag, _, cx| {
+                                    this.drop_step(drag, id, count, cx)
+                                })),
+                        )
+                    })
+                    .child(h_flex().flex_wrap().items_start().gap_y_2().children(
+                        steps.into_iter().enumerate().map(|(index, step)| {
+                            h_flex()
+                                .items_stretch()
+                                .max_w_full()
+                                .child(self.drop_gap(id, index, &step.id, dragging_card, cx))
+                                .child(self.step_card(step, id, index, reveal_selected, cx))
+                        }),
+                    ))
+                    .when(empty, |body| {
+                        body.child(
+                            div()
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .child(t("No recorded steps yet.")),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .w_full()
+                            .h_3()
+                            .px_2()
+                            .rounded_md()
+                            .debug_selector(|| end_id.to_string())
+                            .when(empty, |gap| gap.h_8().bg(ui::well()))
+                            .child(div().rounded_full().w_full().h_1().when(
+                                dragging_card,
+                                |bar| {
+                                    bar.group_drag_over::<StepDrag>(end_id, |style| {
+                                        style.bg(ui::accent())
+                                    })
+                                },
+                            )),
+                    ),
+            )
             .child(ui::click_through(
                 Button::new(SharedString::from(format!("manual-add-card-{id}")))
                     .debug_selector(|| format!("manual-add-card-{id}"))
@@ -893,20 +971,24 @@ impl ManualEditor {
         cx.notify();
     }
 
+    fn drop_step(&self, drag: &StepDrag, process: u64, gap: usize, cx: &mut Context<Self>) {
+        if drag.editor == cx.entity_id() && drag.generation == self.generation {
+            self.edit_draft(cx, |draft| {
+                draft.move_step_to(&drag.step, process, gap);
+            });
+        }
+    }
+
     fn drop_gap(
         &self,
         process: u64,
         gap: usize,
-        before: Option<&str>,
-        empty: bool,
+        before: &str,
+        dragging_card: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let selector = before.map_or_else(
-            || format!("manual-drop-end-{process}"),
-            |id| format!("manual-drop-before-{id}"),
-        );
+        let selector = format!("manual-drop-before-{before}");
         let group = SharedString::from(selector.clone());
-        let dragging_card = cx.has_active_drag() && self.dragged_step.upgrade().is_some();
         div()
             .id(group.clone())
             .group(group.clone())
@@ -917,31 +999,28 @@ impl ManualEditor {
             .self_stretch()
             .flex_none()
             .rounded_md()
-            .when(before.is_some(), |gap| gap.w_3().py_1())
-            .when(before.is_none(), |gap| gap.w_full().h_3().px_2())
-            .when(empty, |gap| gap.h_8().bg(ui::well()))
+            .w_3()
+            .py_1()
+            .when(dragging_card, |target| target.occlude())
             .child(
                 div()
                     .rounded_full()
-                    .when(before.is_some(), |bar| bar.h_full().w_1())
-                    .when(before.is_none(), |bar| bar.w_full().h_1())
+                    .h_full()
+                    .w_1()
                     .when(dragging_card, |bar| {
                         bar.group_drag_over::<StepDrag>(group, |style| style.bg(ui::accent()))
                     }),
             )
             .on_drop(cx.listener(move |this, drag: &StepDrag, _, cx| {
-                if drag.editor == cx.entity_id() && drag.generation == this.generation {
-                    this.edit_draft(cx, |draft| {
-                        draft.move_step_to(&drag.step, process, gap);
-                    });
-                }
+                this.drop_step(drag, process, gap, cx)
             }))
     }
 
     fn step_card(
         &self,
         step: &Step,
-        position: usize,
+        process: u64,
+        index: usize,
         reveal_selected: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -949,11 +1028,9 @@ impl ManualEditor {
         let edit_id = id.clone();
         let add_id = id.clone();
         let delete_id = id.clone();
-        let dimmed = cx.has_active_drag()
-            && self
-                .dragged_step
-                .upgrade()
-                .is_some_and(|drag| drag.step == id);
+        let position = index + 1;
+        let active = self.dragged_step.upgrade().filter(|_| cx.has_active_drag());
+        let dimmed = active.as_ref().is_some_and(|drag| drag.step == id);
         let selected = self.selected_step.as_ref() == Some(&id);
         let instruction = step.instruction.trim();
         let title = if instruction.is_empty() {
@@ -974,6 +1051,27 @@ impl ManualEditor {
         let editor = cx.weak_entity();
         let browser = self.browser.clone();
         let image = inputs.image.clone();
+        let drop_halves = active.map(|_| {
+            [false, true].map(|after| {
+                // Match the insertion marker to the same hitbox that accepts the drop.
+                // These overlays exist only during a drag, leaving the card buttons clickable.
+                let group = SharedString::from(format!("drop-half-{}-{after}", step.id));
+                let edge = |node: Div| {
+                    if after { node.right_0() } else { node.left_0() }
+                };
+                edge(div().absolute().top_0().h_full().w_1_2())
+                    .occlude()
+                    .id(group.clone())
+                    .group(group.clone())
+                    .child(
+                        edge(div().absolute().top_1().bottom_1().w_1().rounded_full())
+                            .group_drag_over::<StepDrag>(group, |style| style.bg(ui::accent())),
+                    )
+                    .on_drop(cx.listener(move |this, drag: &StepDrag, _, cx| {
+                        this.drop_step(drag, process, index + usize::from(after), cx);
+                    }))
+            })
+        });
         v_flex()
             .id(SharedString::from(format!("step-card-{id}")))
             .debug_selector(|| format!("manual-step-card-{id}"))
@@ -1095,6 +1193,7 @@ impl ManualEditor {
                             );
                         }),
                     ))
+                    .children(self.step_actions(step, false, cx))
                     .child(ui::click_through(
                         Button::new(SharedString::from(format!("manual-card-trash-{}", step.id)))
                             .debug_selector(|| format!("manual-card-trash-{}", step.id))
@@ -1110,6 +1209,53 @@ impl ManualEditor {
                         }),
                     )),
             )
+            .children(drop_halves.into_iter().flatten())
+    }
+
+    fn step_actions(&self, step: &Step, detail: bool, cx: &Context<Self>) -> [impl IntoElement; 2] {
+        let prefix = if detail { "manual-step" } else { "manual-card" };
+        [
+            ("download", "Download image", IconName::Download),
+            ("duplicate", "Duplicate card", IconName::CopyPlus),
+        ]
+        .map(|(action, label, icon)| {
+            let download = action == "download";
+            let enabled = !download || (step.capture.is_some() && self.exporting_file.is_none());
+            let id = step.id.clone();
+            let selector = format!("{prefix}-{action}-{id}");
+            let button = Button::new(SharedString::from(selector.clone()))
+                .debug_selector(|| selector)
+                .secondary()
+                .icon(Icon::new(icon))
+                .disabled(!enabled);
+            let button = if detail {
+                button.small().label(t(label))
+            } else {
+                button.xsmall().tooltip(t(label))
+            };
+            ui::click_through(
+                button,
+                enabled,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if download {
+                        this.download_step(&id, cx);
+                    } else {
+                        this.duplicate_step(&id, cx);
+                    }
+                }),
+            )
+        })
+    }
+
+    fn duplicate_step(&mut self, step: &str, cx: &mut Context<Self>) {
+        let mut duplicated = false;
+        self.edit_draft(cx, |draft| {
+            let key = super::automation::next_id_after(draft.last_step_number());
+            duplicated = draft.duplicate_step(step, &key).is_some();
+        });
+        self.error = (!duplicated).then_some("Could not duplicate card.");
+        cx.notify();
     }
 
     fn step_navigation(&self, draft: &Draft, step: &Step, cx: &Context<Self>) -> impl IntoElement {
@@ -1194,6 +1340,7 @@ impl ManualEditor {
                             );
                         }),
                     ))
+                    .children(self.step_actions(step, true, cx))
                     .child(ui::click_through(
                         Button::new("manual-delete-step")
                             .debug_selector(|| format!("manual-delete-step-{}", step.id))
@@ -1483,25 +1630,7 @@ impl Render for ManualEditor {
                             .debug_selector(|| "manual-editor-title".into())
                             .child(Input::new(&self.title).appearance(false)),
                     ))
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .justify_between()
-                            .gap_2()
-                            .child(ui::section_label(t("Capture sequence")))
-                            .child(ui::click_through(
-                                Button::new("manual-editor-add-capture")
-                                    .debug_selector(|| "manual-editor-add-capture".into())
-                                    .secondary()
-                                    .small()
-                                    .icon(Icon::new(IconName::Plus))
-                                    .label(t("Add capture")),
-                                true,
-                                cx.listener(|this, _, window, cx| {
-                                    this.import_capture(CaptureImport::Add(None), window, cx);
-                                }),
-                            )),
-                    )
+                    .child(ui::section_label(t("Capture sequence")))
                     .when(selected.is_some(), |body| {
                         body.child(div().text_xs().text_color(ui::muted()).child(t(
                             "Drag cards to reorder steps or move them between processes.",

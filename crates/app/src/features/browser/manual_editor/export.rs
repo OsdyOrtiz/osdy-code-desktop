@@ -26,7 +26,9 @@ pub(super) fn write(dest: &Path, draft: &Draft) -> io::Result<()> {
         for (_, steps) in grouped_steps(draft) {
             for (number, step) in steps {
                 if let Some(capture) = &step.capture {
-                    write_image(&staged.join(step_image_path(number)), capture)?;
+                    let mut file = fs::File::create_new(staged.join(step_image_path(number)))?;
+                    render_png(capture, &mut file)?;
+                    file.sync_all()?;
                 }
             }
         }
@@ -93,10 +95,32 @@ pub(super) fn write_pdf(
 }
 
 pub(super) fn write_docx(dest: &Path, draft: &Draft, confirms_replacement: bool) -> io::Result<()> {
-    let render = || gentle_core::manual::docx::docx(draft);
+    write_with_extension(dest, "docx", confirms_replacement, || {
+        gentle_core::manual::docx::docx(draft)
+    })
+}
+
+pub(super) fn write_png(
+    dest: &Path,
+    capture: &Capture,
+    confirms_replacement: bool,
+) -> io::Result<()> {
+    write_with_extension(dest, "png", confirms_replacement, || {
+        let mut bytes = Vec::new();
+        render_png(capture, &mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn write_with_extension(
+    dest: &Path,
+    extension: &str,
+    confirms_replacement: bool,
+    render: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
     if dest
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
     {
         write_file(dest, confirms_replacement, render)
     } else {
@@ -104,7 +128,8 @@ pub(super) fn write_docx(dest: &Path, draft: &Draft, confirms_replacement: bool)
             .file_name()
             .ok_or(io::ErrorKind::InvalidInput)?
             .to_os_string();
-        name.push(".docx");
+        name.push(".");
+        name.push(extension);
         // The dialog did not confirm replacement at this adjusted path.
         write_file(&dest.with_file_name(name), false, render)
     }
@@ -178,7 +203,7 @@ fn publish(staged: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-fn write_image(path: &Path, capture: &Capture) -> io::Result<()> {
+fn render_png(capture: &Capture, writer: impl io::Write) -> io::Result<()> {
     let invalid_image = |err| io::Error::new(io::ErrorKind::InvalidData, err);
     let decoder = ImageReader::with_format(io::Cursor::new(&capture.png), ImageFormat::Png)
         .into_decoder()
@@ -192,11 +217,9 @@ fn write_image(path: &Path, capture: &Capture) -> io::Result<()> {
         .into_rgba8();
     let ([width, height], cropped) =
         compose_rgba(capture, rgba.as_raw()).ok_or(io::ErrorKind::InvalidData)?;
-    let mut file = fs::File::create_new(path)?;
-    image::codecs::png::PngEncoder::new(&mut file)
+    image::codecs::png::PngEncoder::new(writer)
         .write_image(&cropped, width, height, image::ExtendedColorType::Rgba8)
-        .map_err(io::Error::other)?;
-    file.sync_all()
+        .map_err(io::Error::other)
 }
 
 #[cfg(test)]
@@ -269,6 +292,52 @@ mod tests {
         assert_eq!(draft.steps()[1].capture.as_ref().unwrap().png, png);
         assert!(!draft.is_dirty());
         assert_eq!(draft.saved_id(), Some(id));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn manual_step_png_renders_the_crop_and_marks_and_protects_the_destination() {
+        use gentle_core::manual::Mark;
+
+        let dir = TestDraftData::new();
+        let mut draft = Draft::default();
+        let original = captured_step(&mut draft);
+        let crop = draft.steps()[1].capture.as_ref().unwrap().crop;
+        assert_eq!(
+            draft.annotate_step(
+                "step-g4",
+                crop,
+                vec![Mark::Arrow {
+                    from: [0.25, 0.5],
+                    to: [0.75, 0.5]
+                }]
+            ),
+            Ok(true)
+        );
+        let capture = draft.steps()[1].capture.as_ref().unwrap();
+        let picked = dir.0.join("capture");
+        let png = picked.with_extension("png");
+        let markdown = dir.0.join("manual");
+        write_png(&picked, capture, false).unwrap();
+        write(&markdown, &draft).unwrap();
+        let bytes = fs::read(&png).unwrap();
+        assert_eq!(bytes, fs::read(markdown.join(step_image_path(2))).unwrap());
+        let rendered = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(rendered.dimensions(), (4, 4));
+        assert!(rendered.pixels().any(|p| p.0 == [0xd7, 0x28, 0x2f, 255]));
+        assert_eq!(capture.png, original);
+        assert_eq!(
+            write_png(&picked, capture, true).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            write_png(&png, capture, false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&png).unwrap(), bytes);
+        fs::write(&png, b"replaced").unwrap();
+        write_png(&png, capture, true).unwrap();
+        assert_eq!(fs::read(&png).unwrap(), bytes);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 
@@ -586,6 +655,95 @@ mod tests {
         assert!(cx.debug_bounds("Could not export manual.").is_some());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
         assert_eq!(fs::read(dest).unwrap(), bytes);
+    }
+
+    #[gpui::test]
+    fn manual_step_actions_work_on_cards_and_the_step_screen(cx: &mut TestAppContext) {
+        let data = TestDraftData::new();
+        let dir = data.0.clone();
+        cx.update(gpui_kit::init);
+        let mut browser = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            cx.set_global(data);
+            let view = cx.new(|cx| BrowserView::new(dir.clone(), window, cx));
+            view.update(cx, |view, _| {
+                let draft = view.manual_draft_mut();
+                captured_step(draft);
+                draft.edit_step_text("step-g4", "Choose a theme".into(), "A note".into());
+                store::save(&dir, draft).unwrap();
+            });
+            browser = Some(view.clone());
+            ManualEditor::new(&view, window, cx)
+        });
+        let browser = browser.unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("manual-add-capture-step-g4").is_some());
+        click_export(cx, "manual-card-download-step-g17");
+        assert!(!cx.did_prompt_for_new_path());
+        click_export(cx, "manual-card-download-step-g4");
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        click_export(cx, "manual-card-duplicate-step-g4");
+        assert!(cx.debug_bounds("manual-editor-add-capture").is_none());
+        let (first_copy, first_number) = browser.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert!(draft.is_dirty());
+            assert_eq!(draft.steps().len(), 3);
+            assert!(draft.last_step_number() > 17);
+            let id = format!("step-g{}", draft.last_step_number());
+            assert_eq!(draft.steps()[2].id, id);
+            (id, draft.last_step_number())
+        });
+        click_export(cx, "manual-image-edit-step-g4");
+        click_export(cx, "manual-step-download-step-g4");
+        assert!(cx.did_prompt_for_new_path());
+        let dest = dir.join("picked");
+        cx.simulate_new_path_selection(|_| Some(dest.clone()));
+        cx.run_until_parked();
+        assert_eq!(image::open(dest.with_extension("png")).unwrap().width(), 4);
+        click_export(cx, "manual-step-duplicate-step-g4");
+        click_export(cx, "manual-step-save");
+        let id = browser.read_with(cx, |view, _| {
+            let draft = view.manual_draft();
+            assert!(!draft.is_dirty());
+            draft.saved_id().unwrap().to_owned()
+        });
+        let saved = store::load(&dir, &id).unwrap();
+        assert!(saved.last_step_number() > first_number);
+        let second_copy = format!("step-g{}", saved.last_step_number());
+        assert_eq!(
+            saved
+                .steps()
+                .iter()
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "step-g17",
+                "step-g4",
+                second_copy.as_str(),
+                first_copy.as_str()
+            ]
+        );
+        let captures = &saved.steps()[1..];
+        assert!(captures.iter().all(|step| step.notes == "A note"));
+        let stored_pngs = fs::read_dir(dir.join("manual-drafts").join(id))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "png")
+            })
+            .count();
+        assert_eq!(stored_pngs, 1);
+        let dest = dir.join("export");
+        write(&dest, &saved).unwrap();
+        let expected = fs::read(dest.join(step_image_path(2))).unwrap();
+        assert_eq!(fs::read(dest.join(step_image_path(3))).unwrap(), expected);
+        assert_eq!(fs::read(dest.join(step_image_path(4))).unwrap(), expected);
     }
 
     fn click_export(cx: &mut VisualTestContext, id: &'static str) {
