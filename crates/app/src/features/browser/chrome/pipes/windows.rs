@@ -190,3 +190,35 @@ impl Child {
         unsafe { TerminateProcess(HANDLE(self.0.as_raw_handle()), 1) }.map_err(win_error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_quotes_msvcrt_arguments() {
+        for (arg, expected) in [
+            (
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe""#,
+            ),
+            (
+                r"--user-data-dir=C:\Users\Manual Tester\profile\",
+                r#""--user-data-dir=C:\Users\Manual Tester\profile\\""#,
+            ),
+            (
+                r#"https://example.invalid/?q="x""#,
+                r#""https://example.invalid/?q=\"x\"""#,
+            ),
+            ("", r#""""#),
+        ] {
+            let mut command = Vec::new();
+            quote_arg(OsStr::new(arg), &mut command).unwrap();
+            assert_eq!(String::from_utf16(&command).unwrap(), expected);
+        }
+
+        let err = quote_arg(OsStr::new("bad\0arg"), &mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "NUL in browser launch argument");
+    }
+}
