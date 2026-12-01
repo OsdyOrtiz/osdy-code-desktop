@@ -5,7 +5,7 @@ pub mod docx;
 pub mod export;
 pub mod pdf;
 pub mod preview;
-pub use document::MAX_DOCUMENT;
+pub use document::{MAX_CAPTURE_DIMENSION, MAX_DOCUMENT, MAX_PNG};
 
 const MAX_PROCESSES: usize = 1024;
 const MAX_MARKS: usize = 16;
@@ -147,6 +147,109 @@ impl Draft {
         Some(id)
     }
 
+    pub fn move_step(&mut self, id: &str, direction: StepDirection) -> bool {
+        let Some(index) = self.steps.iter().position(|step| step.id == id) else {
+            return false;
+        };
+        let process_id = self.steps[index].process_id;
+        let neighbor = match direction {
+            StepDirection::Up => self.steps[..index]
+                .iter()
+                .rposition(|step| step.process_id == process_id),
+            StepDirection::Down => self.steps[index + 1..]
+                .iter()
+                .position(|step| step.process_id == process_id)
+                .map(|offset| index + 1 + offset),
+        };
+        if let Some(neighbor) = neighbor {
+            self.steps.swap(index, neighbor);
+        } else {
+            let process = self
+                .processes
+                .iter()
+                .position(|p| p.id == process_id)
+                .expect("step belongs to an existing process");
+            let preceding_or_following = match direction {
+                StepDirection::Up => &self.processes[..process],
+                StepDirection::Down => &self.processes[process + 1..],
+            };
+            if !preceding_or_following
+                .iter()
+                .any(|p| self.steps_in_process(p.id).next().is_some())
+            {
+                return false;
+            }
+            let mut step = self.steps.remove(index);
+            step.process_id = match direction {
+                StepDirection::Up => self.processes[process - 1].id,
+                StepDirection::Down => self.processes[process + 1].id,
+            };
+            let insertion = match direction {
+                StepDirection::Up => self
+                    .steps
+                    .iter()
+                    .rposition(|other| other.process_id == step.process_id)
+                    .map_or(index, |last| last + 1),
+                StepDirection::Down => self
+                    .steps
+                    .iter()
+                    .position(|other| other.process_id == step.process_id)
+                    .unwrap_or(index),
+            };
+            self.steps.insert(insertion, step);
+        }
+        self.dirty = true;
+        true
+    }
+
+    pub fn delete_step(&mut self, id: &str) -> bool {
+        let Some(index) = self.steps.iter().position(|step| step.id == id) else {
+            return false;
+        };
+        self.steps.remove(index);
+        self.dirty = true;
+        true
+    }
+
+    /// Add a verified capture after a step, or at the end of the last process.
+    pub fn add_capture(
+        &mut self,
+        after: Option<&str>,
+        key: &str,
+        capture: Capture,
+    ) -> Option<String> {
+        let digits = key.strip_prefix('g')?;
+        let number: u64 = digits.parse().ok()?;
+        if number <= self.last_step_number
+            || number > i64::MAX as u64
+            || digits != number.to_string()
+            || !document::can_add_capture(self, &capture)
+        {
+            return None;
+        }
+        let (process, insertion) = if let Some(after) = after {
+            let index = self.steps.iter().position(|step| step.id == after)?;
+            (self.steps[index].process_id, Some(index + 1))
+        } else {
+            let process = match self.processes.last() {
+                Some(process) => process.id,
+                None => self.create_process(String::new(), String::new())?,
+            };
+            (process, None)
+        };
+        let id = self.append_step_to(
+            process,
+            key,
+            String::new(),
+            Some(capture),
+            Pairing::UserConfirmed,
+        )?;
+        if let Some(index) = insertion {
+            self.steps[index..].rotate_right(1);
+        }
+        Some(id)
+    }
+
     pub fn confirm_step(&mut self, id: &str) {
         if let Some(step) = self
             .steps
@@ -215,6 +318,12 @@ impl Draft {
         step.notes = notes;
         true
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum StepDirection {
+    Up,
+    Down,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -309,6 +418,179 @@ fn unit(value: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Capture, Draft, Mark, Pairing, Rectangle};
+
+    fn capture() -> Capture {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        Capture {
+            png: png.into_inner(),
+            dimensions: [1, 1],
+            crop: None,
+            marks: vec![],
+        }
+    }
+
+    fn instructions(draft: &Draft, process: u64) -> Vec<&str> {
+        draft
+            .steps_in_process(process)
+            .map(|step| step.instruction.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn moving_steps_respects_display_order_and_process_boundaries() {
+        let mut draft = Draft::default();
+        let first = draft.create_process("First".into(), String::new()).unwrap();
+        let second = draft
+            .create_process("Second".into(), String::new())
+            .unwrap();
+        let mut append = |process, key, text: &str| {
+            draft
+                .append_step_to(
+                    process,
+                    key,
+                    text.into(),
+                    Some(capture()),
+                    Pairing::Confirmed,
+                )
+                .unwrap()
+        };
+        // Agent writes may arrive interleaved across processes.
+        let a = append(first, "g1", "A");
+        let c = append(second, "g2", "C");
+        let b = append(first, "g3", "B");
+        let d = append(second, "g4", "D");
+        draft.mark_saved("saved".into());
+        assert!(!draft.move_step(&a, super::StepDirection::Up));
+        assert!(!draft.move_step(&d, super::StepDirection::Down));
+        assert!(!draft.is_dirty());
+        assert_eq!(instructions(&draft, first), ["A", "B"]);
+        assert_eq!(instructions(&draft, second), ["C", "D"]);
+
+        assert!(draft.move_step(&b, super::StepDirection::Up));
+        assert_eq!(instructions(&draft, first), ["B", "A"]);
+        assert!(draft.move_step(&a, super::StepDirection::Down));
+        assert_eq!(instructions(&draft, first), ["B"]);
+        assert_eq!(instructions(&draft, second), ["A", "C", "D"]);
+        assert!(draft.move_step(&a, super::StepDirection::Up));
+        assert_eq!(instructions(&draft, first), ["B", "A"]);
+        assert_eq!(instructions(&draft, second), ["C", "D"]);
+        assert!(draft.move_step(&c, super::StepDirection::Down));
+        assert_eq!(instructions(&draft, second), ["D", "C"]);
+        assert_eq!(draft.steps_in_process(first).last().unwrap().id, a);
+        assert!(
+            draft
+                .steps_in_process(first)
+                .last()
+                .unwrap()
+                .capture
+                .is_some()
+        );
+        assert_eq!(draft.last_step_number(), 4);
+        assert!(draft.is_dirty());
+    }
+
+    #[test]
+    fn deleting_a_pending_step_does_not_restore_it_or_reuse_its_id_after_reload() {
+        let mut draft = Draft::default();
+        let first = draft.create_process("First".into(), String::new()).unwrap();
+        let second = draft
+            .create_process("Second".into(), String::new())
+            .unwrap();
+        draft
+            .append_step_to(first, "g10", "Keep".into(), None, Pairing::Pending)
+            .unwrap();
+        let deleted = draft
+            .append_step_to(
+                second,
+                "g11",
+                "Delete".into(),
+                Some(capture()),
+                Pairing::Pending,
+            )
+            .unwrap();
+        draft.mark_saved("saved".into());
+        assert!(draft.delete_step(&deleted));
+        assert!(draft.is_dirty());
+        assert!(draft.process(second).is_some());
+        assert_eq!(instructions(&draft, first), ["Keep"]);
+        assert!(instructions(&draft, second).is_empty());
+        assert_eq!(draft.last_step_number(), 11);
+        let bytes = draft
+            .encode_document(|_| panic!("deleted capture must not be saved"))
+            .unwrap();
+        let mut draft = Draft::decode_document("saved".into(), &bytes, |_, _, _| {
+            panic!("deleted capture must not be loaded")
+        })
+        .unwrap();
+        draft.confirm_step(&deleted);
+        assert!(!draft.delete_step(&deleted));
+        assert_eq!(draft.steps().len(), 1);
+        assert!(!draft.is_dirty());
+        assert_eq!(draft.last_step_number(), 11);
+        assert!(
+            draft
+                .add_capture(Some("step-g10"), "g11", capture())
+                .is_none()
+        );
+        assert_eq!(draft.steps().len(), 1);
+        assert!(!draft.is_dirty());
+        assert_eq!(
+            draft
+                .add_capture(Some("step-g10"), "g12", capture())
+                .as_deref(),
+            Some("step-g12")
+        );
+    }
+
+    #[test]
+    fn adding_a_capture_creates_a_user_verified_editable_step_at_the_requested_position() {
+        let mut draft = Draft::default();
+        let first = draft.add_capture(None, "g1", capture()).unwrap();
+        let [process] = draft.processes() else {
+            panic!("expected one process")
+        };
+        assert_eq!(process.title, "");
+        assert_eq!(process.description, "");
+        let first_process = process.id;
+        assert!(draft.edit_process(first_process, "First".into(), String::new()));
+        let last = draft.create_process("Last".into(), String::new()).unwrap();
+        draft
+            .append_step_to(first_process, "g2", "Next".into(), None, Pairing::Pending)
+            .unwrap();
+        let placed = draft.add_capture(Some(&first), "g3", capture()).unwrap();
+        let end = draft.add_capture(None, "g4", capture()).unwrap();
+        assert_eq!(
+            draft
+                .steps_in_process(first_process)
+                .map(|step| step.id.as_str())
+                .collect::<Vec<_>>(),
+            [first.as_str(), placed.as_str(), "step-g2"]
+        );
+        assert_eq!(draft.steps_in_process(last).next().unwrap().id, end);
+        let step = draft.steps_in_process(first_process).nth(1).unwrap();
+        assert_eq!(step.pairing, Pairing::UserConfirmed);
+        assert_eq!((&*step.instruction, &*step.notes), ("", ""));
+        assert_eq!(step.capture.as_ref().unwrap().png, capture().png);
+        assert!(draft.edit_step_text(&placed, "Do this".into(), "Note".into()));
+        assert_eq!(instructions(&draft, first_process), ["", "Do this", "Next"]);
+        assert!(draft.is_dirty());
+
+        draft.mark_saved("saved".into());
+        assert!(
+            draft
+                .add_capture(Some("missing"), "g5", capture())
+                .is_none()
+        );
+        let mut invalid = capture();
+        invalid.png.clear();
+        assert!(draft.add_capture(None, "g5", invalid).is_none());
+        assert_eq!(draft.steps().len(), 4);
+        assert_eq!(draft.last_step_number(), 4);
+        assert!(!draft.is_dirty());
+    }
 
     #[test]
     fn manual_capture_verification_only_changes_eligible_steps_and_dirty_state() {

@@ -30,7 +30,8 @@ pub const MAX_DOCUMENT: usize = MAX_V1_DOCUMENT
     + br#","processes":[]"#.len()
     + MAX_PROCESSES * PROCESS_ENVELOPE
     + MAX_STEPS * (STEP_MEMBERSHIP + STEP_NORMALIZATION);
-const MAX_PNG: usize = 32 * 1024 * 1024;
+pub const MAX_CAPTURE_DIMENSION: u32 = 8192;
+pub const MAX_PNG: usize = 32 * 1024 * 1024;
 const MAX_CAPTURES: usize = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -50,6 +51,8 @@ struct Document<'a> {
     version: u8,
     title: Cow<'a, str>,
     processes: Cow<'a, [Process]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_step_number: Option<u64>,
     steps: Vec<GroupedStep<'a>>,
 }
 
@@ -136,8 +139,24 @@ pub(super) fn valid_capture(capture: &Capture) -> bool {
         && png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
         && png.get(16..20) == Some(&w)
         && png.get(20..24) == Some(&h)
-        && capture.dimensions.iter().all(|n| (1..=8192).contains(n))
+        && capture
+            .dimensions
+            .iter()
+            .all(|n| (1..=MAX_CAPTURE_DIMENSION).contains(n))
         && validate_annotation(capture.crop, &capture.marks).is_ok()
+}
+
+pub(super) fn can_add_capture(draft: &Draft, capture: &Capture) -> bool {
+    draft.steps().len() < MAX_STEPS
+        && valid_capture(capture)
+        && draft
+            .steps()
+            .iter()
+            .filter_map(|step| step.capture.as_ref())
+            .try_fold(MAX_CAPTURES - capture.png.len(), |remaining, image| {
+                remaining.checked_sub(image.png.len())
+            })
+            .is_some()
 }
 
 // Validate the metadata on both sides of the storage boundary before handling PNGs.
@@ -203,6 +222,7 @@ impl Draft {
                     }]
                     .into(),
                     title: old.title,
+                    last_step_number: None,
                     steps: old
                         .steps
                         .into_iter()
@@ -216,12 +236,16 @@ impl Draft {
             2 => serde_json::from_slice(bytes).ok()?,
             _ => return None,
         };
-        let last_step_number = validate_steps(
+        let highest_row = validate_steps(
             &doc.processes,
             doc.steps
                 .iter()
                 .map(|step| (step.step.id.as_ref(), step.process_id)),
         )?;
+        let last_step_number = doc.last_step_number.unwrap_or(highest_row);
+        if !(highest_row..=i64::MAX as u64).contains(&last_step_number) {
+            return None;
+        }
         if version.version == 2 {
             write_document(&doc, io::sink())?;
         }
@@ -235,7 +259,10 @@ impl Draft {
         for GroupedStep { process_id, step } in doc.steps {
             let capture = if let Some(image) = step.capture {
                 if !capture_name(&image.file)
-                    || !image.dimensions.iter().all(|n| (1..=8192).contains(n))
+                    || !image
+                        .dimensions
+                        .iter()
+                        .all(|n| (1..=MAX_CAPTURE_DIMENSION).contains(n))
                 {
                     return None;
                 }
@@ -273,7 +300,7 @@ impl Draft {
         &'a self,
         mut file_name: impl FnMut(&'a Capture) -> String,
     ) -> Option<Vec<u8>> {
-        validate_steps(
+        let highest_row = validate_steps(
             self.processes(),
             self.steps()
                 .iter()
@@ -317,6 +344,10 @@ impl Draft {
                 version: 2,
                 title: self.title().into(),
                 processes: self.processes().into(),
+                // Omit the high-water mark unless deleting a step made it
+                // impossible to recover the allocator floor from the rows.
+                last_step_number: (self.last_step_number() > highest_row)
+                    .then(|| self.last_step_number()),
                 steps,
             },
             &mut json,

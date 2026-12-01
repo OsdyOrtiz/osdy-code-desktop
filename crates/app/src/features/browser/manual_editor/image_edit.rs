@@ -3,7 +3,7 @@ use gentle_core::manual::{Capture, Mark, Rectangle};
 use super::*;
 
 pub(super) struct ImageEdit {
-    step: String,
+    pub(super) step: String,
     gesture: Option<(Tool, Option<[f64; 2]>)>,
     error: Option<&'static str>,
 }
