@@ -86,6 +86,10 @@ pub fn launch_args(profile: &Path, url: &str, handles: Option<(usize, usize)>) -
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
+            // Manuals document internal apps served over plain HTTP. Chrome
+            // 154+ blocks those behind an HTTPS warning page
+            // (net::ERR_BLOCKED_BY_CLIENT) unless both features are off.
+            "--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable",
             "--window-size=1600,1050",
         ]
         .map(OsString::from),
@@ -230,6 +234,7 @@ mod tests {
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
+            "--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable",
             "--window-size=1600,1050",
         ];
         let web = "http://localhost:8000/";
