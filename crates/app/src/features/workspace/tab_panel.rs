@@ -3123,6 +3123,93 @@ pub(super) mod tests {
         });
     }
 
+    #[gpui::test]
+    fn workspace_subagents_aggregate_and_open_the_owning_session(cx: &mut TestAppContext) {
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1, 2, 3])], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        let [first, second] = workspace.update_in(cx, |ws, window, cx| {
+            [("running", 2, 3, 10), ("waiting", 4, 5, 20)].map(|(status, turns, tools, at)| {
+                let pane = ws.new_agent_pane(std::env::temp_dir(), None, None, false, window, cx);
+                let index = if status == "running" { 1 } else { 2 };
+                ws.spaces[0].tabs[index]
+                    .state
+                    .set_built(PaneTree::Leaf(pane), pane);
+                ws.panes[&pane]
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |session, cx| {
+                        session.suppress_backend_start();
+                        session.receive_for_test(
+                            vec![pi_rpc::Incoming::Ui(pi_rpc::UiRequest {
+                                id: "activity".into(),
+                                timeout: None,
+                                method: pi_rpc::UiMethod::SetWidget {
+                                    key: "gentle-agents".into(),
+                                    lines: Some(vec![serde_json::json!({
+                                "schema": gentle_core::activity::SCHEMA,
+                                "tasks": [{
+                                    "summary": {"id": "shared", "agent": "worker", "status": status,
+                                        "turns": turns, "toolCalls": tools, "lastActivityAt": at},
+                                    "thread": {"items": [{"kind": "note", "text": status}]}
+                                }]
+                            }).to_string()]),
+                                    placement: None,
+                                },
+                            })],
+                            window,
+                            cx,
+                        );
+                    });
+                pane
+            })
+        });
+        draw_workspace_row(cx, 1200.);
+        let click = |cx: &mut gpui_kit::VisualTestContext, selector| {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"));
+            cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
+        };
+        let selector = |kind, pane| -> &'static str {
+            Box::leak(format!("workspace-agent-{kind}-{pane}-shared").into_boxed_str())
+        };
+        click(cx, "title-workspace-subagents");
+        assert!(cx.debug_bounds("agents-totals-1-1-0-0-6-8").is_some());
+        for pane in [first, second] {
+            assert!(cx.debug_bounds(selector("session", pane)).is_some());
+        }
+        click(cx, "workspace-agent-activity-tab");
+        let first_thread = cx.debug_bounds(selector("activity", first)).unwrap();
+        let second_thread = cx.debug_bounds(selector("activity", second)).unwrap();
+        assert!(second_thread.top() < first_thread.top());
+        click(cx, "workspace-agent-agents-tab");
+        click(cx, selector("row", second));
+        click(cx, "workspace-agent-transcript");
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.overlay.is_none());
+            assert_eq!(ws.space().active, 2);
+            assert_eq!(ws.focused_pane(), Some(second));
+        });
+        assert!(cx.debug_bounds("agent-thread").is_some());
+        assert!(cx.debug_bounds("agents-totals-0-1-0-0-4-5").is_some());
+
+        // The action behind Cmd+Shift+A still toggles the original session
+        // view, not the workspace dashboard or either other session.
+        let toggle_local = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.dispatch_action(Box::new(crate::features::session::ToggleAgents), cx);
+            });
+        };
+        toggle_local(cx);
+        assert!(cx.debug_bounds("agent-thread").is_none());
+        toggle_local(cx);
+        assert!(cx.debug_bounds("agents-totals-0-1-0-0-4-5").is_some());
+        click(cx, "agents-tab");
+        assert!(cx.debug_bounds("agent-thread").is_none());
+        assert!(cx.debug_bounds(selector("session", second)).is_none());
+    }
+
     /// Choosing a placement from the title bar's primary menu must keep the
     /// shown workspace and its active tab untouched.
     #[gpui::test]

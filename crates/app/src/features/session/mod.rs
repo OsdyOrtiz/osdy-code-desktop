@@ -16,7 +16,7 @@ use crate::shared::ui;
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
-mod agents;
+pub(in crate::features) mod agents;
 mod attachments;
 mod builtins;
 mod events;

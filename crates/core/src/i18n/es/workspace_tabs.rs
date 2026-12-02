@@ -373,6 +373,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Tab {number}: {title}" => "Pestaña {number}: {title}",
         "Session {number}: {title}" => "Sesión {number}: {title}",
         "Loading subagents…" => "Cargando subagentes…",
+        "Open its session to load activity." => "Abrí la sesión para cargar la actividad.",
         "No subagents in this session yet." => "Todavía no hay subagentes en esta sesión.",
         "Subagents are unavailable for this session." => {
             "No se pueden mostrar los subagentes de esta sesión."

@@ -333,6 +333,21 @@ impl BrowserView {
         self.refresh_agent_ui(cx);
     }
 
+    /// Reveal the already running conversation without creating an agent.
+    pub(in crate::features) fn reveal_existing_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(agent) = &self.agent {
+            if agent.shown {
+                agent.focus(window, cx);
+            } else {
+                self.toggle_agent(window, cx);
+            }
+        }
+    }
+
     fn draft_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.manual_start.is_some() {
             return;

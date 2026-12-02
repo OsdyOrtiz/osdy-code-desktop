@@ -449,6 +449,8 @@ Never for short answers, small edits or when you want text only; an open surface
 
 Gentle Agents helpers: status, last step and the thread (Activity tab). With Gentle Shell 4.8+ the list comes from its Desktop channel (`list_subagents` and live `agents_update`), with each helper's model, tokens and cost, and **Stop** cancels it host-side (`cancel_subagent`); the thread, prompt and live progress still come from Shell's `gentle-agents` activity widget, joined by task id.
 
+The title bar’s **Workspace subagents** button combines Agents, Activity, and Jobs across the current workspace’s tabs and split panes, without starting any agents. Activity shows threads the app already has; **Open transcript** switches to the owning session, where it can load more. **⌘⇧A** and `/gentle:agents` still show only the current session.
+
 <details>
 <summary><kbd>More</kbd> <strong>Desktop channel, jobs and background subagents</strong></summary>
 
