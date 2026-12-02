@@ -23,8 +23,7 @@ use super::state::BackendStatus;
 use super::{CONTEXT, SessionView};
 use crate::shared::banner;
 use crate::shared::i18n;
-use crate::shared::kisses;
-use crate::shared::overlay::LiveSlots;
+use crate::shared::paw_morph;
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
 use gentle_core::tools;
@@ -829,14 +828,16 @@ impl SessionView {
             }
             tail.push(Tail::Pending(pending.base));
         } else if self.transcript.running {
-            // Between tool calls nothing streams; keep a pulse at the end.
-            let idle_tail = match self.transcript.items.last() {
+            // While a tool runs or between messages, keep the action indicator
+            // at the end. A streaming message draws its own live indicator.
+            let show_tail = match self.transcript.items.last() {
                 Some(Item::Assistant { streaming, .. }) => !streaming,
-                Some(Item::Tool { status, .. }) => *status != ToolStatus::Running,
-                Some(Item::Shell { running, .. }) => !running,
+                Some(Item::Shell { running, .. }) => {
+                    !running || self.transcript.running_tools() > 0
+                }
                 _ => true,
             };
-            if idle_tail {
+            if show_tail {
                 tail.push(Tail::Between(count));
             }
         }
@@ -1292,13 +1293,13 @@ impl SessionView {
                         _ => {}
                     }
                 }
-                if *streaming && !thinking_live {
+                if *streaming && !thinking_live && self.has_inline_activity(ix) {
                     let since = self.live.turn.map(|t| t.elapsed());
-                    column = column.child(working_indicator(
-                        &self.live_slots,
+                    column = column.child(self.working_indicator(
                         ("working", ix),
                         t("Working…"),
                         since,
+                        cx.entity_id(),
                     ));
                 }
                 if let Some(error) = error {
@@ -1424,6 +1425,10 @@ impl SessionView {
         !self.live.answer_done.is_empty()
     }
 
+    fn has_inline_activity(&self, ix: usize) -> bool {
+        self.live.pending.is_none() && ix + 1 == self.transcript.items.len()
+    }
+
     fn render_thinking(
         &self,
         ix: usize,
@@ -1436,9 +1441,21 @@ impl SessionView {
         // Live thoughts read along; finished ones fold away. A click flips either.
         let open = live != self.expanded.contains(&key);
         let elapsed = self.live.thinking.get(&(ix, block_ix)).map(Span::elapsed);
-        let star = div()
-            .text_color(if live { ui::info() } else { ui::faint() })
-            .child("✳");
+        let marker = if live && self.has_inline_activity(ix) {
+            let kind = self.action_kind();
+            let side = rems(15. / 16.);
+            let owner = cx.entity_id();
+            let turn = self.turn_since();
+            self.live_slots.slot_with_placeholder(
+                ("thinking-paw", key),
+                paw_morph::still(side, kind),
+                move || paw_morph::live(side, kind, owner, turn).into_any_element(),
+            )
+        } else {
+            div()
+                .text_color(if live { ui::info() } else { ui::faint() })
+                .child("✳")
+        };
         v_flex()
             .w_full()
             .gap_1p5()
@@ -1452,7 +1469,7 @@ impl SessionView {
                     .text_color(ui::muted())
                     .hover(|s| s.text_color(ui::fg()))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
-                    .child(star)
+                    .child(marker)
                     // Live, its time counts up once a second.
                     .when(live, |this| this.child(ui::each_second()))
                     .child(if live { t("Thinking…") } else { t("Thought") })
@@ -2330,15 +2347,23 @@ impl SessionView {
             }
             Row::Tail(Tail::Pending(base)) => {
                 let since = self.live.pending.as_ref().map(|p| p.since.elapsed());
-                let indicator =
-                    working_indicator(&self.live_slots, ("pending", base), t("Thinking…"), since);
+                let indicator = self.working_indicator(
+                    ("pending", base),
+                    t("Thinking…"),
+                    since,
+                    cx.entity_id(),
+                );
                 self.list
                     .appear(("pending", base), now, div().w_full().child(indicator))
             }
             Row::Tail(Tail::Between(count)) => {
                 let since = self.live.turn.map(|t| t.elapsed());
-                let indicator =
-                    working_indicator(&self.live_slots, ("between", count), t("Working…"), since);
+                let indicator = self.working_indicator(
+                    ("between", count),
+                    t("Working…"),
+                    since,
+                    cx.entity_id(),
+                );
                 self.list
                     .appear(("between", count), now, div().w_full().child(indicator))
             }
@@ -3748,39 +3773,51 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
         )
 }
 
-/// The paw-and-shimmer "agent is on it" row, its clock counting up once
-/// a second. The paw and the label move on the live overlay, under `key`.
-fn working_indicator(
-    slots: &LiveSlots,
-    key: impl Into<ElementId>,
-    label: &'static str,
-    elapsed: Option<Duration>,
-) -> Div {
-    h_flex()
-        .gap_2()
-        .items_center()
-        .child(slots.slot(key, move || {
+impl SessionView {
+    /// The paw and label move on the live overlay; the clock counts seconds.
+    fn working_indicator(
+        &self,
+        key: impl Into<ElementId>,
+        label: &'static str,
+        elapsed: Option<Duration>,
+        owner: EntityId,
+    ) -> Div {
+        let kind = self.action_kind();
+        let turn = self.turn_since();
+        let side = rems(15. / 16.);
+        let row = move |sprite| {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(ui::pulse(kisses::paw(rems(15. / 16.), ui::petal())))
+                .child(sprite)
                 .child(
                     ui::shimmer(label, ui::muted(), ui::fg())
                         .text_size(rems(13. / 16.))
                         .italic(),
                 )
                 .into_any_element()
-        }))
-        .when_some(elapsed, |this, d| {
-            this.child(
-                div()
-                    .font_family(ui::mono())
-                    .text_size(ui::code_rems(11.))
-                    .text_color(ui::faint())
-                    .child(clock(d)),
+        };
+        let placeholder = ui::still(|| row(paw_morph::still(side, kind)));
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                self.live_slots
+                    .slot_with_placeholder(key, placeholder, move || {
+                        row(paw_morph::live(side, kind, owner, turn))
+                    }),
             )
-            .child(ui::each_second())
-        })
+            .when_some(elapsed, |this, d| {
+                this.child(
+                    div()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(11.))
+                        .text_color(ui::faint())
+                        .child(clock(d)),
+                )
+                .child(ui::each_second())
+            })
+    }
 }
 
 #[cfg(test)]

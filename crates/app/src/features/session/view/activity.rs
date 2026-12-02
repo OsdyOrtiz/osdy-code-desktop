@@ -14,11 +14,34 @@ use super::{TINY, clock};
 use crate::features::codex_accounts;
 use crate::features::session::agents::{AgentsTab, JobRow, JobTail, job_row};
 use crate::features::session::{SessionEvent, SessionView};
-use crate::shared::{kisses, ui};
-use gentle_core::tools;
+use crate::shared::{paw_morph, ui};
 use gentle_core::transcript::{Item, ToolStatus, format_tokens};
+use gentle_core::{paw::ActionKind, tools};
 
 impl SessionView {
+    /// The newest tool that is still running, for both live activity indicators.
+    fn latest_running_tool(&self) -> Option<&Item> {
+        if !self.busy() || self.transcript.running_tools() == 0 {
+            return None;
+        }
+        self.transcript.items.iter().rev().find(|item| {
+            matches!(
+                item,
+                Item::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                }
+            )
+        })
+    }
+
+    pub(super) fn action_kind(&self) -> ActionKind {
+        ActionKind::for_tool(self.latest_running_tool().and_then(|item| match item {
+            Item::Tool { name, .. } => Some(name.as_str()),
+            _ => None,
+        }))
+    }
+
     /// Elapsed time, phase and current tool over the composer, with the
     /// session's live chips on the right.
     pub(super) fn render_activity(
@@ -31,25 +54,17 @@ impl SessionView {
         let since = self.turn_since();
         // A stop was asked for this very turn: say so until it ends.
         let stopping = since.is_some() && self.live.stopping == since;
-        // Only shown while busy; with no tool running there is nothing to find.
-        let scan = busy && self.transcript.running_tools() > 0;
-        let current_tool = self
-            .transcript
-            .items
-            .get(if scan { 0 } else { self.transcript.items.len() }..)
-            .unwrap_or_default()
-            .iter()
-            .rev()
-            .find_map(|item| match item {
-                Item::Tool {
-                    name,
-                    args,
-                    details,
-                    status: ToolStatus::Running,
-                    ..
-                } => {
-                    let s =
-                        tools::summarize_in(crate::shared::i18n::language(), name, args, details);
+        let latest_tool = self.latest_running_tool();
+        let (kind, current_tool) = match latest_tool {
+            Some(Item::Tool {
+                name,
+                args,
+                details,
+                ..
+            }) => {
+                let s = tools::summarize_in(crate::shared::i18n::language(), name, args, details);
+                (
+                    ActionKind::for_tool(Some(name)),
                     Some(if s.subject.is_empty() {
                         s.title
                     } else {
@@ -58,10 +73,11 @@ impl SessionView {
                             s.title,
                             gentle_core::text::first_line(&s.subject, 60)
                         )
-                    })
-                }
-                _ => None,
-            });
+                    }),
+                )
+            }
+            _ => (ActionKind::Thinking, None),
+        };
         let provider = self
             .models
             .current
@@ -134,7 +150,7 @@ impl SessionView {
                     h_flex()
                         .gap_1()
                         .text_color(color)
-                        .child(kisses::paw(rems(11. / 16.), color))
+                        .child(paw_morph::still(rems(11. / 16.), kind))
                         .child(label)
                 })
                 .when_some(current_tool, |this, tool| {

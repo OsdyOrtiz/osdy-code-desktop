@@ -11,6 +11,7 @@ pub mod i18n;
 pub mod kisses;
 pub mod overlay;
 pub mod pane;
+pub(crate) mod paw_morph;
 pub mod surge;
 pub mod themes;
 pub mod ui;
