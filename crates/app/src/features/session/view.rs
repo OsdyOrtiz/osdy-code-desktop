@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -3320,8 +3322,15 @@ fn user_bubble(
                         .items_center()
                         .gap_2()
                         .children(images.into_iter().enumerate().map(|(n, image)| {
-                            image_tile(image, rems(160. / 16.), rems(120. / 16.))
-                                .debug_selector(move || format!("user-image-{ix}-{n}"))
+                            let id = format!("user-image-{ix}-{n}");
+                            image_tile(image.clone(), rems(160. / 16.), rems(120. / 16.))
+                                .id(id.clone())
+                                .debug_selector(move || id.clone())
+                                .when_some(image, |tile, image| {
+                                    tile.cursor_pointer().on_click(move |_, window, cx| {
+                                        open_sent_image_preview(image.clone(), window, cx);
+                                    })
+                                })
                                 .child(number_badge(n + 1))
                         }))
                         .children(files.iter().enumerate().map(|(n, path)| {
@@ -3526,6 +3535,39 @@ fn image_tile(image: Option<Arc<Image>>, width: Rems, height: Rems) -> Div {
                 .child(Icon::new(IconName::Image).text_color(ui::faint()))
                 .into_any_element(),
         })
+}
+
+fn open_sent_image_preview(image: Arc<Image>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, window, _| {
+        let viewport = window.viewport_size();
+        dialog
+            .width(viewport.width * 0.85)
+            .centered()
+            .close_button(false)
+            .child(
+                h_flex().w_full().justify_end().child(
+                    Button::new("sent-image-preview-close")
+                        .debug_selector(|| "sent-image-preview-close".into())
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::X))
+                        .accessibility_label(t("Close"))
+                        .tooltip(t("Close"))
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "sent-image-preview".into())
+                    .w_full()
+                    .h(viewport.height * 0.7)
+                    .child(
+                        img(image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
+    });
 }
 
 /// `#N` in an image's lower-left corner: the image's place in what was sent.
@@ -3768,6 +3810,69 @@ mod tests {
             None,
             "a long tail is not a kind"
         );
+    }
+
+    #[gpui::test]
+    fn opens_and_dismisses_a_sent_image_preview(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Modifiers, point, px};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let session = cx.new(|cx| {
+                let mut view =
+                    super::SessionView::new(std::env::temp_dir(), None, window, cx, false);
+                view.backend.started = true;
+                view.transcript.items.push(Item::User {
+                    text: String::new(),
+                    images: vec![gentle_core::transcript::UserImage::new(
+                        "image/png",
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".into(),
+                    )],
+                });
+                view.sync_view(cx);
+                view
+            });
+            gpui_kit::base::Root::new(session, window, cx)
+        });
+        cx.run_until_parked();
+
+        for close in ["X", "Escape", "backdrop"] {
+            let thumbnail = cx.debug_bounds("user-image-0-0").unwrap().center();
+            cx.simulate_click(thumbnail, Modifiers::none());
+            cx.run_until_parked();
+            let image = cx.debug_bounds("sent-image-preview").expect("the preview");
+            cx.simulate_click(image.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("sent-image-preview").is_some(),
+                "a click inside keeps it open"
+            );
+
+            match close {
+                "X" => {
+                    let button = cx
+                        .debug_bounds("sent-image-preview-close")
+                        .expect("visible X")
+                        .center();
+                    cx.simulate_click(button, Modifiers::none());
+                }
+                "Escape" => cx.simulate_keystrokes("escape"),
+                // Click the backdrop beside the dialog, below the title bar.
+                _ => cx.simulate_click(point(px(2.), image.center().y), Modifiers::none()),
+            }
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("sent-image-preview").is_none(),
+                "{close} closes the preview"
+            );
+            assert!(
+                cx.debug_bounds("user-image-0-0").is_some(),
+                "the chat stays open"
+            );
+        }
     }
 
     struct CardWrapFixture(gpui_kit::Entity<super::SessionView>);
