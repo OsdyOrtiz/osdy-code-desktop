@@ -36,9 +36,10 @@ use super::{FileStrip, NARROW, TINY, file_tile, image_tile, number_badge};
 use crate::features::session::SessionView;
 use crate::features::session::attachments::{self, PastedText};
 use crate::features::session::submit::{IMAGE_TOKEN_ID, QUOTE_TOKEN_ID, SKILL_TOKEN_ID};
-use crate::shared::kisses::{noise, paint_particle, paw, pixel_text};
-use crate::shared::ui;
+use crate::shared::kisses::{noise, paint_particle, pixel_text};
+use crate::shared::{paw_morph, ui};
 use gentle_core::input_style::InputStyle;
+use gentle_core::paw::ActionKind;
 use gentle_core::transcript::format_tokens;
 use gentle_core::typing_effects::{TypingEffect, TypingEffects};
 
@@ -971,7 +972,7 @@ impl SessionView {
                             segment(div())
                                 .rounded_bl_xl()
                                 .bg(ui::accent().opacity(0.16))
-                                .child(paw(ui::code_rems(12.), ui::accent())),
+                                .child(paw_morph::still(ui::code_rems(12.), ActionKind::Other)),
                         )
                         .child(segment(div()).min_w_0().flex_shrink(1.).child(controls))
                         .child(segment(div()).px_1().child(attach))

@@ -820,26 +820,32 @@ impl SessionView {
     fn tail_rows(&self) -> Vec<Tail> {
         let count = self.transcript.items.len();
         let mut tail = Vec::new();
-        if let Some(pending) = &self.live.pending {
+        if let Some(pending) = &self.live.pending
+            && count == pending.base
+            && !pending.text.starts_with('/')
+        {
             // It takes the same slot (and animation id) as the real message
             // so nothing jumps.
-            if count == pending.base && !pending.text.starts_with('/') {
-                tail.push(Tail::PendingBubble(pending.base));
-            }
+            tail.push(Tail::PendingBubble(pending.base));
+        }
+        if self.transcript.running_tools() > 0 {
+            // Tool events can outlive a message's streaming state or arrive
+            // before a turn marker. Give them the one live transcript sprite.
+            tail.push(Tail::Between(count));
+        } else if let Some(pending) = &self.live.pending {
             tail.push(Tail::Pending(pending.base));
-        } else if self.transcript.running {
-            // While a tool runs or between messages, keep the action indicator
-            // at the end. A streaming message draws its own live indicator.
-            let show_tail = match self.transcript.items.last() {
-                Some(Item::Assistant { streaming, .. }) => !streaming,
-                Some(Item::Shell { running, .. }) => {
-                    !running || self.transcript.running_tools() > 0
-                }
-                _ => true,
-            };
-            if show_tail {
-                tail.push(Tail::Between(count));
-            }
+        } else if self.transcript.running
+            && !matches!(
+                self.transcript.items.last(),
+                Some(
+                    Item::Assistant {
+                        streaming: true,
+                        ..
+                    } | Item::Shell { running: true, .. }
+                )
+            )
+        {
+            tail.push(Tail::Between(count));
         }
         tail
     }
@@ -1297,7 +1303,7 @@ impl SessionView {
                     let since = self.live.turn.map(|t| t.elapsed());
                     column = column.child(self.working_indicator(
                         ("working", ix),
-                        t("Working…"),
+                        Some(t("Working…")),
                         since,
                         cx.entity_id(),
                     ));
@@ -1426,7 +1432,9 @@ impl SessionView {
     }
 
     fn has_inline_activity(&self, ix: usize) -> bool {
-        self.live.pending.is_none() && ix + 1 == self.transcript.items.len()
+        self.live.pending.is_none()
+            && self.transcript.running_tools() == 0
+            && ix + 1 == self.transcript.items.len()
     }
 
     fn render_thinking(
@@ -2349,7 +2357,7 @@ impl SessionView {
                 let since = self.live.pending.as_ref().map(|p| p.since.elapsed());
                 let indicator = self.working_indicator(
                     ("pending", base),
-                    t("Thinking…"),
+                    Some(t("Thinking…")),
                     since,
                     cx.entity_id(),
                 );
@@ -2357,11 +2365,12 @@ impl SessionView {
                     .appear(("pending", base), now, div().w_full().child(indicator))
             }
             Row::Tail(Tail::Between(count)) => {
-                let since = self.live.turn.map(|t| t.elapsed());
+                // A live tool's card already shows its status and time.
+                let status = self.transcript.running_tools() == 0;
                 let indicator = self.working_indicator(
                     ("between", count),
-                    t("Working…"),
-                    since,
+                    status.then(|| t("Working…")),
+                    self.live.turn.filter(|_| status).map(|t| t.elapsed()),
                     cx.entity_id(),
                 );
                 self.list
@@ -3778,7 +3787,7 @@ impl SessionView {
     fn working_indicator(
         &self,
         key: impl Into<ElementId>,
-        label: &'static str,
+        label: Option<&'static str>,
         elapsed: Option<Duration>,
         owner: EntityId,
     ) -> Div {
@@ -3790,11 +3799,13 @@ impl SessionView {
                 .gap_2()
                 .items_center()
                 .child(sprite)
-                .child(
-                    ui::shimmer(label, ui::muted(), ui::fg())
-                        .text_size(rems(13. / 16.))
-                        .italic(),
-                )
+                .when_some(label, |row, label| {
+                    row.child(
+                        ui::shimmer(label, ui::muted(), ui::fg())
+                            .text_size(rems(13. / 16.))
+                            .italic(),
+                    )
+                })
                 .into_any_element()
         };
         let placeholder = ui::still(|| row(paw_morph::still(side, kind)));

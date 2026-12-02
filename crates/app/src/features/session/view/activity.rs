@@ -21,7 +21,7 @@ use gentle_core::{paw::ActionKind, tools};
 impl SessionView {
     /// The newest tool that is still running, for both live activity indicators.
     fn latest_running_tool(&self) -> Option<&Item> {
-        if !self.busy() || self.transcript.running_tools() == 0 {
+        if self.transcript.running_tools() == 0 {
             return None;
         }
         self.transcript.items.iter().rev().find(|item| {
@@ -49,12 +49,12 @@ impl SessionView {
         rem_size: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let busy = self.busy();
         let waiting = self.live.pending.as_ref().filter(|p| !p.started);
         let since = self.turn_since();
         // A stop was asked for this very turn: say so until it ends.
         let stopping = since.is_some() && self.live.stopping == since;
         let latest_tool = self.latest_running_tool();
+        let busy = self.busy() || latest_tool.is_some();
         let (kind, current_tool) = match latest_tool {
             Some(Item::Tool {
                 name,

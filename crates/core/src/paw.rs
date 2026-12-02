@@ -185,7 +185,14 @@ mod tests {
             (Edit, &["edit", "write"]),
             (
                 Command,
-                &["bash", "bash_background", "command", "exec_command"],
+                &[
+                    "bash",
+                    "bash_background",
+                    "monitor",
+                    "codemode",
+                    "command",
+                    "exec_command",
+                ],
             ),
             (Search, &["grep", "find", "glob", "ls", "search"]),
             (Web, &["web_fetch", "web_search", "fetch", "browser"]),
@@ -193,7 +200,10 @@ mod tests {
                 Subagent,
                 &["subagent", "subagent_run", "subagent_spawn", "spawn_agent"],
             ),
-            (Other, &["todo", "tool_from_extension"]),
+            (
+                Other,
+                &["todo", "screen", "gentle_ui", "tool_from_extension"],
+            ),
         ] {
             for &name in names {
                 assert_eq!(ActionKind::for_tool(Some(name)), kind, "{name}");

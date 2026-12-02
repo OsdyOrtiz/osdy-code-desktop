@@ -5233,10 +5233,8 @@ fn only_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
 
 /// A tab as the workspace pane draws it: the agent's view, cached, with its
 /// live layer over it.
-#[cfg(unix)]
 struct Pane(Entity<SessionView>);
 
-#[cfg(unix)]
 impl gpui_kit::Render for Pane {
     fn render(
         &mut self,
@@ -5419,6 +5417,60 @@ fn loaded_tool_and_shell_cards_show_their_title_subject_and_line_count(cx: &mut 
 
     click(cx, "step-row:Run the tests:cargo test");
     assert!(drawn(cx, "fold:12 earlier lines"));
+}
+
+#[gpui::test]
+fn live_action_sprite_tracks_running_tools(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        Pane(cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view
+        }))
+    });
+    let view = pane.read_with(cx, |pane, _| pane.0.clone());
+    let send = |cx: &mut VisualTestContext, event: Value| {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch(vec![pi_rpc::Incoming::Event(event)], window, cx);
+        });
+    };
+    let start = |name: &str| {
+        json!({
+            "type": "tool_execution_start", "toolCallId": name, "toolName": name, "args": {},
+        })
+    };
+    let end = |name: &str| {
+        json!({
+            "type": "tool_execution_end", "toolCallId": name, "toolName": name, "result": {},
+        })
+    };
+
+    // Execution events are independent of the turn/streaming markers.
+    send(cx, start("read"));
+    assert!(drawn(cx, "live-action-sprite:Read"));
+
+    send(cx, json!({"type": "agent_start"}));
+    send(cx, start("bash"));
+    // Even if Pi starts streaming the next message, the latest tool wins.
+    send(
+        cx,
+        json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+    );
+    assert!(drawn(cx, "live-action-sprite:Command"));
+    assert!(!drawn(cx, "live-action-sprite:Read"));
+    assert!(!drawn(cx, "live-action-sprite:Thinking"));
+
+    send(cx, end("bash"));
+    assert!(drawn(cx, "live-action-sprite:Read"));
+    assert!(!drawn(cx, "live-action-sprite:Command"));
+
+    send(cx, end("read"));
+    assert!(drawn(cx, "live-action-sprite:Thinking"));
+    assert!(!drawn(cx, "live-action-sprite:Read"));
 }
 
 /// A running tool's card follows its output: the line count it shows is the
