@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -179,6 +179,58 @@ impl SettingsView {
             });
         })
         .detach();
+    }
+
+    fn confirm_delete_theme(
+        &self,
+        theme: themes::Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (view, theme) = (view.clone(), theme.clone());
+            dialog
+                .title(t("Delete theme?"))
+                .child(
+                    t("This permanently deletes “{name}”. Separate scene and image files are kept.")
+                        .replace("{name}", &theme.name),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(ui::click_through(
+                            Button::new("theme-delete-cancel")
+                                .secondary()
+                                .small()
+                                .label(t("Cancel")),
+                            true,
+                            |_, window, cx| window.close_dialog(cx),
+                        ))
+                        .child(ui::click_through(
+                            Button::new("theme-delete-confirm")
+                                .danger()
+                                .small()
+                                .icon(Icon::new(IconName::Trash))
+                                .label(t("Delete theme")),
+                            true,
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = view.update(cx, |this, cx| {
+                                    let result = themes::delete_app_theme(&theme, cx)
+                                        .map(|()| t("Deleted “{name}”.").replace("{name}", &theme.name))
+                                        .map_err(|error| {
+                                            t("Couldn't delete the theme: {error}")
+                                                .replace("{error}", &error.to_string())
+                                        });
+                                    this.theme_note(result, cx);
+                                });
+                            },
+                        )),
+                )
+        });
     }
 
     /// Tern-style theme grid: a card per theme drawn in its own colors;
@@ -689,6 +741,22 @@ fn theme_card(
                                 this.share_theme(index, cx);
                             })),
                     )
+                })
+                .when(themes::can_delete_app_theme(theme), |d| {
+                    let theme = theme.clone();
+                    d.child(ui::click_through(
+                        Button::new(("theme-delete", index))
+                            .danger()
+                            .outline()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Trash))
+                            .tooltip(t("Delete theme")),
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.confirm_delete_theme(theme.clone(), window, cx);
+                        }),
+                    ))
                 }),
         )
 }

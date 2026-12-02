@@ -593,6 +593,50 @@ pub fn app_themes_dir() -> Option<PathBuf> {
     super::data_dir::app().map(|dir| dir.join("themes"))
 }
 
+/// The catalog reads only files immediately inside this folder. Reject
+/// links rather than deleting their targets, even when those targets happen
+/// to be inside the folder. Bundled examples have no backing file.
+fn app_theme_file(theme: &Theme, dir: &Path) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind::PermissionDenied;
+
+    let file = theme
+        .file
+        .as_deref()
+        .filter(|_| theme.source == Source::App)
+        .ok_or(PermissionDenied)?;
+    if !std::fs::symlink_metadata(dir)?.is_dir() || !std::fs::symlink_metadata(file)?.is_file() {
+        return Err(PermissionDenied.into());
+    }
+    let root = dunce::canonicalize(dir)?;
+    let target = dunce::canonicalize(file)?;
+    if target.parent() != Some(root.as_path()) {
+        return Err(PermissionDenied.into());
+    }
+    Ok(target)
+}
+
+pub fn can_delete_app_theme(theme: &Theme) -> bool {
+    theme.source == Source::App
+        && theme.file.is_some()
+        && app_themes_dir().is_some_and(|dir| app_theme_file(theme, &dir).is_ok())
+}
+
+/// The file on disk is still the theme that was confirmed: an editor or an
+/// agent may have replaced it since the catalog's last poll.
+fn still_on_disk(theme: &Theme, dir: &Path) -> bool {
+    read_theme_dir(dir, Source::App).iter().any(|t| t == theme)
+}
+
+fn remove_app_theme_file(theme: &Theme, dir: &Path) -> std::io::Result<()> {
+    let target = app_theme_file(theme, dir)?;
+    if !still_on_disk(theme, dir) {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    // Shared files carry inline assets. Loose themes only reference their
+    // scenes and pictures, with no record of ownership, so leave those alone.
+    std::fs::remove_file(target)
+}
+
 /// The user's themes: Pi's folder, then the app's.
 fn read_user_themes(agent: &Path) -> Vec<Theme> {
     let mut themes = read_theme_dir(&agent.join("themes"), Source::Pi);
@@ -1234,6 +1278,40 @@ fn replace_user_themes(user: Vec<Theme>, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Remove the specific theme confirmed by the user, not whatever happens to
+/// have its catalog index after a hot reload.
+pub fn delete_app_theme(theme: &Theme, cx: &mut App) -> std::io::Result<()> {
+    let themes = cx.global::<Themes>();
+    if !themes.catalog.contains(theme) {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let was_active = themes.active_theme() == theme;
+    let dir = app_themes_dir().ok_or(std::io::ErrorKind::NotFound)?;
+    if !still_on_disk(theme, &dir) {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    // Deleting the active theme saves the default first, so a settings file
+    // that can't be written stops the delete instead of being reported later.
+    if was_active {
+        let rest: Vec<Theme> = themes
+            .catalog
+            .iter()
+            .filter(|t| *t != theme)
+            .cloned()
+            .collect();
+        let default = rest[pick_default(&rest, None)].name.clone();
+        let store = store_path().ok_or(std::io::ErrorKind::NotFound)?;
+        write_persisted(&store, &default)?;
+    }
+    remove_app_theme_file(theme, &dir)?;
+    replace_user_themes(read_user_themes(&pi_rpc::resolve_homes().agent), cx);
+    if was_active {
+        let default = pick_default(&cx.global::<Themes>().catalog, None);
+        select(default, cx);
+    }
+    Ok(())
+}
+
 /// Add a shared theme (a `.gentletheme` file's text) to the app's themes
 /// folder and switch to it. Its name, or why it couldn't be added.
 pub fn install_shared(text: &str, cx: &mut App) -> Result<String, String> {
@@ -1441,6 +1519,137 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // Owned by this test even when an assertion fails (including the RED run).
+    struct DeletionFixture(PathBuf);
+
+    impl DeletionFixture {
+        fn new(case: &str) -> Self {
+            let fixture = Self(scratch(case));
+            std::fs::create_dir(fixture.dir()).unwrap();
+            fixture
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.0.join("themes")
+        }
+
+        fn theme(&self, relative: &str, source: Source) -> Theme {
+            let path = self.0.join(relative);
+            let text =
+                r#"{"name":"Custom","background":{"scene":"custom.js","image":"custom.png"}}"#;
+            std::fs::write(&path, text).unwrap();
+            parse_pi_theme(text, source, Some(&path)).unwrap()
+        }
+    }
+
+    impl Drop for DeletionFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn delete_app_theme_keeps_a_file_replaced_since_the_confirmation() {
+        let fixture = DeletionFixture::new("delete-replaced");
+        let theme = fixture.theme("themes/custom.json", Source::App);
+        let file = theme.file.clone().unwrap();
+        std::fs::write(&file, br#"{"unrelated":true}"#).unwrap();
+        assert_eq!(
+            remove_app_theme_file(&theme, &fixture.dir())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), br#"{"unrelated":true}"#);
+    }
+
+    #[test]
+    fn delete_app_theme_removes_only_its_definition() {
+        let fixture = DeletionFixture::new("delete-definition");
+        for filename in ["custom.js", "custom.png"] {
+            std::fs::write(fixture.dir().join(filename), b"might be shared").unwrap();
+        }
+        let other = fixture.theme("themes/other.json", Source::App);
+        for relative in ["themes/custom.json", "themes/custom.gentletheme"] {
+            let theme = fixture.theme(relative, Source::App);
+            remove_app_theme_file(&theme, &fixture.dir()).unwrap();
+            assert!(!theme.file.unwrap().exists());
+        }
+        assert!(other.file.unwrap().exists());
+        for filename in ["custom.js", "custom.png"] {
+            assert_eq!(
+                std::fs::read(fixture.dir().join(filename)).unwrap(),
+                b"might be shared"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_app_theme_rejects_other_sources_and_files_outside_the_catalog_folder() {
+        let fixture = DeletionFixture::new("delete-sources");
+        let sibling = fixture.0.join("themes-other");
+        std::fs::create_dir(sibling).unwrap();
+        std::fs::create_dir(fixture.dir().join("examples")).unwrap();
+        let outside = fixture.theme("themes-other/custom.json", Source::App);
+        for theme in example_themes().into_iter().chain([
+            fixture.theme("themes/gentle.json", Source::Gentle),
+            fixture.theme("themes/pi.json", Source::Pi),
+            fixture.theme("themes/builtin.json", Source::Builtin),
+            fixture.theme("themes/examples/custom.json", Source::App),
+            outside.clone(),
+            Theme {
+                file: Some(fixture.dir().join("../themes-other/custom.json")),
+                ..outside
+            },
+        ]) {
+            assert_eq!(
+                remove_app_theme_file(&theme, &fixture.dir())
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            if let Some(path) = theme.file {
+                assert!(path.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_app_theme_rejects_symlink_files_and_folders() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = DeletionFixture::new("delete-links");
+        let outside = fixture.theme("outside.json", Source::App);
+        let inside = fixture.theme("themes/inside.json", Source::App);
+        let redirected_dir = fixture.0.join("redirected");
+        symlink(&fixture.0, &redirected_dir).unwrap();
+        for (alias, target, dir) in [
+            (
+                fixture.dir().join("external.json"),
+                outside.clone(),
+                fixture.dir(),
+            ),
+            (fixture.dir().join("alias.json"), inside, fixture.dir()),
+            (redirected_dir.join("outside.json"), outside, redirected_dir),
+        ] {
+            let target_path = target.file.as_ref().unwrap();
+            if dir == fixture.dir() {
+                symlink(target_path, &alias).unwrap();
+            }
+            let linked = Theme {
+                file: Some(alias.clone()),
+                ..target.clone()
+            };
+            assert_eq!(
+                remove_app_theme_file(&linked, &dir).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert!(target_path.exists());
+            assert!(alias.exists());
+        }
     }
 
     #[test]
