@@ -1,10 +1,12 @@
 //! `Render` for the workspace window.
 
 use super::*;
+use crate::shared::i18n::t;
 use gentle_core::workspaces::{
     SIDEBAR_MIN_WIDTH,
     layout::{CHAT_MIN_WIDTH, DockOverlay, WidthAllocation},
 };
+use gpui_kit::component::Selectable as _;
 use sidebar_motion::ROW_GAP;
 
 /// The title bar's height; overlay screens open below it.
@@ -497,9 +499,11 @@ impl Render for Workspace {
                                         cx,
                                     ))
                                     .children(self.render_tray(cx))
+                                    .child(self.render_memory_button(cx))
                                     .child({
                                         let weak = cx.entity().downgrade();
                                         div()
+                                            .debug_selector(|| "title-notices".into())
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
                                             })
@@ -680,6 +684,61 @@ impl Render for Workspace {
 }
 
 impl Workspace {
+    /// Memory follows the same agent selection as the other workspace screens,
+    /// even when a non-agent pane has focus.
+    fn render_memory_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = cx.entity().downgrade();
+        div()
+            .id("title-memory-tooltip")
+            .debug_selector(|| "title-memory".into())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(move |window, cx| {
+                // Read the live status instead of redrawing the chrome on every
+                // extension status update.
+                let session = workspace
+                    .upgrade()
+                    .and_then(|ws| ws.read(cx).active_session());
+                let tip = session
+                    .as_ref()
+                    .and_then(|session| session.read(cx).engram_status())
+                    .map_or_else(
+                        || t("Open Memory").to_string(),
+                        |(status, target)| {
+                            let opens = match (target.observation, target.project) {
+                                (Some(id), _) => {
+                                    t("Open memory #{id}").replace("{id}", &id.to_string())
+                                }
+                                (None, Some(project)) => {
+                                    t("Open {project}'s memories").replace("{project}", &project)
+                                }
+                                (None, None) => t("Open Memory").to_string(),
+                            };
+                            format!("{status}\n{opens}")
+                        },
+                    );
+                Tooltip::new(tip).build(window, cx)
+            })
+            .child(
+                view::title_button("title-memory", IconName::Brain)
+                    .selected(matches!(self.overlay, Some((Overlay::Memory(_), _))))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if matches!(this.overlay, Some((Overlay::Memory(_), _))) {
+                            this.close_overlay(window, cx);
+                        } else {
+                            let (cwd, target) = this.active_session().map_or_else(
+                                || (this.active_cwd(cx), Default::default()),
+                                |session| {
+                                    let session = session.read(cx);
+                                    let target = session.engram_status().map(|(_, target)| target);
+                                    (session.cwd().clone(), target.unwrap_or_default())
+                                },
+                            );
+                            this.open_memory(cwd, target, window, cx);
+                        }
+                    })),
+            )
+    }
+
     /// The title bar's device panel button, while "Use devices" is on.
     fn render_devices_button(&self, open: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !crate::features::devices::hub(cx).read(cx).prefs().enabled {

@@ -3,8 +3,8 @@
 //! the agent owns writes through `mem_save` / `mem_update`.
 //!
 //! `client` talks HTTP to Engram, `view` renders; the protocol model and
-//! decoding live in `gentle_core::engram`. Opened from a session's Engram
-//! status it starts on that project and memory ([`MemoryTarget`]).
+//! decoding live in `gentle_core::engram`. The title-bar button can open
+//! directly to the active session's Engram project and memory ([`MemoryTarget`]).
 
 mod client;
 mod view;
@@ -47,6 +47,13 @@ pub struct MemoryView {
 
 impl EventEmitter<MemoryEvent> for MemoryView {}
 
+/// Let workspace UI tests open the real overlay without contacting Engram.
+#[cfg(test)]
+pub(crate) struct SkipMemoryLoad;
+
+#[cfg(test)]
+impl Global for SkipMemoryLoad {}
+
 impl MemoryView {
     /// `target`: start on that project's memories, with that memory selected.
     pub fn new(
@@ -82,8 +89,17 @@ impl MemoryView {
             _load: Task::ready(()),
             _subscription: subscription,
         };
+        #[cfg(test)]
+        if cx.has_global::<SkipMemoryLoad>() {
+            return this;
+        }
         this.reload(cx);
         this
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opening_scope_for_test(&self) -> (&std::path::Path, Option<&str>, Option<i64>) {
+        (&self.cwd, self.project.as_deref(), self.focus)
     }
 
     /// The scope and search from the start: the newest page, or the matches.

@@ -304,6 +304,7 @@ impl Render for MemoryView {
         backdrop.occlude().child(ui::pop_in(
             "memory-screen",
             panel
+                .debug_selector(|| "memory-screen".into())
                 .max_w(rems(1100. / 16.))
                 .child(
                     ui::screen_header()

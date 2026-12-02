@@ -70,9 +70,6 @@ pub enum SessionEvent {
     /// A Gentle Shell command whose UI is terminal-only was run (typed or
     /// from the palette): open the app's own screen for it instead.
     OpenScreen(gentle_core::commands::Screen),
-    /// The session's Engram status was clicked: the Memory screen on the
-    /// project and memory it names.
-    OpenMemory(gentle_core::engram::MemoryTarget),
     /// The thinking level was set (and the backend took it): the window
     /// plays that level's surge.
     Effort(String),
@@ -526,6 +523,12 @@ impl SessionView {
 
     pub fn cwd(&self) -> &PathBuf {
         &self.cwd
+    }
+
+    /// The project and observation named by the session's Engram status.
+    pub(crate) fn engram_status(&self) -> Option<(&str, gentle_core::engram::MemoryTarget)> {
+        let status = self.extension.statuses.get("engram")?;
+        Some((status, gentle_core::engram::status_target(status)?))
     }
 
     #[cfg(test)]

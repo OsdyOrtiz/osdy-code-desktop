@@ -557,6 +557,12 @@ The page stays live while you resize, and the card lifts while you drag it. The 
 
 ---
 
+### Engram — Browse and search agent memory
+
+Click the brain icon just before the notification bell in the title bar to open **Memory** from any pane. When the active agent’s Engram status names a project or a specific memory, the screen opens directly to it. Without a status target, it opens for the current folder’s project.
+
+---
+
 ### Web apps — Dev servers in the in-app browser
 
 Use the **Browser** globe button beside Music and Devices in the title bar to open a **New browser tab** or **New browser card**. The same menu lists browser tabs in the current workspace and open browser cards, including hidden cards. Select a page to bring it into view.

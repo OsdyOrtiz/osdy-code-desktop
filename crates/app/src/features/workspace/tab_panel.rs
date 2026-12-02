@@ -2599,6 +2599,105 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn title_bar_memory_opens_the_same_target_from_agent_and_terminal_panes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::memory::SkipMemoryLoad;
+        use gpui_kit::Modifiers;
+        use pi_rpc::{Incoming, UiMethod, UiRequest};
+
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        cx.update(|cx| {
+            cx.set_global(SkipMemoryLoad);
+        });
+        let cx = &mut workspace_visual(cx, &workspace);
+        let open_memory = |cx: &mut gpui_kit::VisualTestContext| {
+            draw_workspace_row(cx, 1200.);
+            let memory = cx
+                .debug_bounds("title-memory")
+                .expect("title-bar brain button");
+            let bell = cx.debug_bounds("title-notices").expect("title-bar bell");
+            assert!(memory.right() <= bell.left());
+            assert_eq!(memory.center().y, bell.center().y);
+            assert!(cx.debug_bounds("engram-memory").is_none());
+            cx.simulate_click(memory.center(), Modifiers::none());
+            assert!(cx.debug_bounds("memory-screen").is_some());
+        };
+        let assert_scope = |cx: &mut gpui_kit::VisualTestContext, project, observation| {
+            workspace.read_with(cx, |ws, cx| {
+                let Some((Overlay::Memory(view), _)) = &ws.overlay else {
+                    panic!("Memory overlay was not opened");
+                };
+                assert_eq!(
+                    view.read(cx).opening_scope_for_test(),
+                    (ws.root(), project, observation)
+                );
+            });
+        };
+        let close_memory = |cx: &mut gpui_kit::VisualTestContext| {
+            let brain = cx.debug_bounds("title-memory").unwrap();
+            cx.simulate_click(brain.center(), Modifiers::none());
+            assert!(cx.debug_bounds("memory-screen").is_none());
+        };
+
+        // The workspace remains usable before any agent starts.
+        open_memory(cx);
+        assert_scope(cx, None, None);
+        close_memory(cx);
+
+        let (agent, terminal, session) = workspace.update_in(cx, |ws, window, cx| {
+            let cwd = ws.root().to_path_buf();
+            let agent = ws.new_agent_pane(cwd.clone(), None, None, false, window, cx);
+            let session = ws.panes[&agent].session.as_ref().unwrap().clone();
+            session.update(cx, |session, _| session.suppress_backend_start());
+            let terminal = ws
+                .new_factory_pane(PaneKind::Terminal, cwd.join("terminal"), window, cx)
+                .unwrap();
+            ws.push_pane_tab(agent, window, cx);
+            ws.tab_mut().unwrap().state.set_built(
+                PaneTree::Split {
+                    axis: super::super::SplitAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(agent)),
+                    second: Box::new(PaneTree::Leaf(terminal)),
+                },
+                agent,
+            );
+            (agent, terminal, session)
+        });
+        let set_status = |text: &str, cx: &mut gpui_kit::VisualTestContext| {
+            session.update_in(cx, |session, window, cx| {
+                session.receive_for_test(
+                    vec![Incoming::Ui(UiRequest {
+                        id: "engram-status".into(),
+                        timeout: None,
+                        method: UiMethod::SetStatus {
+                            key: "engram".into(),
+                            text: Some(text.into()),
+                        },
+                    })],
+                    window,
+                    cx,
+                );
+            });
+        };
+        set_status("🧠 test-project · ✓ saved #42", cx);
+        for pane in [agent, terminal] {
+            workspace.update_in(cx, |ws, window, cx| ws.focus_pane(pane, window, cx));
+            open_memory(cx);
+            assert_scope(cx, Some("test-project"), Some(42));
+            close_memory(cx);
+        }
+        assert!(cx.debug_bounds("status-overflow").is_none());
+        set_status("🧠 memory disabled", cx);
+        draw_workspace_row(cx, 1200.);
+        assert!(cx.debug_bounds("status-overflow").is_some());
+        open_memory(cx);
+        assert_scope(cx, None, None);
+        close_memory(cx);
+    }
+
+    #[gpui::test]
     fn workspace_subagents_include_inactive_tabs_and_splits_but_not_other_workspaces(
         cx: &mut TestAppContext,
     ) {
