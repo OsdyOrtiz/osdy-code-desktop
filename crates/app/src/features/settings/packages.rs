@@ -55,6 +55,43 @@ impl PackageUiState {
     }
 }
 
+fn package_folder_button(input: WeakEntity<InputState>, disabled: bool) -> Div {
+    div()
+        .debug_selector(|| "browse-package-folder".into())
+        .child(
+            Button::new("browse-package-folder")
+                .xsmall()
+                .ghost()
+                .icon(Icon::new(IconName::Plus))
+                .tooltip(t("Select a package folder"))
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    let paths = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some(t("Select a package folder").into()),
+                    });
+                    let input = input.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let Ok(Ok(Some(paths))) = paths.await else {
+                                return;
+                            };
+                            let Some(path) = paths.first().and_then(|path| path.to_str()) else {
+                                return;
+                            };
+                            let _ = cx.update(|window, cx| {
+                                let _ = input.update(cx, |input, cx| {
+                                    input.set_value(path, window, cx);
+                                });
+                            });
+                        })
+                        .detach();
+                }),
+        )
+}
+
 impl SettingsView {
     /// `gentle-shell install|remove <source>`: Pi's own package manager
     /// against the resolved home.
@@ -224,7 +261,10 @@ impl SettingsView {
                         ui::field()
                             .flex_1()
                             .min_w_0()
-                            .child(Icon::new(IconName::Plus).small().text_color(ui::faint()))
+                            .child(package_folder_button(
+                                self.package.input.downgrade(),
+                                self.package.running.is_some() || updating_shell,
+                            ))
                             .child(Input::new(&self.package.input).appearance(false).small()),
                     )
                     .child(
@@ -265,5 +305,73 @@ impl SettingsView {
                     ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render,
+        Subscription, TestAppContext, VisualTestContext, Window,
+    };
+
+    use super::{Input, InputEvent, InputState, h_flex, package_folder_button};
+
+    struct PickerHost {
+        input: Entity<InputState>,
+        _subscription: Subscription,
+    }
+
+    impl Render for PickerHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            h_flex()
+                .child(package_folder_button(self.input.downgrade(), false))
+                .child(Input::new(&self.input))
+        }
+    }
+
+    #[gpui::test]
+    fn package_plus_prefills_one_folder_without_submitting(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut captured = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| {
+                let mut input = InputState::new(window, cx);
+                input.set_value("npm:prior-source", window, cx);
+                input
+            });
+            captured = Some(input.clone());
+            let view = cx.new(|cx| PickerHost {
+                _subscription: cx.subscribe(&input, |_, _, event: &InputEvent, _| {
+                    assert!(!matches!(event, InputEvent::PressEnter { .. }));
+                }),
+                input,
+            });
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let input = captured.unwrap();
+        let click_plus = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let button = cx.debug_bounds("browse-package-folder").unwrap();
+            cx.simulate_click(button.center(), Modifiers::none());
+            assert!(cx.did_prompt_for_paths(), "clicking + must open the picker");
+        };
+        let value = |cx: &mut VisualTestContext| input.read_with(cx, |input, _| input.value());
+
+        click_plus(cx);
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            None
+        });
+        cx.run_until_parked();
+        assert_eq!(value(cx).as_ref(), "npm:prior-source");
+
+        let chosen = std::env::temp_dir().join("Example Package");
+        click_plus(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![chosen.clone()]));
+        cx.run_until_parked();
+        assert_eq!(value(cx).as_ref(), chosen.to_str().unwrap());
     }
 }
