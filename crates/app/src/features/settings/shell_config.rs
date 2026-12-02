@@ -3,7 +3,8 @@
 //! `config_changed`), when its Shell serves them. A Shell without the config
 //! methods, or one that answers `unknown_store` for a settings store (4.9.0
 //! and older), keeps the direct file read (and, for notifications, the file
-//! write) of before. Nothing here touches a file on the RPC path.
+//! write) of before. Notification sound edits always write the file because
+//! the RPC store only carries a marker, not local paths.
 
 use std::collections::HashMap;
 
@@ -61,10 +62,26 @@ impl ShellConfig {
     }
 
     /// Whether a write of `store` is waiting for its answer.
-    fn writing(&self, store: ConfigStore) -> bool {
+    pub(super) fn writing(&self, store: ConfigStore) -> bool {
         self.tickets
             .values()
             .any(|asked| *asked == Asked::Write(store))
+    }
+
+    /// A local write supersedes reads requested before it. Show the current
+    /// file until a new read returns an authoritative RPC revision.
+    fn invalidate_notifications(&mut self) -> bool {
+        let store = ConfigStore::Notifications;
+        let mut refresh = self.state(store).is_some();
+        if refresh {
+            self.stores.remove(&store);
+        }
+        self.tickets.retain(|_, asked| {
+            let superseded = *asked == Asked::Read(store);
+            refresh |= superseded;
+            !superseded
+        });
+        refresh
     }
 }
 
@@ -291,33 +308,49 @@ impl SettingsView {
         }
     }
 
-    /// Write one notification change: through Gentle Shell's
-    /// `notifications` store (guarded by the revision it reported) when the
-    /// active tab's Shell serves it, to notifications.json otherwise.
+    /// Sound edits go straight to notifications.json. Switches still use
+    /// the revision-guarded RPC store when the active tab's Shell serves it.
     pub(super) fn set_notification(
         &mut self,
         change: notifications::Change,
         cx: &mut Context<Self>,
     ) {
         let store = ConfigStore::Notifications;
-        let (Some(session), Some(state)) = (self.session.clone(), self.shell_config.state(store))
-        else {
-            self.notifications.note = crate::features::alerts::apply(change).err().map(|e| {
-                t("Could not write notifications.json: {error}").replace("{error}", &e.to_string())
-            });
-            cx.notify();
-            return;
-        };
         if self.shell_config.writing(store) {
             return;
         }
+        let rpc = self
+            .session
+            .clone()
+            .zip(self.shell_config.state(store))
+            .filter(|_| !change.is_sound_edit());
+        let Some((session, state)) = rpc else {
+            match crate::features::alerts::apply(change) {
+                Ok(_) => {
+                    self.notifications.note = None;
+                    if self.shell_config.invalidate_notifications() {
+                        self.read_shell_stores(&[store], cx);
+                    }
+                }
+                Err(error) => {
+                    self.notifications.note = Some(
+                        t("Could not write notifications.json: {error}")
+                            .replace("{error}", &error.to_string()),
+                    );
+                }
+            }
+            cx.notify();
+            return;
+        };
         let Some(revision) = state.write_revision(ConfigWriteTarget::Global) else {
             self.notifications.note = Some(t("Gentle Shell offered no way to save this.").into());
             cx.notify();
             return;
         };
         let revision = revision.to_string();
-        let data = policy_of(state).store_data(change);
+        let data = policy_of(state)
+            .store_data(change)
+            .expect("sound edits use the file");
         let sent = NotificationsData::new(data)
             .map_err(|error| error.to_string())
             .and_then(|data| {
@@ -475,7 +508,9 @@ mod tests {
         );
         let policy = policy_of(&state);
         assert!(policy.plays(notifications::Alert::TurnEnded));
-        let data = policy.store_data(notifications::Change::Enabled(false));
+        let data = policy
+            .store_data(notifications::Change::Enabled(false))
+            .unwrap();
         assert_eq!(data["audio"]["events"]["agent.completed"], "file");
         assert!(data.get("schema").is_none());
     }

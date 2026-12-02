@@ -37,6 +37,14 @@ pub fn context_threshold(_cx: &gpui_kit::App) -> f64 {
 
 static GATE: Mutex<Gate> = Mutex::new(Gate::new());
 
+/// Audition the configured sound, even with the master switch off. Like
+/// normal playback, this reads the file, never an RPC store's marker.
+pub fn preview(alert: Alert) {
+    if let Some(sound) = policy().sound(alert) {
+        sound::play(sound.to_owned());
+    }
+}
+
 /// Play/attend per the user's Gentle Shell notifications.json policy.
 /// `window_active` = the app window is frontmost and focused.
 pub fn fire(alert: Alert, window_active: bool, cx: &mut gpui_kit::App) {

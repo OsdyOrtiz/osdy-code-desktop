@@ -11,7 +11,7 @@
 //!
 //! Reading, writing and playing the file is the app's (`alerts`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -151,9 +151,12 @@ fn valid_sound(value: &Value, windows: bool, marker: bool) -> bool {
     if let Some(id) = sound.strip_prefix("builtin:") {
         return BUILTINS.contains(&id);
     }
-    let Some(path) = sound.strip_prefix("file:") else {
-        return false;
-    };
+    sound
+        .strip_prefix("file:")
+        .is_some_and(|path| valid_file_path(path, windows))
+}
+
+fn valid_file_path(path: &str, windows: bool) -> bool {
     if path.is_empty() || unsafe_path(path) || path.contains("://") {
         return false;
     }
@@ -166,6 +169,17 @@ fn valid_sound(value: &Value, windows: bool, marker: bool) -> bool {
             && !path[2..].contains(':')
     } else {
         path.starts_with('/') && !path.starts_with("//")
+    }
+}
+
+/// A local file sound whose path passes Gentle Shell's syntax rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSound(String);
+
+impl FileSound {
+    pub fn new(path: &Path) -> Option<Self> {
+        let path = path.to_str()?;
+        valid_file_path(path, cfg!(windows)).then(|| Self(format!("file:{path}")))
     }
 }
 
@@ -303,26 +317,50 @@ impl Policy {
                     Value::Null
                 };
             }
+            Change::FileSound(alert, sound) => {
+                value["audio"]["events"][alert.event()] = sound.0.into();
+            }
+            Change::RestoreSound(alert) => {
+                value["audio"]["events"][alert.event()] = preset_sound(alert.event());
+            }
         }
         value
     }
 
-    /// The Desktop `notifications` store after `change`: [`Self::changed`]
-    /// without `schema`, the content `set_config` takes. A file sound stays
-    /// the marker, which keeps that file.
-    pub fn store_data(&self, change: Change) -> Value {
+    /// The Desktop `notifications` store after a switch change. The wire
+    /// format omits `schema` and uses the marker to preserve existing file
+    /// sounds. Sound edits themselves are written to the latest local file.
+    pub fn store_data(&self, change: Change) -> Option<Value> {
+        if change.is_sound_edit() {
+            return None;
+        }
         let mut value = self.changed(change);
         if let Some(object) = value.as_object_mut() {
             object.remove("schema");
         }
-        value
+        if let Some(events) = value["audio"]["events"].as_object_mut() {
+            for sound in events.values_mut() {
+                if sound.as_str().is_some_and(|s| s.starts_with("file:")) {
+                    *sound = FILE_MARKER.into();
+                }
+            }
+        }
+        Some(value)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     Enabled(bool),
     Event(Alert, bool),
+    FileSound(Alert, FileSound),
+    RestoreSound(Alert),
+}
+
+impl Change {
+    pub fn is_sound_edit(&self) -> bool {
+        matches!(self, Self::FileSound(..) | Self::RestoreSound(_))
+    }
 }
 
 #[cfg(test)]
@@ -362,15 +400,19 @@ mod tests {
         assert_eq!(policy.sound(Alert::TurnEnded), Some(FILE_MARKER));
         assert!(policy.sound(Alert::ContextHigh).is_none());
 
-        let off = policy.store_data(Change::Enabled(false));
+        let off = policy.store_data(Change::Enabled(false)).unwrap();
         assert!(off.get("schema").is_none());
         assert_eq!(off["enabled"], false);
         assert_eq!(off["audio"]["events"]["agent.completed"], FILE_MARKER);
         // Turned back on, the file sound stays the marker: Gentle Shell
         // keeps the file it already had.
-        let kept = policy.store_data(Change::Event(Alert::TurnEnded, true));
+        let kept = policy
+            .store_data(Change::Event(Alert::TurnEnded, true))
+            .unwrap();
         assert_eq!(kept["audio"]["events"]["agent.completed"], FILE_MARKER);
-        let context = policy.store_data(Change::Event(Alert::ContextHigh, true));
+        let context = policy
+            .store_data(Change::Event(Alert::ContextHigh, true))
+            .unwrap();
         assert_eq!(
             context["audio"]["events"]["context.high"],
             "builtin:attention"
@@ -386,7 +428,7 @@ mod tests {
         let missing = Policy::from_store(PathBuf::from("n.json"), FileState::Missing, None);
         assert_eq!(missing.state, FileState::Missing);
         assert_eq!(missing.value, default_file());
-        let created = missing.store_data(Change::Enabled(true));
+        let created = missing.store_data(Change::Enabled(true)).unwrap();
         let mut expected = default_file();
         expected["enabled"] = true.into();
         expected.as_object_mut().unwrap().remove("schema");
@@ -494,6 +536,57 @@ mod tests {
         assert!(!valid_sound(&json!("file:C:a.wav"), true, false));
         assert!(!valid_sound(&json!("file:C:\\a:b.wav"), true, false));
         assert!(!valid_sound(&json!("file://a.wav"), false, false));
+    }
+
+    #[test]
+    fn a_store_write_never_serializes_local_sound_paths() {
+        let raw = file_with(true, json!({"agent.completed": sound_file("old.wav")}));
+        let data = policy_of(&raw).store_data(Change::Enabled(false)).unwrap();
+        assert_eq!(data["audio"]["events"]["agent.completed"], FILE_MARKER);
+        assert_eq!(data["enabled"], false);
+    }
+
+    #[test]
+    fn setting_and_restoring_each_alert_only_changes_its_sound() {
+        let mut raw = default_file();
+        raw["audio"]["minimumIntervalMs"] = 2350.into();
+        raw["audio"]["coalesceWindowMs"] = 50.into();
+        raw["audio"]["events"] = json!({"subagent.failed": sound_file("keep.wav")});
+        let local = sound_file("a sound.wav");
+        let path = std::path::Path::new(local.strip_prefix("file:").unwrap());
+        let sound = FileSound::new(path).unwrap();
+        for (alert, preset) in Alert::ALL.into_iter().zip([
+            "builtin:success",
+            "builtin:attention",
+            "builtin:attention",
+        ]) {
+            let edit = Change::FileSound(alert, sound.clone());
+            let original = policy_of(&raw.to_string());
+            assert_eq!(original.store_data(edit.clone()), None);
+            let selected = original.changed(edit);
+            let mut expected = raw.clone();
+            expected["audio"]["events"][alert.event()] = local.clone().into();
+            assert_eq!(selected, expected);
+            let reread = policy_of(&selected.to_string());
+            assert_eq!(reread.state, FileState::Valid);
+            assert_eq!(reread.sound(alert), Some(local.as_str()));
+            let restore = Change::RestoreSound(alert);
+            assert_eq!(reread.store_data(restore.clone()), None);
+            expected["audio"]["events"][alert.event()] = preset.into();
+            assert_eq!(reread.changed(restore), expected);
+        }
+    }
+
+    #[test]
+    fn file_sound_selection_rejects_paths_the_shell_cannot_store() {
+        for invalid in ["relative.wav", "https://example.com/x.wav", ""] {
+            assert!(FileSound::new(std::path::Path::new(invalid)).is_none());
+        }
+        for invalid in ["$VAR.wav", "%VAR%.wav", "`unsafe`.wav", "line\nbreak.wav"] {
+            let invalid = sound_file(invalid);
+            let path = std::path::Path::new(invalid.strip_prefix("file:").unwrap());
+            assert!(FileSound::new(path).is_none());
+        }
     }
 
     #[test]
