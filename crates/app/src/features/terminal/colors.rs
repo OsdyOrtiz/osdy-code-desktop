@@ -141,7 +141,7 @@ mod tests {
     }
 
     fn theme(name: &str) -> TermColors {
-        let catalog = themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = themes::test_catalog();
         TermColors::new(catalog.iter().find(|t| t.name == name).unwrap())
     }
 

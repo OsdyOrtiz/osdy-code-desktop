@@ -527,6 +527,25 @@ fn embedded_gentle() -> Vec<Theme> {
         .collect()
 }
 
+/// Every embedded Gentle Shell theme, the ones the picker no longer offers
+/// included, then the catalog: palette tests keep using them as fixtures.
+#[cfg(test)]
+pub(crate) fn test_catalog() -> Vec<Theme> {
+    const RETIRED: &[&str] = &[
+        include_str!("../../themes/Gentle.json"),
+        include_str!("../../themes/Gentleman-Cute.json"),
+        include_str!("../../themes/Gentleman-Sexy.json"),
+        include_str!("../../themes/Studio.json"),
+        include_str!("../../themes/Clay.json"),
+    ];
+    let mut all: Vec<Theme> = RETIRED
+        .iter()
+        .map(|text| parse_pi_theme(text, Source::Gentle, None).expect("fixture theme parses"))
+        .collect();
+    all.extend(load_catalog(Vec::new(), Vec::new()));
+    all
+}
+
 /// Themes with backdrops the app ships as examples (its `theme-examples`):
 /// the user's or the agent's own app themes of the same name replace them.
 const EXAMPLES: &[&str] = &[
