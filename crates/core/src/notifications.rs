@@ -69,7 +69,26 @@ const EVENTS: [&str; 15] = [
     "subagent.timed_out",
     "context.high",
 ];
-const BUILTINS: [&str; 3] = ["success", "error", "attention"];
+
+/// The built-in sounds accepted by Gentle Shell's notification policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinSound {
+    Success,
+    Error,
+    Attention,
+}
+
+impl BuiltinSound {
+    pub const ALL: [Self; 3] = [Self::Success, Self::Error, Self::Attention];
+
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Success => "builtin:success",
+            Self::Error => "builtin:error",
+            Self::Attention => "builtin:attention",
+        }
+    }
+}
 
 /// `NOTIFICATION_PRIORITY`: belongs to the event, never the sound.
 fn priority(event: &str) -> u8 {
@@ -87,9 +106,9 @@ fn priority(event: &str) -> u8 {
 /// The preset sound for `event` (`DEFAULT_NOTIFICATION_SETTINGS`).
 fn preset_sound(event: &str) -> Value {
     match priority(event) {
-        3 => "builtin:error".into(),
-        2 => "builtin:attention".into(),
-        1 => "builtin:success".into(),
+        3 => BuiltinSound::Error.value().into(),
+        2 => BuiltinSound::Attention.value().into(),
+        1 => BuiltinSound::Success.value().into(),
         _ => Value::Null,
     }
 }
@@ -148,8 +167,8 @@ fn valid_sound(value: &Value, windows: bool, marker: bool) -> bool {
     if marker && sound == FILE_MARKER {
         return true;
     }
-    if let Some(id) = sound.strip_prefix("builtin:") {
-        return BUILTINS.contains(&id);
+    if BuiltinSound::ALL.iter().any(|tone| tone.value() == sound) {
+        return true;
     }
     sound
         .strip_prefix("file:")
@@ -317,6 +336,9 @@ impl Policy {
                     Value::Null
                 };
             }
+            Change::BuiltinSound(alert, sound) => {
+                value["audio"]["events"][alert.event()] = sound.value().into();
+            }
             Change::FileSound(alert, sound) => {
                 value["audio"]["events"][alert.event()] = sound.0.into();
             }
@@ -353,13 +375,17 @@ impl Policy {
 pub enum Change {
     Enabled(bool),
     Event(Alert, bool),
+    BuiltinSound(Alert, BuiltinSound),
     FileSound(Alert, FileSound),
     RestoreSound(Alert),
 }
 
 impl Change {
     pub fn is_sound_edit(&self) -> bool {
-        matches!(self, Self::FileSound(..) | Self::RestoreSound(_))
+        matches!(
+            self,
+            Self::BuiltinSound(..) | Self::FileSound(..) | Self::RestoreSound(_)
+        )
     }
 }
 
@@ -574,6 +600,47 @@ mod tests {
             assert_eq!(reread.store_data(restore.clone()), None);
             expected["audio"]["events"][alert.event()] = preset.into();
             assert_eq!(reread.changed(restore), expected);
+        }
+    }
+
+    #[test]
+    fn selecting_builtin_is_local_and_changes_only_the_target_alert() {
+        let mut original = default_file();
+        original["audio"]["minimumIntervalMs"] = 2350.into();
+        original["audio"]["coalesceWindowMs"] = 50.into();
+        for alert in Alert::ALL {
+            original["audio"]["events"][alert.event()] = sound_file(alert.event()).into();
+        }
+        let policy = policy_of(&original.to_string());
+        for (alert, tone, value) in [
+            (
+                Alert::TurnEnded,
+                BuiltinSound::Attention,
+                "builtin:attention",
+            ),
+            (Alert::NeedsYou, BuiltinSound::Success, "builtin:success"),
+            (Alert::ContextHigh, BuiltinSound::Error, "builtin:error"),
+        ] {
+            let change = Change::BuiltinSound(alert, tone);
+            assert_eq!(policy.store_data(change.clone()), None);
+            let mut expected = original.clone();
+            expected["audio"]["events"][alert.event()] = value.into();
+            let changed = policy.changed(change);
+            assert_eq!(changed, expected);
+            let reread = policy_of(&changed.to_string());
+            assert_eq!(reread.state, FileState::Valid);
+            assert_eq!(reread.sound(alert), Some(value));
+        }
+    }
+
+    #[test]
+    fn builtin_values_still_require_a_known_exact_identifier() {
+        for bad in ["builtin:", "builtin:Success", "builtin:unknown", "success"] {
+            let raw = file_with(true, json!({"agent.completed": bad}));
+            assert_eq!(parse(&raw, cfg!(windows)), None);
+            let rejected = policy_of(&raw);
+            assert_eq!(rejected.state, FileState::Invalid);
+            assert_eq!(rejected.value, default_file());
         }
     }
 

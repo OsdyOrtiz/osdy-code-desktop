@@ -255,8 +255,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{percent} % (fixed by Gentle Shell)" => "{percent} % (fijado por Gentle Shell)",
         "Sounds" => "Sonidos",
         "Choose file…" => "Elegí un archivo…",
-        "Test" => "Probá el sonido",
-        "Restore default" => "Restaurá el sonido predeterminado",
+        "Success" => "Éxito",
+        "Attention" => "Atención",
+        "Preview sound" => "Probá el sonido",
+        "Remove custom sound" => "Quitá el sonido personalizado",
         "Choose a local audio file with a supported path." => {
             "Elegí un archivo de audio local con una ruta compatible."
         }
