@@ -298,3 +298,111 @@ fn the_paired_agent_draws_sees_and_its_edit_undoes_in_one_step(cx: &mut TestAppC
     cx.run_until_parked();
     assert!(kinds(&view, cx).is_empty());
 }
+
+/// Adds shapes as the agent would: `ops` of an `edit` request.
+fn add_shapes(view: &Entity<CanvasView>, cx: &mut VisualTestContext, ops: serde_json::Value) {
+    cx.update(|_, cx| {
+        view.update(cx, |this, _| {
+            let view = gentle_core::canvas::Rect {
+                x: 0.,
+                y: 0.,
+                w: 800.,
+                h: 600.,
+            };
+            let request = serde_json::json!({"action": "edit", "ops": ops});
+            let r = gentle_core::canvas::agent::handle(&mut this.doc, view, true, &request);
+            assert_eq!(r.json["ok"], serde_json::json!(true), "{}", r.json);
+        })
+    });
+}
+
+/// The notices the canvas emits, as the window would show them.
+fn notices(
+    view: &Entity<CanvasView>,
+    cx: &mut VisualTestContext,
+) -> std::rc::Rc<std::cell::RefCell<Vec<Result<String, String>>>> {
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(view, move |_, event, _| {
+            if let super::CanvasEvent::Notice(notice) = event {
+                sink.borrow_mut().push(notice.clone());
+            }
+        })
+        .detach()
+    });
+    seen
+}
+
+fn export(view: &Entity<CanvasView>, cx: &mut VisualTestContext, format: super::export::Format) {
+    view.update(cx, |this, cx| this.export(format, cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn an_empty_canvas_has_nothing_to_export(cx: &mut TestAppContext) {
+    let (view, cx, _) = open(cx);
+    let seen = notices(&view, cx);
+    export(&view, cx, super::export::Format::Png);
+    assert!(!cx.did_prompt_for_new_path());
+    assert_eq!(
+        *seen.borrow(),
+        [Err("Nothing to export: the canvas is empty".to_string())]
+    );
+}
+
+#[gpui::test]
+fn export_saves_the_selection_or_everything_where_the_user_picks(cx: &mut TestAppContext) {
+    let (view, cx, path) = open(cx);
+    let dir = path.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    // A real 1×1 PNG beside the canvas, to embed.
+    let pixel = dir.join("pixel.png");
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(1, 1).unwrap();
+    pixmap.fill(resvg::tiny_skia::Color::BLACK);
+    std::fs::write(&pixel, pixmap.encode_png().unwrap()).unwrap();
+    add_shapes(
+        &view,
+        cx,
+        serde_json::json!([
+            {"op": "add", "type": "rect", "x": 0, "y": 0, "w": 100, "h": 50},
+            {"op": "add", "type": "text", "x": 300, "y": 10, "text": "kept apart"},
+            {"op": "add", "type": "image", "x": 0, "y": 100, "w": 40, "h": 40,
+             "path": pixel.display().to_string()},
+        ]),
+    );
+
+    let seen = notices(&view, cx);
+    // Nothing selected: every shape, images embedded.
+    export(&view, cx, super::export::Format::Svg);
+    assert!(cx.did_prompt_for_new_path());
+    let all = dir.join("all.svg");
+    cx.simulate_new_path_selection(|_| Some(all.clone()));
+    cx.run_until_parked();
+    let svg = std::fs::read_to_string(&all).expect("the SVG was written");
+    assert!(svg.contains("kept apart"));
+    assert!(svg.contains("href=\"data:image/png;base64,"));
+
+    // The rectangle selected: only it, as a PNG twice the page size.
+    let first = cx.update(|_, cx| view.read(cx).doc.shapes[0].id);
+    view.update(cx, |this, _| this.selected = vec![first]);
+    export(&view, cx, super::export::Format::Png);
+    let picked = dir.join("rect.png");
+    cx.simulate_new_path_selection(|_| Some(picked.clone()));
+    cx.run_until_parked();
+    let png = std::fs::read(&picked).expect("the PNG was written");
+    assert!(png.starts_with(b"\x89PNG"));
+    let image = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+    // The rectangle plus a 24 margin on each side, at 2×.
+    let b = cx.update(|_, cx| view.read(cx).doc.shapes[0].bounds());
+    let side = |v: f32| ((v + 48.) * 2.).ceil() as u32;
+    assert_eq!((image.width(), image.height()), (side(b.w), side(b.h)));
+    assert_eq!(
+        *seen.borrow(),
+        [
+            Ok(format!("Saved {}", all.display())),
+            Ok(format!("Saved {}", picked.display())),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -586,6 +586,12 @@ impl Workspace {
                     CanvasEvent::AgentStarted(session) => {
                         this.subscribe_floating_agent(id, session, window, cx);
                     }
+                    CanvasEvent::Notice(Ok(text)) => {
+                        window.push_notification(Notification::success(text.clone()), cx)
+                    }
+                    CanvasEvent::Notice(Err(error)) => {
+                        window.push_notification(Notification::warning(error.clone()), cx)
+                    }
                 },
             ));
         }

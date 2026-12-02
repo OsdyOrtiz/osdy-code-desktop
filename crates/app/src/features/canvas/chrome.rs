@@ -1,6 +1,6 @@
 //! The page element and what floats over it, in Tern's layout: the tool
 //! bar at the bottom, the zoom pill bottom-left (undo, redo, zoom, fit,
-//! minimap, more), the style panel top-right (stroke and fill colors, fill
+//! minimap, export, more), the style panel top-right (stroke and fill colors, fill
 //! style, opacity, pen type, size) and the minimap.
 
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ const MINIMAP_W: f32 = 180.;
 const MINIMAP_H: f32 = 120.;
 /// The tool bar's and zoom pill's widths (px), to tell when they'd meet.
 const TOOLBAR_W: f32 = 540.;
-const PILL_W: f32 = 350.;
+const PILL_W: f32 = 384.;
 
 /// Shapes drawn as elements rather than paths.
 fn is_element(shape: &Shape) -> bool {
@@ -744,6 +744,28 @@ impl CanvasView {
                     cx.notify();
                 })),
             )
+            .child(div().child({
+                let weak = weak.clone();
+                gpui_kit::component::button::Button::new("canvas-export")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::Download))
+                    .tooltip(crate::shared::i18n::t(
+                        "Export the selection, or the whole canvas",
+                    ))
+                    .dropdown_menu(move |menu, _, _| {
+                        let entry = |label: &'static str, format: super::export::Format| {
+                            let weak = weak.clone();
+                            PopupMenuItem::new(crate::shared::i18n::t(label)).on_click(
+                                move |_, _, cx| {
+                                    let _ = weak.update(cx, |this, cx| this.export(format, cx));
+                                },
+                            )
+                        };
+                        menu.item(entry("Export as PNG…", super::export::Format::Png))
+                            .item(entry("Export as SVG…", super::export::Format::Svg))
+                    })
+            }))
             .child(div().w(px(1.)).h(px(18.)).mx_1().bg(ui::border()))
             .child(
                 div().child(

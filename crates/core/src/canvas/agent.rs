@@ -669,6 +669,18 @@ fn wrap(text: &str, width: f32, font: f32) -> Vec<String> {
 /// The shapes in `area` on the page color, as an SVG `area.w`×`area.h`
 /// units big (no grid, no selection).
 pub fn svg(doc: &Doc, area: &Rect, light: bool) -> String {
+    svg_of(doc.shapes.iter(), area, light, &|_| None)
+}
+
+/// [`svg`] for the given `shapes` (in paint order); `image` turns an image
+/// shape's path into an `href` (a data URI) to embed, or `None` to draw its
+/// frame and file name instead.
+pub fn svg_of<'a>(
+    shapes: impl IntoIterator<Item = &'a Shape>,
+    area: &Rect,
+    light: bool,
+    image: &dyn Fn(&str) -> Option<String>,
+) -> String {
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"{x:.2} {y:.2} {w:.2} {h:.2}\"><rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" fill=\"{bg}\"/>",
         x = area.x,
@@ -677,7 +689,7 @@ pub fn svg(doc: &Doc, area: &Rect, light: bool) -> String {
         h = area.h,
         bg = hex(Color::Paper, light),
     );
-    for s in doc.shapes.iter().filter(|s| area.intersects(&s.bounds())) {
+    for s in shapes.into_iter().filter(|s| area.intersects(&s.bounds())) {
         let style = &s.style;
         let stroke = hex(style.color, light);
         let width = style.width();
@@ -779,23 +791,33 @@ pub fn svg(doc: &Doc, area: &Rect, light: bool) -> String {
                     "start",
                 );
             }
-            Kind::Image { rect, path } => {
-                // The picture itself isn't embedded: its frame and name.
-                out.push_str(&format!(
-                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"none\" stroke=\"{stroke}\" stroke-dasharray=\"6 4\"/>",
-                    rect.x, rect.y, rect.w, rect.h
-                ));
-                let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                text_svg(
-                    &mut out,
-                    &[format!("image: {file}")],
-                    rect.x + 8.,
-                    rect.y + 8.,
-                    14.,
-                    &stroke,
-                    "start",
-                );
-            }
+            Kind::Image { rect, path } => match image(path) {
+                Some(href) => out.push_str(&format!(
+                    "<image x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" preserveAspectRatio=\"none\" href=\"{}\"/>",
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    esc(&href)
+                )),
+                None => {
+                    // The picture itself isn't embedded: its frame and name.
+                    out.push_str(&format!(
+                        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"none\" stroke=\"{stroke}\" stroke-dasharray=\"6 4\"/>",
+                        rect.x, rect.y, rect.w, rect.h
+                    ));
+                    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                    text_svg(
+                        &mut out,
+                        &[format!("image: {file}")],
+                        rect.x + 8.,
+                        rect.y + 8.,
+                        14.,
+                        &stroke,
+                        "start",
+                    );
+                }
+            },
         }
         out.push_str("</g>");
     }

@@ -7,7 +7,8 @@
 //! Each canvas is one JSON file under `<data dir>/canvases/`, saved a moment
 //! after every change and when the app quits; the pane keeps its path, so
 //! the workspace layout restores it. Its Agent button opens an agent beside
-//! it that reads, looks at and draws on it (`agent.rs`).
+//! it that reads, looks at and draws on it (`agent.rs`); its Export button
+//! saves it as a PNG or SVG file (`export.rs`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -21,6 +22,7 @@ use gpui_kit::*;
 
 mod agent;
 mod chrome;
+mod export;
 mod paint;
 mod pointer;
 #[cfg(test)]
@@ -121,6 +123,8 @@ pub enum CanvasEvent {
     /// Its agent started: the window handles what it asks for (pages,
     /// notices, screens) as it does for an agent pane's.
     AgentStarted(Entity<crate::features::session::SessionView>),
+    /// What an export did: a success or a warning to show.
+    Notice(Result<String, String>),
 }
 
 impl EventEmitter<CanvasEvent> for CanvasView {}

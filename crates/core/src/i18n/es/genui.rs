@@ -37,6 +37,13 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Send to back" => "Enviar al fondo",
         "Zoom to fit" => "Ajustar a la vista",
         "Clear canvas" => "Limpiar lienzo",
+        "Export the selection, or the whole canvas" => "Exportar la selección, o todo el lienzo",
+        "Export as PNG…" => "Exportar como PNG…",
+        "Export as SVG…" => "Exportar como SVG…",
+        "Nothing to export: the canvas is empty" => {
+            "No hay nada para exportar: el lienzo está vacío"
+        }
+        "Couldn't export: {error}" => "No se pudo exportar: {error}",
         "Stroke" => "Trazo",
         "Fill" => "Relleno",
         "Size" => "Tamaño",
@@ -526,6 +533,7 @@ mod tests {
         for (en, es) in [
             ("Filter rows…", "Filtrar filas…"),
             ("Clear canvas", "Limpiar lienzo"),
+            ("Export as PNG…", "Exportar como PNG…"),
         ] {
             assert_eq!(tr(Language::Spanish, en), es);
             assert_eq!(tr(Language::English, en), en);

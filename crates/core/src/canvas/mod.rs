@@ -6,6 +6,7 @@
 //! undo history. The file is JSON (`Doc`), one per canvas tab.
 
 pub mod agent;
+pub mod export;
 pub mod freehand;
 pub mod geom;
 #[cfg(test)]
