@@ -193,7 +193,15 @@ jobs:
         run: |
           flags=()
           [[ "$VERSION" == *-* ]] && flags+=(--prerelease)
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          assets=(dist/SHA256SUMS)
+          while read -r _ asset; do
+            upload="dist/$asset"
+            if [[ "$asset" == gentle-shell-gpui-* ]]; then
+              upload+="#Osdy-Code-${asset#gentle-shell-gpui-}"
+            fi
+            assets+=("$upload")
+          done < dist/SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "Osdy Code Desktop $VERSION" \
