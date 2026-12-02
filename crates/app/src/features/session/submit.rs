@@ -395,10 +395,10 @@ impl SessionView {
             .update(cx, |state, cx| state.focus(window, cx));
     }
 
-    /// Attach what was dropped or picked and warn about the rest: images wait
-    /// as thumbnails, files as cards, both in the strip above the composer.
-    /// Nothing is typed into the text, and a file or image already waiting is
-    /// not attached twice (one card either way).
+    /// Attach what was pasted, dropped or picked and warn about the rest.
+    /// Images are referenced at the caret, in the strip's one-based order;
+    /// the same bytes can be referenced again without duplicating the tile
+    /// or payload. Non-image files still only add cards to the strip.
     pub(super) fn attach(
         &mut self,
         loaded: Vec<Result<attachments::Loaded, attachments::Rejection>>,
@@ -411,9 +411,30 @@ impl SessionView {
                 Ok(attachments::Loaded::Image(image)) => {
                     // The same bytes (a screenshot pasted twice, a file
                     // dropped twice) are the same image.
-                    if !self.attachments.iter().any(|a| a.key == image.key) {
+                    let index = self.attachments.iter().position(|a| a.key == image.key);
+                    let n = if let Some(index) = index {
+                        index + 1
+                    } else {
                         self.attachments.push(image);
-                    }
+                        self.attachments.len()
+                    };
+                    self.composer.update(cx, |state, cx| {
+                        let text = state.value();
+                        let at = state.cursor().min(text.len());
+                        let lead = attachments::needs_lead(text[..at].chars().next_back());
+                        let trail = !text[at..].starts_with(char::is_whitespace);
+                        if lead {
+                            state.replace(" ", window, cx);
+                        }
+                        if state.replace_with_token(image_chip(n), window, cx).is_err() {
+                            // Like a long paste, keep the reference even if
+                            // the editor cannot add a chip mid-composition.
+                            state.replace(image_reference(n), window, cx);
+                        }
+                        if trail {
+                            state.insert(" ", window, cx);
+                        }
+                    });
                 }
                 Ok(attachments::Loaded::File(file)) => {
                     // One file is one tile, however its path is spelled (a
@@ -442,37 +463,81 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() {
-            return;
-        }
-        // The prompt's naming of the files decides what a path may carry (a
-        // folder above them that it never names can't stop the attach), and
-        // the prompt names them as the tab's backend reads them.
-        let cwd = self.cwd.clone();
-        let backend = self.runs_on.clone();
-        self.attach_off_thread(
-            move || {
-                paths
-                    .iter()
-                    .map(|path| attachments::load_path(path, &cwd, backend.as_ref()))
-                    .collect()
-            },
-            window,
-            cx,
-        );
+        self.attach_off_thread(Vec::new(), paths, window, cx);
     }
 
-    /// Run `load` on the background executor, then attach what it read.
+    /// Read paths and convert clipboard images off the UI thread. Remember
+    /// the insertion point rather than following a caret moved while waiting.
     fn attach_off_thread(
         &mut self,
-        load: impl FnOnce() -> Vec<Result<attachments::Loaded, attachments::Rejection>> + Send + 'static,
+        images: Vec<Vec<u8>>,
+        paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let loading = cx.background_executor().spawn(async move { load() });
+        if images.is_empty() && paths.is_empty() {
+            return;
+        }
+        let state = self.composer.read(cx);
+        let original = state.value();
+        let original_at = state.cursor().min(original.len());
+        // The prompt names dropped/picked paths as the tab's backend reads them.
+        let cwd = self.cwd.clone();
+        let backend = self.runs_on.clone();
+        let loading = cx.background_executor().spawn(async move {
+            images
+                .into_iter()
+                .map(|bytes| {
+                    attachments::Attachment::from_bytes(t("The pasted image"), bytes)
+                        .map(attachments::Loaded::Image)
+                })
+                .chain(
+                    paths
+                        .iter()
+                        .map(|path| attachments::load_path(path, &cwd, backend.as_ref())),
+                )
+                .collect::<Vec<_>>()
+        });
         cx.spawn_in(window, async move |this, cx| {
             let loaded = loading.await;
-            let _ = this.update_in(cx, |this, window, cx| this.attach(loaded, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                let state = this.composer.read(cx);
+                let text = state.value();
+                let cursor = state.cursor().min(text.len());
+                // If typing changed the draft, anchor to the original prefix
+                // or suffix that still exists. If neither remains, insert at
+                // the current caret instead of guessing at an old byte offset.
+                let at = if text == original
+                    || (original_at > 0 && text.starts_with(&original[..original_at]))
+                {
+                    original_at
+                } else if original_at < original.len() && text.ends_with(&original[original_at..]) {
+                    text.len() - (original.len() - original_at)
+                } else {
+                    cursor
+                };
+                let restore = at != cursor
+                    && loaded
+                        .iter()
+                        .any(|item| matches!(item, Ok(attachments::Loaded::Image(_))));
+                if restore {
+                    this.composer.update(cx, |state, cx| {
+                        state.set_selected_range(at..at, cx);
+                    });
+                }
+                this.attach(loaded, window, cx);
+                if restore {
+                    this.composer.update(cx, |state, cx| {
+                        let new = state.value();
+                        let cursor = if cursor > at {
+                            cursor + new.len().saturating_sub(text.len())
+                        } else {
+                            cursor
+                        };
+                        state.set_selected_range(cursor..cursor, cx);
+                    });
+                }
+            });
         })
         .detach();
     }
@@ -502,23 +567,7 @@ impl SessionView {
                 .text()
                 .is_some_and(|text| self.paste_text(text, window, cx));
         }
-        if !images.is_empty() {
-            // Off the UI thread: a BMP or TIFF screenshot is re-encoded first.
-            self.attach_off_thread(
-                move || {
-                    images
-                        .into_iter()
-                        .map(|bytes| {
-                            attachments::Attachment::from_bytes(t("The pasted image"), bytes)
-                                .map(attachments::Loaded::Image)
-                        })
-                        .collect()
-                },
-                window,
-                cx,
-            );
-        }
-        self.attach_paths(paths, window, cx);
+        self.attach_off_thread(images, paths, window, cx);
         true
     }
 
@@ -602,12 +651,40 @@ impl SessionView {
         .detach();
     }
 
-    /// Drop image `index` (0-based) from the strip; the text stays as typed.
-    pub(super) fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Drop the tile and every reference to it. Later references shift down
+    /// with their thumbnails so N still identifies the Nth RPC image. Editing
+    /// away a reference alone doesn't remove the image from the strip.
+    pub(super) fn remove_attachment(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.attachments.len() {
             return;
         }
+        let old = self.composer.read(cx).value();
+        let mut text = String::with_capacity(old.len());
+        let mut last = 0;
+        for (range, n) in image_references(&old, self.attachments.len()) {
+            text.push_str(&old[last..range.start]);
+            last = range.end;
+            if n == index + 1 {
+                if old[last..].starts_with(' ') {
+                    last += 1;
+                } else if text.ends_with(' ') {
+                    text.pop();
+                }
+            } else {
+                text.push_str(&image_reference(if n > index + 1 { n - 1 } else { n }));
+            }
+        }
+        text.push_str(&old[last..]);
         self.attachments.remove(index);
+        if text != old {
+            let end = text.len();
+            self.set_composer_text(text, end, window, cx);
+        }
         cx.notify();
     }
 
@@ -662,10 +739,9 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Put `text` in the composer with the pastes' tokens as chips, the known
-    /// skills' references marked and the cursor at byte `cursor`. Setting the
-    /// value clears the undo history, so undo can't bring back the token of a
-    /// paste that is gone.
+    /// Put `text` in the composer with the attachment and skill references
+    /// marked and the cursor at byte `cursor`. Setting the value clears the
+    /// undo history, so undo can't bring back a removed attachment's token.
     fn set_composer_text(
         &mut self,
         text: String,
@@ -675,6 +751,7 @@ impl SessionView {
     ) {
         let position = position_at(&text, cursor);
         let chips = attachments::find_tokens(&text);
+        let images = image_references(&text, self.attachments.len());
         // A skill's reference keeps its marking through a rebuild (a paste
         // card removed, a prompt recalled): the command is still the one the
         // prompt invokes.
@@ -687,6 +764,12 @@ impl SessionView {
                     .with_token(range, pasted_chip(n, paste.quote))
                     .unwrap_or(content);
             }
+        }
+        for (range, n) in images {
+            content = content
+                .clone()
+                .with_token(range, image_chip(n))
+                .unwrap_or(content);
         }
         for (range, token) in references {
             content = content.clone().with_token(range, token).unwrap_or(content);
@@ -736,8 +819,8 @@ impl SessionView {
     /// draft that was being written. Nothing is sent. Lines in between move
     /// the cursor as usual, the `/` menu keeps its ↑/↓ until history is
     /// entered, and a composer holding long pastes is left alone (a recalled
-    /// prompt would drop their tokens). Images and files wait beside the
-    /// text, not in it, so they stay attached.
+    /// prompt would drop their tokens). Images and files stay attached even
+    /// when a recalled prompt replaces the image references in the text.
     pub(in crate::features::session) fn history_key(
         &mut self,
         keystroke: &Keystroke,
@@ -874,6 +957,34 @@ fn after_check(
 fn pasted_chip(n: usize, quote: bool) -> InlineToken {
     let id = if quote { QUOTE_TOKEN_ID } else { "pasted-text" };
     InlineToken::new(id, attachments::token(n)).with_label(format!("#{n}"))
+}
+
+/// Image references are literal prompt text. Only the chip label is localized.
+fn image_reference(n: usize) -> String {
+    format!("[Image {n}]")
+}
+
+/// The live references in a draft, in text order. The exact `[Image N]`
+/// spelling counts as a reference when its thumbnail exists (including if
+/// typed by hand or inserted as plain text during IME composition).
+fn image_references(text: &str, count: usize) -> Vec<(Range<usize>, usize)> {
+    let mut found = Vec::new();
+    for n in 1..=count {
+        let reference = image_reference(n);
+        found.extend(
+            text.match_indices(reference.as_str())
+                .map(|(start, matched)| (start..start + matched.len(), n)),
+        );
+    }
+    found.sort_unstable_by_key(|(range, _)| range.start);
+    found
+}
+
+pub(super) const IMAGE_TOKEN_ID: &str = "image-reference";
+
+fn image_chip(n: usize) -> InlineToken {
+    InlineToken::new(IMAGE_TOKEN_ID, image_reference(n))
+        .with_label(t("[Image {n}]").replace("{n}", &n.to_string()))
 }
 
 /// The id of a quoted selection's chip, drawn with a speech bubble instead

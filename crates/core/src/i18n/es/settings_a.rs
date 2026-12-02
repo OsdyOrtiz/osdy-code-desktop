@@ -264,6 +264,13 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Bigger" => "Ampliar",
         "Reset" => "Restablecer",
         "Share: save it as one file" => "Compartir: guardar en un solo archivo",
+        "Delete theme" => "Eliminar tema",
+        "Delete theme?" => "¿Eliminar el tema?",
+        "This permanently deletes “{name}”. Separate scene and image files are kept." => {
+            "Vas a eliminar «{name}» de forma permanente. Los archivos de escena e imagen que estén aparte se conservan."
+        }
+        "Deleted “{name}”." => "Se eliminó «{name}».",
+        "Couldn't delete the theme: {error}" => "No se pudo eliminar el tema: {error}",
         "Added “{name}” and switched to it." => "Se agregó y activó «{name}».",
         "Couldn't read" => "No se pudo leer",
         "Couldn't download the theme: {error}" => "No se pudo descargar el tema: {error}",

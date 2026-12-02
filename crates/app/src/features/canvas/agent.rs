@@ -214,6 +214,21 @@ impl CanvasView {
         cx.notify();
     }
 
+    /// Reveal the already running conversation without creating an agent.
+    pub(in crate::features) fn reveal_existing_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(agent) = &self.agent {
+            if agent.shown {
+                agent.focus(window, cx);
+            } else {
+                self.toggle_agent(window, cx);
+            }
+        }
+    }
+
     /// Ends the agent: its backend stops; the next one starts fresh.
     fn close_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(agent) = self.agent.take() {

@@ -21,9 +21,15 @@ impl Workspace {
             }
             Command::Switch { name } => {
                 let index = self.workspace_index(&name)?;
+                if self.choosing_workspace {
+                    command_root(self.spaces[index].root.clone())?;
+                }
                 self.switch_workspace(index, window, cx);
+                let space = self
+                    .current_space()
+                    .ok_or_else(|| format!("Cannot open {}", self.spaces[index].root.display()))?;
                 window.activate_window();
-                format!("Switched to workspace '{}'", self.space().name)
+                format!("Switched to workspace '{}'", space.name)
             }
             Command::Rename { name, new_name } => {
                 let index = self.workspace_index(&name)?;
@@ -34,7 +40,7 @@ impl Workspace {
             Command::SetRoot { name, root } => {
                 let index = self.workspace_index(&name)?;
                 let root = command_root(root)?;
-                if index == self.current {
+                if index == self.current && !self.choosing_workspace {
                     self.set_root(root.clone(), cx);
                 } else {
                     self.spaces[index].root = root.clone();
@@ -73,7 +79,7 @@ impl Workspace {
             .map(|(index, space)| WorkspaceInfo {
                 name: space.name.clone(),
                 root: space.root.clone(),
-                active: self.current == index,
+                active: !self.choosing_workspace && self.current == index,
                 tabs: space.tabs.len(),
             })
             .collect()

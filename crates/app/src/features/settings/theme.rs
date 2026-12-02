@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -19,6 +19,15 @@ use super::layout::section;
 use crate::shared::backdrop::{self, SHARE_EXTENSION};
 use crate::shared::i18n::t;
 use crate::{shared::themes, shared::ui};
+
+const PICKER_GROUPS: &[(&str, &[themes::Source])] = &[
+    ("Animated backgrounds", &[themes::Source::App]),
+    ("Your Pi themes", &[themes::Source::Pi]),
+    (
+        "Popular",
+        &[themes::Source::Builtin, themes::Source::Gentle],
+    ),
+];
 
 /// A shared theme bigger than this isn't downloaded.
 const MAX_DOWNLOAD: u64 = 32 << 20;
@@ -181,18 +190,64 @@ impl SettingsView {
         .detach();
     }
 
+    fn confirm_delete_theme(
+        &self,
+        theme: themes::Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (view, theme) = (view.clone(), theme.clone());
+            dialog
+                .title(t("Delete theme?"))
+                .child(
+                    t("This permanently deletes “{name}”. Separate scene and image files are kept.")
+                        .replace("{name}", &theme.name),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(ui::click_through(
+                            Button::new("theme-delete-cancel")
+                                .secondary()
+                                .small()
+                                .label(t("Cancel")),
+                            true,
+                            |_, window, cx| window.close_dialog(cx),
+                        ))
+                        .child(ui::click_through(
+                            Button::new("theme-delete-confirm")
+                                .danger()
+                                .small()
+                                .icon(Icon::new(IconName::Trash))
+                                .label(t("Delete theme")),
+                            true,
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = view.update(cx, |this, cx| {
+                                    let result = themes::delete_app_theme(&theme, cx)
+                                        .map(|()| t("Deleted “{name}”.").replace("{name}", &theme.name))
+                                        .map_err(|error| {
+                                            t("Couldn't delete the theme: {error}")
+                                                .replace("{error}", &error.to_string())
+                                        });
+                                    this.theme_note(result, cx);
+                                });
+                            },
+                        )),
+                )
+        });
+    }
+
     /// Tern-style theme grid: a card per theme drawn in its own colors;
     /// clicking applies it to every window and remembers it. Above it, the
     /// Transparency, Blur and Opacity sliders set the glass and a stepper
     /// sets the interface size.
     pub(super) fn theme_section(&self, cx: &mut Context<Self>) -> Div {
         let state = cx.global::<themes::Themes>();
-        let groups = [
-            (themes::Source::Gentle, "Gentle Shell"),
-            (themes::Source::App, t("Animated backgrounds")),
-            (themes::Source::Pi, t("Your Pi themes")),
-            (themes::Source::Builtin, t("Popular")),
-        ];
         let glass = state.glass;
         let size = state.interface_size;
         let active = state.active_theme().clone();
@@ -320,13 +375,13 @@ impl SettingsView {
                         .child(t("This theme's scene stopped: {error}").replace("{error}", &error)),
                 )
             });
-        let cards_of = |source: themes::Source, cx: &mut Context<Self>| -> Vec<Stateful<Div>> {
+        let cards_of = |sources: &[themes::Source], cx: &mut Context<Self>| -> Vec<Stateful<Div>> {
             let state = cx.global::<themes::Themes>();
             let entries: Vec<(usize, themes::Theme)> = state
                 .catalog
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.source == source)
+                .filter(|(_, t)| sources.contains(&t.source))
                 .map(|(i, t)| (i, t.clone()))
                 .collect();
             let active = state.active;
@@ -341,14 +396,14 @@ impl SettingsView {
                 .pb_1()
                 .child(ui::section_label(t("Theme library"))),
         );
-        for (source, label) in groups {
-            let cards = cards_of(source, cx);
+        for &(label, sources) in PICKER_GROUPS {
+            let cards = cards_of(sources, cx);
             if cards.is_empty() {
                 continue;
             }
             card = card
-                .child(div().pt_2().pb_1p5().child(ui::section_label(label)))
-                .when(source == themes::Source::App, |d| {
+                .child(div().pt_2().pb_1p5().child(ui::section_label(t(label))))
+                .when(sources.contains(&themes::Source::App), |d| {
                     d.child(self.share_bar(cx))
                 })
                 .child(div().grid().grid_cols(4).gap_2().children(cards));
@@ -689,6 +744,46 @@ fn theme_card(
                                 this.share_theme(index, cx);
                             })),
                     )
+                })
+                .when(themes::can_delete_app_theme(theme), |d| {
+                    let theme = theme.clone();
+                    d.child(ui::click_through(
+                        Button::new(("theme-delete", index))
+                            .danger()
+                            .outline()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Trash))
+                            .tooltip(t("Delete theme")),
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.confirm_delete_theme(theme.clone(), window, cx);
+                        }),
+                    ))
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PICKER_GROUPS, themes};
+
+    #[test]
+    fn retained_gentle_themes_appear_only_in_popular() {
+        let catalog = themes::load_catalog(Vec::new(), Vec::new());
+        for name in ["Studio Light", "Clay Light"] {
+            let theme = catalog.iter().find(|theme| theme.name == name).unwrap();
+            let labels: Vec<_> = PICKER_GROUPS
+                .iter()
+                .filter(|(_, sources)| sources.contains(&theme.source))
+                .map(|(label, _)| *label)
+                .collect();
+            assert_eq!(labels, ["Popular"], "{name}");
+        }
+        assert!(
+            !PICKER_GROUPS
+                .iter()
+                .any(|(label, _)| *label == "Gentle Shell")
+        );
+    }
 }

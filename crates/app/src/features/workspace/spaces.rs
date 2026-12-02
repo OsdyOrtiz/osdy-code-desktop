@@ -3,12 +3,26 @@
 use super::*;
 
 impl Workspace {
+    pub(super) fn current_space(&self) -> Option<&Space> {
+        if self.choosing_workspace {
+            return None;
+        }
+        self.spaces.get(self.current)
+    }
+
+    pub(super) fn current_space_mut(&mut self) -> Option<&mut Space> {
+        if self.choosing_workspace {
+            return None;
+        }
+        self.spaces.get_mut(self.current)
+    }
+
     pub(super) fn space(&self) -> &Space {
-        &self.spaces[self.current]
+        self.current_space().expect("a workspace is selected")
     }
 
     pub(super) fn space_mut(&mut self) -> &mut Space {
-        &mut self.spaces[self.current]
+        self.current_space_mut().expect("a workspace is selected")
     }
 
     pub(super) fn push_space(&mut self, name: Option<String>, root: PathBuf) -> usize {
@@ -24,7 +38,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if index >= self.spaces.len() {
+        if self
+            .spaces
+            .get(index)
+            .is_none_or(|space| self.choosing_workspace && !space.root.is_dir())
+        {
             return;
         }
         self.close_popups(window, cx);
@@ -32,8 +50,13 @@ impl Workspace {
         self.clear_tab_selection(cx);
         // A rename left by switching keeps its name, like a blur.
         self.finish_workspace_rename(true, window, cx);
-        let changed = index != self.current;
+        let was_choosing = self.choosing_workspace;
+        let changed = was_choosing || index != self.current;
+        self.choosing_workspace = false;
         self.current = index;
+        if was_choosing {
+            self.restore_browser_tabs(window, cx);
+        }
         if changed {
             cx.emit(WorkspaceEvent::WorkspaceSwitched);
         }
@@ -77,7 +100,7 @@ impl Workspace {
         };
         space.sidebar_expanded = true;
         let root = space.root.clone();
-        if index != self.current {
+        if self.choosing_workspace || index != self.current {
             self.switch_workspace(index, window, cx);
         }
         self.open_tab(kind, root, None, None, window, cx);
@@ -91,11 +114,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let choosing = self.choosing_workspace;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(crate::shared::i18n::t("Create workspace").into()),
+            prompt: Some(
+                t(if choosing {
+                    "Open folder…"
+                } else {
+                    "Create workspace"
+                })
+                .into(),
+            ),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(mut paths))) = paths.await else {
@@ -103,7 +134,13 @@ impl Workspace {
             };
             let Some(path) = paths.pop() else { return };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.create_workspace(name, path, window, cx)
+                if choosing {
+                    if path.is_dir() && this.show_folder(path, window, cx) {
+                        this.open_default_agent(window, cx);
+                    }
+                } else {
+                    this.create_workspace(name, path, window, cx);
+                }
             });
         })
         .detach();
@@ -113,10 +150,13 @@ impl Workspace {
     /// [`WorkspaceEvent::RootChanged`] and new tabs open there. Open tabs
     /// keep their own folders.
     pub(super) fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        if self.space().root == root || !root.is_dir() {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if space.root == root || !root.is_dir() {
             return;
         }
-        self.space_mut().root = root;
+        space.root = root;
         cx.emit(WorkspaceEvent::RootChanged);
         self.schedule_save(cx);
         cx.notify();
@@ -125,117 +165,6 @@ impl Workspace {
     /// The Files sidebar's search field: the palette's file finder.
     pub fn search_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_palette(Category::Files, window, cx);
-    }
-
-    /// The sidebar header: pick a folder, [`Self::set_root`] to it and move
-    /// the focused agent there too, so the files shown are the ones it works
-    /// on. An agent with a conversation asks first (it restarts fresh).
-    pub fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(crate::shared::i18n::t("Open folder").into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(mut paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.pop() else { return };
-            let _ = this.update_in(cx, |this, window, cx| this.move_root(path, window, cx));
-        })
-        .detach();
-    }
-
-    /// [`Self::choose_root`]'s pick: the sidebar and the focused agent follow
-    /// `root`, after a confirmation when the agent would lose a conversation.
-    fn move_root(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.focused_pane();
-        // The canvas and browser own their floating agents, so those
-        // sessions are not in `pane.session`.
-        let floating = focused.filter(|id| {
-            matches!(
-                self.pane_kind(*id),
-                Some(PaneKind::Canvas | PaneKind::Browser)
-            )
-        });
-        let agent = focused
-            .and_then(|id| self.panes.get(&id))
-            .and_then(|pane| pane.session.clone())
-            .or_else(|| {
-                let id = floating?;
-                self.canvas_view(id)
-                    .and_then(|view| view.read(cx).agent_session())
-                    .or_else(|| {
-                        self.browser_view(id)
-                            .and_then(|view| view.read(cx).agent_session())
-                    })
-            })
-            .filter(|session| *session.read(cx).cwd() != root);
-        if !agent
-            .as_ref()
-            .is_some_and(|agent| agent.read(cx).has_conversation())
-        {
-            self.commit_root(root, agent, floating, window, cx);
-            return;
-        }
-        let folder = ui::split_path(&root).1;
-        let title =
-            crate::shared::i18n::t("Move this agent to “{folder}”?").replace("{folder}", &folder);
-        let description = crate::shared::i18n::t(
-            "Its conversation ends and a new session starts in that folder. The previous conversation stays on disk.",
-        );
-        let this = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, agent, root) = (this.clone(), agent.clone(), root.clone());
-            alert
-                .title(title.clone())
-                .description(description)
-                .ok_text(crate::shared::i18n::t("Move"))
-                .cancel_text(crate::shared::i18n::t("Cancel"))
-                .show_cancel(true)
-                .on_ok(move |_, window, cx| {
-                    let (agent, root) = (agent.clone(), root.clone());
-                    let _ = this.update(cx, |this, cx| {
-                        this.commit_root(root, agent, floating, window, cx)
-                    });
-                    true
-                })
-        });
-    }
-
-    /// Move the sidebar, the focused pane with a floating chat, and the
-    /// running agent to `root`.
-    fn commit_root(
-        &mut self,
-        root: PathBuf,
-        agent: Option<Entity<SessionView>>,
-        floating: Option<PaneId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(id) = floating {
-            if let Some(view) = self.canvas_view(id) {
-                view.update(cx, |view, _| view.set_cwd(root.clone()));
-            } else if let Some(view) = self.browser_view(id) {
-                view.update(cx, |view, _| view.set_cwd(root.clone()));
-            }
-            if let Some(pane) = self.panes.get_mut(&id) {
-                if pane.item.kind == PaneKind::Browser && pane.cwd != root {
-                    pane.session_file = None;
-                }
-                pane.cwd = root.clone();
-            }
-            // Saved even when the sidebar already shows `root`.
-            self.schedule_save(cx);
-        }
-        if let Some(agent) = agent {
-            agent.update(cx, |agent, cx| agent.change_cwd(root.clone(), window, cx));
-            if self.root() == root {
-                cx.emit(WorkspaceEvent::ActivePaneChanged);
-            }
-        }
-        self.set_root(root, cx);
     }
 
     pub(super) fn rename_workspace(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
@@ -265,26 +194,58 @@ impl Workspace {
         if self.spaces.len() < 2 {
             return;
         }
-        let title =
-            crate::shared::i18n::t("Delete workspace “{name}”?").replace("{name}", &space.name);
+        let name = space.name.clone();
+        let title = t("Delete workspace “{name}”?").replace("{name}", &name);
+        let busy = space
+            .tabs
+            .iter()
+            .flat_map(Tab::leaves)
+            .filter_map(|id| self.closing_agent(id, cx))
+            .filter(|agent| agent.read(cx).busy())
+            .count();
         let tabs = space.tabs.len();
-        let description = crate::shared::i18n::t(if tabs == 1 {
-            "Its 1 tab close and any running agent in them stops. Files and conversations stay on disk."
+        let tab_warning = t(if tabs == 1 {
+            "Its tab will close."
         } else {
-            "Its {count} tabs close and any running agent in them stops. Files and conversations stay on disk."
-        }).replace("{count}", &tabs.to_string());
+            "Its {count} tabs will close."
+        })
+        .replace("{count}", &tabs.to_string());
+        let busy_warning = match busy {
+            0 => None,
+            1 => Some(t("1 agent is working and will stop.").to_string()),
+            n => Some(
+                t("{count} agents are working and will stop.").replace("{count}", &n.to_string()),
+            ),
+        };
+        let description = format!(
+            "{tab_warning} {}",
+            t("Files and conversations stay on disk.")
+        );
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let this = this.clone();
+            let (this, name) = (this.clone(), name.clone());
             alert
                 .title(title.clone())
                 .description(description.clone())
-                .ok_text(crate::shared::i18n::t("Delete"))
-                .cancel_text(crate::shared::i18n::t("Cancel"))
+                .when_some(busy_warning.clone(), |alert, warning| {
+                    alert.child(
+                        div()
+                            .debug_selector(|| warning.clone())
+                            .text_sm()
+                            .text_color(ui::warning())
+                            .child(warning),
+                    )
+                })
+                .ok_text(t("Delete"))
+                .cancel_text(t("Cancel"))
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.delete_workspace(index, window, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(index) = this.workspace_named(&name) {
+                            this.delete_workspace(index, window, cx);
+                        }
+                    });
                     true
                 })
         });
@@ -301,7 +262,7 @@ impl Workspace {
         }
         self.close_popups(window, cx);
         self.finish_workspace_rename(false, window, cx);
-        if index == self.current {
+        if index == self.current && !self.choosing_workspace {
             let next = self.previous_workspace(index).unwrap_or(0);
             self.switch_workspace(next, window, cx);
         }
@@ -315,6 +276,8 @@ impl Workspace {
         }
         if self.current > index {
             self.current -= 1;
+        } else {
+            self.current = self.current.min(self.spaces.len() - 1);
         }
         // Workspace-indexed state follows the shift, or goes with the workspace.
         self.tab_selection = self.tab_selection.take().and_then(|sel| {

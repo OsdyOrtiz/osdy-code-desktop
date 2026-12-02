@@ -140,7 +140,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(index) = self.space().tabs.iter().position(|tab| tab.id == *id) else {
+        let Some(space) = self.current_space() else {
+            return false;
+        };
+        let Some(index) = space.tabs.iter().position(|tab| tab.id == *id) else {
             return false;
         };
         let tab = &self.space().tabs[index];
@@ -378,10 +381,6 @@ impl Workspace {
             SessionEvent::OpenScreen(screen) => {
                 self.open_screen(*screen, Some(session.clone()), window, cx)
             }
-            SessionEvent::OpenMemory(target) => {
-                let cwd = session.read(cx).cwd().clone();
-                self.open_memory(cwd, target.clone(), window, cx)
-            }
             SessionEvent::Effort(level) => {
                 if let Some(level) = crate::shared::surge::Level::of(level) {
                     self.play_surge(level, cx)
@@ -464,7 +463,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
-        let root = self.space().root.clone();
+        let root = self.root()?.to_path_buf();
         self.new_factory_pane_at(kind, target, &root, window, cx)
     }
 
@@ -664,6 +663,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        self.current_space()?;
         match kind {
             // Register the pane before starting its backend. Activation
             // starts shown agents after the new tab has been inserted.
@@ -873,7 +873,9 @@ impl Workspace {
 
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let space_index = self.current;
-        let space = self.space_mut();
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
         let index = index.min(space.tabs.len().saturating_sub(1));
         tab_panel::record_previous(space, index);
         space.active = index;
@@ -996,8 +998,9 @@ impl Workspace {
             return;
         }
         let Some(focused) = self.focused_pane() else {
-            let root = self.space().root.clone();
-            self.open_tab(PaneKind::Agent, root, None, None, window, cx);
+            if let Some(root) = self.root().map(Path::to_path_buf) {
+                self.open_tab(PaneKind::Agent, root, None, None, window, cx);
+            }
             return;
         };
         let (kind, target) = match what {
@@ -1057,8 +1060,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cwd = self.active_cwd(cx);
-        self.tile(Some((kind, cwd)), window, cx);
+        if let Some(cwd) = self.active_cwd(cx) {
+            self.tile(Some((kind, cwd)), window, cx);
+        }
     }
 
     /// Drop `moving` on `target` at `zone`: beside it on that side, or swap
@@ -1107,7 +1111,7 @@ impl Workspace {
             return;
         }
         let unsaved = self.unsaved_titles([pane], cx);
-        let busy = self.busy_titles([pane]);
+        let busy = self.busy_titles([pane], cx);
         if unsaved.is_empty() && busy.is_empty() {
             self.close_pane_now(pane, window, cx);
         } else {
@@ -1131,15 +1135,36 @@ impl Workspace {
             .collect()
     }
 
-    /// Titles of the agents among `panes` in the middle of something:
-    /// running a turn or waiting on a dialog. Closing one stops it.
-    pub(super) fn busy_titles(&self, panes: impl IntoIterator<Item = PaneId>) -> Vec<SharedString> {
+    /// The session that would stop if the pane closed, including an agent
+    /// hosted inside a canvas or browser tab.
+    pub(super) fn closing_agent(&self, id: PaneId, cx: &App) -> Option<Entity<SessionView>> {
+        self.panes.get(&id)?.session.clone().or_else(|| {
+            self.canvas_view(id)
+                .and_then(|canvas| canvas.read(cx).agent_session())
+                .or_else(|| {
+                    self.browser_view(id)
+                        .and_then(|browser| browser.read(cx).agent_session())
+                })
+        })
+    }
+
+    /// Use the composer's live state, not the tab's cached status light:
+    /// even a prompt that hasn't reached the backend yet needs protecting.
+    pub(super) fn busy_titles(
+        &self,
+        panes: impl IntoIterator<Item = PaneId>,
+        cx: &App,
+    ) -> Vec<SharedString> {
         panes
             .into_iter()
-            .filter_map(|id| self.panes.get(&id))
-            .filter(|p| p.running || p.needs_you)
-            .map(|p| p.title.clone())
+            .filter_map(|id| self.busy_agent_title(id, cx))
             .collect()
+    }
+
+    pub(super) fn busy_agent_title(&self, id: PaneId, cx: &App) -> Option<SharedString> {
+        let agent = self.closing_agent(id, cx)?;
+        let agent = agent.read(cx);
+        (agent.busy() || agent.needs_you()).then(|| SharedString::from(agent.title()))
     }
 
     /// "Close anyway?" for files with unsaved edits and agents at work;
@@ -1314,25 +1339,35 @@ impl Workspace {
                 cx,
                 move |window, cx| {
                     let _ = workspace.update(cx, |this, cx| {
-                        let Some((space, index)) = this.pane_location(pane) else {
-                            return;
-                        };
-                        if this.spaces[space].tabs[index].id != id {
-                            return;
+                        let browser = browser.clone();
+                        let finish =
+                            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                let Some((space, index)) = this.pane_location(pane) else {
+                                    return;
+                                };
+                                if this.spaces[space].tabs[index].id != id {
+                                    return;
+                                }
+                                if let Some((Overlay::ManualEditor(editor), _)) = &this.overlay
+                                    && editor.read(cx).edits(&browser)
+                                {
+                                    this.close_overlay(window, cx);
+                                }
+                                this.close_tab_now_in_space(space, index, window, cx);
+                            };
+                        let busy = this.busy_titles([pane], cx);
+                        if busy.is_empty() {
+                            finish(this, window, cx);
+                        } else {
+                            this.confirm_close(Vec::new(), busy, window, cx, finish);
                         }
-                        if let Some((Overlay::ManualEditor(editor), _)) = &this.overlay
-                            && editor.read(cx).edits(&browser)
-                        {
-                            this.close_overlay(window, cx);
-                        }
-                        this.close_tab_now_in_space(space, index, window, cx);
                     });
                 },
             );
             return;
         }
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let busy = self.busy_titles(leaves);
+        let busy = self.busy_titles(leaves, cx);
         if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_now_in_space(space, index, window, cx);
         } else {

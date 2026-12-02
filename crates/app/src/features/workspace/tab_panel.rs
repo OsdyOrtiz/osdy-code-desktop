@@ -30,7 +30,7 @@ impl Workspace {
     /// Whether the left navigator's vertical panel is showing (expanded or
     /// rail). The title-bar strip is its alternative, never an extra list.
     pub(super) fn tabs_sidebar_visible(&self) -> bool {
-        self.tab_layout == TabLayout::Vertical
+        self.current_space().is_some() && self.tab_layout == TabLayout::Vertical
     }
 
     /// Live state for the Configuration screen, which observes the workspace
@@ -446,7 +446,7 @@ impl Workspace {
         }
 
         let unsaved = self.unsaved_titles(built_leaves.clone(), cx);
-        let busy = self.busy_titles(built_leaves);
+        let busy = self.busy_titles(built_leaves, cx);
 
         if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_ids_now(space, &to_close, window, cx);
@@ -1084,6 +1084,7 @@ pub(super) mod tests {
             handle
                 .update(cx, |_, window, cx| {
                     cx.new(|cx| Workspace {
+                        choosing_workspace: false,
                         spaces,
                         current,
                         panes: HashMap::new(),
@@ -1385,6 +1386,17 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn worktree_removal_closes_reviewed_tabs_before_removing_the_folder(cx: &mut TestAppContext) {
+        check_worktree_removal(cx, false);
+    }
+
+    #[gpui::test]
+    fn worktree_removal_confirms_before_closing_a_busy_tab(cx: &mut TestAppContext) {
+        check_worktree_removal(cx, true);
+    }
+
+    fn check_worktree_removal(cx: &mut TestAppContext, busy: bool) {
+        use gpui_kit::component::WindowExt as _;
+
         crate::features::git::tests::with_linked_repo(|main, linked| {
             let linked = linked.canonicalize().unwrap();
             let (handle, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
@@ -1398,7 +1410,12 @@ pub(super) mod tests {
                                 .session
                                 .as_ref()
                                 .unwrap()
-                                .update(cx, |agent, _| agent.suppress_backend_start());
+                                .update(cx, |agent, _| {
+                                    agent.suppress_backend_start();
+                                    if busy {
+                                        agent.expect_reply_for_test();
+                                    }
+                                });
                             ws.push_pane_tab(pane, window, cx);
                             ws.open_remove_worktree(main.into(), linked.clone(), window, cx);
                             let Some((Overlay::Worktree(view), _)) = &ws.overlay else {
@@ -1418,24 +1435,181 @@ pub(super) mod tests {
                     view.submit(cx);
                 });
             });
+            if busy {
+                let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+                visual.run_until_parked();
+                assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+                visual.simulate_keystrokes("escape");
+                visual.run_until_parked();
+                assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+                assert!(linked.is_dir());
+                workspace.read_with(&visual, |ws, _| assert!(ws.panes.contains_key(&pane)));
+                view.update(&mut visual, |view, cx| view.submit(cx));
+                visual.run_until_parked();
+                assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+                visual.simulate_keystrokes("enter");
+            }
             let tab_open = |cx: &mut TestAppContext| {
                 cx.update(|cx| workspace.read(cx).panes.contains_key(&pane))
             };
-            while linked.exists() && tab_open(cx) {
-                assert!(cx.executor().tick(), "confirmation did not progress");
+            if !busy {
+                // Direct submission lets us tick one task at a time. Simulating
+                // the modal's Enter key drives both the close and the removal.
+                while linked.exists() && tab_open(cx) {
+                    assert!(cx.executor().tick(), "confirmation did not progress");
+                }
+                assert!(!tab_open(cx));
+                assert!(
+                    linked.exists(),
+                    "the folder went away before the agent closed"
+                );
             }
-            assert!(!tab_open(cx));
-            assert!(
-                linked.exists(),
-                "the folder went away before the agent closed"
-            );
             cx.run_until_parked();
+            assert!(!tab_open(cx));
             assert!(!linked.exists());
             cx.update(|cx| {
                 let ws = workspace.read(cx);
                 assert!(ws.space().tabs.is_empty());
                 assert!(ws.overlay.is_none());
             });
+        });
+    }
+
+    #[gpui::test]
+    fn startup_without_a_folder_or_saved_workspaces_waits_for_selection(cx: &mut TestAppContext) {
+        let (_, workspace) = test_workspace(cx, Vec::new(), 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.save_task = None;
+            ws.open_startup(None, None, Some("!must-not-run".into()), None, window, cx);
+        });
+        cx.update(|window, cx| crate::app::integration::attach_sidebar(&workspace, window, cx));
+        draw_workspace_row(cx, 1000.);
+        assert!(cx.debug_bounds("workspace-chooser").is_some());
+        assert!(cx.debug_bounds("workspace-open-folder").is_some());
+        workspace.update_in(cx, |ws, window, cx| {
+            assert!(ws.root().is_none());
+            assert!(ws.snapshot(cx).workspaces.is_empty());
+            assert!(ws.sessions().is_empty());
+            assert!(ws.sidebar.is_none());
+            assert!(
+                ws.save_task.is_none(),
+                "no workspace write should be scheduled"
+            );
+            assert_eq!(window.notifications(cx).len(), 1);
+            ws.open_request(
+                crate::platform::instance::OpenRequest {
+                    prompt: Some("!must-not-run".into()),
+                    url: Some("https://example.invalid".into()),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert!(ws.sessions().is_empty());
+            assert!(ws.stages.is_empty());
+        });
+        cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 2));
+    }
+
+    #[gpui::test]
+    fn startup_with_a_missing_saved_root_does_not_restore_it(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir();
+        let missing = Space::new(
+            "Missing".into(),
+            dir.join(format!("gone-workspace-{}", std::process::id())),
+        );
+        let valid = Space::new("Valid".into(), dir);
+        let (_, workspace) = test_workspace(cx, vec![missing, valid], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.open_startup(None, None, None, None, window, cx);
+            assert!(ws.root().is_none(), "missing root should show the chooser");
+            assert!(ws.sessions().is_empty());
+        });
+        cx.update(|window, cx| {
+            crate::features::files::FileTreeView::init_for_test(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+        });
+        draw_workspace_row(cx, 1000.);
+        assert!(cx.debug_bounds("workspace-choice-0").is_none());
+        let valid = cx
+            .debug_bounds("workspace-choice-1")
+            .expect("existing saved root");
+        cx.simulate_click(valid.center(), gpui_kit::Modifiers::none());
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.root(), Some(std::env::temp_dir().as_path()));
+            assert_eq!(ws.spaces.len(), 2);
+            assert!(
+                ws.sessions().is_empty(),
+                "restored empty workspaces stay empty"
+            );
+            assert!(ws.sidebar.is_some(), "Files mounts only after selection");
+        });
+        assert!(cx.debug_bounds("workspace-chooser").is_none());
+    }
+
+    #[gpui::test]
+    fn choosing_a_folder_uses_the_picker_and_respects_the_new_agent_setting(
+        cx: &mut TestAppContext,
+    ) {
+        // Keep session creation real, but don't let an RPC worker wake GPUI's
+        // deterministic test scheduler from another thread.
+        let _setup = cx.update(crate::features::onboarding::hold_setup);
+        let (_, with_agent) = test_workspace(cx, Vec::new(), 0);
+        let (_, without_agent) = test_workspace(cx, Vec::new(), 0);
+        for (workspace, enabled) in [(with_agent, true), (without_agent, false)] {
+            let cx = &mut workspace_visual(cx, &workspace);
+            workspace.update_in(cx, |ws, window, cx| {
+                cx.set_global(super::super::new_agent::Choice(enabled));
+                ws.open_startup(None, None, None, None, window, cx);
+            });
+            draw_workspace_row(cx, 1000.);
+            let button = cx.debug_bounds("workspace-open-folder").unwrap();
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+            assert!(cx.did_prompt_for_paths());
+            let chosen = crate::features::workspaces::root_key(std::env::temp_dir());
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.directories && !options.files && !options.multiple);
+                Some(vec![chosen.clone()])
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |ws, cx| {
+                assert_eq!(ws.root(), Some(chosen.as_path()));
+                assert_eq!(ws.spaces.len(), 1);
+                assert_eq!(ws.space().tabs.len(), usize::from(enabled));
+                let sessions = ws.sessions();
+                assert_eq!(sessions.len(), usize::from(enabled));
+                if let Some(session) = sessions.first() {
+                    assert_eq!(session.read(cx).cwd(), &chosen);
+                }
+            });
+            assert!(cx.debug_bounds("workspace-chooser").is_none());
+        }
+    }
+
+    #[gpui::test]
+    fn startup_keeps_explicit_folders_and_valid_restores(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir();
+        let saved = Space::new("Saved".into(), dir.clone());
+        let explicit = dir.parent().unwrap().to_path_buf();
+        with_workspace(cx, Vec::new(), 0, {
+            let dir = dir.clone();
+            move |ws, window, cx| {
+                cx.set_global(super::super::new_agent::Choice(false));
+                ws.open_startup(None, Some(dir.clone()), None, None, window, cx);
+                assert_eq!(ws.root(), Some(dir.as_path()));
+                assert_eq!(ws.spaces.len(), 1);
+            }
+        });
+        with_workspace(cx, vec![saved], 0, move |ws, window, cx| {
+            cx.set_global(super::super::new_agent::Choice(false));
+            ws.open_startup(None, Some(explicit.clone()), None, None, window, cx);
+            assert_eq!(ws.root(), Some(dir.as_path()));
+            assert_eq!(ws.spaces.len(), 1);
+            ws.open_startup(Some(explicit.clone()), None, None, None, window, cx);
+            assert_eq!(ws.root(), Some(explicit.as_path()));
+            assert_eq!(ws.spaces.len(), 2);
         });
     }
 
@@ -1506,6 +1680,194 @@ pub(super) mod tests {
                 assert_eq!(ids(&ws.spaces[1].tabs), [3, 5]);
             },
         );
+    }
+
+    fn deferred_agent(
+        ws: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> (
+        super::PaneId,
+        gpui_kit::Entity<crate::features::session::SessionView>,
+    ) {
+        let pane = ws.new_agent_pane(ws.space().root.clone(), None, None, false, window, cx);
+        let session = ws.panes[&pane].session.as_ref().unwrap().clone();
+        session.update(cx, |session, _| session.suppress_backend_start());
+        (pane, session)
+    }
+
+    #[gpui::test]
+    fn busy_close_tab_cancel_then_confirm(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (handle, ws) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let (tab, session) = ws.update_in(&mut cx, |ws, window, cx| {
+            let (pane, session) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(pane, window, cx);
+            // A submitted prompt is already busy before the backend sends agent_start.
+            session.update(cx, |session, _| session.expect_reply_for_test());
+            (ws.tab().unwrap().id, session.downgrade())
+        });
+        let request = |cx: &mut gpui_kit::VisualTestContext| {
+            ws.update_in(cx, |ws, window, cx| {
+                ws.close_tab_by_id(tab, window, cx);
+                assert!(
+                    window.has_active_dialog(cx),
+                    "pending reply must be protected"
+                );
+                assert_eq!(ids(&ws.space().tabs), [tab]);
+            });
+            cx.run_until_parked();
+        };
+
+        request(&mut cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(ids(&ws.space().tabs), [tab]);
+            assert!(ws.closed.is_empty());
+            let live = session.upgrade().unwrap();
+            assert!(live.read(cx).busy());
+            live.update(cx, |session, cx| {
+                session.receive_for_test(
+                    vec![pi_rpc::Incoming::Event(
+                        serde_json::json!({"type": "agent_start"}),
+                    )],
+                    window,
+                    cx,
+                );
+            });
+            assert!(live.read(cx).is_running());
+        });
+
+        request(&mut cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert!(ws.space().tabs.is_empty());
+            assert_eq!(ws.closed.last().unwrap().tab, tab);
+            assert!(session.upgrade().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn busy_close_idle_agent_tab_does_not_ask(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            let (pane, _) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(pane, window, cx);
+            ws.close_tab_by_id(ws.tab().unwrap().id, window, cx);
+            assert!(!window.has_active_dialog(cx));
+            assert!(ws.space().tabs.is_empty());
+            assert!(!ws.panes.contains_key(&pane));
+        });
+    }
+
+    #[gpui::test]
+    fn busy_close_batch_asks_once_for_running_and_idle_tabs(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (handle, ws) = test_workspace(cx, vec![space_with("A", &[1])], 0);
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        ws.update_in(&mut cx, |ws, window, cx| {
+            let (idle, _) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(idle, window, cx);
+            let (busy, session) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(busy, window, cx);
+            session.update(cx, |session, _| session.expect_reply_for_test());
+            let before = ids(&ws.space().tabs);
+            ws.close_selected_tabs(0, before[1..].to_vec(), window, cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(ids(&ws.space().tabs), before);
+            assert!(ws.closed.is_empty());
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx), "no second prompt");
+            assert_eq!(ids(&ws.space().tabs), [1]);
+            assert_eq!(ws.closed.len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn busy_close_focused_split_asks_without_closing_its_sibling(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (handle, ws) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let (idle, busy) = ws.update_in(&mut cx, |ws, window, cx| {
+            let (idle, _) = deferred_agent(ws, window, cx);
+            let (busy, session) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(idle, window, cx);
+            ws.tab_mut().unwrap().state.set_built(
+                PaneTree::Split {
+                    axis: super::super::SplitAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(idle)),
+                    second: Box::new(PaneTree::Leaf(busy)),
+                },
+                busy,
+            );
+            session.update(cx, |session, _| session.expect_reply_for_test());
+            ws.on_close_pane(&super::super::ClosePane, window, cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(ws.tab().unwrap().leaves(), [idle, busy]);
+            (idle, busy)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(ws.tab().unwrap().leaves(), [idle]);
+            assert!(!ws.panes.contains_key(&busy));
+        });
+    }
+
+    #[gpui::test]
+    fn busy_close_workspace_asks_once_and_reports_the_count(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (handle, ws) = test_workspace(cx, vec![space_with("A", &[]), space_with("B", &[])], 0);
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        ws.update_in(&mut cx, |ws, window, cx| {
+            for _ in 0..2 {
+                let (pane, session) = deferred_agent(ws, window, cx);
+                ws.push_pane_tab(pane, window, cx);
+                session.update(cx, |session, _| session.expect_reply_for_test());
+            }
+            ws.confirm_delete_workspace(0, window, cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(ws.space().tabs.len(), 2);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("2 agents are working and will stop.")
+                .is_some()
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(ws.spaces.len(), 2);
+            assert_eq!(ws.panes.len(), 2);
+            ws.confirm_delete_workspace(0, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(ws.spaces.len(), 1);
+            assert_eq!(ws.space().name, "B");
+            assert!(ws.panes.is_empty());
+        });
     }
 
     fn choose_last_tab_close(choice: LastTabClose, cx: &mut gpui_kit::App) {
@@ -1654,7 +2016,7 @@ pub(super) mod tests {
         let (agent, other, session) = workspace.update_in(cx, |ws, window, cx| {
             window.activate_window();
             let mut new_agent = || {
-                let id = ws.new_agent_pane(ws.root().to_path_buf(), None, None, false, window, cx);
+                let id = ws.new_agent_pane(ws.space().root.clone(), None, None, false, window, cx);
                 let session = ws.panes[&id].session.as_ref().unwrap().clone();
                 session.update(cx, |session, _| session.suppress_backend_start());
                 (id, session)
@@ -2286,18 +2648,10 @@ pub(super) mod tests {
             cx.update(|window, cx| window.dispatch_action(Box::new(super::ToggleSidebar), cx));
         };
 
-        click(cx, "toggle-sidebar");
-        assert_style(cx, Some(480.), true, false);
-        click(cx, "toggle-sidebar");
-        assert_style(cx, Some(48.), true, true);
+        assert!(cx.debug_bounds("toggle-sidebar").is_none());
 
-        // Configuration can still hide the dock without losing the last style.
+        // Configuration still hides the dock without losing the last style.
         workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(false, false, cx));
-        assert_style(cx, None, false, true);
-        click(cx, "toggle-sidebar");
-        assert_style(cx, Some(48.), true, true);
-
-        shortcut(cx);
         assert_style(cx, None, false, true);
         shortcut(cx);
         assert_style(cx, Some(48.), true, true);
@@ -2315,10 +2669,6 @@ pub(super) mod tests {
         });
 
         // The shortcut still hides and shows an expanded dock.
-        shortcut(cx);
-        assert_style(cx, None, false, false);
-        click(cx, "toggle-sidebar");
-        assert_style(cx, Some(480.), true, false);
         shortcut(cx);
         assert_style(cx, None, false, false);
         shortcut(cx);
@@ -2557,7 +2907,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn title_bar_compacts_without_hiding_and_placement_swaps_rendered_lists(
+    fn navigator_compacts_without_hiding_and_placement_swaps_rendered_lists(
         cx: &mut TestAppContext,
     ) {
         let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1])], 0);
@@ -2576,8 +2926,9 @@ pub(super) mod tests {
 
         for compact in [true, false] {
             let button = cx
-                .debug_bounds("toggle-tab-sidebar")
-                .expect("title-bar navigator button");
+                .debug_bounds("workspace-sidebar-compact-toggle")
+                .expect("navigator's own compact button");
+            assert!(cx.debug_bounds("toggle-tab-sidebar").is_none());
             cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
             assert_drawn(cx, true);
             assert_eq!(
@@ -2590,6 +2941,273 @@ pub(super) mod tests {
         workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx));
         assert_drawn(cx, false);
         assert!(cx.debug_bounds("toggle-tab-sidebar").is_none());
+    }
+
+    #[gpui::test]
+    fn title_bar_exposes_usage_and_toggles_workspace_subagents(cx: &mut TestAppContext) {
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        draw_workspace_row(cx, 1200.);
+        assert!(cx.debug_bounds("title-usage").is_some());
+        assert!(cx.debug_bounds("workspace-subagents-empty").is_none());
+        let click = |cx: &mut gpui_kit::VisualTestContext| {
+            let button = cx.debug_bounds("title-workspace-subagents").unwrap();
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+        };
+        click(cx);
+        assert!(cx.debug_bounds("workspace-subagents-empty").is_some());
+        click(cx);
+        assert!(cx.debug_bounds("workspace-subagents-empty").is_none());
+    }
+
+    #[gpui::test]
+    fn title_bar_memory_opens_the_same_target_from_agent_and_terminal_panes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::memory::SkipMemoryLoad;
+        use gpui_kit::Modifiers;
+        use pi_rpc::{Incoming, UiMethod, UiRequest};
+
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        cx.update(|cx| {
+            cx.set_global(SkipMemoryLoad);
+        });
+        let cx = &mut workspace_visual(cx, &workspace);
+        let open_memory = |cx: &mut gpui_kit::VisualTestContext| {
+            draw_workspace_row(cx, 1200.);
+            let memory = cx
+                .debug_bounds("title-memory")
+                .expect("title-bar brain button");
+            let bell = cx.debug_bounds("title-notices").expect("title-bar bell");
+            assert!(memory.right() <= bell.left());
+            assert_eq!(memory.center().y, bell.center().y);
+            assert!(cx.debug_bounds("engram-memory").is_none());
+            cx.simulate_click(memory.center(), Modifiers::none());
+            assert!(cx.debug_bounds("memory-screen").is_some());
+        };
+        let assert_scope = |cx: &mut gpui_kit::VisualTestContext, project, observation| {
+            workspace.read_with(cx, |ws, cx| {
+                let Some((Overlay::Memory(view), _)) = &ws.overlay else {
+                    panic!("Memory overlay was not opened");
+                };
+                assert_eq!(
+                    view.read(cx).opening_scope_for_test(),
+                    (ws.root().unwrap(), project, observation)
+                );
+            });
+        };
+        let close_memory = |cx: &mut gpui_kit::VisualTestContext| {
+            let brain = cx.debug_bounds("title-memory").unwrap();
+            cx.simulate_click(brain.center(), Modifiers::none());
+            assert!(cx.debug_bounds("memory-screen").is_none());
+        };
+
+        // The workspace remains usable before any agent starts.
+        open_memory(cx);
+        assert_scope(cx, None, None);
+        close_memory(cx);
+
+        let (agent, terminal, session) = workspace.update_in(cx, |ws, window, cx| {
+            let cwd = ws.space().root.clone();
+            let agent = ws.new_agent_pane(cwd.clone(), None, None, false, window, cx);
+            let session = ws.panes[&agent].session.as_ref().unwrap().clone();
+            session.update(cx, |session, _| session.suppress_backend_start());
+            let terminal = ws
+                .new_factory_pane(PaneKind::Terminal, cwd.join("terminal"), window, cx)
+                .unwrap();
+            ws.push_pane_tab(agent, window, cx);
+            ws.tab_mut().unwrap().state.set_built(
+                PaneTree::Split {
+                    axis: super::super::SplitAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(agent)),
+                    second: Box::new(PaneTree::Leaf(terminal)),
+                },
+                agent,
+            );
+            (agent, terminal, session)
+        });
+        let set_status = |text: &str, cx: &mut gpui_kit::VisualTestContext| {
+            session.update_in(cx, |session, window, cx| {
+                session.receive_for_test(
+                    vec![Incoming::Ui(UiRequest {
+                        id: "engram-status".into(),
+                        timeout: None,
+                        method: UiMethod::SetStatus {
+                            key: "engram".into(),
+                            text: Some(text.into()),
+                        },
+                    })],
+                    window,
+                    cx,
+                );
+            });
+        };
+        set_status("🧠 test-project · ✓ saved #42", cx);
+        for pane in [agent, terminal] {
+            workspace.update_in(cx, |ws, window, cx| ws.focus_pane(pane, window, cx));
+            open_memory(cx);
+            assert_scope(cx, Some("test-project"), Some(42));
+            close_memory(cx);
+        }
+        assert!(cx.debug_bounds("status-overflow").is_none());
+        set_status("🧠 memory disabled", cx);
+        draw_workspace_row(cx, 1200.);
+        assert!(cx.debug_bounds("status-overflow").is_some());
+        open_memory(cx);
+        assert_scope(cx, None, None);
+        close_memory(cx);
+    }
+
+    #[gpui::test]
+    fn workspace_subagents_include_inactive_tabs_and_splits_but_not_other_workspaces(
+        cx: &mut TestAppContext,
+    ) {
+        // Leave the displayed tab inert so these SessionViews remain cached
+        // fixtures; opening the screen should not start their processes.
+        let (handle, workspace) = test_workspace(
+            cx,
+            vec![space_with("A", &[1, 2, 3]), space_with("B", &[4])],
+            0,
+        );
+        let (left, right, another_tab, elsewhere) = cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        let mut agent = || {
+                            ws.new_agent_pane(std::env::temp_dir(), None, None, false, window, cx)
+                        };
+                        let (left, right, another_tab, elsewhere) =
+                            (agent(), agent(), agent(), agent());
+                        ws.spaces[0].tabs[1].state.set_built(
+                            PaneTree::Split {
+                                axis: super::super::SplitAxis::Horizontal,
+                                ratio: 0.5,
+                                first: Box::new(PaneTree::Leaf(left)),
+                                second: Box::new(PaneTree::Leaf(right)),
+                            },
+                            left,
+                        );
+                        ws.spaces[0].tabs[2]
+                            .state
+                            .set_built(PaneTree::Leaf(another_tab), another_tab);
+                        ws.spaces[1].tabs[0]
+                            .state
+                            .set_built(PaneTree::Leaf(elsewhere), elsewhere);
+                        (left, right, another_tab, elsewhere)
+                    })
+                })
+                .unwrap()
+        });
+        let cx = &mut workspace_visual(cx, &workspace);
+        draw_workspace_row(cx, 1200.);
+        let button = cx.debug_bounds("title-workspace-subagents").unwrap();
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+
+        assert!(cx.debug_bounds("workspace-subagents-empty").is_none());
+        // The visual-test API requires static selectors; allocate one per fixture pane.
+        let [left, right, another_tab, elsewhere] =
+            [left, right, another_tab, elsewhere].map(|id| {
+                let selector: &'static str =
+                    Box::leak(format!("workspace-subagents-session-{id}").into_boxed_str());
+                cx.debug_bounds(selector)
+            });
+        assert!(left.unwrap().top() < right.unwrap().top());
+        assert!(right.unwrap().top() < another_tab.unwrap().top());
+        assert!(elsewhere.is_none());
+        workspace.read_with(cx, |ws, cx| {
+            assert!(ws.sessions().iter().all(|session| {
+                let session = session.read(cx);
+                !session.backend_booting() && !session.backend_settled()
+            }));
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_subagents_aggregate_and_open_the_owning_session(cx: &mut TestAppContext) {
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1, 2, 3])], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        let [first, second] = workspace.update_in(cx, |ws, window, cx| {
+            [("running", 2, 3, 10), ("waiting", 4, 5, 20)].map(|(status, turns, tools, at)| {
+                let pane = ws.new_agent_pane(std::env::temp_dir(), None, None, false, window, cx);
+                let index = if status == "running" { 1 } else { 2 };
+                ws.spaces[0].tabs[index]
+                    .state
+                    .set_built(PaneTree::Leaf(pane), pane);
+                ws.panes[&pane]
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |session, cx| {
+                        session.suppress_backend_start();
+                        session.receive_for_test(
+                            vec![pi_rpc::Incoming::Ui(pi_rpc::UiRequest {
+                                id: "activity".into(),
+                                timeout: None,
+                                method: pi_rpc::UiMethod::SetWidget {
+                                    key: "gentle-agents".into(),
+                                    lines: Some(vec![serde_json::json!({
+                                "schema": gentle_core::activity::SCHEMA,
+                                "tasks": [{
+                                    "summary": {"id": "shared", "agent": "worker", "status": status,
+                                        "turns": turns, "toolCalls": tools, "lastActivityAt": at},
+                                    "thread": {"items": [{"kind": "note", "text": status}]}
+                                }]
+                            }).to_string()]),
+                                    placement: None,
+                                },
+                            })],
+                            window,
+                            cx,
+                        );
+                    });
+                pane
+            })
+        });
+        draw_workspace_row(cx, 1200.);
+        let click = |cx: &mut gpui_kit::VisualTestContext, selector| {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"));
+            cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
+        };
+        let selector = |kind, pane| -> &'static str {
+            Box::leak(format!("workspace-agent-{kind}-{pane}-shared").into_boxed_str())
+        };
+        click(cx, "title-workspace-subagents");
+        assert!(cx.debug_bounds("agents-totals-1-1-0-0-6-8").is_some());
+        for pane in [first, second] {
+            assert!(cx.debug_bounds(selector("session", pane)).is_some());
+        }
+        click(cx, "workspace-agent-activity-tab");
+        let first_thread = cx.debug_bounds(selector("activity", first)).unwrap();
+        let second_thread = cx.debug_bounds(selector("activity", second)).unwrap();
+        assert!(second_thread.top() < first_thread.top());
+        click(cx, "workspace-agent-agents-tab");
+        click(cx, selector("row", second));
+        click(cx, "workspace-agent-transcript");
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.overlay.is_none());
+            assert_eq!(ws.space().active, 2);
+            assert_eq!(ws.focused_pane(), Some(second));
+        });
+        assert!(cx.debug_bounds("agent-thread").is_some());
+        assert!(cx.debug_bounds("agents-totals-0-1-0-0-4-5").is_some());
+
+        // The action behind Cmd+Shift+A still toggles the original session
+        // view, not the workspace dashboard or either other session.
+        let toggle_local = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.dispatch_action(Box::new(crate::features::session::ToggleAgents), cx);
+            });
+        };
+        toggle_local(cx);
+        assert!(cx.debug_bounds("agent-thread").is_none());
+        toggle_local(cx);
+        assert!(cx.debug_bounds("agents-totals-0-1-0-0-4-5").is_some());
+        click(cx, "agents-tab");
+        assert!(cx.debug_bounds("agent-thread").is_none());
+        assert!(cx.debug_bounds(selector("session", second)).is_none());
     }
 
     /// Choosing a placement from the title bar's primary menu must keep the

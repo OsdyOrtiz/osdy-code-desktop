@@ -37,6 +37,13 @@ pub fn context_threshold(_cx: &gpui_kit::App) -> f64 {
 
 static GATE: Mutex<Gate> = Mutex::new(Gate::new());
 
+/// Audition a sound from the picker without changing the policy, consulting
+/// either switch, or requesting window attention. Use the shared player so
+/// previews and automatic alerts still cannot overlap.
+pub fn preview_sound(value: &str) {
+    sound::play(value.to_owned());
+}
+
 /// Play/attend per the user's Gentle Shell notifications.json policy.
 /// `window_active` = the app window is frontmost and focused.
 pub fn fire(alert: Alert, window_active: bool, cx: &mut gpui_kit::App) {

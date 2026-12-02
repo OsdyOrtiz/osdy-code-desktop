@@ -16,7 +16,7 @@ use crate::shared::ui;
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
-mod agents;
+pub(in crate::features) mod agents;
 mod attachments;
 mod builtins;
 mod events;
@@ -70,9 +70,6 @@ pub enum SessionEvent {
     /// A Gentle Shell command whose UI is terminal-only was run (typed or
     /// from the palette): open the app's own screen for it instead.
     OpenScreen(gentle_core::commands::Screen),
-    /// The session's Engram status was clicked: the Memory screen on the
-    /// project and memory it names.
-    OpenMemory(gentle_core::engram::MemoryTarget),
     /// The thinking level was set (and the backend took it): the window
     /// plays that level's surge.
     Effort(String),
@@ -393,6 +390,7 @@ impl SessionView {
                             || this.path_menu_key(&event.keystroke, window, cx)
                             || this.history_key(&event.keystroke, window, cx)
                             || this.slash_menu_key(&event.keystroke, window, cx)
+                            || this.effort_key(&event.keystroke, window, cx)
                     })
                     .unwrap_or(false);
                 if consumed {
@@ -527,6 +525,12 @@ impl SessionView {
         &self.cwd
     }
 
+    /// The project and observation named by the session's Engram status.
+    pub(crate) fn engram_status(&self) -> Option<(&str, gentle_core::engram::MemoryTarget)> {
+        let status = self.extension.statuses.get("engram")?;
+        Some((status, gentle_core::engram::status_target(status)?))
+    }
+
     #[cfg(test)]
     pub(crate) fn suppress_backend_start(&mut self) {
         self.backend.started = true;
@@ -555,6 +559,11 @@ impl SessionView {
     /// Pairs this agent with a browser tab; set before its backend starts.
     pub fn set_browser_tab(&mut self, name: String) {
         self.browser_tab = Some(name);
+    }
+
+    #[cfg(test)]
+    pub(in crate::features) fn expect_reply_for_test(&mut self) {
+        self.live.expect_reply("hello", Vec::new(), 0, true);
     }
 
     pub fn is_running(&self) -> bool {
@@ -587,7 +596,8 @@ impl SessionView {
 
     /// Something was said here, a turn is running or a saved conversation
     /// is about to be resumed: moving this agent to another folder loses it.
-    pub fn has_conversation(&self) -> bool {
+    #[cfg(test)]
+    fn has_conversation(&self) -> bool {
         self.transcript.running || !self.hero_shown() || self.backend.pending_session.is_some()
     }
 

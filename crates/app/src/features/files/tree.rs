@@ -142,9 +142,6 @@ pub enum FileTreeEvent {
     },
     /// Show the Git pane of this repository.
     OpenHistory(PathBuf),
-    /// The header's folder name: the owner should let the user pick another
-    /// root folder.
-    ChooseFolder,
     /// The search field: the owner should open its file finder.
     SearchFiles,
     /// The sidebar Sessions button: open the owner's session picker.
@@ -1729,16 +1726,12 @@ impl Render for FileTreeView {
             .flex_none()
             .child(
                 h_flex()
-                    .id("file-tree-change-folder")
                     .flex_1()
                     .min_w_0()
                     .h(rems(26. / 16.))
                     .ml_neg_1()
                     .px_1()
                     .gap_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(ui::surface_hover().opacity(0.6)))
                     .child(Icon::new(IconName::Folder).small().text_color(ui::muted()))
                     .child(
                         div()
@@ -1748,9 +1741,7 @@ impl Render for FileTreeView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::fg())
                             .child(self.name.clone()),
-                    )
-                    .tooltip(|window, cx| Tooltip::new(t("Change folder")).build(window, cx))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(FileTreeEvent::ChooseFolder))),
+                    ),
             )
             .when(files, |d| {
                 d.child(

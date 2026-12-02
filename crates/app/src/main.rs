@@ -80,8 +80,8 @@ fn main() {
     pi_rpc::set_login_path_file(shared::data_dir::app().map(|dir| dir.join("login-path.json")));
     // Windows can't rename a folder a process works in, and a shortcut may
     // start the app in its install folder: work from a neutral folder so an
-    // update can replace the install. The first tab still opens where the
-    // app was launched (`cli::default_cwd`).
+    // update can replace the install. A launch from a project can still use
+    // the original directory (`cli::implicit_launch_folder`).
     cli::remember_launch_dir();
     #[cfg(windows)]
     {

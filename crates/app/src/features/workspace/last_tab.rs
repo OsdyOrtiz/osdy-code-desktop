@@ -156,7 +156,7 @@ impl Workspace {
     }
 
     /// Workspace names are unique: they find one again after its index moved.
-    fn workspace_named(&self, name: &str) -> Option<usize> {
+    pub(super) fn workspace_named(&self, name: &str) -> Option<usize> {
         self.spaces.iter().position(|space| space.name == name)
     }
 }

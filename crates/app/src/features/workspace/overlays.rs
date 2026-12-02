@@ -15,6 +15,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
         if let Some((Overlay::Palette(view), _)) = &self.overlay {
             if view.read(cx).category() == category {
                 self.close_overlay(window, cx);
@@ -34,7 +37,7 @@ impl Workspace {
         let input = PaletteInput {
             commands,
             workspaces,
-            root: self.space().root.clone(),
+            root,
             category,
             tab_layout: self.tab_layout,
             browser_card,
@@ -98,8 +101,9 @@ impl Workspace {
             PaletteAction::Usage => self.open_usage(window, cx),
             PaletteAction::Docs => self.open_docs(window, cx),
             PaletteAction::History => {
-                let cwd = self.active_cwd(cx);
-                self.open_history(cwd, window, cx)
+                if let Some(cwd) = self.active_cwd(cx) {
+                    self.open_history(cwd, window, cx);
+                }
             }
             PaletteAction::Devices => self.devices.update(cx, |panel, cx| panel.show(cx)),
             PaletteAction::Settings => self.open_settings(window, cx),
@@ -109,7 +113,9 @@ impl Workspace {
             PaletteAction::OpenExplorer => self.open_explorer(window, cx),
             PaletteAction::NewTab => self.on_new_tab(&NewTab, window, cx),
             PaletteAction::NewWorktree => {
-                self.open_create_worktree(self.active_cwd(cx), None, window, cx)
+                if let Some(cwd) = self.active_cwd(cx) {
+                    self.open_create_worktree(cwd, None, window, cx);
+                }
             }
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
             PaletteAction::NewCanvasTab => self.on_new_canvas_tab(&NewCanvasTab, window, cx),
@@ -173,8 +179,9 @@ impl Workspace {
                 name,
                 pick_folder: false,
             } => {
-                let root = self.active_cwd(cx);
-                self.create_workspace(Some(name), root, window, cx);
+                if let Some(root) = self.active_cwd(cx) {
+                    self.create_workspace(Some(name), root, window, cx);
+                }
             }
             PaletteAction::CreateWorkspace {
                 name,
@@ -194,7 +201,12 @@ impl Workspace {
             self.close_overlay(window, cx);
             return;
         }
-        let dir = self.active_cwd(cx);
+        let Some(dir) = self.active_cwd(cx) else {
+            if self.overlay.is_none() {
+                self.pick_workspace_folder(None, window, cx);
+            }
+            return;
+        };
         let view = cx.new(|cx| ExplorerView::new(dir, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -319,11 +331,13 @@ impl Workspace {
             }
             Screen::Changes => {
                 let cwd = match &session {
-                    Some(session) => session.read(cx).cwd().clone(),
+                    Some(session) => Some(session.read(cx).cwd().clone()),
                     None => self.active_cwd(cx),
                 };
-                self.close_overlay(window, cx);
-                self.open_review(cwd, window, cx);
+                if let Some(cwd) = cwd {
+                    self.close_overlay(window, cx);
+                    self.open_review(cwd, window, cx);
+                }
             }
             Screen::Tower => {
                 self.close_overlay(window, cx);
@@ -343,8 +357,9 @@ impl Workspace {
         match open {
             Some(id) => self.reveal_pane(id, window, cx),
             None => {
-                let cwd = self.active_cwd(cx);
-                self.open_tab(PaneKind::Tower, cwd, None, None, window, cx);
+                if let Some(cwd) = self.active_cwd(cx) {
+                    self.open_tab(PaneKind::Tower, cwd, None, None, window, cx);
+                }
             }
         }
     }
@@ -382,7 +397,9 @@ impl Workspace {
     /// it; its backend is started (probe included) first.
     pub(crate) fn open_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_active_session(window, cx);
-        let cwd = self.active_cwd(cx);
+        let Some(cwd) = self.active_cwd(cx) else {
+            return;
+        };
         let session = self.active_session();
         let current = session.as_ref().and_then(|t| t.read(cx).session_file());
         let view = cx.new(|cx| SessionsView::new(cwd, current, session, window, cx));
@@ -400,7 +417,7 @@ impl Workspace {
                 SessionsEvent::Open { path, cwd } => {
                     this.close_overlay(window, cx);
                     let path = path.clone();
-                    if *cwd == this.active_cwd(cx) {
+                    if Some(cwd) == this.active_cwd(cx).as_ref() {
                         if let Some(tab) = this.active_session() {
                             tab.update(cx, |s, cx| s.open_session(path, cx));
                         }
@@ -513,7 +530,9 @@ impl Workspace {
 
     pub(super) fn open_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_active_session(window, cx);
-        let cwd = self.active_cwd(cx);
+        let Some(cwd) = self.active_cwd(cx) else {
+            return;
+        };
         let models = self
             .active_session()
             .map(|t| t.read(cx).model_choices())
@@ -612,7 +631,7 @@ impl Workspace {
     /// tab when its Gentle Shell reports it.
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_active_session(window, cx);
-        let cwd = self.active_cwd(cx);
+        let cwd = self.setup_cwd(cx);
         let session = self.active_session();
         let workspace = cx.entity();
         let view = cx.new(|cx| SettingsView::new(cwd, workspace, self, session, window, cx));
@@ -696,7 +715,9 @@ impl Workspace {
     }
 
     pub(super) fn open_docs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.space().root.clone();
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
         let skill = self.docs_skill_dir(cx);
         let view = cx.new(|cx| DocsView::new(root.clone(), skill, window, cx));
         let subscription = cx.subscribe_in(
@@ -764,7 +785,7 @@ impl Workspace {
     }
 
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.active_cwd(cx);
+        let cwd = self.setup_cwd(cx);
         let view = cx.new(|cx| ProvidersView::new(cwd, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -877,10 +898,16 @@ impl Workspace {
             }
             OnboardingEvent::Terminal(command) => {
                 self.close_overlay(window, cx);
-                let home = dirs::home_dir().unwrap_or_else(|| self.active_cwd(cx));
+                let home = dirs::home_dir().unwrap_or_else(|| self.setup_cwd(cx));
                 self.open_setup_terminal(home, command.clone(), window, cx);
             }
         }
+    }
+
+    /// Global setup and sign-in don't need a workspace; their probes work
+    /// from a neutral directory without creating a workspace or session.
+    fn setup_cwd(&self, cx: &App) -> PathBuf {
+        self.active_cwd(cx).unwrap_or_else(std::env::temp_dir)
     }
 
     /// A terminal tab in `cwd` (where its agents run) with `command` typed at

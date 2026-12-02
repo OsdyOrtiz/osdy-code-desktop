@@ -2790,15 +2790,53 @@ fn a_composer_file_tile_keeps_its_remove_button(cx: &mut TestAppContext) {
     );
 }
 
-/// Attaching an image types nothing into the composer, so the strip above it
-/// is the only list of what will be sent; removing one from the strip leaves
-/// the rest, in the strip's own order.
+/// S3: a paste at the caret references the numbered thumbnail, even if the
+/// caret moves before the clipboard image finishes loading. Repeating the
+/// paste references the same thumbnail rather than adding an image payload.
 #[gpui::test]
-fn images_attach_without_text_and_the_strip_is_what_is_sent(cx: &mut TestAppContext) {
+fn image_references_follow_the_paste_caret_and_share_a_thumbnail(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    type_text(&view, cx, "📎one two");
+    let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec());
+    let item = gpui_kit::ClipboardItem::new_image(&image);
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            let after_one = "📎one".len();
+            state.set_selected_range(after_one..after_one, cx);
+        });
+        assert!(view.paste_clipboard(&item, window, cx));
+        view.composer.update(cx, |state, cx| {
+            state.set_cursor_position(Position::new(0, 0), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "📎one [Image 1] two");
+    assert_eq!(composer_tokens(&view, cx)[0].1, "[Image 1]");
+    bounds(cx, "composer-image-0");
+
+    view.update_in(cx, |view, window, cx| {
+        assert!(view.paste_clipboard(&item, window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "[Image 1] 📎one [Image 1] two");
+    assert_eq!(composer_tokens(&view, cx).len(), 2);
+    assert!(cx.debug_bounds("composer-image-1").is_none());
+
+    click(cx, "attachment-remove-0");
+    assert_eq!(composer_text(&view, cx), "📎one two");
+    assert!(composer_tokens(&view, cx).is_empty());
+    assert!(cx.debug_bounds("composer-image-0").is_none());
+}
+
+/// S3: the shared drop/picker attachment path keeps the image strip and the
+/// references in payload order; × removes its reference and shifts later ones.
+#[gpui::test]
+fn image_references_renumber_with_the_attachment_tiles(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     let first = Attachment::from_bytes("a.png", PNG.to_vec()).unwrap();
     let second = Attachment::from_bytes("b.jpeg", JPEG.to_vec()).unwrap();
-    let second_key = second.key;
+    #[cfg(unix)]
+    let second_payload = second.payload();
     view.update_in(cx, |view, window, cx| {
         view.attach(
             vec![Ok(Loaded::Image(first)), Ok(Loaded::Image(second))],
@@ -2806,18 +2844,36 @@ fn images_attach_without_text_and_the_strip_is_what_is_sent(cx: &mut TestAppCont
             cx,
         );
     });
-    let text = |cx: &mut VisualTestContext| {
-        view.read_with(cx, |view, cx| view.composer.read(cx).value().to_string())
-    };
-    assert_eq!(text(cx), "", "attaching an image types nothing");
-    assert_eq!(view.read_with(cx, |view, _| view.attachments.len()), 2);
+    assert_eq!(composer_text(&view, cx).trim(), "[Image 1] [Image 2]");
+    bounds(cx, "composer-image-0");
+    bounds(cx, "composer-image-1");
 
-    view.update_in(cx, |view, _, cx| view.remove_attachment(0, cx));
-    assert_eq!(text(cx), "", "removing one types nothing either");
-    let sent: Vec<u64> = view.read_with(cx, |view, _| {
-        view.attachments.iter().map(|a| a.key).collect()
-    });
-    assert_eq!(sent, vec![second_key], "the strip's images, in its order");
+    click(cx, "attachment-remove-0");
+    assert_eq!(composer_text(&view, cx).trim(), "[Image 1]");
+    assert_eq!(composer_tokens(&view, cx)[0].1, "[Image 1]");
+    bounds(cx, "composer-image-0");
+    assert!(cx.debug_bounds("composer-image-1").is_none());
+    #[cfg(unix)]
+    {
+        let backend = Backend::start(&view, cx);
+        press_enter(&view, cx);
+        backend.settle(&view, cx, |kinds| kinds.iter().any(|kind| kind == "prompt"));
+        let log = std::fs::read_to_string(&backend.log).unwrap();
+        backend.stop(&view, cx);
+        let mut prompts = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|command| command["type"] == "prompt");
+        let mut prompt = prompts.next().expect("a prompt was sent");
+        prompt.as_object_mut().unwrap().remove("id");
+        assert_eq!(
+            prompt,
+            json!({"type": "prompt", "message": "[Image 1]", "images": [second_payload]}),
+        );
+        assert!(prompts.next().is_none());
+        assert!(composer_text(&view, cx).is_empty());
+        assert!(cx.debug_bounds("composer-image-0").is_none());
+    }
 }
 
 /// S1: a copied file that is not an image pastes as a file attachment, like
@@ -4757,6 +4813,56 @@ fn user_texts(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<Str
     })
 }
 
+/// Shift+Tab in the focused composer moves a reasoning model to its next
+/// effort level and sends it; plain Tab and a non-reasoning model leave the
+/// level alone.
+#[cfg(unix)]
+#[gpui::test]
+fn shift_tab_in_the_composer_cycles_the_effort(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let reasoning = |on: bool| crate::features::session::state::ModelInfo {
+        provider: "anthropic".into(),
+        id: "claude".into(),
+        name: "Claude".into(),
+        context_window: 200_000,
+        reasoning: on,
+        images: true,
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.models.current = Some(reasoning(false));
+        view.models.thinking_levels = ["off", "low", "high"].map(String::from).to_vec();
+        view.models.thinking = "high".into();
+        let handle = gpui_kit::Focusable::focus_handle(&view.composer, cx);
+        window.focus(&handle, cx);
+    });
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.models.thinking.clone()),
+        "high"
+    );
+    view.update(cx, |view, _| view.models.current = Some(reasoning(true)));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.models.thinking.clone()),
+        "high"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    // Wraps from the last level back to the first.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.models.thinking.clone()),
+        "off"
+    );
+    let read = backend.settle(&view, cx, |read| {
+        read.iter().any(|command| command == "set_thinking_level")
+    });
+    assert_eq!(
+        read.iter().filter(|c| *c == "set_thinking_level").count(),
+        1,
+        "it read {read:?}"
+    );
+}
+
 /// Changing the model or the thinking level (the Profiles screen) re-reads
 /// the session's state, but not its conversation, which they cannot change.
 #[cfg(unix)]
@@ -5127,10 +5233,8 @@ fn only_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
 
 /// A tab as the workspace pane draws it: the agent's view, cached, with its
 /// live layer over it.
-#[cfg(unix)]
 struct Pane(Entity<SessionView>);
 
-#[cfg(unix)]
 impl gpui_kit::Render for Pane {
     fn render(
         &mut self,
@@ -5313,6 +5417,60 @@ fn loaded_tool_and_shell_cards_show_their_title_subject_and_line_count(cx: &mut 
 
     click(cx, "step-row:Run the tests:cargo test");
     assert!(drawn(cx, "fold:12 earlier lines"));
+}
+
+#[gpui::test]
+fn live_action_sprite_tracks_running_tools(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        Pane(cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view
+        }))
+    });
+    let view = pane.read_with(cx, |pane, _| pane.0.clone());
+    let send = |cx: &mut VisualTestContext, event: Value| {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch(vec![pi_rpc::Incoming::Event(event)], window, cx);
+        });
+    };
+    let start = |name: &str| {
+        json!({
+            "type": "tool_execution_start", "toolCallId": name, "toolName": name, "args": {},
+        })
+    };
+    let end = |name: &str| {
+        json!({
+            "type": "tool_execution_end", "toolCallId": name, "toolName": name, "result": {},
+        })
+    };
+
+    // Execution events are independent of the turn/streaming markers.
+    send(cx, start("read"));
+    assert!(drawn(cx, "live-action-sprite:Read"));
+
+    send(cx, json!({"type": "agent_start"}));
+    send(cx, start("bash"));
+    // Even if Pi starts streaming the next message, the latest tool wins.
+    send(
+        cx,
+        json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+    );
+    assert!(drawn(cx, "live-action-sprite:Command"));
+    assert!(!drawn(cx, "live-action-sprite:Read"));
+    assert!(!drawn(cx, "live-action-sprite:Thinking"));
+
+    send(cx, end("bash"));
+    assert!(drawn(cx, "live-action-sprite:Read"));
+    assert!(!drawn(cx, "live-action-sprite:Command"));
+
+    send(cx, end("read"));
+    assert!(drawn(cx, "live-action-sprite:Thinking"));
+    assert!(!drawn(cx, "live-action-sprite:Read"));
 }
 
 /// A running tool's card follows its output: the line count it shows is the

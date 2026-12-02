@@ -45,8 +45,9 @@ impl Workspace {
     }
 
     pub(super) fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.active_cwd(cx);
-        self.open_tab(PaneKind::Agent, cwd, None, None, window, cx);
+        if let Some(cwd) = self.active_cwd(cx) {
+            self.open_tab(PaneKind::Agent, cwd, None, None, window, cx);
+        }
     }
 
     pub(super) fn on_new_terminal_tab(
@@ -55,8 +56,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cwd = self.active_cwd(cx);
-        self.open_tab(PaneKind::Terminal, cwd, None, None, window, cx);
+        if let Some(cwd) = self.active_cwd(cx) {
+            self.open_tab(PaneKind::Terminal, cwd, None, None, window, cx);
+        }
     }
 
     pub(super) fn on_new_canvas_tab(
@@ -65,8 +67,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cwd = self.active_cwd(cx);
-        self.open_tab(PaneKind::Canvas, cwd, None, None, window, cx);
+        if let Some(cwd) = self.active_cwd(cx) {
+            self.open_tab(PaneKind::Canvas, cwd, None, None, window, cx);
+        }
     }
 
     pub(super) fn on_new_browser_tab(
@@ -79,8 +82,9 @@ impl Workspace {
     }
 
     pub(super) fn open_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.root().to_path_buf();
-        self.open_tab(PaneKind::Browser, root, None, None, window, cx);
+        if let Some(root) = self.root().map(Path::to_path_buf) {
+            self.open_tab(PaneKind::Browser, root, None, None, window, cx);
+        }
     }
 
     pub(super) fn on_new_browser_card(
@@ -89,7 +93,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_blank_card(window, cx);
+        if self.current_space().is_some() {
+            self.open_blank_card(window, cx);
+        }
     }
 
     pub(super) fn on_close_tab(
@@ -98,18 +104,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let active = self.space().active;
-        self.close_tab(active, window, cx);
+        if let Some(space) = self.current_space() {
+            self.close_tab(space.active, window, cx);
+        }
     }
 
     pub(super) fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
-        let space = self.space();
+        let Some(space) = self.current_space() else {
+            return;
+        };
         let next = (space.active + 1) % space.tabs.len().max(1);
         self.activate(next, window, cx);
     }
 
     pub(super) fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
-        let space = self.space();
+        let Some(space) = self.current_space() else {
+            return;
+        };
         let len = space.tabs.len().max(1);
         let prev = (space.active + len - 1) % len;
         self.activate(prev, window, cx);
@@ -242,7 +253,7 @@ impl Workspace {
     }
 
     /// Configuration's Files style: the expanded dock, its icon rail, or
-    /// hidden. Hidden keeps the last style for the title-bar toggle and ⌘B.
+    /// hidden. Hidden keeps the last style for the Toggle Sidebar action.
     pub(super) fn set_files_sidebar_style(
         &mut self,
         shown: bool,
@@ -317,7 +328,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(factory) = PaneFactories::get(cx).commit_diff else {
+        let Some(factory) = PaneFactories::get(cx)
+            .commit_diff
+            .filter(|_| self.current_space().is_some())
+        else {
             return;
         };
         let item = factory(action, window, cx);

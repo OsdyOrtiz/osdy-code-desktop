@@ -1697,7 +1697,7 @@ mod tests {
 
     #[test]
     fn palette_follows_the_theme() {
-        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = crate::shared::themes::test_catalog();
         let find = |name: &str| catalog.iter().find(|t| t.name == name).unwrap();
         let cute = Palette::new(find("Gentleman-Cute"), clear_at(0.));
         assert!(!cute.light);
@@ -1710,7 +1710,7 @@ mod tests {
 
     #[test]
     fn transparency_fades_glass_but_not_text_or_modals() {
-        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = crate::shared::themes::test_catalog();
         let cute = catalog.iter().find(|t| t.name == "Gentleman-Cute").unwrap();
         let (solid, clear) = (
             Palette::new(cute, clear_at(0.)),
@@ -1734,7 +1734,7 @@ mod tests {
 
     #[test]
     fn extreme_transparency_makes_glass_clearer_without_capping_opacity() {
-        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = crate::shared::themes::test_catalog();
         for name in ["Gentleman-Cute", "Mapache Neon Tokyo"] {
             let theme = catalog.iter().find(|t| t.name == name).unwrap();
             let safe = Palette::new(theme, clear_at(SAFE_TRANSPARENCY));
@@ -1768,7 +1768,7 @@ mod tests {
 
     #[test]
     fn scene_sky_allows_a_clearer_panel_at_the_aa_limit() {
-        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = crate::shared::themes::test_catalog();
         let theme = catalog
             .iter()
             .find(|t| t.name == "Mapache Neon Tokyo")
@@ -1786,7 +1786,7 @@ mod tests {
 
     #[test]
     fn chrome_follows_transparency_and_text_areas_hold_their_floor() {
-        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = crate::shared::themes::test_catalog();
         let cute = catalog.iter().find(|t| t.name == "Gentleman-Cute").unwrap();
         let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
         let fade = |solid: f32, floor: f32, clear: f32| solid - (solid - floor) * clear;
@@ -1883,7 +1883,7 @@ mod tests {
 
         // Text needs 4.5:1; hints, status colors and input borders need 3:1.
         // Test against the theme's sky and bg, or black and white otherwise.
-        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = crate::shared::themes::test_catalog();
         let mut failures = Vec::new();
         for theme in &catalog {
             let backdrops = match &theme.background {
@@ -1913,7 +1913,7 @@ mod tests {
     #[test]
     fn ink_that_already_reads_is_left_alone() {
         // Gentleman-Cute's own text colors read on their glass: no nudge.
-        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = crate::shared::themes::test_catalog();
         let cute = catalog.iter().find(|t| t.name == "Gentleman-Cute").unwrap();
         let p = Palette::new(cute, Glass::DEFAULT);
         assert_eq!(p.fg, Hsla::from(rgb(cute.fg)));
@@ -1924,7 +1924,7 @@ mod tests {
     fn linux_default_keeps_glass_readable_without_desktop_blur() {
         // Linux compositors rarely blur behind a window (X11 never does), so
         // until the user moves the slider the desktop must not read through.
-        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = crate::shared::themes::test_catalog();
         let cute = catalog.iter().find(|t| t.name == "Gentleman-Cute").unwrap();
         let p = Palette::new(cute, Glass::DEFAULT);
         for surface in [p.window_bg, p.panel, p.surface] {
@@ -1976,7 +1976,7 @@ mod tests {
 
     #[test]
     fn oled_surfaces_stay_true_black_at_any_transparency() {
-        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let catalog = crate::shared::themes::test_catalog();
         let oled = catalog
             .iter()
             .find(|t| t.name == crate::shared::themes::OLED_THEME)

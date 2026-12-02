@@ -1,10 +1,12 @@
 //! `Render` for the workspace window.
 
 use super::*;
+use crate::shared::i18n::t;
 use gentle_core::workspaces::{
     SIDEBAR_MIN_WIDTH,
     layout::{CHAT_MIN_WIDTH, DockOverlay, WidthAllocation},
 };
+use gpui_kit::component::Selectable as _;
 use sidebar_motion::ROW_GAP;
 
 /// The title bar's height; overlay screens open below it.
@@ -218,6 +220,7 @@ impl Render for Workspace {
         }
         self.acknowledge_completion(window);
         let has_files_sidebar = self.sidebar.is_some();
+        let has_workspace = self.current_space().is_some();
         let vertical_tabs = self.tabs_sidebar_visible();
         let scale = f32::from(window.rem_size()) / 16.;
         let window_px_at_100 = f32::from(window.viewport_size().width) / scale;
@@ -229,10 +232,8 @@ impl Render for Workspace {
         let files_fraction = self.files_sidebar_fraction(now);
         let layout = self.sidebar_layout(window_px_at_100, scale, files_fraction, cx);
         self.files_dock_placement(layout);
-        let files_shown = self.sidebar_visible && !self.files_sidebar_motion.suspended;
         let files_width = layout.right_dock.width * files_fraction;
         let files_gap = layout.right_dock.gap * files_fraction;
-        let automatic_compact = layout.tabs_compact && !self.sidebar_compact;
         let files_resizing = self.sidebar_drag_active(Side::Files, cx);
         let files_sidebar = self.sidebar.clone().filter(|_| files_width > 0.);
         // The dock can disappear without changing the user's visibility preference.
@@ -428,18 +429,26 @@ impl Render for Workspace {
                                     .w_0()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_empty_area_menu(event.position, window, cx);
-                                        }),
-                                    )
-                                    .child(self.render_workspace_chip(cx))
+                                    .when(has_workspace, |row| {
+                                        row.on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                |this, event: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_empty_area_menu(
+                                                        event.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .child(self.render_workspace_chip(cx))
+                                    })
                                     .when(vertical_tabs, |row| {
                                         row.child(self.new_tab_button("title-new-tab", None, cx))
                                     })
-                                    .when(!vertical_tabs, |row| {
+                                    .when(has_workspace && !vertical_tabs, |row| {
                                         row.child(
                                             div()
                                                 .flex_none()
@@ -499,9 +508,13 @@ impl Render for Workspace {
                                         cx,
                                     ))
                                     .children(self.render_tray(cx))
+                                    .when(has_workspace, |row| {
+                                        row.child(self.render_memory_button(cx))
+                                    })
                                     .child({
                                         let weak = cx.entity().downgrade();
                                         div()
+                                            .debug_selector(|| "title-notices".into())
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
                                             })
@@ -524,86 +537,25 @@ impl Render for Workspace {
                                                 cx,
                                             ))
                                     })
-                                    .when(vertical_tabs && !automatic_compact, |row| {
+                                    .child(self.render_usage_and_workspace_agents(cx))
+                                    .when(has_workspace, |row| {
                                         row.child(
-                                            div()
-                                                .debug_selector(|| "toggle-tab-sidebar".into())
-                                                .child(
-                                                    Button::new("toggle-tab-sidebar")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(Icon::new(if self.sidebar_compact {
-                                                            IconName::PanelLeftOpen
-                                                        } else {
-                                                            IconName::PanelLeftClose
-                                                        }))
-                                                        .tooltip(crate::shared::i18n::t(
-                                                            if self.sidebar_compact {
-                                                                "Expand workspace sidebar"
-                                                            } else {
-                                                                "Compact workspace sidebar"
-                                                            },
-                                                        ))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.toggle_sidebar_compact(cx)
-                                                        })),
-                                                ),
+                                            Button::new("open-palette")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(Icon::new(IconName::Command))
+                                                .tooltip(
+                                                    crate::shared::i18n::t("Commands ({shortcut})")
+                                                        .replace("{shortcut}", &ui::shortcut("K")),
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.on_open_palette(&OpenPalette, window, cx)
+                                                })),
                                         )
                                     })
-                                    .child(
-                                        Button::new("open-palette")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(IconName::Command))
-                                            .tooltip(
-                                                crate::shared::i18n::t("Commands ({shortcut})")
-                                                    .replace("{shortcut}", &ui::shortcut("K")),
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_open_palette(&OpenPalette, window, cx)
-                                            })),
-                                    )
                                     // The screens behind one menu; it's lit while
                                     // one of them is open.
-                                    .child(self.render_screens_menu(cx))
-                                    .when(has_files_sidebar, |d| {
-                                        d.child(
-                                            div().debug_selector(|| "toggle-sidebar".into()).child(
-                                                Button::new("toggle-sidebar")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(Icon::new(
-                                                        if !files_shown
-                                                            || self.files_sidebar_compact
-                                                        {
-                                                            IconName::PanelRightOpen
-                                                        } else {
-                                                            IconName::PanelRightClose
-                                                        },
-                                                    ))
-                                                    .tooltip(crate::shared::i18n::t(
-                                                        if !files_shown {
-                                                            "Show Files sidebar"
-                                                        } else if self.files_sidebar_compact {
-                                                            "Expand Files sidebar"
-                                                        } else {
-                                                            "Compact Files sidebar"
-                                                        },
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if !files_shown {
-                                                                this.request_sidebar(cx);
-                                                            } else {
-                                                                this.toggle_files_sidebar_compact(
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    )),
-                                            ),
-                                        )
-                                    }),
+                                    .child(self.render_screens_menu(cx)),
                             ),
                     ),
             )
@@ -698,6 +650,7 @@ impl Render for Workspace {
                     Overlay::Palette(view) => (view.clone().into_any_element(), false),
                     Overlay::Explorer(view) => (view.clone().into_any_element(), false),
                     Overlay::Usage(view) => (view.clone().into_any_element(), false),
+                    Overlay::WorkspaceAgents(view) => (view.clone().into_any_element(), false),
                     Overlay::Memory(view) => (view.clone().into_any_element(), false),
                     Overlay::Docs(view) => (view.clone().into_any_element(), false),
                     Overlay::Settings(view) => (view.clone().into_any_element(), false),
@@ -744,6 +697,63 @@ impl Render for Workspace {
 }
 
 impl Workspace {
+    /// Memory follows the same agent selection as the other workspace screens,
+    /// even when a non-agent pane has focus.
+    fn render_memory_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = cx.entity().downgrade();
+        div()
+            .id("title-memory-tooltip")
+            .debug_selector(|| "title-memory".into())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(move |window, cx| {
+                // Read the live status instead of redrawing the chrome on every
+                // extension status update.
+                let session = workspace
+                    .upgrade()
+                    .and_then(|ws| ws.read(cx).active_session());
+                let tip = session
+                    .as_ref()
+                    .and_then(|session| session.read(cx).engram_status())
+                    .map_or_else(
+                        || t("Open Memory").to_string(),
+                        |(status, target)| {
+                            let opens = match (target.observation, target.project) {
+                                (Some(id), _) => {
+                                    t("Open memory #{id}").replace("{id}", &id.to_string())
+                                }
+                                (None, Some(project)) => {
+                                    t("Open {project}'s memories").replace("{project}", &project)
+                                }
+                                (None, None) => t("Open Memory").to_string(),
+                            };
+                            format!("{status}\n{opens}")
+                        },
+                    );
+                Tooltip::new(tip).build(window, cx)
+            })
+            .child(
+                view::title_button("title-memory", IconName::Brain)
+                    .selected(matches!(self.overlay, Some((Overlay::Memory(_), _))))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if matches!(this.overlay, Some((Overlay::Memory(_), _))) {
+                            this.close_overlay(window, cx);
+                        } else {
+                            let (cwd, target) = this.active_session().map_or_else(
+                                || (this.active_cwd(cx), Default::default()),
+                                |session| {
+                                    let session = session.read(cx);
+                                    let target = session.engram_status().map(|(_, target)| target);
+                                    (Some(session.cwd().clone()), target.unwrap_or_default())
+                                },
+                            );
+                            if let Some(cwd) = cwd {
+                                this.open_memory(cwd, target, window, cx);
+                            }
+                        }
+                    })),
+            )
+    }
+
     /// The title bar's device panel button, while "Use devices" is on.
     fn render_devices_button(&self, open: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !crate::features::devices::hub(cx).read(cx).prefs().enabled {

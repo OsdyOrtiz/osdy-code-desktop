@@ -254,6 +254,20 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Context threshold" => "Umbral de contexto",
         "{percent} % (fixed by Gentle Shell)" => "{percent} % (fijado por Gentle Shell)",
         "Sounds" => "Sonidos",
+        "Choose file…" => "Elegí un archivo…",
+        "Success" => "Éxito",
+        "Attention" => "Atención",
+        "Preview sound" => "Probá el sonido",
+        "Remove custom sound" => "Quitá el sonido personalizado",
+        "Choose a local audio file with a supported path." => {
+            "Elegí un archivo de audio local con una ruta compatible."
+        }
+        "Could not open the sound file picker." => {
+            "No se pudo abrir el selector de archivos de audio."
+        }
+        "Use a .wav file for playback across platforms." => {
+            "Usá un archivo .wav para que el sonido funcione en todas las plataformas."
+        }
         "Master switch, off by default. Off also stops the Dock bounce / taskbar flash while the app is in the background." => {
             "Interruptor general, desactivado de forma predeterminada. Al desactivarlo, el icono del Dock no rebota y la barra de tareas no parpadea cuando la app está en segundo plano."
         }
@@ -270,8 +284,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "notifications.json isn't valid for Gentle Shell, so sounds are off. A change here replaces it with the default preset." => {
             "Gentle Shell no reconoce el formato de notifications.json, así que los sonidos están desactivados. Si haces un cambio aquí, se reemplazará el archivo por la configuración predeterminada."
         }
-        "notifications.json can't be read, so sounds are off. A change here rewrites it with the default preset." => {
-            "No se puede leer notifications.json, así que los sonidos están desactivados. Si haces un cambio aquí, se reescribirá el archivo con la configuración predeterminada."
+        "notifications.json can't be read, so sounds are off. Changing a switch can rewrite it with the default preset." => {
+            "No se puede leer notifications.json, así que los sonidos están desactivados. Si cambiás un interruptor, el archivo puede reescribirse con la configuración predeterminada."
         }
         "Same file as /gentle:customize in the terminal. Gentle Shell plays nothing for app tabs (RPC), so the app plays the same tones itself; other events (failures, subagents) keep their terminal settings." => {
             "Es el mismo archivo que usa /gentle:customize en la terminal. Gentle Shell no reproduce sonidos en las pestañas de la app (RPC), así que la app reproduce los mismos tonos. Otros eventos (errores, subagentes) conservan los ajustes de la terminal."

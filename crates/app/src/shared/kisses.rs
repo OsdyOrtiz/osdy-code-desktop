@@ -2,6 +2,7 @@
 //! composer flights, a heart for the finale stamp, and a shared painter
 //! for the hydration drops.
 
+use gentle_core::paw::PAW;
 use gentle_core::typing_effects::{self, TypingEffects};
 use gentle_core::typing_kisses::{self, TypingKisses};
 use gpui_kit::*;
@@ -61,16 +62,6 @@ pub fn set_typing(choice: TypingKisses, cx: &mut App) {
 }
 
 // In these grids, # is the fill, o the darker edge, and . is transparent.
-const PAW: [&str; 8] = [
-    "..oo.oo..",
-    "..##.##..",
-    "oo.....oo",
-    "#o..o..o#",
-    "...o#o...",
-    "..o###o..",
-    ".o#####o.",
-    "..ooooo..",
-];
 const EIGHTH_NOTE: [&str; 8] = [
     "...o..", "...#o.", "...##o", "...#.o", "...#..", ".oo#..", "o###..", ".oo...",
 ];

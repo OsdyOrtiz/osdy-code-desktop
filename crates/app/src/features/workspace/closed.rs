@@ -337,6 +337,7 @@ mod tests {
                 let closed = Closed::unbuilt(1, 3, 1, false, description, "Closed".into()).unwrap();
                 // Drive the real reopen operation without startup, persistence or a real PTY.
                 let workspace = cx.new(|cx| Workspace {
+                    choosing_workspace: false,
                     spaces: vec![source, target],
                     current: 0,
                     panes: HashMap::new(),

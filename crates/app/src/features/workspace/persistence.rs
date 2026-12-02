@@ -3,11 +3,11 @@
 use super::*;
 
 impl Workspace {
-    pub(super) fn active_cwd(&self, cx: &App) -> PathBuf {
+    pub(super) fn active_cwd(&self, cx: &App) -> Option<PathBuf> {
         self.focused_pane()
             .and_then(|id| self.panes.get(&id))
             .map(|pane| self.pane_cwd(pane, cx))
-            .unwrap_or_else(|| self.space().root.clone())
+            .or_else(|| self.root().map(Path::to_path_buf))
     }
 
     /// The agent the screens act on: the focused pane's, else the first agent
@@ -34,7 +34,10 @@ impl Workspace {
         if self.active_session().is_some() {
             return;
         }
-        let unbuilt = self.space().tabs.iter().position(|tab| {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let unbuilt = space.tabs.iter().position(|tab| {
             tab.state.unbuilt().is_some_and(|saved| {
                 saved
                     .layout
@@ -139,6 +142,9 @@ impl Workspace {
 
     pub(super) fn save_now(&mut self, cx: &App) {
         self.save_task = None;
+        if self.current_space().is_none() {
+            return;
+        }
         if let Err(err) = workspaces::save(&self.snapshot(cx)) {
             eprintln!("gentle-shell-gpui: could not save workspaces: {err}");
         }
@@ -146,7 +152,7 @@ impl Workspace {
 
     /// Save soon, at most once per half second.
     pub(super) fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        if self.save_task.is_some() {
+        if self.current_space().is_none() || self.save_task.is_some() {
             return;
         }
         self.save_task = Some(cx.spawn(async move |this, cx| {

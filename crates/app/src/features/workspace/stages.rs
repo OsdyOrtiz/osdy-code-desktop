@@ -177,8 +177,9 @@ impl Workspace {
         match session {
             Some(session) => session.update(cx, |s, cx| s.run_prompt(prompt, cx)),
             None => {
-                let cwd = self.active_cwd(cx);
-                self.open_tab(PaneKind::Agent, cwd, Some(prompt), None, window, cx);
+                if let Some(cwd) = self.active_cwd(cx) {
+                    self.open_tab(PaneKind::Agent, cwd, Some(prompt), None, window, cx);
+                }
             }
         }
     }
@@ -779,7 +780,11 @@ impl Workspace {
                             let _ = reply.send(error("bad_op", "open needs a URL for a new page"));
                             return;
                         };
-                        let root = self.root().display().to_string();
+                        let Some(root) = self.root() else {
+                            let _ = reply.send(error("unavailable", t("Select a workspace")));
+                            return;
+                        };
+                        let root = root.display().to_string();
                         let panel = cx.new(|cx| {
                             let mut panel = BrowserPanel::new(url, None, cx);
                             panel.set_name(name.clone(), cx);
@@ -1648,6 +1653,7 @@ pub(super) mod tests {
             handle.update(cx, |_, window, cx| {
                 let root = std::env::temp_dir();
                 let workspace = cx.new(|cx| Workspace {
+                    choosing_workspace: false,
                     spaces: vec![Space::new("Pages".into(), root)],
                     current: 0,
                     panes: HashMap::new(),
@@ -4758,6 +4764,42 @@ pub(super) mod tests {
                 assert_eq!(layout(cx), before);
                 assert_eq!(workspace.read(cx).focused_pane(), Some(second));
             }
+        });
+    }
+
+    #[gpui::test]
+    fn chooser_defers_restored_browser_tabs_until_selection(cx: &mut TestAppContext) {
+        use crate::features::workspace::{PaneTree, SavedTab, Tab, TabState};
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                let root = w.space().root.clone();
+                w.space_mut().root = root.join(format!("missing-browser-root-{}", std::process::id()));
+                let valid = w.push_space(Some("Saved".into()), root.clone());
+                for url in ["about:blank", "https://example.invalid/"] {
+                    let pane = serde_json::from_value(json!({
+                        "kind": "browser", "cwd": root, "browser": {"url": url, "profile": "private"}
+                    })).unwrap();
+                    let id = w.alloc_id();
+                    w.spaces[valid].tabs.push(Tab {
+                        id,
+                        pinned: false,
+                        state: TabState::Unbuilt(SavedTab {
+                            layout: PaneTree::Leaf(pane),
+                            focused: 0,
+                            pinned: false,
+                        }),
+                    });
+                }
+                w.open_startup(None, None, None, None, window, cx);
+                assert!(w.browser_tabs(cx).is_empty());
+                w.switch_workspace(valid, window, cx);
+                let tabs = w.browser_tabs(cx);
+                assert_eq!(tabs.len(), 2, "inactive browser tabs must also be addressable");
+                assert_eq!(tabs[0]["shown"], true);
+                assert_eq!(tabs[1]["shown"], false);
+            });
         });
     }
 

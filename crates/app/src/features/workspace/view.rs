@@ -863,6 +863,9 @@ impl Workspace {
     }
 
     pub(super) fn render_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.current_space().is_none() {
+            return self.render_workspace_chooser(cx).into_any_element();
+        }
         match self.tab() {
             Some(tab) => match tab.built_tree() {
                 Some(tree) => {
@@ -892,6 +895,72 @@ impl Workspace {
                 )
                 .into_any_element(),
         }
+    }
+
+    fn render_workspace_chooser(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .debug_selector(|| "workspace-chooser".into())
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(ui::fg())
+                    .child(t("Select a workspace")),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "workspace-open-folder".into())
+                    .child(
+                        Button::new("workspace-open-folder")
+                            .primary()
+                            .small()
+                            .icon(Icon::new(IconName::Folder))
+                            .label(t("Open folder…"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_workspace_folder(None, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("workspace-chooser-roots")
+                    .min_h_0()
+                    .max_w_full()
+                    .overflow_y_scroll()
+                    .children(
+                        self.spaces
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, space)| space.root.is_dir())
+                            .map(|(index, space)| {
+                                let name = space.name.clone();
+                                let path = space.root.display().to_string();
+                                v_flex()
+                                    .id(("workspace-choice", index))
+                                    .debug_selector(move || format!("workspace-choice-{index}"))
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_2()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(ui::raised()))
+                                    .child(div().truncate().text_sm().child(name))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(ui::muted())
+                                            .child(path),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.switch_workspace(index, window, cx);
+                                    }))
+                            }),
+                    ),
+            )
     }
 }
 
@@ -1066,6 +1135,7 @@ mod tests {
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Workspace {
+                        choosing_workspace: false,
                         spaces: vec![
                             Space::new("A".into(), std::env::temp_dir()),
                             Space::new("B".into(), std::env::temp_dir()),

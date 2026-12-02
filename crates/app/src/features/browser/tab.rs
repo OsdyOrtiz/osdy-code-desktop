@@ -108,13 +108,6 @@ impl BrowserView {
         self.cwd = cwd;
     }
 
-    pub fn set_cwd(&mut self, cwd: PathBuf) {
-        if self.cwd != cwd {
-            self.cwd = cwd;
-            self.agent_resume = None;
-        }
-    }
-
     pub fn agent_session(&self) -> Option<Entity<SessionView>> {
         self.agent.as_ref().map(|agent| agent.session.clone())
     }
@@ -338,6 +331,21 @@ impl BrowserView {
             }
         }
         self.refresh_agent_ui(cx);
+    }
+
+    /// Reveal the already running conversation without creating an agent.
+    pub(in crate::features) fn reveal_existing_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(agent) = &self.agent {
+            if agent.shown {
+                agent.focus(window, cx);
+            } else {
+                self.toggle_agent(window, cx);
+            }
+        }
     }
 
     fn draft_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {

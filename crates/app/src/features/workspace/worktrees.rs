@@ -159,11 +159,48 @@ impl Workspace {
     }
 
     fn confirm_worktree_removal(
-        &self,
+        &mut self,
         view: Entity<WorktreeView>,
         root: PathBuf,
         path: PathBuf,
         delete_branch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((preview, _)) = view.read(cx).removal() else {
+            return;
+        };
+        let (warned, titles): (Vec<_>, Vec<_>) = self
+            .worktree_removal_tabs(preview)
+            .into_iter()
+            .flat_map(|(space, index)| self.spaces[space].tabs[index].leaves())
+            .filter_map(|id| self.busy_agent_title(id, cx).map(|title| (id, title)))
+            .unzip();
+        let remove = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if this.is_worktree_overlay(&view) {
+                this.remove_reviewed_worktree(
+                    view.clone(),
+                    (root.clone(), path.clone()),
+                    delete_branch,
+                    warned.clone(),
+                    window,
+                    cx,
+                );
+            }
+        };
+        if titles.is_empty() {
+            remove(self, window, cx);
+        } else {
+            self.confirm_close(Vec::new(), titles, window, cx, remove);
+        }
+    }
+
+    fn remove_reviewed_worktree(
+        &self,
+        view: Entity<WorktreeView>,
+        (root, path): (PathBuf, PathBuf),
+        delete_branch: bool,
+        warned: Vec<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -209,6 +246,20 @@ impl Workspace {
                     view.update(cx, |view, cx| {
                         view.fail(
                             "The worktree or its tabs changed. Review the list again.".into(),
+                            cx,
+                        )
+                    });
+                    return false;
+                }
+                let newly_busy = tabs
+                    .iter()
+                    .flat_map(|&(space, index)| this.spaces[space].tabs[index].leaves())
+                    .any(|id| !warned.contains(&id) && this.busy_agent_title(id, cx).is_some());
+                if newly_busy {
+                    this.show_worktree_removal(&view, preview, cx);
+                    view.update(cx, |view, cx| {
+                        view.fail(
+                            t("An agent started working. Review the tabs and try again.").into(),
                             cx,
                         )
                     });

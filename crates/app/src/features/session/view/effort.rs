@@ -42,7 +42,8 @@ impl SessionView {
             .text_color(ui::muted())
             .icon(Icon::new(effort_icon(&current)))
             .tooltip(
-                t("Effort: {current}. How long the model thinks").replace("{current}", &current),
+                t("Effort: {current}. How long the model thinks (Shift+Tab to change)")
+                    .replace("{current}", &current),
             )
             .when(!tiny, |b| b.label(current.clone()));
         Popover::new("effort-popover")
@@ -102,6 +103,33 @@ impl SessionView {
             })
     }
 
+    /// Shift+Tab in the focused composer: the next level the model accepts,
+    /// wrapping after the last. Not consumed (focus moves back as usual)
+    /// when the model has no effort, fewer than two levels or no backend.
+    pub(in crate::features::session) fn effort_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let m = &keystroke.modifiers;
+        if keystroke.key != "tab" || !m.shift || m.platform || m.control || m.alt {
+            return false;
+        }
+        let reasoning = self.models.current.as_ref().is_some_and(|m| m.reasoning);
+        if !reasoning
+            || self.process().is_none()
+            || !self.composer.focus_handle(cx).is_focused(window)
+        {
+            return false;
+        }
+        let Some(next) = next_effort(&self.models.thinking_levels, &self.models.thinking) else {
+            return false;
+        };
+        self.set_thinking(next, cx);
+        true
+    }
+
     /// Set the thinking level from the effort card; the knob springs from
     /// where it was. Goes back if the backend refuses the level.
     fn set_thinking(&mut self, level: String, cx: &mut Context<Self>) {
@@ -129,6 +157,20 @@ impl SessionView {
             },
         );
     }
+}
+
+/// The level after `current` in the model's order, wrapping after the last;
+/// an unknown current level starts at the first. `None` with fewer than two
+/// levels.
+fn next_effort(levels: &[String], current: &str) -> Option<String> {
+    if levels.len() < 2 {
+        return None;
+    }
+    let next = levels
+        .iter()
+        .position(|level| level == current)
+        .map_or(0, |index| (index + 1) % levels.len());
+    Some(levels[next].clone())
 }
 
 /// The effort card's width and padding.
@@ -414,7 +456,20 @@ fn effort_labels(levels: &[String], index: usize, weak: &WeakEntity<SessionView>
 mod tests {
     use super::{
         EFFORT_INSET, EFFORT_KNOB, EFFORT_TRACK_W, effort_fill_w, effort_fraction, effort_stop_x,
+        next_effort,
     };
+
+    #[test]
+    fn the_next_effort_follows_the_model_order_and_wraps() {
+        let levels: Vec<String> = ["off", "low", "high"].map(String::from).to_vec();
+        assert_eq!(next_effort(&levels, "off").as_deref(), Some("low"));
+        assert_eq!(next_effort(&levels, "high").as_deref(), Some("off"));
+        // A level the model doesn't list starts over at the first.
+        assert_eq!(next_effort(&levels, "max").as_deref(), Some("off"));
+        // One level (or none): nothing to cycle, the key is not taken.
+        assert_eq!(next_effort(&levels[..1], "off"), None);
+        assert_eq!(next_effort(&[], "off"), None);
+    }
 
     #[test]
     fn effort_stops_span_the_track_and_unknown_levels_sit_at_the_start() {

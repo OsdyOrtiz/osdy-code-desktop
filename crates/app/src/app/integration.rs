@@ -2,7 +2,7 @@
 //! layer, and wires the right-side file explorer to the workspace.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::WindowExt as _;
@@ -257,7 +257,6 @@ pub fn attach_sidebar(
                             );
                         }
                     }
-                    FileTreeEvent::ChooseFolder => workspace.choose_root(window, cx),
                     FileTreeEvent::SearchFiles => workspace.search_files(window, cx),
                     FileTreeEvent::OpenSessions => workspace.open_sessions(window, cx),
                     FileTreeEvent::ExpandDock => workspace.set_files_sidebar_compact(false, cx),
@@ -288,21 +287,24 @@ pub fn attach_sidebar(
 
     impl Mounted {
         fn replace(
-            &mut self,
+            slot: &mut Option<Self>,
             owner: &Entity<Workspace>,
             root: PathBuf,
             force: bool,
             window: &mut Window,
             cx: &mut App,
         ) {
-            if force || self.root != root {
-                *self = mount(owner, root, self.tree.upgrade().as_ref(), window, cx);
+            if force || slot.as_ref().is_none_or(|mounted| mounted.root != root) {
+                let previous = slot.as_ref().and_then(|mounted| mounted.tree.upgrade());
+                *slot = Some(mount(owner, root, previous.as_ref(), window, cx));
             }
         }
     }
 
-    let root = workspace.read(cx).root().to_path_buf();
-    let mounted = Rc::new(RefCell::new(mount(workspace, root, None, window, cx)));
+    let root = workspace.read(cx).root().map(Path::to_path_buf);
+    let mounted = Rc::new(RefCell::new(
+        root.map(|root| mount(workspace, root, None, window, cx)),
+    ));
     let mut agent = None;
     let mut pending: Option<Task<()>> = None;
     let mut refresh = move |owner: Entity<Workspace>,
@@ -325,16 +327,16 @@ pub fn attach_sidebar(
         agent = focused_agent;
         // A slow Git lookup cannot apply after the user moves to another pane.
         drop(pending.take());
-        let root = workspace.root().to_path_buf();
+        let Some(root) = workspace.root().map(Path::to_path_buf) else {
+            return;
+        };
         let cwd = if follow_agent {
             sidebar_worktree_cwd(&root, agent.as_ref().map(|(_, cwd)| cwd.as_path()))
         } else {
             None
         };
         let Some(cwd) = cwd.map(ToOwned::to_owned) else {
-            mounted
-                .borrow_mut()
-                .replace(&owner, root, force, window, cx);
+            Mounted::replace(&mut mounted.borrow_mut(), &owner, root, force, window, cx);
             return;
         };
         let mounted = Rc::downgrade(&mounted);
@@ -346,9 +348,7 @@ pub fn attach_sidebar(
                 .await;
             let _ = cx.update(|window, cx| {
                 if let (Some(owner), Some(mounted)) = (owner.upgrade(), mounted.upgrade()) {
-                    mounted
-                        .borrow_mut()
-                        .replace(&owner, root, force, window, cx);
+                    Mounted::replace(&mut mounted.borrow_mut(), &owner, root, force, window, cx);
                 }
             });
         }));

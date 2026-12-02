@@ -212,6 +212,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Close without saving" => "Cerrar sin guardar",
         "Stop and close" => "Detener y cerrar",
         "Create workspace" => "Crear espacio de trabajo",
+        "Select a workspace" => "Elegí un espacio de trabajo",
+        "Open folder…" => "Abrir carpeta…",
+        "Open a workspace first, then resend the prompt or URL." => {
+            "Abrí primero un espacio de trabajo y volvé a enviar el mensaje o la URL."
+        }
         "Open folder" => "Abrir carpeta",
         "Move this agent to “{folder}”?" => "¿Mover este agente a «{folder}»?",
         "Its conversation ends and a new session starts in that folder. The previous conversation stays on disk." => {
@@ -219,11 +224,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Move" => "Mover",
         "Delete workspace “{name}”?" => "¿Eliminar el espacio de trabajo «{name}»?",
-        "Its 1 tab close and any running agent in them stops. Files and conversations stay on disk." => {
-            "Se cerrará su única pestaña y se detendrán los agentes que estén trabajando en ella. Los archivos y las conversaciones se conservan en el disco."
+        "Its tab will close." => "Se va a cerrar su única pestaña.",
+        "Its {count} tabs will close." => "Se van a cerrar sus {count} pestañas.",
+        "1 agent is working and will stop." => "Hay 1 agente trabajando y se va a detener.",
+        "{count} agents are working and will stop." => {
+            "Hay {count} agentes trabajando y se van a detener."
         }
-        "Its {count} tabs close and any running agent in them stops. Files and conversations stay on disk." => {
-            "Se cerrarán sus {count} pestañas y se detendrán los agentes que estén trabajando en ellas. Los archivos y las conversaciones se conservan en el disco."
+        "An agent started working. Review the tabs and try again." => {
+            "Un agente empezó a trabajar. Revisá las pestañas y volvé a intentarlo."
+        }
+        "Files and conversations stay on disk." => {
+            "Los archivos y las conversaciones se conservan en el disco."
         }
         "Switch to “{branch}”?" => "¿Cambiar a «{branch}»?",
         "Runs {command} in {folder}. Uncommitted changes that conflict make git refuse." => {
@@ -355,6 +366,18 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Iniciar y ver un emulador de Android o un simulador de iOS"
         }
         "Usage & stats" => "Uso y estadísticas",
+        "Workspace subagents" => "Subagentes del espacio de trabajo",
+        "No active sessions in this workspace." => {
+            "No hay sesiones activas en este espacio de trabajo."
+        }
+        "Tab {number}: {title}" => "Pestaña {number}: {title}",
+        "Session {number}: {title}" => "Sesión {number}: {title}",
+        "Loading subagents…" => "Cargando subagentes…",
+        "Open its session to load activity." => "Abrí la sesión para cargar la actividad.",
+        "No subagents in this session yet." => "Todavía no hay subagentes en esta sesión.",
+        "Subagents are unavailable for this session." => {
+            "No se pueden mostrar los subagentes de esta sesión."
+        }
         "Subscription windows and local token/cost stats" => {
             "Períodos de suscripción y estadísticas locales de tokens y costos"
         }
@@ -509,6 +532,16 @@ mod tests {
             ),
             ("No local branches here", "No hay ramas locales"),
             ("Process exited", "El proceso terminó"),
+            ("Workspace subagents", "Subagentes del espacio de trabajo"),
+            ("Loading subagents…", "Cargando subagentes…"),
+            (
+                "No subagents in this session yet.",
+                "Todavía no hay subagentes en esta sesión.",
+            ),
+            (
+                "Subagents are unavailable for this session.",
+                "No se pueden mostrar los subagentes de esta sesión.",
+            ),
             ("(no messages)", "(sin mensajes)"),
         ] {
             assert_eq!(tr(Language::Spanish, en), es);

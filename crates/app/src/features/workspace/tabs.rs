@@ -36,9 +36,9 @@ impl Workspace {
 
     /// Each entry is one tab, even when it contains several agent panes.
     pub(crate) fn worktree_agent_tabs(&self) -> Vec<(usize, Vec<PathBuf>)> {
-        self.space()
-            .tabs
-            .iter()
+        self.current_space()
+            .into_iter()
+            .flat_map(|space| &space.tabs)
             .filter_map(|tab| {
                 let paths = self.tab_agent_paths(tab);
                 (!paths.is_empty()).then_some((tab.id, paths))
@@ -99,7 +99,7 @@ impl Workspace {
     }
 
     pub(super) fn tab(&self) -> Option<&Tab> {
-        let space = self.space();
+        let space = self.current_space()?;
         space.tabs.get(space.active)
     }
 
@@ -185,7 +185,7 @@ impl Workspace {
     }
 
     pub(super) fn tab_mut(&mut self) -> Option<&mut Tab> {
-        let space = self.space_mut();
+        let space = self.current_space_mut()?;
         space.tabs.get_mut(space.active)
     }
 

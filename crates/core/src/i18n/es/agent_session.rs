@@ -143,8 +143,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Edited {count} file" => "Editó {count} archivo",
         "Edited {count} files" => "Editó {count} archivos",
         "Effort" => "Esfuerzo",
-        "Effort: {current}. How long the model thinks" => {
-            "Esfuerzo: {current}. Cuánto razona el modelo"
+        "Effort: {current}. How long the model thinks (Shift+Tab to change)" => {
+            "Esfuerzo: {current}. Cuánto razona el modelo (Shift+Tab para cambiarlo)"
         }
         "Exit code {code}." => "Código de salida {code}.",
         "Exploration budget" => "Presupuesto de exploración",
@@ -437,6 +437,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The docs check gave no report" => "La comprobación no generó un informe",
         "The output could not be read." => "No se pudo leer la salida.",
         "The pasted image" => "La imagen pegada",
+        "[Image {n}]" => "[Imagen {n}]",
         "The permission mode change failed ({error})." => {
             "No se pudo cambiar el modo de permisos ({error})."
         }
