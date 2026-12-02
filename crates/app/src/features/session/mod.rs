@@ -393,6 +393,7 @@ impl SessionView {
                             || this.path_menu_key(&event.keystroke, window, cx)
                             || this.history_key(&event.keystroke, window, cx)
                             || this.slash_menu_key(&event.keystroke, window, cx)
+                            || this.effort_key(&event.keystroke, window, cx)
                     })
                     .unwrap_or(false);
                 if consumed {

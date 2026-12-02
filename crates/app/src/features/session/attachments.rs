@@ -6,7 +6,8 @@
 //! or gone file gives, the long-paste limits and the `[Pasted text #N]`
 //! tokens that stand for them, the `[Image #N]` chips of older messages) live
 //! in [`gentle_core::attachments`] and are re-exported here for this
-//! feature's callers.
+//! feature's callers. The composer's `[Image N]` references are ordinary
+//! message text; the attached images still travel separately in `images`.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
