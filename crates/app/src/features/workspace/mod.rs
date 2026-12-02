@@ -41,6 +41,7 @@ use crate::features::workspaces::{
     self, Badge, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
 };
 use crate::features::worktrees::WorktreeView;
+use crate::shared::i18n::t;
 use crate::shared::pane::{
     AskAgent, CloseViewer, OpenCommitDiff, OpenTerminalAt, PaneFactories, PaneId, PaneItem,
     PaneKind, PaneTree, ShowInPane, SplitAxis,
@@ -466,6 +467,8 @@ impl Render for Invisible {
 }
 
 pub struct Workspace {
+    /// Saved spaces remain available while no workspace is selected.
+    choosing_workspace: bool,
     spaces: Vec<Space>,
     current: usize,
     panes: HashMap<PaneId, Pane>,
@@ -642,6 +645,7 @@ impl Workspace {
             }),
         );
         let mut this = Self {
+            choosing_workspace: false,
             current: saved.current.min(spaces.len().saturating_sub(1)),
             spaces,
             panes: HashMap::new(),
@@ -699,7 +703,7 @@ impl Workspace {
         };
         // Restore every workspace's tab list as cheap unbuilt placeholders now,
         // so the sidebar, counts, search and menus see one model everywhere.
-        let can_restore_browser = PaneFactories::get(cx).browser.is_some();
+        let launch_folder = crate::cli::implicit_launch_folder();
         for (index, (tabs, active)) in restored.into_iter().enumerate() {
             let tabs: Vec<Tab> = tabs
                 .into_iter()
@@ -719,44 +723,8 @@ impl Workspace {
             let space = &mut this.spaces[index];
             space.active = active.min(tabs.len().saturating_sub(1));
             space.tabs = tabs;
-            // Restored browser tabs need their pane IDs for `gentle-browser tabs`
-            // even before selection. Their native views are still lazy.
-            if !can_restore_browser {
-                continue;
-            }
-            for tab in 0..this.spaces[index].tabs.len() {
-                if this.spaces[index].tabs[tab].state.unbuilt().is_some_and(|saved| {
-                    matches!(&saved.layout, PaneTree::Leaf(pane) if pane.kind == PaneKind::Browser)
-                }) {
-                    this.ensure_tab_built(index, tab, window, cx);
-                }
-            }
         }
-        let (target, created) = match folder {
-            Some(folder) => match this.spaces.iter().position(|s| s.root == folder) {
-                Some(index) => (index, false),
-                None => (this.push_space(None, folder), true),
-            },
-            None if this.spaces.is_empty() => {
-                (this.push_space(None, crate::cli::default_cwd()), true)
-            }
-            None => (this.current, false),
-        };
-        this.current = target;
-        if let Some(prompt) = prompt {
-            let root = this.space().root.clone();
-            this.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
-        } else if created && new_agent::enabled(cx) {
-            this.open_default_agent(window, cx);
-        } else {
-            let active = this.space().active;
-            this.activate(active, window, cx);
-        }
-        if let Some(url) = url {
-            this.open_agent_page(url, None, false, window, cx);
-        }
-        this.space_mut().last_active = workspaces::now();
-        this.schedule_save(cx);
+        this.open_startup(folder, launch_folder, prompt, url, window, cx);
         // First run: the welcome screen, from the very first frame (it looks
         // at the machine itself while its banner writes in), so the chat
         // never flashes underneath. Later, something required missing: the
@@ -808,6 +776,68 @@ impl Workspace {
         this
     }
 
+    fn open_startup(
+        &mut self,
+        folder: Option<PathBuf>,
+        launch_folder: Option<PathBuf>,
+        prompt: Option<String>,
+        url: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = folder.or(launch_folder.filter(|_| self.spaces.is_empty()));
+        let (target, created) = match folder {
+            Some(folder) => match self.spaces.iter().position(|s| s.root == folder) {
+                Some(index) => (index, false),
+                None => (self.push_space(None, folder), true),
+            },
+            None if self
+                .spaces
+                .get(self.current)
+                .is_some_and(|space| space.root.is_dir()) =>
+            {
+                (self.current, false)
+            }
+            None => {
+                self.choosing_workspace = true;
+                self.focus_active(window, cx);
+                self.deliver_launch_content(prompt, url, window, cx);
+                return;
+            }
+        };
+        self.choosing_workspace = false;
+        self.current = target;
+        self.restore_browser_tabs(window, cx);
+        if prompt.is_none() {
+            if created && new_agent::enabled(cx) {
+                self.open_default_agent(window, cx);
+            } else {
+                let active = self.space().active;
+                self.activate(active, window, cx);
+            }
+        }
+        self.deliver_launch_content(prompt, url, window, cx);
+        self.space_mut().last_active = workspaces::now();
+        self.schedule_save(cx);
+    }
+
+    // Restored browser tabs need their pane IDs for `gentle-browser tabs`
+    // even before selection. Their native views are still lazy.
+    fn restore_browser_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if PaneFactories::get(cx).browser.is_none() {
+            return;
+        }
+        for index in 0..self.spaces.len() {
+            for tab in 0..self.spaces[index].tabs.len() {
+                if self.spaces[index].tabs[tab].state.unbuilt().is_some_and(|saved| {
+                    matches!(&saved.layout, PaneTree::Leaf(pane) if pane.kind == PaneKind::Browser)
+                }) {
+                    self.ensure_tab_built(index, tab, window, cx);
+                }
+            }
+        }
+    }
+
     // ── Public hooks ────────────────────────────────────────────────────────
 
     /// A later launch's request (see `crate::platform::instance`): show the
@@ -825,20 +855,52 @@ impl Workspace {
             url,
             device,
         } = request;
-        let created = folder.is_some_and(|folder| self.show_folder(folder, window, cx));
-        if let Some(prompt) = prompt {
-            let root = self.space().root.clone();
-            self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
-        } else if created {
+        let created = folder.is_some_and(|folder| {
+            // A forwarded folder can disappear before the running app receives it.
+            if self.choosing_workspace && !folder.is_dir() {
+                return false;
+            }
+            self.show_folder(folder, window, cx)
+        });
+        if prompt.is_none() && created {
             self.open_default_agent(window, cx);
         }
-        if let Some(url) = url {
-            self.open_agent_page(url, None, false, window, cx);
-        }
+        self.deliver_launch_content(prompt, url, window, cx);
         if let Some(args) = device {
             self.device_request(&args, cx);
         }
         cx.notify();
+    }
+
+    /// Never queue a command or page to run in a folder the sender did not
+    /// pick. In particular a delayed `-p "!cmd"` could run in the wrong repo.
+    fn deliver_launch_content(
+        &mut self,
+        prompt: Option<String>,
+        url: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            if prompt.is_some() || url.is_some() {
+                // Startup can arrive before the window's notification root is mounted.
+                window.defer(cx, |window, cx| {
+                    window.push_notification(
+                        Notification::warning(t(
+                            "Open a workspace first, then resend the prompt or URL.",
+                        )),
+                        cx,
+                    );
+                });
+            }
+            return;
+        };
+        if let Some(prompt) = prompt {
+            self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
+        }
+        if let Some(url) = url {
+            self.open_agent_page(url, None, false, window, cx);
+        }
     }
 
     /// `gentle-device`'s request: start the hub, open a device, close one.
@@ -861,8 +923,8 @@ impl Workspace {
     }
 
     /// The shown workspace's root folder.
-    pub fn root(&self) -> &Path {
-        &self.space().root
+    pub fn root(&self) -> Option<&Path> {
+        self.current_space().map(|space| space.root.as_path())
     }
 
     /// Only the focused agent, without falling back to agents in other panes or tabs.

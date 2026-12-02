@@ -54,12 +54,14 @@ cargo build --profile dist -p gentle-shell-gpui   # as in a release
 
 | Argument | Effect |
 | --- | --- |
-| `FOLDER` | Selects (or creates) the workspace with that root. Ignored if it is not a directory. Without a folder, the last workspace is restored. |
-| `--cwd` | Without `FOLDER`, opens the folder the app was launched in (`cli::launch_dir`) as a workspace instead of restoring the last one. It is what `ocd` passes; a plain launch (Start menu, Finder, Dock) never uses its launch folder this way. A `FOLDER` that doesn't exist is ignored without falling back to the launch folder. |
+| `FOLDER` | Selects (or creates) the workspace with that root. Ignored if it is not a directory. Without a folder, an existing last workspace is restored. |
+| `--cwd` | Without `FOLDER`, opens the usable launch folder as a workspace instead of restoring the last one. It is what `ocd` passes. An explicit valid `FOLDER` takes precedence. |
 | `-p TEXT`, `--prompt TEXT` | Opens a new agent tab and, once the backend starts, runs the text as if it had been typed in the composer (`SessionView::run_text` in `features/session/submit.rs`). |
 | `-p "!cmd"` | Runs `cmd` as a shell command in that tab; `-p "!!cmd"` keeps it out of the context (Pi convention). |
 | `--diagnostics` | Records resource diagnostics for this run, like `GENTLE_SHELL_GPUI_DIAGNOSTICS=1` (see [Diagnostics](#diagnostics)). |
 | `--diagnostics-report [FILE]` | Prints the ranking of a recording (the newest one without `FILE`) and exits. |
+
+Without an explicit workspace, a fresh launch can use its terminal directory, but not the filesystem root or the managed install directory. If there is no usable launch folder and no saved workspace, or the last saved root is missing, the app asks you to select a workspace. No workspace or agent is created before selection. While the chooser is open, folderless prompts and URLs are dropped with a notice; resend them once the correct workspace is open.
 
 `-p` is useful during development to bring the app to a specific state without typing into it.
 

@@ -43,20 +43,31 @@ pub fn parse_cli() -> Cli {
     cli
 }
 
-/// The folder the first tab opens: the CLI argument, else the folder the app
-/// was launched in, else home (GUI launches start in `/`).
+/// A fallback for an individual restored pane in an already selected
+/// workspace. Never use this to choose a startup workspace.
 pub fn default_cwd() -> PathBuf {
     requested_folder(&parse_cli())
-        .or_else(|| launch_folder(launch_dir(), pi_rpc::managed_install_root().as_deref()))
+        .or_else(implicit_launch_folder)
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The launch folder for a fresh workspace, if the launcher gave us one.
+pub fn implicit_launch_folder() -> Option<PathBuf> {
+    usable_launch_folder(launch_dir(), pi_rpc::managed_install_root().as_deref())
+        .and_then(|folder| dunce::canonicalize(folder).ok())
 }
 
 /// The workspace folder this launch asks for: the folder argument, else with
 /// `--cwd` the folder the app was launched in; `None` restores the last
 /// workspace.
 pub fn requested_folder(cli: &Cli) -> Option<PathBuf> {
-    resolve_folder(cli.folder.clone(), cli.here, launch_dir())
+    let launch = launch_dir();
+    let here = cli.here
+        && cli.folder.is_none()
+        && usable_launch_folder(launch.clone(), pi_rpc::managed_install_root().as_deref())
+            .is_some();
+    resolve_folder(cli.folder.clone(), here, launch)
 }
 
 /// `folder`, else with `here` the launch folder `launch`, as an existing
@@ -94,6 +105,10 @@ fn launch_dir() -> Option<PathBuf> {
         Some(dir) => dir.clone(),
         None => std::env::current_dir().ok(),
     }
+}
+
+fn usable_launch_folder(launch: Option<PathBuf>, managed_root: Option<&Path>) -> Option<PathBuf> {
+    launch_folder(launch, managed_root).filter(|path| path.is_dir())
 }
 
 /// `launch` as the first tab's folder: not the root (where GUI launches
@@ -163,19 +178,19 @@ mod tests {
     }
 
     #[test]
-    fn a_gui_launch_at_the_root_opens_home() {
+    fn a_gui_launch_at_the_root_has_no_workspace_folder() {
         let root = std::env::temp_dir()
             .ancestors()
             .last()
             .unwrap()
             .to_path_buf();
-        assert_eq!(launch_folder(Some(root), None), None);
+        assert_eq!(usable_launch_folder(Some(root), None), None);
     }
 
     /// A shortcut that starts the app inside gentle-ai's managed install
     /// doesn't make that install the first tab's folder.
     #[test]
-    fn a_launch_inside_the_managed_install_opens_home() {
+    fn a_launch_inside_the_managed_install_has_no_workspace_folder() {
         let root = std::env::temp_dir().join("gentle-shell").join("install");
         let programs = root
             .join("home")

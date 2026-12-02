@@ -40,10 +40,13 @@ impl Workspace {
     /// The current workspace was just created: open its agent tab when
     /// chosen and nothing else (a prompt's agent, a terminal) opened yet.
     pub(super) fn open_default_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !enabled(cx) || !self.space().tabs.is_empty() {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        if !enabled(cx) || !space.tabs.is_empty() {
             return;
         }
-        let root = self.space().root.clone();
+        let root = space.root.clone();
         self.open_tab(PaneKind::Agent, root, None, None, window, cx);
     }
 }

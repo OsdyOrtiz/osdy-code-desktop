@@ -212,6 +212,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Close without saving" => "Cerrar sin guardar",
         "Stop and close" => "Detener y cerrar",
         "Create workspace" => "Crear espacio de trabajo",
+        "Select a workspace" => "Elegí un espacio de trabajo",
+        "Open folder…" => "Abrir carpeta…",
+        "Open a workspace first, then resend the prompt or URL." => {
+            "Abrí primero un espacio de trabajo y volvé a enviar el mensaje o la URL."
+        }
         "Open folder" => "Abrir carpeta",
         "Move this agent to “{folder}”?" => "¿Mover este agente a «{folder}»?",
         "Its conversation ends and a new session starts in that folder. The previous conversation stays on disk." => {

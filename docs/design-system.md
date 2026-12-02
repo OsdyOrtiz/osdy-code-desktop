@@ -323,7 +323,7 @@ Icon color: `muted` in screen headers and neutral cards, `faint` inside fields a
 
 ### Tab presentation
 
-Tabs have exactly one effective placement: horizontal or vertical. Neither both nor neither is a valid state, including during layout transitions. Keep the existing title-bar workspace switcher in both orientations.
+Once a workspace is selected, tabs have exactly one effective placement: horizontal or vertical. Neither both nor neither is valid, including during layout transitions. Keep the existing title-bar workspace switcher in both orientations.
 
 | Requested tabs | Title-bar workspace switcher | Horizontal tab strip | Vertical navigator |
 | --- | --- | --- | --- |
@@ -332,6 +332,10 @@ Tabs have exactly one effective placement: horizontal or vertical. Neither both 
 | Vertical (compact) | Yes | No | Workspace groups and usable compact tab entries |
 
 There is no Hidden setting for tabs. A legacy hidden preference restores its saved orientation and navigator style. Compacting vertical navigation keeps access to its tabs; switching orientations replaces one presentation atomically with the other. Derive the title bar, navigator, settings and command state from the same placement. The right Files / Changes / Branches sidebar is independent. Compact or expand the vertical navigator from its own header or rail, not the title bar.
+
+### Workspace chooser
+
+When startup has no workspace to show, the body asks **Select a workspace**. The primary **Open folder…** button opens the native directory picker. Saved workspaces with existing folders appear as selectable name-and-path rows. No tab navigator or Files sidebar appears until a workspace is selected; first-run Welcome still takes precedence.
 
 ### Files sidebar
 

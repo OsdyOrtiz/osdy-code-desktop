@@ -140,7 +140,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(index) = self.space().tabs.iter().position(|tab| tab.id == *id) else {
+        let Some(space) = self.current_space() else {
+            return false;
+        };
+        let Some(index) = space.tabs.iter().position(|tab| tab.id == *id) else {
             return false;
         };
         let tab = &self.space().tabs[index];
@@ -460,7 +463,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
-        let root = self.space().root.clone();
+        let root = self.root()?.to_path_buf();
         self.new_factory_pane_at(kind, target, &root, window, cx)
     }
 
@@ -660,6 +663,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        self.current_space()?;
         match kind {
             // Register the pane before starting its backend. Activation
             // starts shown agents after the new tab has been inserted.
@@ -869,7 +873,9 @@ impl Workspace {
 
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let space_index = self.current;
-        let space = self.space_mut();
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
         let index = index.min(space.tabs.len().saturating_sub(1));
         tab_panel::record_previous(space, index);
         space.active = index;
@@ -992,8 +998,9 @@ impl Workspace {
             return;
         }
         let Some(focused) = self.focused_pane() else {
-            let root = self.space().root.clone();
-            self.open_tab(PaneKind::Agent, root, None, None, window, cx);
+            if let Some(root) = self.root().map(Path::to_path_buf) {
+                self.open_tab(PaneKind::Agent, root, None, None, window, cx);
+            }
             return;
         };
         let (kind, target) = match what {
@@ -1053,8 +1060,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cwd = self.active_cwd(cx);
-        self.tile(Some((kind, cwd)), window, cx);
+        if let Some(cwd) = self.active_cwd(cx) {
+            self.tile(Some((kind, cwd)), window, cx);
+        }
     }
 
     /// Drop `moving` on `target` at `zone`: beside it on that side, or swap

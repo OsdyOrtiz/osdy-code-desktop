@@ -3,12 +3,26 @@
 use super::*;
 
 impl Workspace {
+    pub(super) fn current_space(&self) -> Option<&Space> {
+        if self.choosing_workspace {
+            return None;
+        }
+        self.spaces.get(self.current)
+    }
+
+    pub(super) fn current_space_mut(&mut self) -> Option<&mut Space> {
+        if self.choosing_workspace {
+            return None;
+        }
+        self.spaces.get_mut(self.current)
+    }
+
     pub(super) fn space(&self) -> &Space {
-        &self.spaces[self.current]
+        self.current_space().expect("a workspace is selected")
     }
 
     pub(super) fn space_mut(&mut self) -> &mut Space {
-        &mut self.spaces[self.current]
+        self.current_space_mut().expect("a workspace is selected")
     }
 
     pub(super) fn push_space(&mut self, name: Option<String>, root: PathBuf) -> usize {
@@ -24,7 +38,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if index >= self.spaces.len() {
+        if self
+            .spaces
+            .get(index)
+            .is_none_or(|space| self.choosing_workspace && !space.root.is_dir())
+        {
             return;
         }
         self.close_popups(window, cx);
@@ -32,8 +50,13 @@ impl Workspace {
         self.clear_tab_selection(cx);
         // A rename left by switching keeps its name, like a blur.
         self.finish_workspace_rename(true, window, cx);
-        let changed = index != self.current;
+        let was_choosing = self.choosing_workspace;
+        let changed = was_choosing || index != self.current;
+        self.choosing_workspace = false;
         self.current = index;
+        if was_choosing {
+            self.restore_browser_tabs(window, cx);
+        }
         if changed {
             cx.emit(WorkspaceEvent::WorkspaceSwitched);
         }
@@ -77,7 +100,7 @@ impl Workspace {
         };
         space.sidebar_expanded = true;
         let root = space.root.clone();
-        if index != self.current {
+        if self.choosing_workspace || index != self.current {
             self.switch_workspace(index, window, cx);
         }
         self.open_tab(kind, root, None, None, window, cx);
@@ -91,11 +114,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let choosing = self.choosing_workspace;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(crate::shared::i18n::t("Create workspace").into()),
+            prompt: Some(
+                t(if choosing {
+                    "Open folder…"
+                } else {
+                    "Create workspace"
+                })
+                .into(),
+            ),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(mut paths))) = paths.await else {
@@ -103,7 +134,13 @@ impl Workspace {
             };
             let Some(path) = paths.pop() else { return };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.create_workspace(name, path, window, cx)
+                if choosing {
+                    if path.is_dir() && this.show_folder(path, window, cx) {
+                        this.open_default_agent(window, cx);
+                    }
+                } else {
+                    this.create_workspace(name, path, window, cx);
+                }
             });
         })
         .detach();
@@ -113,10 +150,13 @@ impl Workspace {
     /// [`WorkspaceEvent::RootChanged`] and new tabs open there. Open tabs
     /// keep their own folders.
     pub(super) fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        if self.space().root == root || !root.is_dir() {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if space.root == root || !root.is_dir() {
             return;
         }
-        self.space_mut().root = root;
+        space.root = root;
         cx.emit(WorkspaceEvent::RootChanged);
         self.schedule_save(cx);
         cx.notify();
@@ -190,7 +230,7 @@ impl Workspace {
         }
         self.close_popups(window, cx);
         self.finish_workspace_rename(false, window, cx);
-        if index == self.current {
+        if index == self.current && !self.choosing_workspace {
             let next = self.previous_workspace(index).unwrap_or(0);
             self.switch_workspace(next, window, cx);
         }
@@ -204,6 +244,8 @@ impl Workspace {
         }
         if self.current > index {
             self.current -= 1;
+        } else {
+            self.current = self.current.min(self.spaces.len() - 1);
         }
         // Workspace-indexed state follows the shift, or goes with the workspace.
         self.tab_selection = self.tab_selection.take().and_then(|sel| {

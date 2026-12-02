@@ -30,7 +30,7 @@ impl Workspace {
     /// Whether the left navigator's vertical panel is showing (expanded or
     /// rail). The title-bar strip is its alternative, never an extra list.
     pub(super) fn tabs_sidebar_visible(&self) -> bool {
-        self.tab_layout == TabLayout::Vertical
+        self.current_space().is_some() && self.tab_layout == TabLayout::Vertical
     }
 
     /// Live state for the Configuration screen, which observes the workspace
@@ -1084,6 +1084,7 @@ pub(super) mod tests {
             handle
                 .update(cx, |_, window, cx| {
                     cx.new(|cx| Workspace {
+                        choosing_workspace: false,
                         spaces,
                         current,
                         panes: HashMap::new(),
@@ -1440,6 +1441,144 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn startup_without_a_folder_or_saved_workspaces_waits_for_selection(cx: &mut TestAppContext) {
+        let (_, workspace) = test_workspace(cx, Vec::new(), 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.save_task = None;
+            ws.open_startup(None, None, Some("!must-not-run".into()), None, window, cx);
+        });
+        cx.update(|window, cx| crate::app::integration::attach_sidebar(&workspace, window, cx));
+        draw_workspace_row(cx, 1000.);
+        assert!(cx.debug_bounds("workspace-chooser").is_some());
+        assert!(cx.debug_bounds("workspace-open-folder").is_some());
+        workspace.update_in(cx, |ws, window, cx| {
+            assert!(ws.root().is_none());
+            assert!(ws.snapshot(cx).workspaces.is_empty());
+            assert!(ws.sessions().is_empty());
+            assert!(ws.sidebar.is_none());
+            assert!(
+                ws.save_task.is_none(),
+                "no workspace write should be scheduled"
+            );
+            assert_eq!(window.notifications(cx).len(), 1);
+            ws.open_request(
+                crate::platform::instance::OpenRequest {
+                    prompt: Some("!must-not-run".into()),
+                    url: Some("https://example.invalid".into()),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert!(ws.sessions().is_empty());
+            assert!(ws.stages.is_empty());
+        });
+        cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 2));
+    }
+
+    #[gpui::test]
+    fn startup_with_a_missing_saved_root_does_not_restore_it(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir();
+        let missing = Space::new(
+            "Missing".into(),
+            dir.join(format!("gone-workspace-{}", std::process::id())),
+        );
+        let valid = Space::new("Valid".into(), dir);
+        let (_, workspace) = test_workspace(cx, vec![missing, valid], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.open_startup(None, None, None, None, window, cx);
+            assert!(ws.root().is_none(), "missing root should show the chooser");
+            assert!(ws.sessions().is_empty());
+        });
+        cx.update(|window, cx| {
+            crate::features::files::FileTreeView::init_for_test(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+        });
+        draw_workspace_row(cx, 1000.);
+        assert!(cx.debug_bounds("workspace-choice-0").is_none());
+        let valid = cx
+            .debug_bounds("workspace-choice-1")
+            .expect("existing saved root");
+        cx.simulate_click(valid.center(), gpui_kit::Modifiers::none());
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.root(), Some(std::env::temp_dir().as_path()));
+            assert_eq!(ws.spaces.len(), 2);
+            assert!(
+                ws.sessions().is_empty(),
+                "restored empty workspaces stay empty"
+            );
+            assert!(ws.sidebar.is_some(), "Files mounts only after selection");
+        });
+        assert!(cx.debug_bounds("workspace-chooser").is_none());
+    }
+
+    #[gpui::test]
+    fn choosing_a_folder_uses_the_picker_and_respects_the_new_agent_setting(
+        cx: &mut TestAppContext,
+    ) {
+        // Keep session creation real, but don't let an RPC worker wake GPUI's
+        // deterministic test scheduler from another thread.
+        let _setup = cx.update(crate::features::onboarding::hold_setup);
+        let (_, with_agent) = test_workspace(cx, Vec::new(), 0);
+        let (_, without_agent) = test_workspace(cx, Vec::new(), 0);
+        for (workspace, enabled) in [(with_agent, true), (without_agent, false)] {
+            let cx = &mut workspace_visual(cx, &workspace);
+            workspace.update_in(cx, |ws, window, cx| {
+                cx.set_global(super::super::new_agent::Choice(enabled));
+                ws.open_startup(None, None, None, None, window, cx);
+            });
+            draw_workspace_row(cx, 1000.);
+            let button = cx.debug_bounds("workspace-open-folder").unwrap();
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+            assert!(cx.did_prompt_for_paths());
+            let chosen = crate::features::workspaces::root_key(std::env::temp_dir());
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.directories && !options.files && !options.multiple);
+                Some(vec![chosen.clone()])
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |ws, cx| {
+                assert_eq!(ws.root(), Some(chosen.as_path()));
+                assert_eq!(ws.spaces.len(), 1);
+                assert_eq!(ws.space().tabs.len(), usize::from(enabled));
+                let sessions = ws.sessions();
+                assert_eq!(sessions.len(), usize::from(enabled));
+                if let Some(session) = sessions.first() {
+                    assert_eq!(session.read(cx).cwd(), &chosen);
+                }
+            });
+            assert!(cx.debug_bounds("workspace-chooser").is_none());
+        }
+    }
+
+    #[gpui::test]
+    fn startup_keeps_explicit_folders_and_valid_restores(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir();
+        let saved = Space::new("Saved".into(), dir.clone());
+        let explicit = dir.parent().unwrap().to_path_buf();
+        with_workspace(cx, Vec::new(), 0, {
+            let dir = dir.clone();
+            move |ws, window, cx| {
+                cx.set_global(super::super::new_agent::Choice(false));
+                ws.open_startup(None, Some(dir.clone()), None, None, window, cx);
+                assert_eq!(ws.root(), Some(dir.as_path()));
+                assert_eq!(ws.spaces.len(), 1);
+            }
+        });
+        with_workspace(cx, vec![saved], 0, move |ws, window, cx| {
+            cx.set_global(super::super::new_agent::Choice(false));
+            ws.open_startup(None, Some(explicit.clone()), None, None, window, cx);
+            assert_eq!(ws.root(), Some(dir.as_path()));
+            assert_eq!(ws.spaces.len(), 1);
+            ws.open_startup(Some(explicit.clone()), None, None, None, window, cx);
+            assert_eq!(ws.root(), Some(explicit.as_path()));
+            assert_eq!(ws.spaces.len(), 2);
+        });
+    }
+
+    #[gpui::test]
     fn empty_workspace_can_open_and_close_first_tab(cx: &mut TestAppContext) {
         with_workspace(
             cx,
@@ -1654,7 +1793,7 @@ pub(super) mod tests {
         let (agent, other, session) = workspace.update_in(cx, |ws, window, cx| {
             window.activate_window();
             let mut new_agent = || {
-                let id = ws.new_agent_pane(ws.root().to_path_buf(), None, None, false, window, cx);
+                let id = ws.new_agent_pane(ws.space().root.clone(), None, None, false, window, cx);
                 let session = ws.panes[&id].session.as_ref().unwrap().clone();
                 session.update(cx, |session, _| session.suppress_backend_start());
                 (id, session)
@@ -2630,7 +2769,7 @@ pub(super) mod tests {
                 };
                 assert_eq!(
                     view.read(cx).opening_scope_for_test(),
-                    (ws.root(), project, observation)
+                    (ws.root().unwrap(), project, observation)
                 );
             });
         };
@@ -2646,7 +2785,7 @@ pub(super) mod tests {
         close_memory(cx);
 
         let (agent, terminal, session) = workspace.update_in(cx, |ws, window, cx| {
-            let cwd = ws.root().to_path_buf();
+            let cwd = ws.space().root.clone();
             let agent = ws.new_agent_pane(cwd.clone(), None, None, false, window, cx);
             let session = ws.panes[&agent].session.as_ref().unwrap().clone();
             session.update(cx, |session, _| session.suppress_backend_start());

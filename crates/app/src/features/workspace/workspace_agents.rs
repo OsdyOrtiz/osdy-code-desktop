@@ -35,25 +35,33 @@ impl Workspace {
                         })),
                 ),
             )
-            .child(
-                div()
-                    .debug_selector(|| "title-workspace-subagents".into())
-                    .child(
-                        view::title_button("title-workspace-subagents", IconName::Users)
-                            .selected(agents)
-                            .tooltip(t("Workspace subagents"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if matches!(this.overlay, Some((Overlay::WorkspaceAgents(_), _))) {
-                                    this.close_overlay(window, cx);
-                                } else {
-                                    this.open_workspace_agents(window, cx);
-                                }
-                            })),
-                    ),
-            )
+            .when(self.current_space().is_some(), |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "title-workspace-subagents".into())
+                        .child(
+                            view::title_button("title-workspace-subagents", IconName::Users)
+                                .selected(agents)
+                                .tooltip(t("Workspace subagents"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if matches!(
+                                        this.overlay,
+                                        Some((Overlay::WorkspaceAgents(_), _))
+                                    ) {
+                                        this.close_overlay(window, cx);
+                                    } else {
+                                        this.open_workspace_agents(window, cx);
+                                    }
+                                })),
+                        ),
+                )
+            })
     }
 
     fn open_workspace_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_space().is_none() {
+            return;
+        }
         let focus = cx.focus_handle();
         let workspace = cx.entity().downgrade();
         let view = cx.new(|_| WorkspaceAgentsView {
@@ -69,9 +77,9 @@ impl Workspace {
     }
 
     fn render_subagent_groups(&self, cx: &App) -> Vec<Div> {
-        self.space()
-            .tabs
-            .iter()
+        self.current_space()
+            .into_iter()
+            .flat_map(|space| &space.tabs)
             .enumerate()
             .filter_map(|(tab_index, tab)| {
                 // A workspace's tabs and their leaves give the visible order;

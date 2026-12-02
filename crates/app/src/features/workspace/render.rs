@@ -220,6 +220,7 @@ impl Render for Workspace {
         }
         self.acknowledge_completion(window);
         let has_files_sidebar = self.sidebar.is_some();
+        let has_workspace = self.current_space().is_some();
         let vertical_tabs = self.tabs_sidebar_visible();
         let scale = f32::from(window.rem_size()) / 16.;
         let window_px_at_100 = f32::from(window.viewport_size().width) / scale;
@@ -428,18 +429,26 @@ impl Render for Workspace {
                                     .w_0()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_empty_area_menu(event.position, window, cx);
-                                        }),
-                                    )
-                                    .child(self.render_workspace_chip(cx))
+                                    .when(has_workspace, |row| {
+                                        row.on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                |this, event: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_empty_area_menu(
+                                                        event.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .child(self.render_workspace_chip(cx))
+                                    })
                                     .when(vertical_tabs, |row| {
                                         row.child(self.new_tab_button("title-new-tab", None, cx))
                                     })
-                                    .when(!vertical_tabs, |row| {
+                                    .when(has_workspace && !vertical_tabs, |row| {
                                         row.child(
                                             div()
                                                 .flex_none()
@@ -499,7 +508,9 @@ impl Render for Workspace {
                                         cx,
                                     ))
                                     .children(self.render_tray(cx))
-                                    .child(self.render_memory_button(cx))
+                                    .when(has_workspace, |row| {
+                                        row.child(self.render_memory_button(cx))
+                                    })
                                     .child({
                                         let weak = cx.entity().downgrade();
                                         div()
@@ -527,19 +538,21 @@ impl Render for Workspace {
                                             ))
                                     })
                                     .child(self.render_usage_and_workspace_agents(cx))
-                                    .child(
-                                        Button::new("open-palette")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(IconName::Command))
-                                            .tooltip(
-                                                crate::shared::i18n::t("Commands ({shortcut})")
-                                                    .replace("{shortcut}", &ui::shortcut("K")),
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_open_palette(&OpenPalette, window, cx)
-                                            })),
-                                    )
+                                    .when(has_workspace, |row| {
+                                        row.child(
+                                            Button::new("open-palette")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(Icon::new(IconName::Command))
+                                                .tooltip(
+                                                    crate::shared::i18n::t("Commands ({shortcut})")
+                                                        .replace("{shortcut}", &ui::shortcut("K")),
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.on_open_palette(&OpenPalette, window, cx)
+                                                })),
+                                        )
+                                    })
                                     // The screens behind one menu; it's lit while
                                     // one of them is open.
                                     .child(self.render_screens_menu(cx)),
@@ -730,10 +743,12 @@ impl Workspace {
                                 |session| {
                                     let session = session.read(cx);
                                     let target = session.engram_status().map(|(_, target)| target);
-                                    (session.cwd().clone(), target.unwrap_or_default())
+                                    (Some(session.cwd().clone()), target.unwrap_or_default())
                                 },
                             );
-                            this.open_memory(cwd, target, window, cx);
+                            if let Some(cwd) = cwd {
+                                this.open_memory(cwd, target, window, cx);
+                            }
                         }
                     })),
             )
