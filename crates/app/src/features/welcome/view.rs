@@ -21,6 +21,23 @@ const BANNER_SCALE: f32 = 2.6;
 const VEIL: f32 = 0.3;
 const VEIL_BAND: f32 = 0.55;
 
+fn primary_button(ready: bool, enabled: bool, cx: &App) -> Button {
+    let blue = night::blue();
+    Button::new("welcome-primary")
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(blue)
+                .foreground(night::bg())
+                .hover(blue.blend(white().opacity(0.12)))
+                .active(blue.blend(black().opacity(0.12))),
+        )
+        // The kit tints custom variants at rest; keep enabled Continue solid.
+        .when(ready && enabled, |b| b.bg(blue))
+        .large()
+        .rounded(px(999.))
+        .disabled(!enabled)
+}
+
 impl WelcomeView {
     fn render_banner(&self, still: bool) -> AnyElement {
         let config = self.banner;
@@ -112,24 +129,12 @@ impl WelcomeView {
             // terminal command): Continue waits for them.
             ("Continue", false)
         };
-        // The brand blue in every theme, with night text on it.
-        let blue = night::blue();
-        let primary = Button::new("welcome-primary")
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .color(blue)
-                    .foreground(night::bg())
-                    .hover(blue.blend(white().opacity(0.12)))
-                    .active(blue.blend(black().opacity(0.12))),
-            )
-            .large()
-            .rounded(px(999.))
+        let primary = primary_button(ready, enabled, cx)
             .when(!ready && can_install, |b| {
                 b.icon(Icon::new(IconName::ArrowDown))
             })
             .label(t(label))
             .loading(busy)
-            .disabled(!enabled)
             .on_click(cx.listener(|this, _, _, cx| this.primary(cx)));
         let footer = h_flex()
             .flex_none()
@@ -290,5 +295,61 @@ impl Render for WelcomeView {
                 .child(self.render_footer(cx)),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::v_flex;
+    use gpui_kit::{
+        App, Background, Context, InteractiveElement as _, IntoElement, Modifiers,
+        ParentElement as _, Render, Styled as _, TestAppContext, Window, point, px, white,
+    };
+
+    use super::{night, primary_button};
+
+    #[gpui::test]
+    fn welcome_pill_paints_brand_blue_without_hover(cx: &mut TestAppContext) {
+        struct Buttons;
+        impl Render for Buttons {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                v_flex().items_start().p_4().gap_2().children(
+                    [
+                        ("ready", true, true, "Continue"),
+                        ("blocked", false, false, "Continue"),
+                        ("install", false, true, "Install everything"),
+                    ]
+                    .map(|(id, ready, enabled, label)| {
+                        gpui_kit::div().id(id).child(
+                            primary_button(ready, enabled, cx)
+                                .label(label)
+                                .on_click(|_, _, _| {}),
+                        )
+                    }),
+                )
+            }
+        }
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|_, _| Buttons);
+        let backgrounds = |window: &mut Window, cx: &mut App| {
+            let _ = window.draw(cx);
+            window
+                .painted_quads()
+                .into_iter()
+                .map(|quad| quad.background)
+                .collect::<Vec<_>>()
+        };
+        let blue = night::blue();
+        let disabled = Background::from(blue.opacity(0.15));
+        let idle = cx.update(backgrounds);
+        assert_eq!(idle.len(), 3);
+        assert_eq!(idle[0], blue.into());
+        assert_eq!(idle[1], disabled);
+        assert_ne!(idle[2], blue.into());
+
+        cx.simulate_mouse_move(point(px(50.), px(30.)), None, Modifiers::none());
+        cx.run_until_parked();
+        let hovered = blue.blend(white().opacity(0.12));
+        assert_eq!(cx.update(backgrounds), [hovered.into(), disabled, idle[2]]);
     }
 }

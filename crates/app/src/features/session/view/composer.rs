@@ -35,7 +35,7 @@ use super::dialogs::checkbox_box;
 use super::{FileStrip, NARROW, TINY, file_tile, image_tile, number_badge};
 use crate::features::session::SessionView;
 use crate::features::session::attachments::{self, PastedText};
-use crate::features::session::submit::SKILL_TOKEN_ID;
+use crate::features::session::submit::{QUOTE_TOKEN_ID, SKILL_TOKEN_ID};
 use crate::shared::kisses::{noise, paint_particle, paw, pixel_text};
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
@@ -429,8 +429,11 @@ impl SessionView {
                     // A pasted text's `#N` chip, or — in the theme's own
                     // accent — the `/skill:name` the prompt invokes.
                     .token(|token, _, _| {
-                        let (tint, icon) = if token.token().id().as_ref() == SKILL_TOKEN_ID {
+                        let id = token.token().id();
+                        let (tint, icon) = if id.as_ref() == SKILL_TOKEN_ID {
                             (ui::accent(), IconName::Zap)
+                        } else if id.as_ref() == QUOTE_TOKEN_ID {
+                            (ui::info(), IconName::MessageSquare)
                         } else {
                             (ui::info(), IconName::FileText)
                         };
@@ -792,12 +795,7 @@ impl SessionView {
             .ghost()
             .xsmall()
             .text_color(ui::muted())
-            // Soft opens with a +, as its round controls do.
-            .icon(Icon::new(if style == InputStyle::Soft {
-                IconName::Plus
-            } else {
-                IconName::Paperclip
-            }))
+            .icon(Icon::new(IconName::Paperclip))
             .tooltip(t("Attach files or images (or paste / drop them)"))
             .disabled(!ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
@@ -1352,16 +1350,24 @@ fn pasted_card(n: usize, paste: &PastedText) -> Div {
                     h_flex()
                         .gap_1()
                         .child(
-                            Icon::new(IconName::FileText)
-                                .xsmall()
-                                .text_color(ui::muted()),
+                            Icon::new(if paste.quote {
+                                IconName::MessageSquare
+                            } else {
+                                IconName::FileText
+                            })
+                            .xsmall()
+                            .text_color(ui::muted()),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ui::fg())
-                                .child(format!("#{n}")),
+                                .child(if paste.quote {
+                                    t("Quote #{n}").replace("{n}", &n.to_string())
+                                } else {
+                                    format!("#{n}")
+                                }),
                         ),
                 )
                 .child(

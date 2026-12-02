@@ -301,6 +301,8 @@ Assets produced by `release.yml`. The updater consumes the `gentle-shell-gpui-�
 | Linux | `ubuntu-22.04`, `x86_64-unknown-linux-gnu` | `gentle-shell-gpui-<v>-linux-x86_64.tar.gz` |
 | All | `ubuntu-latest` | `SHA256SUMS` (`sha256sum` of the five assets) |
 
+On GitHub, the three updater archives have `Osdy-Code-…` display labels. The underlying filenames and their `SHA256SUMS` entries keep the `gentle-shell-gpui-…` prefix for installed clients.
+
 Workflow steps:
 
 1. `version`: reads `[workspace.package] version` from `Cargo.toml`. On a tag, it fails if `GITHUB_REF_NAME != v<version>`; on `workflow_dispatch`, the optional `version` input must match.

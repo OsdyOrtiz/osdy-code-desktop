@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -19,7 +20,7 @@ use super::state::desktop;
 use super::state::desktop::output::{Failure, JobWatch, ThreadWatch};
 use crate::shared::ui;
 use gentle_core::activity::{
-    AgentTask, Progress, ProjectedProgress, Thread, ThreadItem, helper_progress,
+    AgentTask, Progress, ProjectedProgress, THREAD_TEXT_LIMIT, Thread, ThreadItem, helper_progress,
 };
 use gentle_core::background::Background;
 use gentle_core::gentle_state::{Job, JobOutcome};
@@ -1522,11 +1523,31 @@ impl SessionView {
         for (ix, item) in thread.items.iter().enumerate() {
             column =
                 column.child(match item {
-                    ThreadItem::Text { text } => div()
-                        .text_sm()
-                        .text_color(ui::fg())
-                        .child(text.clone())
-                        .into_any_element(),
+                    ThreadItem::Text { text } => {
+                        let shown = ThreadItem::text_markdown(text);
+                        v_flex()
+                            .gap_1()
+                            .text_sm()
+                            .text_color(ui::fg())
+                            .child(
+                                TextView::markdown(
+                                    SharedString::from(format!("agent-text-{id}-{ix}")),
+                                    shown.markdown,
+                                )
+                                .selectable(true)
+                                .style(ui::compact_prose_style())
+                                .list_style(ui::prose_list_style()),
+                            )
+                            .when(shown.cut, |d| {
+                                d.child(
+                                    div().text_xs().text_color(ui::faint()).child(
+                                        t("Gentle Shell shows only the first {count} characters of this reply.")
+                                            .replace("{count}", &THREAD_TEXT_LIMIT.to_string()),
+                                    ),
+                                )
+                            })
+                            .into_any_element()
+                    }
                     ThreadItem::Thinking { text } => div()
                         .text_xs()
                         .italic()

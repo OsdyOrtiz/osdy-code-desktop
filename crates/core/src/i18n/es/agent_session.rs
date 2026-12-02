@@ -49,7 +49,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Attach" => "Adjuntar",
         "Back to agents" => "Volver a agentes",
+        "Quote #{n}" => "Cita #{n}",
+        "Quote" => "Citar",
         "Background job" => "Tarea en segundo plano",
+        "Gentle Shell shows only the first {count} characters of this reply." => {
+            "Gentle Shell muestra solo los primeros {count} caracteres de esta respuesta."
+        }
         "Background jobs" => "Tareas en segundo plano",
         "Balanced" => "Equilibrado",
         "Barely thinks before answering" => "Apenas razona antes de responder",
@@ -110,6 +115,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "No se pudo guardar el modo de permisos: {error}"
         }
         "Could not start gentle-shell" => "No se pudo iniciar gentle-shell",
+        "Couldn't export the conversation to {path}: {error}" => {
+            "No se pudo exportar la conversación a {path}: {error}"
+        }
         "Couldn't install it: {error}" => "No se pudo instalar: {error}",
         "Couldn't run the docs check: {error}" => {
             "No se pudieron comprobar los documentos: {error}"
@@ -140,7 +148,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Exit code {code}." => "Código de salida {code}.",
         "Exploration budget" => "Presupuesto de exploración",
-        "Export the conversation as an HTML file" => "Exportar la conversación a un archivo HTML",
+        "Export the conversation as HTML, or Markdown with a .md path" => {
+            "Exportar la conversación como HTML o como Markdown con una ruta .md"
+        }
         "Exported the conversation to {path}" => "Se exportó la conversación a {path}",
         "Extension request" => "Solicitud de una extensión",
         "Extra deep" => "Razonamiento muy profundo",

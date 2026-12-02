@@ -1386,6 +1386,15 @@ pub fn prose_style() -> gpui_kit::component::text::TextViewStyle {
         .code_block(prose_code_block())
 }
 
+/// [`prose_style`] for a narrow side pane such as a helper's thread:
+/// tighter paragraphs and headings barely above the body size, so a
+/// `###` marks a section without shouting over the tool rows around it.
+pub fn compact_prose_style() -> gpui_kit::component::text::TextViewStyle {
+    prose_style()
+        .paragraph_gap(rems(0.5))
+        .heading_font_size(|level, base| if level <= 2 { base * 1.15 } else { base * 1.05 })
+}
+
 /// The solid backing of the agent's code spans (see [`prose_style`]),
 /// path spans included.
 pub fn code_backing() -> Hsla {

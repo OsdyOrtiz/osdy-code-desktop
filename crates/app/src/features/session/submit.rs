@@ -317,7 +317,7 @@ impl SessionView {
             }
             builtins::Builtin::Name(name) => self.rename(name, cx),
             builtins::Builtin::Copy => self.copy_last_answer(cx),
-            builtins::Builtin::Export(path) => self.export_html(path, cx),
+            builtins::Builtin::Export(path) => self.export(path, cx),
             builtins::Builtin::Reload => self.reload(cx),
             builtins::Builtin::Web(url) => self.open_web(url, cx),
             builtins::Builtin::UiTemplate(name) => self.ui_template(&name, cx),
@@ -539,7 +539,7 @@ impl SessionView {
                 state.replace(" ", window, cx);
             }
             if state
-                .replace_with_token(pasted_chip(n), window, cx)
+                .replace_with_token(pasted_chip(n, false), window, cx)
                 .is_err()
             {
                 // Mid-composition the chip can't go in; the token still works.
@@ -550,6 +550,39 @@ impl SessionView {
         });
         cx.notify();
         true
+    }
+
+    /// Quote `selection` (text selected in an answer) in the composer: a
+    /// chip on a line of its own at the cursor, sent as a Markdown
+    /// blockquote (see [`attachments::PastedText::quote`]). Blank
+    /// selections quote nothing.
+    pub(super) fn quote_selection(
+        &mut self,
+        selection: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if selection.trim().is_empty() {
+            return;
+        }
+        self.pasted.push(attachments::PastedText::quote(selection));
+        let n = self.pasted.len();
+        self.composer.update(cx, |state, cx| {
+            let value = state.value();
+            let before = value[..state.cursor().min(value.len())].chars().next_back();
+            if before.is_some_and(|c| c != '\n') {
+                state.replace("\n", window, cx);
+            }
+            if state
+                .replace_with_token(pasted_chip(n, true), window, cx)
+                .is_err()
+            {
+                state.replace(attachments::token(n), window, cx);
+            }
+            state.insert("\n", window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
     }
 
     /// The 📎 button: pick files or images.
@@ -648,10 +681,10 @@ impl SessionView {
         let references = self.skill_references(&text);
         let mut content = InputContent::new(text);
         for (range, n) in chips {
-            if (1..=self.pasted.len()).contains(&n) {
+            if let Some(paste) = n.checked_sub(1).and_then(|ix| self.pasted.get(ix)) {
                 content = content
                     .clone()
-                    .with_token(range, pasted_chip(n))
+                    .with_token(range, pasted_chip(n, paste.quote))
                     .unwrap_or(content);
             }
         }
@@ -838,9 +871,14 @@ fn after_check(
 /// `[Pasted text #N]` token: `#N`, after the renderer's file icon. The
 /// icon is not a `📄` in the label: gpui-kit's tokens draw stray glyphs
 /// after an emoji label.
-fn pasted_chip(n: usize) -> InlineToken {
-    InlineToken::new("pasted-text", attachments::token(n)).with_label(format!("#{n}"))
+fn pasted_chip(n: usize, quote: bool) -> InlineToken {
+    let id = if quote { QUOTE_TOKEN_ID } else { "pasted-text" };
+    InlineToken::new(id, attachments::token(n)).with_label(format!("#{n}"))
 }
+
+/// The id of a quoted selection's chip, drawn with a speech bubble instead
+/// of a paste's page.
+pub(super) const QUOTE_TOKEN_ID: &str = "quote";
 
 /// The id of the inline token marking a skill the prompt invokes, so the
 /// composer draws it in the theme's accent instead of a paste's chip.

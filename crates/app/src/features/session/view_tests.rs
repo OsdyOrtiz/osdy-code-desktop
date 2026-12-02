@@ -630,6 +630,64 @@ fn long_answer_code_card_can_expand_and_collapse(cx: &mut TestAppContext) {
     });
 }
 
+/// Selecting in an answer offers a Quote button where the mouse let go; it
+/// quotes the selection in the composer. A plain click offers nothing.
+#[gpui::test]
+fn selecting_in_an_answer_offers_to_quote_it(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::{AppContext as _, MouseButton, point, px};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let mut session = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text("The cause is the stale cache entry.".into())],
+                streaming: false,
+                error: None,
+            });
+            view.sync_view(cx);
+            view
+        });
+        session = Some(view.clone());
+        let selectable = cx.new(|_| Selectable(view));
+        gpui_kit::base::Root::new(selectable, window, cx)
+    });
+    let session = session.unwrap();
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("answer-text-0-0").unwrap();
+    let (start, end) = (
+        point(bounds.left() + px(2.), bounds.center().y),
+        point(bounds.right() - px(2.), bounds.center().y),
+    );
+
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
+    assert!(!drawn(cx, "quote-selection"), "a click selects nothing");
+
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, "quote-selection"), "a selection offers a quote");
+
+    click(cx, "quote-selection");
+    assert!(!drawn(cx, "quote-selection"), "the offer is taken");
+    assert_eq!(composer_text(&session, cx), "[Pasted text #1]\n");
+    session.read_with(cx, |view, _| {
+        assert!(view.pasted[0].quote);
+        assert!(
+            view.pasted[0].text.starts_with("> ") && view.pasted[0].text.contains("stale cache"),
+            "{:?}",
+            view.pasted[0].text
+        );
+    });
+}
+
 #[gpui::test]
 fn folded_code_card_copies_full_code_and_selects_only_visible_lines(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Block, Item};
@@ -4246,6 +4304,60 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
     );
 }
 
+/// A quoted selection is a `quote` chip on a line of its own, sent as a
+/// blockquote, and its card takes the chip away like a paste's.
+#[gpui::test]
+fn a_quoted_selection_is_a_chip_on_its_own_line(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    type_in_composer(&view, cx, "see");
+    view.update_in(cx, |view, window, cx| {
+        view.quote_selection("  ", window, cx);
+        view.quote_selection("first\nsecond", window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "see\n[Pasted text #1]\n");
+    let start = "see\n".len();
+    assert_eq!(
+        composer_tokens(&view, cx),
+        vec![(
+            "quote".to_string(),
+            "[Pasted text #1]".to_string(),
+            start..start + "[Pasted text #1]".len(),
+        )]
+    );
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.pasted.len(), 1, "a blank selection quotes nothing");
+        assert_eq!(view.pasted[0].text, "> first\n> second\n");
+    });
+
+    view.update_in(cx, |view, window, cx| view.remove_pasted(0, window, cx));
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "see\n");
+    assert!(composer_tokens(&view, cx).is_empty());
+}
+
+/// S4: a sent quote is its selection with `> ` before every line.
+#[cfg(unix)]
+#[gpui::test]
+fn a_quote_sends_every_line_with_the_markdown_prefix(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    type_in_composer(&view, cx, "see");
+    view.update_in(cx, |view, window, cx| {
+        view.quote_selection("\n  first  \n\nsecond  \n\n", window, cx);
+        view.submit(window, cx);
+    });
+    backend.settle(&view, cx, |commands| commands.iter().any(|s| s == "prompt"));
+    let log = std::fs::read_to_string(&backend.log).unwrap();
+    backend.stop(&view, cx);
+    let prompt = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|command| command["type"] == "prompt")
+        .unwrap();
+    assert_eq!(prompt["message"], "see\n>   first  \n> \n> second  \n");
+}
+
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
 /// success; `get_messages` returns a conversation of one user message and
@@ -4282,9 +4394,13 @@ impl Backend {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("gs-fake-backend-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gs-fake-backend-{}-{nanos}-{next}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
         let log = dir.join("commands.jsonl");
         let spec = pi_rpc::LaunchSpec {
             program: "/bin/sh".into(),
@@ -4368,6 +4484,263 @@ impl Backend {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn export_non_markdown_path_keeps_the_exact_html_rpc(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let path = backend.dir.join("chat.txt");
+    view.update(cx, |view, cx| {
+        view.run_prompt(format!("/export {}", path.display()), cx);
+    });
+    let read = backend.settle(&view, cx, |_| true);
+    let log = std::fs::read_to_string(&backend.log).unwrap();
+    backend.stop(&view, cx);
+
+    assert_eq!(read, ["export_html"]);
+    let mut command: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert!(command.as_object_mut().unwrap().remove("id").is_some());
+    assert_eq!(command, json!({"type": "export_html", "outputPath": path}));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn export_markdown_writes_the_transcript_and_only_its_user_images(cx: &mut TestAppContext) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    for (with_image, existing_export) in
+        [(true, false), (false, false), (true, true), (false, true)]
+    {
+        let (view, cx) = tab(cx);
+        let backend = Backend::start(&view, cx);
+        let path = backend.dir.join("chat.md");
+        let image_directory = backend.dir.join("chat-images");
+        if existing_export {
+            std::fs::write(&path, b"original document").unwrap();
+            std::fs::create_dir(&image_directory).unwrap();
+            std::fs::write(image_directory.join("1.png"), b"original image").unwrap();
+            std::fs::write(image_directory.join("2.png"), b"old second image").unwrap();
+        }
+        view.update(cx, |view, cx| {
+            let mut content = vec![json!({"type": "text", "text": "Hello"})];
+            if with_image {
+                content.push(
+                    json!({"type": "image", "mimeType": "image/png", "data": STANDARD.encode(PNG)}),
+                );
+            }
+            view.transcript
+                .load_messages(&[json!({"role": "user", "content": content})]);
+            view.run_prompt(format!("/export {}", path.display()), cx);
+        });
+        let read = backend.settle(&view, cx, |_| true);
+        let markdown = std::fs::read_to_string(&path);
+        let image = image_directory
+            .exists()
+            .then(|| std::fs::read(image_directory.join("1.png")));
+        let second = std::fs::read(image_directory.join("2.png")).ok();
+        let staging_exists = std::fs::read_dir(&backend.dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "tmp")
+        });
+        backend.stop(&view, cx);
+
+        assert!(read.is_empty(), "unexpected RPC: {read:?}");
+        assert!(!staging_exists);
+        if with_image {
+            assert_eq!(
+                markdown.unwrap(),
+                "## You\n\nHello\n\n![image 1](chat-images/1.png)\n\n"
+            );
+            assert_eq!(image.unwrap().unwrap(), PNG);
+            assert!(
+                second.is_none(),
+                "old images must not survive a replacement"
+            );
+        } else {
+            assert_eq!(markdown.unwrap(), "## You\n\nHello\n\n");
+            if existing_export {
+                assert_eq!(image.unwrap().unwrap(), b"original image");
+                assert_eq!(second.as_deref(), Some(b"old second image".as_slice()));
+            } else {
+                assert!(image.is_none());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn failed_markdown_export_keeps_existing_bytes(cx: &mut TestAppContext) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use gentle_core::transcript::{Item, NoticeLevel};
+    use std::fs;
+
+    for malformed in [true, false] {
+        let (view, cx) = tab(cx);
+        let backend = Backend::start(&view, cx);
+        let path = backend.dir.join("chat.md");
+        let image_directory = backend.dir.join("chat-images");
+        fs::create_dir(&image_directory).unwrap();
+        fs::write(image_directory.join("1.png"), b"original image").unwrap();
+        let original_document = if malformed {
+            path.clone()
+        } else {
+            // An existing directory at the destination makes the final rename fail.
+            fs::create_dir(&path).unwrap();
+            path.join("original.md")
+        };
+        fs::write(&original_document, b"original document").unwrap();
+
+        let first = STANDARD.encode(PNG);
+        let second = if malformed {
+            "not base64!".into()
+        } else {
+            STANDARD.encode(PNG)
+        };
+        view.update(cx, |view, cx| {
+            view.transcript
+                .load_messages(&[json!({"role": "user", "content": [
+                    {"type": "text", "text": "New document"},
+                    {"type": "image", "mimeType": "image/png", "data": first},
+                    {"type": "image", "mimeType": "image/png", "data": second},
+                ]})]);
+            view.run_prompt(format!("/export {}", path.display()), cx);
+        });
+        let read = backend.settle(&view, cx, |_| true);
+        let notices = view.read_with(cx, |view, _| {
+            view.transcript
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Notice { level, text } => Some((*level, text.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        let markdown = fs::read(original_document);
+        let image = fs::read(image_directory.join("1.png"));
+        let second_exists = image_directory.join("2.png").exists();
+        let staging_exists = fs::read_dir(&backend.dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "tmp")
+        });
+        backend.stop(&view, cx);
+
+        assert!(read.is_empty(), "unexpected RPC: {read:?}");
+        let [(level, text)] = notices.as_slice() else {
+            panic!("expected one error notice: {notices:?}");
+        };
+        assert_eq!(*level, NoticeLevel::Error);
+        assert!(text.contains(&path.display().to_string()), "notice: {text}");
+        if malformed {
+            assert!(text.contains("invalid base64 for 2.png"), "notice: {text}");
+        }
+        assert_eq!(markdown.unwrap(), b"original document");
+        assert_eq!(image.unwrap(), b"original image");
+        assert!(!second_exists);
+        assert!(!staging_exists);
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn published_markdown_export_succeeds_if_staging_cleanup_fails(cx: &mut TestAppContext) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use gentle_core::transcript::{Item, NoticeLevel};
+    use std::{fs, io, os::unix::fs::PermissionsExt};
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let path = backend.dir.join("chat.md");
+    let images = backend.dir.join("chat-images");
+    let locked = images.join("old");
+    fs::write(&path, b"old document").unwrap();
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("old.png"), b"old image").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let unlink = fs::remove_file(locked.join("old.png"));
+    if !matches!(&unlink, Err(error) if error.kind() == io::ErrorKind::PermissionDenied) {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        backend.stop(&view, cx);
+        unlink.expect("probe should either succeed or fail with permission denied");
+        eprintln!("skipping: this runner can unlink from a 0o555 directory");
+        return;
+    }
+
+    view.update(cx, |view, cx| {
+        view.transcript
+            .load_messages(&[json!({"role": "user", "content": [
+                {"type": "text", "text": "New document"},
+                {"type": "image", "mimeType": "image/png", "data": STANDARD.encode(PNG)},
+            ]})]);
+        view.run_prompt(format!("/export {}", path.display()), cx);
+    });
+    let read = backend.settle(&view, cx, |_| true);
+    let notices = view.read_with(cx, |view, _| {
+        view.transcript
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Notice { level, text } => Some((*level, text.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    let expected_notice = crate::shared::i18n::t("Exported the conversation to {path}")
+        .replace("{path}", &path.display().to_string());
+    let markdown = fs::read_to_string(&path);
+    let image = fs::read(images.join("1.png"));
+    let staging = fs::read_dir(&backend.dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "tmp"));
+    let old_bytes = staging.as_ref().map(|staging| {
+        let moved = staging.join("previous-images/old");
+        if moved.is_dir() {
+            fs::set_permissions(&moved, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::read(moved.join("old.png"))
+    });
+    if locked.is_dir() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    backend.stop(&view, cx);
+
+    assert!(read.is_empty(), "unexpected RPC: {read:?}");
+    assert_eq!(notices, [(NoticeLevel::Info, expected_notice)]);
+    assert_eq!(
+        markdown.unwrap(),
+        "## You\n\nNew document\n\n![image 1](chat-images/1.png)\n\n"
+    );
+    assert_eq!(image.unwrap(), PNG);
+    assert_eq!(old_bytes.unwrap().unwrap(), b"old image");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn export_save_dialog_dispatches_by_the_chosen_extension(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let path = backend.dir.join("chat.md");
+    view.update(cx, |view, cx| view.run_prompt("/export".into(), cx));
+    let prompted = cx.did_prompt_for_new_path();
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    cx.run_until_parked();
+    let read = backend.settle(&view, cx, |_| true);
+    let markdown = std::fs::read_to_string(&path);
+    backend.stop(&view, cx);
+
+    assert!(prompted);
+    assert!(read.is_empty(), "unexpected RPC: {read:?}");
+    assert_eq!(markdown.unwrap(), "");
 }
 
 #[cfg(unix)]
