@@ -69,6 +69,7 @@ mod stages;
 mod tab_panel;
 mod tabs;
 mod view;
+mod workspace_agents;
 mod worktrees;
 
 use menu::{OpenMenu, WorkspaceRename};
@@ -152,6 +153,7 @@ enum Overlay {
     Palette(Entity<PaletteView>),
     Explorer(Entity<ExplorerView>),
     Usage(Entity<UsageView>),
+    WorkspaceAgents(Entity<workspace_agents::WorkspaceAgentsView>),
     Memory(Entity<MemoryView>),
     Docs(Entity<DocsView>),
     Settings(Entity<SettingsView>),

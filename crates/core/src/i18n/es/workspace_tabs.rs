@@ -355,6 +355,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Iniciar y ver un emulador de Android o un simulador de iOS"
         }
         "Usage & stats" => "Uso y estadísticas",
+        "Workspace subagents" => "Subagentes del espacio de trabajo",
+        "No active sessions in this workspace." => {
+            "No hay sesiones activas en este espacio de trabajo."
+        }
+        "Tab {number}: {title}" => "Pestaña {number}: {title}",
+        "Session {number}: {title}" => "Sesión {number}: {title}",
+        "Loading subagents…" => "Cargando subagentes…",
+        "No subagents in this session yet." => "Todavía no hay subagentes en esta sesión.",
+        "Subagents are unavailable for this session." => {
+            "No se pueden mostrar los subagentes de esta sesión."
+        }
         "Subscription windows and local token/cost stats" => {
             "Períodos de suscripción y estadísticas locales de tokens y costos"
         }
@@ -509,6 +520,16 @@ mod tests {
             ),
             ("No local branches here", "No hay ramas locales"),
             ("Process exited", "El proceso terminó"),
+            ("Workspace subagents", "Subagentes del espacio de trabajo"),
+            ("Loading subagents…", "Cargando subagentes…"),
+            (
+                "No subagents in this session yet.",
+                "Todavía no hay subagentes en esta sesión.",
+            ),
+            (
+                "Subagents are unavailable for this session.",
+                "No se pueden mostrar los subagentes de esta sesión.",
+            ),
             ("(no messages)", "(sin mensajes)"),
         ] {
             assert_eq!(tr(Language::Spanish, en), es);

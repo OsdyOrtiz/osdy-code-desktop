@@ -750,6 +750,14 @@ pub(in crate::features::session) mod desktop {
             self.supervision.subagents_ready()
         }
 
+        pub(in crate::features::session) fn subagents_status(&self) -> supervision::ListStatus {
+            if self.step == Step::Unavailable {
+                supervision::ListStatus::Unavailable
+            } else {
+                self.supervision.subagents_status()
+            }
+        }
+
         /// Whether the structured job list is the preferred source.
         pub(in crate::features::session) fn jobs_ready(&self) -> bool {
             self.supervision.jobs_ready()
@@ -2063,6 +2071,13 @@ pub(in crate::features::session) mod desktop {
             }
         }
 
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(in crate::features::session) enum ListStatus {
+            Loading,
+            Unavailable,
+            Ready,
+        }
+
         /// The structured subagent and job state, plus the one pending cancel.
         pub(in crate::features::session) struct Agents {
             capabilities: Option<Capabilities>,
@@ -2148,6 +2163,18 @@ pub(in crate::features::session) mod desktop {
             /// (the peer offers it and a list has arrived).
             pub(in crate::features::session) fn subagents_ready(&self) -> bool {
                 self.supports(DesktopMethod::ListSubagents) && self.subagents_fetched
+            }
+
+            pub(in crate::features::session) fn subagents_status(&self) -> ListStatus {
+                if self.subagents_ready() {
+                    ListStatus::Ready
+                } else if self.subagents_unavailable
+                    || (self.capabilities.is_some() && !self.supports(DesktopMethod::ListSubagents))
+                {
+                    ListStatus::Unavailable
+                } else {
+                    ListStatus::Loading
+                }
             }
 
             /// Whether the structured job list is the preferred source.
@@ -4092,7 +4119,7 @@ mod tests {
     use super::desktop::design::{Applied as DesignApplied, Design, Report as DesignReport};
     use super::desktop::permission::{self, Permission, Report as PermissionReport};
     use super::desktop::subscription::{Report as SubscriptionReport, Subscription};
-    use super::desktop::supervision::{Agents, Report as SupervisionReport};
+    use super::desktop::supervision::{Agents, ListStatus, Report as SupervisionReport};
     use super::desktop::{self, Desktop, Report, Step};
     use super::{ExtensionUi, ModelInfo, TodoIsland};
     use crate::features::browser::CanvasNotice;
@@ -5488,10 +5515,14 @@ mod tests {
     fn supervision_ready_is_the_fallback_precedence_gate() {
         let mut supervision = Agents::new();
         let mut session = DesktopSession::new();
-        // No capabilities: nothing is offered, nothing is seeded.
+        // Before capabilities, an empty cache is not an empty list.
+        assert_eq!(supervision.subagents_status(), ListStatus::Loading);
         assert!(!supervision.subagents_ready());
         assert!(!supervision.jobs_ready());
         assert!(supervision.seed(&mut session).sends.is_empty());
+
+        supervision.set_capabilities(supervision_capabilities(&["list_jobs"], &[]));
+        assert_eq!(supervision.subagents_status(), ListStatus::Unavailable);
 
         // Capabilities without a fetched list: not ready yet (legacy wins).
         supervision.set_capabilities(supervision_capabilities(
@@ -5503,9 +5534,11 @@ mod tests {
         assert_eq!(list.sends.len(), 1);
         assert!(!supervision.subagents_ready());
 
+        assert_eq!(supervision.subagents_status(), ListStatus::Loading);
         let id = list.sends[0].request.request_id().to_string();
         supervision.apply(&mut session, &desktop_widget(list_subagents_lines(&id)));
         assert!(supervision.subagents_ready());
+        assert_eq!(supervision.subagents_status(), ListStatus::Ready);
     }
 
     #[test]

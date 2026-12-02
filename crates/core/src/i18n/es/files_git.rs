@@ -8,7 +8,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Can't paste {path}" => "No se puede pegar {path}",
         "Can't paste “{name}” into itself" => "No se puede pegar «{name}» dentro de sí mismo",
         "Can't read this folder: {error}" => "No se puede leer esta carpeta: {error}",
-        "Change folder" => "Cambiar carpeta",
         "Close" => "Cerrar",
         "close" => "cerrar",
         "Collapse All" => "Contraer todo",

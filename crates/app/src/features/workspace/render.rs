@@ -229,10 +229,8 @@ impl Render for Workspace {
         let files_fraction = self.files_sidebar_fraction(now);
         let layout = self.sidebar_layout(window_px_at_100, scale, files_fraction, cx);
         self.files_dock_placement(layout);
-        let files_shown = self.sidebar_visible && !self.files_sidebar_motion.suspended;
         let files_width = layout.right_dock.width * files_fraction;
         let files_gap = layout.right_dock.gap * files_fraction;
-        let automatic_compact = layout.tabs_compact && !self.sidebar_compact;
         let files_resizing = self.sidebar_drag_active(Side::Files, cx);
         let files_sidebar = self.sidebar.clone().filter(|_| files_width > 0.);
         // The dock can disappear without changing the user's visibility preference.
@@ -524,32 +522,7 @@ impl Render for Workspace {
                                                 cx,
                                             ))
                                     })
-                                    .when(vertical_tabs && !automatic_compact, |row| {
-                                        row.child(
-                                            div()
-                                                .debug_selector(|| "toggle-tab-sidebar".into())
-                                                .child(
-                                                    Button::new("toggle-tab-sidebar")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(Icon::new(if self.sidebar_compact {
-                                                            IconName::PanelLeftOpen
-                                                        } else {
-                                                            IconName::PanelLeftClose
-                                                        }))
-                                                        .tooltip(crate::shared::i18n::t(
-                                                            if self.sidebar_compact {
-                                                                "Expand workspace sidebar"
-                                                            } else {
-                                                                "Compact workspace sidebar"
-                                                            },
-                                                        ))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.toggle_sidebar_compact(cx)
-                                                        })),
-                                                ),
-                                        )
-                                    })
+                                    .child(self.render_usage_and_workspace_agents(cx))
                                     .child(
                                         Button::new("open-palette")
                                             .ghost()
@@ -565,45 +538,7 @@ impl Render for Workspace {
                                     )
                                     // The screens behind one menu; it's lit while
                                     // one of them is open.
-                                    .child(self.render_screens_menu(cx))
-                                    .when(has_files_sidebar, |d| {
-                                        d.child(
-                                            div().debug_selector(|| "toggle-sidebar".into()).child(
-                                                Button::new("toggle-sidebar")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(Icon::new(
-                                                        if !files_shown
-                                                            || self.files_sidebar_compact
-                                                        {
-                                                            IconName::PanelRightOpen
-                                                        } else {
-                                                            IconName::PanelRightClose
-                                                        },
-                                                    ))
-                                                    .tooltip(crate::shared::i18n::t(
-                                                        if !files_shown {
-                                                            "Show Files sidebar"
-                                                        } else if self.files_sidebar_compact {
-                                                            "Expand Files sidebar"
-                                                        } else {
-                                                            "Compact Files sidebar"
-                                                        },
-                                                    ))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if !files_shown {
-                                                                this.request_sidebar(cx);
-                                                            } else {
-                                                                this.toggle_files_sidebar_compact(
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    )),
-                                            ),
-                                        )
-                                    }),
+                                    .child(self.render_screens_menu(cx)),
                             ),
                     ),
             )
@@ -698,6 +633,7 @@ impl Render for Workspace {
                     Overlay::Palette(view) => (view.clone().into_any_element(), false),
                     Overlay::Explorer(view) => (view.clone().into_any_element(), false),
                     Overlay::Usage(view) => (view.clone().into_any_element(), false),
+                    Overlay::WorkspaceAgents(view) => (view.clone().into_any_element(), false),
                     Overlay::Memory(view) => (view.clone().into_any_element(), false),
                     Overlay::Docs(view) => (view.clone().into_any_element(), false),
                     Overlay::Settings(view) => (view.clone().into_any_element(), false),

@@ -257,7 +257,6 @@ pub fn attach_sidebar(
                             );
                         }
                     }
-                    FileTreeEvent::ChooseFolder => workspace.choose_root(window, cx),
                     FileTreeEvent::SearchFiles => workspace.search_files(window, cx),
                     FileTreeEvent::OpenSessions => workspace.open_sessions(window, cx),
                     FileTreeEvent::ExpandDock => workspace.set_files_sidebar_compact(false, cx),

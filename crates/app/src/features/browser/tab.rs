@@ -108,13 +108,6 @@ impl BrowserView {
         self.cwd = cwd;
     }
 
-    pub fn set_cwd(&mut self, cwd: PathBuf) {
-        if self.cwd != cwd {
-            self.cwd = cwd;
-            self.agent_resume = None;
-        }
-    }
-
     pub fn agent_session(&self) -> Option<Entity<SessionView>> {
         self.agent.as_ref().map(|agent| agent.session.clone())
     }

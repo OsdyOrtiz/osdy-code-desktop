@@ -2286,18 +2286,10 @@ pub(super) mod tests {
             cx.update(|window, cx| window.dispatch_action(Box::new(super::ToggleSidebar), cx));
         };
 
-        click(cx, "toggle-sidebar");
-        assert_style(cx, Some(480.), true, false);
-        click(cx, "toggle-sidebar");
-        assert_style(cx, Some(48.), true, true);
+        assert!(cx.debug_bounds("toggle-sidebar").is_none());
 
-        // Configuration can still hide the dock without losing the last style.
+        // Configuration still hides the dock without losing the last style.
         workspace.update(cx, |ws, cx| ws.set_files_sidebar_style(false, false, cx));
-        assert_style(cx, None, false, true);
-        click(cx, "toggle-sidebar");
-        assert_style(cx, Some(48.), true, true);
-
-        shortcut(cx);
         assert_style(cx, None, false, true);
         shortcut(cx);
         assert_style(cx, Some(48.), true, true);
@@ -2315,10 +2307,6 @@ pub(super) mod tests {
         });
 
         // The shortcut still hides and shows an expanded dock.
-        shortcut(cx);
-        assert_style(cx, None, false, false);
-        click(cx, "toggle-sidebar");
-        assert_style(cx, Some(480.), true, false);
         shortcut(cx);
         assert_style(cx, None, false, false);
         shortcut(cx);
@@ -2557,7 +2545,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn title_bar_compacts_without_hiding_and_placement_swaps_rendered_lists(
+    fn navigator_compacts_without_hiding_and_placement_swaps_rendered_lists(
         cx: &mut TestAppContext,
     ) {
         let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1])], 0);
@@ -2576,8 +2564,9 @@ pub(super) mod tests {
 
         for compact in [true, false] {
             let button = cx
-                .debug_bounds("toggle-tab-sidebar")
-                .expect("title-bar navigator button");
+                .debug_bounds("workspace-sidebar-compact-toggle")
+                .expect("navigator's own compact button");
+            assert!(cx.debug_bounds("toggle-tab-sidebar").is_none());
             cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
             assert_drawn(cx, true);
             assert_eq!(
@@ -2590,6 +2579,87 @@ pub(super) mod tests {
         workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx));
         assert_drawn(cx, false);
         assert!(cx.debug_bounds("toggle-tab-sidebar").is_none());
+    }
+
+    #[gpui::test]
+    fn title_bar_exposes_usage_and_toggles_workspace_subagents(cx: &mut TestAppContext) {
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        draw_workspace_row(cx, 1200.);
+        assert!(cx.debug_bounds("title-usage").is_some());
+        assert!(cx.debug_bounds("workspace-subagents-empty").is_none());
+        let click = |cx: &mut gpui_kit::VisualTestContext| {
+            let button = cx.debug_bounds("title-workspace-subagents").unwrap();
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+        };
+        click(cx);
+        assert!(cx.debug_bounds("workspace-subagents-empty").is_some());
+        click(cx);
+        assert!(cx.debug_bounds("workspace-subagents-empty").is_none());
+    }
+
+    #[gpui::test]
+    fn workspace_subagents_include_inactive_tabs_and_splits_but_not_other_workspaces(
+        cx: &mut TestAppContext,
+    ) {
+        // Leave the displayed tab inert so these SessionViews remain cached
+        // fixtures; opening the screen should not start their processes.
+        let (handle, workspace) = test_workspace(
+            cx,
+            vec![space_with("A", &[1, 2, 3]), space_with("B", &[4])],
+            0,
+        );
+        let (left, right, another_tab, elsewhere) = cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        let mut agent = || {
+                            ws.new_agent_pane(std::env::temp_dir(), None, None, false, window, cx)
+                        };
+                        let (left, right, another_tab, elsewhere) =
+                            (agent(), agent(), agent(), agent());
+                        ws.spaces[0].tabs[1].state.set_built(
+                            PaneTree::Split {
+                                axis: super::super::SplitAxis::Horizontal,
+                                ratio: 0.5,
+                                first: Box::new(PaneTree::Leaf(left)),
+                                second: Box::new(PaneTree::Leaf(right)),
+                            },
+                            left,
+                        );
+                        ws.spaces[0].tabs[2]
+                            .state
+                            .set_built(PaneTree::Leaf(another_tab), another_tab);
+                        ws.spaces[1].tabs[0]
+                            .state
+                            .set_built(PaneTree::Leaf(elsewhere), elsewhere);
+                        (left, right, another_tab, elsewhere)
+                    })
+                })
+                .unwrap()
+        });
+        let cx = &mut workspace_visual(cx, &workspace);
+        draw_workspace_row(cx, 1200.);
+        let button = cx.debug_bounds("title-workspace-subagents").unwrap();
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+
+        assert!(cx.debug_bounds("workspace-subagents-empty").is_none());
+        // The visual-test API requires static selectors; allocate one per fixture pane.
+        let [left, right, another_tab, elsewhere] =
+            [left, right, another_tab, elsewhere].map(|id| {
+                let selector: &'static str =
+                    Box::leak(format!("workspace-subagents-session-{id}").into_boxed_str());
+                cx.debug_bounds(selector)
+            });
+        assert!(left.unwrap().top() < right.unwrap().top());
+        assert!(right.unwrap().top() < another_tab.unwrap().top());
+        assert!(elsewhere.is_none());
+        workspace.read_with(cx, |ws, cx| {
+            assert!(ws.sessions().iter().all(|session| {
+                let session = session.read(cx);
+                !session.backend_booting() && !session.backend_settled()
+            }));
+        });
     }
 
     /// Choosing a placement from the title bar's primary menu must keep the

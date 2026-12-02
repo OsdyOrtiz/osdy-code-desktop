@@ -242,7 +242,7 @@ impl Workspace {
     }
 
     /// Configuration's Files style: the expanded dock, its icon rail, or
-    /// hidden. Hidden keeps the last style for the title-bar toggle and ⌘B.
+    /// hidden. Hidden keeps the last style for the Toggle Sidebar action.
     pub(super) fn set_files_sidebar_style(
         &mut self,
         shown: bool,

@@ -773,6 +773,40 @@ impl SessionView {
         }
     }
 
+    /// Read the same cached helpers as the per-session panel without opening
+    /// that panel, starting a backend, or issuing any RPC requests.
+    pub(crate) fn workspace_subagents(&self) -> AnyElement {
+        use desktop::supervision::ListStatus;
+
+        let status = self.desktop.subagents_status();
+        let helpers = self.helpers();
+        let message = if matches!(
+            self.backend.status,
+            super::state::BackendStatus::Failed(_)
+                | super::state::BackendStatus::FolderMissing
+                | super::state::BackendStatus::Exited(_)
+        ) {
+            t("Subagents are unavailable for this session.")
+        } else if !helpers.is_empty() {
+            return Self::render_agents_table(&helpers, now_ms(), |_, _, row| {
+                row.into_any_element()
+            });
+        } else if self.activity.agents.is_some() || matches!(status, ListStatus::Ready) {
+            t("No subagents in this session yet.")
+        } else if matches!(status, ListStatus::Loading) {
+            t("Loading subagents…")
+        } else {
+            t("Subagents are unavailable for this session.")
+        };
+        div()
+            .px_3()
+            .py_2()
+            .text_sm()
+            .text_color(ui::muted())
+            .child(message)
+            .into_any_element()
+    }
+
     /// The helper a `subagent_run` call for `agent` started, by its prompt
     /// in the activity widget; else the last helper for that agent.
     pub(super) fn helper_for_run(&self, agent: &str, prompt: Option<&str>) -> Option<String> {
@@ -977,9 +1011,23 @@ impl SessionView {
         };
         let left_body = match tab {
             AgentsTab::Agents if helpers.is_empty() => no_subagents(),
-            AgentsTab::Agents => {
-                self.render_agents_table(&visible, selected_id.as_deref(), now, cx)
-            }
+            AgentsTab::Agents => Self::render_agents_table(&visible, now, |ix, helper, row| {
+                let id = helper.id().to_string();
+                let is_selected = selected_id.as_deref() == Some(helper.id());
+                let row = row
+                    .cursor_pointer()
+                    .when(is_selected, |d| d.bg(ui::raised()))
+                    .when(!is_selected, |d| d.hover(|d| d.bg(ui::surface_hover())))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        this.agents_panel.selected = Some(id.clone());
+                        if event.click_count() >= 2 {
+                            this.agents_panel.tab = AgentsTab::Activity;
+                        }
+                        this.sync_subagent_thread(cx);
+                        cx.notify();
+                    }));
+                ui::appear(("agent-row-in", ix), div().child(row)).into_any_element()
+            }),
             // The thread is the `gentle-agents` widget's entry for the same
             // task id when it has one; otherwise `get_subagent_thread` reads
             // it, where the peer offers that.
@@ -1187,11 +1235,9 @@ impl SessionView {
     }
 
     fn render_agents_table(
-        &self,
         helpers: &[Helper],
-        selected: Option<&str>,
         now: u64,
-        cx: &mut Context<Self>,
+        mut decorate: impl FnMut(usize, &Helper, Stateful<Div>) -> AnyElement,
     ) -> AnyElement {
         let column = |w: f32, text: String| {
             div()
@@ -1213,8 +1259,6 @@ impl SessionView {
             .child(column(40., t("Turns").into()))
             .child(column(40., t("Tools").into()));
         let rows = helpers.iter().enumerate().map(|(ix, helper)| {
-            let id = helper.id().to_string();
-            let is_selected = selected == Some(helper.id());
             let color = status_color(helper.status());
             let (name, kind) = match helper.label() {
                 Some(label) if !label.is_empty() => {
@@ -1229,17 +1273,6 @@ impl SessionView {
                 .py_2()
                 .gap_3()
                 .rounded_lg()
-                .cursor_pointer()
-                .when(is_selected, |d| d.bg(ui::raised()))
-                .when(!is_selected, |d| d.hover(|d| d.bg(ui::surface_hover())))
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    this.agents_panel.selected = Some(id.clone());
-                    if event.click_count() >= 2 {
-                        this.agents_panel.tab = AgentsTab::Activity;
-                    }
-                    this.sync_subagent_thread(cx);
-                    cx.notify();
-                }))
                 .child(
                     div()
                         .w(rems(10. / 16.))
@@ -1319,7 +1352,7 @@ impl SessionView {
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 );
-            ui::appear(("agent-row-in", ix), div().child(row))
+            decorate(ix, helper, row)
         });
         v_flex()
             .gap_0p5()

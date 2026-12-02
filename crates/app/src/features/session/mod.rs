@@ -587,7 +587,8 @@ impl SessionView {
 
     /// Something was said here, a turn is running or a saved conversation
     /// is about to be resumed: moving this agent to another folder loses it.
-    pub fn has_conversation(&self) -> bool {
+    #[cfg(test)]
+    fn has_conversation(&self) -> bool {
         self.transcript.running || !self.hero_shown() || self.backend.pending_session.is_some()
     }
 
