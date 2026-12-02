@@ -20,6 +20,15 @@ use crate::shared::backdrop::{self, SHARE_EXTENSION};
 use crate::shared::i18n::t;
 use crate::{shared::themes, shared::ui};
 
+const PICKER_GROUPS: &[(&str, &[themes::Source])] = &[
+    ("Animated backgrounds", &[themes::Source::App]),
+    ("Your Pi themes", &[themes::Source::Pi]),
+    (
+        "Popular",
+        &[themes::Source::Builtin, themes::Source::Gentle],
+    ),
+];
+
 /// A shared theme bigger than this isn't downloaded.
 const MAX_DOWNLOAD: u64 = 32 << 20;
 
@@ -239,12 +248,6 @@ impl SettingsView {
     /// sets the interface size.
     pub(super) fn theme_section(&self, cx: &mut Context<Self>) -> Div {
         let state = cx.global::<themes::Themes>();
-        let groups = [
-            (themes::Source::Gentle, "Gentle Shell"),
-            (themes::Source::App, t("Animated backgrounds")),
-            (themes::Source::Pi, t("Your Pi themes")),
-            (themes::Source::Builtin, t("Popular")),
-        ];
         let glass = state.glass;
         let size = state.interface_size;
         let active = state.active_theme().clone();
@@ -372,13 +375,13 @@ impl SettingsView {
                         .child(t("This theme's scene stopped: {error}").replace("{error}", &error)),
                 )
             });
-        let cards_of = |source: themes::Source, cx: &mut Context<Self>| -> Vec<Stateful<Div>> {
+        let cards_of = |sources: &[themes::Source], cx: &mut Context<Self>| -> Vec<Stateful<Div>> {
             let state = cx.global::<themes::Themes>();
             let entries: Vec<(usize, themes::Theme)> = state
                 .catalog
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.source == source)
+                .filter(|(_, t)| sources.contains(&t.source))
                 .map(|(i, t)| (i, t.clone()))
                 .collect();
             let active = state.active;
@@ -393,14 +396,14 @@ impl SettingsView {
                 .pb_1()
                 .child(ui::section_label(t("Theme library"))),
         );
-        for (source, label) in groups {
-            let cards = cards_of(source, cx);
+        for &(label, sources) in PICKER_GROUPS {
+            let cards = cards_of(sources, cx);
             if cards.is_empty() {
                 continue;
             }
             card = card
-                .child(div().pt_2().pb_1p5().child(ui::section_label(label)))
-                .when(source == themes::Source::App, |d| {
+                .child(div().pt_2().pb_1p5().child(ui::section_label(t(label))))
+                .when(sources.contains(&themes::Source::App), |d| {
                     d.child(self.share_bar(cx))
                 })
                 .child(div().grid().grid_cols(4).gap_2().children(cards));
@@ -759,4 +762,28 @@ fn theme_card(
                     ))
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PICKER_GROUPS, themes};
+
+    #[test]
+    fn retained_gentle_themes_appear_only_in_popular() {
+        let catalog = themes::load_catalog(Vec::new(), Vec::new());
+        for name in ["Studio Light", "Clay Light"] {
+            let theme = catalog.iter().find(|theme| theme.name == name).unwrap();
+            let labels: Vec<_> = PICKER_GROUPS
+                .iter()
+                .filter(|(_, sources)| sources.contains(&theme.source))
+                .map(|(label, _)| *label)
+                .collect();
+            assert_eq!(labels, ["Popular"], "{name}");
+        }
+        assert!(
+            !PICKER_GROUPS
+                .iter()
+                .any(|(label, _)| *label == "Gentle Shell")
+        );
+    }
 }

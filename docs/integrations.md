@@ -177,6 +177,8 @@ Any feature that reads Gentle Shell configuration starts from `pi_rpc::resolve_h
 
 `shim_script` is the pure parser of those formats. The package is the nearest folder above the script with a `package.json`, when its `name` is `gentle-pi`. A pnpm global install (the web installer's `main` channel: `pnpm add -g gentle-pi-<v>.tgz`) lands in pnpm's store, `…\store\v11\links\@\gentle-pi\<v>\<hash>\node_modules\gentle-pi`, with its dependencies as siblings in that `node_modules`.
 
+Configuration’s theme picker uses only **Studio Light** and **Clay Light** from that package’s `themes/` directory. Both appear under **Popular**, with embedded copies when the installed versions aren’t available. Other backend themes are ignored; a saved theme name that no longer exists in the catalog falls back to **Mapache Neon Tokyo**. User Pi and app themes are unaffected.
+
 `pi_package(spec)` finds `@earendil-works/pi-coding-agent` (with `dist/index.js`) from that root as Node does (`pi_candidates`): `node_modules` in the package and in every folder above it that is not itself a `node_modules`. That covers nested (npm), hoisted (npm, the self-contained and managed installs) and pnpm's siblings. Its error names the launcher and, depending on where the lookup stopped, the script it runs or every folder tried; Providers shows it.
 
 ## RPC protocol

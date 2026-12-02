@@ -1,5 +1,5 @@
-//! Themes: the catalog (Gentle Shell's own Pi themes, the user's Pi themes,
-//! popular terminal schemes), the active choice and its persistence.
+//! Themes: the catalog (popular schemes, including two Gentle Shell light
+//! themes, and the user's Pi and app themes), the active choice and its persistence.
 //!
 //! The catalog and the selection live in the [`Themes`] gpui global. Views read
 //! colors through `ui::*` and the terminal through [`term`], which take no
@@ -20,15 +20,10 @@ use crate::shared::ui;
 /// The theme used when nothing else is chosen (and the fallback for unknown names).
 pub const DEFAULT_THEME: &str = "Mapache Neon Tokyo";
 
-/// Gentle Shell's themes, embedded so the app looks right before (or
-/// without) finding the installed `gentle-pi`; the installed files win.
-const EMBEDDED: &[&str] = &[
-    include_str!("../../themes/Gentleman-Cute.json"),
-    include_str!("../../themes/Gentleman-Sexy.json"),
-    include_str!("../../themes/Gentle.json"),
-    include_str!("../../themes/Studio.json"),
+/// The Gentle Shell themes offered by the desktop app. Installed copies
+/// override these fallbacks; other themes from the backend are ignored.
+const EMBEDDED_GENTLE_LIGHTS: &[&str] = &[
     include_str!("../../themes/Studio-Light.json"),
-    include_str!("../../themes/Clay.json"),
     include_str!("../../themes/Clay-Light.json"),
 ];
 
@@ -524,7 +519,7 @@ pub fn builtin_themes() -> Vec<Theme> {
 // ── Catalog and selection ──────────────────────────────────────────────────
 
 fn embedded_gentle() -> Vec<Theme> {
-    EMBEDDED
+    EMBEDDED_GENTLE_LIGHTS
         .iter()
         .map(|text| {
             parse_pi_theme(text, Source::Gentle, None).expect("embedded Gentle theme parses")
@@ -565,15 +560,14 @@ pub fn example_theme_texts() -> &'static [&'static str] {
     EXAMPLES
 }
 
-/// Gentle Shell's themes (installed files over the embedded copies), then the
-/// user's Pi and app themes, then the example app themes and the popular
-/// schemes. Names are unique, first wins.
+/// Studio Light and Clay Light (installed files over the embedded copies), then
+/// the user's Pi and app themes, the example app themes and the popular schemes.
+/// Names are unique, first wins.
 pub fn load_catalog(gentle: Vec<Theme>, user: Vec<Theme>) -> Vec<Theme> {
     let mut catalog = embedded_gentle();
     for theme in gentle {
-        match catalog.iter_mut().find(|t| same_name(&t.name, &theme.name)) {
-            Some(slot) => *slot = theme,
-            None => catalog.push(theme),
+        if let Some(slot) = catalog.iter_mut().find(|t| same_name(&t.name, &theme.name)) {
+            *slot = theme;
         }
     }
     for theme in user
@@ -1378,8 +1372,8 @@ fn merge_gentle(gentle: Vec<Theme>, persisted: Option<String>, cx: &mut App) {
         .cloned()
         .collect();
     let catalog = load_catalog(gentle, user);
-    // A choice made this session stays; otherwise re-resolve, since a
-    // persisted name may only exist in the installed files.
+    // A choice made this session stays; otherwise resolve the saved name in
+    // the rebuilt catalog, using the same fallback as startup.
     let active = if explicit {
         catalog
             .iter()
@@ -1654,7 +1648,12 @@ mod tests {
 
     #[test]
     fn parses_gentle_theme_json() {
-        let cute = parse_pi_theme(EMBEDDED[0], Source::Gentle, None).unwrap();
+        let cute = parse_pi_theme(
+            include_str!("../../themes/Gentleman-Cute.json"),
+            Source::Gentle,
+            None,
+        )
+        .unwrap();
         assert_eq!(cute.name, "Gentleman-Cute");
         assert!(!cute.light);
         assert!(!cute.solid);
@@ -1674,7 +1673,12 @@ mod tests {
         assert_eq!(cute.ansi[1], 0xff718f);
 
         // Gentle: accent is a var reference; ANSI vars feed the info color.
-        let gentle = parse_pi_theme(EMBEDDED[2], Source::Gentle, None).unwrap();
+        let gentle = parse_pi_theme(
+            include_str!("../../themes/Gentle.json"),
+            Source::Gentle,
+            None,
+        )
+        .unwrap();
         assert_eq!(gentle.name, "Gentle");
         assert_eq!(gentle.accent, 0x7fb4ca);
         assert_eq!(gentle.info, 0x7fb4ca);
@@ -1683,7 +1687,12 @@ mod tests {
 
     #[test]
     fn parses_the_studio_themes() {
-        let studio = parse_pi_theme(EMBEDDED[3], Source::Gentle, None).unwrap();
+        let studio = parse_pi_theme(
+            include_str!("../../themes/Studio.json"),
+            Source::Gentle,
+            None,
+        )
+        .unwrap();
         assert_eq!(studio.name, "Studio");
         assert!(studio.solid);
         assert!(!studio.light);
@@ -1702,7 +1711,8 @@ mod tests {
         assert_eq!(studio.selection, 0x34404d);
         assert_eq!(studio.info, 0x9db7d5);
 
-        let light = parse_pi_theme(EMBEDDED[4], Source::Gentle, None).unwrap();
+        let catalog = load_catalog(Vec::new(), Vec::new());
+        let light = catalog.iter().find(|t| t.name == "Studio Light").unwrap();
         assert_eq!(light.name, "Studio Light");
         assert!(light.solid);
         assert!(light.light);
@@ -1721,32 +1731,14 @@ mod tests {
         assert_eq!(light.selection, 0xcdd9e6);
         assert_eq!(light.info, 0x3f6a9a);
 
-        // Both show under "Gentle Shell" exactly once, under their own names.
-        let catalog = load_catalog(Vec::new(), Vec::new());
-        for name in ["Studio", "Studio Light"] {
-            assert_eq!(
-                catalog.iter().filter(|t| t.name == name).count(),
-                1,
-                "{name} should appear once"
-            );
-        }
-        assert_eq!(
-            parse_pi_theme(EMBEDDED[3], Source::Gentle, None)
-                .unwrap()
-                .ansi,
-            gentle_ansi("Studio").unwrap()
-        );
-        assert_eq!(
-            parse_pi_theme(EMBEDDED[4], Source::Gentle, None)
-                .unwrap()
-                .ansi,
-            gentle_ansi("Studio Light").unwrap()
-        );
+        assert_eq!(studio.ansi, gentle_ansi("Studio").unwrap());
+        assert_eq!(light.ansi, gentle_ansi("Studio Light").unwrap());
     }
 
     #[test]
     fn parses_the_clay_themes() {
-        let clay = parse_pi_theme(EMBEDDED[5], Source::Gentle, None).unwrap();
+        let clay =
+            parse_pi_theme(include_str!("../../themes/Clay.json"), Source::Gentle, None).unwrap();
         assert_eq!(clay.name, "Clay");
         assert!(clay.solid);
         assert!(!clay.light);
@@ -1765,7 +1757,8 @@ mod tests {
         assert_eq!(clay.selection, 0x4a3a31);
         assert_eq!(clay.info, 0xe39a79);
 
-        let light = parse_pi_theme(EMBEDDED[6], Source::Gentle, None).unwrap();
+        let catalog = load_catalog(Vec::new(), Vec::new());
+        let light = catalog.iter().find(|t| t.name == "Clay Light").unwrap();
         assert_eq!(light.name, "Clay Light");
         assert!(light.solid);
         assert!(light.light);
@@ -1784,27 +1777,8 @@ mod tests {
         assert_eq!(light.selection, 0xefd9cc);
         assert_eq!(light.info, 0x9c4a2e);
 
-        // Both show under "Gentle Shell" exactly once, under their own names.
-        let catalog = load_catalog(Vec::new(), Vec::new());
-        for name in ["Clay", "Clay Light"] {
-            assert_eq!(
-                catalog.iter().filter(|t| t.name == name).count(),
-                1,
-                "{name} should appear once"
-            );
-        }
-        assert_eq!(
-            parse_pi_theme(EMBEDDED[5], Source::Gentle, None)
-                .unwrap()
-                .ansi,
-            gentle_ansi("Clay").unwrap()
-        );
-        assert_eq!(
-            parse_pi_theme(EMBEDDED[6], Source::Gentle, None)
-                .unwrap()
-                .ansi,
-            gentle_ansi("Clay Light").unwrap()
-        );
+        assert_eq!(clay.ansi, gentle_ansi("Clay").unwrap());
+        assert_eq!(light.ansi, gentle_ansi("Clay Light").unwrap());
     }
 
     #[test]
@@ -1847,6 +1821,56 @@ mod tests {
     }
 
     #[test]
+    fn catalog_only_offers_the_two_light_gentle_themes() {
+        let installed = ["Studio", "Studio Light", "Backend-only theme"]
+            .map(|name| {
+                parse_pi_theme(
+                    &serde_json::json!({ "name": name }).to_string(),
+                    Source::Gentle,
+                    None,
+                )
+                .unwrap()
+            })
+            .to_vec();
+        for gentle in [Vec::new(), installed] {
+            let catalog = load_catalog(gentle, Vec::new());
+            let names: Vec<_> = catalog
+                .iter()
+                .filter(|theme| theme.source == Source::Gentle)
+                .map(|theme| theme.name.as_str())
+                .collect();
+            assert_eq!(names, ["Studio Light", "Clay Light"]);
+        }
+    }
+
+    #[test]
+    fn a_persisted_removed_gentle_theme_falls_back_without_rewriting_the_selection() {
+        let dir = scratch("removed-gentle");
+        let path = dir.join("settings.json");
+        write_persisted(&path, "Studio").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let persisted = read_persisted(&path);
+        let installed = parse_pi_theme(
+            include_str!("../../themes/Studio.json"),
+            Source::Gentle,
+            None,
+        )
+        .unwrap();
+        let chosen = [Vec::new(), vec![installed]].map(|gentle| {
+            let catalog = load_catalog(gentle, Vec::new());
+            catalog[pick_default(&catalog, persisted.as_deref())]
+                .name
+                .clone()
+        });
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(persisted.as_deref(), Some("Studio"));
+        assert_eq!(chosen, [DEFAULT_THEME, DEFAULT_THEME]);
+        assert_eq!(after, before);
+    }
+
+    #[test]
     fn only_the_default_theme_resolves_as_default() {
         let themes: Vec<_> = example_themes()
             .into_iter()
@@ -1884,13 +1908,21 @@ mod tests {
 
     #[test]
     fn catalog_merges_without_duplicates() {
-        let mut installed = parse_pi_theme(EMBEDDED[0], Source::Gentle, None).unwrap();
-        installed.accent = 0x123456;
+        let installed = parse_pi_theme(
+            r##"{"name":"Studio Light","colors":{"accent":"#123456"}}"##,
+            Source::Gentle,
+            Some(Path::new("Studio-Light.json")),
+        )
+        .unwrap();
         let mut user = from_scheme(&SCHEMES[0]);
         user.source = Source::Pi;
         user.name = "dracula".into();
-        let catalog = load_catalog(vec![installed], vec![user]);
-        assert_eq!(catalog[0].accent, 0x123456);
+        let catalog = load_catalog(vec![installed.clone()], vec![user]);
+        let studio: Vec<_> = catalog
+            .iter()
+            .filter(|t| t.name == installed.name)
+            .collect();
+        assert_eq!(studio, [&installed]);
         assert_eq!(
             catalog
                 .iter()
