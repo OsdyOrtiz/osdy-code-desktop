@@ -1111,7 +1111,7 @@ impl Workspace {
             return;
         }
         let unsaved = self.unsaved_titles([pane], cx);
-        let busy = self.busy_titles([pane]);
+        let busy = self.busy_titles([pane], cx);
         if unsaved.is_empty() && busy.is_empty() {
             self.close_pane_now(pane, window, cx);
         } else {
@@ -1135,15 +1135,36 @@ impl Workspace {
             .collect()
     }
 
-    /// Titles of the agents among `panes` in the middle of something:
-    /// running a turn or waiting on a dialog. Closing one stops it.
-    pub(super) fn busy_titles(&self, panes: impl IntoIterator<Item = PaneId>) -> Vec<SharedString> {
+    /// The session that would stop if the pane closed, including an agent
+    /// hosted inside a canvas or browser tab.
+    pub(super) fn closing_agent(&self, id: PaneId, cx: &App) -> Option<Entity<SessionView>> {
+        self.panes.get(&id)?.session.clone().or_else(|| {
+            self.canvas_view(id)
+                .and_then(|canvas| canvas.read(cx).agent_session())
+                .or_else(|| {
+                    self.browser_view(id)
+                        .and_then(|browser| browser.read(cx).agent_session())
+                })
+        })
+    }
+
+    /// Use the composer's live state, not the tab's cached status light:
+    /// even a prompt that hasn't reached the backend yet needs protecting.
+    pub(super) fn busy_titles(
+        &self,
+        panes: impl IntoIterator<Item = PaneId>,
+        cx: &App,
+    ) -> Vec<SharedString> {
         panes
             .into_iter()
-            .filter_map(|id| self.panes.get(&id))
-            .filter(|p| p.running || p.needs_you)
-            .map(|p| p.title.clone())
+            .filter_map(|id| self.busy_agent_title(id, cx))
             .collect()
+    }
+
+    pub(super) fn busy_agent_title(&self, id: PaneId, cx: &App) -> Option<SharedString> {
+        let agent = self.closing_agent(id, cx)?;
+        let agent = agent.read(cx);
+        (agent.busy() || agent.needs_you()).then(|| SharedString::from(agent.title()))
     }
 
     /// "Close anyway?" for files with unsaved edits and agents at work;
@@ -1318,25 +1339,35 @@ impl Workspace {
                 cx,
                 move |window, cx| {
                     let _ = workspace.update(cx, |this, cx| {
-                        let Some((space, index)) = this.pane_location(pane) else {
-                            return;
-                        };
-                        if this.spaces[space].tabs[index].id != id {
-                            return;
+                        let browser = browser.clone();
+                        let finish =
+                            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                let Some((space, index)) = this.pane_location(pane) else {
+                                    return;
+                                };
+                                if this.spaces[space].tabs[index].id != id {
+                                    return;
+                                }
+                                if let Some((Overlay::ManualEditor(editor), _)) = &this.overlay
+                                    && editor.read(cx).edits(&browser)
+                                {
+                                    this.close_overlay(window, cx);
+                                }
+                                this.close_tab_now_in_space(space, index, window, cx);
+                            };
+                        let busy = this.busy_titles([pane], cx);
+                        if busy.is_empty() {
+                            finish(this, window, cx);
+                        } else {
+                            this.confirm_close(Vec::new(), busy, window, cx, finish);
                         }
-                        if let Some((Overlay::ManualEditor(editor), _)) = &this.overlay
-                            && editor.read(cx).edits(&browser)
-                        {
-                            this.close_overlay(window, cx);
-                        }
-                        this.close_tab_now_in_space(space, index, window, cx);
                     });
                 },
             );
             return;
         }
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let busy = self.busy_titles(leaves);
+        let busy = self.busy_titles(leaves, cx);
         if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_now_in_space(space, index, window, cx);
         } else {

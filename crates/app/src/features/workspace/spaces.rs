@@ -194,26 +194,58 @@ impl Workspace {
         if self.spaces.len() < 2 {
             return;
         }
-        let title =
-            crate::shared::i18n::t("Delete workspace “{name}”?").replace("{name}", &space.name);
+        let name = space.name.clone();
+        let title = t("Delete workspace “{name}”?").replace("{name}", &name);
+        let busy = space
+            .tabs
+            .iter()
+            .flat_map(Tab::leaves)
+            .filter_map(|id| self.closing_agent(id, cx))
+            .filter(|agent| agent.read(cx).busy())
+            .count();
         let tabs = space.tabs.len();
-        let description = crate::shared::i18n::t(if tabs == 1 {
-            "Its 1 tab close and any running agent in them stops. Files and conversations stay on disk."
+        let tab_warning = t(if tabs == 1 {
+            "Its tab will close."
         } else {
-            "Its {count} tabs close and any running agent in them stops. Files and conversations stay on disk."
-        }).replace("{count}", &tabs.to_string());
+            "Its {count} tabs will close."
+        })
+        .replace("{count}", &tabs.to_string());
+        let busy_warning = match busy {
+            0 => None,
+            1 => Some(t("1 agent is working and will stop.").to_string()),
+            n => Some(
+                t("{count} agents are working and will stop.").replace("{count}", &n.to_string()),
+            ),
+        };
+        let description = format!(
+            "{tab_warning} {}",
+            t("Files and conversations stay on disk.")
+        );
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let this = this.clone();
+            let (this, name) = (this.clone(), name.clone());
             alert
                 .title(title.clone())
                 .description(description.clone())
-                .ok_text(crate::shared::i18n::t("Delete"))
-                .cancel_text(crate::shared::i18n::t("Cancel"))
+                .when_some(busy_warning.clone(), |alert, warning| {
+                    alert.child(
+                        div()
+                            .debug_selector(|| warning.clone())
+                            .text_sm()
+                            .text_color(ui::warning())
+                            .child(warning),
+                    )
+                })
+                .ok_text(t("Delete"))
+                .cancel_text(t("Cancel"))
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.delete_workspace(index, window, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(index) = this.workspace_named(&name) {
+                            this.delete_workspace(index, window, cx);
+                        }
+                    });
                     true
                 })
         });

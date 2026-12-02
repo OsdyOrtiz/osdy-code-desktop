@@ -195,7 +195,7 @@ fn shown_markdown<'a>(
 
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
-    pub(super) fn busy(&self) -> bool {
+    pub(in crate::features) fn busy(&self) -> bool {
         self.transcript.running || self.live.pending.is_some()
     }
 

@@ -224,11 +224,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Move" => "Mover",
         "Delete workspace “{name}”?" => "¿Eliminar el espacio de trabajo «{name}»?",
-        "Its 1 tab close and any running agent in them stops. Files and conversations stay on disk." => {
-            "Se cerrará su única pestaña y se detendrán los agentes que estén trabajando en ella. Los archivos y las conversaciones se conservan en el disco."
+        "Its tab will close." => "Se va a cerrar su única pestaña.",
+        "Its {count} tabs will close." => "Se van a cerrar sus {count} pestañas.",
+        "1 agent is working and will stop." => "Hay 1 agente trabajando y se va a detener.",
+        "{count} agents are working and will stop." => {
+            "Hay {count} agentes trabajando y se van a detener."
         }
-        "Its {count} tabs close and any running agent in them stops. Files and conversations stay on disk." => {
-            "Se cerrarán sus {count} pestañas y se detendrán los agentes que estén trabajando en ellas. Los archivos y las conversaciones se conservan en el disco."
+        "An agent started working. Review the tabs and try again." => {
+            "Un agente empezó a trabajar. Revisá las pestañas y volvé a intentarlo."
+        }
+        "Files and conversations stay on disk." => {
+            "Los archivos y las conversaciones se conservan en el disco."
         }
         "Switch to “{branch}”?" => "¿Cambiar a «{branch}»?",
         "Runs {command} in {folder}. Uncommitted changes that conflict make git refuse." => {

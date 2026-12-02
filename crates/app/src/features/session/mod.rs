@@ -561,6 +561,11 @@ impl SessionView {
         self.browser_tab = Some(name);
     }
 
+    #[cfg(test)]
+    pub(in crate::features) fn expect_reply_for_test(&mut self) {
+        self.live.expect_reply("hello", Vec::new(), 0, true);
+    }
+
     pub fn is_running(&self) -> bool {
         self.transcript.running
     }

@@ -446,7 +446,7 @@ impl Workspace {
         }
 
         let unsaved = self.unsaved_titles(built_leaves.clone(), cx);
-        let busy = self.busy_titles(built_leaves);
+        let busy = self.busy_titles(built_leaves, cx);
 
         if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_ids_now(space, &to_close, window, cx);
@@ -1386,6 +1386,17 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn worktree_removal_closes_reviewed_tabs_before_removing_the_folder(cx: &mut TestAppContext) {
+        check_worktree_removal(cx, false);
+    }
+
+    #[gpui::test]
+    fn worktree_removal_confirms_before_closing_a_busy_tab(cx: &mut TestAppContext) {
+        check_worktree_removal(cx, true);
+    }
+
+    fn check_worktree_removal(cx: &mut TestAppContext, busy: bool) {
+        use gpui_kit::component::WindowExt as _;
+
         crate::features::git::tests::with_linked_repo(|main, linked| {
             let linked = linked.canonicalize().unwrap();
             let (handle, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
@@ -1399,7 +1410,12 @@ pub(super) mod tests {
                                 .session
                                 .as_ref()
                                 .unwrap()
-                                .update(cx, |agent, _| agent.suppress_backend_start());
+                                .update(cx, |agent, _| {
+                                    agent.suppress_backend_start();
+                                    if busy {
+                                        agent.expect_reply_for_test();
+                                    }
+                                });
                             ws.push_pane_tab(pane, window, cx);
                             ws.open_remove_worktree(main.into(), linked.clone(), window, cx);
                             let Some((Overlay::Worktree(view), _)) = &ws.overlay else {
@@ -1419,18 +1435,37 @@ pub(super) mod tests {
                     view.submit(cx);
                 });
             });
+            if busy {
+                let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+                visual.run_until_parked();
+                assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+                visual.simulate_keystrokes("escape");
+                visual.run_until_parked();
+                assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+                assert!(linked.is_dir());
+                workspace.read_with(&visual, |ws, _| assert!(ws.panes.contains_key(&pane)));
+                view.update(&mut visual, |view, cx| view.submit(cx));
+                visual.run_until_parked();
+                assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+                visual.simulate_keystrokes("enter");
+            }
             let tab_open = |cx: &mut TestAppContext| {
                 cx.update(|cx| workspace.read(cx).panes.contains_key(&pane))
             };
-            while linked.exists() && tab_open(cx) {
-                assert!(cx.executor().tick(), "confirmation did not progress");
+            if !busy {
+                // Direct submission lets us tick one task at a time. Simulating
+                // the modal's Enter key drives both the close and the removal.
+                while linked.exists() && tab_open(cx) {
+                    assert!(cx.executor().tick(), "confirmation did not progress");
+                }
+                assert!(!tab_open(cx));
+                assert!(
+                    linked.exists(),
+                    "the folder went away before the agent closed"
+                );
             }
-            assert!(!tab_open(cx));
-            assert!(
-                linked.exists(),
-                "the folder went away before the agent closed"
-            );
             cx.run_until_parked();
+            assert!(!tab_open(cx));
             assert!(!linked.exists());
             cx.update(|cx| {
                 let ws = workspace.read(cx);
@@ -1645,6 +1680,194 @@ pub(super) mod tests {
                 assert_eq!(ids(&ws.spaces[1].tabs), [3, 5]);
             },
         );
+    }
+
+    fn deferred_agent(
+        ws: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> (
+        super::PaneId,
+        gpui_kit::Entity<crate::features::session::SessionView>,
+    ) {
+        let pane = ws.new_agent_pane(ws.space().root.clone(), None, None, false, window, cx);
+        let session = ws.panes[&pane].session.as_ref().unwrap().clone();
+        session.update(cx, |session, _| session.suppress_backend_start());
+        (pane, session)
+    }
+
+    #[gpui::test]
+    fn busy_close_tab_cancel_then_confirm(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (handle, ws) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let (tab, session) = ws.update_in(&mut cx, |ws, window, cx| {
+            let (pane, session) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(pane, window, cx);
+            // A submitted prompt is already busy before the backend sends agent_start.
+            session.update(cx, |session, _| session.expect_reply_for_test());
+            (ws.tab().unwrap().id, session.downgrade())
+        });
+        let request = |cx: &mut gpui_kit::VisualTestContext| {
+            ws.update_in(cx, |ws, window, cx| {
+                ws.close_tab_by_id(tab, window, cx);
+                assert!(
+                    window.has_active_dialog(cx),
+                    "pending reply must be protected"
+                );
+                assert_eq!(ids(&ws.space().tabs), [tab]);
+            });
+            cx.run_until_parked();
+        };
+
+        request(&mut cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(ids(&ws.space().tabs), [tab]);
+            assert!(ws.closed.is_empty());
+            let live = session.upgrade().unwrap();
+            assert!(live.read(cx).busy());
+            live.update(cx, |session, cx| {
+                session.receive_for_test(
+                    vec![pi_rpc::Incoming::Event(
+                        serde_json::json!({"type": "agent_start"}),
+                    )],
+                    window,
+                    cx,
+                );
+            });
+            assert!(live.read(cx).is_running());
+        });
+
+        request(&mut cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert!(ws.space().tabs.is_empty());
+            assert_eq!(ws.closed.last().unwrap().tab, tab);
+            assert!(session.upgrade().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn busy_close_idle_agent_tab_does_not_ask(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            let (pane, _) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(pane, window, cx);
+            ws.close_tab_by_id(ws.tab().unwrap().id, window, cx);
+            assert!(!window.has_active_dialog(cx));
+            assert!(ws.space().tabs.is_empty());
+            assert!(!ws.panes.contains_key(&pane));
+        });
+    }
+
+    #[gpui::test]
+    fn busy_close_batch_asks_once_for_running_and_idle_tabs(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (handle, ws) = test_workspace(cx, vec![space_with("A", &[1])], 0);
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        ws.update_in(&mut cx, |ws, window, cx| {
+            let (idle, _) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(idle, window, cx);
+            let (busy, session) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(busy, window, cx);
+            session.update(cx, |session, _| session.expect_reply_for_test());
+            let before = ids(&ws.space().tabs);
+            ws.close_selected_tabs(0, before[1..].to_vec(), window, cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(ids(&ws.space().tabs), before);
+            assert!(ws.closed.is_empty());
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx), "no second prompt");
+            assert_eq!(ids(&ws.space().tabs), [1]);
+            assert_eq!(ws.closed.len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn busy_close_focused_split_asks_without_closing_its_sibling(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (handle, ws) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let (idle, busy) = ws.update_in(&mut cx, |ws, window, cx| {
+            let (idle, _) = deferred_agent(ws, window, cx);
+            let (busy, session) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(idle, window, cx);
+            ws.tab_mut().unwrap().state.set_built(
+                PaneTree::Split {
+                    axis: super::super::SplitAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(idle)),
+                    second: Box::new(PaneTree::Leaf(busy)),
+                },
+                busy,
+            );
+            session.update(cx, |session, _| session.expect_reply_for_test());
+            ws.on_close_pane(&super::super::ClosePane, window, cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(ws.tab().unwrap().leaves(), [idle, busy]);
+            (idle, busy)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(ws.tab().unwrap().leaves(), [idle]);
+            assert!(!ws.panes.contains_key(&busy));
+        });
+    }
+
+    #[gpui::test]
+    fn busy_close_workspace_asks_once_and_reports_the_count(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (handle, ws) = test_workspace(cx, vec![space_with("A", &[]), space_with("B", &[])], 0);
+        let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+        ws.update_in(&mut cx, |ws, window, cx| {
+            for _ in 0..2 {
+                let (pane, session) = deferred_agent(ws, window, cx);
+                ws.push_pane_tab(pane, window, cx);
+                session.update(cx, |session, _| session.expect_reply_for_test());
+            }
+            ws.confirm_delete_workspace(0, window, cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(ws.space().tabs.len(), 2);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("2 agents are working and will stop.")
+                .is_some()
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(ws.spaces.len(), 2);
+            assert_eq!(ws.panes.len(), 2);
+            ws.confirm_delete_workspace(0, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.update_in(&mut cx, |ws, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(ws.spaces.len(), 1);
+            assert_eq!(ws.space().name, "B");
+            assert!(ws.panes.is_empty());
+        });
     }
 
     fn choose_last_tab_close(choice: LastTabClose, cx: &mut gpui_kit::App) {
