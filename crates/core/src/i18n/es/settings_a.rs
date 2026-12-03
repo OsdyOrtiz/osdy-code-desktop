@@ -123,6 +123,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Water reminder" => "Recordatorio para beber agua",
         "Active break" => "Pausa activa",
+        "Pet" => "Mascota",
+        "Small" => "Pequeña",
+        "Medium" => "Mediana",
+        "Large" => "Grande",
+        "No pets found yet." => "Todavía no hay mascotas.",
+        "A Codex-format pet (pet.json and spritesheet.webp) in the window's corner. It follows the visible tab's agent: working, waiting for you, failed or reviewing. Pets come from ~/.codex/pets and from the ones you import." => {
+            "Una mascota en formato Codex (pet.json y spritesheet.webp) en la esquina de la ventana. Sigue al agente de la pestaña visible: trabajando, esperándote, con un error o revisando. Las mascotas salen de ~/.codex/pets y de las que importes."
+        }
+        "Could not import the pet" => "No se pudo importar la mascota",
+        "Import pet folder…" => "Importar carpeta de mascota…",
+        "Look again" => "Buscar de nuevo",
         "A pixel figure gets up and stretches. The clock starts when the app opens; changing how often keeps counting from then." => {
             "Una figura pixelada se levanta y se estira. El reloj empieza al abrir la aplicación; si cambias el intervalo, se sigue contando desde ese momento."
         }

@@ -33,6 +33,7 @@ mod navigation;
 mod notifications;
 mod packages;
 mod pages;
+mod pets;
 mod reading_desk;
 mod runs_on;
 mod services;
@@ -91,6 +92,7 @@ pub struct SettingsView {
     shell_update: upgrade::ShellUpdateUiState,
     /// Re-render as this app's own update moves along.
     _app_update: Subscription,
+    _pets: Subscription,
     /// Notification configuration write feedback.
     notifications: notifications::NotificationUiState,
     /// Setup & requirements: the onboarding checklist, embedded.
@@ -229,6 +231,7 @@ impl SettingsView {
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),
+            _pets: cx.observe_global::<crate::features::pets::Pets>(|_, cx| cx.notify()),
             notifications: notifications::NotificationUiState::default(),
             setup,
             _setup: setup_sub,

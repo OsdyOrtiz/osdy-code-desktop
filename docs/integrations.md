@@ -694,7 +694,8 @@ App paths: `dirs::data_dir()/osdy-code-desktop/` (on macOS, `~/Library/Applicati
 
 | File | Owner | Read / write | Module |
 | --- | --- | --- | --- |
-| `<data>/osdy-code-desktop/settings.json` (`theme`, `transparency`, `blur`, `opacity`, `interfaceScale`, `interfaceFont`, `codeFont`, `terminalFont`, `codeFontSize`, `terminalFontSize`, `composerParticles`, `typingEffects`, `onboarding`, `osdyGentle`, `browserProfiles`, `changesGroupByFolder`, `lastTabClose`, `newWorkspaceAgent`, `gitGraphModes`, `keepScreenAwake`, `showGitBranch`) | App | R/W | `shared/themes.rs` (`store_path`, `write_key`, `write_glass`, `write_fonts` through `apply_fonts`), `shared/kisses.rs` (`set_typing` for Typing paws & notes, `set_effects` for Typing effects), `features/setup/mod.rs` (`first_run`, `mark_done`), `features/osdy_gentle/` (`osdyGentle`), `features/browser/mod.rs` (`add_named_profile`), `features/files/changes.rs` (`write_group_by_folder`), `features/workspace/new_agent.rs` (`newWorkspaceAgent`), `features/git/mod.rs` (`gitGraphModes`), `shared/agent_chat.rs` (`keepScreenAwake`, `showGitBranch`) |
+| `<data>/osdy-code-desktop/settings.json` (`theme`, `transparency`, `blur`, `opacity`, `interfaceScale`, `interfaceFont`, `codeFont`, `terminalFont`, `codeFontSize`, `terminalFontSize`, `composerParticles`, `typingEffects`, `onboarding`, `osdyGentle`, `browserProfiles`, `changesGroupByFolder`, `lastTabClose`, `newWorkspaceAgent`, `gitGraphModes`, `keepScreenAwake`, `showGitBranch`, `pets`) | App | R/W | `shared/themes.rs` (`store_path`, `write_key`, `write_glass`, `write_fonts` through `apply_fonts`), `shared/kisses.rs` (`set_typing` for Typing paws & notes, `set_effects` for Typing effects), `features/setup/mod.rs` (`first_run`, `mark_done`), `features/osdy_gentle/` (`osdyGentle`), `features/browser/mod.rs` (`add_named_profile`), `features/files/changes.rs` (`write_group_by_folder`), `features/workspace/new_agent.rs` (`newWorkspaceAgent`), `features/git/mod.rs` (`gitGraphModes`), `shared/agent_chat.rs` (`keepScreenAwake`, `showGitBranch`), `features/pets/` (`pets`) |
+| `<data>/osdy-code-desktop/pets/<id>/` (`pet.json` and spritesheet) | App | R/W | `features/pets/` |
 | `<data>/osdy-code-desktop/workspaces.json` | App | R/W | `features/workspaces/store.rs` |
 | `<data>/osdy-code-desktop/app-update.json` | App | R/W | `features/app_update/cache.rs` |
 | `<data>/osdy-code-desktop/engram-update.json` (`checkedAt`, `latest`, `skipped`) | App | R/W | `features/updates/engram.rs` |
@@ -831,6 +832,12 @@ The activity strip's **GitHub** view (`features/history/contributions.rs`, parsi
 ### Browser for Gentle Design (`features/browser/`)
 
 The canvas is detected from the Gentle Desktop `design_canvas` events and seed (see Design canvas under RPC protocol), from the `gentle_design` result (`details.url`, `refreshed`, `stopped`; `opened`/`browserDisabled` are ignored) or from a `notify` "Design canvas: <url>" / "Design canvas refreshed: <url>" / "Design canvas stopped."; only loopback URLs are accepted (`http://127.0.0.1:` or `http://localhost:`). The window shows it in `BrowserPanel`. Implementation per OS: `macos.rs` (WKWebView as a subview), `windows.rs` (WebView2 in its own popup that follows the window), `linux.rs` (WebKitGTK, on GTK's X11 backend, as a child of the X11 window; under a Wayland session the window runs on XWayland, `platform/display.rs`. With `GENTLE_SHELL_GPUI_WAYLAND` set to anything but empty or `0`, or no XWayland, the window stays on Wayland, which has no child windows: the card says so and the canvas stays in the browser that Gentle Shell opened, so then pages inside the app never set `GENTLE_DESIGN_OPEN_BROWSER=0`).
+
+### Pets (`features/pets/`)
+
+**Configuration → Appearance → Pet** turns the pet on or off, sets its size and chooses which one to show. **Import pet folder…** copies a pet into the app's own data directory, selects it and turns it on. **Look again** rescans both folders. The app reads `$CODEX_HOME/pets/` (or `~/.codex/pets/` by default) but never writes there. An imported pet hides a Codex pet with the same `id`.
+
+A Codex pet folder contains `pet.json` (`id`, `displayName`, `description`, `spriteVersionNumber`, `spritesheetPath`) and a spritesheet. The v2 atlas is 1536 × 2288 pixels (8 × 11 cells of 192 × 208); v1 is also accepted (1536 × 1872, nine rows). `spritesheetPath` must stay inside the pet folder. The app checks atlas dimensions from the image header before decoding.
 
 ## Limits of an RPC host
 
