@@ -2552,11 +2552,22 @@ impl Render for SessionView {
                     .min_w_0()
                     .w_full()
                     .px_3()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .child(Icon::new(IconName::GitBranch).xsmall().flex_shrink_0())
-                    .child(div().min_w_0().truncate().child(name.clone()))
+                    .child(
+                        // `ui::chip`'s pill, with the branch icon before the name.
+                        h_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(ui::teal())
+                            .bg(ui::teal().opacity(0.12))
+                            .border_1()
+                            .border_color(ui::teal().opacity(0.22))
+                            .child(Icon::new(IconName::GitBranch).xsmall().flex_shrink_0())
+                            .child(div().min_w_0().truncate().child(name.clone())),
+                    )
                     .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
             }))
             .map(|main| match expanded {
