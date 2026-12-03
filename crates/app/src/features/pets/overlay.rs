@@ -286,29 +286,25 @@ impl Render for PetOverlay {
             .h(pet.height)
             .occlude()
             .cursor_grab()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.drag = Some(Drag {
+                        grab: event.position - bounds.origin,
+                        pointer: event.position,
+                        state: PetState::Idle,
+                    });
+                    this.pointer = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
             .child(img(ImageSource::Render(image)).size_full())
+            // Track look and active drags even when the pointer is outside the pet.
             .child(
                 canvas(
-                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                    move |bounds, hitbox, window, _| {
-                        let pressed = entity.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Bubble
-                                && event.button == MouseButton::Left
-                                && hitbox.is_hovered(window)
-                            {
-                                pressed.update(cx, |this, cx| {
-                                    this.drag = Some(Drag {
-                                        grab: event.position - bounds.origin,
-                                        pointer: event.position,
-                                        state: PetState::Idle,
-                                    });
-                                    this.pointer = None;
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                });
-                            }
-                        });
+                    |_, _, _| (),
+                    move |_, (), window, _| {
                         let moved = entity.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                             if phase != DispatchPhase::Capture {
@@ -333,7 +329,10 @@ impl Render for PetOverlay {
                         });
                         let released = entity.clone();
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            // Release can arrive before a frame has painted the drag.
+                            if phase == DispatchPhase::Capture
+                                && event.button == MouseButton::Left
+                                && released.read(cx).drag.is_some()
                             {
                                 released.update(cx, |this, cx| {
                                     this.drop_pet(event.position, window, cx)
@@ -342,8 +341,7 @@ impl Render for PetOverlay {
                         });
                     },
                 )
-                .absolute()
-                .size_full(),
+                .absolute(),
             )
             .into_any_element()
     }

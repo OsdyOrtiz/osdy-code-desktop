@@ -3249,6 +3249,91 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn pets_workspace_drag_moves_and_saves_position(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use crate::shared::themes;
+        use gpui_kit::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px, size,
+        };
+
+        with_manual_workspace(cx, |_, path, cx| {
+            let store = path.join("settings.json");
+            cx.update(|_, cx| pets::install_test_pet(store.clone(), cx));
+            cx.simulate_resize(size(px(960.), px(720.)));
+            cx.run_until_parked();
+            let start = cx.debug_bounds("pet-overlay").expect("pet on screen");
+            let modifiers = Modifiers::none();
+            let press = |cx: &mut gpui_kit::VisualTestContext, position| {
+                cx.simulate_event(MouseMoveEvent {
+                    position,
+                    modifiers,
+                    pressed_button: None,
+                });
+                cx.run_until_parked();
+                cx.simulate_event(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                });
+            };
+            let move_to = |cx: &mut gpui_kit::VisualTestContext, position| {
+                cx.simulate_event(MouseMoveEvent {
+                    position,
+                    modifiers,
+                    pressed_button: Some(MouseButton::Left),
+                });
+                cx.run_until_parked();
+                cx.debug_bounds("pet-overlay")
+            };
+            let release = |cx: &mut gpui_kit::VisualTestContext, position| {
+                cx.simulate_event(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers,
+                    click_count: 1,
+                });
+                cx.run_until_parked();
+                let rendered = cx.debug_bounds("pet-overlay");
+                let saved = cx.update(|_, cx| pets::settings(cx).position);
+                let on_disk = themes::read_key(&store, "pets")
+                    .and_then(|value| gentle_core::pets::Settings::from_json(&value).position);
+                (rendered, saved, on_disk)
+            };
+
+            let from = start.center();
+            let delta = point(px(-150.), px(-90.));
+            let to = from + delta;
+            press(cx, from);
+            let dragging = move_to(cx, to);
+            let (dropped, saved, on_disk) = release(cx, to);
+            let moved = gpui_kit::Bounds::new(start.origin + delta, start.size);
+            assert_eq!(
+                (dragging, dropped, saved, on_disk),
+                (
+                    Some(moved),
+                    Some(moved),
+                    Some((168., 222.)),
+                    Some((168., 222.))
+                ),
+            );
+
+            // A press just below the pet must not pick it up.
+            press(cx, point(moved.center().x, moved.bottom() + px(8.)));
+            assert_eq!(move_to(cx, from), Some(moved));
+            assert_eq!(release(cx, from), (Some(moved), saved, on_disk));
+
+            // Releasing beyond the window keeps the whole pet visible.
+            press(cx, moved.center());
+            let (clamped, saved, on_disk) = release(cx, point(px(-20.), px(-20.)));
+            assert_eq!(clamped.unwrap().origin, point(px(0.), px(0.)));
+            assert!(saved.is_some());
+            assert_eq!(on_disk, saved);
+        });
+    }
+
+    #[gpui::test]
     fn manual_editor_previews_captures_and_updates_when_annotated(cx: &mut TestAppContext) {
         use gentle_core::manual::{Capture, Mark, Pairing, Rectangle};
         use gpui_kit::px;

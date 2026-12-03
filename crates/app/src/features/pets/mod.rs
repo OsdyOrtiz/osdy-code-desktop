@@ -57,6 +57,8 @@ pub struct Pets {
     generation: u64,
     /// The last import's failure, for Configuration to show.
     import_error: Option<String>,
+    #[cfg(test)]
+    test_store: Option<PathBuf>,
 }
 
 impl Global for Pets {}
@@ -86,8 +88,45 @@ pub fn init(cx: &mut App) {
         sheet: None,
         generation: 0,
         import_error: None,
+        #[cfg(test)]
+        test_store: None,
     });
     rescan(cx);
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_pet(store: PathBuf, cx: &mut App) {
+    let version = SpriteVersion::V2;
+    let package = PetPackage {
+        manifest: pets::parse_manifest(
+            r#"{"id":"test-pet","spriteVersionNumber":2,"spritesheetPath":"unused.webp"}"#,
+        )
+        .unwrap(),
+        dir: store.parent().unwrap().to_path_buf(),
+        source: pets::PetSource::Imported,
+    };
+    let pixel = image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
+    let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixel)]));
+    let cells = (0..version.rows())
+        .flat_map(|row| (0..COLUMNS).map(move |column| Cell { column, row }))
+        .map(|cell| (cell, image.clone()))
+        .collect();
+    cx.set_global(Pets {
+        settings: Settings {
+            enabled: true,
+            pet: Some(package.manifest.id.clone()),
+            ..Settings::default()
+        },
+        sheet: Some(Arc::new(Sheet {
+            id: package.manifest.id.clone(),
+            version,
+            cells,
+        })),
+        packages: vec![package],
+        generation: 0,
+        import_error: None,
+        test_store: Some(store),
+    });
 }
 
 /// Pets are off when the app's setup didn't run (views built in tests).
@@ -121,7 +160,10 @@ pub fn import_error(cx: &App) -> Option<&str> {
 pub fn set(settings: Settings, cx: &mut App) {
     cx.update_global::<Pets, _>(|p, _| p.settings = settings.clone());
     load_sheet(cx);
-    if let Some(path) = themes::store_path() {
+    let path = themes::store_path;
+    #[cfg(test)]
+    let path = || cx.global::<Pets>().test_store.clone().or_else(path);
+    if let Some(path) = path() {
         let value = settings.to_json();
         cx.background_executor()
             .spawn(async move {
