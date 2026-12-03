@@ -43,6 +43,7 @@ pub mod mcp_status;
 pub mod music;
 pub mod notifications;
 pub mod paw;
+pub mod pets;
 pub mod pixel_font;
 pub mod preview;
 pub mod profiles;
