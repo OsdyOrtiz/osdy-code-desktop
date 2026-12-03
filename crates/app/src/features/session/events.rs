@@ -637,6 +637,7 @@ impl SessionView {
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
         self.git.seq += 1;
         self.git.at = Some(Instant::now());
+        let seq = self.git.seq;
         let cwd = self.cwd.clone();
         cx.spawn(async move |this, cx| {
             let (snapshot, repository) = cx
@@ -651,6 +652,9 @@ impl SessionView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.git.seq != seq {
+                    return;
+                }
                 this.git.snapshot = snapshot;
                 this.git.repository = repository;
                 cx.notify();
@@ -661,7 +665,7 @@ impl SessionView {
 
     /// [`Self::refresh_git`] at most once per [`GIT_REFRESH_INTERVAL`]: a
     /// call inside it defers one refresh to its end.
-    fn refresh_git_soon(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_git_soon(&mut self, cx: &mut Context<Self>) {
         if self.git.scheduled {
             return;
         }

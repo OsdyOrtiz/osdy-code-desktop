@@ -10,6 +10,7 @@ pub mod gsd;
 pub mod icons;
 pub mod ides;
 pub mod instance;
+pub mod keep_awake;
 pub mod power;
 pub mod shell_idle;
 pub mod shims;

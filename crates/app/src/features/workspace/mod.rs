@@ -565,6 +565,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::shared::agent_chat::init(cx);
         let saved = workspaces::load();
         let mut restored = Vec::new();
         let spaces: Vec<Space> = saved

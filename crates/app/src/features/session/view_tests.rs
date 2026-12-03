@@ -61,6 +61,27 @@ fn tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext)
     })
 }
 
+#[gpui::test]
+fn branch_chat_label_follows_the_cached_snapshot(cx: &mut TestAppContext) {
+    use gentle_core::git::status::GitSnapshot;
+
+    let (view, cx) = tab(cx);
+    assert!(!drawn(cx, "agent-chat-branch"));
+    view.update(cx, |view, cx| {
+        view.git.snapshot = Some(GitSnapshot {
+            branch: Some(format!("feature/{}", "long-branch-".repeat(60))),
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    assert!(drawn(cx, "agent-chat-branch"));
+    view.update(cx, |view, cx| {
+        view.git.snapshot = Some(GitSnapshot::default());
+        cx.notify();
+    });
+    assert!(!drawn(cx, "agent-chat-branch"));
+}
+
 /// The same tab in a window with the app's root, so a warning it raises is
 /// shown (and can be counted): [`warnings`].
 fn rooted_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {

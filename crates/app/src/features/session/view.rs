@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
 };
@@ -21,6 +22,7 @@ use gpui_kit::*;
 use super::attachments;
 use super::state::BackendStatus;
 use super::{CONTEXT, SessionView};
+use crate::shared::agent_chat::{self, Preference};
 use crate::shared::banner;
 use crate::shared::i18n;
 use crate::shared::paw_morph;
@@ -2427,6 +2429,8 @@ thread_local! {
     pub(super) static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+const BRANCH_LABEL_HEIGHT: f32 = 24.;
+
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("SessionView");
@@ -2485,6 +2489,17 @@ impl Render for SessionView {
         if !veil {
             self.drop_over = false;
         }
+        let branch = self
+            .git
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.branch.as_deref())
+            .filter(|_| agent_chat::get(Preference::ShowGitBranch, cx));
+        let branch_height = if branch.is_some() {
+            BRANCH_LABEL_HEIGHT
+        } else {
+            0.
+        };
         let main = v_flex()
             .relative()
             .flex_1()
@@ -2527,6 +2542,23 @@ impl Render for SessionView {
                 .absolute()
                 .size_full(),
             )
+            .children(branch.map(|name| {
+                let name = SharedString::from(name.to_owned());
+                h_flex()
+                    .id("agent-chat-branch")
+                    .debug_selector(|| "agent-chat-branch".into())
+                    .h(rems(BRANCH_LABEL_HEIGHT / 16.))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .w_full()
+                    .px_3()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(Icon::new(IconName::GitBranch).xsmall().flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(name.clone()))
+                    .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+            }))
             .map(|main| match expanded {
                 Some(surface) => main.child(
                     div()
@@ -2637,7 +2669,7 @@ impl Render for SessionView {
             // them): it steps aside while one is expanded.
             .when_some(
                 (!surface_open)
-                    .then(|| self.render_todo_island(rem_size, cx))
+                    .then(|| self.render_todo_island(rem_size, branch_height, cx))
                     .flatten(),
                 |this, island| this.child(island),
             )

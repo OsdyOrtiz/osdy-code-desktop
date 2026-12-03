@@ -135,6 +135,9 @@ impl SessionView {
     pub fn change_cwd(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.paths = std::sync::Arc::new(super::view::PathLookup::new(cwd.clone()));
         self.cwd = cwd;
+        self.git.snapshot = None;
+        self.git.repository = None;
+        self.git.seq += 1;
         // A conversation still waiting to be resumed belongs to the old folder.
         self.backend.pending_session = None;
         if self.backend.started {
@@ -350,6 +353,7 @@ impl SessionView {
         self.backend.after_setup = false;
         self._after_setup = Task::ready(());
         self.shutdown_backend();
+        crate::shared::agent_chat::set_working(cx.entity_id(), false, cx);
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
         self.backend.startup = crate::features::diagnostics::StartupClock::start();

@@ -19,6 +19,7 @@ impl SessionView {
     pub(super) fn render_todo_island(
         &self,
         rem_size: Pixels,
+        header_height: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.todo.tasks.is_empty() {
@@ -181,7 +182,7 @@ impl SessionView {
 
         let card = div()
             .absolute()
-            .top(rems(TODO_TOP / 16.))
+            .top(rems((header_height + TODO_TOP) / 16.))
             .left(rems(left / 16.))
             .w(rems(w / 16.))
             .h(rems(h / 16.))

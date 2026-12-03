@@ -320,8 +320,10 @@ impl SessionView {
         let dialog_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8));
         let model_search =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("Search models…")));
-        // GPUI keeps decoded images until told to drop them.
-        cx.on_release(|this, cx| {
+        let id = cx.entity_id();
+        cx.on_release(move |this, cx| {
+            crate::shared::agent_chat::set_working(id, false, cx);
+            // GPUI keeps decoded images until told to drop them.
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
@@ -408,6 +410,18 @@ impl SessionView {
             cx.observe_global::<crate::shared::themes::Themes>(|this, cx| this.redraw_diagrams(cx)),
             // Configuration › Appearance › Input style changed: draw in it.
             input_style::follow(cx),
+            cx.observe_global::<crate::shared::agent_chat::Preferences>(|_, cx| cx.notify()),
+            // Back from a terminal or another app: the branch may have changed.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active()
+                    && crate::shared::agent_chat::get(
+                        crate::shared::agent_chat::Preference::ShowGitBranch,
+                        cx,
+                    )
+                {
+                    this.refresh_git_soon(cx);
+                }
+            }),
         ];
         let live_slots = crate::shared::overlay::LiveSlots::default();
         let live_layer = cx.new(|_| crate::shared::overlay::LiveLayer::new(live_slots.clone()));
@@ -523,6 +537,12 @@ impl SessionView {
 
     pub fn cwd(&self) -> &PathBuf {
         &self.cwd
+    }
+
+    /// Read the folder's Git state again (after a branch switch made outside
+    /// the conversation).
+    pub fn refresh_branch(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git(cx);
     }
 
     /// The project and observation named by the session's Engram status.
@@ -748,6 +768,11 @@ impl SessionView {
             skills: self.skill_dirs.len(),
         };
         if self.chrome.as_ref() != Some(&chrome) {
+            crate::shared::agent_chat::set_working(
+                cx.entity_id(),
+                chrome.running || !chrome.background.is_idle(),
+                cx,
+            );
             self.chrome = Some(chrome);
             cx.emit(SessionEvent::ChromeChanged);
         }

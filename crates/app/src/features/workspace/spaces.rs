@@ -378,7 +378,7 @@ impl Workspace {
                 .on_ok(move |_, window, cx| {
                     let (root, branch) = (root.clone(), branch.clone());
                     let _ = this.update(cx, |_, cx| {
-                        cx.spawn_in(window, async move |_, cx| {
+                        cx.spawn_in(window, async move |workspace, cx| {
                             let label = branch.clone();
                             let result = cx
                                 .background_executor()
@@ -395,6 +395,15 @@ impl Workspace {
                                     Err(message) => Notification::error(message),
                                 };
                                 window.push_notification(note, cx);
+                                // Chats show the branch: read it again.
+                                let _ = workspace.update(cx, |ws, cx| {
+                                    let ids: Vec<_> = ws.panes.keys().copied().collect();
+                                    for id in ids {
+                                        if let Some(session) = ws.closing_agent(id, cx) {
+                                            session.update(cx, |s, cx| s.refresh_branch(cx));
+                                        }
+                                    }
+                                });
                             });
                         })
                         .detach();
