@@ -111,9 +111,25 @@ jobs:
         with:
           path: ~/apt-archives
           key: apt-${{ runner.arch }}-${{ env.ImageOS }}-v1
+      # A stable certificate keeps users' macOS permissions across versions;
+      # without the secrets the release fails instead of shipping ad hoc.
+      - name: Check macOS signing guard
+        if: runner.os == 'macOS'
+        run: packaging/macos/test-bundle-signing.sh
+      - name: Import macOS signing certificate
+        if: runner.os == 'macOS'
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: packaging/macos/import-signing-cert.sh
       - name: Package macOS app
         if: runner.os == 'macOS'
+        env:
+          OSDY_REQUIRE_SIGNING: "1"
         run: packaging/macos/bundle.sh "${{ matrix.target }}" "$VERSION"
+      - name: Remove macOS signing keychain
+        if: always() && runner.os == 'macOS' && env.OSDY_SIGNING_KEYCHAIN != ''
+        run: security delete-keychain "$OSDY_SIGNING_KEYCHAIN"
       - name: Package Linux tarball
         if: runner.os == 'Linux'
         run: packaging/linux/package.sh "${{ matrix.target }}" "$VERSION"

@@ -9,6 +9,12 @@
 #
 # Set GENTLE_BIN=<path> to bundle an already-built binary instead of running
 # `cargo build --profile dist --target <target-triple>` (the shipping profile).
+#
+# Set OSDY_SIGNING_IDENTITY=<certificate name or SHA-1> to sign with a
+# code-signing certificate; without it the app is signed ad hoc. macOS ties
+# Privacy & Security permissions to the signature: with a certificate they
+# survive new versions, ad hoc every build looks like a different app.
+# OSDY_REQUIRE_SIGNING=1 (release CI) refuses to sign ad hoc.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -48,7 +54,38 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 
 # Stray xattrs (quarantine, Finder info) would break the signature seal.
 xattr -cr "$app"
-codesign --force --deep --sign - "$app"
+identity="${OSDY_SIGNING_IDENTITY:-}"
+if [[ -z "$identity" ]]; then
+  if [[ "${OSDY_REQUIRE_SIGNING:-}" == 1 ]]; then
+    echo "OSDY_SIGNING_IDENTITY is not set and OSDY_REQUIRE_SIGNING=1" >&2
+    exit 1
+  fi
+  echo "warning: signing ad hoc; macOS permissions won't survive the next version" >&2
+  codesign --force --deep --sign - "$app"
+else
+  codesign --force --deep --sign "$identity" "$app"
+  # The designated requirement must be exactly bundle id + certificate leaf
+  # (never a cdhash): that is what keeps permissions across versions.
+  bundle_id="$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")"
+  requirement="$(codesign -d -r- "$app" 2>&1)" || {
+    echo "cannot read the designated requirement: $requirement" >&2
+    exit 1
+  }
+  requirement="$(printf '%s\n' "$requirement" | sed -n 's/^designated => //p')"
+  pattern='^identifier "([^"]+)" and certificate leaf = H"([0-9a-fA-F]{40})"$'
+  if [[ ! "$requirement" =~ $pattern ]] || [[ "${BASH_REMATCH[1]}" != "$bundle_id" ]]; then
+    echo "signature is not tied to the certificate: ${requirement:-<none>}" >&2
+    exit 1
+  fi
+  leaf="${BASH_REMATCH[2]}"
+  # Signed by SHA-1 (CI), the leaf must be that very certificate.
+  if [[ "$identity" =~ ^[0-9a-fA-F]{40}$ ]] \
+    && [[ "$(tr a-f A-F <<<"$leaf")" != "$(tr a-f A-F <<<"$identity")" ]]; then
+    echo "signed with certificate $leaf, expected $identity" >&2
+    exit 1
+  fi
+fi
+codesign --verify --deep --strict "$app"
 
 zip="dist/gentle-shell-gpui-$version-macos-$arch.zip"
 rm -f "$zip"
