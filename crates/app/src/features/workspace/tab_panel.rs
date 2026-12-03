@@ -3233,6 +3233,250 @@ pub(super) mod tests {
         assert!(cx.debug_bounds(selector("session", second)).is_none());
     }
 
+    #[gpui::test]
+    fn workspace_subagents_keep_cells_separate_and_move_detail_into_drawer(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::session::{Abort, CONTEXT, ToggleAgents};
+        use gpui_kit::{KeyBinding, VisualTestContext};
+
+        const WORKSPACE: &str = "Leasing Teams — Workspace With An Especially Long Name";
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-shift-a"
+        } else {
+            "ctrl-shift-a"
+        };
+        let (_, workspace) = test_workspace(cx, vec![space_with(WORKSPACE, &[1, 2])], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                KeyBinding::new(
+                    "escape",
+                    crate::features::workspace::CloseOverlay,
+                    Some("GentleWorkspace"),
+                ),
+                KeyBinding::new("escape", Abort, Some(CONTEXT)),
+                KeyBinding::new(shortcut, ToggleAgents, Some(CONTEXT)),
+            ]);
+        });
+        let pane = workspace.update_in(cx, |ws, window, cx| {
+            let pane = ws.new_agent_pane(std::env::temp_dir(), None, None, false, window, cx);
+            ws.spaces[0].tabs[1].state.set_built(PaneTree::Leaf(pane), pane);
+            ws.panes[&pane].session.as_ref().unwrap().update(cx, |session, _| {
+                session.suppress_backend_start();
+                session.seed_agent_for_layout_test(serde_json::json!({
+                    "id": "responsive",
+                    "agent": "a-very-long-worker-name-that-must-not-overlap-its-neighbors",
+                    "status": "finished",
+                    "model": format!("provider/{}", "model-with-a-long-id-".repeat(6)),
+                    "lastStep": "writing",
+                    "turns": 500,
+                    "toolCalls": 2000,
+                    "thinking": "medium",
+                    "usage": {"total": 97900, "cost": 0.0421, "input": 91000, "output": 6000, "cache": 1000, "reasoning": 900},
+                }));
+            });
+            pane
+        });
+        let row = Box::leak(format!("workspace-agent-row-{pane}-responsive").into_boxed_str());
+        let click = |cx: &mut VisualTestContext, selector| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+        };
+        let bounds =
+            |cx: &mut VisualTestContext, selector| cx.debug_bounds(selector).expect(selector);
+        let workspace_label =
+            Box::leak(format!("agents-row-workspace-{WORKSPACE}").into_boxed_str()) as &'static str;
+        let detail_workspace =
+            Box::leak(format!("agents-detail-workspace-{WORKSPACE}").into_boxed_str())
+                as &'static str;
+        let assert_separate = |cx: &mut VisualTestContext, parent, parts: &[&'static str]| {
+            let parent_bounds = bounds(cx, parent);
+            let mut seen: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = Vec::new();
+            for &part in parts {
+                let b = bounds(cx, part);
+                assert!(
+                    parent_bounds.left() <= b.left()
+                        && b.right() <= parent_bounds.right()
+                        && parent_bounds.top() <= b.top()
+                        && b.bottom() <= parent_bounds.bottom(),
+                    "{part} {b:?} outside {parent}: {parent_bounds:?}",
+                );
+                for (other, a) in &seen {
+                    assert!(
+                        a.right() <= b.left()
+                            || b.right() <= a.left()
+                            || a.bottom() <= b.top()
+                            || b.bottom() <= a.top(),
+                        "{part} {b:?} overlaps {other} {a:?}",
+                    );
+                }
+                seen.push((part, b));
+            }
+        };
+        let assert_list =
+            |cx: &mut VisualTestContext, row, global: bool, wide: bool, compact: bool| {
+                let mut headers = vec!["agents-header-name", "agents-header-time"];
+                let mut cells = vec!["agents-first-name", "agents-first-time"];
+                if wide {
+                    headers.push("agents-header-model");
+                    cells.push("agents-first-model");
+                }
+                if !compact {
+                    headers.extend([
+                        "agents-header-status",
+                        "agents-header-turns",
+                        "agents-header-tools",
+                    ]);
+                    cells.extend([
+                        "agents-first-status",
+                        "agents-first-turns",
+                        "agents-first-tools",
+                    ]);
+                }
+                assert_separate(cx, "agents-table-header", &headers);
+                assert_separate(cx, row, &cells);
+                if global || !wide {
+                    assert_separate(
+                        cx,
+                        "agents-first-name",
+                        &["agents-first-name-text", "agents-row-metadata"],
+                    );
+                    let mut parts = vec!["agents-row-summary"];
+                    if global {
+                        assert!(bounds(cx, workspace_label).size.width > gpui_kit::px(0.));
+                        parts.push(workspace_label);
+                    }
+                    assert_separate(cx, "agents-row-metadata", &parts);
+                }
+            };
+        let assert_detail = |cx: &mut VisualTestContext, global| {
+            let mut headings = vec!["agents-detail-name", "agents-detail-status"];
+            if global {
+                assert!(bounds(cx, detail_workspace).size.width > gpui_kit::px(0.));
+                headings.push(detail_workspace);
+            } else {
+                assert!(cx.debug_bounds(detail_workspace).is_none());
+            }
+            assert_separate(cx, "agents-detail-heading", &headings);
+            let selector = |s: String| &*Box::leak(s.into_boxed_str());
+            let cards = ["Model", "Cost", "Time", "Turns", "Tools"]
+                .map(|metric| selector(format!("agents-metric-card-{metric}")));
+            assert_separate(cx, "agents-detail-content", &cards);
+            assert!(
+                bounds(cx, "agents-metric-value-Model").size.height
+                    > bounds(cx, "agents-metric-label-Model").size.height * 2.
+            );
+            for metric in ["Model", "Cost", "Time", "Turns", "Tools"] {
+                assert_separate(
+                    cx,
+                    selector(format!("agents-metric-card-{metric}")),
+                    &[
+                        selector(format!("agents-metric-label-{metric}")),
+                        selector(format!("agents-metric-value-{metric}")),
+                    ],
+                );
+            }
+            let usage = ["Tokens", "Input", "Output", "Cache read", "Reasoning"];
+            let usage_rows = usage.map(|field| {
+                selector(format!(
+                    "agents-detail-field-{}",
+                    crate::shared::i18n::t(field)
+                ))
+            });
+            assert_separate(
+                cx,
+                "agents-detail-usage",
+                &[
+                    "agents-detail-usage-heading",
+                    usage_rows[0],
+                    usage_rows[1],
+                    usage_rows[2],
+                    usage_rows[3],
+                    usage_rows[4],
+                ],
+            );
+            for field in usage.into_iter().chain(["Last step", "Id"]) {
+                let field = crate::shared::i18n::t(field);
+                assert_separate(
+                    cx,
+                    selector(format!("agents-detail-field-{field}")),
+                    &[
+                        selector(format!("agents-detail-label-{field}")),
+                        selector(format!("agents-detail-value-{field}")),
+                    ],
+                );
+            }
+        };
+
+        draw_workspace_row(cx, 1240.);
+        click(cx, "title-workspace-subagents");
+        for (width, wide, detail) in [
+            (1240., true, "agents-detail-side"),
+            (1030., false, "agents-detail-side"),
+            (780., false, "agents-detail-drawer"),
+            (420., false, "agents-detail-compact"),
+        ] {
+            draw_workspace_row(cx, width);
+            let compact = width == 420.;
+            assert_list(cx, row, true, wide, compact);
+            if detail == "agents-detail-side" {
+                assert!(bounds(cx, row).right() <= bounds(cx, detail).left());
+            } else {
+                assert!(cx.debug_bounds(detail).is_none());
+                click(cx, row);
+                let panel = bounds(cx, detail);
+                if compact {
+                    let list = bounds(cx, "agents-list");
+                    assert_eq!((panel.left(), panel.right()), (list.left(), list.right()));
+                } else {
+                    let row_bounds = bounds(cx, row);
+                    assert!(row_bounds.left() < panel.left() && panel.left() < row_bounds.right());
+                }
+            }
+            assert_detail(cx, true);
+            if detail != "agents-detail-side" {
+                if compact {
+                    cx.simulate_keystrokes("escape");
+                } else {
+                    click(cx, "agents-detail-close");
+                }
+                assert!(cx.debug_bounds(detail).is_none());
+                assert!(cx.debug_bounds(row).is_some());
+            }
+        }
+
+        // The workspace action still opens the owning session. Then open
+        // the session modal itself with its shortcut, rather than its footer.
+        click(cx, "workspace-agent-transcript");
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes(shortcut);
+        click(cx, "agents-tab");
+        let row = "agent-row-responsive";
+        for (width, wide, detail) in [
+            (1240., true, "agents-detail-side"),
+            (1030., false, "agents-detail-side"),
+            (780., false, "agents-detail-drawer"),
+            (420., false, "agents-detail-compact"),
+        ] {
+            draw_workspace_row(cx, width);
+            assert_eq!(cx.debug_bounds("agents-first-model").is_some(), wide);
+            assert_list(cx, row, false, wide, width == 420.);
+            if detail != "agents-detail-side" {
+                assert!(cx.debug_bounds(detail).is_none());
+                click(cx, row);
+            }
+            assert!(cx.debug_bounds(detail).is_some());
+            assert_detail(cx, false);
+            assert!(cx.debug_bounds(workspace_label).is_none());
+            if detail != "agents-detail-side" {
+                cx.simulate_keystrokes("escape");
+                assert!(cx.debug_bounds(detail).is_none());
+                assert!(cx.debug_bounds(row).is_some());
+            }
+        }
+    }
+
     /// Choosing a placement from the title bar's primary menu must keep the
     /// shown workspace and its active tab untouched.
     #[gpui::test]

@@ -3,6 +3,7 @@
 //! no OS APIs (see docs/adr/0002-nucleo-puro-incremental.md).
 
 pub mod activity;
+pub mod agents_layout;
 pub mod alert_timing;
 pub mod attachments;
 pub mod backend;

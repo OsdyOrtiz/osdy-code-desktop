@@ -505,6 +505,18 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Todos" => "Tareas",
         "Tokens" => "Tokens",
         "Tools" => "Herramientas",
+        "Tools." => "Herr.",
+        "Workspace: {name}" => "Espacio de trabajo: {name}",
+        "Waiting" => "En espera",
+        "Queued" => "En cola",
+        "Finished" => "Finalizado",
+        "Aborted" => "Interrumpido",
+        "Cancelled" => "Cancelado",
+        "Stopped" => "Detenido",
+        "{model} · {turns} turns · {tools} tools" => "{model} · {turns} turnos · {tools} herr.",
+        "No input, output or cache breakdown: the provider does not report it." => {
+            "Sin desglose de entrada, salida y caché: el proveedor no lo informa."
+        }
         "Turns" => "Turnos",
         "Unknown" => "Desconocido",
         "Update after changes" => "Actualizar después de los cambios",

@@ -5,10 +5,11 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::features::session::agents::{
-    AgentRow, AgentsFilter, AgentsStats, Helper, JobRow, agents_filter_button, empty_state, now_ms,
-    render_agents_header, render_agents_left, render_agents_right, render_agents_table,
+    AgentRow, AgentsFilter, AgentsStats, Helper, JobRow, agents_filter_button, empty_state,
+    measure_agents_layout, now_ms, render_agents_body, render_agents_header, render_agents_table,
     render_agents_tabs, render_thread, toggle_thread_tool,
 };
+use gentle_core::agents_layout::Layout;
 use gpui_kit::component::{Disableable as _, Selectable as _};
 
 type Target = (PaneId, String);
@@ -19,6 +20,8 @@ pub(super) struct WorkspaceAgentsView {
     tab: AgentsTab,
     filter: AgentsFilter,
     selected: Option<Target>,
+    layout: Layout,
+    detail_open: bool,
     expanded_tools: HashSet<(String, usize)>,
     _ticker: Task<()>,
 }
@@ -32,6 +35,7 @@ impl EventEmitter<AgentsEvent> for WorkspaceAgentsView {}
 struct WorkspaceSession {
     pane: PaneId,
     label: String,
+    workspace: String,
     session: Entity<SessionView>,
 }
 
@@ -41,7 +45,15 @@ struct WorkspaceHelper<'a> {
     helper: Helper<'a>,
 }
 
-impl WorkspaceHelper<'_> {
+impl<'a> WorkspaceHelper<'a> {
+    fn row(self) -> AgentRow<'a> {
+        AgentRow {
+            helper: self.helper,
+            session: Some((self.owner.pane, &self.owner.label)),
+            workspace: Some(&self.owner.workspace),
+        }
+    }
+
     fn target(self) -> Target {
         (self.owner.pane, self.helper.id().to_string())
     }
@@ -109,6 +121,8 @@ impl Workspace {
             tab: AgentsTab::default(),
             filter: AgentsFilter::default(),
             selected: None,
+            layout: Layout::default(),
+            detail_open: false,
             expanded_tools: HashSet::new(),
             // The child can be the only view drawing an inactive session.
             // Refresh its cached projection and elapsed times while open.
@@ -166,6 +180,7 @@ impl Workspace {
                 sessions.push(WorkspaceSession {
                     pane,
                     label,
+                    workspace: space.name.clone(),
                     session,
                 });
             }
@@ -203,6 +218,11 @@ impl Workspace {
 }
 
 impl WorkspaceAgentsView {
+    fn dismiss_detail(&mut self, cx: &mut Context<Self>) {
+        self.detail_open = false;
+        cx.notify();
+    }
+
     fn render_agents(
         &self,
         helpers: &[WorkspaceHelper<'_>],
@@ -210,14 +230,8 @@ impl WorkspaceAgentsView {
         now: u64,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let rows: Vec<_> = helpers
-            .iter()
-            .map(|entry| AgentRow {
-                helper: entry.helper,
-                session: Some((entry.owner.pane, &entry.owner.label)),
-            })
-            .collect();
-        render_agents_table(&rows, true, now, |index, _, row| {
+        let rows: Vec<_> = helpers.iter().copied().map(WorkspaceHelper::row).collect();
+        render_agents_table(&rows, self.layout, now, |index, _, row| {
             let entry = helpers[index];
             let target = entry.target();
             let is_selected = selected.is_some_and(|selected| selected.matches(&target));
@@ -228,6 +242,8 @@ impl WorkspaceAgentsView {
                 .when(!is_selected, |d| d.hover(|d| d.bg(ui::surface_hover())))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.selected = Some(target.clone());
+                    this.detail_open =
+                        this.layout.detail_overlays_list() && event.click_count() < 2;
                     if event.click_count() >= 2 {
                         this.tab = AgentsTab::Activity;
                     }
@@ -392,9 +408,15 @@ impl Render for WorkspaceAgentsView {
             .or_else(|| visible.first().copied());
 
         let now = now_ms();
+        let layout = self.layout;
+        let detail_open = layout.detail_overlays_list()
+            && self.tab == AgentsTab::Agents
+            && self.detail_open
+            && selected.is_some();
         let tabs = render_agents_tabs("workspace-agent-", self.tab, |tab| {
             cx.listener(move |this, _, _, cx| {
                 this.tab = tab;
+                this.detail_open = false;
                 cx.notify();
             })
         });
@@ -445,6 +467,7 @@ impl Render for WorkspaceAgentsView {
         let close = cx.listener(|_, _, _, cx| cx.emit(AgentsEvent::Close));
         let header = render_agents_header(
             t("Workspace subagents"),
+            layout,
             stats,
             Button::new("workspace-subagents-close")
                 .ghost()
@@ -460,19 +483,25 @@ impl Render for WorkspaceAgentsView {
             .border_t_1()
             .border_color(ui::border())
             .when(!on_jobs, |footer| {
-                footer.child(agents_filter_button(self.filter).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.filter = this.filter.next();
-                        cx.notify();
-                    },
-                )))
+                footer.child(
+                    agents_filter_button(self.filter, layout).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.filter = this.filter.next();
+                            this.detail_open = false;
+                            cx.notify();
+                        },
+                    )),
+                )
             })
             .child(div().flex_1())
             .child(
                 Button::new("workspace-agent-footer-close")
                     .ghost()
                     .small()
-                    .label(t("Close"))
+                    .when(layout == Layout::Compact, |d| {
+                        d.icon(Icon::new(IconName::X)).tooltip(t("Close"))
+                    })
+                    .when(layout != Layout::Compact, |d| d.label(t("Close")))
                     .on_click(close),
             )
             .when(!on_jobs, |footer| {
@@ -485,7 +514,8 @@ impl Render for WorkspaceAgentsView {
                                 .primary()
                                 .small()
                                 .icon(Icon::new(IconName::MessageSquare))
-                                .label(t("Open transcript"))
+                                .when(layout != Layout::Compact, |d| d.label(t("Open transcript")))
+                                .tooltip(t("Open transcript"))
                                 .disabled(target.is_none())
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     if let Some(target) = &target {
@@ -496,26 +526,37 @@ impl Render for WorkspaceAgentsView {
                 )
             });
 
+        let body = render_agents_body(
+            layout,
+            tabs,
+            contents,
+            (!on_jobs).then_some((selected.map(WorkspaceHelper::row), detail_open, now)),
+            cx.listener(|this, _, _, cx| this.dismiss_detail(cx)),
+            cx,
+        );
         let (backdrop, panel) = ui::screen(None);
+        let entity = cx.weak_entity();
         backdrop
             .occlude()
             .track_focus(&self.focus)
+            .on_action(cx.listener(move |this, _: &CloseOverlay, _, cx| {
+                if detail_open {
+                    this.dismiss_detail(cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .child(ui::pop_in(
                 "workspace-subagents-screen",
                 panel
+                    .child(measure_agents_layout(layout, move |next, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.layout = next;
+                            cx.notify();
+                        });
+                    }))
                     .child(header)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .child(render_agents_left(tabs, contents))
-                            .when(!on_jobs, |row| {
-                                row.child(render_agents_right(
-                                    selected.map(|entry| entry.helper),
-                                    now,
-                                ))
-                            }),
-                    )
+                    .child(body)
                     .child(footer),
             ))
     }

@@ -15,6 +15,9 @@ use gpui_kit::*;
 
 use pi_rpc::desktop_rpc::{DesktopAgent, DesktopJob, JobExitCode};
 
+mod responsive;
+pub(crate) use responsive::{measure_agents_layout, render_agents_body, render_agents_table};
+
 use super::SessionView;
 use super::state::desktop;
 use super::state::desktop::output::{Failure, JobWatch, ThreadWatch};
@@ -22,6 +25,7 @@ use crate::shared::{pane::PaneId, ui};
 use gentle_core::activity::{
     AgentTask, Progress, ProjectedProgress, THREAD_TEXT_LIMIT, Thread, ThreadItem, helper_progress,
 };
+use gentle_core::agents_layout::Layout;
 use gentle_core::background::Background;
 use gentle_core::gentle_state::{Job, JobOutcome};
 use gentle_core::transcript::format_tokens;
@@ -193,20 +197,37 @@ impl<'a> Helper<'a> {
     }
 }
 
-/// Token breakdown lines for one typed subagent, with an honest "unavailable"
-/// marker where a breakdown field is not recorded (an in-flight task, or a
-/// restored run that never recorded one). Pure so it can be tested without GPUI.
-/// Model and cost are shown separately by the detail pane.
-pub fn agent_usage_lines(agent: &DesktopAgent) -> Vec<(&'static str, String)> {
+/// Recorded token values and an explanation when no breakdown is recorded.
+struct AgentUsage {
+    lines: Vec<(&'static str, String)>,
+    note: Option<&'static str>,
+}
+
+fn agent_usage(agent: &DesktopAgent) -> AgentUsage {
     let usage = &agent.usage;
-    let token = |value: Option<u64>| value.map_or_else(|| "unavailable".to_string(), format_tokens);
-    vec![
-        (t("Tokens"), format_tokens(usage.total)),
-        (t("Input"), token(usage.input)),
-        (t("Output"), token(usage.output)),
-        (t("Cache read"), token(usage.cache)),
-        (t("Reasoning"), token(usage.reasoning)),
-    ]
+    let mut lines = vec![(t("Tokens"), format_tokens(usage.total))];
+    let breakdown = [
+        (t("Input"), usage.input),
+        (t("Output"), usage.output),
+        (t("Cache read"), usage.cache),
+    ];
+    let note = breakdown
+        .iter()
+        .all(|(_, value)| value.is_none())
+        .then(|| t("No input, output or cache breakdown: the provider does not report it."));
+    lines.extend(
+        breakdown
+            .into_iter()
+            .filter_map(|(label, value)| value.map(|tokens| (label, format_tokens(tokens)))),
+    );
+    let reasoning_tokens = usage.reasoning.map(format_tokens);
+    let reasoning = match (&agent.thinking, reasoning_tokens) {
+        (Some(level), Some(tokens)) => Some(format!("{level} · {tokens}")),
+        (Some(level), None) => Some(level.clone()),
+        (None, tokens) => tokens,
+    };
+    lines.extend(reasoning.map(|value| (t("Reasoning"), value)));
+    AgentUsage { lines, note }
 }
 
 /// A billed cost as money; the protocol carries a fractional, non-negative
@@ -227,6 +248,9 @@ pub struct AgentsPanel {
     pub tab: AgentsTab,
     pub filter: AgentsFilter,
     pub selected: Option<String>,
+    layout: Layout,
+    detail_open: bool,
+    detail_focus: Option<FocusHandle>,
     pub expanded_tools: std::collections::HashSet<(String, usize)>,
 }
 
@@ -725,6 +749,10 @@ pub(crate) fn now_ms() -> u64 {
 impl SessionView {
     pub(super) fn open_agents(&mut self, select: Option<String>, cx: &mut Context<Self>) {
         self.agents_panel.open = true;
+        self.agents_panel.detail_open = false;
+        if self.agents_panel.detail_focus.is_none() {
+            self.agents_panel.detail_focus = Some(cx.focus_handle());
+        }
         if select.is_some() {
             self.agents_panel.selected = select;
         }
@@ -932,6 +960,11 @@ impl SessionView {
         let selected_id = selected.map(|h| h.id().to_string());
         let tab = self.agents_panel.tab;
         let on_jobs = tab == AgentsTab::Jobs;
+        let layout = self.agents_panel.layout;
+        let detail_open = layout.detail_overlays_list()
+            && tab == AgentsTab::Agents
+            && self.agents_panel.detail_open
+            && selected.is_some();
         let jobs = self.job_rows();
         let stats = if on_jobs {
             AgentsStats::jobs(&jobs)
@@ -943,16 +976,21 @@ impl SessionView {
         };
         let header = render_agents_header(
             t("Agents"),
+            layout,
             stats,
             Button::new("agents-close")
                 .ghost()
                 .xsmall()
                 .icon(Icon::new(IconName::X))
-                .on_click(cx.listener(|this, _, _, cx| this.close_agents(cx))),
+                .tooltip(t("Close"))
+                .on_click(cx.listener(|this, _, window, cx| this.close_agents_screen(window, cx))),
         );
         let tabs = render_agents_tabs("", tab, |tab| {
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, _, window, cx| {
                 this.agents_panel.tab = tab;
+                if this.agents_panel.detail_open {
+                    this.dismiss_agents_detail(window, cx);
+                }
                 this.sync_subagent_thread(cx);
                 cx.notify();
             })
@@ -966,17 +1004,27 @@ impl SessionView {
         };
         let left_body = match tab {
             AgentsTab::Agents if helpers.is_empty() => no_subagents(),
-            AgentsTab::Agents => render_agents_table(&visible, false, now, |ix, entry, row| {
+            AgentsTab::Agents => render_agents_table(&visible, layout, now, |ix, entry, row| {
                 let id = entry.helper.id().to_string();
                 let is_selected = selected_id.as_deref() == Some(entry.helper.id());
+                let selector = format!("agent-row-{id}");
                 let row = row
+                    .debug_selector(move || selector)
                     .cursor_pointer()
                     .when(is_selected, |d| d.bg(ui::raised()))
                     .when(!is_selected, |d| d.hover(|d| d.bg(ui::surface_hover())))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.agents_panel.selected = Some(id.clone());
                         if event.click_count() >= 2 {
                             this.agents_panel.tab = AgentsTab::Activity;
+                            if this.agents_panel.detail_open {
+                                this.dismiss_agents_detail(window, cx);
+                            }
+                        } else if layout.detail_overlays_list()
+                            && let Some(focus) = &this.agents_panel.detail_focus
+                        {
+                            this.agents_panel.detail_open = true;
+                            focus.focus(window, cx);
                         }
                         this.sync_subagent_thread(cx);
                         cx.notify();
@@ -1017,8 +1065,14 @@ impl SessionView {
             }
         };
 
-        let left = render_agents_left(tabs, left_body);
-        let right = render_agents_right(selected, now);
+        let body = render_agents_body(
+            layout,
+            tabs,
+            left_body,
+            (!on_jobs).then_some((selected.map(AgentRow::from), detail_open, now)),
+            cx.listener(|this, _, window, cx| this.dismiss_agents_detail(window, cx)),
+            cx,
+        );
 
         let footer = h_flex()
             .px_4()
@@ -1042,7 +1096,7 @@ impl SessionView {
                                 .outline()
                                 .small()
                                 .icon(Icon::new(IconName::OctagonX))
-                                .label(t("Stop"))
+                                .when(layout != Layout::Compact, |d| d.label(t("Stop")))
                                 .tooltip(t("Ask Gentle Shell to cancel this helper over the Desktop channel"))
                                 .on_click(cx.listener(move |this, _, _, cx| this.stop_agent(&id, cx))),
                         )
@@ -1053,7 +1107,7 @@ impl SessionView {
                                 .outline()
                                 .small()
                                 .icon(Icon::new(IconName::OctagonX))
-                                .label(t("Ask to stop"))
+                                .when(layout != Layout::Compact, |d| d.label(t("Ask to stop")))
                                 .tooltip(t("Gentle Shell stops helpers from its agent: this asks it to run subagent_cancel"))
                                 .on_click(cx.listener(move |this, _, _, cx| this.ask_to_stop_agent(&id, cx))),
                         )
@@ -1062,8 +1116,11 @@ impl SessionView {
             )
             .when(!on_jobs, |d| {
                 d.child(
-                    agents_filter_button(filter).on_click(cx.listener(|this, _, _, cx| {
+                    agents_filter_button(filter, layout).on_click(cx.listener(|this, _, window, cx| {
                         this.agents_panel.filter = this.agents_panel.filter.next();
+                        if this.agents_panel.detail_open {
+                            this.dismiss_agents_detail(window, cx);
+                        }
                         cx.notify();
                     })),
                 )
@@ -1073,10 +1130,12 @@ impl SessionView {
                 Button::new("agents-footer-close")
                     .ghost()
                     .small()
-                    .label(t("Close"))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_agents(cx))),
+                    .when(layout == Layout::Compact, |d| d.icon(Icon::new(IconName::X)).tooltip(t("Close")))
+                    .when(layout != Layout::Compact, |d| d.label(t("Close")))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_agents_screen(window, cx))),
             )
             .when(!on_jobs, |d| {
+                let label = if tab == AgentsTab::Activity { t("Back to agents") } else { t("Open transcript") };
                 d.child(
                     Button::new("agents-transcript")
                         .primary()
@@ -1086,8 +1145,12 @@ impl SessionView {
                         } else {
                             IconName::MessageSquare
                         }))
-                        .label(if tab == AgentsTab::Activity { t("Back to agents") } else { t("Open transcript") })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .when(layout != Layout::Compact, |d| d.label(label))
+                        .tooltip(label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.agents_panel.detail_open {
+                                this.dismiss_agents_detail(window, cx);
+                            }
                             this.agents_panel.tab = match this.agents_panel.tab {
                                 AgentsTab::Agents => AgentsTab::Activity,
                                 AgentsTab::Activity | AgentsTab::Jobs => AgentsTab::Agents,
@@ -1099,26 +1162,49 @@ impl SessionView {
             });
 
         let (backdrop, panel) = ui::screen(None);
+        let entity = cx.weak_entity();
         Some(
             backdrop
                 .id("agents-overlay")
                 .occlude()
+                .when_some(self.agents_panel.detail_focus.as_ref(), |d, focus| {
+                    d.track_focus(focus)
+                })
+                .on_action(cx.listener(move |this, _: &super::Abort, window, cx| {
+                    if detail_open {
+                        this.dismiss_agents_detail(window, cx);
+                    } else {
+                        cx.propagate();
+                    }
+                }))
                 .child(ui::pop_in(
                     "agents-screen",
                     panel
+                        .child(measure_agents_layout(layout, move |next, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.agents_panel.layout = next;
+                                cx.notify();
+                            });
+                        }))
                         .child(header)
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_h_0()
-                                .child(left)
-                                // A job has no detail pane: the list takes the width.
-                                .when(!on_jobs, |d| d.child(right)),
-                        )
+                        .child(body)
                         .child(footer),
                 ))
                 .into_any_element(),
         )
+    }
+
+    fn dismiss_agents_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents_panel.detail_open = false;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn close_agents_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agents_panel.detail_open {
+            self.dismiss_agents_detail(window, cx);
+        }
+        self.close_agents(cx);
     }
 
     /// The widget's cached thread wins; otherwise use the matching Desktop
@@ -1183,6 +1269,7 @@ impl SessionView {
 pub(crate) struct AgentRow<'a> {
     pub(crate) helper: Helper<'a>,
     pub(crate) session: Option<(PaneId, &'a str)>,
+    pub(crate) workspace: Option<&'a str>,
 }
 
 impl<'a> From<Helper<'a>> for AgentRow<'a> {
@@ -1190,6 +1277,7 @@ impl<'a> From<Helper<'a>> for AgentRow<'a> {
         Self {
             helper,
             session: None,
+            workspace: None,
         }
     }
 }
@@ -1263,17 +1351,25 @@ impl AgentsStats {
     }
 }
 
-pub(crate) fn render_agents_header(title: &'static str, stats: AgentsStats, close: Button) -> Div {
+pub(crate) fn render_agents_header(
+    title: &'static str,
+    layout: Layout,
+    stats: AgentsStats,
+    close: Button,
+) -> Div {
     ui::screen_header()
         .child(Icon::new(IconName::Users).small().text_color(ui::muted()))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ui::fg())
-                .child(title),
-        )
+        .when(layout != Layout::Compact, |d| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ui::fg())
+                    .child(title),
+            )
+        })
         .child(
             div()
                 .flex_1()
@@ -1323,6 +1419,8 @@ where
             .px_3()
             .py_1()
             .rounded_md()
+            .min_w_0()
+            .truncate()
             .text_sm()
             .cursor_pointer()
             .when(active, |d| d.bg(ui::raised()).text_color(ui::fg()))
@@ -1334,6 +1432,9 @@ where
     };
     h_flex()
         .self_start()
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
         .p(px(2.))
         .gap(px(2.))
         .rounded_lg()
@@ -1349,51 +1450,14 @@ where
         .child(tab_button("jobs-tab", t("Jobs"), AgentsTab::Jobs))
 }
 
-pub(crate) fn render_agents_left(tabs: Div, body: AnyElement) -> Div {
-    v_flex()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .p_3()
-        .gap_3()
-        .child(tabs)
-        .child(
-            div()
-                .id("agents-left")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(body),
-        )
-}
-
-pub(crate) fn render_agents_right(selected: Option<Helper<'_>>, now: u64) -> Stateful<Div> {
-    v_flex()
-        .id("agents-detail")
-        .w(relative(0.36))
-        .min_w(rems(240. / 16.))
-        .max_w(rems(420. / 16.))
-        .flex_shrink_0()
-        .h_full()
-        .p_5()
-        .gap_3()
-        .border_l_1()
-        .border_color(ui::border())
-        .overflow_y_scroll()
-        .children(selected.map(|helper| render_agent_detail(&helper, now)))
-}
-
-pub(crate) fn agents_filter_button(filter: AgentsFilter) -> Button {
+pub(crate) fn agents_filter_button(filter: AgentsFilter, layout: Layout) -> Button {
     Button::new("agents-filter")
         .ghost()
         .small()
         .icon(Icon::new(IconName::Funnel))
-        .label(filter.label())
+        .when(layout != Layout::Compact, |d| d.label(filter.label()))
+        .tooltip(filter.label())
         .selected(filter != AgentsFilter::All)
-}
-
-fn session_column() -> Div {
-    div().w(rems(116. / 16.)).flex_shrink_0().truncate()
 }
 
 pub(crate) fn toggle_thread_tool(expanded: &mut HashSet<(String, usize)>, key: &(String, usize)) {
@@ -1402,274 +1466,193 @@ pub(crate) fn toggle_thread_tool(expanded: &mut HashSet<(String, usize)>, key: &
     }
 }
 
-pub(crate) fn render_agents_table(
-    helpers: &[AgentRow<'_>],
-    with_session: bool,
-    now: u64,
-    mut decorate: impl FnMut(usize, &AgentRow<'_>, Stateful<Div>) -> AnyElement,
-) -> AnyElement {
-    let column = |w: f32, text: String| {
-        div()
-            .w(rems(w / 16.))
-            .flex_shrink_0()
-            .text_right()
-            .child(text)
-    };
-    let head = h_flex()
-        .px_3()
-        .pb_1()
-        .gap_3()
-        .text_xs()
-        .text_color(ui::faint())
-        .child(div().w(rems(10. / 16.)).flex_shrink_0())
-        .child(div().flex_1().min_w_0().truncate().child(t("Agent")))
-        .when(with_session, |d| {
-            d.child(session_column().child(t("Session")))
-        })
-        .child(column(72., t("Status").into()))
-        .child(column(56., t("Time").into()))
-        .child(column(40., t("Turns").into()))
-        .child(column(40., t("Tools").into()));
-    let rows = helpers.iter().enumerate().map(|(ix, entry)| {
-        let helper = &entry.helper;
-        let color = status_color(helper.status());
-        let (name, kind) = match helper.label() {
-            Some(label) if !label.is_empty() => {
-                (label.to_string(), Some(helper.agent().to_string()))
-            }
-            _ => (helper.agent().to_string(), None),
-        };
-        let running = helper.status() == "running";
-        let row = h_flex()
-            .id(SharedString::from(match entry.session {
-                Some((pane, _)) => format!("workspace-agent-row-{pane}-{}", helper.id()),
-                None => format!("agent-row-{}", helper.id()),
-            }))
-            .px_3()
-            .py_2()
-            .gap_3()
-            .rounded_lg()
-            .child(
-                div()
-                    .w(rems(10. / 16.))
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_center()
-                    .child(if running {
-                        ui::pulse(div().size(rems(7. / 16.)).rounded_full().bg(color))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .size(rems(7. / 16.))
-                            .rounded_full()
-                            .bg(color)
-                            .into_any_element()
-                    }),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w(rems(48. / 16.))
-                            .max_w(rems(200. / 16.))
-                            .truncate()
-                            .text_size(ui::code_rems(14.))
-                            .font_family(ui::mono())
-                            .text_color(ui::fg())
-                            .child(name),
-                    )
-                    .when_some(kind, |d, kind| d.child(kind_chip(kind)))
-                    .when_some(helper.model().map(str::to_string), |d, model| {
-                        d.child(
-                            div()
-                                .when(!with_session, |d| d.flex_shrink_0())
-                                .when(with_session, |d| d.min_w_0())
-                                .max_w(rems(220. / 16.))
-                                .truncate()
-                                .text_size(ui::code_rems(12.))
-                                .font_family(ui::mono())
-                                .text_color(ui::info())
-                                .child(model),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(helper.last_step().unwrap_or_default()),
-                    ),
-            )
-            .when_some(entry.session, |d, (pane, label)| {
-                let id = helper.id().to_owned();
-                d.child(
-                    session_column()
-                        .debug_selector(move || format!("workspace-agent-session-{pane}-{id}"))
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(label.to_owned()),
+fn render_agent_detail(row: AgentRow<'_>, now: u64) -> AnyElement {
+    let helper = &row.helper;
+    let header = v_flex()
+        .min_w_0()
+        .overflow_hidden()
+        .gap_1()
+        .debug_selector(|| "agents-detail-heading".into())
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::fg())
+                        .debug_selector(|| "agents-detail-name".into())
+                        .child(helper.agent().to_owned()),
                 )
-            })
-            .child(
-                column(72., helper.status().to_string())
+                .child(
+                    ui::chip(helper.status().to_owned(), status_color(helper.status()))
+                        .min_w_0()
+                        .max_w(relative(0.45))
+                        .truncate()
+                        .debug_selector(|| "agents-detail-status".into()),
+                ),
+        )
+        .when_some(row.workspace, |d, name| {
+            let value = t("Workspace: {name}").replace("{name}", name);
+            let selector = format!("agents-detail-workspace-{name}");
+            d.child(
+                div()
+                    .debug_selector(move || selector)
+                    .min_w_0()
                     .truncate()
                     .text_xs()
-                    .text_color(color),
+                    .text_color(ui::muted())
+                    .child(value),
             )
-            .child(
-                column(56., duration(helper.elapsed_ms(now)))
-                    .text_size(ui::code_rems(12.))
-                    .font_family(ui::mono())
-                    .text_color(ui::muted()),
-            )
-            .child(
-                column(40., count(helper.turns()))
-                    .text_size(ui::code_rems(12.))
-                    .font_family(ui::mono())
-                    .text_color(ui::muted()),
-            )
-            .child(
-                column(40., count(helper.tool_calls()))
-                    .text_size(ui::code_rems(12.))
-                    .font_family(ui::mono())
-                    .text_color(ui::muted()),
-            );
-        decorate(ix, entry, row)
-    });
-    v_flex()
-        .gap_0p5()
-        .child(head)
-        .children(rows)
-        .into_any_element()
-}
-
-fn render_agent_detail(helper: &Helper, now: u64) -> AnyElement {
+        });
     let field = |label: &'static str, value: String, mono: bool| {
-        v_flex().gap_1().child(ui::section_label(label)).child(
-            div()
-                .text_sm()
-                .text_color(ui::fg())
-                .when(mono, |d| {
-                    d.font_family(ui::mono()).text_size(ui::code_rems(12.))
-                })
-                .child(value),
-        )
-    };
-    let stat = |label: &'static str, value: String| {
-        ui::card()
-            .flex_1()
+        v_flex()
             .min_w_0()
+            .overflow_hidden()
+            .gap_1()
+            .debug_selector(move || format!("agents-detail-field-{label}"))
+            .child(
+                ui::section_label(label)
+                    .min_w_0()
+                    .truncate()
+                    .debug_selector(move || format!("agents-detail-label-{label}")),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .debug_selector(move || format!("agents-detail-value-{label}"))
+                    .text_sm()
+                    .text_color(ui::fg())
+                    .when(mono, |d| {
+                        d.font_family(ui::mono()).text_size(ui::code_rems(12.))
+                    })
+                    .child(value),
+            )
+    };
+    let stat = |label: &'static str, value: String, wrap: bool| {
+        ui::card()
+            .min_w_0()
+            .overflow_hidden()
             .px_3()
             .py_2()
             .gap_0p5()
-            .child(ui::section_label(label))
+            .debug_selector(move || format!("agents-metric-card-{label}"))
+            .child(
+                ui::section_label(t(label))
+                    .min_w_0()
+                    .truncate()
+                    .debug_selector(move || format!("agents-metric-label-{label}")),
+            )
             .child(
                 div()
-                    .truncate()
-                    .text_size(ui::code_rems(14.))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when(wrap, |d| d.whitespace_normal())
+                    .when(!wrap, |d| d.truncate())
+                    .debug_selector(move || format!("agents-metric-value-{label}"))
+                    .text_size(ui::code_rems(12.))
                     .font_family(ui::mono())
                     .text_color(ui::fg())
                     .child(value),
             )
     };
+    let metric = |label, value| {
+        stat(label, value, false)
+            .flex_grow(1.)
+            .flex_basis(rems(124. / 16.))
+    };
+    let metrics = || {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_stretch()
+            .gap_2()
+    };
     match helper {
-        Helper::Structured(agent, _) => {
-            let color = status_color(&agent.status);
-            v_flex()
-                .gap_4()
-                .child(
-                    v_flex().gap_1().child(
-                        h_flex()
-                            .gap_2()
+        Helper::Structured(agent, _) => v_flex()
+            .min_w_0()
+            .gap_4()
+            .debug_selector(|| "agents-detail-content".into())
+            .child(header)
+            .child(stat(
+                "Model",
+                agent.model.clone().unwrap_or_else(|| "–".into()),
+                true,
+            ))
+            .child(
+                metrics()
+                    .child(metric("Cost", format_cost(agent.usage.cost)))
+                    .when(helper.has_progress(), |d| {
+                        d.child(metric("Time", duration(helper.elapsed_ms(now))))
+                            .child(metric("Turns", count(helper.turns())))
+                            .child(metric("Tools", count(helper.tool_calls())))
+                    }),
+            )
+            .child({
+                let usage = agent_usage(agent);
+                v_flex()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_1()
+                    .debug_selector(|| "agents-detail-usage".into())
+                    .child(
+                        ui::section_label(t("Usage"))
                             .min_w_0()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ui::fg())
-                                    .child(agent.agent.clone()),
-                            )
-                            .child(ui::chip(agent.status.clone(), color).flex_shrink_0()),
-                    ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(stat(
-                            t("Model"),
-                            agent.model.clone().unwrap_or_else(|| "unavailable".into()),
-                        ))
-                        .child(stat(t("Cost"), format_cost(agent.usage.cost))),
-                )
-                .when(helper.live().is_some() || agent.turns.is_some(), |d| {
-                    d.child(
-                        h_flex()
-                            .gap_2()
-                            .child(stat(t("Time"), duration(helper.elapsed_ms(now))))
-                            .child(stat(t("Turns"), count(helper.turns())))
-                            .child(stat(t("Tools"), count(helper.tool_calls()))),
+                            .truncate()
+                            .debug_selector(|| "agents-detail-usage-heading".into()),
                     )
-                })
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(ui::section_label(t("Usage")))
-                        .children(
-                            agent_usage_lines(agent)
-                                .into_iter()
-                                .map(|(label, value)| field(label, value, true)),
-                        ),
-                )
-                .when_some(agent.thinking.clone(), |d, thinking| {
-                    d.child(field(t("Thinking"), thinking, false))
-                })
-                .child(field(
-                    t("Last step"),
-                    helper.last_step().unwrap_or_default(),
-                    true,
-                ))
-                .child(field(t("Id"), agent.id.clone(), true))
-        }
+                    .children(
+                        usage
+                            .lines
+                            .into_iter()
+                            .map(|(label, value)| field(label, value, true)),
+                    )
+                    .children(usage.note.map(|note| {
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_normal()
+                            .rounded_lg()
+                            .bg(ui::well())
+                            .px_3()
+                            .py_2()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(note)
+                    }))
+            })
+            .child(field(
+                t("Last step"),
+                helper.last_step().unwrap_or_default(),
+                true,
+            ))
+            .child(field(t("Id"), agent.id.clone(), true)),
         Helper::Legacy(task) => {
             let s = &task.summary;
-            let color = status_color(&s.status);
             v_flex()
+                .min_w_0()
                 .gap_4()
+                .child(header.when_some(s.label.clone(), |d, label| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(label),
+                    )
+                }))
                 .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_lg()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ui::fg())
-                                        .child(s.agent.clone()),
-                                )
-                                .child(ui::chip(s.status.clone(), color).flex_shrink_0()),
-                        )
-                        .when_some(s.label.clone(), |d, label| {
-                            d.child(div().text_xs().text_color(ui::muted()).child(label))
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(stat(t("Time"), duration(s.elapsed_ms(now))))
-                        .child(stat(t("Turns"), s.turns.to_string()))
-                        .child(stat(t("Tools"), s.tool_calls.to_string())),
+                    metrics()
+                        .child(metric("Time", duration(s.elapsed_ms(now))))
+                        .child(metric("Turns", s.turns.to_string()))
+                        .child(metric("Tools", s.tool_calls.to_string())),
                 )
                 .when_some(s.error.clone(), |d, error| {
                     d.child(
@@ -1881,36 +1864,63 @@ where
     column.into_any_element()
 }
 
-/// Tern's model pill: outlined, rounded, with a small leading dot.
-fn kind_chip(text: String) -> Div {
-    h_flex()
-        .min_w_0()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .gap_1()
-        .px_2()
-        .h(rems(18. / 16.))
-        .rounded_full()
-        .border_1()
-        .border_color(ui::border_strong())
-        .bg(ui::well())
-        .text_size(rems(10.5 / 16.))
-        .text_color(ui::muted())
-        .child(
-            div()
-                .flex_shrink_0()
-                .size(rems(4. / 16.))
-                .rounded_full()
-                .bg(ui::faint()),
-        )
-        .child(text)
+#[cfg(test)]
+impl SessionView {
+    pub(crate) fn seed_agent_for_layout_test(&mut self, agent: serde_json::Value) {
+        use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+        use serde_json::json;
+
+        let response = |request_id: &str, data| pi_rpc::UiRequest {
+            id: "agents-layout-test".into(),
+            timeout: None,
+            method: pi_rpc::UiMethod::SetWidget {
+                key: WIDGET_KEY.into(),
+                lines: Some(vec![
+                    json!({
+                        "schema": SCHEMA, "kind": "response", "requestId": request_id,
+                        "ok": true, "data": data,
+                    })
+                    .to_string(),
+                ]),
+                placement: None,
+            },
+        };
+        let probe = self.desktop.ready(true);
+        let request = &probe.sends[0];
+        let _ = self.desktop.outer(request.generation, true);
+        let capabilities = self.desktop.ui(&response(
+            request.request.request_id(),
+            json!({
+                "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                "methods": ["capabilities", "get_snapshot", "list_subagents"],
+                "events": ["agents_update"],
+            }),
+        ));
+        let snapshot = &capabilities.sends[0].request;
+        let _ = self.desktop.ui(&response(
+            snapshot.request_id(),
+            json!({
+                "schema": SCHEMA, "sequence": 1, "state": {},
+            }),
+        ));
+        let list = self.desktop.supervision_seed();
+        let _ = self.desktop.supervision_apply(&response(
+            list.sends[0].request.request_id(),
+            json!({
+                "agents": [agent],
+            }),
+        ));
+        assert!(self.desktop.subagents_ready());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use pi_rpc::desktop_rpc::{DesktopAgent, DesktopAgentStep, DesktopAgentUsage};
 
-    use super::{agent_usage_lines, format_cost};
+    use super::{agent_usage, format_cost};
+    use crate::shared::i18n::with_test_language;
+    use gentle_core::i18n::Language;
 
     fn agent(model: Option<&str>, usage: DesktopAgentUsage) -> DesktopAgent {
         DesktopAgent {
@@ -1942,7 +1952,9 @@ mod tests {
                 reasoning: Some(4000),
             },
         );
-        let lines = agent_usage_lines(&full);
+        let usage = with_test_language(Language::English, || agent_usage(&full));
+        assert_eq!(usage.note, None);
+        let lines = usage.lines;
         assert_eq!(lines[0], ("Tokens", "15.2k".to_string()));
         assert_eq!(lines[1], ("Input", "12k".to_string()));
         assert_eq!(lines[2], ("Output", "3.2k".to_string()));
@@ -1961,12 +1973,29 @@ mod tests {
                 reasoning: None,
             },
         );
-        let lines = agent_usage_lines(&partial);
-        assert_eq!(lines[0], ("Tokens", "0".to_string()));
-        assert_eq!(lines[1].1, "unavailable");
-        assert_eq!(lines[2].1, "unavailable");
-        assert_eq!(lines[3].1, "unavailable");
-        assert_eq!(lines[4].1, "unavailable");
+        let usage = with_test_language(Language::Spanish, || agent_usage(&partial));
+        assert_eq!(
+            usage.note,
+            Some("Sin desglose de entrada, salida y caché: el proveedor no lo informa.")
+        );
+        assert_eq!(usage.lines, [("Tokens", "0".to_string())]);
+
+        let mut partial = partial;
+        partial.thinking = Some("medium".into());
+        let usage = with_test_language(Language::Spanish, || agent_usage(&partial));
+        assert_eq!(usage.lines[1..], [("Razonamiento", "medium".to_string())]);
+
+        partial.usage.input = Some(0);
+        partial.usage.reasoning = Some(10);
+        let usage = with_test_language(Language::English, || agent_usage(&partial));
+        assert_eq!(usage.note, None);
+        assert_eq!(
+            usage.lines[1..],
+            [
+                ("Input", "0".to_string()),
+                ("Reasoning", "medium · 10".to_string())
+            ]
+        );
     }
 
     #[test]
