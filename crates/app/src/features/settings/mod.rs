@@ -93,6 +93,8 @@ pub struct SettingsView {
     /// Re-render as this app's own update moves along.
     _app_update: Subscription,
     _pets: Subscription,
+    _pet_hatch: Subscription,
+    pet_hatch: pets::HatchForm,
     /// Notification configuration write feedback.
     notifications: notifications::NotificationUiState,
     /// Setup & requirements: the onboarding checklist, embedded.
@@ -232,6 +234,9 @@ impl SettingsView {
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),
             _pets: cx.observe_global::<crate::features::pets::Pets>(|_, cx| cx.notify()),
+            _pet_hatch: cx
+                .observe_global::<crate::features::pets::hatch::Hatch>(|_, cx| cx.notify()),
+            pet_hatch: pets::HatchForm::new(window, cx),
             notifications: notifications::NotificationUiState::default(),
             setup,
             _setup: setup_sub,

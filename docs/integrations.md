@@ -837,6 +837,10 @@ The canvas is detected from the Gentle Desktop `design_canvas` events and seed (
 
 **Configuration → Appearance → Pet** turns the pet on or off, sets its size and chooses which one to show. **Import pet folder…** copies a pet into the app's own data directory, selects it and turns it on. **Look again** rescans both folders. The app reads `$CODEX_HOME/pets/` (or `~/.codex/pets/` by default) but never writes there. An imported pet hides a Codex pet with the same `id`.
 
+**Create a pet** uses the local `codex` CLI and the `hatch-pet` skill. Install the skill and sign in to `codex` before starting. Describe the pet and optionally give it a name or attach a PNG, JPG or WebP reference. The description and any attachment are sent to Codex; generation can take about 30 minutes and uses your Codex plan. The app shows progress and lets you cancel generation.
+
+Codex runs non-interactively in a workspace-write sandbox under `<app data dir>/pet-runs/<timestamp>-<slug>/`. It writes the v2 package to `package/` in that folder, never to `$CODEX_HOME/pets/` or `~/.codex/pets/`. On success the app validates and imports it into `<app data dir>/pets/<id>/`, selects it and turns pets on. Run files, including the staged reference, remain in `pet-runs/` for troubleshooting.
+
 A Codex pet folder contains `pet.json` (`id`, `displayName`, `description`, `spriteVersionNumber`, `spritesheetPath`) and a spritesheet. The v2 atlas is 1536 × 2288 pixels (8 × 11 cells of 192 × 208); v1 is also accepted (1536 × 1872, nine rows). `spritesheetPath` must stay inside the pet folder. The app checks atlas dimensions from the image header before decoding.
 
 ## Limits of an RPC host

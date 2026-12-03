@@ -134,6 +134,56 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Could not import the pet" => "No se pudo importar la mascota",
         "Import pet folder…" => "Importar carpeta de mascota…",
         "Look again" => "Buscar de nuevo",
+        "Create a pet" => "Crear una mascota",
+        "Create pet" => "Crear mascota",
+        "Pet description (required)" => "Descripción de la mascota (obligatoria)",
+        "Pet name (optional)" => "Nombre de la mascota (opcional)",
+        "Reference image…" => "Imagen de referencia…",
+        "Remove reference image" => "Quitar imagen de referencia",
+        "Uses the Codex CLI and the hatch-pet skill. It can take about 30 minutes and uses your Codex plan. Your description and any reference image are sent to Codex." => {
+            "Usa la CLI de Codex y la habilidad hatch-pet. Puede tardar unos 30 minutos y consume parte de tu plan de Codex. La descripción y la imagen de referencia, si agregas una, se envían a Codex."
+        }
+        "Starting Codex…" => "Iniciando Codex…",
+        "Codex is creating your pet…" => "Codex está creando tu mascota…",
+        "Cancelling pet creation…" => "Cancelando la creación de la mascota…",
+        "Importing the generated pet…" => "Importando la mascota generada…",
+        "{pet} was added and selected." => "Se agregó y seleccionó a {pet}.",
+        "Pet creation cancelled." => "Se canceló la creación de la mascota.",
+        "Enter a pet description." => "Escribe una descripción de la mascota.",
+        "Use at most {max} characters for the pet description." => {
+            "Usa hasta {max} caracteres para la descripción de la mascota."
+        }
+        "Use at most {max} characters for the pet name." => {
+            "Usa hasta {max} caracteres para el nombre de la mascota."
+        }
+        "Choose a PNG, JPG or WebP reference image." => {
+            "Elige una imagen de referencia PNG, JPG o WebP."
+        }
+        "Could not open the reference image picker" => {
+            "No se pudo abrir el selector de imágenes de referencia"
+        }
+        "no app data folder" => "No se encontró la carpeta de datos de la aplicación",
+        "Could not cancel pet creation" => "No se pudo cancelar la creación de la mascota",
+        "Codex CLI not found" => "No se encontró la CLI de Codex",
+        "Could not create the pet run folder" => {
+            "No se pudo crear la carpeta de generación de la mascota"
+        }
+        "Could not copy the reference image" => "No se pudo copiar la imagen de referencia",
+        "The reference image must be a regular file" => {
+            "La imagen de referencia debe ser un archivo normal"
+        }
+        "Could not start pet creation" => "No se pudo iniciar la creación de la mascota",
+        "Could not finish pet creation" => "No se pudo terminar la creación de la mascota",
+        "Could not finish reading Codex output" => "No se pudo terminar de leer la salida de Codex",
+        "Codex could not create the pet" => "Codex no pudo crear la mascota",
+        "Could not start the Codex CLI" => "No se pudo iniciar la CLI de Codex",
+        "Could not import the generated pet" => "No se pudo importar la mascota generada",
+        "The pet package must contain regular files inside the run folder" => {
+            "El paquete de la mascota debe contener archivos normales dentro de la carpeta de generación"
+        }
+        "The generated pet must be a v2 package with spritesheet.webp" => {
+            "La mascota generada debe ser un paquete v2 con spritesheet.webp"
+        }
         "A pixel figure gets up and stretches. The clock starts when the app opens; changing how often keeps counting from then." => {
             "Una figura pixelada se levanta y se estira. El reloj empieza al abrir la aplicación; si cambias el intervalo, se sigue contando desde ese momento."
         }

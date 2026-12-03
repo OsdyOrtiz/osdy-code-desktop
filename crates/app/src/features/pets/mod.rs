@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use crate::shared::{data_dir, themes};
 
+pub mod hatch;
 mod overlay;
 
 pub use overlay::{PetOverlay, Turn};
