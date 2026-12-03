@@ -2944,6 +2944,29 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn title_bar_press_does_not_start_text_selection(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, base::GlobalState, point, px};
+
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        draw_workspace_row(cx, 1200.);
+        let bar = cx.debug_bounds("title-bar").unwrap();
+        let suppressed_after_press = |cx: &mut gpui_kit::VisualTestContext, at| {
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            let suppressed = cx.update(|_, cx| GlobalState::is_text_selection_suppressed(cx));
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            suppressed
+        };
+        // Windows hands the app the press that starts a title-bar window
+        // move; it must not also start selecting the transcript below.
+        let title_bar = point(bar.left() + px(2.), bar.center().y);
+        assert!(suppressed_after_press(cx, title_bar));
+        // A press in the content still selects text.
+        let content = point(px(600.), px(400.));
+        assert!(!suppressed_after_press(cx, content));
+    }
+
+    #[gpui::test]
     fn title_bar_exposes_usage_and_toggles_workspace_subagents(cx: &mut TestAppContext) {
         let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
         let cx = &mut workspace_visual(cx, &workspace);

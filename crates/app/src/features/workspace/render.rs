@@ -401,36 +401,50 @@ impl Render for Workspace {
             // The theme's backdrop, first so everything draws over it.
             .children(crate::shared::backdrop::layer(window, cx))
             .child(
-                TitleBar::new()
-                    // Linux draws its own close button, which would remove
-                    // the window without the platform's should-close check.
-                    .on_close_window(
-                        cx.listener(|this, _, window, cx| this.request_quit(window, cx)),
-                    )
-                    .h(rems(TITLE_BAR_HEIGHT / 16.))
-                    .bg(gpui_kit::transparent_black())
+                div()
+                    .debug_selector(|| "title-bar".into())
+                    .w_full()
+                    .flex_none()
+                    // Windows hands the app the press that starts a native
+                    // title-bar move (and may never send its release): keep
+                    // it from also starting a window-wide text selection that
+                    // follows the cursor into the transcript. Bubbling, so the
+                    // TitleBar still starts the move and its buttons still work.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        gpui_kit::base::GlobalState::init(cx);
+                        gpui_kit::base::GlobalState::suppress_text_selection(cx);
+                    })
                     .child(
-                        h_flex()
-                            // Fill gpui-component's bar without counting toward
-                            // its width: `w_full` there resolves against the
-                            // content and pushed the buttons out of the window.
-                            .flex_1()
-                            .w_0()
-                            .min_w_0()
-                            .pr_2()
-                            .gap_3()
-                            .justify_between()
+                        TitleBar::new()
+                            // Linux draws its own close button, which would remove
+                            // the window without the platform's should-close check.
+                            .on_close_window(
+                                cx.listener(|this, _, window, cx| this.request_quit(window, cx)),
+                            )
+                            .h(rems(TITLE_BAR_HEIGHT / 16.))
+                            .bg(gpui_kit::transparent_black())
                             .child(
                                 h_flex()
-                                    .id("title-bar-chip-strip")
-                                    .gap_2()
+                                    // Fill gpui-component's bar without counting toward
+                                    // its width: `w_full` there resolves against the
+                                    // content and pushed the buttons out of the window.
                                     .flex_1()
-                                    // Width 0: the tabs take what the buttons leave.
                                     .w_0()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .when(has_workspace, |row| {
-                                        row.on_mouse_down(
+                                    .pr_2()
+                                    .gap_3()
+                                    .justify_between()
+                                    .child(
+                                        h_flex()
+                                            .id("title-bar-chip-strip")
+                                            .gap_2()
+                                            .flex_1()
+                                            // Width 0: the tabs take what the buttons leave.
+                                            .w_0()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .when(has_workspace, |row| {
+                                                row.on_mouse_down(
                                             MouseButton::Right,
                                             cx.listener(
                                                 |this, event: &MouseDownEvent, window, cx| {
@@ -444,118 +458,151 @@ impl Render for Workspace {
                                             ),
                                         )
                                         .child(self.render_workspace_chip(cx))
-                                    })
-                                    .when(vertical_tabs, |row| {
-                                        row.child(self.new_tab_button("title-new-tab", None, cx))
-                                    })
-                                    .when(has_workspace && !vertical_tabs, |row| {
-                                        row.child(
-                                            div()
-                                                .flex_none()
-                                                .w(px(1.))
-                                                .h(rems(14. / 16.))
-                                                .bg(ui::border()),
-                                        )
-                                        .child(self.render_tabs(cx))
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap_1()
-                                    // Without this, Windows answers clicks on these
-                                    // buttons as title-bar drags (HTCAPTION).
-                                    .occlude()
-                                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    // Tern keeps pane layout in the title bar, so
-                                    // panes carry no header: one menu acts on the
-                                    // focused pane, each entry with its shortcut.
-                                    .when(self.tab().is_some(), |d| {
-                                        d.child(self.render_layout_menu(cx)).child(
-                                            div()
-                                                .w(px(1.))
-                                                .h(rems(14. / 16.))
-                                                .mx_1()
-                                                .bg(ui::border()),
-                                        )
-                                    })
-                                    .when_some(
-                                        crate::features::app_update::badge(cx),
-                                        |d, (label, tip)| {
-                                            d.child(
+                                            })
+                                            .when(vertical_tabs, |row| {
+                                                row.child(self.new_tab_button(
+                                                    "title-new-tab",
+                                                    None,
+                                                    cx,
+                                                ))
+                                            })
+                                            .when(has_workspace && !vertical_tabs, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .w(px(1.))
+                                                        .h(rems(14. / 16.))
+                                                        .bg(ui::border()),
+                                                )
+                                                .child(self.render_tabs(cx))
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .gap_1()
+                                            // Without this, Windows answers clicks on these
+                                            // buttons as title-bar drags (HTCAPTION).
+                                            .occlude()
+                                            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            // Tern keeps pane layout in the title bar, so
+                                            // panes carry no header: one menu acts on the
+                                            // focused pane, each entry with its shortcut.
+                                            .when(self.tab().is_some(), |d| {
+                                                d.child(self.render_layout_menu(cx)).child(
+                                                    div()
+                                                        .w(px(1.))
+                                                        .h(rems(14. / 16.))
+                                                        .mx_1()
+                                                        .bg(ui::border()),
+                                                )
+                                            })
+                                            .when_some(
+                                                crate::features::app_update::badge(cx),
+                                                |d, (label, tip)| {
+                                                    d.child(
+                                                        div()
+                                                            .id("app-update-pill")
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.8))
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(tip.clone())
+                                                                    .build(window, cx)
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.open_app_updates(
+                                                                        window, cx,
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .child(ui::chip(label, ui::accent())),
+                                                    )
+                                                },
+                                            )
+                                            .children(crate::features::music::title_button(
+                                                &self.music,
+                                                cx,
+                                            ))
+                                            .children(self.render_devices_button(
+                                                devices_docked
+                                                    || devices_floating
+                                                    || devices_overlay,
+                                                cx,
+                                            ))
+                                            .children(self.render_tray(cx))
+                                            .when(has_workspace, |row| {
+                                                row.child(self.render_memory_button(cx))
+                                            })
+                                            .child({
+                                                let weak = cx.entity().downgrade();
                                                 div()
-                                                    .id("app-update-pill")
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.opacity(0.8))
-                                                    .tooltip(move |window, cx| {
-                                                        Tooltip::new(tip.clone()).build(window, cx)
-                                                    })
+                                                    .debug_selector(|| "title-notices".into())
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation()
                                                     })
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_app_updates(window, cx)
-                                                    }))
-                                                    .child(ui::chip(label, ui::accent())),
-                                            )
-                                        },
-                                    )
-                                    .children(crate::features::music::title_button(&self.music, cx))
-                                    .children(self.render_devices_button(
-                                        devices_docked || devices_floating || devices_overlay,
-                                        cx,
-                                    ))
-                                    .children(self.render_tray(cx))
-                                    .when(has_workspace, |row| {
-                                        row.child(self.render_memory_button(cx))
-                                    })
-                                    .child({
-                                        let weak = cx.entity().downgrade();
-                                        div()
-                                            .debug_selector(|| "title-notices".into())
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
+                                                    .child(notices::bell(
+                                                        &self.notices,
+                                                        Rc::new({
+                                                            let weak = weak.clone();
+                                                            move |pane, window, cx| {
+                                                                let _ =
+                                                                    weak.update(cx, |this, cx| {
+                                                                        this.reveal_pane(
+                                                                            pane, window, cx,
+                                                                        )
+                                                                    });
+                                                            }
+                                                        }),
+                                                        Rc::new(move |origin, cx| {
+                                                            weak.upgrade().map_or(
+                                                                notices::Reach::Open,
+                                                                |this| {
+                                                                    this.read(cx)
+                                                                        .notice_reach(origin)
+                                                                },
+                                                            )
+                                                        }),
+                                                        cx,
+                                                    ))
                                             })
-                                            .child(notices::bell(
-                                                &self.notices,
-                                                Rc::new({
-                                                    let weak = weak.clone();
-                                                    move |pane, window, cx| {
-                                                        let _ = weak.update(cx, |this, cx| {
-                                                            this.reveal_pane(pane, window, cx)
-                                                        });
-                                                    }
-                                                }),
-                                                Rc::new(move |origin, cx| {
-                                                    weak.upgrade()
-                                                        .map_or(notices::Reach::Open, |this| {
-                                                            this.read(cx).notice_reach(origin)
-                                                        })
-                                                }),
-                                                cx,
-                                            ))
-                                    })
-                                    .child(self.render_usage_and_workspace_agents(cx))
-                                    .when(has_workspace, |row| {
-                                        row.child(
-                                            Button::new("open-palette")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(IconName::Command))
-                                                .tooltip(
-                                                    crate::shared::i18n::t("Commands ({shortcut})")
-                                                        .replace("{shortcut}", &ui::shortcut("K")),
+                                            .child(self.render_usage_and_workspace_agents(cx))
+                                            .when(has_workspace, |row| {
+                                                row.child(
+                                                    Button::new("open-palette")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(Icon::new(IconName::Command))
+                                                        .tooltip(
+                                                            crate::shared::i18n::t(
+                                                                "Commands ({shortcut})",
+                                                            )
+                                                            .replace(
+                                                                "{shortcut}",
+                                                                &ui::shortcut("K"),
+                                                            ),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.on_open_palette(
+                                                                    &OpenPalette,
+                                                                    window,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
                                                 )
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.on_open_palette(&OpenPalette, window, cx)
-                                                })),
-                                        )
-                                    })
-                                    // The screens behind one menu; it's lit while
-                                    // one of them is open.
-                                    .child(self.render_screens_menu(cx)),
+                                            })
+                                            // The screens behind one menu; it's lit while
+                                            // one of them is open.
+                                            .child(self.render_screens_menu(cx)),
+                                    ),
                             ),
                     ),
             )
