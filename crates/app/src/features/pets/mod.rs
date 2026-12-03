@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gentle_core::pets::{self, Cell, PetPackage, PetState, Settings};
+use gentle_core::pets::{self, COLUMNS, Cell, PetPackage, PetState, Settings, SpriteVersion};
 use gpui_kit::*;
 
 use crate::shared::{data_dir, themes};
@@ -25,8 +25,10 @@ pub use overlay::{PetOverlay, Turn};
 const KEY: &str = "pets";
 
 /// The animations the pet plays now; their cells are the ones decoded.
-const STATES: [PetState; 5] = [
+const STATES: [PetState; 7] = [
     PetState::Idle,
+    PetState::RunningRight,
+    PetState::RunningLeft,
     PetState::Running,
     PetState::Waiting,
     PetState::Failed,
@@ -36,6 +38,7 @@ const STATES: [PetState; 5] = [
 /// The chosen pet's frames, ready to paint.
 pub struct Sheet {
     pub id: String,
+    version: SpriteVersion,
     cells: HashMap<Cell, Arc<RenderImage>>,
 }
 
@@ -92,6 +95,7 @@ static OFF: Settings = Settings {
     enabled: false,
     pet: None,
     size: pets::PetSize::Medium,
+    position: None,
 };
 
 pub fn settings(cx: &App) -> &Settings {
@@ -200,9 +204,9 @@ fn load_sheet(cx: &mut App) {
         p.generation += 1;
         p.generation
     });
-    let task = cx
-        .background_executor()
-        .spawn(async move { decode(&package.spritesheet()).map(|cells| (package, cells)) });
+    let task = cx.background_executor().spawn(async move {
+        decode(&package.spritesheet(), package.manifest.version).map(|cells| (package, cells))
+    });
     cx.spawn(async move |cx| {
         let decoded = task.await;
         cx.update(|cx| {
@@ -212,6 +216,7 @@ fn load_sheet(cx: &mut App) {
             let sheet = match decoded {
                 Ok((package, cells)) => Some(Arc::new(Sheet {
                     id: package.manifest.id,
+                    version: package.manifest.version,
                     cells: cells
                         .into_iter()
                         .map(|(cell, buffer)| {
@@ -231,54 +236,80 @@ fn load_sheet(cx: &mut App) {
     .detach();
 }
 
-/// The cells the pet's animations use, cut from the atlas as BGRA (what
+/// The animation and look cells, cut from the atlas as BGRA (what
 /// `RenderImage` expects). The atlas size was checked when the pet was found.
-fn decode(path: &Path) -> Result<Vec<(Cell, image::RgbaImage)>, String> {
+fn decode(path: &Path, version: SpriteVersion) -> Result<Vec<(Cell, image::RgbaImage)>, String> {
     let atlas = image::ImageReader::open(path)
         .and_then(|reader| reader.with_guessed_format())
         .map_err(|e| e.to_string())?
         .decode()
         .map_err(|e| e.to_string())?
         .into_rgba8();
-    let mut cells = Vec::new();
-    for state in STATES {
-        for column in 0..state.durations().len() as u32 {
-            let cell = Cell {
-                column,
-                row: state.row(),
-            };
+    let animations = STATES.map(|state| (state.row(), state.durations().len() as u32));
+    let look = (SpriteVersion::V1.rows()..version.rows()).map(|row| (row, COLUMNS));
+    animations
+        .into_iter()
+        .chain(look)
+        .flat_map(|(row, columns)| (0..columns).map(move |column| Cell { column, row }))
+        .map(|cell| {
             let (x, y, w, h) = cell.rect();
             if x + w > atlas.width() || y + h > atlas.height() {
-                return Err(format!("the atlas has no cell {column},{}", cell.row));
+                return Err(format!(
+                    "the atlas has no cell {},{}",
+                    cell.column, cell.row
+                ));
             }
             let mut buffer = image::imageops::crop_imm(&atlas, x, y, w, h).to_image();
             for pixel in buffer.pixels_mut() {
                 pixel.0.swap(0, 2);
             }
-            cells.push((cell, buffer));
-        }
-    }
-    Ok(cells)
+            Ok((cell, buffer))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{STATES, decode};
-    use gentle_core::pets::Cell;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::decode;
+    use gentle_core::pets::{COLUMNS, Cell, SpriteVersion};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "gentle-pets-{}-{:?}-{nonce}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn decode_cuts_every_animation_cell_as_bgra() {
-        let dir = std::env::temp_dir().join(format!("gentle-pets-decode-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("sheet.png");
+        let dir = Scratch::new();
+        let path = dir.0.join("sheet.png");
         let mut atlas = image::RgbaImage::new(1536, 2288);
         // The first idle cell's corner is red; the idle row's second cell blue.
         atlas.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
         atlas.put_pixel(192, 0, image::Rgba([0, 0, 255, 128]));
         atlas.save(&path).unwrap();
-        let cells = decode(&path).unwrap();
-        let frames: usize = STATES.iter().map(|s| s.durations().len()).sum();
-        assert_eq!(cells.len(), frames);
+        let cells = decode(&path, SpriteVersion::V2).unwrap();
         let cell = |column, row| {
             &cells
                 .iter()
@@ -289,16 +320,49 @@ mod tests {
         assert_eq!(cell(0, 0).dimensions(), (192, 208));
         assert_eq!(cell(0, 0).get_pixel(0, 0).0, [0, 0, 255, 255]);
         assert_eq!(cell(1, 0).get_pixel(0, 0).0, [255, 0, 0, 128]);
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_cuts_drag_rows_for_both_versions_and_look_rows_only_for_v2() {
+        let dir = Scratch::new();
+        let path = dir.0.join("sheet.png");
+        for version in [SpriteVersion::V1, SpriteVersion::V2] {
+            let (width, height) = version.atlas_size();
+            image::RgbaImage::new(width, height).save(&path).unwrap();
+            let cells = decode(&path, version).unwrap();
+            for (row, count) in [
+                (0, 6),
+                (1, COLUMNS),
+                (2, COLUMNS),
+                (3, 0),
+                (4, 0),
+                (5, 8),
+                (6, 6),
+                (7, 6),
+                (8, 6),
+                (9, COLUMNS),
+                (10, COLUMNS),
+            ] {
+                let columns: Vec<_> = cells
+                    .iter()
+                    .filter(|(cell, _)| cell.row == row)
+                    .map(|(cell, _)| cell.column)
+                    .collect();
+                let count = if row < version.rows() { count } else { 0 };
+                assert_eq!(
+                    columns,
+                    (0..count).collect::<Vec<_>>(),
+                    "{version:?} row {row}"
+                );
+            }
+        }
     }
 
     #[test]
     fn decode_rejects_a_sheet_too_small_for_the_animations() {
-        let dir = std::env::temp_dir().join(format!("gentle-pets-small-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("sheet.png");
+        let dir = Scratch::new();
+        let path = dir.0.join("sheet.png");
         image::RgbaImage::new(192, 208).save(&path).unwrap();
-        assert!(decode(&path).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(decode(&path, SpriteVersion::V1).is_err());
     }
 }

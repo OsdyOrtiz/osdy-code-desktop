@@ -4,7 +4,7 @@
 //! A pet is a folder with a `pet.json` manifest and a spritesheet. Version 2
 //! sheets are 8 columns by 11 rows of 192x208 cells (1536x2288); version 1
 //! sheets have the first 9 rows only (1536x1872). Rows 0-8 are animation
-//! states; rows 9-10 hold 16 look directions, not used yet.
+//! states; rows 9-10 hold 16 look directions.
 
 use std::fs;
 use std::io;
@@ -321,6 +321,8 @@ pub fn import_package(source_dir: &Path, dest_root: &Path) -> Result<PetPackage,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PetState {
     Idle,
+    RunningRight,
+    RunningLeft,
     Running,
     Waiting,
     Failed,
@@ -332,6 +334,8 @@ impl PetState {
     pub fn row(self) -> u32 {
         match self {
             Self::Idle => 0,
+            Self::RunningRight => 1,
+            Self::RunningLeft => 2,
             Self::Failed => 5,
             Self::Waiting => 6,
             Self::Running => 7,
@@ -343,11 +347,24 @@ impl PetState {
     pub fn durations(self) -> &'static [u64] {
         match self {
             Self::Idle => &[280, 110, 110, 140, 140, 320],
+            Self::RunningRight | Self::RunningLeft => &[120, 120, 120, 120, 120, 120, 120, 220],
             Self::Running => &[120, 120, 120, 120, 120, 220],
             Self::Waiting => &[150, 150, 150, 150, 150, 260],
             Self::Failed => &[140, 140, 140, 140, 140, 140, 140, 240],
             Self::Review => &[150, 150, 150, 150, 150, 280],
         }
+    }
+}
+
+/// Select the drag animation by pointer direction, keeping the last pose on
+/// moves with no horizontal component.
+pub fn drag_state(dx: f32, previous: PetState) -> PetState {
+    if dx > 0. {
+        PetState::RunningRight
+    } else if dx < 0. {
+        PetState::RunningLeft
+    } else {
+        previous
     }
 }
 
@@ -443,13 +460,15 @@ impl PetSize {
 }
 
 /// The pet's settings, saved under `pets` in the app's `settings.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     /// Show a pet at all. Off until the person turns it on.
     pub enabled: bool,
     /// The chosen pet's id; none (or a missing one) shows the first pet.
     pub pet: Option<String>,
     pub size: PetSize,
+    /// Right and bottom offsets in logical pixels; none uses the default corner.
+    pub position: Option<(f32, f32)>,
 }
 
 impl Settings {
@@ -467,15 +486,24 @@ impl Settings {
                 .filter(|id| !id.is_empty())
                 .map(str::to_string),
             size,
+            position: (|| {
+                let right = value["position"]["right"].as_f64()? as f32;
+                let bottom = value["position"]["bottom"].as_f64()? as f32;
+                (right.is_finite() && bottom.is_finite()).then_some((right, bottom))
+            })(),
         }
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "enabled": self.enabled,
             "pet": self.pet,
             "size": self.size.key(),
-        })
+        });
+        if let Some((right, bottom)) = self.position {
+            value["position"] = serde_json::json!({"right": right, "bottom": bottom});
+        }
+        value
     }
 
     /// The pet to show among `pets`: the chosen one, else the first.
@@ -485,6 +513,18 @@ impl Settings {
             .and_then(|id| pets.iter().find(|p| p.manifest.id == id))
             .or_else(|| pets.first())
     }
+}
+
+/// Clamp a bottom-right offset to the space left by the pet on each axis.
+pub fn clamp_offset(
+    (right, bottom): (f32, f32),
+    (width, height): (f32, f32),
+    (window_width, window_height): (f32, f32),
+) -> (f32, f32) {
+    (
+        right.clamp(0., (window_width - width).max(0.)),
+        bottom.clamp(0., (window_height - height).max(0.)),
+    )
 }
 
 /// One atlas cell.
@@ -504,6 +544,22 @@ impl Cell {
             CELL_HEIGHT,
         )
     }
+}
+
+/// The nearest v2 look direction for a screen-space offset from the pet's
+/// center, clockwise from up. Inside the deadzone, use normal idle instead.
+pub fn look_cell(dx: f32, dy: f32, deadzone: f32) -> Option<Cell> {
+    if dx.hypot(dy) <= deadzone {
+        return None;
+    }
+    let steps = dx.atan2(-dy).to_degrees() / 22.5;
+    // Round exact half-steps toward up, including both edges of sector 000.
+    let nearest = (steps.abs() - 0.5).ceil().copysign(steps) as i32;
+    let sector = nearest.rem_euclid((2 * COLUMNS) as i32) as u32;
+    Some(Cell {
+        column: sector % COLUMNS,
+        row: SpriteVersion::V1.rows() + sector / COLUMNS,
+    })
 }
 
 /// The cell to show `elapsed_ms` into a looping animation, and how long until
@@ -844,6 +900,83 @@ mod tests {
     }
 
     #[test]
+    fn drag_animation_rows_follow_the_contract_timing_and_loop() {
+        for (state, row) in [(PetState::RunningRight, 1), (PetState::RunningLeft, 2)] {
+            for column in 0..8 {
+                let at = u64::from(column) * 120;
+                let duration = if column == 7 { 220 } else { 120 };
+                let cell = Cell { column, row };
+                assert_eq!(frame_at(state, at, false), (cell, Some(duration)));
+                assert_eq!(frame_at(state, at + duration - 1, false), (cell, Some(1)));
+            }
+            assert_eq!(frame_at(state, 1060, false), frame_at(state, 0, false));
+        }
+    }
+
+    #[test]
+    fn look_sectors_use_screen_coordinates_and_round_to_nearest() {
+        for (dx, dy, row, column) in [
+            (0., -30., 9, 0),
+            (30., 0., 9, 4),
+            (0., 30., 10, 0),
+            (-30., 0., 10, 4),
+            (30., -30., 9, 2),
+        ] {
+            assert_eq!(look_cell(dx, dy, 10.), Some(Cell { column, row }));
+        }
+        for (angle, row, column) in [
+            (11.24_f32, 9, 0),
+            (11.25, 9, 0),
+            (11.26, 9, 1),
+            (-11.26, 10, 7),
+            (-11.25, 9, 0),
+            (-11.24, 9, 0),
+        ] {
+            let radians = angle.to_radians();
+            assert_eq!(
+                look_cell(30. * radians.sin(), -30. * radians.cos(), 10.),
+                Some(Cell { column, row })
+            );
+        }
+        assert_eq!(look_cell(6., 7., 10.), None);
+        assert_eq!(look_cell(0., 0., 0.), None);
+        assert_eq!(look_cell(8., 8., 10.), Some(Cell { column: 6, row: 9 }));
+    }
+
+    #[test]
+    fn settings_position_round_trips_and_is_optional() {
+        let mut json = serde_json::json!({"enabled": true, "pet": "lisha", "size": "large"});
+        let legacy = Settings::from_json(&json);
+        assert_eq!(legacy.position, None);
+        assert_eq!(legacy.to_json(), json);
+        json["position"] = serde_json::json!({"right": 12.5, "bottom": 48.25});
+        let positioned = Settings::from_json(&json);
+        assert_eq!(positioned.position, Some((12.5, 48.25)));
+        assert_eq!(positioned.to_json(), json);
+    }
+
+    #[test]
+    fn pet_offset_is_clamped_to_available_window_space() {
+        let size = (100., 120.);
+        let window = (420., 300.);
+        assert_eq!(clamp_offset((18., 132.), size, window), (18., 132.));
+        assert_eq!(clamp_offset((-4., 201.), size, window), (0., 180.));
+        assert_eq!(clamp_offset((350., -5.), size, window), (320., 0.));
+        assert_eq!(clamp_offset((9., 5.), size, (80., 110.)), (0., 0.));
+    }
+
+    #[test]
+    fn drag_keeps_its_last_horizontal_direction_on_vertical_moves() {
+        let right = drag_state(2., PetState::Idle);
+        assert_eq!(right, PetState::RunningRight);
+        assert_eq!(drag_state(0., right), right);
+        let left = drag_state(-2., right);
+        assert_eq!(left, PetState::RunningLeft);
+        assert_eq!(drag_state(0., left), left);
+        assert_eq!(drag_state(0., PetState::Idle), PetState::Idle);
+    }
+
+    #[test]
     fn idle_frames_follow_the_contract_timing_and_loop() {
         let at = |ms| frame_at(PetState::Idle, ms, false);
         assert_eq!(at(0), (Cell { column: 0, row: 0 }, Some(280)));
@@ -856,7 +989,13 @@ mod tests {
 
     #[test]
     fn reduced_motion_holds_the_first_idle_frame() {
-        for state in [PetState::Running, PetState::Failed, PetState::Idle] {
+        for state in [
+            PetState::Running,
+            PetState::RunningRight,
+            PetState::RunningLeft,
+            PetState::Failed,
+            PetState::Idle,
+        ] {
             assert_eq!(
                 frame_at(state, 12_345, true),
                 (Cell { column: 0, row: 0 }, None)
@@ -943,6 +1082,7 @@ mod tests {
             enabled: true,
             pet: Some("lisha".into()),
             size: PetSize::Large,
+            position: None,
         };
         assert_eq!(Settings::from_json(&on.to_json()), on);
         let blank = serde_json::json!({"enabled": true, "pet": " ", "size": "huge"});
