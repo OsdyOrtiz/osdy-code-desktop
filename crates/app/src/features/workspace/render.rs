@@ -351,6 +351,9 @@ impl Render for Workspace {
             }
             None => (0., 0.),
         };
+        // The corner pet follows the visible tab's agent.
+        let visible = self.visible_session();
+        self.pet.update(cx, |pet, cx| pet.follow(visible, cx));
         v_flex()
             .size_full()
             .text_color(ui::fg())
@@ -740,6 +743,7 @@ impl Render for Workspace {
                         .child(crate::features::active_break::overlay(run, cx)),
                 )
             })
+            .child(self.pet.clone())
     }
 }
 

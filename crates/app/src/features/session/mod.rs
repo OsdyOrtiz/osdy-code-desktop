@@ -626,6 +626,19 @@ impl SessionView {
         !self.extension.dialogs.is_empty()
     }
 
+    /// What the corner pet shows for this agent.
+    pub fn pet_turn(&self) -> crate::features::pets::Turn {
+        let items = &self.transcript.items;
+        let running = self.is_running();
+        crate::features::pets::Turn {
+            running,
+            awaiting_user: self.needs_you() || self.desktop.sections().question_pending(),
+            // Review tools only run during a turn; skip the scan otherwise.
+            reviewing: running && gentle_core::pets::reviewing(items),
+            failed: !running && gentle_core::pets::last_turn_failed(items),
+        }
+    }
+
     /// Whether this conversation is on screen with nothing over the window;
     /// an expanded HTML surface's web view hides otherwise.
     pub fn set_web_shown(&mut self, shown: bool, cx: &mut Context<Self>) {

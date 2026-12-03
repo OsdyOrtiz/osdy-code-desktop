@@ -518,6 +518,8 @@ pub struct Workspace {
     surge: Option<(u64, std::time::Instant, crate::shared::surge::Level)>,
     surge_runs: u64,
     _surge_end: Option<Task<()>>,
+    /// The animated pet in the window's corner (`features::pets`).
+    pet: Entity<crate::features::pets::PetOverlay>,
     /// Web and device stages, in creation order: shown ones float and tile,
     /// the rest wait in the title bar's instance tray.
     stages: Vec<Stage>,
@@ -679,6 +681,7 @@ impl Workspace {
             renaming: None,
             surge: None,
             surge_runs: 0,
+            pet: cx.new(crate::features::pets::PetOverlay::new),
             stages: Vec::new(),
             next_stage: 1,
             opened_outside: Default::default(),

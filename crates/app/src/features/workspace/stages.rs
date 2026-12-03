@@ -1684,6 +1684,7 @@ pub(super) mod tests {
                     renaming: None,
                     surge: None,
                     surge_runs: 0,
+                    pet: cx.new(crate::features::pets::PetOverlay::new),
                     _surge_end: None,
                     stages: Vec::new(),
                     next_stage: 1,

@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::transcript::{Item, ToolStatus};
+
 /// The manifest file inside every pet folder.
 pub const MANIFEST_FILE: &str = "pet.json";
 /// Width of one atlas cell, in pixels.
@@ -229,6 +231,15 @@ pub fn load_package(dir: &Path, source: PetSource) -> Result<PetPackage, PetErro
     if !meta.is_file() {
         return Err(PetError::Spritesheet("not a regular file".into()));
     }
+    // Nor a symlinked folder on the way.
+    let inside = fs::canonicalize(&sheet)
+        .and_then(|sheet| Ok(sheet.starts_with(fs::canonicalize(dir)?)))
+        .map_err(|e| PetError::Spritesheet(e.to_string()))?;
+    if !inside {
+        return Err(PetError::UnsafePath(
+            package.manifest.spritesheet_path.display().to_string(),
+        ));
+    }
     let (width, height) = image::ImageReader::open(&sheet)
         .and_then(|reader| reader.with_guessed_format())
         .map_err(|e| PetError::Spritesheet(e.to_string()))?
@@ -373,8 +384,111 @@ pub fn state_for(signals: AgentSignals) -> PetState {
     }
 }
 
+/// Whether a review is going on in the conversation: a `gentle_review` call or
+/// a `gentle_ui` review surface still running.
+pub fn reviewing(items: &[Item]) -> bool {
+    items.iter().rev().any(|item| match item {
+        Item::Tool {
+            name,
+            args,
+            status: ToolStatus::Running,
+            ..
+        } => name == "gentle_review" || (name == crate::genui::TOOL && args["kind"] == "review"),
+        _ => false,
+    })
+}
+
+/// Whether the last turn ended in a provider or agent error. A stop the person
+/// asked for is not a failure, nor a tool that failed along the way.
+pub fn last_turn_failed(items: &[Item]) -> bool {
+    for item in items.iter().rev() {
+        match item {
+            Item::Assistant { error, .. } => {
+                return error.as_deref().is_some_and(|e| e != "Aborted");
+            }
+            Item::User { .. } => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// How big the pet shows, as a share of its 192x208 cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PetSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl PetSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.4,
+            Self::Medium => 0.55,
+            Self::Large => 0.75,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
+/// The pet's settings, saved under `pets` in the app's `settings.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// Show a pet at all. Off until the person turns it on.
+    pub enabled: bool,
+    /// The chosen pet's id; none (or a missing one) shows the first pet.
+    pub pet: Option<String>,
+    pub size: PetSize,
+}
+
+impl Settings {
+    pub fn from_json(value: &serde_json::Value) -> Self {
+        let size = match value["size"].as_str() {
+            Some("small") => PetSize::Small,
+            Some("large") => PetSize::Large,
+            _ => PetSize::Medium,
+        };
+        Self {
+            enabled: value["enabled"].as_bool().unwrap_or(false),
+            pet: value["pet"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            size,
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.enabled,
+            "pet": self.pet,
+            "size": self.size.key(),
+        })
+    }
+
+    /// The pet to show among `pets`: the chosen one, else the first.
+    pub fn pick<'a>(&self, pets: &'a [PetPackage]) -> Option<&'a PetPackage> {
+        self.pet
+            .as_deref()
+            .and_then(|id| pets.iter().find(|p| p.manifest.id == id))
+            .or_else(|| pets.first())
+    }
+}
+
 /// One atlas cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Cell {
     pub column: u32,
     pub row: u32,
@@ -620,6 +734,39 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_cannot_take_the_spritesheet_out_of_the_folder() {
+        let root = scratch("symlink");
+        write_pet(
+            &root.join("outside"),
+            &manifest("x", 2),
+            "sheet.png",
+            (1536, 2288),
+        );
+        let pet = root.join("pet");
+        fs::create_dir_all(&pet).unwrap();
+        fs::write(
+            pet.join(MANIFEST_FILE),
+            r#"{"id":"bee","spriteVersionNumber":2,"spritesheetPath":"art/sheet.png"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), pet.join("art")).unwrap();
+        assert!(matches!(
+            load_package(&pet, PetSource::Codex),
+            Err(PetError::UnsafePath(_))
+        ));
+        fs::remove_file(pet.join("art")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside/sheet.png"), pet.join("art")).unwrap();
+        let direct = r#"{"id":"bee","spriteVersionNumber":2,"spritesheetPath":"art"}"#;
+        fs::write(pet.join(MANIFEST_FILE), direct).unwrap();
+        assert!(matches!(
+            load_package(&pet, PetSource::Codex),
+            Err(PetError::Spritesheet(_))
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn codex_pets_dir_prefers_codex_home() {
         let home = Path::new("/home/u");
@@ -715,6 +862,109 @@ mod tests {
                 (Cell { column: 0, row: 0 }, None)
             );
         }
+    }
+
+    fn assistant(error: Option<&str>) -> Item {
+        Item::Assistant {
+            blocks: Vec::new(),
+            streaming: false,
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn tool(name: &str, args: serde_json::Value, status: ToolStatus) -> Item {
+        Item::Tool {
+            call_id: "c".into(),
+            name: name.into(),
+            args,
+            status,
+            output: String::new(),
+            images: Vec::new(),
+            details: serde_json::Value::Null,
+            duration_ms: None,
+        }
+    }
+
+    fn user() -> Item {
+        Item::User {
+            text: "hi".into(),
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_turn_fails_only_when_its_last_answer_errored() {
+        assert!(!last_turn_failed(&[]));
+        assert!(last_turn_failed(&[user(), assistant(Some("rate limited"))]));
+        assert!(!last_turn_failed(&[user(), assistant(Some("Aborted"))]));
+        assert!(!last_turn_failed(&[user(), assistant(None)]));
+        // A tool failing along the way, then a good answer: no failure.
+        let failed_tool = tool("bash", serde_json::Value::Null, ToolStatus::Failed);
+        assert!(!last_turn_failed(&[user(), failed_tool, assistant(None)]));
+        // A new message starts a new turn.
+        assert!(!last_turn_failed(&[assistant(Some("boom")), user()]));
+    }
+
+    #[test]
+    fn reviewing_follows_running_review_tools() {
+        let review_ui = serde_json::json!({"kind": "review"});
+        let table_ui = serde_json::json!({"kind": "table"});
+        let null = serde_json::Value::Null;
+        assert!(reviewing(&[tool(
+            "gentle_review",
+            null.clone(),
+            ToolStatus::Running
+        )]));
+        assert!(reviewing(&[tool(
+            "gentle_ui",
+            review_ui.clone(),
+            ToolStatus::Running
+        )]));
+        assert!(!reviewing(&[tool(
+            "gentle_ui",
+            review_ui,
+            ToolStatus::Done
+        )]));
+        assert!(!reviewing(&[tool(
+            "gentle_ui",
+            table_ui,
+            ToolStatus::Running
+        )]));
+        assert!(!reviewing(&[tool("bash", null, ToolStatus::Running)]));
+    }
+
+    #[test]
+    fn settings_round_trip_and_default_off() {
+        let off = Settings::from_json(&serde_json::Value::Null);
+        assert_eq!(off, Settings::default());
+        assert!(!off.enabled);
+        assert_eq!(off.size, PetSize::Medium);
+        let on = Settings {
+            enabled: true,
+            pet: Some("lisha".into()),
+            size: PetSize::Large,
+        };
+        assert_eq!(Settings::from_json(&on.to_json()), on);
+        let blank = serde_json::json!({"enabled": true, "pet": " ", "size": "huge"});
+        let parsed = Settings::from_json(&blank);
+        assert_eq!((parsed.pet, parsed.size), (None, PetSize::Medium));
+    }
+
+    #[test]
+    fn pick_prefers_the_chosen_pet_and_falls_back_to_the_first() {
+        let pet = |id: &str| PetPackage {
+            manifest: parse_manifest(&manifest(id, 2)).unwrap(),
+            dir: PathBuf::from(id),
+            source: PetSource::Codex,
+        };
+        let pets = [pet("ant"), pet("bee")];
+        let mut settings = Settings::default();
+        assert_eq!(settings.pick(&pets).unwrap().manifest.id, "ant");
+        settings.pet = Some("bee".into());
+        assert_eq!(settings.pick(&pets).unwrap().manifest.id, "bee");
+        settings.pet = Some("gone".into());
+        assert_eq!(settings.pick(&pets).unwrap().manifest.id, "ant");
+        assert!(settings.pick(&[]).is_none());
     }
 
     #[test]

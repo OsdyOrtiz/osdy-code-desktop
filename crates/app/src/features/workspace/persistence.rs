@@ -28,6 +28,16 @@ impl Workspace {
             })
     }
 
+    /// The visible tab's agent: the focused pane's, else the tab's first.
+    /// Unlike [`Self::active_session`], never an agent in a hidden tab.
+    pub(super) fn visible_session(&self) -> Option<Entity<SessionView>> {
+        let session = |id: &PaneId| self.panes.get(id).and_then(|p| p.session.clone());
+        let tab = self.tab()?;
+        tab.focused()
+            .and_then(|id| session(&id))
+            .or_else(|| tab.leaves().iter().find_map(session))
+    }
+
     /// Build the current workspace's first unbuilt tab holding an agent when
     /// no built tab has one, so [`Self::active_session`] finds it.
     pub(super) fn ensure_agent_built(&mut self, window: &mut Window, cx: &mut Context<Self>) {

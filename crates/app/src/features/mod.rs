@@ -22,6 +22,7 @@ pub mod notices;
 pub mod onboarding;
 pub mod osdy_gentle;
 pub mod palette;
+pub mod pets;
 pub mod profiles;
 pub mod providers;
 pub mod review;
