@@ -105,6 +105,26 @@ pub fn toplevel(cwd: &Path) -> Option<PathBuf> {
     (!top.is_empty()).then(|| crate::features::backend::host_path(cwd, top))
 }
 
+/// The checkout folder name, only when `cwd` is inside a linked worktree.
+pub fn linked_worktree(cwd: &Path) -> Option<String> {
+    let paths = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
+    )?;
+    let mut paths = paths.lines();
+    let (git_dir, common_dir, toplevel) = (paths.next()?, paths.next()?, paths.next()?);
+    if paths.next().is_some() {
+        return None;
+    }
+    gentle_core::git::repo::linked_worktree_name(git_dir, common_dir, toplevel)
+}
+
 /// The last year's commit times (Unix seconds) on every ref, merges aside,
 /// for the Git pane's activity strip.
 pub fn activity(toplevel: &Path, stop: Option<&async_channel::Receiver<()>>) -> Vec<i64> {
@@ -208,6 +228,9 @@ pub(super) mod tests {
     }
 
     pub(crate) fn with_linked_repo(test: impl FnOnce(&Path, &Path)) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         struct Scratch(PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
@@ -215,12 +238,13 @@ pub(super) mod tests {
             }
         }
         let scratch = Scratch(std::env::temp_dir().join(format!(
-            "gentle-worktree-{}-{}",
+            "gentle-worktree-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         )));
         let main = scratch.0.join("main");
         let linked = scratch.0.join("linked");
@@ -233,6 +257,15 @@ pub(super) mod tests {
         sh(&["commit", "-qm", "base", "--allow-empty"]);
         sh(&["worktree", "add", "-qb", "topic", "../linked"]);
         test(&main, &linked);
+    }
+
+    #[test]
+    fn linked_worktree_returns_only_the_linked_checkout_folder_name() {
+        with_linked_repo(|main, linked| {
+            assert_eq!(linked_worktree(linked).as_deref(), Some("linked"));
+            assert_eq!(linked_worktree(main), None);
+            assert_eq!(linked_worktree(main.parent().unwrap()), None);
+        });
     }
 
     #[test]

@@ -2431,6 +2431,28 @@ thread_local! {
 
 const BRANCH_LABEL_HEIGHT: f32 = 24.;
 
+fn chat_git_pill(id: &'static str, icon: IconName, name: &str, tone: Hsla) -> Stateful<Div> {
+    let name = SharedString::from(name.to_owned());
+    // `ui::chip`'s pill, with an icon before the name.
+    h_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .min_w_0()
+        .flex_shrink(1.)
+        .gap_1()
+        .px_1p5()
+        .py(px(1.))
+        .rounded_md()
+        .text_xs()
+        .text_color(tone)
+        .bg(tone.opacity(0.12))
+        .border_1()
+        .border_color(tone.opacity(0.22))
+        .child(Icon::new(icon).xsmall().flex_shrink_0())
+        .child(div().min_w_0().truncate().child(name.clone()))
+        .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+}
+
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("SessionView");
@@ -2489,13 +2511,19 @@ impl Render for SessionView {
         if !veil {
             self.drop_over = false;
         }
-        let branch = self
-            .git
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.branch.as_deref())
-            .filter(|_| agent_chat::get(Preference::ShowGitBranch, cx));
-        let branch_height = if branch.is_some() {
+        let (branch, worktree) = if agent_chat::get(Preference::ShowGitBranch, cx) {
+            (
+                self.git
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.branch.as_deref()),
+                self.git.worktree.as_deref(),
+            )
+        } else {
+            (None, None)
+        };
+        let show_git_labels = branch.is_some() || worktree.is_some();
+        let branch_height = if show_git_labels {
             BRANCH_LABEL_HEIGHT
         } else {
             0.
@@ -2542,33 +2570,27 @@ impl Render for SessionView {
                 .absolute()
                 .size_full(),
             )
-            .children(branch.map(|name| {
-                let name = SharedString::from(name.to_owned());
+            .children(show_git_labels.then(|| {
                 h_flex()
-                    .id("agent-chat-branch")
-                    .debug_selector(|| "agent-chat-branch".into())
+                    .debug_selector(|| "agent-chat-git-labels".into())
                     .h(rems(BRANCH_LABEL_HEIGHT / 16.))
                     .flex_shrink_0()
                     .min_w_0()
                     .w_full()
+                    .gap_1p5()
                     .px_3()
-                    .child(
-                        // `ui::chip`'s pill, with the branch icon before the name.
-                        h_flex()
-                            .min_w_0()
-                            .gap_1()
-                            .px_1p5()
-                            .py(px(1.))
-                            .rounded_md()
-                            .text_xs()
-                            .text_color(ui::teal())
-                            .bg(ui::teal().opacity(0.12))
-                            .border_1()
-                            .border_color(ui::teal().opacity(0.22))
-                            .child(Icon::new(IconName::GitBranch).xsmall().flex_shrink_0())
-                            .child(div().min_w_0().truncate().child(name.clone())),
-                    )
-                    .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                    .overflow_hidden()
+                    .children(branch.map(|name| {
+                        chat_git_pill("agent-chat-branch", IconName::GitBranch, name, ui::teal())
+                    }))
+                    .children(worktree.map(|name| {
+                        chat_git_pill(
+                            "agent-chat-worktree",
+                            IconName::FolderGit,
+                            name,
+                            ui::purple(),
+                        )
+                    }))
             }))
             .map(|main| match expanded {
                 Some(surface) => main.child(

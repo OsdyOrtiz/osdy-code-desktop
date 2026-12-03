@@ -419,7 +419,7 @@ Inside the composer's box, right after the effort picker (`📎 · model · effo
 
 The composer's bottom bar inside the box reads `📎 · model · effort · NN% · … · send` (`NN%` is the plan-limits chip, when it has data): the model and effort pickers sit first, right after the attach button, because they are per-message decisions made just before sending; their menus open upward from the bar (`Anchor::BottomLeft`). Below the box, a quiet row carries the folder path, the branch ±n and the session's cost on the left; the group shrinks and truncates before anything else — the folder's path truncates from the start (`text_ellipsis_start()`, so the leaf name stays readable) and the branch keeps its ellipsis.
 
-With **Show the Git branch in the agent chat** on, the conversation's top-left corner carries the branch in a `teal` pill with the `ui::chip` recipe (tone at 0.12 behind, a 0.22 hairline, `rounded_md`), the `GitBranch` icon before the name; the name truncates and its tooltip shows it whole.
+With **Show the Git branch and worktree in the agent chat** on, the conversation's top-left corner carries the branch in a `teal` pill with a `GitBranch` icon and, only in a linked worktree, its folder name in a `purple` pill with a `FolderGit` icon. Both use the `ui::chip` recipe (tone at 0.12 behind, a 0.22 hairline, `rounded_md`). The names truncate and each tooltip shows the full name. On a detached HEAD, the worktree pill can appear on its own.
 
 ### Terminal pane chips
 

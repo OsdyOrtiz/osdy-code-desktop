@@ -46,6 +46,21 @@ pub fn nested_repository(
     Some(if root_only { format!("{top}/") } else { top })
 }
 
+/// The worktree's folder name when the folder is a linked worktree (its own
+/// git dir differs from the repository's common one); `None` in the main
+/// checkout. Takes `git rev-parse --path-format=absolute --git-dir
+/// --git-common-dir --show-toplevel`; Windows paths compare without case.
+pub fn linked_worktree_name(git_dir: &str, common_dir: &str, toplevel: &str) -> Option<String> {
+    let (git_dir, common_dir) = (normalize(git_dir), normalize(common_dir));
+    let windows = git_dir.as_bytes().get(1) == Some(&b':') || git_dir.starts_with("//");
+    if same(&git_dir, &common_dir, windows) {
+        return None;
+    }
+    let top = normalize(toplevel);
+    let name = top.rsplit('/').next().filter(|n| !n.is_empty())?;
+    Some(name.to_string())
+}
+
 /// Forward slashes, no `\\?\` prefix, no trailing slash (`/` becomes empty).
 fn normalize(path: &str) -> String {
     // A backslash separates folders only in a Windows path (a drive letter or
@@ -81,7 +96,40 @@ fn strip_dir<'a>(path: &'a str, dir: &str, ignore_case: bool) -> Option<&'a str>
 
 #[cfg(test)]
 mod tests {
-    use super::{Path, nested_repository, sidebar_worktree_cwd};
+    use super::{Path, linked_worktree_name, nested_repository, sidebar_worktree_cwd};
+
+    #[test]
+    fn a_linked_worktree_is_named_after_its_folder() {
+        assert_eq!(
+            linked_worktree_name(
+                "/src/shop/.git/worktrees/fix-cart",
+                "/src/shop/.git",
+                "/src/shop.worktrees/fix-cart",
+            ),
+            Some("fix-cart".to_string())
+        );
+        // Windows paths, mixed slashes and a trailing separator.
+        assert_eq!(
+            linked_worktree_name(
+                "C:/src/shop/.git/worktrees/fix",
+                "C:\\src\\shop\\.git\\",
+                "C:/src/fix",
+            ),
+            Some("fix".to_string())
+        );
+    }
+
+    #[test]
+    fn the_main_checkout_is_not_a_linked_worktree() {
+        assert_eq!(
+            linked_worktree_name("/src/shop/.git", "/src/shop/.git/", "/src/shop"),
+            None
+        );
+        assert_eq!(
+            linked_worktree_name("C:/Src/Shop/.git", "c:\\src\\shop\\.git", "C:/Src/Shop"),
+            None
+        );
+    }
 
     #[test]
     fn sidebar_only_resolves_worktrees_for_agents_away_from_the_workspace_folder() {

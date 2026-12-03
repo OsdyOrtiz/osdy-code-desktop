@@ -82,6 +82,41 @@ fn branch_chat_label_follows_the_cached_snapshot(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "agent-chat-branch"));
 }
 
+#[gpui::test]
+fn worktree_chat_label_is_drawn_with_or_without_a_branch(cx: &mut TestAppContext) {
+    use gentle_core::git::status::GitSnapshot;
+
+    let (view, cx) = tab(cx);
+    for (branch, worktree) in [
+        (Some("topic"), Some("linked")),
+        (None, Some("linked")),
+        (None, None),
+    ] {
+        view.update(cx, |view, cx| {
+            view.git.snapshot = Some(GitSnapshot {
+                branch: branch.map(|name| name.repeat(120)),
+                ..Default::default()
+            });
+            view.git.worktree = worktree.map(|name| name.repeat(120));
+            cx.notify();
+        });
+        assert_eq!(drawn(cx, "agent-chat-worktree"), worktree.is_some());
+        assert_eq!(drawn(cx, "agent-chat-branch"), branch.is_some());
+        assert_eq!(
+            drawn(cx, "agent-chat-git-labels"),
+            branch.is_some() || worktree.is_some()
+        );
+        if branch.is_some() && worktree.is_some() {
+            let row = bounds(cx, "agent-chat-git-labels");
+            let branch = bounds(cx, "agent-chat-branch");
+            let worktree = bounds(cx, "agent-chat-worktree");
+            assert!(row.left() < branch.left());
+            assert!(branch.right() < worktree.left());
+            assert!(worktree.right() < row.right());
+        }
+    }
+}
+
 /// The same tab in a window with the app's root, so a warning it raises is
 /// shown (and can be counted): [`warnings`].
 fn rooted_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {

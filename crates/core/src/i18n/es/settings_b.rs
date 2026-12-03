@@ -108,9 +108,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Prevents idle sleep and locking while an agent, subagent, or background job is running, where supported." => {
             "Evita que la pantalla se apague o se bloquee por inactividad mientras esté activo un agente, un subagente o una tarea en segundo plano, si el sistema lo permite."
         }
-        "Show the Git branch in the agent chat" => "Mostrar la rama de Git en el chat del agente",
-        "Shows the current branch in the top-left corner of the chat when the agent is in a Git repository on a branch." => {
-            "Muestra la rama actual en la esquina superior izquierda del chat cuando el agente está en una rama de un repositorio Git."
+        "Show the Git branch and worktree in the agent chat" => {
+            "Mostrar la rama y el worktree de Git en el chat del agente"
+        }
+        "Shows the current branch, and the worktree when the chat runs in a linked one, in the top-left corner of the chat." => {
+            "Muestra la rama actual, y el worktree cuando el chat corre en uno vinculado, en la esquina superior izquierda del chat."
         }
         "Open simulators and emulators in the device panel. {package}" => {
             "Abre simuladores y emuladores en el panel de dispositivos. {package}"

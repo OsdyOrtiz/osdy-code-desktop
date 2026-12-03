@@ -640,7 +640,7 @@ impl SessionView {
         let seq = self.git.seq;
         let cwd = self.cwd.clone();
         cx.spawn(async move |this, cx| {
-            let (snapshot, repository) = cx
+            let (snapshot, repository, worktree) = cx
                 .background_executor()
                 .spawn(async move {
                     let snapshot = git::snapshot(&cwd);
@@ -648,7 +648,8 @@ impl SessionView {
                         .as_ref()
                         .and_then(|_| git::toplevel(&cwd))
                         .and_then(|top| git::repository_path(&cwd, &top));
-                    (snapshot, repository)
+                    let worktree = snapshot.as_ref().and_then(|_| git::linked_worktree(&cwd));
+                    (snapshot, repository, worktree)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -657,6 +658,7 @@ impl SessionView {
                 }
                 this.git.snapshot = snapshot;
                 this.git.repository = repository;
+                this.git.worktree = worktree;
                 cx.notify();
             });
         })

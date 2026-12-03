@@ -29,8 +29,8 @@ pub(super) fn render(
                 .child(chat_switch(
                     Preference::ShowGitBranch,
                     "show-chat-git-branch",
-                    t("Show the Git branch in the agent chat"),
-                    t("Shows the current branch in the top-left corner of the chat when the agent is in a Git repository on a branch."),
+                    t("Show the Git branch and worktree in the agent chat"),
+                    t("Shows the current branch, and the worktree when the chat runs in a linked one, in the top-left corner of the chat."),
                     cx,
                 )),
         )
