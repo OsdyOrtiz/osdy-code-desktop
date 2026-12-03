@@ -429,6 +429,8 @@ The same hint (`ui::close_hint`) shows in an agent pane after a first Ctrl+C on 
 
 A canvas tab's style panel (`features/canvas/chrome.rs`, top-right over the page, `popover_bg` with 14 px corners) offers only what changes the shapes it would touch: the current tool's and the selection's (`gentle_core::canvas::Kind::controls`). The Stroke / Fill tabs and the Fill row appear for rectangles, ellipses and the pen (closed ink loops fill); the Pen row for pen ink, never the highlighter; the 16 swatches and Size for everything but images (a note's color is its paper, a text's size its font); Opacity always. Restyling a mixed selection gives each shape only what shows on it, so a line never keeps a hidden fill.
 
+The panel floats: a slim handle row on top drags it anywhere over the page (the drag follows the pointer across the window and never starts a canvas gesture), and its minimize button collapses it to a small chip in the current stroke color that restores it on click and drags like the panel (a press that moves under 4 px is a click). Until moved it sits top-right, beside the agent card when that shows; once moved it keeps its place for that canvas view, in memory only, and is clamped back inside the page when the page shrinks (`gentle_core::canvas::panel`).
+
 ### Conversation cards
 
 Tool cards (`render_card` in `features/session/view.rs`) and extension message cards (`features/session/view/cards.rs`) share a shape:

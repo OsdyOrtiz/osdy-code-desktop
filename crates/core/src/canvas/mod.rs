@@ -9,6 +9,7 @@ pub mod agent;
 pub mod export;
 pub mod freehand;
 pub mod geom;
+pub mod panel;
 #[cfg(test)]
 mod tests;
 

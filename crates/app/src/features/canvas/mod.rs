@@ -89,6 +89,7 @@ pub struct CanvasView {
     style: Style,
     /// The style panel edits the fill color.
     fill_tab: bool,
+    style_panel: chrome::StylePanel,
     selected: Vec<u64>,
     gesture: Option<Gesture>,
     /// Laser trail points (page) and when each was drawn.
@@ -218,6 +219,7 @@ impl CanvasView {
             tool_lock: false,
             style: Style::default(),
             fill_tab: false,
+            style_panel: chrome::StylePanel::default(),
             selected: Vec::new(),
             gesture: None,
             laser: Vec::new(),
@@ -613,10 +615,12 @@ impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("CanvasView");
         // The agent floats beside the page, outside its keys and pointer.
+        // The movable style card can cross the agent without getting buried.
         div()
             .relative()
             .size_full()
             .child(self.render_page(window, cx))
             .children(self.agent_panel(cx))
+            .children(self.style_panel_overlay(cx))
     }
 }

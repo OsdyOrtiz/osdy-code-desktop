@@ -1,10 +1,11 @@
 //! The page element and what floats over it, in Tern's layout: the tool
 //! bar at the bottom, the zoom pill bottom-left (undo, redo, zoom, fit,
-//! minimap, export, more), the style panel top-right (stroke and fill colors, fill
-//! style, opacity, pen type, size) and the minimap.
+//! minimap, export, more), the movable, minimizable style panel (stroke and
+//! fill colors, fill style, opacity, pen type, size) and the minimap.
 
 use std::path::PathBuf;
 
+use gentle_core::canvas::panel::{clamp_origin, crossed_drag_threshold};
 use gentle_core::canvas::{Color, Controls, Fill, Kind, OPACITIES, Pen, Rect, SIZES, Shape};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -16,7 +17,45 @@ use gpui_kit::prelude::FluentBuilder as _;
 use super::paint::{self, Affine, Chrome, Item};
 use super::pointer::{ERASER, Gesture};
 use super::*;
-use crate::shared::ui;
+use crate::shared::{i18n::t, ui};
+
+const STYLE_PANEL_W: f32 = 232.;
+const STYLE_CHIP_SIZE: f32 = 32.;
+/// The grip and its padding start at the top-left of the card.
+const STYLE_HANDLE: P = [40., 36.];
+
+#[derive(Default)]
+pub(super) struct StylePanel {
+    /// Canvas-local screen pixels, independent of the drawing's camera.
+    origin: Option<P>,
+    minimized: bool,
+    drag: Option<StylePanelDrag>,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl StylePanel {
+    fn handle_size(&self) -> P {
+        if self.minimized {
+            [STYLE_CHIP_SIZE; 2]
+        } else {
+            STYLE_HANDLE
+        }
+    }
+}
+
+struct StylePanelDrag {
+    pointer: Point<Pixels>,
+    grab_offset: Point<Pixels>,
+    moved: bool,
+}
+
+fn pixels_point(p: Point<Pixels>) -> P {
+    [f32::from(p.x), f32::from(p.y)]
+}
+
+fn pixels_size(s: Size<Pixels>) -> P {
+    [f32::from(s.width), f32::from(s.height)]
+}
 
 const MINIMAP_W: f32 = 180.;
 const MINIMAP_H: f32 = 120.;
@@ -189,12 +228,32 @@ impl CanvasView {
         let entity = cx.entity();
         let cell = self.bounds.clone();
         let gesturing = self.gesture.is_some();
+        let dragging_style_panel = self.style_panel.drag.is_some();
         layers.push(
             canvas(
                 move |bounds, _, _| cell.set(bounds),
                 move |bounds, _, window, _| {
                     chrome.paint(bounds, window);
-                    if gesturing {
+                    if dragging_style_panel {
+                        let e = entity.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                e.update(cx, |this, cx| {
+                                    if this.style_panel.drag.is_some() {
+                                        this.move_style_panel(ev.position, cx);
+                                        cx.stop_propagation();
+                                    }
+                                });
+                            }
+                        });
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                                entity.update(cx, |this, cx| {
+                                    this.release_style_panel(ev.position, cx);
+                                });
+                            }
+                        });
+                    } else if gesturing {
                         // While a gesture lasts, follow the pointer anywhere
                         // in the window, and end it wherever it's released.
                         let e = entity.clone();
@@ -276,7 +335,6 @@ impl CanvasView {
             .children(self.editor(cam, cx))
             .child(self.toolbar(cx))
             .child(self.zoom_pill(cx))
-            .when(self.shows_style_panel(), |d| d.child(self.style_panel(cx)))
             .when(self.minimap, |d| d.child(self.minimap_card(cam, cx)))
             .when_some(self.broken.clone(), |d, msg| {
                 d.child(
@@ -833,7 +891,116 @@ impl CanvasView {
         self.fill_tab && self.style_controls().fill
     }
 
-    fn style_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn style_panel_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.shows_style_panel() {
+            return None;
+        }
+        let mut card = if self.style_panel.minimized {
+            self.style_panel_chip(cx).into_any_element()
+        } else {
+            self.style_panel_card(cx).into_any_element()
+        };
+        let saved_origin = self.style_panel.origin;
+        let handle = self.style_panel.handle_size();
+        let card_bounds = self.style_panel.bounds.clone();
+        let right_inset = if self.agent_shown() {
+            super::agent::AGENT_W + 24.
+        } else {
+            12.
+        };
+        Some(
+            div().absolute().inset_0().overflow_hidden().child(
+                canvas(
+                    move |page, window, cx| {
+                        // Measure against the current layout so a resize or a change
+                        // in controls takes effect before anything is drawn.
+                        let size = card.layout_as_root(page.size.into(), window, cx);
+                        let page_size = pixels_size(page.size);
+                        // The chip defaults to the same top-left corner as the card.
+                        let top_inset = f32::from(window.rem_size()) * 0.75;
+                        let desired = saved_origin
+                            .unwrap_or([page_size[0] - STYLE_PANEL_W - right_inset, top_inset]);
+                        let [x, y] = clamp_origin(desired, pixels_size(size), handle, page_size);
+                        let origin = page.origin + point(px(x), px(y));
+                        card_bounds.set(Bounds { origin, size });
+                        card.prepaint_at(origin, window, cx);
+                        card
+                    },
+                    |_, mut card, window, cx| card.paint(window, cx),
+                )
+                .size_full(),
+            ),
+        )
+    }
+
+    fn press_style_panel(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if self.gesture.is_none() {
+            self.style_panel.drag = Some(StylePanelDrag {
+                pointer: ev.position,
+                grab_offset: ev.position - self.style_panel.bounds.get().origin,
+                moved: false,
+            });
+            cx.notify();
+        }
+    }
+
+    fn move_style_panel(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let (w, h) = self.size();
+        let Some(drag) = &mut self.style_panel.drag else {
+            return;
+        };
+        if !drag.moved && !crossed_drag_threshold(pixels_point(pointer - drag.pointer)) {
+            return;
+        }
+        drag.moved = true;
+        let desired = pixels_point(pointer - drag.grab_offset - self.bounds.get().origin);
+        self.style_panel.origin = Some(clamp_origin(
+            desired,
+            pixels_size(self.style_panel.bounds.get().size),
+            self.style_panel.handle_size(),
+            [w, h],
+        ));
+        cx.notify();
+    }
+
+    fn release_style_panel(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        self.move_style_panel(pointer, cx);
+        let Some(drag) = self.style_panel.drag.take() else {
+            return;
+        };
+        if !drag.moved
+            && self.style_panel.minimized
+            && self.style_panel.bounds.get().contains(&pointer)
+        {
+            self.style_panel.minimized = false;
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn style_panel_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::island(cx)
+            .id("canvas-style-chip")
+            .occlude()
+            .size(px(STYLE_CHIP_SIZE))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::surface_hover()))
+            .tooltip(|window, cx| ui::tooltip(t("Restore style panel")).build(window, cx))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::press_style_panel))
+            .child(
+                div()
+                    .size(px(16.))
+                    .rounded_full()
+                    .bg(paint::color(self.style.color)),
+            )
+    }
+
+    fn style_panel_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let style = self.style;
         let controls = self.style_controls();
         let fill_tab = self.picks_fill_color();
@@ -969,17 +1136,38 @@ impl CanvasView {
                 cx.listener(move |this, _, _, cx| this.restyle(move |s| s.size = i as u8, cx)),
             )
         });
+        let grip = tool_button(
+            "canvas-style-grip",
+            IconName::GripHorizontal,
+            false,
+            t("Move style panel"),
+        )
+        .flex_1()
+        .h(px(24.))
+        .pl_1()
+        .justify_start()
+        .cursor_grab()
+        .on_mouse_down(MouseButton::Left, cx.listener(Self::press_style_panel));
+        let minimize = tool_button(
+            "canvas-style-minimize",
+            IconName::Minus,
+            false,
+            t("Minimize style panel"),
+        )
+        .size(px(24.))
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.style_panel.origin.is_some() {
+                let card = this.style_panel.bounds.get().origin;
+                this.style_panel.origin = Some(pixels_point(card - this.bounds.get().origin));
+            }
+            this.style_panel.minimized = true;
+            cx.notify();
+        }));
         v_flex()
-            .absolute()
-            .top_3()
-            // Beside the agent's card when it shows.
-            .right(px(if self.agent_shown() {
-                super::agent::AGENT_W + 24.
-            } else {
-                12.
-            }))
-            .w(px(232.))
-            .p_2()
+            .id("canvas-style-panel")
+            .occlude()
+            .w(px(STYLE_PANEL_W))
+            .p(px(8.))
             .gap_2()
             .rounded(px(14.))
             .bg(ui::popover_bg())
@@ -993,6 +1181,7 @@ impl CanvasView {
                 inset: false,
             }])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(h_flex().child(grip).child(minimize))
             // Only shapes with an inside have a fill to pick a color for.
             .when(controls.fill, |d| {
                 d.child(

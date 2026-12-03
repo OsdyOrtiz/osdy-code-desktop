@@ -44,6 +44,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "No hay nada para exportar: el lienzo está vacío"
         }
         "Couldn't export: {error}" => "No se pudo exportar: {error}",
+        "Move style panel" => "Mover el panel de estilo",
+        "Minimize style panel" => "Minimizar el panel de estilo",
+        "Restore style panel" => "Restaurar el panel de estilo",
         "Stroke" => "Trazo",
         "Fill" => "Relleno",
         "Size" => "Tamaño",

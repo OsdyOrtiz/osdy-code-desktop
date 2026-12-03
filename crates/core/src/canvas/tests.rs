@@ -1,5 +1,6 @@
 use super::freehand::{self, StrokeOptions};
 use super::geom::{self, Rect};
+use super::panel::{clamp_origin, crossed_drag_threshold};
 use super::*;
 
 fn shape(kind: Kind) -> Shape {
@@ -8,6 +9,52 @@ fn shape(kind: Kind) -> Shape {
         kind,
         style: Style::default(),
     }
+}
+
+#[test]
+fn floating_panel_stays_inside_the_page_when_dragged_past_an_edge() {
+    let panel = [232., 200.];
+    let handle = [48., 32.];
+    let page = [800., 600.];
+    assert_eq!(clamp_origin([51., 37.], panel, handle, page), [51., 37.]);
+    assert_eq!(clamp_origin([-20., -30.], panel, handle, page), [0., 0.]);
+    assert_eq!(
+        clamp_origin([900., 700.], panel, handle, page),
+        [568., 400.]
+    );
+}
+
+#[test]
+fn floating_panel_keeps_its_handle_visible_when_the_page_is_too_small() {
+    let panel = [232., 200.];
+    let handle = [48., 32.];
+    let saved = [568., 400.];
+    assert_eq!(
+        clamp_origin(saved, panel, handle, [800., 120.]),
+        [568., 88.]
+    );
+    assert_eq!(
+        clamp_origin(saved, panel, handle, [150., 600.]),
+        [102., 400.]
+    );
+    assert_eq!(clamp_origin(saved, panel, handle, [30., 20.]), [0., 0.]);
+}
+
+#[test]
+fn collapsed_panel_uses_chip_size_when_clamping() {
+    let chip = [32., 32.];
+    assert_eq!(
+        clamp_origin([790., 590.], chip, chip, [800., 600.]),
+        [768., 568.]
+    );
+}
+
+#[test]
+fn floating_panel_pointer_jitter_is_a_click_until_it_moves_four_pixels() {
+    assert!(!crossed_drag_threshold([0., 0.]));
+    assert!(!crossed_drag_threshold([2., -3.]));
+    assert!(crossed_drag_threshold([-4., 0.]));
+    assert!(crossed_drag_threshold([3., 3.]));
 }
 
 #[test]
