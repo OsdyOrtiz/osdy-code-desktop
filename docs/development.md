@@ -308,8 +308,24 @@ On GitHub, the three updater archives have `Osdy-Code-…` display labels. The u
 Workflow steps:
 
 1. `version`: reads `[workspace.package] version` from `Cargo.toml`. On a tag, it fails if `GITHUB_REF_NAME != v<version>`; on `workflow_dispatch`, the optional `version` input must match.
-2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, ad hoc signing `codesign --sign -`, zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`), `packaging/linux/package.sh <target> <v>` (binary, `io.github.osdyortiz.osdy-code-desktop.desktop`, `osdy-code-desktop.png`), and on Windows `cargo build --profile dist`, `Compress-Archive` and `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing).
+2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, signed with the certificate `packaging/macos/import-signing-cert.sh` imports from the `MACOS_SIGNING_P12` secrets, failing without them, see [macOS signing certificate](#macos-signing-certificate); zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`), `packaging/linux/package.sh <target> <v>` (binary, `io.github.osdyortiz.osdy-code-desktop.desktop`, `osdy-code-desktop.png`), and on Windows `cargo build --profile dist`, `Compress-Archive` and `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing).
 3. `release`: checks that all five assets are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag --generate-notes`, title `Osdy Code Desktop <v>`. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
+
+### macOS signing certificate
+
+macOS keeps Privacy & Security permissions (Accessibility, Screen Recording, …) by the app's *designated requirement*. Signed ad hoc, that requirement is the binary's hash, so every new version looks like a different app and the permissions people granted silently stop applying. Signed with a certificate, it is `identifier "io.github.osdyortiz.osdy-code-desktop" and certificate leaf = H"…"`, the same in every version signed with that certificate.
+
+Releases are signed with a self-signed **Osdy Code Signing** certificate (no Apple Developer ID, so still not notarized). To create or renew it, once:
+
+1. Keychain Access › Certificate Assistant › Create a Certificate…: name **Osdy Code Signing**, identity type *Self Signed Root*, certificate type *Code Signing*, and check *Let me override defaults* to set a validity of about 10 years (a new certificate means everyone grants the permissions once more).
+2. Export it with its private key as a `.p12` with a password, and store both as repository secrets, then delete the `.p12`:
+
+   ```bash
+   base64 -i OsdyCodeSigning.p12 | gh secret set MACOS_SIGNING_P12
+   gh secret set MACOS_SIGNING_P12_PASSWORD
+   ```
+
+The `build` job first runs `packaging/macos/test-bundle-signing.sh` (the signing guard against a fake `codesign`), then imports the certificate into a temporary keychain (`import-signing-cert.sh`, which deletes that keychain itself if the import fails) and passes its SHA-1 to `bundle.sh`. With `OSDY_REQUIRE_SIGNING=1`, `bundle.sh` refuses to sign ad hoc and fails unless the designated requirement is exactly `identifier "<bundle id>" and certificate leaf = H"<that SHA-1>"`. A final step deletes the keychain. Without the secrets the release fails. Locally, `OSDY_SIGNING_IDENTITY="Osdy Code Signing" packaging/macos/bundle.sh …` signs the same way; without that variable it signs ad hoc with a warning. `codesign -dr- "/Applications/Osdy Code.app"` shows which one an installed copy has.
 
 ### Cutting a release
 
@@ -342,7 +358,7 @@ Therefore: renaming an asset, changing the `SHA256SUMS` format or the binary nam
 
 - `packaging/macos/Info.plist` uses `io.github.osdyortiz.osdy-code-desktop` so macOS treats the fork as a separate app with its own permissions and saved state. `bundle.sh` substitutes `@VERSION@` and `@MIN_MACOS@` and builds `Osdy Code.app`. `GENTLE_BIN=<path>` packages an already built binary.
 - Outside a `.app` (`cargo run`), `platform/icons.rs` (`set_dock_icon`) sets the Dock icon at runtime from `icon-512.png`; inside the bundle it uses `AppIcon.icns`.
-- Ad hoc signing, not notarized: Gatekeeper blocks the first launch (README). `bundle.sh` clears xattrs before signing because they would break the seal.
+- Signed with a self-signed certificate ([macOS signing certificate](#macos-signing-certificate)), not notarized: Gatekeeper blocks the first launch (README). `bundle.sh` clears xattrs before signing because they would break the seal.
 
 ### Windows
 
