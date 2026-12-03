@@ -49,7 +49,14 @@ pub(crate) fn render_agents_body(
                 .overflow_y_scroll()
                 .child(contents),
         );
-    let body = h_flex().relative().flex_1().min_h_0().child(left);
+    // `h_flex` centers its children: clip the body so a tall detail can't
+    // draw over the footer, and stretch the side detail to scroll inside it.
+    let body = h_flex()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .child(left);
     let Some((selected, open, now)) = detail else {
         return body;
     };
@@ -61,6 +68,9 @@ pub(crate) fn render_agents_body(
     let detail = if side {
         v_flex()
             .w(rems(300. / 16.))
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
             .flex_shrink_0()
             .bg(ui::panel())
             .debug_selector(|| "agents-detail-side".into())

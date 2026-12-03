@@ -3435,6 +3435,8 @@ pub(super) mod tests {
                 }
             }
             assert_detail(cx, true);
+            // A long detail scrolls inside the body; it never runs into the footer.
+            assert!(bounds(cx, detail).bottom() <= bounds(cx, "agents-list").bottom());
             if detail != "agents-detail-side" {
                 if compact {
                     cx.simulate_keystrokes("escape");
@@ -3468,6 +3470,7 @@ pub(super) mod tests {
             }
             assert!(cx.debug_bounds(detail).is_some());
             assert_detail(cx, false);
+            assert!(bounds(cx, detail).bottom() <= bounds(cx, "agents-list").bottom());
             assert!(cx.debug_bounds(workspace_label).is_none());
             if detail != "agents-detail-side" {
                 cx.simulate_keystrokes("escape");
