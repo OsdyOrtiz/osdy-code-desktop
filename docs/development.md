@@ -319,7 +319,7 @@ Workflow steps:
 ### Cutting a release
 
 1. On an up-to-date `main` (a full clone, not shallow), run `scripts/credits.sh`. It regenerates `CREDITS.md`, the list Configuration › About shows, from the git history. If someone appears without an `@login` (or twice), add a line for their address to `.mailmap` and run it again. If the file changed, commit it on its own (`docs(credits): update contributors`).
-2. Write `docs/releases/X.Y.Z.md`: every user-visible feature and fix since the previous release, in Markdown (`git log vPREV..main --oneline` is the starting point). Use `##`/`###` headings and bullets; the release title already names the version, so don't repeat it.
+2. Write `docs/releases/X.Y.Z.md` in Spanish: every user-visible feature and fix since the previous release, in Markdown (`git log vPREV..main --oneline` is the starting point). Use `##`/`###` headings and bullets; the release title already names the version, so don't repeat it.
 3. Change `version` in `[workspace.package]` of the root `Cargo.toml` and run `cargo check` so `Cargo.lock` updates.
 4. Commit those three files: `release: X.Y.Z`. Push to `main`.
 5. Wait for CI on `main` to pass (and Cache warm, which triggers because `Cargo.lock` changed, so the tag reuses the cache).
@@ -411,7 +411,7 @@ It runs `generate.py` to embed the raccoon in a squircle with a drop shadow and 
 
 - [ ] `main` green in CI.
 - [ ] `scripts/credits.sh` run; `CREDITS.md` committed if it changed.
-- [ ] `docs/releases/X.Y.Z.md` lists every new feature and fix.
+- [ ] `docs/releases/X.Y.Z.md` (in Spanish) lists every new feature and fix.
 - [ ] `version` changed in `[workspace.package]`, `cargo check` run, `release: X.Y.Z` commit with `Cargo.toml`, `Cargo.lock` and the notes.
 - [ ] CI for that commit green (and Cache warm finished).
 - [ ] Optional: Release dry run.
