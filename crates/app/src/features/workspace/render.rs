@@ -396,6 +396,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_sessions))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_pets))
             .on_action(cx.listener(Self::on_open_workspaces))
             .on_action(cx.listener(Self::on_open_explorer))
             .on_action(cx.listener(Self::on_close_overlay))
@@ -578,6 +579,24 @@ impl Render for Workspace {
                                                     ))
                                             })
                                             .child(self.render_usage_and_workspace_agents(cx))
+                                            .child(
+                                                div().debug_selector(|| "title-pets".into()).child(
+                                                    view::title_button("title-pets", IconName::Cat)
+                                                        .selected(matches!(
+                                                            self.overlay,
+                                                            Some((Overlay::Pets(_), _))
+                                                        ))
+                                                        .tooltip(t("Pets"))
+                                                        .accessibility_label(t("Pets"))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.on_open_pets(
+                                                                    &OpenPets, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                            )
                                             .when(has_workspace, |row| {
                                                 row.child(
                                                     Button::new("open-palette")
@@ -694,6 +713,10 @@ impl Render for Workspace {
             .children(self.render_context_menu(cx))
             .when(devices_floating, |root| root.child(self.devices.clone()))
             .children(browser_dock_drag)
+            .when(
+                matches!(self.overlay, Some((Overlay::Pets(_), _))),
+                |root| root.child(self.pet.clone()),
+            )
             .children(self.overlay.as_ref().map(|(overlay, _)| {
                 let (view, full_window) = match overlay {
                     Overlay::Providers(view) => (view.clone().into_any_element(), false),
@@ -702,6 +725,7 @@ impl Render for Workspace {
                     Overlay::Palette(view) => (view.clone().into_any_element(), false),
                     Overlay::Explorer(view) => (view.clone().into_any_element(), false),
                     Overlay::Usage(view) => (view.clone().into_any_element(), false),
+                    Overlay::Pets(view) => (view.clone().into_any_element(), false),
                     Overlay::WorkspaceAgents(view) => (view.clone().into_any_element(), false),
                     Overlay::Memory(view) => (view.clone().into_any_element(), false),
                     Overlay::Docs(view) => (view.clone().into_any_element(), false),
@@ -745,7 +769,10 @@ impl Render for Workspace {
                         .child(crate::features::active_break::overlay(run, cx)),
                 )
             })
-            .child(self.pet.clone())
+            .when(
+                !matches!(self.overlay, Some((Overlay::Pets(_), _))),
+                |root| root.child(self.pet.clone()),
+            )
     }
 }
 

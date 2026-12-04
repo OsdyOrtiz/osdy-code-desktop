@@ -128,6 +128,7 @@ actions!(
         OpenPalette,
         OpenWorkspaces,
         OpenSettings,
+        OpenPets,
         OpenExplorer,
         CloseOverlay,
         Quit
@@ -154,6 +155,7 @@ enum Overlay {
     Palette(Entity<PaletteView>),
     Explorer(Entity<ExplorerView>),
     Usage(Entity<UsageView>),
+    Pets(Entity<crate::features::pets::PetsView>),
     WorkspaceAgents(Entity<workspace_agents::WorkspaceAgentsView>),
     Memory(Entity<MemoryView>),
     Docs(Entity<DocsView>),

@@ -2,29 +2,35 @@
 //! follows what the visible tab's agent is doing. The package format, its
 //! validation and the timing rules are `gentle_core::pets`; this module keeps
 //! the pets found, the chosen one's decoded frames and the settings
-//! (Configuration → Appearance, `pets` in the app's `settings.json`).
+//! (the Pets screen, `pets` in the app's `settings.json`).
 //!
 //! Pets come from two folders: `<app data dir>/pets/` (imported copies, the
 //! app's own) and `${CODEX_HOME:-~/.codex}/pets/` (Codex's, only read).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use gentle_core::pet_archive;
 
 use gentle_core::pets::{self, COLUMNS, Cell, PetPackage, PetState, Settings, SpriteVersion};
 use gpui_kit::*;
 
 use crate::shared::{data_dir, themes};
 
+mod creation;
 #[cfg(any(target_os = "macos", windows))]
 pub(super) mod desktop;
 pub mod hatch;
 mod overlay;
+mod screen;
+mod stage;
 
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use desktop::{close as close_desktop, is_window as is_desktop_window, window_closed};
 
 pub use overlay::{PetOverlay, Turn};
+pub use screen::{PetsEvent, PetsView};
 
 /// Key of the app's `settings.json`.
 const KEY: &str = "pets";
@@ -42,7 +48,7 @@ const STATES: [PetState; 7] = [
 
 /// The chosen pet's frames, ready to paint.
 pub struct Sheet {
-    pub id: String,
+    package: PetPackage,
     version: SpriteVersion,
     cells: HashMap<Cell, Arc<RenderImage>>,
 }
@@ -60,13 +66,31 @@ pub struct Pets {
     sheet: Option<Arc<Sheet>>,
     /// Bumped on every reload so a slow decode never replaces a newer one.
     generation: u64,
-    /// The last import's failure, for Configuration to show.
-    import_error: Option<String>,
+    decoding: Option<PetPackage>,
+    scan: u64,
+    import_notice: Option<ImportNotice>,
     #[cfg(test)]
     test_store: Option<PathBuf>,
 }
 
 impl Global for Pets {}
+
+// The archive importer uses the same staging folder as folder import and
+// Codex generation. Serialize writes across all application windows.
+static STORE: Mutex<()> = Mutex::new(());
+
+fn with_store<T>(action: impl FnOnce() -> T) -> T {
+    let _guard = STORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    action()
+}
+
+#[derive(Clone)]
+enum ImportNotice {
+    Imported(String),
+    Error(String),
+}
 
 /// Where imported pets are copied.
 pub fn imported_dir() -> Option<PathBuf> {
@@ -92,7 +116,9 @@ pub fn init(cx: &mut App) {
         packages: Vec::new(),
         sheet: None,
         generation: 0,
-        import_error: None,
+        decoding: None,
+        scan: 0,
+        import_notice: None,
         #[cfg(test)]
         test_store: None,
     });
@@ -125,15 +151,30 @@ pub(crate) fn install_test_pet(store: PathBuf, cx: &mut App) {
             ..Settings::default()
         },
         sheet: Some(Arc::new(Sheet {
-            id: package.manifest.id.clone(),
+            package: package.clone(),
             version,
             cells,
         })),
         packages: vec![package],
         generation: 0,
-        import_error: None,
+        decoding: None,
+        scan: 0,
+        import_notice: None,
         test_store: Some(store),
     });
+}
+
+#[cfg(test)]
+pub(crate) fn add_test_package(path: &Path, cx: &mut App) {
+    let dir = path.join("source");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("pet.json"), r#"{"id":"second-pet","displayName":"Second Pet","spriteVersionNumber":1,"spritesheetPath":"atlas.png"}"#).unwrap();
+    let (width, height) = SpriteVersion::V1.atlas_size();
+    image::RgbaImage::new(width, height)
+        .save(dir.join("atlas.png"))
+        .unwrap();
+    let package = pets::load_package(&dir, pets::PetSource::Codex).unwrap();
+    cx.update_global::<Pets, _>(|pets, _| pets.packages.push(package));
 }
 
 /// Pets are off when the app's setup didn't run (views built in tests).
@@ -162,11 +203,20 @@ pub fn packages(cx: &App) -> &[PetPackage] {
 pub fn sheet(cx: &App) -> Option<Arc<Sheet>> {
     // Absent in tests that build a window without the app's setup.
     let pets = cx.try_global::<Pets>()?;
-    pets.settings.enabled.then(|| pets.sheet.clone()).flatten()
+    let sheet = pets.sheet.as_ref()?;
+    (pets.settings.enabled && pets.settings.pick(&pets.packages) == Some(&sheet.package))
+        .then(|| sheet.clone())
 }
 
-pub fn import_error(cx: &App) -> Option<&str> {
-    cx.try_global::<Pets>()?.import_error.as_deref()
+fn imported_store(_cx: &App) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(store) = _cx
+        .try_global::<Pets>()
+        .and_then(|pets| pets.test_store.as_ref())
+    {
+        return Some(store.parent()?.join("pets"));
+    }
+    imported_dir()
 }
 
 /// Save new settings and load the pet they pick.
@@ -190,52 +240,113 @@ pub fn set(settings: Settings, cx: &mut App) {
 
 /// Look for pets again, then load the chosen one.
 pub fn rescan(cx: &mut App) {
-    let imported = imported_dir();
+    if !cx.has_global::<Pets>() {
+        return;
+    }
+    let imported = imported_store(cx);
     let codex = codex_dir();
+    #[cfg(test)]
+    let codex = if cx.global::<Pets>().test_store.is_some() {
+        None
+    } else {
+        codex
+    };
+    let scan = cx.update_global::<Pets, _>(|pets, _| {
+        pets.scan += 1;
+        pets.scan
+    });
     let task = cx.background_executor().spawn(async move {
-        match imported {
+        // Don't enumerate a partially installed package's staging folder.
+        with_store(|| match imported {
             Some(imported) => pets::list_all(&imported, codex.as_deref()),
             None => codex
                 .map(|codex| pets::list_packages(&codex, pets::PetSource::Codex))
                 .unwrap_or_default(),
-        }
+        })
     });
     cx.spawn(async move |cx| {
         let packages = task.await;
         cx.update(|cx| {
-            cx.update_global::<Pets, _>(|p, _| p.packages = packages);
-            load_sheet(cx);
+            if cx.global::<Pets>().scan == scan {
+                cx.update_global::<Pets, _>(|p, _| p.packages = packages);
+                load_sheet(cx);
+            }
         });
     })
     .detach();
 }
 
-/// Copy the pet in `folder` into the app's own pets, choose it and turn the
-/// pet on. A folder that isn't a valid pet leaves everything as it was.
-pub fn import(folder: PathBuf, cx: &mut App) {
-    let Some(dest) = imported_dir() else {
+fn is_zip(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
+
+/// Validate a folder or archive and install it into the app's own pet store.
+fn import(path: PathBuf, cx: &mut App) {
+    if !cx.has_global::<Pets>() {
+        return;
+    }
+    let Some(dest) = imported_store(cx) else {
+        cx.update_global::<Pets, _>(|p, _| {
+            p.import_notice = Some(ImportNotice::Error(
+                crate::shared::i18n::t("no app data folder").to_owned(),
+            ));
+        });
         return;
     };
-    let task = cx
-        .background_executor()
-        .spawn(async move { pets::import_package(&folder, &dest) });
+    cx.update_global::<Pets, _>(|p, _| p.import_notice = None);
+    let task = cx.background_executor().spawn(async move {
+        with_store(|| {
+            if is_zip(&path) && !path.is_dir() {
+                pet_archive::import_archive(&path, &dest).map_err(|err| err.to_string())
+            } else {
+                pets::import_package(&path, &dest).map_err(|err| err.to_string())
+            }
+        })
+    });
     cx.spawn(async move |cx| {
         let result = task.await;
         cx.update(|cx| match result {
             Ok(package) => {
-                cx.update_global::<Pets, _>(|p, _| p.import_error = None);
-                let mut settings = settings(cx).clone();
-                settings.enabled = true;
-                settings.pet = Some(package.manifest.id);
-                set(settings, cx);
-                rescan(cx);
+                cx.update_global::<Pets, _>(|p, _| {
+                    p.import_notice = Some(ImportNotice::Imported(
+                        package.manifest.display_name.clone(),
+                    ));
+                });
+                select_imported(package, cx);
             }
-            Err(err) => {
-                cx.update_global::<Pets, _>(|p, _| p.import_error = Some(err.to_string()));
-            }
+            Err(error) => cx.update_global::<Pets, _>(|p, _| {
+                p.import_notice = Some(ImportNotice::Error(error))
+            }),
         });
     })
     .detach();
+}
+
+/// Select and enable a successful import, regardless of how it was created.
+fn select_imported(package: PetPackage, cx: &mut App) {
+    let id = package.manifest.id;
+    cx.update_global::<Pets, _>(|p, _| {
+        // A new import can replace a package with the same manifest and path.
+        if p.sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.package.manifest.id == id)
+        {
+            p.sheet = None;
+        }
+        if p.decoding
+            .as_ref()
+            .is_some_and(|package| package.manifest.id == id)
+        {
+            p.decoding = None;
+            p.generation += 1;
+        }
+    });
+    let mut settings = settings(cx).clone();
+    settings.enabled = true;
+    settings.pet = Some(id);
+    set(settings, cx);
+    rescan(cx);
 }
 
 /// Decode the chosen pet's frames in the background, unless they already are.
@@ -245,18 +356,32 @@ fn load_sheet(cx: &mut App) {
         return;
     }
     let Some(package) = pets.settings.pick(&pets.packages).cloned() else {
-        cx.update_global::<Pets, _>(|p, _| p.sheet = None);
+        cx.update_global::<Pets, _>(|p, _| {
+            p.sheet = None;
+            p.decoding = None;
+            p.generation += 1;
+        });
         return;
     };
+    if pets.decoding.as_ref() == Some(&package) {
+        return;
+    }
     if pets
         .sheet
         .as_ref()
-        .is_some_and(|sheet| sheet.id == package.manifest.id)
+        .is_some_and(|sheet| sheet.package == package)
     {
+        if pets.decoding.is_some() {
+            cx.update_global::<Pets, _>(|p, _| {
+                p.decoding = None;
+                p.generation += 1;
+            });
+        }
         return;
     }
     let generation = cx.update_global::<Pets, _>(|p, _| {
         p.generation += 1;
+        p.decoding = Some(package.clone());
         p.generation
     });
     let task = cx.background_executor().spawn(async move {
@@ -270,8 +395,8 @@ fn load_sheet(cx: &mut App) {
             }
             let sheet = match decoded {
                 Ok((package, cells)) => Some(Arc::new(Sheet {
-                    id: package.manifest.id,
                     version: package.manifest.version,
+                    package,
                     cells: cells
                         .into_iter()
                         .map(|(cell, buffer)| {
@@ -285,7 +410,10 @@ fn load_sheet(cx: &mut App) {
                     None
                 }
             };
-            cx.update_global::<Pets, _>(|p, _| p.sheet = sheet);
+            cx.update_global::<Pets, _>(|p, _| {
+                p.decoding = None;
+                p.sheet = sheet;
+            });
         });
     })
     .detach();

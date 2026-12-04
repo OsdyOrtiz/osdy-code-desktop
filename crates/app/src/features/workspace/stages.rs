@@ -3248,6 +3248,207 @@ pub(super) mod tests {
         test(&workspace, &path, &mut cx);
     }
 
+    #[gpui::test]
+    fn pets_studio_is_separate_from_settings_appearance(cx: &mut TestAppContext) {
+        use super::super::Overlay;
+        use crate::features::{pets, settings::SettingsView};
+        use gpui_kit::{Modifiers, px, size};
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.simulate_resize(size(px(1200.), px(850.)));
+            cx.update(|window, cx| {
+                pets::install_test_pet(path.join("settings.json"), cx);
+                workspace.update(cx, |ws, cx| {
+                    let view = cx
+                        .new(|cx| SettingsView::for_layout_test(workspace.clone(), ws, window, cx));
+                    let observer = cx.observe(&view, |_, _, _| {});
+                    ws.overlay = Some((Overlay::Settings(view), observer));
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-panels-and-tabs").is_some());
+            assert!(cx.debug_bounds("settings-pet-section").is_none());
+            let button = cx
+                .debug_bounds("title-pets")
+                .expect("Pets title-bar action");
+            cx.simulate_click(button.center(), Modifiers::none());
+            assert!(cx.debug_bounds("pets-screen").is_some());
+            assert!(cx.debug_bounds("settings-panels-and-tabs").is_none());
+            cx.update(|window, cx| window.dispatch_action(Box::new(super::super::OpenPets), cx));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("pets-screen").is_none());
+        });
+    }
+
+    fn click_pets(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
+        let target = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(target.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn open_pets_studio(workspace: &Entity<Workspace>, cx: &mut gpui_kit::VisualTestContext) {
+        use gpui_kit::{px, size};
+        cx.simulate_resize(size(px(1200.), px(850.)));
+        cx.update(|window, cx| {
+            let focus = workspace.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            let _ = window.draw(cx);
+            window.dispatch_action(Box::new(super::super::OpenPets), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pets-screen").is_some());
+    }
+
+    #[gpui::test]
+    fn pets_studio_selects_a_library_pet_and_isolates_preview_poses(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gentle_core::pets::PetState;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| {
+                pets::install_test_pet(path.join("settings.json"), cx);
+                pets::add_test_package(path, cx);
+            });
+            open_pets_studio(workspace, cx);
+            assert!(cx.debug_bounds("pets-library-selected-test-pet").is_some());
+            assert!(cx.debug_bounds("pets-stage-pose-idle").is_some());
+            let real_pet = cx.debug_bounds("pet-overlay").expect("real pet");
+            click_pets(cx, "pets-pose-running");
+            assert!(cx.debug_bounds("pets-stage-pose-running").is_some());
+            assert_eq!(cx.debug_bounds("pet-overlay"), Some(real_pet));
+            workspace.read_with(cx, |ws, cx| {
+                assert_eq!(ws.pet.read(cx).state_for_test(), PetState::Idle);
+                assert_eq!(pets::settings(cx).pet.as_deref(), Some("test-pet"));
+            });
+            click_pets(cx, "pets-library-second-pet");
+            assert!(
+                cx.debug_bounds("pets-library-selected-second-pet")
+                    .is_some()
+            );
+            cx.update(|_, cx| assert_eq!(pets::settings(cx).pet.as_deref(), Some("second-pet")));
+            let saved =
+                crate::shared::themes::read_key(&path.join("settings.json"), "pets").unwrap();
+            assert_eq!(
+                gentle_core::pets::Settings::from_json(&saved)
+                    .pet
+                    .as_deref(),
+                Some("second-pet")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_rejects_invalid_zip_without_changing_the_store(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use std::fs;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let store = path.join("pets");
+            fs::create_dir(&store).unwrap();
+            fs::write(store.join("existing"), b"untouched").unwrap();
+            // An empty ZIP has a valid end-of-central-directory record but no pet.
+            let zip = dunce::canonicalize(path).unwrap().join("invalid.zip");
+            let mut empty_zip = [0; 22];
+            empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+            fs::write(&zip, empty_zip).unwrap();
+            let before = cx.update(|_, cx| {
+                pets::install_test_pet(path.join("settings.json"), cx);
+                pets::settings(cx).clone()
+            });
+            open_pets_studio(workspace, cx);
+            click_pets(cx, "pets-import");
+            click_pets(cx, "pets-import-zip");
+            assert!(cx.did_prompt_for_paths());
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.files && !options.directories && !options.multiple);
+                Some(vec![zip])
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("pets-import-error").is_some());
+            assert!(
+                cx.debug_bounds("expected one pet.json at the root or in one top-level folder")
+                    .is_some()
+            );
+            cx.update(|_, cx| assert_eq!(pets::settings(cx), &before));
+            assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+            assert_eq!(fs::read(store.join("existing")).unwrap(), b"untouched");
+            assert!(!path.join("settings.json").exists());
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_retains_folder_import(cx: &mut TestAppContext) {
+        use crate::features::pets;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| {
+                pets::install_test_pet(path.join("settings.json"), cx);
+                pets::add_test_package(path, cx);
+            });
+            open_pets_studio(workspace, cx);
+            click_pets(cx, "pets-import");
+            click_pets(cx, "pets-import-folder");
+            assert!(cx.did_prompt_for_paths());
+            cx.simulate_path_prompt_response(|options| {
+                assert!(!options.files && options.directories && !options.multiple);
+                Some(vec![path.join("source")])
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("pets-import-success").is_some());
+            assert!(
+                cx.debug_bounds("pets-library-selected-second-pet")
+                    .is_some()
+            );
+            assert!(path.join("pets/second-pet/pet.json").is_file());
+            assert!(path.join("pets/second-pet/atlas.png").is_file());
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_drop_imports_the_zip_selects_it_and_offers_export(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gpui_kit::{ExternalPaths, FileDropEvent};
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let path = dunce::canonicalize(path).unwrap();
+            let zip = path.join("second-pet.zip");
+            cx.update(|_, cx| {
+                pets::install_test_pet(path.join("settings.json"), cx);
+                pets::add_test_package(&path, cx);
+                let mut settings = pets::settings(cx).clone();
+                settings.enabled = false;
+                pets::set(settings, cx);
+                let source = &pets::packages(cx)[1];
+                gentle_core::pet_archive::export_package(source, &zip).unwrap();
+            });
+            open_pets_studio(workspace, cx);
+            let position = cx.debug_bounds("pets-screen").unwrap().center();
+            cx.simulate_event(FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths(vec![zip].into()),
+            });
+            cx.simulate_event(FileDropEvent::Submit { position });
+            cx.run_until_parked();
+
+            assert!(cx.debug_bounds("pets-import-success").is_some());
+            assert!(
+                cx.debug_bounds("pets-library-selected-second-pet")
+                    .is_some()
+            );
+            cx.update(|_, cx| {
+                assert_eq!(pets::settings(cx).pet.as_deref(), Some("second-pet"));
+                assert!(pets::settings(cx).enabled);
+            });
+            assert!(path.join("pets/second-pet/pet.json").is_file());
+            assert!(path.join("pets/second-pet/atlas.png").is_file());
+            click_pets(cx, "pets-export");
+            assert!(cx.did_prompt_for_new_path());
+        });
+    }
+
     #[cfg(any(target_os = "macos", windows))]
     #[gpui::test]
     fn pets_workspace_hides_the_overlay_only_in_desktop_placement(cx: &mut TestAppContext) {

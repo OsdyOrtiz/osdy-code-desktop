@@ -70,6 +70,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
             PaletteAction::Usage,
         ),
         row(
+            IconName::Cat,
+            "Pets",
+            t("Preview, create and share pets"),
+            PaletteAction::Pets,
+        ),
+        row(
             IconName::KeyRound,
             "Providers",
             t("Sign in with a subscription or an API key"),

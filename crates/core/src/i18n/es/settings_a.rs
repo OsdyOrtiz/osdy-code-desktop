@@ -124,6 +124,78 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Water reminder" => "Recordatorio para beber agua",
         "Active break" => "Pausa activa",
         "Pet" => "Mascota",
+        "Pets" => "Mascotas",
+        "Preview, create and share pets" => "Prueba poses, crea y comparte mascotas",
+        "A companion for the visible tab's agent." => {
+            "Un compañero para el agente de la pestaña visible."
+        }
+        "Current pet" => "Mascota actual",
+        "No pet selected" => "Sin mascota seleccionada",
+        "Choose a pet to preview its poses." => "Elige una mascota para ver cómo reacciona.",
+        "Pet is turned off" => "Mascota desactivada",
+        "Loading preview…" => "Cargando vista previa…",
+        "Follow the agent" => "Seguir al agente",
+        "At rest" => "En reposo",
+        "Working" => "Trabajando",
+        "Waiting for you" => "Esperándote",
+        "With an error" => "Con error",
+        "Reviewing" => "Revisando",
+        "Pose preview" => "Prueba de pose",
+        "Still resting pose" => "Pose fija de reposo",
+        "Trying a pose only changes this preview." => {
+            "Probar una pose solo cambia esta vista previa."
+        }
+        "Library" => "Biblioteca",
+        "Imported" => "Importada",
+        "Imported into Osdy Code and found in Codex." => {
+            "Importadas en Osdy Code y encontradas en Codex."
+        }
+        "Import a folder or .zip, or make a pet with Codex." => {
+            "Importa una carpeta o un .zip, o crea una mascota con Codex."
+        }
+        "Drop a .zip or pet folder anywhere in this screen." => {
+            "Arrastra un .zip o una carpeta de mascota a esta pantalla."
+        }
+        "Drop one .zip or pet folder at a time." => "Arrastra un solo .zip o carpeta a la vez.",
+        "Import a pet" => "Importar mascota",
+        "Choose a .zip or a folder with pet.json and its spritesheet." => {
+            "Elige un .zip o una carpeta con pet.json y su hoja de sprites."
+        }
+        "Import pet .zip…" => "Importar .zip de mascota…",
+        "Choose a .zip file." => "Elige un archivo .zip.",
+        "Export…" => "Exportar…",
+        "Choose a name ending in .zip." => "Elige un nombre que termine en .zip.",
+        "Pet exported as .zip." => "Se exportó la mascota como .zip.",
+        "Could not export the pet" => "No se pudo exportar la mascota",
+        "Sources: Osdy Code and Codex" => "Fuentes: Osdy Code y Codex",
+        "Show pet" => "Mostrar mascota",
+        "Desktop placement is available on macOS and Windows." => {
+            "El escritorio está disponible en macOS y Windows."
+        }
+        "Reduced motion is on: the pet holds its resting pose." => {
+            "Movimiento reducido activo: la mascota muestra la pose de reposo."
+        }
+        "Reduced motion follows the app setting." => {
+            "El movimiento reducido sigue el ajuste de la app."
+        }
+        "Create with Codex" => "Crear con Codex",
+        "The new pet will be saved, selected and turned on." => {
+            "La nueva mascota se guardará, quedará seleccionada y se activará."
+        }
+        "Creating a pet" => "Creando una mascota",
+        "Preparing" => "Preparando",
+        "Imagining the look" => "Imaginando su aspecto",
+        "Drawing poses" => "Dibujando sus poses",
+        "Saving the pet" => "Guardando la mascota",
+        "Pet ready" => "Mascota lista",
+        "Could not create the pet" => "No se pudo crear la mascota",
+        "No pet was added." => "No se agregó ninguna mascota.",
+        "Cancel creation" => "Cancelar creación",
+        "Cancel pet creation?" => "¿Cancelar la creación de la mascota?",
+        "Keep creating" => "Seguir creando",
+        "Codex will stop. You can edit the description and try again." => {
+            "Se detendrá Codex. Puedes editar la descripción y volver a intentar."
+        }
         "In the window" => "En la ventana",
         "On the desktop" => "En el escritorio",
         "Small" => "Pequeña",

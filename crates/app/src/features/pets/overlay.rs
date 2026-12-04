@@ -181,6 +181,25 @@ impl PetOverlay {
         cx.notify();
     }
 
+    pub(super) fn agent_state(&self) -> PetState {
+        pets::state_for(AgentSignals {
+            running: self.turn.running,
+            awaiting_user: self.turn.awaiting_user,
+            reviewing: self.turn.reviewing,
+            failed_ago_ms: self.failed_ago(),
+        })
+    }
+
+    fn failed_ago(&self) -> Option<u64> {
+        self.failed_since
+            .map(|since| since.elapsed().as_millis() as u64)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_for_test(&self) -> PetState {
+        self.state
+    }
+
     fn look_remaining(&self) -> Option<Duration> {
         LOOK_HOLD.checked_sub(self.pointer.as_ref()?.moved_at.elapsed())
     }
@@ -231,20 +250,11 @@ impl Render for PetOverlay {
             self._tick = Task::ready(());
             return div().into_any_element();
         };
-        let failed_ago = self
-            .failed_since
-            .map(|since| since.elapsed().as_millis() as u64);
+        let failed_ago = self.failed_ago();
         let drag_state = self.drag.as_ref().map(|drag| drag.state);
         #[cfg(any(target_os = "macos", windows))]
         let drag_state = drag_state.or_else(|| self.desktop.as_ref()?.drag_state());
-        let state = drag_state.unwrap_or_else(|| {
-            pets::state_for(AgentSignals {
-                running: self.turn.running,
-                awaiting_user: self.turn.awaiting_user,
-                reviewing: self.turn.reviewing,
-                failed_ago_ms: failed_ago,
-            })
-        });
+        let state = drag_state.unwrap_or_else(|| self.agent_state());
         if state != self.state {
             self.state = state;
             self.since = Instant::now();

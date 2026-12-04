@@ -184,19 +184,14 @@ pub fn start(request: Request, cx: &mut App) {
         });
         let result = cx
             .background_executor()
-            .spawn(async move { import_generated(&run_dir, &dest) })
+            .spawn(async move { pets::with_store(|| import_generated(&run_dir, &dest)) })
             .await;
         cx.update(|cx| {
             let state = match result {
                 Ok(package) => {
-                    let mut settings = pets::settings(cx).clone();
-                    settings.enabled = true;
-                    settings.pet = Some(package.manifest.id);
-                    pets::set(settings, cx);
-                    pets::rescan(cx);
-                    State::Done {
-                        name: package.manifest.display_name,
-                    }
+                    let name = package.manifest.display_name.clone();
+                    pets::select_imported(package, cx);
+                    State::Done { name }
                 }
                 Err(error) => error.state(),
             };

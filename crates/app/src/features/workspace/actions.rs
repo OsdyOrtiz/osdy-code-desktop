@@ -429,6 +429,19 @@ impl Workspace {
         }
     }
 
+    pub(super) fn on_open_pets(
+        &mut self,
+        _: &OpenPets,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.overlay, Some((Overlay::Pets(_), _))) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_pets(window, cx);
+        }
+    }
+
     pub(super) fn on_open_explorer(
         &mut self,
         _: &OpenExplorer,

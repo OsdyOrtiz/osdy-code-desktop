@@ -99,6 +99,7 @@ impl Workspace {
             PaletteAction::Sessions => self.open_sessions(window, cx),
             PaletteAction::Profiles => self.open_profiles(window, cx),
             PaletteAction::Usage => self.open_usage(window, cx),
+            PaletteAction::Pets => self.open_pets(window, cx),
             PaletteAction::Docs => self.open_docs(window, cx),
             PaletteAction::History => {
                 if let Some(cwd) = self.active_cwd(cx) {
@@ -764,6 +765,17 @@ impl Workspace {
             },
         );
         self.overlay = Some((Overlay::Memory(view), subscription));
+        cx.notify();
+    }
+
+    pub(super) fn open_pets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::features::pets::{PetsEvent, PetsView};
+
+        let view = cx.new(|cx| PetsView::new(self.pet.clone(), window, cx));
+        let subscription = cx.subscribe_in(&view, window, |this, _, _: &PetsEvent, window, cx| {
+            this.close_overlay(window, cx);
+        });
+        self.overlay = Some((Overlay::Pets(view), subscription));
         cx.notify();
     }
 
