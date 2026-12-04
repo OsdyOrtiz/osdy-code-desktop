@@ -837,6 +837,10 @@ The canvas is detected from the Gentle Desktop `design_canvas` events and seed (
 
 **Configuration → Appearance → Pet** turns the pet on or off, sets its size and chooses which one to show. **Import pet folder…** copies a pet into the app's own data directory, selects it and turns it on. **Look again** rescans both folders. The app reads `$CODEX_HOME/pets/` (or `~/.codex/pets/` by default) but never writes there. An imported pet hides a Codex pet with the same `id`.
 
+On macOS and Windows, **Where** switches between **In the window** (the default) and **On the desktop**. The desktop pet stays above other windows without taking focus, follows the visible agent in the last active Osdy Code window, and lets clicks outside its sprite box pass through. Dragging it saves its desktop position separately from its in-window position; the desktop pet closes with the last Osdy Code window. Linux keeps the in-window pet.
+
+In `settings.json` under `pets`, `place` accepts `"window"` (also the default when omitted) or `"desktop"`. The optional `desktopPosition` (`{ "x": …, "y": … }`) stores the pet window's top-left in virtual-screen coordinates (macOS points or Windows device pixels). The optional `position` (`{ "right": …, "bottom": … }`) is still the offset inside the app window.
+
 **Create a pet** uses the local `codex` CLI and the `hatch-pet` skill. Install the skill and sign in to `codex` before starting. Describe the pet and optionally give it a name or attach a PNG, JPG or WebP reference. The description and any attachment are sent to Codex; generation can take about 30 minutes and uses your Codex plan. The app shows progress and lets you cancel generation.
 
 Codex runs non-interactively in a workspace-write sandbox under `<app data dir>/pet-runs/<timestamp>-<slug>/`. It writes the v2 package to `package/` in that folder, never to `$CODEX_HOME/pets/` or `~/.codex/pets/`. On success the app validates and imports it into `<app data dir>/pets/<id>/`, selects it and turns pets on. Run files, including the staged reference, remain in `pet-runs/` for troubleshooting.

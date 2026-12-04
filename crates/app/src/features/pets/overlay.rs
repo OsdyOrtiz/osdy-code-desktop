@@ -37,12 +37,18 @@ struct Pointer {
     moved_at: Instant,
 }
 
+pub(super) fn sprite_size(scale: f32) -> Size<Pixels> {
+    size(
+        px(CELL_WIDTH as f32 * scale),
+        px(CELL_HEIGHT as f32 * scale),
+    )
+}
+
 fn pet_size(scale: f32, viewport: Size<Pixels>) -> Size<Pixels> {
-    let (width, height) = (CELL_WIDTH as f32, CELL_HEIGHT as f32);
     let fit = scale
-        .min(f32::from(viewport.width) / width)
-        .min(f32::from(viewport.height) / height);
-    size(px(width * fit), px(height * fit))
+        .min(f32::from(viewport.width) / CELL_WIDTH as f32)
+        .min(f32::from(viewport.height) / CELL_HEIGHT as f32);
+    sprite_size(fit)
 }
 
 fn clamped(offset: (f32, f32), pet: Size<Pixels>, viewport: Size<Pixels>) -> (f32, f32) {
@@ -90,6 +96,8 @@ pub struct PetOverlay {
     pointer: Option<Pointer>,
     look: Option<Cell>,
     _tick: Task<()>,
+    #[cfg(any(target_os = "macos", windows))]
+    desktop: Option<super::desktop::Sprite>,
 }
 
 impl PetOverlay {
@@ -106,6 +114,36 @@ impl PetOverlay {
             pointer: None,
             look: None,
             _tick: Task::ready(()),
+            #[cfg(any(target_os = "macos", windows))]
+            desktop: None,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn desktop(window: &Window, cx: &mut Context<Self>) -> Self {
+        let mut pet = Self::new(cx);
+        pet.desktop = Some(super::desktop::Sprite::new(window, cx));
+        pet
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn poll_desktop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let (pointer, changed) = desktop.poll(window, cx);
+        let moved = pointer.is_some_and(|position| {
+            self.track_pointer(position)
+                && self.state == PetState::Idle
+                && !cx.reduce_motion()
+                && super::sheet(cx).is_some_and(|sheet| sheet.version == SpriteVersion::V2)
+                && look_at(
+                    position,
+                    Bounds::new(Point::default(), window.viewport_size()),
+                ) != self.look
+        });
+        if changed || moved {
+            cx.notify();
         }
     }
 
@@ -181,7 +219,12 @@ impl PetOverlay {
 
 impl Render for PetOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(sheet) = super::sheet(cx) else {
+        #[cfg(any(target_os = "macos", windows))]
+        let desktop = self.desktop.is_some();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let desktop = false;
+        let Some(sheet) = super::sheet(cx).filter(|_| desktop == super::desktop_placement(cx))
+        else {
             self.drag = None;
             self.pointer = None;
             self.look = None;
@@ -191,34 +234,42 @@ impl Render for PetOverlay {
         let failed_ago = self
             .failed_since
             .map(|since| since.elapsed().as_millis() as u64);
-        let state = self.drag.as_ref().map_or_else(
-            || {
-                pets::state_for(AgentSignals {
-                    running: self.turn.running,
-                    awaiting_user: self.turn.awaiting_user,
-                    reviewing: self.turn.reviewing,
-                    failed_ago_ms: failed_ago,
-                })
-            },
-            |drag| drag.state,
-        );
+        let drag_state = self.drag.as_ref().map(|drag| drag.state);
+        #[cfg(any(target_os = "macos", windows))]
+        let drag_state = drag_state.or_else(|| self.desktop.as_ref()?.drag_state());
+        let state = drag_state.unwrap_or_else(|| {
+            pets::state_for(AgentSignals {
+                running: self.turn.running,
+                awaiting_user: self.turn.awaiting_user,
+                reviewing: self.turn.reviewing,
+                failed_ago_ms: failed_ago,
+            })
+        });
         if state != self.state {
             self.state = state;
             self.since = Instant::now();
         }
         let viewport = window.viewport_size();
         let settings = super::settings(cx);
-        let pet = pet_size(settings.size.scale(), viewport);
-        let (right, bottom) = self.drag.as_ref().map_or_else(
-            || {
-                clamped(
-                    settings.position.unwrap_or((RIGHT.into(), BOTTOM.into())),
-                    pet,
-                    viewport,
-                )
-            },
-            |drag| drag.offset(pet, viewport),
-        );
+        let pet = if desktop {
+            viewport
+        } else {
+            pet_size(settings.size.scale(), viewport)
+        };
+        let (right, bottom) = if desktop {
+            (0., 0.)
+        } else {
+            self.drag.as_ref().map_or_else(
+                || {
+                    clamped(
+                        settings.position.unwrap_or((RIGHT.into(), BOTTOM.into())),
+                        pet,
+                        viewport,
+                    )
+                },
+                |drag| drag.offset(pet, viewport),
+            )
+        };
         let bounds = Bounds::new(
             point(
                 viewport.width - pet.width - px(right),
@@ -228,7 +279,7 @@ impl Render for PetOverlay {
         );
         let reduce_motion = cx.reduce_motion();
         let can_look = state == PetState::Idle
-            && self.drag.is_none()
+            && drag_state.is_none()
             && !reduce_motion
             && sheet.version == SpriteVersion::V2;
         let look_remaining = self.look_remaining().filter(|_| can_look);
@@ -276,6 +327,28 @@ impl Render for PetOverlay {
         let Some(image) = sheet.cell(cell) else {
             return div().into_any_element();
         };
+        #[cfg(any(target_os = "macos", windows))]
+        if desktop {
+            return div()
+                .size_full()
+                .cursor_grab()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        if this
+                            .desktop
+                            .as_mut()
+                            .is_some_and(|sprite| sprite.pick_up(window))
+                        {
+                            this.pointer = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .child(img(ImageSource::Render(image)).size_full())
+                .into_any_element();
+        }
         let entity = cx.entity();
         div()
             .debug_selector(|| "pet-overlay".into())

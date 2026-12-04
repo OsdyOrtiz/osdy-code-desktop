@@ -3248,6 +3248,56 @@ pub(super) mod tests {
         test(&workspace, &path, &mut cx);
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    #[gpui::test]
+    fn pets_workspace_hides_the_overlay_only_in_desktop_placement(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gentle_core::pets::Settings;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| {
+                pets::desktop::init(cx);
+                pets::install_test_pet(path.join("settings.json"), cx);
+                cx.on_window_closed(|cx, closed| pets::window_closed(closed, cx))
+                    .detach();
+                workspace.update(cx, |_, cx| cx.notify());
+            });
+            cx.run_until_parked();
+            let original = cx.debug_bounds("pet-overlay").expect("window pet");
+            for (place, enabled, expected) in [
+                ("desktop", true, None),
+                ("window", true, Some(original)),
+                ("desktop", true, None),
+                ("desktop", false, None),
+                ("desktop", true, None),
+            ] {
+                cx.update(|_, cx| {
+                    let mut json = pets::settings(cx).to_json();
+                    json["place"] = serde_json::json!(place);
+                    json["enabled"] = serde_json::json!(enabled);
+                    pets::set(Settings::from_json(&json), cx);
+                });
+                cx.run_until_parked();
+                assert_eq!(
+                    cx.debug_bounds("pet-overlay"),
+                    expected,
+                    "{place}, enabled: {enabled}"
+                );
+                cx.update(|_, cx| {
+                    let windows = cx.windows();
+                    let pets = windows
+                        .iter()
+                        .filter(|window| pets::is_desktop_window(**window, cx))
+                        .count();
+                    assert_eq!(pets, usize::from(place == "desktop" && enabled));
+                });
+            }
+            cx.update(|window, _| window.remove_window());
+            cx.run_until_parked();
+        });
+        cx.update(|cx| assert!(cx.windows().is_empty()));
+    }
+
     #[gpui::test]
     fn pets_workspace_drag_moves_and_saves_position(cx: &mut TestAppContext) {
         use crate::features::pets;

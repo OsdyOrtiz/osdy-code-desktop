@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 
 use gentle_core::pet_hatch::{MAX_DESCRIPTION, MAX_NAME, Request, RequestError};
+#[cfg(any(target_os = "macos", windows))]
+use gentle_core::pets::Place;
 use gentle_core::pets::{PetSize, PetSource, Settings};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -84,20 +86,38 @@ impl SettingsView {
                     }))
             }));
         let empty = packages.is_empty();
-        section(IconName::Cat, t("Pet"))
-            .child(control(
-                t("Pet"),
-                false,
-                ui::segmented(
-                    "pets-enabled",
-                    &[t("Off"), t("On")],
-                    Some(usize::from(settings.enabled)),
-                    cx.listener(set(|s, index| Settings {
-                        enabled: index == 1,
-                        ..s
-                    })),
-                ),
-            ))
+        let pet_section = section(IconName::Cat, t("Pet")).child(control(
+            t("Pet"),
+            false,
+            ui::segmented(
+                "pets-enabled",
+                &[t("Off"), t("On")],
+                Some(usize::from(settings.enabled)),
+                cx.listener(set(|s, index| Settings {
+                    enabled: index == 1,
+                    ..s
+                })),
+            ),
+        ));
+        #[cfg(any(target_os = "macos", windows))]
+        let pet_section = pet_section.child(control(
+            t("Where"),
+            !settings.enabled,
+            ui::segmented(
+                "pets-place",
+                &[t("In the window"), t("On the desktop")],
+                Some(usize::from(settings.place == Place::Desktop)),
+                cx.listener(set(|s, index| Settings {
+                    place: if index == 1 {
+                        Place::Desktop
+                    } else {
+                        Place::Window
+                    },
+                    ..s
+                })),
+            ),
+        ));
+        pet_section
             .child(control(
                 t("Size"),
                 !settings.enabled,
@@ -128,7 +148,7 @@ impl SettingsView {
                     .pt_2()
                     .gap_2()
                     .child(div().text_xs().text_color(ui::faint()).child(t(
-                        "A Codex-format pet (pet.json and spritesheet.webp) in the window's corner. It follows the visible tab's agent: working, waiting for you, failed or reviewing. Pets come from ~/.codex/pets and from the ones you import.",
+                        "A Codex-format pet (pet.json and spritesheet.webp). It follows the visible tab's agent: working, waiting for you, failed or reviewing. Pets come from ~/.codex/pets and from the ones you import.",
                     )))
                     .when_some(pets::import_error(cx), |this, error| {
                         this.child(

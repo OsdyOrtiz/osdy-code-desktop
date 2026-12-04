@@ -351,8 +351,10 @@ impl Render for Workspace {
             }
             None => (0., 0.),
         };
-        // The corner pet follows the visible tab's agent.
+        // The desktop pet follows the last active workspace; the overlay follows this one.
         let visible = self.visible_session();
+        #[cfg(any(target_os = "macos", windows))]
+        crate::features::pets::desktop::follow(visible.as_ref(), window, cx);
         self.pet.update(cx, |pet, cx| pet.follow(visible, cx));
         v_flex()
             .size_full()

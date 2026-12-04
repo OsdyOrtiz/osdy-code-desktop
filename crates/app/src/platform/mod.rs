@@ -11,6 +11,8 @@ pub mod icons;
 pub mod ides;
 pub mod instance;
 pub mod keep_awake;
+#[cfg(any(target_os = "macos", windows))]
+pub mod pet_window;
 pub mod power;
 pub mod shell_idle;
 pub mod shims;

@@ -63,7 +63,23 @@ pub fn run(
         cx.on_action(|_: &ZoomOut, cx| step_interface_size(interface_size::smaller, cx));
         cx.on_action(|_: &ActualSize, cx| themes::set_interface_size(interface_size::DEFAULT, cx));
         set_menus(cx);
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(|cx, _closed| {
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                use crate::features::pets;
+                pets::window_closed(_closed, cx);
+                if cx
+                    .windows()
+                    .into_iter()
+                    .all(|window| pets::is_desktop_window(window, cx))
+                {
+                    cx.defer(|cx| {
+                        pets::close_desktop(cx);
+                        cx.quit();
+                    });
+                }
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
             if cx.windows().is_empty() {
                 cx.quit();
             }

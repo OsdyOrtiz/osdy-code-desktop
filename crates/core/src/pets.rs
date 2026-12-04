@@ -459,6 +459,14 @@ impl PetSize {
     }
 }
 
+/// Where the pet is shown on platforms that support desktop placement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Place {
+    #[default]
+    Window,
+    Desktop,
+}
+
 /// The pet's settings, saved under `pets` in the app's `settings.json`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
@@ -469,6 +477,9 @@ pub struct Settings {
     pub size: PetSize,
     /// Right and bottom offsets in logical pixels; none uses the default corner.
     pub position: Option<(f32, f32)>,
+    pub place: Place,
+    /// The desktop window's top-left in native virtual-screen coordinates.
+    pub desktop_position: Option<(f32, f32)>,
 }
 
 impl Settings {
@@ -486,6 +497,15 @@ impl Settings {
                 .filter(|id| !id.is_empty())
                 .map(str::to_string),
             size,
+            place: match value["place"].as_str() {
+                Some("desktop") => Place::Desktop,
+                _ => Place::Window,
+            },
+            desktop_position: (|| {
+                let x = value["desktopPosition"]["x"].as_f64()? as f32;
+                let y = value["desktopPosition"]["y"].as_f64()? as f32;
+                (x.is_finite() && y.is_finite()).then_some((x, y))
+            })(),
             position: (|| {
                 let right = value["position"]["right"].as_f64()? as f32;
                 let bottom = value["position"]["bottom"].as_f64()? as f32;
@@ -502,6 +522,12 @@ impl Settings {
         });
         if let Some((right, bottom)) = self.position {
             value["position"] = serde_json::json!({"right": right, "bottom": bottom});
+        }
+        if self.place == Place::Desktop {
+            value["place"] = "desktop".into();
+        }
+        if let Some((x, y)) = self.desktop_position {
+            value["desktopPosition"] = serde_json::json!({"x": x, "y": y});
         }
         value
     }
@@ -525,6 +551,43 @@ pub fn clamp_offset(
         right.clamp(0., (window_width - width).max(0.)),
         bottom.clamp(0., (window_height - height).max(0.)),
     )
+}
+
+/// A display's usable desktop area and how many screen units fit in a logical pixel.
+#[derive(Clone, Copy, Debug)]
+pub struct DesktopArea {
+    pub origin: (f32, f32),
+    pub size: (f32, f32),
+    pub scale: f32,
+}
+
+/// Place the window at the nearest origin that fits on a display. Areas are
+/// ordered primary first; without a saved position use its bottom-right.
+/// If the window is larger than a display, anchor it to that edge instead.
+pub fn desktop_origin(
+    saved: Option<(f32, f32)>,
+    (width, height): (f32, f32),
+    areas: &[DesktopArea],
+) -> Option<(f32, f32)> {
+    let fit = |area: &DesktopArea, saved: Option<(f32, f32)>| {
+        let (x, y) = area.origin;
+        let max_x = x + (area.size.0 - width * area.scale).max(0.);
+        let max_y = y + (area.size.1 - height * area.scale).max(0.);
+        match saved {
+            Some((left, top)) => (left.clamp(x, max_x), top.clamp(y, max_y)),
+            None => (max_x, max_y),
+        }
+    };
+    let Some((x, y)) = saved.filter(|(x, y)| x.is_finite() && y.is_finite()) else {
+        return areas.first().map(|area| fit(area, None));
+    };
+    areas
+        .iter()
+        .map(|area| fit(area, Some((x, y))))
+        .min_by(|a, b| {
+            let distance = |(left, top): (f32, f32)| (left - x).hypot(top - y);
+            distance(*a).total_cmp(&distance(*b))
+        })
 }
 
 /// One atlas cell.
@@ -948,11 +1011,72 @@ mod tests {
         let mut json = serde_json::json!({"enabled": true, "pet": "lisha", "size": "large"});
         let legacy = Settings::from_json(&json);
         assert_eq!(legacy.position, None);
+        assert_eq!(legacy.place, Place::Window);
+        assert_eq!(legacy.desktop_position, None);
         assert_eq!(legacy.to_json(), json);
         json["position"] = serde_json::json!({"right": 12.5, "bottom": 48.25});
         let positioned = Settings::from_json(&json);
         assert_eq!(positioned.position, Some((12.5, 48.25)));
         assert_eq!(positioned.to_json(), json);
+    }
+
+    #[test]
+    fn desktop_placement_and_position_round_trip_independently_of_the_window_offset() {
+        let json = serde_json::json!({
+            "enabled": true, "pet": "lisha", "size": "large", "place": "desktop",
+            "position": {"right": 12.5, "bottom": 48.25},
+            "desktopPosition": {"x": -240.5, "y": 84.25}
+        });
+        let parsed = Settings::from_json(&json);
+        assert_eq!(parsed.place, Place::Desktop);
+        assert_eq!(parsed.position, Some((12.5, 48.25)));
+        assert_eq!(parsed.desktop_position, Some((-240.5, 84.25)));
+        assert_eq!(parsed.to_json(), json);
+        let mut json = json;
+        json["place"] = "window".into();
+        let parsed = Settings::from_json(&json);
+        assert_eq!(parsed.place, Place::Window);
+        assert_eq!(Settings::from_json(&parsed.to_json()), parsed);
+        json["place"] = "unknown".into();
+        json["desktopPosition"] = serde_json::json!({"x": 1e100, "y": 0});
+        assert_eq!(Settings::from_json(&json).place, Place::Window);
+        assert_eq!(Settings::from_json(&json).desktop_position, None);
+    }
+
+    #[test]
+    fn desktop_origin_fits_the_entire_pet_to_a_visible_display() {
+        let areas = [
+            DesktopArea {
+                origin: (0., 24.),
+                size: (800., 576.),
+                scale: 1.,
+            },
+            DesktopArea {
+                origin: (-600., -280.),
+                size: (600., 480.),
+                scale: 2.,
+            },
+        ];
+        let pet = (100., 120.);
+        assert_eq!(desktop_origin(None, pet, &areas), Some((700., 480.)));
+        assert_eq!(
+            desktop_origin(Some((-300., -70.)), pet, &areas),
+            Some((-300., -70.))
+        );
+        assert_eq!(
+            desktop_origin(Some((-10., -200.)), pet, &areas),
+            Some((-200., -200.))
+        );
+        assert_eq!(
+            desktop_origin(Some((-900., -400.)), pet, &areas),
+            Some((-600., -280.))
+        );
+        assert_eq!(
+            desktop_origin(Some((900., 850.)), pet, &areas),
+            Some((700., 480.))
+        );
+        assert_eq!(desktop_origin(None, (900., 800.), &areas), Some((0., 24.)));
+        assert_eq!(desktop_origin(None, pet, &[]), None);
     }
 
     #[test]
@@ -1082,7 +1206,7 @@ mod tests {
             enabled: true,
             pet: Some("lisha".into()),
             size: PetSize::Large,
-            position: None,
+            ..Settings::default()
         };
         assert_eq!(Settings::from_json(&on.to_json()), on);
         let blank = serde_json::json!({"enabled": true, "pet": " ", "size": "huge"});

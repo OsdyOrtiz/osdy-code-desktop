@@ -16,8 +16,13 @@ use gpui_kit::*;
 
 use crate::shared::{data_dir, themes};
 
+#[cfg(any(target_os = "macos", windows))]
+pub(super) mod desktop;
 pub mod hatch;
 mod overlay;
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) use desktop::{close as close_desktop, is_window as is_desktop_window, window_closed};
 
 pub use overlay::{PetOverlay, Turn};
 
@@ -91,6 +96,8 @@ pub fn init(cx: &mut App) {
         #[cfg(test)]
         test_store: None,
     });
+    #[cfg(any(target_os = "macos", windows))]
+    desktop::init(cx);
     rescan(cx);
 }
 
@@ -135,10 +142,16 @@ static OFF: Settings = Settings {
     pet: None,
     size: pets::PetSize::Medium,
     position: None,
+    place: pets::Place::Window,
+    desktop_position: None,
 };
 
 pub fn settings(cx: &App) -> &Settings {
     cx.try_global::<Pets>().map_or(&OFF, |p| &p.settings)
+}
+
+pub fn desktop_placement(cx: &App) -> bool {
+    cfg!(any(target_os = "macos", windows)) && settings(cx).place == pets::Place::Desktop
 }
 
 pub fn packages(cx: &App) -> &[PetPackage] {

@@ -124,12 +124,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Water reminder" => "Recordatorio para beber agua",
         "Active break" => "Pausa activa",
         "Pet" => "Mascota",
+        "In the window" => "En la ventana",
+        "On the desktop" => "En el escritorio",
         "Small" => "Pequeña",
         "Medium" => "Mediana",
         "Large" => "Grande",
         "No pets found yet." => "Todavía no hay mascotas.",
-        "A Codex-format pet (pet.json and spritesheet.webp) in the window's corner. It follows the visible tab's agent: working, waiting for you, failed or reviewing. Pets come from ~/.codex/pets and from the ones you import." => {
-            "Una mascota en formato Codex (pet.json y spritesheet.webp) en la esquina de la ventana. Sigue al agente de la pestaña visible: trabajando, esperándote, con un error o revisando. Las mascotas salen de ~/.codex/pets y de las que importes."
+        "A Codex-format pet (pet.json and spritesheet.webp). It follows the visible tab's agent: working, waiting for you, failed or reviewing. Pets come from ~/.codex/pets and from the ones you import." => {
+            "Una mascota en formato Codex (pet.json y spritesheet.webp). Sigue al agente de la pestaña visible: trabajando, esperándote, con un error o revisando. Las mascotas salen de ~/.codex/pets y de las que importes."
         }
         "Could not import the pet" => "No se pudo importar la mascota",
         "Import pet folder…" => "Importar carpeta de mascota…",
@@ -487,6 +489,9 @@ mod tests {
             ("Environment and setup", "Entorno y configuración"),
             ("Category: {category}", "Categoría: {category}"),
             ("Where agents run", "Dónde se ejecutan los agentes"),
+            ("Where", "Dónde"),
+            ("In the window", "En la ventana"),
+            ("On the desktop", "En el escritorio"),
             ("Check for updates", "Buscar actualizaciones"),
             (
                 "Gentle Shell {version} is installed",
