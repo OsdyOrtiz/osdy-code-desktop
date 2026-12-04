@@ -99,6 +99,7 @@ enum ImportNotice {
 }
 
 enum Deletion {
+    Preparing,
     Running,
     Refreshing {
         package: PetPackage,
@@ -112,7 +113,7 @@ impl Pets {
     fn deleting(&self) -> bool {
         matches!(
             self.deletion,
-            Some(Deletion::Running | Deletion::Refreshing { .. })
+            Some(Deletion::Preparing | Deletion::Running | Deletion::Refreshing { .. })
         )
     }
 }
@@ -349,17 +350,17 @@ fn report_delete_error(error: impl Into<String>, cx: &mut App) {
 
 /// Capture the imported copy that the dialog is about, not a fresh lookup
 /// by ID when the person later clicks Confirm.
-fn prepare_delete(package: &PetPackage, cx: &mut App) -> Option<DeleteIdentity> {
+fn prepare_delete(package: PetPackage, window: &mut Window, cx: &mut App) {
     let state = cx.global::<Pets>();
     if state.deleting()
         || package.source != pets::PetSource::Imported
-        || !state.packages.contains(package)
+        || !state.packages.contains(&package)
     {
-        return None;
+        return;
     }
     let Some(dest) = imported_store(cx) else {
         report_delete_error(crate::shared::i18n::t("no app data folder"), cx);
-        return None;
+        return;
     };
     if package.dir.parent() != Some(dest.as_path())
         || !package
@@ -372,15 +373,32 @@ fn prepare_delete(package: &PetPackage, cx: &mut App) -> Option<DeleteIdentity> 
             crate::shared::i18n::t("The companion is not in the app's pet store."),
             cx,
         );
-        return None;
+        return;
     }
-    match with_store(|| DeleteIdentity::capture(package)) {
-        Ok(identity) => Some(identity),
-        Err(error) => {
-            report_delete_error(delete_error(error), cx);
-            None
-        }
-    }
+    // Both the store lock and the artwork read belong off the UI thread.
+    cx.update_global::<Pets, _>(|p, _| p.deletion = Some(Deletion::Preparing));
+    let handle = window.window_handle();
+    let captured = package.clone();
+    let task = cx
+        .background_executor()
+        .spawn(async move { with_store(|| DeleteIdentity::capture(&captured)) });
+    cx.spawn(async move |cx| {
+        let identity = match task.await {
+            Ok(identity) => identity,
+            Err(error) => {
+                cx.update(|cx| report_delete_error(delete_error(error), cx));
+                return;
+            }
+        };
+        cx.update(|cx| cx.update_global::<Pets, _>(|p, _| p.deletion = None));
+        let _ = handle.update(cx, |_, window, cx| {
+            let state = cx.global::<Pets>();
+            if state.settings.pick(&state.packages) == Some(&package) {
+                screen::confirm_delete(package, identity, window, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 fn delete(package: PetPackage, identity: DeleteIdentity, cx: &mut App) {

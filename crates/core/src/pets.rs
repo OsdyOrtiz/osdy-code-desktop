@@ -28,6 +28,8 @@ pub const COLUMNS: u32 = 8;
 pub const FAILED_HOLD_MS: u64 = 4_000;
 /// Largest manifest accepted, so a stray huge file is never parsed.
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+/// Bound deletion's artwork check to the same sprite size as ZIP sharing.
+const MAX_DELETE_SPRITE_BYTES: u64 = 32 * 1024 * 1024;
 /// Longest pet id accepted; it names a folder on import.
 const MAX_ID_LEN: usize = 64;
 
@@ -358,16 +360,24 @@ pub struct DeleteIdentity {
     id: String,
     dir: PathBuf,
     manifest_hash: u64,
+    sprite_hash: u64,
 }
 
 impl DeleteIdentity {
     /// Read the selected package's identity before showing the dialog.
+    /// The caller owns the store and serializes changes to it, as in deletion.
     pub fn capture(package: &PetPackage) -> Result<Self, PetError> {
         if package.source != PetSource::Imported {
             return Err(PetError::Delete("not an imported companion".into()));
         }
-        delete_directory(&package.dir)?;
-        let dir = fs::canonicalize(&package.dir).map_err(delete_io)?;
+        let root = package
+            .dir
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let root: PathBuf = root.components().collect();
+        delete_directory(&root)?;
+        let dir = checked_package_dir(&package.dir, &fs::canonicalize(root).map_err(delete_io)?)?;
         let (identity, manifest) = Self::read(dir)?;
         if manifest != package.manifest {
             return Err(PetError::ChangedSinceConfirmation);
@@ -376,15 +386,8 @@ impl DeleteIdentity {
     }
 
     fn read(dir: PathBuf) -> Result<(Self, PetManifest), PetError> {
-        let path = dir.join(MANIFEST_FILE);
-        let meta = fs::symlink_metadata(&path).map_err(delete_io)?;
-        check_delete_entry(&path, &meta)?;
-        if !meta.is_file() {
-            return Err(PetError::Delete("pet.json is not a regular file".into()));
-        }
         let mut bytes = Vec::new();
-        fs::File::open(path)
-            .map_err(delete_io)?
+        open_delete_identity_file(&dir, Path::new(MANIFEST_FILE))?
             .take(MAX_MANIFEST_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(delete_io)?;
@@ -395,15 +398,41 @@ impl DeleteIdentity {
         let manifest = parse_manifest(text)?;
         let mut hasher = DefaultHasher::new();
         bytes.hash(&mut hasher);
+        let sprite_hash =
+            sprite_fingerprint(open_delete_identity_file(&dir, &manifest.spritesheet_path)?)?;
         Ok((
             Self {
                 id: manifest.id.clone(),
                 dir,
                 manifest_hash: hasher.finish(),
+                sprite_hash,
             },
             manifest,
         ))
     }
+}
+
+fn sprite_fingerprint(mut file: fs::File) -> Result<u64, PetError> {
+    let len = file.metadata().map_err(delete_io)?.len();
+    if len > MAX_DELETE_SPRITE_BYTES {
+        return Err(PetError::Delete(
+            "spritesheet is too large to verify for deletion".into(),
+        ));
+    }
+    let mut remaining = len as usize;
+    let mut hasher = DefaultHasher::new();
+    len.hash(&mut hasher);
+    let mut buffer = [0; 8192];
+    while remaining > 0 {
+        let chunk = remaining.min(buffer.len());
+        file.read_exact(&mut buffer[..chunk]).map_err(delete_io)?;
+        hasher.write(&buffer[..chunk]);
+        remaining -= chunk;
+    }
+    if file.take(1).read(&mut buffer[..1]).map_err(delete_io)? != 0 {
+        return Err(PetError::ChangedSinceConfirmation);
+    }
+    Ok(hasher.finish())
 }
 
 /// Removes the confirmed direct child of the application's private pet store.
@@ -430,14 +459,7 @@ pub fn delete_package(
     let Some(dest) = installed_destination(&root, id).map_err(delete_io)? else {
         return Err(PetError::ChangedSinceConfirmation);
     };
-    delete_directory(&dest)?;
-    let canonical_dest = fs::canonicalize(&dest).map_err(delete_io)?;
-    if canonical_dest.parent() != Some(root.as_path()) {
-        return Err(PetError::Delete(format!(
-            "folder is outside the pet store: {}",
-            dest.display()
-        )));
-    }
+    let canonical_dest = checked_package_dir(&dest, &root)?;
     if canonical_dest != expected.dir {
         return Err(PetError::ChangedSinceConfirmation);
     }
@@ -485,6 +507,63 @@ fn delete_directory(path: &Path) -> Result<fs::Metadata, PetError> {
     Ok(metadata)
 }
 
+fn checked_package_dir(path: &Path, root: &Path) -> Result<PathBuf, PetError> {
+    delete_directory(path)?;
+    let dir = fs::canonicalize(path).map_err(delete_io)?;
+    if dir.parent() != Some(root) {
+        return Err(PetError::Delete(format!(
+            "folder is outside the pet store: {}",
+            path.display()
+        )));
+    }
+    check_delete_entry(&dir, &delete_directory(&dir)?)?;
+    Ok(dir)
+}
+
+// Only walk direct children of the checked package directory. Older folder
+// imports may store their sheet in a subfolder, so validate each hop before
+// descending, not just the final file.
+fn open_delete_identity_file(dir: &Path, relative: &Path) -> Result<fs::File, PetError> {
+    let unsafe_path = || PetError::UnsafePath(relative.display().to_string());
+    let mut parent = dir.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(part) = part else {
+            return Err(unsafe_path());
+        };
+        #[cfg(windows)]
+        if part.to_string_lossy().contains(':') {
+            return Err(unsafe_path());
+        }
+        let path = parent.join(part);
+        let meta = fs::symlink_metadata(&path).map_err(delete_io)?;
+        check_delete_entry(&path, &meta)?;
+        let canonical = fs::canonicalize(&path).map_err(delete_io)?;
+        if canonical.parent() != Some(parent.as_path()) {
+            return Err(unsafe_path());
+        }
+        if parts.peek().is_some() {
+            delete_directory(&canonical)?;
+            parent = canonical;
+            continue;
+        }
+        if !meta.is_file() {
+            return Err(PetError::Delete(format!(
+                "{} is not a regular file",
+                relative.display()
+            )));
+        }
+        let file = fs::File::open(canonical).map_err(delete_io)?;
+        // On Linux a bind mount over a file can also share the parent's dev.
+        #[cfg(target_os = "linux")]
+        if file_mount_id(&file, &path)? != mount_id(&parent)? {
+            return Err(unsafe_path());
+        }
+        return Ok(file);
+    }
+    Err(unsafe_path())
+}
+
 fn check_delete_tree(dir: &Path) -> Result<(), PetError> {
     let mut pending = vec![dir.to_path_buf()];
     while let Some(path) = pending.pop() {
@@ -528,10 +607,14 @@ fn check_delete_entry(path: &Path, metadata: &fs::Metadata) -> Result<(), PetErr
 
 #[cfg(target_os = "linux")]
 fn mount_id(path: &Path) -> Result<u64, PetError> {
+    file_mount_id(&fs::File::open(path).map_err(delete_io)?, path)
+}
+
+#[cfg(target_os = "linux")]
+fn file_mount_id(file: &fs::File, path: &Path) -> Result<u64, PetError> {
     use std::os::fd::AsRawFd;
-    let dir = fs::File::open(path).map_err(delete_io)?;
     let info =
-        fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd())).map_err(delete_io)?;
+        fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).map_err(delete_io)?;
     info.lines()
         .find_map(|line| line.strip_prefix("mnt_id:"))
         .and_then(|value| value.trim().parse().ok())
@@ -1334,6 +1417,7 @@ mod tests {
             id: id.into(),
             dir: store.join(id),
             manifest_hash: 0,
+            sprite_hash: 0,
         };
         delete_package(store, &expected, |_| Ok(()))
     }

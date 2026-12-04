@@ -2,7 +2,7 @@
 
 #[cfg(any(target_os = "macos", windows))]
 use gentle_core::pets::Place;
-use gentle_core::pets::{PetPackage, PetSize, PetSource, Settings};
+use gentle_core::pets::{DeleteIdentity, PetPackage, PetSize, PetSource, Settings};
 use gentle_core::{pet_archive, pet_voice::MessageLevel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -133,7 +133,7 @@ impl Studio {
             enabled,
             move |_, window, cx| {
                 if let Some(package) = package.clone() {
-                    confirm_delete(package, window, cx);
+                    super::prepare_delete(package, window, cx);
                 }
             },
         )
@@ -497,10 +497,15 @@ fn codex_hint(root: &std::path::Path) -> String {
     t("Lives in {path}; Osdy Code doesn't change it.").replace("{path}", &root.to_string_lossy())
 }
 
-fn confirm_delete(package: PetPackage, window: &mut Window, cx: &mut App) {
-    let Some(identity) = super::prepare_delete(&package, cx) else {
+pub(super) fn confirm_delete(
+    package: PetPackage,
+    identity: DeleteIdentity,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if window.has_active_dialog(cx) {
         return;
-    };
+    }
     window.open_dialog(cx, move |dialog, _, _| {
         let package = package.clone();
         let identity = identity.clone();

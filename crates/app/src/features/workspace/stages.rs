@@ -3602,6 +3602,59 @@ pub(super) mod tests {
         });
     }
 
+    #[gpui::test]
+    fn pets_studio_stale_confirmation_keeps_an_artwork_only_replacement(cx: &mut TestAppContext) {
+        use gentle_core::pets::{SpriteVersion, import_package};
+        use std::fs;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            open_imported_companions(workspace, path, cx, true);
+            let store = path.join("pets");
+            let settings = path.join("settings.json");
+            let before_settings = fs::read(&settings).unwrap();
+            let files = [
+                store.join("first-pet/pet.json"),
+                store.join("first-pet/atlas.png"),
+                store.join("second-pet/pet.json"),
+                store.join("second-pet/atlas.png"),
+            ];
+            let [sibling_manifest, sibling_sheet, manifest, original_sheet] =
+                files.each_ref().map(|file| fs::read(file).unwrap());
+            click_pets(cx, "pets-delete");
+            assert!(cx.debug_bounds("pets-delete-confirm").is_some());
+
+            let source = path.join("source");
+            fs::write(source.join("pet.json"), &manifest).unwrap();
+            let (width, height) = SpriteVersion::V1.atlas_size();
+            let mut sheet = image::RgbaImage::new(width, height);
+            sheet.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+            sheet.save(source.join("atlas.png")).unwrap();
+            let replacement = import_package(&source, &store).unwrap();
+            assert_eq!(replacement.dir, store.join("second-pet"));
+            assert_eq!(replacement.manifest.id, "second-pet");
+            let replacement_sheet = fs::read(source.join("atlas.png")).unwrap();
+            assert_ne!(replacement_sheet, original_sheet);
+            let before = [sibling_manifest, sibling_sheet, manifest, replacement_sheet];
+            assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+
+            click_pets(cx, "pets-delete-confirm");
+
+            for (file, bytes) in files.iter().zip(before) {
+                let after =
+                    fs::read(file).unwrap_or_else(|err| panic!("{}: {err}", file.display()));
+                assert!(after == bytes, "changed {}", file.display());
+            }
+            assert_eq!(fs::read(&settings).unwrap(), before_settings);
+            assert_eq!(fs::read_dir(&store).unwrap().count(), 2);
+            assert!(
+                cx.debug_bounds("pets-library-selected-second-pet")
+                    .is_some()
+            );
+            assert!(cx.debug_bounds("pets-delete-error").is_some());
+            assert!(cx.debug_bounds("pets-delete-confirm").is_none());
+        });
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn pets_studio_delete_refuses_canonical_codex_overlap(cx: &mut TestAppContext) {
