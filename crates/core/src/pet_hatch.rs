@@ -54,9 +54,19 @@ impl Request {
         self.image.as_deref()
     }
 
-    pub fn prompt(&self) -> String {
+    pub fn prompt(&self, python: &Path) -> String {
         let mut prompt = String::from(concat!(
             "Use the $hatch-pet skill to create a Codex-compatible animated pet. ",
+            "Read ${CODEX_HOME:-~/.codex}/skills/hatch-pet/SKILL.md directly; it may not appear in the skill menu in exec mode. ",
+            "Override the skill's runtime setup: load_workspace_dependencies is not available in this session. ",
+            "Do not call it or stop because it is unavailable. Instead, use the provided interpreter as PYTHON for every bundled script. ",
+            "Pillow is already installed. Treat the runtime as read-only and set PYTHONDONTWRITEBYTECODE=1 when using it. ",
+        ));
+        prompt.push_str(&format!(
+            "The absolute PYTHON path is {:?}. ",
+            python.to_string_lossy()
+        ));
+        prompt.push_str(concat!(
             "Keep the skill run directory and all intermediate and final files inside the current working directory. ",
             "Override the skill's default packaging destination: write the final pet.json and spritesheet.webp to ./package/. ",
             "The manifest must specify spriteVersionNumber: 2 and spritesheetPath: spritesheet.webp. ",
@@ -82,7 +92,7 @@ impl Request {
 
     /// The app stages the attachment under a controlled name: Codex's image
     /// option accepts a list, so the user's original filename isn't used here.
-    pub fn argv(&self, binary: &Path, run_dir: &Path) -> Vec<OsString> {
+    pub fn argv(&self, binary: &Path, run_dir: &Path, python: &Path) -> Vec<OsString> {
         let mut argv = vec![binary.as_os_str().to_owned()];
         argv.extend(
             [
@@ -104,7 +114,7 @@ impl Request {
         if let Some(image) = self.staged_image_name() {
             argv.extend([OsString::from("-i"), image.into()]);
         }
-        argv.extend([OsString::from("--"), self.prompt().into()]);
+        argv.extend([OsString::from("--"), self.prompt(python).into()]);
         argv
     }
 
@@ -140,10 +150,55 @@ fn image_extension(path: &Path) -> Option<String> {
 pub enum Event {
     Started,
     Status(String),
+    AgentMessage { status: String, text: String },
     Working,
     Finished,
     Failed(String),
     Error(String),
+}
+
+/// Run diagnostics are independent of the short text shown as live progress.
+#[derive(Debug, Default)]
+pub struct RunOutput {
+    pub last_agent_message: Option<String>,
+    turn_error: Option<String>,
+    cli_error: Option<String>,
+}
+
+impl RunOutput {
+    /// Collect diagnostics while returning only text meant for live progress.
+    pub fn record(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::AgentMessage { status, text } => {
+                self.last_agent_message = Some(text);
+                Some(Event::Status(status))
+            }
+            Event::Failed(message) => {
+                self.turn_error = Some(message);
+                None
+            }
+            Event::Error(message) => {
+                self.cli_error = Some(message);
+                None
+            }
+            event => Some(event),
+        }
+    }
+
+    pub fn failure_detail(&self, success: bool, stderr: &str, status: &str) -> Option<String> {
+        if success && self.turn_error.is_none() {
+            return None;
+        }
+        [
+            self.turn_error.as_deref().unwrap_or_default(),
+            self.cli_error.as_deref().unwrap_or_default(),
+            stderr,
+            status,
+        ]
+        .into_iter()
+        .find(|message| !message.is_empty())
+        .map(str::to_owned)
+    }
 }
 
 /// Codex `exec --json` thread events. Unknown event and item kinds are ignored
@@ -151,7 +206,8 @@ pub enum Event {
 pub fn parse_event(line: &str) -> Option<Event> {
     let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
     let message = |value: &serde_json::Value| value.as_str().unwrap_or_default().trim().to_owned();
-    match event["type"].as_str()? {
+    let kind = event["type"].as_str()?;
+    match kind {
         "thread.started" | "turn.started" => Some(Event::Started),
         "turn.completed" => Some(Event::Finished),
         "turn.failed" => Some(Event::Failed(message(&event["error"]["message"]))),
@@ -176,7 +232,14 @@ pub fn parse_event(line: &str) -> Option<Event> {
             if chars.next().is_some() {
                 status.push('…');
             }
-            Some(Event::Status(status))
+            if kind == "item.completed" && item["type"] == "agent_message" {
+                Some(Event::AgentMessage {
+                    status,
+                    text: text.trim().to_owned(),
+                })
+            } else {
+                Some(Event::Status(status))
+            }
         }
         _ => None,
     }
@@ -230,7 +293,8 @@ mod tests {
     #[test]
     fn prompt_keeps_user_text_as_quoted_data_and_overrides_packaging() {
         let request = Request::new("\"Paws\"", "$(touch x)\ncat", Some("a.jpg".into())).unwrap();
-        let prompt = request.prompt();
+        let python = Path::new("/app data/pet-runtime/venv/bin/python");
+        let prompt = request.prompt(python);
         assert!(prompt.contains("$hatch-pet"));
         assert!(prompt.contains("./package/"));
         assert!(prompt.contains("${CODEX_HOME:-~/.codex}/pets/"));
@@ -244,9 +308,26 @@ mod tests {
                 "name": "\"Paws\"", "description": "$(touch x)\ncat",
             })
         );
-        let prompt = Request::new("", "cat", None).unwrap().prompt();
+        let prompt = Request::new("", "cat", None).unwrap().prompt(python);
         assert!(prompt.contains("Infer a name"));
         assert!(!prompt.contains("attached reference image"));
+    }
+
+    #[test]
+    fn prompt_supplies_the_runtime_for_a_skill_missing_from_the_menu() {
+        let python = Path::new("/app data/pet-runtime/venv/bin/python");
+        let prompt = Request::new("", "cat", None).unwrap().prompt(python);
+        for expected in [
+            "${CODEX_HOME:-~/.codex}/skills/hatch-pet/SKILL.md",
+            "may not appear in the skill menu",
+            "load_workspace_dependencies is not available",
+            "PYTHON",
+            "Pillow",
+            "every bundled script",
+            python.to_str().unwrap(),
+        ] {
+            assert!(prompt.contains(expected), "missing {expected}");
+        }
     }
 
     #[test]
@@ -275,13 +356,14 @@ mod tests {
         .into_iter()
         .map(Into::into)
         .collect();
-        expected.push(request.prompt().into());
-        assert_eq!(request.argv(binary, cwd), expected);
+        let python = Path::new("/app data/pet-runtime/venv/bin/python");
+        expected.push(request.prompt(python).into());
+        assert_eq!(request.argv(binary, cwd, python), expected);
         let request = Request::new("", "cat", None).unwrap();
         let image = expected.iter().position(|arg| arg == "-i").unwrap();
         expected.drain(image..image + 2);
-        *expected.last_mut().unwrap() = request.prompt().into();
-        assert_eq!(request.argv(binary, cwd), expected);
+        *expected.last_mut().unwrap() = request.prompt(python).into();
+        assert_eq!(request.argv(binary, cwd, python), expected);
     }
 
     #[test]
@@ -322,7 +404,10 @@ mod tests {
             parse_event(
                 r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Getting Luna ready.\n\nDetails"}}"#
             ),
-            Some(Event::Status("Getting Luna ready.".into()))
+            Some(Event::AgentMessage {
+                status: "Getting Luna ready.".into(),
+                text: "Getting Luna ready.\n\nDetails".into(),
+            })
         );
         assert_eq!(
             parse_event(
@@ -355,6 +440,43 @@ mod tests {
     }
 
     #[test]
+    fn run_diagnostics_keep_the_last_completed_message_and_prioritize_errors() {
+        let mut output = RunOutput::default();
+        for line in [
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"First"}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":" Last\nDetails "}}"#,
+            r#"{"type":"item.updated","item":{"type":"agent_message","text":"Not completed"}}"#,
+        ] {
+            assert!(matches!(
+                output.record(parse_event(line).unwrap()),
+                Some(Event::Status(_))
+            ));
+        }
+        assert_eq!(output.last_agent_message.as_deref(), Some("Last\nDetails"));
+        assert_eq!(output.failure_detail(true, "stderr", "status"), None);
+        assert_eq!(
+            output.failure_detail(false, "", "status").as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            output.failure_detail(false, "stderr", "status").as_deref(),
+            Some("stderr")
+        );
+        output.record(Event::Error("CLI error".into()));
+        assert_eq!(output.failure_detail(true, "stderr", "status"), None);
+        output.record(Event::Failed(String::new()));
+        assert_eq!(
+            output.failure_detail(true, "stderr", "status").as_deref(),
+            Some("CLI error")
+        );
+        output.record(Event::Failed("turn error".into()));
+        assert_eq!(
+            output.failure_detail(false, "stderr", "status").as_deref(),
+            Some("turn error")
+        );
+    }
+
+    #[test]
     fn ignores_noise_unknown_events_and_empty_progress() {
         for line in [
             "plain text",
@@ -368,7 +490,10 @@ mod tests {
         let line = serde_json::json!({"type":"item.completed", "item":{"type":"agent_message", "text":"🐈".repeat(250)}}).to_string();
         assert_eq!(
             parse_event(&line),
-            Some(Event::Status(format!("{}…", "🐈".repeat(160))))
+            Some(Event::AgentMessage {
+                status: format!("{}…", "🐈".repeat(160)),
+                text: "🐈".repeat(250),
+            })
         );
     }
 }

@@ -851,7 +851,11 @@ In `settings.json` under `pets`, `place` accepts `"window"` (also the default wh
 
 **Create companion** uses the local `codex` CLI and the `hatch-pet` skill. Install the skill and sign in to `codex` before starting. Describe the companion and optionally give it a name or attach a PNG, JPG or WebP reference. The description and any attachment are sent to Codex; generation can take about 30 minutes and uses your Codex plan. The app shows progress and lets you cancel generation.
 
-Codex runs non-interactively in a workspace-write sandbox under `<app data dir>/pet-runs/<timestamp>-<slug>/`. It writes the v2 package to `package/` in that folder, never to `$CODEX_HOME/pets/` or `~/.codex/pets/`. On success the app validates and imports it into `<app data dir>/pets/<id>/`, selects it and turns the companion on. Run files, including the staged reference, remain in `pet-runs/` for troubleshooting.
+At **Preparing tools…**, the app looks for `uv` on the same login-shell PATH as Codex, or uses `python3` with `venv` and `pip` if `uv` isn't installed. The first run may need internet access to install Pillow in the app's private Python environment under `<app data dir>/pet-runtime/`. Subsequent runs reuse it. Setup happens before Codex starts and does not use Codex quota.
+
+Codex runs non-interactively in a workspace-write sandbox under `<app data dir>/pet-runs/<timestamp>-<slug>/`. The prompt points it to the installed skill and the app's read-only Python interpreter instead of Codex's workspace-dependency tool. It writes the v2 package to `package/` in the run folder, never to `$CODEX_HOME/pets/` or `~/.codex/pets/`. On success the app validates and imports it into `<app data dir>/pets/<id>/`, selects it and turns the companion on.
+
+If Codex exits normally without a valid package, the app shows its last completed message when available. Use **Open folder** on a failed run to find `codex-events.jsonl` and `codex-stderr.txt` (written if Codex was launched). The logs and any staged reference are retained locally. Review the files for private information before sharing them.
 
 A Codex-compatible companion folder contains `pet.json` (`id`, `displayName`, `description`, `spriteVersionNumber`, `spritesheetPath`) and a spritesheet. The v2 atlas is 1536 × 2288 pixels (8 × 11 cells of 192 × 208); v1 is also accepted (1536 × 1872, nine rows). `spritesheetPath` must stay inside the pet folder. The app checks atlas dimensions from the image header before decoding.
 

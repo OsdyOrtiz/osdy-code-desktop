@@ -168,11 +168,12 @@ pub(super) fn job(cx: &App) -> Option<Div> {
         State::Idle => return None,
         State::Running { status, started } => {
             let (detail, active) = match status {
-                Progress::Starting => (t("Starting Codex…"), 0..1),
-                Progress::Working => (t("Codex is creating your companion…"), 1..3),
-                Progress::Status(text) => (text.as_str(), 1..3),
+                Progress::PreparingTools => (t("Preparing tools…"), 0..1),
+                Progress::Starting => (t("Starting Codex…"), 1..2),
+                Progress::Working => (t("Codex is creating your companion…"), 2..4),
+                Progress::Status(text) => (text.as_str(), 2..4),
                 Progress::Cancelling => (t("Cancelling companion creation…"), 0..0),
-                Progress::Importing => (t("Importing the generated companion…"), 3..4),
+                Progress::Importing => (t("Importing the generated companion…"), 4..5),
             };
             let secs = started.elapsed().as_secs();
             (
@@ -188,7 +189,7 @@ pub(super) fn job(cx: &App) -> Option<Div> {
             ui::champagne(),
             None,
         ),
-        State::Failed { message } => (
+        State::Failed { message, .. } => (
             t("Could not create the companion"),
             message.clone(),
             ui::danger(),
@@ -201,10 +202,17 @@ pub(super) fn job(cx: &App) -> Option<Div> {
             None,
         ),
     };
+    let failure_folder = match hatch::state(cx) {
+        State::Failed { run_dir, .. } => run_dir.clone(),
+        _ => None,
+    };
     let can_cancel = matches!(
         hatch::state(cx),
         State::Running {
-            status: Progress::Starting | Progress::Working | Progress::Status(_),
+            status: Progress::PreparingTools
+                | Progress::Starting
+                | Progress::Working
+                | Progress::Status(_),
             ..
         }
     );
@@ -237,6 +245,7 @@ pub(super) fn job(cx: &App) -> Option<Div> {
                 card.child(
                     h_flex().gap_2().flex_wrap().children(
                         [
+                            t("Preparing tools…"),
                             t("Preparing"),
                             t("Imagining the look"),
                             t("Drawing poses"),
@@ -257,7 +266,24 @@ pub(super) fn job(cx: &App) -> Option<Div> {
                     ),
                 )
             })
-            .child(div().text_xs().text_color(ui::fg()).child(detail)),
+            .child(div().text_xs().text_color(ui::fg()).child(detail))
+            .when_some(failure_folder, |card, path| {
+                card.child(div().text_xs().text_color(ui::muted()).child(format!(
+                    "{}: {}",
+                    t("Run folder"),
+                    path.display()
+                )))
+                .child(
+                    h_flex().child(
+                        Button::new("pet-hatch-open-run-folder")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .label(t("Open folder"))
+                            .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                    ),
+                )
+            }),
     )
 }
 

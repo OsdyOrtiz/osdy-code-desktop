@@ -245,7 +245,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Uses the Codex CLI and the hatch-pet skill. It can take about 30 minutes and uses your Codex plan. Your description and any reference image are sent to Codex." => {
             "Usa la CLI de Codex y la habilidad hatch-pet. Puede tardar unos 30 minutos y consume parte de tu plan de Codex. La descripción y la imagen de referencia, si agregas una, se envían a Codex."
         }
+        "Preparing tools…" => "Preparando herramientas…",
         "Starting Codex…" => "Iniciando Codex…",
+        "Run folder" => "Carpeta de generación",
         "Codex is creating your companion…" => "Codex está creando tu compañero de trabajo…",
         "Cancelling companion creation…" => "Cancelando la creación del compañero de trabajo…",
         "Importing the generated companion…" => "Importando el compañero de trabajo generado…",
@@ -288,11 +290,18 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Could not import the generated companion" => {
             "No se pudo importar el compañero de trabajo generado"
         }
-        "The companion package must contain regular files inside the run folder" => {
-            "El paquete del compañero de trabajo debe contener archivos normales dentro de la carpeta de generación"
+        "Codex finished without creating the companion" => {
+            "Codex terminó sin crear el compañero de trabajo"
         }
-        "The generated companion must be a v2 package with spritesheet.webp" => {
-            "El compañero de trabajo generado debe ser un paquete v2 con spritesheet.webp"
+        "Could not save the Codex run logs" => "No se pudieron guardar los registros de Codex",
+        "Could not prepare the companion's Python tools" => {
+            "No se pudieron preparar las herramientas de Python del compañero de trabajo"
+        }
+        "Check that uv or Python 3 can install Pillow, then try again." => {
+            "Comprueba que uv o Python 3 puedan instalar Pillow y vuelve a intentarlo."
+        }
+        "Install uv or Python 3 with venv support, then try again." => {
+            "Instala uv o Python 3 con soporte para venv y vuelve a intentarlo."
         }
         "A pixel figure gets up and stretches. The clock starts when the app opens; changing how often keeps counting from then." => {
             "Una figura pixelada se levanta y se estira. El reloj empieza al abrir la aplicación; si cambias el intervalo, se sigue contando desde ese momento."
