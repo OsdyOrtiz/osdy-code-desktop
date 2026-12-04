@@ -4292,6 +4292,8 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn pets_max_size_stage_artwork_stays_inside_its_well_and_window(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gentle_core::pets::PetSize;
         use gpui_kit::{Bounds, ScrollDelta, ScrollEvent, point, px, size};
         with_manual_workspace(cx, |workspace, path, cx| {
             install_max_size_pet(path, cx);
@@ -4314,14 +4316,28 @@ pub(super) mod tests {
                     });
                     cx.run_until_parked();
                 }
-                let sprite = cx
-                    .debug_bounds("pets-stage-artwork")
-                    .expect("preview artwork");
-                let well = cx.debug_bounds("pets-stage-well").expect("preview well");
-                let width_for_height = sprite.size.height * (192. / 208.);
-                assert!((sprite.size.width - width_for_height).abs() <= px(1.));
-                assert_pet_inside(sprite, well);
-                assert_pet_inside(sprite, Bounds::new(point(px(0.), px(0.)), viewport));
+                let mut previous = px(0.);
+                for percent in [55., 75., 100., 150.] {
+                    cx.update(|_, cx| {
+                        let mut settings = pets::settings(cx).clone();
+                        settings.size = PetSize::from_percent(percent);
+                        pets::set(settings, cx);
+                    });
+                    cx.run_until_parked();
+                    let sprite = cx
+                        .debug_bounds("pets-stage-artwork")
+                        .expect("preview artwork");
+                    let well = cx.debug_bounds("pets-stage-well").expect("preview well");
+                    let width_for_height = sprite.size.height * (192. / 208.);
+                    assert!((sprite.size.width - width_for_height).abs() <= px(1.));
+                    assert!(
+                        sprite.size.width > previous,
+                        "preview did not grow at {percent}% for {viewport:?}"
+                    );
+                    assert_pet_inside(sprite, well);
+                    assert_pet_inside(sprite, Bounds::new(point(px(0.), px(0.)), viewport));
+                    previous = sprite.size.width;
+                }
             }
         });
     }

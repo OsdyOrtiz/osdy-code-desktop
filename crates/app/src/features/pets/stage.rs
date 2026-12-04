@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use gentle_core::pets::{PetState, frame_at};
+use gentle_core::pets::{PetSize, PetState, frame_at};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -68,17 +68,19 @@ impl Render for Stage {
         let settings = super::settings(cx);
         let messages = settings.messages;
         let has_pet = settings.pick(super::packages(cx)).is_some();
-        // Fit the preview in the scrollable settings panel rather than letting
-        // a zoomed sprite push its lower edge past the visible part of the page.
+        // Fit the largest pose to the preview first so every slider step can
+        // still change the artwork size in a shorter or narrower window.
         let viewport = window.viewport_size();
         let rem = window.rem_size();
         let bubble_height = rems(3.).to_pixels(rem);
         let padding = rems(1.).to_pixels(rem);
-        let desired = sprite_size(super::size(cx).scale() * 1.65 * f32::from(rem) / 16.);
-        let ratio = desired.width / desired.height;
+        let max_size = PetSize::from_percent(PetSize::MAX_PERCENT.into());
+        let fraction = super::size(cx).scale() / max_size.scale();
+        let largest = sprite_size(max_size.scale() * 1.65 * f32::from(rem) / 16.);
+        let ratio = largest.width / largest.height;
         let well_height = viewport.height * 0.4;
         let artwork_height = (well_height - bubble_height - padding).max(px(1.));
-        let artwork_width = desired.width.min(artwork_height * ratio);
+        let artwork_width = largest.width.min(artwork_height * ratio) * fraction;
         let reduce_motion = cx.reduce_motion();
         let pose = self
             .preview
@@ -148,7 +150,7 @@ impl Render for Stage {
                                 div()
                                     .relative()
                                     .w(artwork_width)
-                                    .max_w_full()
+                                    .max_w(relative(fraction))
                                     .aspect_ratio(ratio)
                                     .child(
                                         img(ImageSource::Render(image))
