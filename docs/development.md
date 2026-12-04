@@ -312,19 +312,20 @@ On GitHub, the three updater archives have `Osdy-Code-…` display labels. The u
 
 Workflow steps:
 
-1. `version`: reads `[workspace.package] version` from `Cargo.toml`. On a tag, it fails if `GITHUB_REF_NAME != v<version>`; on `workflow_dispatch`, the optional `version` input must match.
+1. `version`: reads `[workspace.package] version` from `Cargo.toml`. On a tag, it fails if `GITHUB_REF_NAME != v<version>`; on `workflow_dispatch`, the optional `version` input must match. A stable version (no `-`) also fails without a non-empty `docs/releases/<version>.md`.
 2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, ad hoc signing `codesign --sign -`, zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`), `packaging/linux/package.sh <target> <v>` (binary, `io.github.osdyortiz.osdy-code-desktop.desktop`, `osdy-code-desktop.png`), and on Windows `cargo build --profile dist`, `Compress-Archive` and `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing).
-3. `release`: checks that all five assets are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag --generate-notes`, title `Osdy Code Desktop <v>`. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
+3. `release`: checks that all five assets are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag`, title `Osdy Code Desktop <v>`, using `docs/releases/<v>.md` as the body (`--notes-file`; only a prerelease with missing or empty notes falls back to `--generate-notes`). The app's **What's new** window downloads and renders these bodies after an update, so they are what people read. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
 
 ### Cutting a release
 
 1. On an up-to-date `main` (a full clone, not shallow), run `scripts/credits.sh`. It regenerates `CREDITS.md`, the list Configuration › About shows, from the git history. If someone appears without an `@login` (or twice), add a line for their address to `.mailmap` and run it again. If the file changed, commit it on its own (`docs(credits): update contributors`).
-2. Change `version` in `[workspace.package]` of the root `Cargo.toml` and run `cargo check` so `Cargo.lock` updates.
-3. Commit only those two files: `release: X.Y.Z`. Push to `main`.
-4. Wait for CI on `main` to pass (and Cache warm, which triggers because `Cargo.lock` changed, so the tag reuses the cache).
-5. Optional: dry run from Actions → Release → Run workflow.
-6. `git tag vX.Y.Z && git push origin vX.Y.Z`.
-7. Check that the release has all six files. Review the generated release notes and edit the GitHub release body so it explains user-facing changes clearly. The app shows this Markdown verbatim as release notes, so use descriptive headings and bullets.
+2. Write `docs/releases/X.Y.Z.md`: every user-visible feature and fix since the previous release, in Markdown (`git log vPREV..main --oneline` is the starting point). Use `##`/`###` headings and bullets; the release title already names the version, so don't repeat it.
+3. Change `version` in `[workspace.package]` of the root `Cargo.toml` and run `cargo check` so `Cargo.lock` updates.
+4. Commit those three files: `release: X.Y.Z`. Push to `main`.
+5. Wait for CI on `main` to pass (and Cache warm, which triggers because `Cargo.lock` changed, so the tag reuses the cache).
+6. Optional: dry run from Actions → Release → Run workflow.
+7. `git tag vX.Y.Z && git push origin vX.Y.Z`.
+8. Check that the release has all six files and the notes as its body. Verify the published body matches the committed notes; the app shows this Markdown verbatim in What's new.
 
 ### Checking What's new
 
@@ -410,7 +411,8 @@ It runs `generate.py` to embed the raccoon in a squircle with a drop shadow and 
 
 - [ ] `main` green in CI.
 - [ ] `scripts/credits.sh` run; `CREDITS.md` committed if it changed.
-- [ ] `version` changed in `[workspace.package]`, `cargo check` run, `release: X.Y.Z` commit with `Cargo.toml` and `Cargo.lock`.
+- [ ] `docs/releases/X.Y.Z.md` lists every new feature and fix.
+- [ ] `version` changed in `[workspace.package]`, `cargo check` run, `release: X.Y.Z` commit with `Cargo.toml`, `Cargo.lock` and the notes.
 - [ ] CI for that commit green (and Cache warm finished).
 - [ ] Optional: Release dry run.
 - [ ] Tag `vX.Y.Z` matching the workspace version, pushed.

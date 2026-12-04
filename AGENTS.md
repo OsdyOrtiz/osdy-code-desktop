@@ -51,4 +51,4 @@ Details, "clean machine" variants and screenshots: [`docs/development.md`](docs/
 
 ## Releasing
 
-`[workspace.package] version` in `Cargo.toml` → commit `release: X.Y.Z` → `main` CI green → tag `vX.Y.Z` → the `release.yml` workflow builds and publishes. Full steps in [`docs/development.md`](docs/development.md).
+Release notes in `docs/releases/X.Y.Z.md` (the app's What's new window shows them) + `[workspace.package] version` in `Cargo.toml` → commit `release: X.Y.Z` → `main` CI green → tag `vX.Y.Z` → the `release.yml` workflow builds and publishes. Full steps in [`docs/development.md`](docs/development.md).

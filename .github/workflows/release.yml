@@ -49,6 +49,12 @@ jobs:
             echo "::error::input version $INPUT_VERSION does not match workspace version $workspace"
             exit 1
           fi
+          # Stable releases publish these notes; the app's What's new window shows them.
+          notes="docs/releases/$workspace.md"
+          if [[ "$workspace" != *-* ]] && ! [[ -f "$notes" && -s "$notes" ]]; then
+            echo "::error::missing release notes docs/releases/$workspace.md"
+            exit 1
+          fi
           echo "version=$workspace" >> "$GITHUB_OUTPUT"
 
   build:
@@ -159,6 +165,10 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: asset-*
@@ -193,6 +203,15 @@ jobs:
         run: |
           flags=()
           [[ "$VERSION" == *-* ]] && flags+=(--prerelease)
+          notes="docs/releases/$VERSION.md"
+          if [[ -f "$notes" && -s "$notes" ]]; then
+            flags+=(--notes-file "$notes")
+          elif [[ "$VERSION" == *-* ]]; then
+            flags+=(--generate-notes)
+          else
+            echo "::error::missing release notes $notes"
+            exit 1
+          fi
           assets=(dist/SHA256SUMS)
           while read -r _ asset; do
             upload="dist/$asset"
@@ -205,5 +224,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "Osdy Code Desktop $VERSION" \
-            --generate-notes \
             "${flags[@]}"
