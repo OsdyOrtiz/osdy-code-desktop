@@ -682,6 +682,23 @@ pub fn clamp_offset(
     )
 }
 
+/// The sprite's logical extent before any viewport fitting.
+pub fn sprite_size(scale: f32) -> (f32, f32) {
+    (CELL_WIDTH as f32 * scale, CELL_HEIGHT as f32 * scale)
+}
+
+/// Whether the desktop popup needs to apply its configured logical size.
+/// Native screen extents are in points on macOS and device pixels on Windows.
+pub fn desktop_size_update(
+    current: (f32, f32),
+    (width, height): (f32, f32),
+    screen_scale: f32,
+) -> Option<(f32, f32)> {
+    let target = (width * screen_scale, height * screen_scale);
+    // Native APIs may quantize the window extent; don't resize over sub-unit rounding.
+    ((current.0 - target.0).abs() >= 1. || (current.1 - target.1).abs() >= 1.).then_some(target)
+}
+
 /// A display's usable desktop area and how many screen units fit in a logical pixel.
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopArea {
@@ -1214,6 +1231,70 @@ mod tests {
         json["desktopPosition"] = serde_json::json!({"x": 1e100, "y": 0});
         assert_eq!(Settings::from_json(&json).place, Place::Window);
         assert_eq!(Settings::from_json(&json).desktop_position, None);
+    }
+
+    #[test]
+    fn desktop_popup_keeps_its_logical_size_across_windows_dpi_changes() {
+        let sprite = sprite_size(PetSize::Large.scale());
+        assert_eq!(sprite, (144., 156.));
+        assert_eq!(sprite.0 * 208., sprite.1 * 192.);
+        let logical = (244., sprite.1 + 48. + 4.);
+        let origin_before = (700., 100.);
+        let origin_after = (1000., 100.);
+        for target_scale in [1.5, 2.] {
+            let areas = [
+                DesktopArea {
+                    origin: (0., 0.),
+                    size: (1000., 800.),
+                    scale: 1.,
+                },
+                DesktopArea {
+                    origin: (1000., 0.),
+                    size: (1200., 900.),
+                    scale: target_scale,
+                },
+            ];
+            let before = desktop_origin(Some(origin_before), logical, &areas).unwrap();
+            let after = desktop_origin(Some(origin_after), logical, &areas).unwrap();
+            assert!(before.0 < areas[1].origin.0);
+            assert_eq!(after, origin_after);
+            assert_eq!(desktop_size_update(logical, logical, 1.), None);
+
+            // The move itself preserves the physical extent until the DPI update.
+            let native = desktop_size_update(logical, logical, target_scale).unwrap_or(logical);
+            assert_eq!((native.0 / target_scale, native.1 / target_scale), logical);
+            assert_eq!(desktop_size_update(native, logical, target_scale), None);
+            assert_eq!(desktop_size_update(native, logical, 1.), Some(logical));
+        }
+    }
+
+    #[test]
+    fn desktop_popup_size_in_appkit_points_does_not_use_the_backing_scale() {
+        let sprite = sprite_size(PetSize::Large.scale());
+        let logical = (244., sprite.1 + 48. + 4.);
+        let before = (700., 100.);
+        let after = (1000., 100.);
+        let areas = [
+            DesktopArea {
+                origin: (0., 0.),
+                size: (1000., 800.),
+                scale: 1.,
+            },
+            DesktopArea {
+                origin: (1000., 0.),
+                size: (1200., 900.),
+                scale: 1.,
+            },
+        ];
+        assert_eq!(desktop_origin(Some(before), logical, &areas), Some(before));
+        assert_eq!(desktop_origin(Some(after), logical, &areas), Some(after));
+        // On both the 1x and 2x displays the sample and requested size are points.
+        assert_eq!(desktop_size_update(logical, logical, 1.), None);
+        assert_eq!(
+            desktop_size_update((122., 104.), logical, 1.),
+            Some(logical)
+        );
+        assert_eq!(desktop_size_update((244., 166.), (244., 166.4), 1.), None);
     }
 
     #[test]

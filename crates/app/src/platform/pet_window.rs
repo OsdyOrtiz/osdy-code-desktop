@@ -8,6 +8,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub struct Sample {
     pub cursor: Point<Pixels>,
     pub frame: Bounds<Pixels>,
+    /// Native screen units per GPUI logical pixel, not the backing scale on AppKit.
+    pub screen_scale: f32,
     pub left_down: bool,
 }
 
@@ -94,6 +96,7 @@ mod native {
                 ),
                 size(px(frame.size.width as f32), px(frame.size.height as f32)),
             ),
+            screen_scale: 1.,
             left_down: NSEvent::pressedMouseButtons() & 1 != 0,
         })
     }
@@ -131,7 +134,7 @@ mod native {
     use gpui_kit::{App, Window};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
-    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -240,6 +243,11 @@ mod native {
             GetWindowRect(hwnd, &mut frame).ok()?;
             GetCursorPos(&mut cursor).ok()?;
         }
+        // Read the HWND's current DPI after any move, not GPUI's cached scale.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 {
+            return None;
+        }
         Some(Sample {
             cursor: point(px(cursor.x as f32), px(cursor.y as f32)),
             frame: Bounds::new(
@@ -249,6 +257,7 @@ mod native {
                     px((frame.bottom - frame.top) as f32),
                 ),
             ),
+            screen_scale: dpi as f32 / 96.,
             left_down: unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0,
         })
     }
@@ -272,16 +281,15 @@ mod native {
 
     pub fn resize(window: &Window, size: Size<Pixels>) {
         if let Some(hwnd) = host(window) {
-            let scale = window.scale_factor();
-            // SAFETY: live HWND on its UI thread; resize without activating the pet.
+            // SAFETY: live HWND on its UI thread; size is already in device pixels.
             let _ = unsafe {
                 SetWindowPos(
                     hwnd,
                     None,
                     0,
                     0,
-                    (f32::from(size.width) * scale).round() as i32,
-                    (f32::from(size.height) * scale).round() as i32,
+                    f32::from(size.width).round() as i32,
+                    f32::from(size.height).round() as i32,
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
                 )
             };

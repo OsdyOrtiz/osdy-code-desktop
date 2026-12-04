@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gentle_core::pets::{PetSize, PetState, desktop_origin, drag_state};
+use gentle_core::pets::{PetSize, PetState, desktop_origin, desktop_size_update, drag_state};
 use gpui_kit::*;
 
 use super::{
@@ -176,6 +176,23 @@ fn fit(window: &Window, cx: &App, position: Option<Point<Pixels>>, size: PetSize
     }
 }
 
+fn sync_size(window: &Window, sample: &pet_window::Sample, pet: PetSize) -> bool {
+    let logical = dimensions(pet);
+    if let Some((width, height)) = desktop_size_update(
+        (
+            sample.frame.size.width.into(),
+            sample.frame.size.height.into(),
+        ),
+        (logical.width.into(), logical.height.into()),
+        sample.screen_scale,
+    ) {
+        pet_window::resize(window, size(px(width), px(height)));
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) struct Sprite {
     _poll: Task<()>,
     size: PetSize,
@@ -208,6 +225,9 @@ impl Sprite {
             settings.desktop_position.map(|(x, y)| point(px(x), px(y))),
             size,
         );
+        if let Some(sample) = pet_window::sample(window) {
+            sync_size(window, &sample, size);
+        }
         let poll = cx.spawn_in(window, async move |pet, cx| {
             loop {
                 cx.background_executor()
@@ -231,7 +251,12 @@ impl Sprite {
         }
     }
 
-    pub(super) fn bounds(&self, viewport: Size<Pixels>) -> Bounds<Pixels> {
+    pub(super) fn viewport(&self) -> Size<Pixels> {
+        dimensions(self.size)
+    }
+
+    pub(super) fn bounds(&self) -> Bounds<Pixels> {
+        let viewport = self.viewport();
         let sprite = sprite_size(self.size.scale());
         Bounds::new(
             point(
@@ -263,7 +288,7 @@ impl Sprite {
     }
 
     /// Update input and return the pointer in local logical coordinates and
-    /// whether the drag animation changed state.
+    /// whether the layout or drag needs a repaint.
     pub(super) fn poll(
         &mut self,
         window: &mut Window,
@@ -273,24 +298,30 @@ impl Sprite {
             return (None, false);
         };
         let size = super::settings(cx).size;
-        if size != self.size {
+        let mut changed = size != self.size;
+        if changed {
             self.size = size;
-            pet_window::resize(window, dimensions(size));
             fit(window, cx, Some(sample.frame.origin), size);
-            if let Some(current) = pet_window::sample(window) {
-                sample = current;
-            }
+            let Some(current) = pet_window::sample(window) else {
+                return (None, changed);
+            };
+            sample = current;
         }
-        let mut changed = false;
+        // Correct the native extent even when settings did not change (e.g. DPI).
+        changed |= sync_size(window, &sample, size);
         if let Some(drag) = self.drag.as_mut() {
             let origin = sample.cursor - drag.grab;
             if sample.left_down {
                 if drag.cursor != sample.cursor {
-                    let state = drag_state((sample.cursor.x - drag.cursor.x).into(), drag.state);
-                    changed = state != drag.state;
-                    drag.state = state;
+                    drag.state = drag_state((sample.cursor.x - drag.cursor.x).into(), drag.state);
                     drag.cursor = sample.cursor;
                     pet_window::move_to(window, origin);
+                    // The move itself is size-free. If GPUI didn't preserve the
+                    // logical size, correct it using the DPI of the HWND now.
+                    if let Some(current) = pet_window::sample(window) {
+                        sync_size(window, &current, size);
+                    }
+                    changed = true;
                 }
                 return (None, changed);
             }
@@ -298,6 +329,11 @@ impl Sprite {
             fit(window, cx, Some(origin), size);
             if let Some(current) = pet_window::sample(window) {
                 sample = current;
+                if sync_size(window, &sample, size)
+                    && let Some(resized) = pet_window::sample(window)
+                {
+                    sample = resized;
+                }
                 let position = Some((sample.frame.origin.x.into(), sample.frame.origin.y.into()));
                 let mut settings = super::settings(cx).clone();
                 if settings.desktop_position != position {
@@ -308,15 +344,8 @@ impl Sprite {
             changed = true;
         }
         let delta = sample.cursor - sample.frame.origin;
-        let viewport = window.viewport_size();
-        if sample.frame.size.width <= px(0.) || sample.frame.size.height <= px(0.) {
-            return (None, changed);
-        }
-        let relative = point(
-            viewport.width * (f32::from(delta.x) / f32::from(sample.frame.size.width)),
-            viewport.height * (f32::from(delta.y) / f32::from(sample.frame.size.height)),
-        );
-        let interactive = self.bounds(viewport).contains(&relative)
+        let relative = point(delta.x / sample.screen_scale, delta.y / sample.screen_scale);
+        let interactive = self.bounds().contains(&relative)
             || self.bubble.is_some_and(|bounds| bounds.contains(&relative));
         pet_window::set_click_through(window, !interactive);
         (Some(relative), changed)

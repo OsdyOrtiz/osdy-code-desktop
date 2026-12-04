@@ -44,10 +44,8 @@ struct Pointer {
 }
 
 pub(super) fn sprite_size(scale: f32) -> Size<Pixels> {
-    size(
-        px(CELL_WIDTH as f32 * scale),
-        px(CELL_HEIGHT as f32 * scale),
-    )
+    let (width, height) = pets::sprite_size(scale);
+    size(px(width), px(height))
 }
 
 fn pet_size(scale: f32, viewport: Size<Pixels>) -> Size<Pixels> {
@@ -153,7 +151,7 @@ impl PetOverlay {
             return;
         };
         let (pointer, changed) = desktop.poll(window, cx);
-        let sprite = desktop.bounds(window.viewport_size());
+        let sprite = desktop.bounds();
         let moved = pointer.is_some_and(|position| {
             self.track_pointer(position)
                 && self.state == PetState::Idle
@@ -354,6 +352,11 @@ impl Render for PetOverlay {
             self.since = Instant::now();
         }
         let viewport = window.viewport_size();
+        #[cfg(any(target_os = "macos", windows))]
+        let viewport = self
+            .desktop
+            .as_ref()
+            .map_or(viewport, |sprite| sprite.viewport());
         let settings = super::settings(cx);
         let pet = pet_size(settings.size.scale(), viewport);
         let (right, bottom) = self.drag.as_ref().map_or_else(
@@ -377,7 +380,7 @@ impl Render for PetOverlay {
         let bounds = self
             .desktop
             .as_ref()
-            .map_or(bounds, |sprite| sprite.bounds(viewport));
+            .map_or(bounds, |sprite| sprite.bounds());
 
         let bubble = self
             .bubbles
@@ -485,7 +488,14 @@ impl Render for PetOverlay {
                         }
                     }),
                 )
-                .child(img(ImageSource::Render(image)).size_full());
+                .child(
+                    img(ImageSource::Render(image))
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .w(bounds.size.width)
+                        .h(bounds.size.height),
+                );
             return div()
                 .size_full()
                 .child(sprite)
