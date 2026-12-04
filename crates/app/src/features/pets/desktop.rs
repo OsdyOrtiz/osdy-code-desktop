@@ -198,6 +198,8 @@ pub(super) struct Sprite {
     size: PetSize,
     drag: Option<Drag>,
     bubble: Option<Bounds<Pixels>>,
+    #[cfg(target_os = "macos")]
+    backing_scale: Option<f32>,
 }
 
 struct Drag {
@@ -217,6 +219,8 @@ impl Sprite {
                 size,
                 drag: None,
                 bubble: None,
+                #[cfg(target_os = "macos")]
+                backing_scale: None,
             };
         }
         fit(
@@ -248,6 +252,8 @@ impl Sprite {
             size,
             drag: None,
             bubble: None,
+            #[cfg(target_os = "macos")]
+            backing_scale: None,
         }
     }
 
@@ -294,6 +300,13 @@ impl Sprite {
         window: &mut Window,
         cx: &mut App,
     ) -> (Option<Point<Pixels>>, bool) {
+        let input = self.poll_input(window, cx);
+        #[cfg(target_os = "macos")]
+        pet_window::sync_backing(window, cx, &mut self.backing_scale);
+        input
+    }
+
+    fn poll_input(&mut self, window: &Window, cx: &mut App) -> (Option<Point<Pixels>>, bool) {
         let Some(mut sample) = pet_window::sample(window) else {
             return (None, false);
         };
@@ -308,7 +321,13 @@ impl Sprite {
             sample = current;
         }
         // Correct the native extent even when settings did not change (e.g. DPI).
-        changed |= sync_size(window, &sample, size);
+        if sync_size(window, &sample, size) {
+            changed = true;
+            #[cfg(target_os = "macos")]
+            if let Some(current) = pet_window::sample(window) {
+                sample = current;
+            }
+        }
         if let Some(drag) = self.drag.as_mut() {
             let origin = sample.cursor - drag.grab;
             if sample.left_down {
@@ -343,8 +362,7 @@ impl Sprite {
             }
             changed = true;
         }
-        let delta = sample.cursor - sample.frame.origin;
-        let relative = point(delta.x / sample.screen_scale, delta.y / sample.screen_scale);
+        let relative = sample.relative_cursor();
         let interactive = self.bounds().contains(&relative)
             || self.bubble.is_some_and(|bounds| bounds.contains(&relative));
         pet_window::set_click_through(window, !interactive);

@@ -699,6 +699,20 @@ pub fn desktop_size_update(
     ((current.0 - target.0).abs() >= 1. || (current.1 - target.1).abs() >= 1.).then_some(target)
 }
 
+/// Whether to resynchronize the desktop popup's GPUI scene and native drawable.
+pub fn desktop_backing_needs_refresh(
+    previous: Option<f32>,
+    screen: f32,
+    scene: f32,
+    layer: Option<f32>,
+) -> bool {
+    screen.is_finite()
+        && screen > 0.
+        && (previous != Some(screen)
+            || scene != screen
+            || layer.is_some_and(|scale| scale != screen))
+}
+
 /// A display's usable desktop area and how many screen units fit in a logical pixel.
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopArea {
@@ -1295,6 +1309,35 @@ mod tests {
             Some(logical)
         );
         assert_eq!(desktop_size_update((244., 166.), (244., 166.4), 1.), None);
+    }
+
+    #[test]
+    fn desktop_backing_refreshes_on_initial_observation_and_scale_changes() {
+        assert!(desktop_backing_needs_refresh(None, 2., 2., Some(2.)));
+        // Even agreeing scales don't prove that the drawable extent was updated.
+        for (before, after) in [(1., 2.), (2., 1.)] {
+            assert!(desktop_backing_needs_refresh(
+                Some(before),
+                after,
+                after,
+                Some(after)
+            ));
+        }
+    }
+
+    #[test]
+    fn desktop_backing_refreshes_when_either_side_missed_the_change() {
+        assert!(desktop_backing_needs_refresh(Some(2.), 2., 1., Some(2.)));
+        assert!(desktop_backing_needs_refresh(Some(2.), 2., 2., Some(1.)));
+        assert!(!desktop_backing_needs_refresh(Some(2.), 2., 2., Some(2.)));
+        assert!(!desktop_backing_needs_refresh(Some(2.), 2., 2., None));
+        assert!(!desktop_backing_needs_refresh(Some(2.), 0., 2., Some(2.)));
+        assert!(!desktop_backing_needs_refresh(
+            Some(2.),
+            f32::NAN,
+            2.,
+            Some(2.)
+        ));
     }
 
     #[test]

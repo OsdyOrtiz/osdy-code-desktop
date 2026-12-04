@@ -11,29 +11,78 @@ pub struct Sample {
     /// Native screen units per GPUI logical pixel, not the backing scale on AppKit.
     pub screen_scale: f32,
     pub left_down: bool,
+    #[cfg(target_os = "macos")]
+    relative_cursor: Point<Pixels>,
 }
 
+impl Sample {
+    pub fn relative_cursor(&self) -> Point<Pixels> {
+        #[cfg(target_os = "macos")]
+        {
+            self.relative_cursor
+        }
+        #[cfg(windows)]
+        {
+            let delta = self.cursor - self.frame.origin;
+            point(delta.x / self.screen_scale, delta.y / self.screen_scale)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use native::sync_backing;
 pub use native::{areas, initialize, move_to, resize, sample, set_click_through};
 
 #[cfg(target_os = "macos")]
 mod native {
-    use gentle_core::pets::DesktopArea;
+    use gentle_core::pets::{DesktopArea, desktop_backing_needs_refresh};
     use gpui_kit::{App, Window};
-    use objc2::MainThreadMarker;
     use objc2::rc::Retained;
+    use objc2::{MainThreadMarker, Message, msg_send};
     use objc2_app_kit::{NSEvent, NSPanel, NSScreen, NSView, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSSize};
 
     use super::*;
 
-    fn host(window: &Window) -> Option<Retained<NSWindow>> {
+    fn view(window: &Window) -> Option<&NSView> {
         let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
         else {
             return None;
         };
         // GPUI owns this AppKit view for the lifetime of `window`.
-        let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-        view.window()
+        Some(unsafe { handle.ns_view.cast().as_ref() })
+    }
+
+    fn host(window: &Window) -> Option<Retained<NSWindow>> {
+        view(window)?.window()
+    }
+
+    pub fn sync_backing(window: &Window, cx: &App, previous: &mut Option<f32>) {
+        let Some(view) = view(window) else { return };
+        let Some(screen) = view.window().and_then(|host| host.screen()) else {
+            return;
+        };
+        // GPUI 0.3.11 reads the NSScreen scale (not the AppKit point-to-point
+        // factor used for the logical window frame and input).
+        let screen = screen.backingScaleFactor() as f32;
+        let layer = view.layer().map(|layer| layer.contentsScale() as f32);
+        if !desktop_backing_needs_refresh(*previous, screen, window.scale_factor(), layer) {
+            return;
+        }
+        *previous = Some(screen);
+        let view = view.retain();
+        cx.foreground_executor()
+            .spawn(async move {
+                if view.window().is_some() {
+                    // GPUI's NSView override repairs contentsScale, drawableSize
+                    // and its cached scene/viewport via the resize callback. Run
+                    // it after the current GPUI window update so that callback
+                    // can update the window rather than reentering a borrowed one.
+                    // SAFETY: this is GPUI's retained NSView, on the main thread.
+                    let _: () = unsafe { msg_send![&*view, viewDidChangeBackingProperties] };
+                }
+            })
+            .detach();
     }
 
     fn primary_top() -> Option<f64> {
@@ -85,9 +134,15 @@ mod native {
 
     pub fn sample(window: &Window) -> Option<Sample> {
         let top = primary_top()?;
-        let frame = host(window)?.frame();
+        let host = host(window)?;
+        let frame = host.frame();
         let cursor = NSEvent::mouseLocation();
+        // Same coordinate space as GPUI's AppKit mouse events: content points,
+        // independent of the display's backing scale.
+        let local = host.convertPointFromScreen(cursor);
+        let height = host.contentView()?.frame().size.height;
         Some(Sample {
+            relative_cursor: point(px(local.x as f32), px((height - local.y) as f32)),
             cursor: point(px(cursor.x as f32), px((top - cursor.y) as f32)),
             frame: Bounds::new(
                 point(
