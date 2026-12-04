@@ -28,8 +28,6 @@ pub const COLUMNS: u32 = 8;
 pub const FAILED_HOLD_MS: u64 = 4_000;
 /// Largest manifest accepted, so a stray huge file is never parsed.
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-/// Bound deletion's artwork check to the same sprite size as ZIP sharing.
-const MAX_DELETE_SPRITE_BYTES: u64 = 32 * 1024 * 1024;
 /// Longest pet id accepted; it names a folder on import.
 const MAX_ID_LEN: usize = 64;
 
@@ -414,20 +412,17 @@ impl DeleteIdentity {
 
 fn sprite_fingerprint(mut file: fs::File) -> Result<u64, PetError> {
     let len = file.metadata().map_err(delete_io)?.len();
-    if len > MAX_DELETE_SPRITE_BYTES {
-        return Err(PetError::Delete(
-            "spritesheet is too large to verify for deletion".into(),
-        ));
-    }
-    let mut remaining = len as usize;
+    // Stream only the length observed on open. Folder imports are not
+    // limited by the shareable ZIP size, and the buffer stays fixed.
+    let mut remaining = len;
     let mut hasher = DefaultHasher::new();
     len.hash(&mut hasher);
     let mut buffer = [0; 8192];
     while remaining > 0 {
-        let chunk = remaining.min(buffer.len());
+        let chunk = remaining.min(buffer.len() as u64) as usize;
         file.read_exact(&mut buffer[..chunk]).map_err(delete_io)?;
         hasher.write(&buffer[..chunk]);
-        remaining -= chunk;
+        remaining -= chunk as u64;
     }
     if file.take(1).read(&mut buffer[..1]).map_err(delete_io)? != 0 {
         return Err(PetError::ChangedSinceConfirmation);
@@ -1348,6 +1343,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn deletes_a_large_companion_that_was_imported_from_a_folder() {
+        let fixture = DeleteFixture::new("delete-large-artwork");
+        let source = fixture.0.join("source");
+        let store = fixture.0.join("pets");
+        write_pet(&source, &manifest("moth", 1), "sheet.png", (1536, 1872));
+        let original = source.join("sheet.png");
+        // Keep the PNG intact and pad its file past the ZIP sharing limit.
+        let len = 33 * 1024 * 1024;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&original)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let installed = import_package(&source, &store).unwrap();
+        let confirmed = DeleteIdentity::capture(&installed).unwrap();
+
+        delete_package(&store, &confirmed, |_| Ok(())).unwrap();
+
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        assert_eq!(fs::metadata(original).unwrap().len(), len);
     }
 
     #[test]
