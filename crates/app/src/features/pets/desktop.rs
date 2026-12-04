@@ -158,9 +158,10 @@ fn sync(cx: &mut App) {
 
 fn dimensions(pet: PetSize) -> Size<Pixels> {
     let sprite = sprite_size(pet.scale());
+    // Round the outer extent up, not the artwork or its hitbox.
     size(
-        sprite.width.max(BUBBLE_WIDTH),
-        sprite.height + BUBBLE_HEIGHT + BUBBLE_GAP,
+        sprite.width.max(BUBBLE_WIDTH).ceil(),
+        (sprite.height + BUBBLE_HEIGHT + BUBBLE_GAP).ceil(),
     )
 }
 
@@ -175,7 +176,7 @@ fn fit(window: &Window, cx: &App, position: Option<Point<Pixels>>, size: PetSize
     }
 }
 
-fn sync_size(window: &Window, sample: &pet_window::Sample, pet: PetSize) -> bool {
+fn sync_size(window: &Window, sample: &pet_window::Sample, pet: PetSize, cx: &App) -> bool {
     let logical = dimensions(pet);
     if let Some((width, height)) = desktop_size_update(
         (
@@ -185,7 +186,7 @@ fn sync_size(window: &Window, sample: &pet_window::Sample, pet: PetSize) -> bool
         (logical.width.into(), logical.height.into()),
         sample.screen_scale,
     ) {
-        pet_window::resize(window, size(px(width), px(height)));
+        pet_window::resize(window, size(px(width), px(height)), cx);
         true
     } else {
         false
@@ -229,7 +230,7 @@ impl Sprite {
             size,
         );
         if let Some(sample) = pet_window::sample(window) {
-            sync_size(window, &sample, size);
+            sync_size(window, &sample, size, cx);
         }
         let poll = cx.spawn_in(window, async move |pet, cx| {
             loop {
@@ -266,7 +267,7 @@ impl Sprite {
         Bounds::new(
             point(
                 (viewport.width - sprite.width) / 2.,
-                viewport.height - sprite.height,
+                BUBBLE_HEIGHT + BUBBLE_GAP,
             ),
             sprite,
         )
@@ -311,18 +312,16 @@ impl Sprite {
         };
         let size = super::size(cx);
         let mut changed = size != self.size;
-        if changed {
-            self.size = size;
-            fit(window, cx, Some(sample.frame.origin), size);
-            let Some(current) = pet_window::sample(window) else {
-                return (None, changed);
-            };
-            sample = current;
-        }
+        self.size = size;
         // Correct the native extent even when settings did not change (e.g. DPI).
-        if sync_size(window, &sample, size) {
-            changed = true;
-            #[cfg(target_os = "macos")]
+        // Clamp after the resize so a native change in the frame origin cannot
+        // leave a newly enlarged popup past the display edge.
+        let resized = sync_size(window, &sample, size, cx);
+        changed |= resized;
+        if changed {
+            if self.drag.is_none() {
+                fit(window, cx, Some(sample.frame.origin), size);
+            }
             if let Some(current) = pet_window::sample(window) {
                 sample = current;
             }
@@ -337,7 +336,7 @@ impl Sprite {
                     // The move itself is size-free. If GPUI didn't preserve the
                     // logical size, correct it using the DPI of the HWND now.
                     if let Some(current) = pet_window::sample(window) {
-                        sync_size(window, &current, size);
+                        sync_size(window, &current, size, cx);
                     }
                     changed = true;
                 }
@@ -347,7 +346,7 @@ impl Sprite {
             fit(window, cx, Some(origin), size);
             if let Some(current) = pet_window::sample(window) {
                 sample = current;
-                if sync_size(window, &sample, size)
+                if sync_size(window, &sample, size, cx)
                     && let Some(resized) = pet_window::sample(window)
                 {
                     sample = resized;
@@ -366,5 +365,58 @@ impl Sprite {
             || self.bubble.is_some_and(|bounds| bounds.contains(&relative));
         pet_window::set_click_through(window, !interactive);
         (Some(relative), changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUBBLE_GAP, BUBBLE_HEIGHT, BUBBLE_WIDTH, PetSize, Sprite};
+    use gentle_core::pets::{DesktopArea, desktop_origin, desktop_size_update};
+    use gpui_kit::{Task, point, px};
+
+    #[test]
+    fn pets_max_size_desktop_geometry_contains_the_artwork_bubble_and_hitbox() {
+        for (percent, width, height) in [
+            (25., 48., 52.),
+            (55., 105.6, 114.4),
+            (100., 192., 208.),
+            (150., 288., 312.),
+        ] {
+            let sprite = Sprite {
+                _poll: Task::ready(()),
+                size: PetSize::from_percent(percent),
+                drag: None,
+                bubble: None,
+                #[cfg(target_os = "macos")]
+                backing_scale: None,
+            };
+            let extent = sprite.viewport();
+            let bounds = sprite.bounds();
+            assert!((f32::from(bounds.size.width) - width).abs() < 0.001);
+            assert!((f32::from(bounds.size.height) - height).abs() < 0.001);
+            assert!(bounds.left() >= px(0.) && bounds.right() <= extent.width);
+            assert!(
+                bounds.top() >= BUBBLE_HEIGHT + BUBBLE_GAP,
+                "{percent}%: {bounds:?}"
+            );
+            assert!(bounds.bottom() <= extent.height);
+            assert!(extent.width >= BUBBLE_WIDTH);
+            assert!(bounds.contains(&bounds.center()));
+            assert!(!bounds.contains(&point(bounds.center().x, bounds.top() - px(1.))));
+            assert!(!bounds.contains(&point(bounds.right() + px(1.), bounds.center().y)));
+            let logical = (extent.width.into(), extent.height.into());
+            for scale in [1., 1.5, 2.] {
+                let area = DesktopArea {
+                    origin: (-1600., 0.),
+                    size: (1600., 900.),
+                    scale,
+                };
+                let native = desktop_size_update((244., 208.), logical, scale).unwrap();
+                assert_eq!(native, (logical.0 * scale, logical.1 * scale));
+                assert_eq!(desktop_size_update(native, logical, scale), None);
+                let origin = desktop_origin(Some((-1., 899.)), logical, &[area]).unwrap();
+                assert_eq!((origin.0 + native.0, origin.1 + native.1), (0., 900.));
+            }
+        }
     }
 }

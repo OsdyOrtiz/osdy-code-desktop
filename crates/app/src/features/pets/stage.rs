@@ -68,7 +68,17 @@ impl Render for Stage {
         let settings = super::settings(cx);
         let messages = settings.messages;
         let has_pet = settings.pick(super::packages(cx)).is_some();
-        let pet = sprite_size(super::size(cx).scale() * 1.65 * f32::from(window.rem_size()) / 16.);
+        // Fit the preview in the scrollable settings panel rather than letting
+        // a zoomed sprite push its lower edge past the visible part of the page.
+        let viewport = window.viewport_size();
+        let rem = window.rem_size();
+        let bubble_height = rems(3.).to_pixels(rem);
+        let padding = rems(1.).to_pixels(rem);
+        let desired = sprite_size(super::size(cx).scale() * 1.65 * f32::from(rem) / 16.);
+        let ratio = desired.width / desired.height;
+        let well_height = viewport.height * 0.4;
+        let artwork_height = (well_height - bubble_height - padding).max(px(1.));
+        let artwork_width = desired.width.min(artwork_height * ratio);
         let reduce_motion = cx.reduce_motion();
         let pose = self
             .preview
@@ -106,9 +116,10 @@ impl Render for Stage {
             .gap_2()
             .child(
                 ui::well_box()
+                    .debug_selector(|| "pets-stage-well".into())
                     .border_0()
                     .relative()
-                    .min_h(rems(18.))
+                    .min_h(rems(18.).to_pixels(rem).min(well_height))
                     .py_2()
                     .items_center()
                     .justify_center()
@@ -124,7 +135,7 @@ impl Render for Stage {
                             .child(
                                 div()
                                     .w_full()
-                                    .h(rems(3.))
+                                    .h(bubble_height)
                                     .px_3()
                                     .flex()
                                     .justify_center()
@@ -135,13 +146,16 @@ impl Render for Stage {
                             )
                             .child(
                                 div()
-                                    .debug_selector(|| "pets-stage-artwork".into())
-                                    .w(pet.width)
+                                    .relative()
+                                    .w(artwork_width)
                                     .max_w_full()
+                                    .aspect_ratio(ratio)
                                     .child(
                                         img(ImageSource::Render(image))
-                                            .w_full()
-                                            .h(pet.height)
+                                            .debug_selector(|| "pets-stage-artwork".into())
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full()
                                             .object_fit(ObjectFit::Contain),
                                     ),
                             ),

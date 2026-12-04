@@ -4243,6 +4243,89 @@ pub(super) mod tests {
         });
     }
 
+    fn assert_pet_inside(
+        inner: gpui_kit::Bounds<gpui_kit::Pixels>,
+        outer: gpui_kit::Bounds<gpui_kit::Pixels>,
+    ) {
+        assert!(
+            inner.left() >= outer.left()
+                && inner.top() >= outer.top()
+                && inner.right() <= outer.right()
+                && inner.bottom() <= outer.bottom(),
+            "sprite {inner:?} overflows {outer:?}"
+        );
+    }
+
+    fn install_max_size_pet(path: &std::path::Path, cx: &mut gpui_kit::VisualTestContext) {
+        use crate::features::pets;
+        cx.update(|_, cx| {
+            pets::install_test_pet(path.join("settings.json"), cx);
+            let mut json = pets::settings(cx).to_json();
+            json["size"] = serde_json::json!(150);
+            json["position"] = serde_json::json!({"right": 0, "bottom": 0});
+            pets::set(gentle_core::pets::Settings::from_json(&json), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn pets_max_size_overlay_artwork_stays_inside_its_window(cx: &mut TestAppContext) {
+        use gpui_kit::{Bounds, point, px, size};
+        with_manual_workspace(cx, |_, path, cx| {
+            install_max_size_pet(path, cx);
+            let viewport = size(px(720.), px(480.));
+            cx.simulate_resize(viewport);
+            cx.run_until_parked();
+            let sprite = cx
+                .debug_bounds("pet-overlay-artwork")
+                .expect("overlay artwork");
+            let container = cx
+                .debug_bounds("pet-overlay-viewport")
+                .expect("overlay container");
+            let hitbox = cx.debug_bounds("pet-overlay").expect("overlay hitbox");
+            assert_eq!(sprite, hitbox);
+            assert_eq!(sprite.size, size(px(288.), px(312.)));
+            assert_pet_inside(sprite, container);
+            assert_pet_inside(sprite, Bounds::new(point(px(0.), px(0.)), viewport));
+        });
+    }
+
+    #[gpui::test]
+    fn pets_max_size_stage_artwork_stays_inside_its_well_and_window(cx: &mut TestAppContext) {
+        use gpui_kit::{Bounds, ScrollDelta, ScrollEvent, point, px, size};
+        with_manual_workspace(cx, |workspace, path, cx| {
+            install_max_size_pet(path, cx);
+            open_pets_studio(workspace, cx);
+            for viewport in [
+                size(px(1200.), px(660.)),
+                size(px(900.), px(550.)),
+                size(px(720.), px(480.)),
+            ] {
+                cx.simulate_resize(viewport);
+                cx.run_until_parked();
+                if viewport.height == px(480.) {
+                    // The compact settings navigation takes more vertical room.
+                    // Scroll the preview into view as with the other settings.
+                    let well = cx.debug_bounds("pets-stage-well").expect("preview well");
+                    cx.simulate_event(ScrollEvent {
+                        position: point(well.center().x, well.top() + px(12.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-140.))),
+                        ..Default::default()
+                    });
+                    cx.run_until_parked();
+                }
+                let sprite = cx
+                    .debug_bounds("pets-stage-artwork")
+                    .expect("preview artwork");
+                let well = cx.debug_bounds("pets-stage-well").expect("preview well");
+                let width_for_height = sprite.size.height * (192. / 208.);
+                assert!((sprite.size.width - width_for_height).abs() <= px(1.));
+                assert_pet_inside(sprite, well);
+                assert_pet_inside(sprite, Bounds::new(point(px(0.), px(0.)), viewport));
+            }
+        });
+    }
+
     #[gpui::test]
     fn pets_size_slider_resizes_preview_and_live_pal_and_saves_on_release(cx: &mut TestAppContext) {
         use crate::features::pets;

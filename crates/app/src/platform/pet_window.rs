@@ -35,7 +35,7 @@ pub use native::{areas, initialize, move_to, resize, sample, set_click_through};
 
 #[cfg(target_os = "macos")]
 mod native {
-    use gentle_core::pets::{DesktopArea, desktop_backing_needs_refresh};
+    use gentle_core::pets::{DesktopArea, desktop_backing_needs_refresh, desktop_size_update};
     use gpui_kit::{App, Window};
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, Message, msg_send};
@@ -66,7 +66,17 @@ mod native {
         // factor used for the logical window frame and input).
         let screen = screen.backingScaleFactor() as f32;
         let layer = view.layer().map(|layer| layer.contentsScale() as f32);
-        if !desktop_backing_needs_refresh(*previous, screen, window.scale_factor(), layer) {
+        let content = view.frame().size;
+        let viewport = window.viewport_size();
+        let stale_extent = desktop_size_update(
+            (viewport.width.into(), viewport.height.into()),
+            (content.width as f32, content.height as f32),
+            1.,
+        )
+        .is_some();
+        if !stale_extent
+            && !desktop_backing_needs_refresh(*previous, screen, window.scale_factor(), layer)
+        {
             return;
         }
         *previous = Some(screen);
@@ -165,13 +175,29 @@ mod native {
         }
     }
 
-    pub fn resize(window: &Window, size: Size<Pixels>) {
-        if let Some(host) = host(window) {
-            host.setContentSize(NSSize::new(
-                f32::from(size.width).into(),
-                f32::from(size.height).into(),
-            ));
-        }
+    pub fn resize(window: &Window, size: Size<Pixels>, cx: &App) {
+        let Some(view) = view(window).map(NSView::retain) else {
+            return;
+        };
+        // AppKit may deliver its resize callback synchronously. Running it
+        // during GPUI's window update can leave the scene at the old extent,
+        // even though the native frame is already the requested size.
+        cx.foreground_executor()
+            .spawn(async move {
+                if let Some(host) = view.window() {
+                    let before = host.frame();
+                    host.setContentSize(NSSize::new(
+                        f32::from(size.width).into(),
+                        f32::from(size.height).into(),
+                    ));
+                    let after = host.frame();
+                    let top = before.origin.y + before.size.height;
+                    if after.origin.y + after.size.height != top {
+                        host.setFrameOrigin(NSPoint::new(before.origin.x, top - after.size.height));
+                    }
+                }
+            })
+            .detach();
     }
 
     pub fn set_click_through(window: &Window, through: bool) {
@@ -334,7 +360,7 @@ mod native {
         }
     }
 
-    pub fn resize(window: &Window, size: Size<Pixels>) {
+    pub fn resize(window: &Window, size: Size<Pixels>, _: &App) {
         if let Some(hwnd) = host(window) {
             // SAFETY: live HWND on its UI thread; size is already in device pixels.
             let _ = unsafe {

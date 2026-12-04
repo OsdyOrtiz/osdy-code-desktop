@@ -525,7 +525,11 @@ impl Render for PetOverlay {
                     cx.stop_propagation();
                 }),
             )
-            .child(img(ImageSource::Render(image)).size_full())
+            .child(
+                img(ImageSource::Render(image))
+                    .debug_selector(|| "pet-overlay-artwork".into())
+                    .size_full(),
+            )
             // Track look and active drags even when the pointer is outside the pet.
             .child(
                 canvas(
@@ -570,6 +574,7 @@ impl Render for PetOverlay {
                 .absolute(),
             );
         div()
+            .debug_selector(|| "pet-overlay-viewport".into())
             .absolute()
             .size_full()
             .child(sprite)
