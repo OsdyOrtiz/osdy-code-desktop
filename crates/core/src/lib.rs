@@ -45,6 +45,7 @@ pub mod notifications;
 pub mod paw;
 pub mod pet_archive;
 pub mod pet_hatch;
+pub mod pet_voice;
 pub mod pets;
 pub mod pixel_font;
 pub mod preview;
