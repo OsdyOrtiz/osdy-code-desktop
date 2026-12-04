@@ -2,6 +2,24 @@
 
 pub(super) fn lookup(en: &str) -> Option<&'static str> {
     Some(match en {
+        "What's new" => "Novedades",
+        "Help" => "Ayuda",
+        "Osdy Code {version}" => "Osdy Code {version}",
+        "Read the release notes for Osdy Code Desktop" => {
+            "Lee las notas de la versión de Osdy Code Desktop"
+        }
+        "Loading release notes…" => "Cargando las notas de la versión…",
+        "No release notes were provided." => "No se publicaron notas para esta versión.",
+        "Couldn't reach GitHub. Check your connection and try again." => {
+            "No se pudo conectar con GitHub. Comprueba tu conexión e inténtalo de nuevo."
+        }
+        "No GitHub release was found for this version." => {
+            "No se encontró una publicación para esta versión en GitHub."
+        }
+        "Couldn't load the release notes from GitHub." => {
+            "No se pudieron cargar las notas de la versión desde GitHub."
+        }
+        "Open releases page" => "Abrir la página de versiones",
         // Workspace chrome and panes.
         "Switch workspace · an agent in another one needs you" => {
             "Cambiar de espacio de trabajo · un agente te necesita en otro"
