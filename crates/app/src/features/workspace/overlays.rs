@@ -100,6 +100,7 @@ impl Workspace {
             PaletteAction::Profiles => self.open_profiles(window, cx),
             PaletteAction::Usage => self.open_usage(window, cx),
             PaletteAction::OsdyPal => self.open_osdy_pal(window, cx),
+            PaletteAction::WhatsNew => self.open_whats_new(window, cx),
             PaletteAction::Docs => self.open_docs(window, cx),
             PaletteAction::History => {
                 if let Some(cwd) = self.active_cwd(cx) {
@@ -785,6 +786,46 @@ impl Workspace {
             },
         );
         self.overlay = Some((Overlay::Memory(view), subscription));
+        cx.notify();
+    }
+
+    pub(super) fn on_open_whats_new(
+        &mut self,
+        _: &OpenWhatsNew,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_whats_new(window, cx);
+    }
+
+    pub(super) fn maybe_open_whats_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_none() && whats_new::auto_pending(cx) {
+            self.open_whats_new(window, cx);
+        }
+    }
+
+    pub(super) fn open_whats_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.resume_welcome.is_some()
+            || matches!(
+                &self.overlay,
+                Some((
+                    Overlay::Welcome(_) | Overlay::Onboarding(_) | Overlay::WhatsNew(_),
+                    _
+                ))
+            )
+            || !cx.has_global::<whats_new::State>()
+        {
+            return;
+        }
+        let view = cx.new(|cx| WhatsNewView::new(window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, _: &whats_new::Close, window, cx| {
+                this.close_overlay(window, cx);
+            },
+        );
+        self.overlay = Some((Overlay::WhatsNew(view), subscription));
         cx.notify();
     }
 

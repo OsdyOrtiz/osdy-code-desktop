@@ -68,5 +68,6 @@ pub mod usage_sort;
 pub mod version;
 pub mod web;
 pub mod web_browsers;
+pub mod whats_new;
 pub mod workspace_commands;
 pub mod workspaces;

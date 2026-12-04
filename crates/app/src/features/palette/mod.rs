@@ -36,6 +36,7 @@ pub enum PaletteAction {
     Sessions,
     Usage,
     OsdyPal,
+    WhatsNew,
     Docs,
     History,
     Devices,

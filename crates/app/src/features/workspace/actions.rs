@@ -394,6 +394,13 @@ impl Workspace {
             self.retry_failed_sessions(window, cx);
         }
         self.focus_active(window, cx);
+        if whats_new::auto_pending(cx) {
+            // Some close handlers immediately hand off to another screen.
+            // Wait until that handler has completed before checking the slot.
+            cx.defer_in(window, |this, window, cx| {
+                this.maybe_open_whats_new(window, cx)
+            });
+        }
         cx.notify();
     }
 

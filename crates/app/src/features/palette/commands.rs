@@ -95,6 +95,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
         ),
         row(
             IconName::Sparkles,
+            "What's new",
+            t("Read the release notes for Osdy Code Desktop"),
+            PaletteAction::WhatsNew,
+        ),
+        row(
+            IconName::Sparkles,
             "Welcome screen",
             t("The first-run screen: the intro, then the install sequence"),
             PaletteAction::Welcome,

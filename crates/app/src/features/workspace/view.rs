@@ -426,6 +426,29 @@ impl Workspace {
             )
     }
 
+    /// Help menu for platforms without a native application menu bar.
+    pub(super) fn render_help_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = cx.entity().downgrade();
+        div()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                title_button("title-help", IconName::BookOpen)
+                    .tooltip(t("Help"))
+                    .dropdown_menu(move |menu, _, _| {
+                        let workspace = workspace.clone();
+                        menu.item(PopupMenuItem::new(t("What's new")).on_click(
+                            move |_, window, cx| {
+                                let _ = workspace.update(cx, |_, cx| {
+                                    cx.defer_in(window, |this, window, cx| {
+                                        this.open_whats_new(window, cx)
+                                    });
+                                });
+                            },
+                        ))
+                    }),
+            )
+    }
+
     /// One title-bar button for the focused pane's layout: tile, split and
     /// close, each named with its shortcut (the menu takes arrow keys too).
     pub(super) fn render_layout_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {

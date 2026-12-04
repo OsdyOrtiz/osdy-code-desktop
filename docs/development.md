@@ -324,7 +324,11 @@ Workflow steps:
 4. Wait for CI on `main` to pass (and Cache warm, which triggers because `Cargo.lock` changed, so the tag reuses the cache).
 5. Optional: dry run from Actions → Release → Run workflow.
 6. `git tag vX.Y.Z && git push origin vX.Y.Z`.
-7. Check that the release has all six files.
+7. Check that the release has all six files. Review the generated release notes and edit the GitHub release body so it explains user-facing changes clearly. The app shows this Markdown verbatim as release notes, so use descriptive headings and bullets.
+
+### Checking What's new
+
+Use an [isolated data directory](#isolated-testing). Finish or skip Welcome once, then quit. In that directory's `settings.json` set `"whatsNew": {"seen": "X.Y.Z"}` to an older stable version than the installed app. Launch a build whose version has a published GitHub release; the overlay should wait for any setup screen, then list all newer stable notes through the installed version, newest first. Close it and restart: it should stay closed. Open **What's new** from the command palette or **Help → What's new** to view the installed version again. Also try offline to check Retry and Open releases page. Removing `whatsNew` from a profile that has completed Welcome should show only the installed release on the next launch.
 
 ### How the updater consumes them
 

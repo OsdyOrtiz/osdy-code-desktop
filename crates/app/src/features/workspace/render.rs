@@ -403,6 +403,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_osdy_pal))
+            .on_action(cx.listener(Self::on_open_whats_new))
             .on_action(cx.listener(Self::on_open_workspaces))
             .on_action(cx.listener(Self::on_open_explorer))
             .on_action(cx.listener(Self::on_close_overlay))
@@ -510,6 +511,9 @@ impl Render for Workspace {
                                                         .mx_1()
                                                         .bg(ui::border()),
                                                 )
+                                            })
+                                            .when(!cfg!(target_os = "macos"), |d| {
+                                                d.child(self.render_help_menu(cx))
                                             })
                                             .when_some(
                                                 crate::features::app_update::badge(cx),
@@ -730,6 +734,7 @@ impl Render for Workspace {
                     Overlay::Palette(view) => (view.clone().into_any_element(), false),
                     Overlay::Explorer(view) => (view.clone().into_any_element(), false),
                     Overlay::Usage(view) => (view.clone().into_any_element(), false),
+                    Overlay::WhatsNew(view) => (view.clone().into_any_element(), false),
                     Overlay::WorkspaceAgents(view) => (view.clone().into_any_element(), false),
                     Overlay::Memory(view) => (view.clone().into_any_element(), false),
                     Overlay::Docs(view) => (view.clone().into_any_element(), false),

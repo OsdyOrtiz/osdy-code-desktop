@@ -43,7 +43,7 @@ pub fn trim_folded(head: &str) -> &str {
 /// a fragment ends inside raw text the parser kept (an HTML block or code
 /// running past it) holding what could start markup: escaping the fragment
 /// uncovers it.
-fn literal_html(text: &str) -> String {
+pub fn literal_html(text: &str) -> String {
     if !text.contains('<') {
         return text.to_string();
     }
