@@ -197,6 +197,7 @@ pub fn import_archive(zip: &Path, dest_root: &Path) -> Result<PetPackage, PetArc
     }
     check_destination(&root.join(&manifest.id), true)?;
     let (temp, ()) = Temporary::create(&root, "unzipping", |path| {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

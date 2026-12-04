@@ -799,6 +799,7 @@ struct ImportDir {
 impl ImportDir {
     fn create(root: &Path, id: &str, suffix: &str) -> io::Result<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
