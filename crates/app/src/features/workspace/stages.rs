@@ -3560,7 +3560,7 @@ pub(super) mod tests {
                 let reimport =
                     pet_archive::import_archive(&archive, &archive_dir.join("round-trip")).unwrap();
                 assert_eq!(reimport.manifest, pet.manifest);
-                let expected = if id == "osdy-bit" {
+                let expected = if matches!(id.as_str(), "duodong" | "osdy-bit") {
                     SpriteVersion::V2
                 } else {
                     SpriteVersion::V1
