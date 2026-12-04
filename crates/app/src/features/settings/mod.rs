@@ -52,7 +52,7 @@ pub use claude::forget_claude_auth;
 pub use events::{FilesSidebarStyle, SettingsEvent};
 pub use snapshot::npm_name;
 
-use navigation::SettingsPage;
+pub(crate) use navigation::SettingsPage;
 use snapshot::Snapshot;
 
 pub struct SettingsView {
@@ -70,6 +70,8 @@ pub struct SettingsView {
     /// reference back to the workspace).
     _workspace_sub: Subscription,
     page: SettingsPage,
+    companion: Entity<crate::features::pets::PetOverlay>,
+    osdy_pal: Option<Entity<crate::features::pets::Studio>>,
     body_scroll: ScrollHandle,
     settings_search: Entity<InputState>,
     /// The language the search placeholder was last written in.
@@ -212,6 +214,8 @@ impl SettingsView {
             files_sidebar,
             files_sidebar_compact,
             page: SettingsPage::default(),
+            companion: initial.companion(),
+            osdy_pal: None,
             body_scroll: ScrollHandle::new(),
             settings_search,
             search_language: crate::shared::i18n::language(),
@@ -305,17 +309,17 @@ impl SettingsView {
         self.sidebar_compact
     }
 
-    /// Open on the Updates page, where this app's update is installed.
-    pub fn show_updates(&mut self, cx: &mut Context<Self>) {
-        self.navigate_to(SettingsPage::Updates, cx);
+    pub(crate) fn showing_osdy_pal(&self) -> bool {
+        self.page == SettingsPage::OsdyPal
     }
 
-    /// Reuse a single navigation path for the sidebar, compact picker and search.
-    fn navigate_to(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+    /// Reuse a single path for the sidebar, search and external entry points.
+    pub(crate) fn navigate_to(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.compact_categories_open = false;
         if self.page != page {
             self.page = page;
             self.body_scroll.scroll_to_item(0);
+            cx.emit(SettingsEvent::PageChanged);
         }
         cx.notify();
     }

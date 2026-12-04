@@ -31,7 +31,7 @@ mod voice;
 pub(crate) use desktop::{close as close_desktop, is_window as is_desktop_window, window_closed};
 
 pub use overlay::{PetOverlay, Turn};
-pub use screen::{PetsEvent, PetsView};
+pub(crate) use screen::Studio;
 
 /// Key of the app's `settings.json`.
 const KEY: &str = "pets";

@@ -135,9 +135,9 @@ impl Render for Stage {
                             )
                             .child(img(ImageSource::Render(image)).w(pet.width).h(pet.height)),
                         None => stage.child(stage_note(if !has_pet {
-                            t("Choose a pet to preview its poses.")
+                            t("Choose a companion to preview its poses.")
                         } else if !enabled {
-                            t("Pet is turned off")
+                            t("Companion is turned off")
                         } else {
                             t("Loading preview…")
                         })),

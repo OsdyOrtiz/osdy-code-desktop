@@ -123,16 +123,19 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Water reminder" => "Recordatorio para beber agua",
         "Active break" => "Pausa activa",
-        "Pet" => "Mascota",
-        "Pets" => "Mascotas",
-        "Preview, create and share pets" => "Prueba poses, crea y comparte mascotas",
-        "A companion for the visible tab's agent." => {
-            "Un compañero para el agente de la pestaña visible."
+        "Osdy Pal" => "Osdy Pal",
+        "Preview, create and share companions" => {
+            "Prueba poses, crea y comparte compañeros de trabajo"
         }
-        "Current pet" => "Mascota actual",
-        "No pet selected" => "Sin mascota seleccionada",
-        "Choose a pet to preview its poses." => "Elige una mascota para ver cómo reacciona.",
-        "Pet is turned off" => "Mascota desactivada",
+        "A companion for the visible tab's agent." => {
+            "Un compañero de trabajo para el agente de la pestaña visible."
+        }
+        "Current companion" => "Compañero de trabajo actual",
+        "No companion selected" => "Ningún compañero de trabajo seleccionado",
+        "Choose a companion to preview its poses." => {
+            "Elige un compañero de trabajo para ver cómo reacciona."
+        }
+        "Companion is turned off" => "Compañero de trabajo desactivado",
         "Loading preview…" => "Cargando vista previa…",
         "Follow the agent" => "Seguir al agente",
         "States only" => "Solo estados",
@@ -171,52 +174,56 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Probar una pose solo cambia esta vista previa."
         }
         "Library" => "Biblioteca",
-        "Imported" => "Importada",
+        "Imported" => "Importado",
         "Imported into Osdy Code and found in Codex." => {
-            "Importadas en Osdy Code y encontradas en Codex."
+            "Importados en Osdy Code y encontrados en Codex."
         }
-        "Import a folder or .zip, or make a pet with Codex." => {
-            "Importa una carpeta o un .zip, o crea una mascota con Codex."
+        "Import a folder or .zip, or make a companion with Codex." => {
+            "Importa una carpeta o un .zip, o crea un compañero de trabajo con Codex."
         }
-        "Drop a .zip or pet folder anywhere in this screen." => {
-            "Arrastra un .zip o una carpeta de mascota a esta pantalla."
+        "Drop a .zip or companion folder onto the studio." => {
+            "Arrastra al estudio un .zip o una carpeta de compañero de trabajo."
         }
-        "Drop one .zip or pet folder at a time." => "Arrastra un solo .zip o carpeta a la vez.",
-        "Import a pet" => "Importar mascota",
+        "Drop one .zip or companion folder at a time." => {
+            "Arrastra un solo .zip o una carpeta de compañero de trabajo a la vez."
+        }
+        "Import a companion" => "Importar un compañero de trabajo",
         "Choose a .zip or a folder with pet.json and its spritesheet." => {
             "Elige un .zip o una carpeta con pet.json y su hoja de sprites."
         }
-        "Import pet .zip…" => "Importar .zip de mascota…",
+        "Import companion .zip…" => "Importar .zip de compañero de trabajo…",
         "Choose a .zip file." => "Elige un archivo .zip.",
         "Export…" => "Exportar…",
+        "Export companion…" => "Exportar compañero de trabajo…",
+        "Import companion…" => "Importar compañero de trabajo…",
         "Choose a name ending in .zip." => "Elige un nombre que termine en .zip.",
-        "Pet exported as .zip." => "Se exportó la mascota como .zip.",
-        "Could not export the pet" => "No se pudo exportar la mascota",
+        "Companion exported as .zip." => "Se exportó el compañero de trabajo como .zip.",
+        "Could not export the companion" => "No se pudo exportar el compañero de trabajo",
         "Sources: Osdy Code and Codex" => "Fuentes: Osdy Code y Codex",
-        "Show pet" => "Mostrar mascota",
+        "Show companion" => "Mostrar compañero de trabajo",
         "Desktop placement is available on macOS and Windows." => {
             "El escritorio está disponible en macOS y Windows."
         }
-        "Reduced motion is on: the pet holds its resting pose." => {
-            "Movimiento reducido activo: la mascota muestra la pose de reposo."
+        "Reduced motion is on: the companion holds its resting pose." => {
+            "Movimiento reducido activo: el compañero de trabajo muestra la pose de reposo."
         }
         "Reduced motion follows the app setting." => {
             "El movimiento reducido sigue el ajuste de la app."
         }
         "Create with Codex" => "Crear con Codex",
-        "The new pet will be saved, selected and turned on." => {
-            "La nueva mascota se guardará, quedará seleccionada y se activará."
+        "The new companion will be saved, selected and turned on." => {
+            "El nuevo compañero de trabajo se guardará, quedará seleccionado y se activará."
         }
-        "Creating a pet" => "Creando una mascota",
+        "Creating a companion" => "Creando un compañero de trabajo",
         "Preparing" => "Preparando",
         "Imagining the look" => "Imaginando su aspecto",
         "Drawing poses" => "Dibujando sus poses",
-        "Saving the pet" => "Guardando la mascota",
-        "Pet ready" => "Mascota lista",
-        "Could not create the pet" => "No se pudo crear la mascota",
-        "No pet was added." => "No se agregó ninguna mascota.",
+        "Saving the companion" => "Guardando el compañero de trabajo",
+        "Companion ready" => "Compañero de trabajo listo",
+        "Could not create the companion" => "No se pudo crear el compañero de trabajo",
+        "No companion was added." => "No se agregó ningún compañero de trabajo.",
         "Cancel creation" => "Cancelar creación",
-        "Cancel pet creation?" => "¿Cancelar la creación de la mascota?",
+        "Cancel companion creation?" => "¿Cancelar la creación del compañero de trabajo?",
         "Keep creating" => "Seguir creando",
         "Codex will stop. You can edit the description and try again." => {
             "Se detendrá Codex. Puedes editar la descripción y volver a intentar."
@@ -226,34 +233,30 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Small" => "Pequeña",
         "Medium" => "Mediana",
         "Large" => "Grande",
-        "No pets found yet." => "Todavía no hay mascotas.",
-        "A Codex-format pet (pet.json and spritesheet.webp). It follows the visible tab's agent: working, waiting for you, failed or reviewing. Pets come from ~/.codex/pets and from the ones you import." => {
-            "Una mascota en formato Codex (pet.json y spritesheet.webp). Sigue al agente de la pestaña visible: trabajando, esperándote, con un error o revisando. Las mascotas salen de ~/.codex/pets y de las que importes."
-        }
-        "Could not import the pet" => "No se pudo importar la mascota",
-        "Import pet folder…" => "Importar carpeta de mascota…",
+        "No companions found yet." => "Todavía no hay compañeros de trabajo.",
+        "Could not import the companion" => "No se pudo importar el compañero de trabajo",
+        "Import companion folder…" => "Importar carpeta de compañero de trabajo…",
         "Look again" => "Buscar de nuevo",
-        "Create a pet" => "Crear una mascota",
-        "Create pet" => "Crear mascota",
-        "Pet description (required)" => "Descripción de la mascota (obligatoria)",
-        "Pet name (optional)" => "Nombre de la mascota (opcional)",
+        "Create companion" => "Crear compañero de trabajo",
+        "Companion description (required)" => "Descripción del compañero de trabajo (obligatoria)",
+        "Companion name (optional)" => "Nombre del compañero de trabajo (opcional)",
         "Reference image…" => "Imagen de referencia…",
         "Remove reference image" => "Quitar imagen de referencia",
         "Uses the Codex CLI and the hatch-pet skill. It can take about 30 minutes and uses your Codex plan. Your description and any reference image are sent to Codex." => {
             "Usa la CLI de Codex y la habilidad hatch-pet. Puede tardar unos 30 minutos y consume parte de tu plan de Codex. La descripción y la imagen de referencia, si agregas una, se envían a Codex."
         }
         "Starting Codex…" => "Iniciando Codex…",
-        "Codex is creating your pet…" => "Codex está creando tu mascota…",
-        "Cancelling pet creation…" => "Cancelando la creación de la mascota…",
-        "Importing the generated pet…" => "Importando la mascota generada…",
-        "{pet} was added and selected." => "Se agregó y seleccionó a {pet}.",
-        "Pet creation cancelled." => "Se canceló la creación de la mascota.",
-        "Enter a pet description." => "Escribe una descripción de la mascota.",
-        "Use at most {max} characters for the pet description." => {
-            "Usa hasta {max} caracteres para la descripción de la mascota."
+        "Codex is creating your companion…" => "Codex está creando tu compañero de trabajo…",
+        "Cancelling companion creation…" => "Cancelando la creación del compañero de trabajo…",
+        "Importing the generated companion…" => "Importando el compañero de trabajo generado…",
+        "{companion} was added and selected." => "Se agregó y seleccionó a {companion}.",
+        "Companion creation cancelled." => "Se canceló la creación del compañero de trabajo.",
+        "Enter a companion description." => "Escribe una descripción del compañero de trabajo.",
+        "Use at most {max} characters for the companion description." => {
+            "Usa hasta {max} caracteres para la descripción del compañero de trabajo."
         }
-        "Use at most {max} characters for the pet name." => {
-            "Usa hasta {max} caracteres para el nombre de la mascota."
+        "Use at most {max} characters for the companion name." => {
+            "Usa hasta {max} caracteres para el nombre del compañero de trabajo."
         }
         "Choose a PNG, JPG or WebP reference image." => {
             "Elige una imagen de referencia PNG, JPG o WebP."
@@ -262,26 +265,34 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "No se pudo abrir el selector de imágenes de referencia"
         }
         "no app data folder" => "No se encontró la carpeta de datos de la aplicación",
-        "Could not cancel pet creation" => "No se pudo cancelar la creación de la mascota",
+        "Could not cancel companion creation" => {
+            "No se pudo cancelar la creación del compañero de trabajo"
+        }
         "Codex CLI not found" => "No se encontró la CLI de Codex",
-        "Could not create the pet run folder" => {
-            "No se pudo crear la carpeta de generación de la mascota"
+        "Could not create the companion run folder" => {
+            "No se pudo crear la carpeta de generación del compañero de trabajo"
         }
         "Could not copy the reference image" => "No se pudo copiar la imagen de referencia",
         "The reference image must be a regular file" => {
             "La imagen de referencia debe ser un archivo normal"
         }
-        "Could not start pet creation" => "No se pudo iniciar la creación de la mascota",
-        "Could not finish pet creation" => "No se pudo terminar la creación de la mascota",
-        "Could not finish reading Codex output" => "No se pudo terminar de leer la salida de Codex",
-        "Codex could not create the pet" => "Codex no pudo crear la mascota",
-        "Could not start the Codex CLI" => "No se pudo iniciar la CLI de Codex",
-        "Could not import the generated pet" => "No se pudo importar la mascota generada",
-        "The pet package must contain regular files inside the run folder" => {
-            "El paquete de la mascota debe contener archivos normales dentro de la carpeta de generación"
+        "Could not start companion creation" => {
+            "No se pudo iniciar la creación del compañero de trabajo"
         }
-        "The generated pet must be a v2 package with spritesheet.webp" => {
-            "La mascota generada debe ser un paquete v2 con spritesheet.webp"
+        "Could not finish companion creation" => {
+            "No se pudo terminar la creación del compañero de trabajo"
+        }
+        "Could not finish reading Codex output" => "No se pudo terminar de leer la salida de Codex",
+        "Codex could not create the companion" => "Codex no pudo crear el compañero de trabajo",
+        "Could not start the Codex CLI" => "No se pudo iniciar la CLI de Codex",
+        "Could not import the generated companion" => {
+            "No se pudo importar el compañero de trabajo generado"
+        }
+        "The companion package must contain regular files inside the run folder" => {
+            "El paquete del compañero de trabajo debe contener archivos normales dentro de la carpeta de generación"
+        }
+        "The generated companion must be a v2 package with spritesheet.webp" => {
+            "El compañero de trabajo generado debe ser un paquete v2 con spritesheet.webp"
         }
         "A pixel figure gets up and stretches. The clock starts when the app opens; changing how often keeps counting from then." => {
             "Una figura pixelada se levanta y se estira. El reloj empieza al abrir la aplicación; si cambias el intervalo, se sigue contando desde ese momento."

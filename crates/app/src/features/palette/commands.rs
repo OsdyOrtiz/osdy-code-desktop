@@ -70,10 +70,10 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
             PaletteAction::Usage,
         ),
         row(
-            IconName::Cat,
-            "Pets",
-            t("Preview, create and share pets"),
-            PaletteAction::Pets,
+            IconName::PawPrint,
+            "Osdy Pal",
+            t("Preview, create and share companions"),
+            PaletteAction::OsdyPal,
         ),
         row(
             IconName::KeyRound,

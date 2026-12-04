@@ -15,6 +15,8 @@ pub enum FilesSidebarStyle {
 
 pub enum SettingsEvent {
     Close,
+    /// Refresh title-bar context and companion layering when the category changes.
+    PageChanged,
     /// Switch the current window's persisted tab placement.
     TabLayoutChanged(TabLayout),
     /// Toggle the left navigator's narrow icon rail.

@@ -307,7 +307,7 @@ pub(crate) fn set_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action(t("Toggle Sidebar"), ToggleSidebar),
             MenuItem::action(t("Configuration…"), workspace::OpenSettings),
-            MenuItem::action(t("Pets"), workspace::OpenPets),
+            MenuItem::action(t("Osdy Pal"), workspace::OpenOsdyPal),
             MenuItem::separator(),
             MenuItem::action(t("Zoom In"), ZoomIn),
             MenuItem::action(t("Zoom Out"), ZoomOut),

@@ -64,9 +64,9 @@ impl Render for Form {
             .child(div().text_xs().text_color(ui::faint()).child(t(
                 "Uses the Codex CLI and the hatch-pet skill. It can take about 30 minutes and uses your Codex plan. Your description and any reference image are sent to Codex.",
             )))
-            .child(div().text_xs().child(t("Pet description (required)")))
+            .child(div().text_xs().child(t("Companion description (required)")))
             .child(ui::field().h_auto().py_1p5().child(Textarea::new(&form.description).appearance(false)))
-            .child(div().text_xs().child(t("Pet name (optional)")))
+            .child(div().text_xs().child(t("Companion name (optional)")))
             .child(ui::field().child(Input::new(&form.name).appearance(false).small()))
             .child(h_flex().gap_1().flex_wrap()
                 .child(Button::new("pet-hatch-reference").ghost().small()
@@ -99,17 +99,19 @@ impl Render for Form {
                         cx.notify();
                     })))
             )
-            .child(div().text_xs().text_color(ui::muted()).child(t("The new pet will be saved, selected and turned on.")))
+            .child(div().text_xs().text_color(ui::muted()).child(t("The new companion will be saved, selected and turned on.")))
             .when_some(error, |form, error| form.child(div().text_xs().text_color(ui::danger()).child(error)))
     }
 }
 
 fn request_error(error: RequestError) -> String {
     match error {
-        RequestError::MissingDescription => t("Enter a pet description.").to_owned(),
-        RequestError::LongDescription => t("Use at most {max} characters for the pet description.")
-            .replace("{max}", &MAX_DESCRIPTION.to_string()),
-        RequestError::LongName => t("Use at most {max} characters for the pet name.")
+        RequestError::MissingDescription => t("Enter a companion description.").to_owned(),
+        RequestError::LongDescription => {
+            t("Use at most {max} characters for the companion description.")
+                .replace("{max}", &MAX_DESCRIPTION.to_string())
+        }
+        RequestError::LongName => t("Use at most {max} characters for the companion name.")
             .replace("{max}", &MAX_NAME.to_string()),
         RequestError::UnsupportedImage => {
             t("Choose a PNG, JPG or WebP reference image.").to_owned()
@@ -157,7 +159,7 @@ fn pick_reference(window: &mut Window, cx: &mut Context<Form>) {
 
 pub(super) fn open(form: Entity<Form>, window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, _, _| {
-        dialog.title(t("Create pet")).child(form.clone())
+        dialog.title(t("Create companion")).child(form.clone())
     });
 }
 
@@ -167,34 +169,34 @@ pub(super) fn job(cx: &App) -> Option<Div> {
         State::Running { status, started } => {
             let (detail, active) = match status {
                 Progress::Starting => (t("Starting Codex…"), 0..1),
-                Progress::Working => (t("Codex is creating your pet…"), 1..3),
+                Progress::Working => (t("Codex is creating your companion…"), 1..3),
                 Progress::Status(text) => (text.as_str(), 1..3),
-                Progress::Cancelling => (t("Cancelling pet creation…"), 0..0),
-                Progress::Importing => (t("Importing the generated pet…"), 3..4),
+                Progress::Cancelling => (t("Cancelling companion creation…"), 0..0),
+                Progress::Importing => (t("Importing the generated companion…"), 3..4),
             };
             let secs = started.elapsed().as_secs();
             (
-                t("Creating a pet"),
+                t("Creating a companion"),
                 format!("{detail} · {}:{:02}", secs / 60, secs % 60),
                 ui::champagne(),
                 Some(active),
             )
         }
         State::Done { name } => (
-            t("Pet ready"),
-            t("{pet} was added and selected.").replace("{pet}", name),
+            t("Companion ready"),
+            t("{companion} was added and selected.").replace("{companion}", name),
             ui::champagne(),
             None,
         ),
         State::Failed { message } => (
-            t("Could not create the pet"),
+            t("Could not create the companion"),
             message.clone(),
             ui::danger(),
             None,
         ),
         State::Cancelled => (
-            t("Pet creation cancelled."),
-            t("No pet was added.").to_owned(),
+            t("Companion creation cancelled."),
+            t("No companion was added.").to_owned(),
             ui::muted(),
             None,
         ),
@@ -238,7 +240,7 @@ pub(super) fn job(cx: &App) -> Option<Div> {
                             t("Preparing"),
                             t("Imagining the look"),
                             t("Drawing poses"),
-                            t("Saving the pet"),
+                            t("Saving the companion"),
                         ]
                         .into_iter()
                         .enumerate()
@@ -262,7 +264,7 @@ pub(super) fn job(cx: &App) -> Option<Div> {
 fn confirm_cancel(window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, |dialog, _, _| {
         dialog
-            .title(t("Cancel pet creation?"))
+            .title(t("Cancel companion creation?"))
             .child(t(
                 "Codex will stop. You can edit the description and try again.",
             ))

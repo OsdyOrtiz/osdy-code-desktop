@@ -3377,7 +3377,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn pets_studio_is_separate_from_settings_appearance(cx: &mut TestAppContext) {
+    fn pets_studio_opens_settings_on_osdy_pal(cx: &mut TestAppContext) {
         use super::super::Overlay;
         use crate::features::{pets, settings::SettingsView};
         use gpui_kit::{Modifiers, px, size};
@@ -3398,14 +3398,29 @@ pub(super) mod tests {
             assert!(cx.debug_bounds("settings-panels-and-tabs").is_some());
             assert!(cx.debug_bounds("settings-pet-section").is_none());
             let button = cx
-                .debug_bounds("title-pets")
-                .expect("Pets title-bar action");
+                .debug_bounds("title-osdy-pal")
+                .expect("Osdy Pal title-bar action");
             cx.simulate_click(button.center(), Modifiers::none());
-            assert!(cx.debug_bounds("pets-screen").is_some());
-            assert!(cx.debug_bounds("settings-panels-and-tabs").is_none());
-            cx.update(|window, cx| window.dispatch_action(Box::new(super::super::OpenPets), cx));
             cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-page-osdy-pal").is_some());
+            assert!(cx.debug_bounds("pets-stage-pose-idle").is_some());
+            assert!(cx.debug_bounds("pets-library-selected-test-pet").is_some());
+            assert!(cx.debug_bounds("settings-panels-and-tabs").is_none());
             assert!(cx.debug_bounds("pets-screen").is_none());
+
+            click_pets(cx, "settings-nav-appearance");
+            assert!(cx.debug_bounds("settings-panels-and-tabs").is_some());
+            assert!(cx.debug_bounds("settings-pet-section").is_none());
+            assert!(cx.debug_bounds("settings-page-osdy-pal").is_none());
+            click_pets(cx, "settings-nav-osdy-pal");
+            assert!(cx.debug_bounds("settings-page-osdy-pal").is_some());
+
+            click_pets(cx, "settings-nav-appearance");
+            workspace.update_in(cx, |ws, window, cx| {
+                ws.run_palette_action(super::super::PaletteAction::OsdyPal, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-page-osdy-pal").is_some());
         });
     }
 
@@ -3424,10 +3439,10 @@ pub(super) mod tests {
             let focus = workspace.read(cx).focus.clone();
             window.focus(&focus, cx);
             let _ = window.draw(cx);
-            window.dispatch_action(Box::new(super::super::OpenPets), cx);
+            window.dispatch_action(Box::new(super::super::OpenOsdyPal), cx);
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("pets-screen").is_some());
+        assert!(cx.debug_bounds("settings-page-osdy-pal").is_some());
     }
 
     #[gpui::test]
@@ -3558,7 +3573,7 @@ pub(super) mod tests {
                 gentle_core::pet_archive::export_package(source, &zip).unwrap();
             });
             open_pets_studio(workspace, cx);
-            let position = cx.debug_bounds("pets-screen").unwrap().center();
+            let position = cx.debug_bounds("settings-page-osdy-pal").unwrap().center();
             cx.simulate_event(FileDropEvent::Entered {
                 position,
                 paths: ExternalPaths(vec![zip].into()),

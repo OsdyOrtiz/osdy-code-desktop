@@ -35,7 +35,7 @@ pub enum PaletteAction {
     Profiles,
     Sessions,
     Usage,
-    Pets,
+    OsdyPal,
     Docs,
     History,
     Devices,

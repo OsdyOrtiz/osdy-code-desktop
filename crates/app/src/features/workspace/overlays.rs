@@ -99,7 +99,7 @@ impl Workspace {
             PaletteAction::Sessions => self.open_sessions(window, cx),
             PaletteAction::Profiles => self.open_profiles(window, cx),
             PaletteAction::Usage => self.open_usage(window, cx),
-            PaletteAction::Pets => self.open_pets(window, cx),
+            PaletteAction::OsdyPal => self.open_osdy_pal(window, cx),
             PaletteAction::Docs => self.open_docs(window, cx),
             PaletteAction::History => {
                 if let Some(cwd) = self.active_cwd(cx) {
@@ -622,15 +622,33 @@ impl Workspace {
 
     /// Configuration on its Updates page, for the title-bar update pill.
     pub(super) fn open_app_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings(window, cx);
+        self.open_settings_at(SettingsPage::Updates, window, cx);
+    }
+
+    pub(super) fn open_osdy_pal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((Overlay::Settings(view), _)) = &self.overlay {
-            view.update(cx, |view, cx| view.show_updates(cx));
+            view.update(cx, |view, cx| view.navigate_to(SettingsPage::OsdyPal, cx));
+        } else {
+            self.open_settings_at(SettingsPage::OsdyPal, window, cx);
         }
+    }
+
+    pub(crate) fn companion(&self) -> Entity<crate::features::pets::PetOverlay> {
+        self.pet.clone()
     }
 
     /// Configuration's update status is asked of the window's active agent
     /// tab when its Gentle Shell reports it.
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(SettingsPage::General, window, cx);
+    }
+
+    fn open_settings_at(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.start_active_session(window, cx);
         let cwd = self.setup_cwd(cx);
         let session = self.active_session();
@@ -641,6 +659,7 @@ impl Workspace {
             window,
             |this, view, event: &SettingsEvent, window, cx| match event {
                 SettingsEvent::Close => this.close_overlay(window, cx),
+                SettingsEvent::PageChanged => cx.notify(),
                 SettingsEvent::TabLayoutChanged(layout) => this.set_tab_layout(*layout, cx),
                 SettingsEvent::SidebarCompactChanged(compact) => {
                     this.set_sidebar_compact(*compact, cx);
@@ -703,6 +722,7 @@ impl Workspace {
                 }
             },
         );
+        view.update(cx, |view, cx| view.navigate_to(page, cx));
         self.overlay = Some((Overlay::Settings(view), subscription));
         cx.notify();
     }
@@ -765,17 +785,6 @@ impl Workspace {
             },
         );
         self.overlay = Some((Overlay::Memory(view), subscription));
-        cx.notify();
-    }
-
-    pub(super) fn open_pets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::features::pets::{PetsEvent, PetsView};
-
-        let view = cx.new(|cx| PetsView::new(self.pet.clone(), window, cx));
-        let subscription = cx.subscribe_in(&view, window, |this, _, _: &PetsEvent, window, cx| {
-            this.close_overlay(window, cx);
-        });
-        self.overlay = Some((Overlay::Pets(view), subscription));
         cx.notify();
     }
 

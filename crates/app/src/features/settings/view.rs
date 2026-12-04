@@ -5,7 +5,6 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -27,18 +26,7 @@ impl Render for SettingsView {
         // for both a category rail and the existing settings controls.
         let compact = window.viewport_size().width < rems(820. / 16.).to_pixels(window.rem_size());
         let page = self.page;
-        let body: AnyElement = match &self.snapshot {
-            Some(snapshot) => self.render_page(page, snapshot, cx),
-            None => h_flex()
-                .p_6()
-                .gap_2()
-                .justify_center()
-                .text_sm()
-                .text_color(ui::muted())
-                .child(Spinner::new().small().color(ui::accent()))
-                .child(t("Reading your Gentle Shell configuration…"))
-                .into_any_element(),
-        };
+        let body = self.render_page(page, window, cx);
         let (backdrop, panel) = ui::screen(Some(960.));
         backdrop.occlude().child(ui::pop_in(
             "settings-screen",

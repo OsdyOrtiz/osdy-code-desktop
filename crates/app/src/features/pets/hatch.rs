@@ -132,7 +132,7 @@ pub fn start(request: Request, cx: &mut App) {
         })
     {
         *cx.global_mut::<Hatch>() = Hatch {
-            state: Failure::new("Could not start pet creation", error).state(),
+            state: Failure::new("Could not start companion creation", error).state(),
             control: None,
         };
         return;
@@ -150,10 +150,9 @@ pub fn start(request: Request, cx: &mut App) {
                 }
             });
         }
-        let result = result
-            .recv()
-            .await
-            .unwrap_or_else(|error| Err(Failure::new("Could not finish pet creation", error)));
+        let result = result.recv().await.unwrap_or_else(|error| {
+            Err(Failure::new("Could not finish companion creation", error))
+        });
         let cancelled = cx.update(|cx| {
             let hatch = cx.global_mut::<Hatch>();
             hatch.control = None;
@@ -214,8 +213,10 @@ pub fn cancel(cx: &mut App) {
         }
         Some(Err(error)) => {
             if let State::Running { status, .. } = &mut cx.global_mut::<Hatch>().state {
-                *status =
-                    Progress::Status(format!("{}: {error}", t("Could not cancel pet creation")));
+                *status = Progress::Status(format!(
+                    "{}: {error}",
+                    t("Could not cancel companion creation")
+                ));
             }
         }
         None => {}
@@ -231,7 +232,7 @@ fn generate(
     let binary =
         pi_rpc::find_program("codex").ok_or_else(|| Failure::new("Codex CLI not found", ""))?;
     let run_dir = create_run_dir(&request, data_dir)
-        .map_err(|error| Failure::new("Could not create the pet run folder", error))?;
+        .map_err(|error| Failure::new("Could not create the companion run folder", error))?;
     if let Some((image, name)) = request.image().zip(request.staged_image_name()) {
         let failed =
             |error: std::io::Error| Failure::new("Could not copy the reference image", error);
@@ -283,7 +284,7 @@ fn run(
     control: &Mutex<Process>,
     progress: async_channel::Sender<Progress>,
 ) -> Result<bool, Failure> {
-    let failed = |detail: String| Failure::new("Codex could not create the pet", detail);
+    let failed = |detail: String| Failure::new("Codex could not create the companion", detail);
     let (stdout, stderr) = {
         let mut process = control.lock().unwrap();
         if process.cancelled {
@@ -386,7 +387,7 @@ fn read_stderr(mut stderr: impl Read) -> String {
 }
 
 fn import_generated(run_dir: &Path, dest: &Path) -> Result<PetPackage, Failure> {
-    let invalid = |detail: String| Failure::new("Could not import the generated pet", detail);
+    let invalid = |detail: String| Failure::new("Could not import the generated companion", detail);
     let source = run_dir.join("package");
     // Do not follow a model-created package or manifest symlink outside the run folder.
     let package = std::fs::symlink_metadata(&source).map_err(|e| invalid(e.to_string()))?;
@@ -396,7 +397,7 @@ fn import_generated(run_dir: &Path, dest: &Path) -> Result<PetPackage, Failure> 
             .is_file()
     {
         return Err(Failure::new(
-            "The pet package must contain regular files inside the run folder",
+            "The companion package must contain regular files inside the run folder",
             "",
         ));
     }
@@ -405,7 +406,7 @@ fn import_generated(run_dir: &Path, dest: &Path) -> Result<PetPackage, Failure> 
         || preview.manifest.spritesheet_path != Path::new("spritesheet.webp")
     {
         return Err(Failure::new(
-            "The generated pet must be a v2 package with spritesheet.webp",
+            "The generated companion must be a v2 package with spritesheet.webp",
             "",
         ));
     }
@@ -433,7 +434,7 @@ mod import_tests {
         fs::create_dir_all(&run).unwrap();
         assert_eq!(
             import_generated(&run, &store).unwrap_err().label,
-            "Could not import the generated pet"
+            "Could not import the generated companion"
         );
         assert!(!store.exists());
 
@@ -455,7 +456,7 @@ mod import_tests {
             .unwrap();
         assert_eq!(
             import_generated(&run, &store).unwrap_err().label,
-            "The generated pet must be a v2 package with spritesheet.webp"
+            "The generated companion must be a v2 package with spritesheet.webp"
         );
         assert!(!store.exists());
 
@@ -511,7 +512,7 @@ mod tests {
             let mut fake = Command::new("sh");
             fake.args(["-c", script]);
             let failure = run(&mut fake, &Mutex::new(Process::default()), tx).unwrap_err();
-            assert_eq!(failure.label, "Codex could not create the pet");
+            assert_eq!(failure.label, "Codex could not create the companion");
             assert_eq!(failure.detail, message);
         }
     }

@@ -13,33 +13,51 @@ mod general;
 mod integrations;
 mod models;
 mod notifications;
+mod osdy_pal;
 mod updates;
 
-use super::{SettingsView, navigation::SettingsPage, snapshot::Snapshot};
+use super::{SettingsView, navigation::SettingsPage};
+use crate::shared::i18n::t;
 use crate::shared::ui;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::h_flex;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::*;
 
 impl SettingsView {
     pub(super) fn render_page(
-        &self,
+        &mut self,
         page: SettingsPage,
-        snapshot: &Snapshot,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Exhaustive dispatch keeps the category and its page in sync.
-        // Only the selected page renders, so existing async actions remain
-        // scoped to the selected configuration section.
-        let sections: Div = match page {
-            SettingsPage::General => general::render(self, snapshot, cx),
-            SettingsPage::Appearance => appearance::render(self, snapshot, cx),
-            SettingsPage::Agents => agents::render(self, snapshot, cx),
-            SettingsPage::Models => models::render(self, snapshot, cx),
-            SettingsPage::Devices => devices::render(self, cx),
-            SettingsPage::Integrations => integrations::render(self, snapshot, cx),
-            SettingsPage::Notifications => notifications::render(self, cx),
-            SettingsPage::Updates => updates::render(self, snapshot, cx),
-            SettingsPage::Extensions => extensions::render(self, snapshot, cx),
-            SettingsPage::About => about::render(),
+        let sections = match (page, self.snapshot.as_ref()) {
+            // The studio uses the workspace companion and app settings, not
+            // the asynchronously loaded Gentle Shell snapshot.
+            (SettingsPage::OsdyPal, _) => osdy_pal::render(self, window, cx),
+            (_, None) => {
+                return h_flex()
+                    .p_6()
+                    .gap_2()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(ui::muted())
+                    .child(Spinner::new().small().color(ui::accent()))
+                    .child(t("Reading your Gentle Shell configuration…"))
+                    .into_any_element();
+            }
+            (SettingsPage::General, Some(snapshot)) => general::render(self, snapshot, cx),
+            (SettingsPage::Appearance, Some(snapshot)) => appearance::render(self, snapshot, cx),
+            (SettingsPage::Agents, Some(snapshot)) => agents::render(self, snapshot, cx),
+            (SettingsPage::Models, Some(snapshot)) => models::render(self, snapshot, cx),
+            (SettingsPage::Devices, Some(_)) => devices::render(self, cx),
+            (SettingsPage::Integrations, Some(snapshot)) => {
+                integrations::render(self, snapshot, cx)
+            }
+            (SettingsPage::Notifications, Some(_)) => notifications::render(self, cx),
+            (SettingsPage::Updates, Some(snapshot)) => updates::render(self, snapshot, cx),
+            (SettingsPage::Extensions, Some(snapshot)) => extensions::render(self, snapshot, cx),
+            (SettingsPage::About, Some(_)) => about::render(),
         };
         ui::appear("settings-content", sections.p_4()).into_any_element()
     }

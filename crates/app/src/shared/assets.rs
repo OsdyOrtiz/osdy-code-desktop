@@ -53,6 +53,8 @@ gpui_kit::assets::icon_assets!(
         Paperclip,
         // Configuration → Water reminder.
         Droplets,
+        // Configuration → Osdy Pal.
+        PawPrint,
         // Architecture docs and the diagram renderer.
         BookOpen,
         FileText,
@@ -475,6 +477,16 @@ mod tests {
 
     /// Every icon a workspace badge offers is embedded: the picker draws
     /// nothing for one that isn't.
+    #[test]
+    fn osdy_pal_icon_is_embedded() {
+        let path = gpui_kit::assets::IconName::PawPrint.path();
+        let bytes = AppAssets
+            .load(path.as_ref())
+            .unwrap()
+            .expect("PawPrint SVG");
+        assert!(Tree::from_data(&bytes, &Options::default()).is_ok());
+    }
+
     #[test]
     fn every_badge_icon_is_embedded() {
         let missing: Vec<_> = crate::features::workspaces::BadgeIcon::ALL

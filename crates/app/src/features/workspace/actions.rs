@@ -429,17 +429,13 @@ impl Workspace {
         }
     }
 
-    pub(super) fn on_open_pets(
+    pub(super) fn on_open_osdy_pal(
         &mut self,
-        _: &OpenPets,
+        _: &OpenOsdyPal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.overlay, Some((Overlay::Pets(_), _))) {
-            self.close_overlay(window, cx);
-        } else {
-            self.open_pets(window, cx);
-        }
+        self.open_osdy_pal(window, cx);
     }
 
     pub(super) fn on_open_explorer(

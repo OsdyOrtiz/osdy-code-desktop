@@ -313,6 +313,26 @@ mod tests {
     }
 
     #[test]
+    fn osdy_pal_keeps_its_name_and_localizes_companion_copy() {
+        for (english, spanish) in [
+            ("Osdy Pal", "Osdy Pal"),
+            ("Import companion…", "Importar compañero de trabajo…"),
+            ("Export companion…", "Exportar compañero de trabajo…"),
+            (
+                "No companions found yet.",
+                "Todavía no hay compañeros de trabajo.",
+            ),
+            (
+                "Enter a companion description.",
+                "Escribe una descripción del compañero de trabajo.",
+            ),
+        ] {
+            assert_eq!(tr(Language::English, english), english);
+            assert_eq!(tr(Language::Spanish, english), spanish);
+        }
+    }
+
+    #[test]
     fn spanish_translates_known_text_and_keeps_unknown_text_in_english() {
         assert_eq!(tr(Language::Spanish, "Language"), "Idioma");
         assert_eq!(tr(Language::English, "Language"), "Language");

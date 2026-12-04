@@ -33,7 +33,7 @@ use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, SessionEvent, SessionView};
 use crate::features::sessions::{SessionsEvent, SessionsView};
-use crate::features::settings::{SettingsEvent, SettingsView};
+use crate::features::settings::{SettingsEvent, SettingsPage, SettingsView};
 use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
@@ -128,7 +128,7 @@ actions!(
         OpenPalette,
         OpenWorkspaces,
         OpenSettings,
-        OpenPets,
+        OpenOsdyPal,
         OpenExplorer,
         CloseOverlay,
         Quit
@@ -155,7 +155,6 @@ enum Overlay {
     Palette(Entity<PaletteView>),
     Explorer(Entity<ExplorerView>),
     Usage(Entity<UsageView>),
-    Pets(Entity<crate::features::pets::PetsView>),
     WorkspaceAgents(Entity<workspace_agents::WorkspaceAgentsView>),
     Memory(Entity<MemoryView>),
     Docs(Entity<DocsView>),

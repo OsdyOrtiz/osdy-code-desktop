@@ -1,4 +1,4 @@
-//! The workspace's Pets studio: a live stage, library, and companion controls.
+//! The Osdy Pal studio embedded in Configuration.
 
 #[cfg(any(target_os = "macos", windows))]
 use gentle_core::pets::Place;
@@ -13,8 +13,7 @@ use gpui_kit::*;
 use super::{ImportNotice, PetOverlay, Pets, creation, hatch, is_zip, stage::Stage};
 use crate::shared::{i18n::t, ui};
 
-pub struct PetsView {
-    focus: FocusHandle,
+pub(crate) struct Studio {
     stage: Entity<Stage>,
     form: Entity<creation::Form>,
     export_notice: Option<Result<String, String>>,
@@ -23,15 +22,9 @@ pub struct PetsView {
     _changes: [Subscription; 2],
 }
 
-pub struct PetsEvent;
-impl EventEmitter<PetsEvent> for PetsView {}
-
-impl PetsView {
+impl Studio {
     pub fn new(companion: Entity<PetOverlay>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
         Self {
-            focus,
             stage: cx.new(|cx| Stage::new(companion, cx)),
             form: cx.new(|cx| creation::Form::new(window, cx)),
             export_notice: None,
@@ -50,7 +43,7 @@ impl PetsView {
             .secondary()
             .small()
             .icon(Icon::new(IconName::FolderOpen))
-            .label(t("Import…"))
+            .label(t("Import companion…"))
             .on_click(cx.listener(|_, _, window, cx| show_import_picker(window, cx)))
     }
 
@@ -60,7 +53,7 @@ impl PetsView {
             .primary()
             .small()
             .icon(Icon::new(IconName::Plus))
-            .label(t("Create pet"))
+            .label(t("Create companion"))
             .disabled(matches!(hatch::state(cx), hatch::State::Running { .. }))
             .on_click(move |_, window, cx| creation::open(form.clone(), window, cx))
     }
@@ -75,15 +68,17 @@ impl PetsView {
                 h_flex()
                     .gap_2()
                     .justify_between()
+                    .flex_wrap()
                     .child(
                         v_flex()
+                            .flex_1()
                             .min_w_0()
                             .gap_1()
-                            .child(ui::section_label(t("Current pet")))
+                            .child(ui::section_label(t("Current companion")))
                             .child(
                                 div().truncate().font_weight(FontWeight::SEMIBOLD).child(
                                     picked
-                                        .map_or(t("No pet selected"), |pet| {
+                                        .map_or(t("No companion selected"), |pet| {
                                             pet.manifest.display_name.as_str()
                                         })
                                         .to_owned(),
@@ -97,7 +92,7 @@ impl PetsView {
                             .small()
                             .flex_shrink_0()
                             .icon(Icon::new(IconName::Upload))
-                            .label(t("Export…"))
+                            .label(t("Export companion…"))
                             .disabled(picked.is_none() || self.exporting)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(package) = export.clone() {
@@ -166,7 +161,7 @@ impl PetsView {
                                             .gap_2()
                                             .w_full()
                                             .child(
-                                                Icon::new(IconName::Cat)
+                                                Icon::new(IconName::PawPrint)
                                                     .xsmall()
                                                     .text_color(ui::muted()),
                                             )
@@ -202,9 +197,9 @@ impl PetsView {
             .when(packages.is_empty(), |library| {
                 library.child(
                     studio_card()
-                        .child(heading(t("No pets found yet.")))
+                        .child(heading(t("No companions found yet.")))
                         .child(note(t(
-                            "Import a folder or .zip, or make a pet with Codex.",
+                            "Import a folder or .zip, or make a companion with Codex.",
                         )))
                         .child(
                             h_flex()
@@ -215,9 +210,7 @@ impl PetsView {
                         ),
                 )
             })
-            .child(note(t(
-                "Drop a .zip or pet folder anywhere in this screen.",
-            )))
+            .child(note(t("Drop a .zip or companion folder onto the studio.")))
     }
 
     fn inspector(&self, cx: &mut Context<Self>) -> Div {
@@ -235,7 +228,7 @@ impl PetsView {
         let on_desktop = settings.place == Place::Desktop;
         let inspector = studio_card()
             .child(heading(t("Settings")))
-            .child(ui::section_label(t("Show pet")))
+            .child(ui::section_label(t("Show companion")))
             .child(segmented(
                 "pets-enabled",
                 &[t("Off"), t("On")],
@@ -288,7 +281,7 @@ impl PetsView {
                 |i, _, cx| change_settings(cx, |settings| settings.sound.enabled = *i == 1),
             ))
             .child(note(if cx.reduce_motion() {
-                t("Reduced motion is on: the pet holds its resting pose.")
+                t("Reduced motion is on: the companion holds its resting pose.")
             } else {
                 t("Reduced motion follows the app setting.")
             }))
@@ -302,7 +295,7 @@ impl PetsView {
             (Some(error), _) => (error.clone(), true),
             (_, Some(ImportNotice::Error(error))) => (error, true),
             (_, Some(ImportNotice::Imported(name))) => (
-                t("{pet} was added and selected.").replace("{pet}", &name),
+                t("{companion} was added and selected.").replace("{companion}", &name),
                 false,
             ),
             _ => return None,
@@ -317,7 +310,9 @@ impl PetsView {
                     }
                 })
                 .when(failed, |card| {
-                    card.child(heading(t("Could not import the pet")).text_color(ui::danger()))
+                    card.child(
+                        heading(t("Could not import the companion")).text_color(ui::danger()),
+                    )
                 })
                 .child(note(message.clone()).debug_selector(move || message.clone()))
                 .child(
@@ -359,7 +354,7 @@ impl PetsView {
                 Ok(Ok(Some(path))) if is_zip(&path) => {
                     let task = cx.background_executor().spawn(async move {
                         super::with_store(|| pet_archive::export_package(&package, &path))
-                            .map(|()| t("Pet exported as .zip.").to_owned())
+                            .map(|()| t("Companion exported as .zip.").to_owned())
                             .map_err(|err| err.to_string())
                     });
                     Some(task.await)
@@ -378,10 +373,11 @@ impl PetsView {
     }
 }
 
-impl Render for PetsView {
+impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let picked = super::settings(cx).pick(super::packages(cx));
-        let stacked = window.viewport_size().width < rems(54.).to_pixels(window.rem_size());
+        // Configuration reserves space for its own navigation rail.
+        let stacked = window.viewport_size().width < rems(58.).to_pixels(window.rem_size());
         let sidebar = v_flex()
             .min_w_0()
             .gap_4()
@@ -389,12 +385,12 @@ impl Render for PetsView {
             .child(self.library(picked, cx));
         let preview = self.preview(picked, cx);
         let inspector = self.inspector(cx);
-        let (veil, panel) = ui::screen(None);
-        let inner = v_flex()
+
+        v_flex()
             .id("pets-drop-target")
-            .size_full()
-            .debug_selector(|| "pets-screen".into())
-            .track_focus(&self.focus)
+            .debug_selector(|| "settings-page-osdy-pal".into())
+            .w_full()
+            .gap_4()
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(ui::surface_hover()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 match paths.paths() {
@@ -405,80 +401,44 @@ impl Render for PetsView {
                     [] => return,
                     _ => {
                         this.picker_error =
-                            Some(t("Drop one .zip or pet folder at a time.").to_owned())
+                            Some(t("Drop one .zip or companion folder at a time.").to_owned())
                     }
                 }
                 cx.notify();
             }))
             .child(
-                ui::screen_header()
+                h_flex()
+                    .gap_2()
                     .flex_wrap()
-                    .child(Icon::new(IconName::Cat).small().text_color(ui::muted()))
-                    .child(heading(t("Pets")).text_base())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(t("A companion for the visible tab's agent.")),
-                    )
-                    .child(
-                        ui::header_actions()
-                            .child(self.import_button("pets-import", cx))
-                            .child(self.create_button("pets-create", cx))
-                            .child(
-                                Button::new("pets-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::X))
-                                    .accessibility_label(t("Close"))
-                                    .tooltip(t("Close"))
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PetsEvent))),
-                            ),
-                    ),
+                    .child(self.import_button("pets-import", cx))
+                    .child(self.create_button("pets-create", cx)),
             )
+            .children(self.import_feedback(cx))
             .child(
-                v_flex()
-                    .id("pets-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_4()
+                div()
+                    .flex()
                     .gap_4()
-                    .children(self.import_feedback(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_4()
-                            .items_start()
-                            .when(stacked, |row| row.flex_col().items_stretch())
-                            .child(preview)
-                            .child(sidebar.child(inspector)),
-                    )
-                    .children(creation::job(cx)),
+                    .items_start()
+                    .when(stacked, |row| row.flex_col().items_stretch())
+                    .child(preview)
+                    .child(sidebar.child(inspector)),
             )
+            .children(creation::job(cx))
             .child(
                 h_flex()
-                    .px_4()
-                    .py_3()
                     .gap_2()
-                    .border_t_1()
-                    .border_color(ui::border())
+                    .flex_wrap()
                     .child(note(t("Sources: Osdy Code and Codex")).flex_1())
                     .when_some(self.export_notice.as_ref(), |footer, notice| {
                         footer.child(match notice {
                             Ok(message) => note(message.clone()).text_color(ui::champagne()),
                             Err(error) => {
-                                note(format!("{}: {error}", t("Could not export the pet")))
+                                note(format!("{}: {error}", t("Could not export the companion")))
                                     .text_color(ui::danger())
                             }
                         })
                     }),
-            );
-        veil.occlude()
-            .child(ui::pop_in("pets-studio", panel.child(inner)))
+            )
     }
 }
 
@@ -519,7 +479,7 @@ fn segmented(
 
 // Several native pickers cannot select both files and directories in one
 // dialog. One Import entry offers the two native choice types explicitly.
-fn show_import_picker(window: &mut Window, cx: &mut Context<PetsView>) {
+fn show_import_picker(window: &mut Window, cx: &mut Context<Studio>) {
     let view = cx.weak_entity();
     window.open_dialog(cx, move |dialog, _, _| {
         let option = |directory, id: &'static str, label: &'static str| {
@@ -535,7 +495,7 @@ fn show_import_picker(window: &mut Window, cx: &mut Context<PetsView>) {
                 })
         };
         dialog
-            .title(t("Import a pet"))
+            .title(t("Import a companion"))
             .child(note(t(
                 "Choose a .zip or a folder with pet.json and its spritesheet.",
             )))
@@ -545,8 +505,16 @@ fn show_import_picker(window: &mut Window, cx: &mut Context<PetsView>) {
                     .gap_2()
                     .flex_wrap()
                     .justify_end()
-                    .child(option(false, "pets-import-zip", t("Import pet .zip…")))
-                    .child(option(true, "pets-import-folder", t("Import pet folder…"))),
+                    .child(option(
+                        false,
+                        "pets-import-zip",
+                        t("Import companion .zip…"),
+                    ))
+                    .child(option(
+                        true,
+                        "pets-import-folder",
+                        t("Import companion folder…"),
+                    )),
             )
     });
 }
@@ -555,7 +523,7 @@ fn pick_import_path(
     directory: bool,
     label: &'static str,
     window: &mut Window,
-    cx: &mut Context<PetsView>,
+    cx: &mut Context<Studio>,
 ) {
     let picked = cx.prompt_for_paths(PathPromptOptions {
         files: !directory,

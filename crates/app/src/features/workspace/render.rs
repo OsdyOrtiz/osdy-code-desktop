@@ -186,6 +186,10 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let showing_osdy_pal = matches!(
+            &self.overlay,
+            Some((Overlay::Settings(view), _)) if view.read(cx).showing_osdy_pal()
+        );
         crate::shared::diagnostics::render("Workspace");
         if self.tab_search_language != crate::shared::i18n::language() {
             for pane in self.panes.values_mut() {
@@ -398,7 +402,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_sessions))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_settings))
-            .on_action(cx.listener(Self::on_open_pets))
+            .on_action(cx.listener(Self::on_open_osdy_pal))
             .on_action(cx.listener(Self::on_open_workspaces))
             .on_action(cx.listener(Self::on_open_explorer))
             .on_action(cx.listener(Self::on_close_overlay))
@@ -582,22 +586,22 @@ impl Render for Workspace {
                                             })
                                             .child(self.render_usage_and_workspace_agents(cx))
                                             .child(
-                                                div().debug_selector(|| "title-pets".into()).child(
-                                                    view::title_button("title-pets", IconName::Cat)
-                                                        .selected(matches!(
-                                                            self.overlay,
-                                                            Some((Overlay::Pets(_), _))
-                                                        ))
-                                                        .tooltip(t("Pets"))
-                                                        .accessibility_label(t("Pets"))
+                                                div()
+                                                    .debug_selector(|| "title-osdy-pal".into())
+                                                    .child(
+                                                        view::title_button(
+                                                            "title-osdy-pal",
+                                                            IconName::PawPrint,
+                                                        )
+                                                        .selected(showing_osdy_pal)
+                                                        .tooltip(t("Osdy Pal"))
+                                                        .accessibility_label(t("Osdy Pal"))
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
-                                                                this.on_open_pets(
-                                                                    &OpenPets, window, cx,
-                                                                );
+                                                                this.open_osdy_pal(window, cx);
                                                             },
                                                         )),
-                                                ),
+                                                    ),
                                             )
                                             .when(has_workspace, |row| {
                                                 row.child(
@@ -715,10 +719,9 @@ impl Render for Workspace {
             .children(self.render_context_menu(cx))
             .when(devices_floating, |root| root.child(self.devices.clone()))
             .children(browser_dock_drag)
-            .when(
-                matches!(self.overlay, Some((Overlay::Pets(_), _))),
-                |root| root.child(self.pet.clone()),
-            )
+            // Keep the live companion behind its studio so it can't intercept
+            // preview or inspector input.
+            .when(showing_osdy_pal, |root| root.child(self.pet.clone()))
             .children(self.overlay.as_ref().map(|(overlay, _)| {
                 let (view, full_window) = match overlay {
                     Overlay::Providers(view) => (view.clone().into_any_element(), false),
@@ -727,7 +730,6 @@ impl Render for Workspace {
                     Overlay::Palette(view) => (view.clone().into_any_element(), false),
                     Overlay::Explorer(view) => (view.clone().into_any_element(), false),
                     Overlay::Usage(view) => (view.clone().into_any_element(), false),
-                    Overlay::Pets(view) => (view.clone().into_any_element(), false),
                     Overlay::WorkspaceAgents(view) => (view.clone().into_any_element(), false),
                     Overlay::Memory(view) => (view.clone().into_any_element(), false),
                     Overlay::Docs(view) => (view.clone().into_any_element(), false),
@@ -771,10 +773,7 @@ impl Render for Workspace {
                         .child(crate::features::active_break::overlay(run, cx)),
                 )
             })
-            .when(
-                !matches!(self.overlay, Some((Overlay::Pets(_), _))),
-                |root| root.child(self.pet.clone()),
-            )
+            .when(!showing_osdy_pal, |root| root.child(self.pet.clone()))
     }
 }
 

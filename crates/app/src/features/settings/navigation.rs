@@ -13,7 +13,7 @@ use crate::shared::i18n::t;
 use crate::shared::ui;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum SettingsPage {
+pub(crate) enum SettingsPage {
     #[default]
     General,
     Appearance,
@@ -22,13 +22,14 @@ pub(super) enum SettingsPage {
     Devices,
     Integrations,
     Notifications,
+    OsdyPal,
     Extensions,
     Updates,
     About,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::General,
         Self::Appearance,
         Self::Agents,
@@ -36,6 +37,7 @@ impl SettingsPage {
         Self::Devices,
         Self::Integrations,
         Self::Notifications,
+        Self::OsdyPal,
         Self::Extensions,
         Self::Updates,
         Self::About,
@@ -50,6 +52,7 @@ impl SettingsPage {
             Self::Devices => "settings-nav-devices",
             Self::Integrations => "settings-nav-integrations",
             Self::Notifications => "settings-nav-notifications",
+            Self::OsdyPal => "settings-nav-osdy-pal",
             Self::Updates => "settings-nav-updates",
             Self::Extensions => "settings-nav-extensions",
             Self::About => "settings-nav-about",
@@ -69,6 +72,7 @@ impl SettingsPage {
             Self::Devices => "Devices",
             Self::Integrations => "Integrations",
             Self::Notifications => "Notifications",
+            Self::OsdyPal => "Osdy Pal",
             Self::Updates => "Updates",
             Self::Extensions => "Extensions",
             Self::About => "About",
@@ -88,6 +92,7 @@ impl SettingsPage {
             Self::Devices => "Development devices and the browser",
             Self::Integrations => "Companions and external tools",
             Self::Notifications => "Alerts and notification preferences",
+            Self::OsdyPal => "A companion for the visible tab's agent.",
             Self::Updates => "Application and tool updates",
             Self::Extensions => "Packages and extension management",
             Self::About => "Version, license and credits",
@@ -103,6 +108,7 @@ impl SettingsPage {
             Self::Devices => IconName::Smartphone,
             Self::Integrations => IconName::Bot,
             Self::Notifications => IconName::Bell,
+            Self::OsdyPal => IconName::PawPrint,
             Self::Updates => IconName::RefreshCw,
             Self::Extensions => IconName::Layers,
             Self::About => IconName::Info,
@@ -134,6 +140,7 @@ impl SettingsPage {
             Self::Notifications => {
                 "notification notifications sounds alert alerts toggle status turn ended needs you context threshold water hydration reminder frequency preview active break stretch stand up pausa activa levantarse estirarse descanso despejarse"
             }
+            Self::OsdyPal => "companion compañero de trabajo codex pose library import export",
             Self::Updates => {
                 "update upgrade versions app gentle shell engram release install notes check github restart desktop rpc"
             }
@@ -211,6 +218,7 @@ fn navigation_items(selected: SettingsPage, query: &str, cx: &mut Context<Settin
             let active = page == selected;
             div()
                 .id(page.id())
+                .debug_selector(move || page.id().into())
                 .w_full()
                 .rounded_md()
                 .cursor_pointer()
@@ -342,10 +350,11 @@ mod tests {
                 "settings page without description"
             );
         }
-        assert_eq!(ids.len(), 10);
-        assert_eq!(SettingsPage::ALL[7], SettingsPage::Extensions);
-        assert_eq!(SettingsPage::ALL[8], SettingsPage::Updates);
-        assert_eq!(SettingsPage::ALL[9], SettingsPage::About);
+        assert_eq!(ids.len(), 11);
+        assert_eq!(SettingsPage::ALL[7], SettingsPage::OsdyPal);
+        assert_eq!(SettingsPage::ALL[8], SettingsPage::Extensions);
+        assert_eq!(SettingsPage::ALL[9], SettingsPage::Updates);
+        assert_eq!(SettingsPage::ALL[10], SettingsPage::About);
     }
 
     #[test]
