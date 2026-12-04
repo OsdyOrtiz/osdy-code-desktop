@@ -135,7 +135,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Choose a companion to preview its poses." => {
             "Elige un compañero de trabajo para ver cómo reacciona."
         }
-        "Companion is turned off" => "Compañero de trabajo desactivado",
         "Loading preview…" => "Cargando vista previa…",
         "Follow the agent" => "Seguir al agente",
         "States only" => "Solo estados",
@@ -189,10 +188,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Arrastra un solo .zip o una carpeta de compañero de trabajo a la vez."
         }
         "Import a companion" => "Importar un compañero de trabajo",
-        "Choose a .zip or a folder with pet.json and its spritesheet." => {
-            "Elige un .zip o una carpeta con pet.json y su hoja de sprites."
+        "ZIP file" => "Archivo ZIP",
+        "Contains pet.json and its spritesheet." => "Contiene pet.json y su hoja de sprites.",
+        "From Osdy Pal, Codex, Finder, or Explorer." => {
+            "De Osdy Pal, Codex, Finder o el Explorador de archivos."
         }
-        "Import companion .zip…" => "Importar .zip de compañero de trabajo…",
         "Choose a .zip file." => "Elige un archivo .zip.",
         "Put pet.json at the root or inside one folder in the ZIP." => {
             "Pon pet.json en la raíz o dentro de una sola carpeta del ZIP."
@@ -257,7 +257,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Large" => "Grande",
         "No companions found yet." => "Todavía no hay compañeros de trabajo.",
         "Could not import the companion" => "No se pudo importar el compañero de trabajo",
-        "Import companion folder…" => "Importar carpeta de compañero de trabajo…",
         "Look again" => "Buscar de nuevo",
         "Create companion" => "Crear compañero de trabajo",
         "Companion description (required)" => "Descripción del compañero de trabajo (obligatoria)",

@@ -66,7 +66,6 @@ impl Stage {
 impl Render for Stage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = super::settings(cx);
-        let enabled = settings.enabled;
         let messages = settings.messages;
         let has_pet = settings.pick(super::packages(cx)).is_some();
         let pet = sprite_size(settings.size.scale() * 1.65 * f32::from(window.rem_size()) / 16.);
@@ -77,9 +76,9 @@ impl Render for Stage {
         if self.shown != Some(pose) {
             self.since = Instant::now();
         }
-        self.shown = (enabled && has_pet).then_some(pose);
+        self.shown = has_pet.then_some(pose);
         let (cell, delay) = frame_at(pose, self.since.elapsed().as_millis() as u64, reduce_motion);
-        let image = super::sheet(cx).and_then(|sheet| sheet.cell(cell));
+        let image = super::preview_sheet(cx).and_then(|sheet| sheet.cell(cell));
         self._tick = match (delay, image.is_some()) {
             (Some(ms), true) => cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -96,7 +95,7 @@ impl Render for Stage {
                 .ghost()
                 .selected(self.preview == preview)
                 .label(label)
-                .disabled(!enabled || !has_pet)
+                .disabled(!has_pet)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.preview = preview;
                     this.since = Instant::now();
@@ -120,30 +119,35 @@ impl Render for Stage {
                             .child(stage_note(t("Preview"))),
                     )
                     .map(|stage| match image {
-                        Some(image) => stage
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(rems(3.))
-                                    .px_3()
-                                    .flex()
-                                    .justify_center()
-                                    .children(
-                                        voice::sample(pose, messages)
-                                            .map(|text| voice::card(text).max_w_full()),
-                                    ),
-                            )
-                            .child(img(ImageSource::Render(image)).w(pet.width).h(pet.height)),
-                        None => stage.child(stage_note(if !has_pet {
-                            t("Choose a companion to preview its poses.")
-                        } else if !enabled {
-                            t("Companion is turned off")
-                        } else {
-                            t("Loading preview…")
-                        })),
+                        Some(image) => {
+                            stage
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(rems(3.))
+                                        .px_3()
+                                        .flex()
+                                        .justify_center()
+                                        .children(
+                                            voice::sample(pose, messages)
+                                                .map(|text| voice::card(text).max_w_full()),
+                                        ),
+                                )
+                                .child(div().debug_selector(|| "pets-stage-artwork".into()).child(
+                                    img(ImageSource::Render(image)).w(pet.width).h(pet.height),
+                                ))
+                        }
+                        None => {
+                            let status = if has_pet {
+                                t("Loading preview…")
+                            } else {
+                                t("Choose a companion to preview its poses.")
+                            };
+                            stage.child(stage_note(status).debug_selector(move || status.into()))
+                        }
                     }),
             )
-            .when(enabled && has_pet, |stage| {
+            .when(has_pet, |stage| {
                 let id = POSES
                     .iter()
                     .find(|(state, _)| *state == pose)

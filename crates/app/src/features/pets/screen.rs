@@ -635,45 +635,114 @@ fn segmented(
     div().child(ui::segmented(id, labels, selected, set).border_0())
 }
 
+actions!(osdy_pal_import, [SwitchFormat, OpenPicker]);
+
+struct ImportKeys;
+impl Global for ImportKeys {}
+
 // Several native pickers cannot select both files and directories in one
-// dialog. One Import entry offers the two native choice types explicitly.
+// dialog. Keep each choice a distinct action with the format visible up front.
 fn show_import_picker(window: &mut Window, cx: &mut Context<Studio>) {
+    const KEYS: &str = "OsdyPalImport";
+    if !cx.has_global::<ImportKeys>() {
+        cx.bind_keys([
+            KeyBinding::new("tab", SwitchFormat, Some(KEYS)),
+            KeyBinding::new("shift-tab", SwitchFormat, Some(KEYS)),
+            KeyBinding::new("enter", OpenPicker, Some(KEYS)),
+            KeyBinding::new("space", OpenPicker, Some(KEYS)),
+        ]);
+        cx.set_global(ImportKeys);
+    }
     let view = cx.weak_entity();
-    window.open_dialog(cx, move |dialog, _, _| {
-        let option = |directory, id: &'static str, label: &'static str| {
-            let view = view.clone();
-            Button::new(id)
-                .debug_selector(move || id.to_owned())
-                .secondary()
-                .small()
-                .label(label)
-                .on_click(move |_, window, cx| {
-                    window.close_dialog(cx);
-                    let _ = view.update(cx, |_, cx| pick_import_path(directory, label, window, cx));
-                })
-        };
+    let folder_focus = cx.focus_handle();
+    let zip_focus = cx.focus_handle();
+    let needs_focus = std::cell::Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        // Let the dialog mount and claim its focus before focusing its first choice.
+        if needs_focus.replace(false) {
+            let initial_focus = folder_focus.clone();
+            window.defer(cx, move |window, cx| {
+                if window.has_active_dialog(cx) {
+                    window.focus(&initial_focus, cx);
+                }
+            });
+        }
+        let choices = [
+            (
+                "pets-import-folder",
+                t("Folder"),
+                t("Contains pet.json and its spritesheet."),
+                IconName::FolderOpen,
+                true,
+                &folder_focus,
+                &zip_focus,
+            ),
+            (
+                "pets-import-zip",
+                t("ZIP file"),
+                t("From Osdy Pal, Codex, Finder, or Explorer."),
+                IconName::Archive,
+                false,
+                &zip_focus,
+                &folder_focus,
+            ),
+        ];
         dialog
             .title(t("Import a companion"))
-            .child(note(t(
-                "Choose a .zip or a folder with pet.json and its spritesheet.",
+            .child(v_flex().gap_2().children(choices.map(
+                |(id, label, hint, icon, directory, focus, other)| {
+                    let view = view.clone();
+                    let choose = move |window: &mut Window, cx: &mut App| {
+                        window.close_dialog(cx);
+                        let _ =
+                            view.update(cx, |_, cx| pick_import_path(directory, label, window, cx));
+                    };
+                    let click = choose.clone();
+                    let other = other.clone();
+                    div()
+                        .id(focus)
+                        .track_focus(focus)
+                        .key_context(KEYS)
+                        .on_action(move |_: &SwitchFormat, window, cx| window.focus(&other, cx))
+                        .on_action(move |_: &OpenPicker, window, cx| choose(window, cx))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(if focus.is_focused(window) {
+                            ui::accent()
+                        } else {
+                            ui::accent().opacity(0.)
+                        })
+                        .child(
+                            Button::new(id)
+                                .debug_selector(move || id.to_owned())
+                                .secondary()
+                                .w_full()
+                                .h_auto()
+                                .p_3()
+                                .accessibility_label(format!("{label}. {hint}"))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .child(Icon::new(icon).small().text_color(ui::muted()))
+                                        .child(
+                                            v_flex()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .text_left()
+                                                .child(
+                                                    heading(label)
+                                                        .debug_selector(move || label.into()),
+                                                )
+                                                .child(
+                                                    note(hint).debug_selector(move || hint.into()),
+                                                ),
+                                        ),
+                                )
+                                .on_click(move |_, window, cx| click(window, cx)),
+                        )
+                },
             )))
-            .footer(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .flex_wrap()
-                    .justify_end()
-                    .child(option(
-                        false,
-                        "pets-import-zip",
-                        t("Import companion .zip…"),
-                    ))
-                    .child(option(
-                        true,
-                        "pets-import-folder",
-                        t("Import companion folder…"),
-                    )),
-            )
     });
 }
 

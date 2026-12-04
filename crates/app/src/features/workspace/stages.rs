@@ -3516,21 +3516,11 @@ pub(super) mod tests {
                     .iter()
                     .map(|pet| (pet.manifest.id.as_str(), pet.manifest.display_name.as_str()))
                     .collect::<Vec<_>>(),
-                [
-                    ("duodong", "Lilo"),
-                    ("pi", "Pi"),
-                    ("codex-puppy", "Puppy"),
-                    ("skelly", "Skelly"),
-                ]
+                [("duodong", "Lilo"), ("pi", "Pi")]
             );
             for (row, selected) in [
                 ("pets-library-duodong", "pets-library-selected-duodong"),
                 ("pets-library-pi", "pets-library-selected-pi"),
-                (
-                    "pets-library-codex-puppy",
-                    "pets-library-selected-codex-puppy",
-                ),
-                ("pets-library-skelly", "pets-library-selected-skelly"),
             ] {
                 assert!(cx.debug_bounds(row).is_some());
                 assert!(cx.debug_bounds(selected).is_none(), "{selected}");
@@ -3666,6 +3656,10 @@ pub(super) mod tests {
             import_package(&source, &codex).unwrap();
             set_id("pi", "Codex Pi");
             import_package(&source, &codex).unwrap();
+            set_id("skelly", "Imported Skelly");
+            import_package(&source, &store).unwrap();
+            set_id("codex-puppy", "Codex Puppy");
+            import_package(&source, &codex).unwrap();
             let files = [
                 store.join("pi/pet.json"),
                 store.join("pi/atlas.png"),
@@ -3673,8 +3667,17 @@ pub(super) mod tests {
                 codex.join("pi/atlas.png"),
                 codex.join("duodong/pet.json"),
                 codex.join("duodong/atlas.png"),
+                store.join("skelly/pet.json"),
+                store.join("skelly/atlas.png"),
+                codex.join("codex-puppy/pet.json"),
+                codex.join("codex-puppy/atlas.png"),
             ];
             let before = files.each_ref().map(|file| fs::read(file).unwrap());
+            fs::write(
+                &settings,
+                r#"{"pets":{"hiddenBuiltins":["skelly","codex-puppy"]}}"#,
+            )
+            .unwrap();
             cx.update(|_, cx| pets::init_test_catalog(settings.clone(), cx));
             open_pets_studio(workspace, cx);
             let sources = |cx: &mut gpui_kit::VisualTestContext, id: &str| {
@@ -3705,10 +3708,7 @@ pub(super) mod tests {
                 [(PetSource::Imported, "Imported Pi".into())]
             );
             assert!(cx.debug_bounds("pets-library-selected-duodong").is_some());
-            assert!(cx.debug_bounds("pets-library-skelly").is_some());
-            click_pets(cx, "pets-library-skelly");
-            click_pets(cx, "pets-hide-included");
-            assert!(sources(cx, "skelly").is_empty());
+            click_pets(cx, "pets-library-pi");
             assert!(cx.debug_bounds("pets-library-selected-pi").is_some());
             cx.update(|_, cx| pets::init_test_catalog(settings.clone(), cx));
             cx.run_until_parked();
@@ -3716,7 +3716,6 @@ pub(super) mod tests {
                 sources(cx, "duodong"),
                 [(PetSource::Codex, "Codex Lilo".into())]
             );
-            assert!(sources(cx, "skelly").is_empty());
             assert!(cx.debug_bounds("pets-library-selected-pi").is_some());
             click_pets(cx, "pets-show-duodong");
             assert_eq!(
@@ -3731,15 +3730,22 @@ pub(super) mod tests {
                 sources(cx, "duodong"),
                 [(PetSource::Builtin, "Lilo".into())]
             );
-            assert!(sources(cx, "skelly").is_empty());
-            set_id("skelly", "Imported Skelly");
-            import_package(&source, &store).unwrap();
-            cx.update(|_, cx| pets::rescan(cx));
-            cx.run_until_parked();
+
             assert_eq!(
                 sources(cx, "skelly"),
                 [(PetSource::Imported, "Imported Skelly".into())]
             );
+            assert_eq!(
+                sources(cx, "codex-puppy"),
+                [(PetSource::Codex, "Codex Puppy".into())]
+            );
+            for selector in ["pets-show-skelly", "pets-show-codex-puppy"] {
+                assert!(cx.debug_bounds(selector).is_none());
+            }
+            click_pets(cx, "pets-library-skelly");
+            assert!(cx.debug_bounds("pets-delete").is_some());
+            click_pets(cx, "pets-library-codex-puppy");
+            assert!(cx.debug_bounds("pets-delete-codex-hint").is_some());
             assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
         });
     }
@@ -4017,6 +4023,114 @@ pub(super) mod tests {
             assert!(package.join("pet.json").is_file());
             assert_eq!(fs::read(outside.join("pet.json")).unwrap(), before);
             cx.update(|_, cx| assert_eq!(pets::settings(cx).pet.as_deref(), Some("second-pet")));
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_import_choices_explain_formats_and_open_matching_pickers(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::pets;
+        use crate::shared::i18n::with_test_language;
+        use gentle_core::i18n::Language;
+
+        with_test_language(Language::English, || {
+            with_manual_workspace(cx, |workspace, path, cx| {
+                let settings = path.join("settings.json");
+                cx.update(|_, cx| pets::init_test_catalog(settings.clone(), cx));
+                open_pets_studio(workspace, cx);
+                for (keys, label, directory) in
+                    [("enter", "Folder", true), ("tab enter", "ZIP file", false)]
+                {
+                    click_pets(cx, "pets-import");
+                    for text in [
+                        "Folder",
+                        "Contains pet.json and its spritesheet.",
+                        "ZIP file",
+                        "From Osdy Pal, Codex, Finder, or Explorer.",
+                    ] {
+                        assert!(cx.debug_bounds(text).is_some(), "missing {text}");
+                    }
+                    cx.simulate_keystrokes(keys);
+                    cx.run_until_parked();
+                    assert!(cx.did_prompt_for_paths(), "missing picker for {label}");
+                    cx.simulate_path_prompt_response(|options| {
+                        assert_eq!(options.prompt.as_deref(), Some(label));
+                        assert_eq!(options.directories, directory);
+                        assert_eq!(options.files, !directory);
+                        assert!(!options.multiple);
+                        None
+                    });
+                    cx.run_until_parked();
+                    assert!(cx.debug_bounds(label).is_none());
+                }
+                assert!(!settings.exists());
+                assert!(!path.join("pets").exists());
+                cx.update(|_, cx| {
+                    assert!(!pets::settings(cx).enabled);
+                    assert!(pets::settings(cx).pet.is_none());
+                });
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_previews_an_explicit_selection_while_live_pal_is_off(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use crate::shared::i18n::t;
+        use std::fs;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let settings = path.join("settings.json");
+            cx.update(|_, cx| {
+                pets::init_test_catalog(settings.clone(), cx);
+                #[cfg(any(target_os = "macos", windows))]
+                pets::desktop::init(cx);
+            });
+            open_pets_studio(workspace, cx);
+            let empty = t("Choose a companion to preview its poses.");
+            let empty_before_selection = cx.debug_bounds(empty);
+            assert!(cx.debug_bounds("pets-stage-artwork").is_none());
+            assert!(!settings.exists());
+
+            let assert_off = |cx: &mut gpui_kit::VisualTestContext| {
+                assert!(cx.debug_bounds("pet-overlay").is_none());
+                cx.update(|_, cx| {
+                    assert!(!pets::settings(cx).enabled);
+                    assert_eq!(pets::settings(cx).pet.as_deref(), Some("pi"));
+                    #[cfg(any(target_os = "macos", windows))]
+                    assert!(
+                        cx.windows()
+                            .iter()
+                            .all(|window| !pets::is_desktop_window(*window, cx))
+                    );
+                });
+            };
+            click_pets(cx, "pets-library-pi");
+            assert_off(cx);
+            assert!(cx.debug_bounds("pets-stage-pose-idle").is_some());
+            assert!(cx.debug_bounds("pets-stage-artwork").is_some());
+            assert!(empty_before_selection.is_some());
+            assert!(cx.debug_bounds(empty).is_none());
+            let saved_off = fs::read(&settings).unwrap();
+            click_pets(cx, "pets-pose-running");
+            assert!(cx.debug_bounds("pets-stage-pose-running").is_some());
+            assert!(cx.debug_bounds("pets-stage-artwork").is_some());
+            assert_off(cx);
+            assert_eq!(fs::read(&settings).unwrap(), saved_off);
+
+            for enabled in [true, false] {
+                cx.update(|_, cx| {
+                    let mut settings = pets::settings(cx).clone();
+                    settings.enabled = enabled;
+                    pets::set(settings, cx);
+                });
+                cx.run_until_parked();
+                assert_eq!(cx.debug_bounds("pet-overlay").is_some(), enabled);
+                assert!(cx.debug_bounds("pets-stage-artwork").is_some());
+            }
+            assert_off(cx);
+            assert_eq!(fs::read(&settings).unwrap(), saved_off);
         });
     }
 

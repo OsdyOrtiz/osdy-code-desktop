@@ -252,11 +252,14 @@ pub fn packages(cx: &App) -> &[PetPackage] {
 
 /// The pet on screen now, when one is on and decoded.
 pub fn sheet(cx: &App) -> Option<Arc<Sheet>> {
-    // Absent in tests that build a window without the app's setup.
+    settings(cx).enabled.then(|| preview_sheet(cx)).flatten()
+}
+
+/// The studio can show the decoded selection without showing a live Pal.
+fn preview_sheet(cx: &App) -> Option<Arc<Sheet>> {
     let pets = cx.try_global::<Pets>()?;
     let sheet = pets.sheet.as_ref()?;
-    (pets.settings.enabled && pets.settings.pick(&pets.packages) == Some(&sheet.package))
-        .then(|| sheet.clone())
+    (pets.settings.pick(&pets.packages) == Some(&sheet.package)).then(|| sheet.clone())
 }
 
 fn imported_store(_cx: &App) -> Option<PathBuf> {
@@ -616,9 +619,6 @@ fn select_imported(package: PetPackage, cx: &mut App) {
 /// Decode the chosen pet's frames in the background, unless they already are.
 fn load_sheet(cx: &mut App) {
     let pets = cx.global::<Pets>();
-    if !pets.settings.enabled {
-        return;
-    }
     let Some(package) = pets.settings.pick(&pets.packages).cloned() else {
         cx.update_global::<Pets, _>(|p, _| {
             p.sheet = None;

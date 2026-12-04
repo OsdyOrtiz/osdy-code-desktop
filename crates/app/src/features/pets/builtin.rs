@@ -21,12 +21,7 @@ macro_rules! embedded {
     };
 }
 
-const FILES: [(&str, &EmbeddedPet); 4] = [
-    embedded!("duodong"),
-    embedded!("pi"),
-    embedded!("codex-puppy"),
-    embedded!("skelly"),
-];
+const FILES: [(&str, &EmbeddedPet); 2] = [embedded!("duodong"), embedded!("pi")];
 
 static PACKAGES: LazyLock<Vec<PetPackage>> = LazyLock::new(|| {
     FILES
