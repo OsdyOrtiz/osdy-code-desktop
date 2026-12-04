@@ -91,6 +91,8 @@ pub enum PetError {
     UnsafePath(String),
     /// The spritesheet is missing or can't be read.
     Spritesheet(String),
+    /// A stored companion could not be deleted.
+    Delete(String),
     /// The spritesheet isn't the size its version requires.
     Dimensions {
         expected: (u32, u32),
@@ -106,6 +108,7 @@ impl std::fmt::Display for PetError {
             Self::UnsupportedVersion(v) => write!(f, "unsupported spriteVersionNumber: {v}"),
             Self::UnsafePath(path) => write!(f, "spritesheetPath leaves the pet folder: {path}"),
             Self::Spritesheet(reason) => write!(f, "unreadable spritesheet: {reason}"),
+            Self::Delete(reason) => f.write_str(reason),
             Self::Dimensions { expected, found } => write!(
                 f,
                 "spritesheet is {}x{}, expected {}x{}",
@@ -343,6 +346,144 @@ pub fn import_package(source_dir: &Path, dest_root: &Path) -> Result<PetPackage,
     Ok(package)
 }
 
+/// Removes a direct child of the application's private pet store. As with
+/// import, the caller must own the store and serialize changes to it. Never
+/// pass a Codex store here.
+pub fn delete_package(dest_root: &Path, id: &str) -> Result<(), PetError> {
+    if !valid_id(id) {
+        return Err(PetError::InvalidId(id.into()));
+    }
+    // Check the final folder itself even for a caller-supplied trailing `/.`.
+    let dest_root: PathBuf = dest_root.components().collect();
+    let root_meta = delete_directory(&dest_root)?;
+    let root = fs::canonicalize(&dest_root).map_err(delete_io)?;
+    check_delete_entry(&root, &root_meta)?;
+    // Require an actual directory entry, not a constructed path that the OS
+    // could resolve as another name (e.g. a trailing dot on Windows).
+    let Some(dest) = installed_destination(&root, id).map_err(delete_io)? else {
+        return Err(PetError::Delete(format!(
+            "companion {id:?} is not installed"
+        )));
+    };
+    delete_directory(&dest)?;
+    if fs::canonicalize(&dest).map_err(delete_io)?.parent() != Some(root.as_path()) {
+        return Err(PetError::Delete(format!(
+            "folder is outside the pet store: {}",
+            dest.display()
+        )));
+    }
+    check_delete_tree(&dest)?;
+    let package = load_package(&dest, PetSource::Imported)
+        .map_err(|error| PetError::Delete(error.to_string()))?;
+    if !package.manifest.id.eq_ignore_ascii_case(id) {
+        return Err(PetError::Delete(format!(
+            "companion {id:?} does not match the installed manifest"
+        )));
+    }
+
+    // Use an empty, unique private container. Its child must not exist for
+    // rename on Windows. Never run the import guard's best-effort cleanup:
+    // a failed deletion must report exactly where the remaining files are.
+    let mut trash = ImportDir::create(&root, id, "trash").map_err(delete_io)?;
+    trash.cleanup = false;
+    let removed = trash.path.join("package");
+    if let Err(error) = fs::rename(&dest, &removed) {
+        return match fs::remove_dir(&trash.path) {
+            Ok(()) => Err(delete_io(error)),
+            Err(cleanup) => Err(delete_leftover(&trash.path, cleanup)),
+        };
+    }
+    check_delete_tree(&removed).map_err(|error| delete_leftover(&trash.path, error))?;
+    fs::remove_dir_all(&removed)
+        .and_then(|()| fs::remove_dir(&trash.path))
+        .map_err(|error| delete_leftover(&trash.path, error))
+}
+
+fn delete_io(error: io::Error) -> PetError {
+    PetError::Delete(error.to_string())
+}
+
+fn delete_leftover(path: &Path, error: impl std::fmt::Display) -> PetError {
+    PetError::Delete(format!("could not clean up {}: {error}", path.display()))
+}
+
+fn delete_directory(path: &Path) -> Result<fs::Metadata, PetError> {
+    let metadata = fs::symlink_metadata(path).map_err(delete_io)?;
+    if !metadata.is_dir() || is_link(&metadata) {
+        return Err(PetError::Delete(format!(
+            "not a regular folder: {}",
+            path.display()
+        )));
+    }
+    Ok(metadata)
+}
+
+fn check_delete_tree(dir: &Path) -> Result<(), PetError> {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path).map_err(delete_io)?;
+        check_delete_entry(&path, &metadata)?;
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).map_err(delete_io)? {
+                pending.push(entry.map_err(delete_io)?.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_delete_entry(path: &Path, metadata: &fs::Metadata) -> Result<(), PetError> {
+    let error = || {
+        PetError::Delete(format!(
+            "linked or special entry in the pet store: {}",
+            path.display()
+        ))
+    };
+    if is_link(metadata) || !(metadata.is_dir() || metadata.is_file()) {
+        return Err(error());
+    }
+    // Never recurse into a mounted directory. Linux bind mounts can share
+    // the parent's device number, so also compare the kernel's mount IDs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let parent = path.parent().ok_or_else(error)?;
+        if metadata.dev() != fs::symlink_metadata(parent).map_err(delete_io)?.dev() {
+            return Err(error());
+        }
+        #[cfg(target_os = "linux")]
+        if metadata.is_dir() && mount_id(path)? != mount_id(parent)? {
+            return Err(error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Path) -> Result<u64, PetError> {
+    use std::os::fd::AsRawFd;
+    let dir = fs::File::open(path).map_err(delete_io)?;
+    let info =
+        fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd())).map_err(delete_io)?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|value| value.trim().parse().ok())
+        .ok_or_else(|| {
+            PetError::Delete(format!("could not verify the mount of {}", path.display()))
+        })
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x0400 != 0 {
+            return true; // Includes junctions and volume mount points.
+        }
+    }
+    metadata.is_symlink()
+}
+
 fn import_io(error: io::Error) -> PetError {
     PetError::Spritesheet(error.to_string())
 }
@@ -357,21 +498,27 @@ fn copy_for_import(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 fn import_destination(root: &Path, id: &str) -> Result<PathBuf, PetError> {
+    Ok(installed_destination(root, id)
+        .map_err(import_io)?
+        .unwrap_or_else(|| root.join(id)))
+}
+
+fn installed_destination(root: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     let mut matching = None;
-    for entry in fs::read_dir(root).map_err(import_io)? {
-        let entry = entry.map_err(import_io)?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
         let name = entry.file_name();
         if name
             .to_str()
             .is_some_and(|name| name.eq_ignore_ascii_case(id))
             && matching.replace(entry.path()).is_some()
         {
-            return Err(PetError::Spritesheet(format!(
+            return Err(io::Error::other(format!(
                 "multiple installed folders match pet id {id:?}"
             )));
         }
     }
-    Ok(matching.unwrap_or_else(|| root.join(id)))
+    Ok(matching)
 }
 
 fn imported_directory_exists(path: &Path) -> Result<bool, PetError> {
@@ -1037,6 +1184,135 @@ mod tests {
         assert_eq!(replacement.manifest.display_name, "moth");
         assert_eq!(stored, manifest("moth", 2).as_bytes());
         assert_eq!(listed, [replacement]);
+    }
+
+    struct DeleteFixture(PathBuf);
+
+    impl DeleteFixture {
+        fn new(name: &str) -> Self {
+            Self(scratch(name))
+        }
+    }
+
+    impl Drop for DeleteFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn delete_removes_an_imported_package_case_insensitively_and_keeps_other_pets() {
+        let fixture = DeleteFixture::new("delete-imported");
+        let source = fixture.0.join("download");
+        let store = fixture.0.join("pets");
+        write_pet(&source, &manifest("Moth", 1), "sheet.png", (1536, 1872));
+        let imported = import_package(&source, &store).unwrap();
+        let other = store.join("Bee");
+        write_pet(&other, &manifest("Bee", 1), "sheet.png", (1536, 1872));
+
+        assert_eq!(delete_package(&store, "moth"), Ok(()));
+        assert!(!imported.dir.exists());
+        assert!(source.join(MANIFEST_FILE).is_file());
+        assert_eq!(list_packages(&store, PetSource::Imported)[0].dir, other);
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn delete_rejects_parent_traversal() {
+        assert_invalid_delete_id("..");
+        assert_invalid_delete_id("../outside");
+    }
+
+    #[test]
+    fn delete_rejects_an_absolute_id() {
+        let fixture = DeleteFixture::new("delete-absolute");
+        let outside = fixture.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        assert_invalid_delete_id(outside.to_str().unwrap());
+        assert!(outside.is_dir());
+    }
+
+    #[test]
+    fn delete_rejects_hidden_and_staging_names() {
+        for id in [".hidden", ".moth-1-0.importing", ".moth-1-0.trash"] {
+            let fixture = DeleteFixture::new("delete-hidden");
+            fs::create_dir(fixture.0.join(id)).unwrap();
+            assert_eq!(
+                delete_package(&fixture.0, id),
+                Err(PetError::InvalidId(id.into()))
+            );
+            assert!(fixture.0.join(id).is_dir());
+            assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+        }
+    }
+
+    fn assert_invalid_delete_id(id: &str) {
+        let fixture = DeleteFixture::new("delete-invalid");
+        let store = fixture.0.join("pets");
+        fs::create_dir(&store).unwrap();
+        fs::write(fixture.0.join("outside"), b"keep").unwrap();
+        assert_eq!(
+            delete_package(&store, id),
+            Err(PetError::InvalidId(id.into()))
+        );
+        assert_eq!(fs::read(fixture.0.join("outside")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn delete_rejects_invalid_id_characters_and_lengths() {
+        for id in ["", "a/b", "a\\b", "a:b", "a b", &"x".repeat(MAX_ID_LEN + 1)] {
+            assert_invalid_delete_id(id);
+        }
+    }
+
+    #[test]
+    fn delete_rejects_a_missing_id_without_creating_anything() {
+        let fixture = DeleteFixture::new("delete-missing");
+        assert!(
+            matches!(delete_package(&fixture.0, "moth"), Err(PetError::Delete(reason)) if reason.contains("not installed"))
+        );
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_refuses_a_symlinked_companion_without_touching_its_target() {
+        let fixture = DeleteFixture::new("delete-symlink-child");
+        let outside = fixture.0.join("outside");
+        let store = fixture.0.join("pets");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(&store).unwrap();
+        fs::write(outside.join("sentinel"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, store.join("Moth")).unwrap();
+        assert!(
+            matches!(delete_package(&store, "moth"), Err(PetError::Delete(reason)) if reason.contains("regular folder"))
+        );
+        assert!(
+            fs::symlink_metadata(store.join("Moth"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_refuses_a_symlinked_store_without_touching_its_target() {
+        let fixture = DeleteFixture::new("delete-symlink-root");
+        let outside = fixture.0.join("outside");
+        fs::create_dir_all(outside.join("moth")).unwrap();
+        let store = fixture.0.join("pets");
+        std::os::unix::fs::symlink(&outside, &store).unwrap();
+        for candidate in [&store, &store.join(".")] {
+            assert!(
+                matches!(delete_package(candidate, "moth"), Err(PetError::Delete(reason)) if reason.contains("regular folder"))
+            );
+        }
+        assert!(fs::symlink_metadata(&store).unwrap().is_symlink());
+        assert!(outside.join("moth").is_dir());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
     }
 
     #[test]

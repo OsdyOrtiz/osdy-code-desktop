@@ -3488,6 +3488,151 @@ pub(super) mod tests {
         });
     }
 
+    fn open_imported_companions(
+        workspace: &Entity<Workspace>,
+        path: &std::path::Path,
+        cx: &mut gpui_kit::VisualTestContext,
+        with_fallback: bool,
+    ) {
+        use crate::features::pets;
+        use gentle_core::pets::import_package;
+        use std::fs;
+
+        cx.update(|_, cx| {
+            pets::install_test_pet(path.join("settings.json"), cx);
+            pets::add_test_package(path, cx);
+            let source = path.join("source");
+            let store = path.join("pets");
+            import_package(&source, &store).unwrap();
+            if with_fallback {
+                let manifest = fs::read_to_string(source.join("pet.json")).unwrap();
+                fs::write(
+                    source.join("pet.json"),
+                    manifest
+                        .replace("second-pet", "first-pet")
+                        .replace("Second Pet", "First Pet"),
+                )
+                .unwrap();
+                import_package(&source, &store).unwrap();
+            }
+            pets::rescan(cx);
+        });
+        cx.run_until_parked();
+        open_pets_studio(workspace, cx);
+        click_pets(cx, "pets-library-second-pet");
+    }
+
+    #[gpui::test]
+    fn pets_studio_confirmed_delete_updates_selection_overlay_and_saved_settings(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::pets;
+        use gentle_core::pets::Settings;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            open_imported_companions(workspace, path, cx, true);
+            assert!(cx.debug_bounds("pet-overlay").is_some());
+            let removed = path.join("pets/second-pet");
+            let remaining = path.join("pets/first-pet");
+            click_pets(cx, "pets-delete");
+            assert!(removed.is_dir());
+            click_pets(cx, "pets-delete-confirm");
+            assert!(!removed.exists());
+            assert!(remaining.join("pet.json").is_file());
+            assert!(cx.debug_bounds("pets-library-selected-first-pet").is_some());
+            cx.update(|_, cx| assert_eq!(pets::settings(cx).pet.as_deref(), Some("first-pet")));
+            assert!(cx.debug_bounds("pet-overlay").is_some());
+            let saved =
+                crate::shared::themes::read_key(&path.join("settings.json"), "pets").unwrap();
+            assert_eq!(
+                Settings::from_json(&saved).pet.as_deref(),
+                Some("first-pet")
+            );
+
+            click_pets(cx, "pets-delete");
+            click_pets(cx, "pets-delete-confirm");
+            assert!(!remaining.exists());
+            assert!(cx.debug_bounds("pet-overlay").is_none());
+            cx.update(|_, cx| {
+                assert!(pets::packages(cx).is_empty());
+                assert_eq!(pets::settings(cx).pet, None);
+            });
+            let saved =
+                crate::shared::themes::read_key(&path.join("settings.json"), "pets").unwrap();
+            assert_eq!(Settings::from_json(&saved).pet, None);
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_cancelled_delete_keeps_the_package_and_selection(cx: &mut TestAppContext) {
+        use crate::features::pets;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            open_imported_companions(workspace, path, cx, false);
+            let stored = path.join("pets/second-pet/pet.json");
+            let before = std::fs::read(&stored).unwrap();
+            click_pets(cx, "pets-delete");
+            click_pets(cx, "pets-delete-cancel");
+            assert!(cx.debug_bounds("pets-delete-confirm").is_none());
+            assert!(
+                cx.debug_bounds("pets-library-selected-second-pet")
+                    .is_some()
+            );
+            assert_eq!(std::fs::read(stored).unwrap(), before);
+            cx.update(|_, cx| assert_eq!(pets::settings(cx).pet.as_deref(), Some("second-pet")));
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_cannot_delete_a_codex_companion(cx: &mut TestAppContext) {
+        use crate::features::pets;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| {
+                pets::install_test_pet(path.join("settings.json"), cx);
+                pets::add_test_package(path, cx);
+            });
+            open_pets_studio(workspace, cx);
+            click_pets(cx, "pets-library-second-pet");
+            let stored = path.join("source/pet.json");
+            let before = std::fs::read(&stored).unwrap();
+            assert!(cx.debug_bounds("pets-delete-codex-hint").is_some());
+            click_pets(cx, "pets-delete");
+            assert!(cx.debug_bounds("pets-delete-confirm").is_none());
+            assert!(
+                cx.debug_bounds("pets-library-selected-second-pet")
+                    .is_some()
+            );
+            assert_eq!(std::fs::read(stored).unwrap(), before);
+            cx.update(|_, cx| assert_eq!(pets::settings(cx).pet.as_deref(), Some("second-pet")));
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn pets_studio_delete_reports_a_linked_entry_and_keeps_the_package(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use std::fs;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            open_imported_companions(workspace, path, cx, false);
+            let outside = path.join("source");
+            let package = path.join("pets/second-pet");
+            let before = fs::read(outside.join("pet.json")).unwrap();
+            std::os::unix::fs::symlink(&outside, package.join("linked")).unwrap();
+            click_pets(cx, "pets-delete");
+            click_pets(cx, "pets-delete-confirm");
+            assert!(cx.debug_bounds("pets-delete-error").is_some());
+            assert!(
+                cx.debug_bounds("pets-library-selected-second-pet")
+                    .is_some()
+            );
+            assert!(package.join("pet.json").is_file());
+            assert_eq!(fs::read(outside.join("pet.json")).unwrap(), before);
+            cx.update(|_, cx| assert_eq!(pets::settings(cx).pet.as_deref(), Some("second-pet")));
+        });
+    }
+
     #[gpui::test]
     fn pets_studio_rejects_invalid_zip_without_changing_the_store(cx: &mut TestAppContext) {
         use crate::features::pets;

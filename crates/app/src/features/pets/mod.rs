@@ -70,6 +70,7 @@ pub struct Pets {
     decoding: Option<PetPackage>,
     scan: u64,
     import_notice: Option<ImportNotice>,
+    deletion: Option<Deletion>,
     #[cfg(test)]
     test_store: Option<PathBuf>,
 }
@@ -91,6 +92,25 @@ fn with_store<T>(action: impl FnOnce() -> T) -> T {
 enum ImportNotice {
     Imported(String),
     Error(String),
+}
+
+enum Deletion {
+    Running,
+    Refreshing {
+        package: PetPackage,
+        selected: Option<Option<String>>,
+        result: Result<(), String>,
+    },
+    Failed(String),
+}
+
+impl Pets {
+    fn deleting(&self) -> bool {
+        matches!(
+            self.deletion,
+            Some(Deletion::Running | Deletion::Refreshing { .. })
+        )
+    }
 }
 
 /// Where imported pets are copied.
@@ -120,6 +140,7 @@ pub fn init(cx: &mut App) {
         decoding: None,
         scan: 0,
         import_notice: None,
+        deletion: None,
         #[cfg(test)]
         test_store: None,
     });
@@ -161,6 +182,7 @@ pub(crate) fn install_test_pet(store: PathBuf, cx: &mut App) {
         decoding: None,
         scan: 0,
         import_notice: None,
+        deletion: None,
         test_store: Some(store),
     });
 }
@@ -262,12 +284,138 @@ pub fn rescan(cx: &mut App) {
         let packages = task.await;
         cx.update(|cx| {
             if cx.global::<Pets>().scan == scan {
-                cx.update_global::<Pets, _>(|p, _| p.packages = packages);
-                load_sheet(cx);
+                let settings = cx.update_global::<Pets, _>(|p, _| {
+                    let mut settings = None;
+                    if matches!(p.deletion, Some(Deletion::Refreshing { .. }))
+                        && let Some(Deletion::Refreshing {
+                            package,
+                            selected,
+                            result,
+                        }) = p.deletion.take()
+                    {
+                        // Do not override a choice made while deletion was running.
+                        if !packages.contains(&package)
+                            && (p.settings.pick(&p.packages) == Some(&package)
+                                || selected.as_ref() == Some(&p.settings.pet))
+                        {
+                            let mut fallback = p.settings.clone();
+                            fallback.pet = packages.first().map(|pet| pet.manifest.id.clone());
+                            settings = Some(fallback);
+                        }
+                        p.deletion = result.err().map(Deletion::Failed);
+                    }
+                    p.packages = packages;
+                    settings
+                });
+                if let Some(settings) = settings {
+                    set(settings, cx);
+                } else {
+                    load_sheet(cx);
+                }
             }
         });
     })
     .detach();
+}
+
+/// Delete only a currently listed imported copy, never a Codex package.
+fn delete(package: PetPackage, cx: &mut App) {
+    let state = cx.global::<Pets>();
+    if state.deleting()
+        || package.source != pets::PetSource::Imported
+        || !state.packages.contains(&package)
+    {
+        return;
+    }
+    let Some(dest) = imported_store(cx) else {
+        cx.update_global::<Pets, _>(|p, _| {
+            p.deletion = Some(Deletion::Failed(
+                crate::shared::i18n::t("no app data folder").into(),
+            ));
+        });
+        return;
+    };
+    let id = package.manifest.id.clone();
+    if package.dir.parent() != Some(dest.as_path())
+        || !package
+            .dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(&id))
+    {
+        cx.update_global::<Pets, _>(|p, _| {
+            p.deletion = Some(Deletion::Failed(
+                crate::shared::i18n::t("The companion is not in the app's pet store.").into(),
+            ));
+        });
+        return;
+    }
+    let selected = (state.settings.pick(&state.packages) == Some(&package))
+        .then(|| state.settings.pet.clone());
+    let protected = [
+        codex_dir(),
+        pets::codex_pets_dir(None, dirs::home_dir().as_deref()),
+    ];
+    #[cfg(test)]
+    let protected = if state.test_store.is_some() {
+        [None, None]
+    } else {
+        protected
+    };
+    let overlap = crate::shared::i18n::t("The app's pet store overlaps the read-only Codex store.");
+    cx.update_global::<Pets, _>(|p, _| p.deletion = Some(Deletion::Running));
+    let task = cx.background_executor().spawn(async move {
+        with_store(|| {
+            let root = std::fs::canonicalize(&dest).map_err(|error| error.to_string())?;
+            for path in protected.into_iter().flatten() {
+                match std::fs::canonicalize(path) {
+                    Ok(path) => {
+                        if stores_overlap(&root, &path).map_err(|error| error.to_string())? {
+                            return Err(overlap.into());
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            pets::delete_package(&dest, &id).map_err(|error| error.to_string())
+        })
+    });
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        cx.update(|cx| {
+            cx.update_global::<Pets, _>(|p, _| {
+                p.deletion = Some(Deletion::Refreshing {
+                    package,
+                    selected,
+                    result,
+                });
+            });
+            rescan(cx);
+        });
+    })
+    .detach();
+}
+
+fn stores_overlap(a: &Path, b: &Path) -> std::io::Result<bool> {
+    if a.starts_with(b) || b.starts_with(a) {
+        return Ok(true);
+    }
+    // Canonical paths may still name the same directory through a bind mount.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+        for (root, candidate) in [(a, b), (b, a)] {
+            let root = identity(root)?;
+            for ancestor in candidate.ancestors() {
+                if identity(ancestor)? == root {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn is_zip(path: &Path) -> bool {

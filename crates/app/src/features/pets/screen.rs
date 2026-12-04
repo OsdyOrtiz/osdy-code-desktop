@@ -10,7 +10,7 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{ImportNotice, PetOverlay, Pets, creation, hatch, is_zip, stage::Stage};
+use super::{Deletion, ImportNotice, PetOverlay, Pets, creation, hatch, is_zip, stage::Stage};
 use crate::shared::{
     i18n::{language, t},
     ui,
@@ -63,6 +63,7 @@ impl Studio {
 
     fn preview(&self, picked: Option<&PetPackage>, cx: &Context<Self>) -> Div {
         let export = picked.cloned();
+        let codex = picked.is_some_and(|pet| pet.source == PetSource::Codex);
         v_flex()
             .gap_2()
             .min_w_0()
@@ -102,9 +103,39 @@ impl Studio {
                                     this.export_pet(package, window, cx);
                                 }
                             })),
-                    ),
+                    )
+                    .child(self.delete_button(picked, cx)),
             )
+            .when(codex, |preview| {
+                preview.child(
+                    note(t("Lives in ~/.codex/pets; Osdy Code doesn't change it."))
+                        .debug_selector(|| "pets-delete-codex-hint".into()),
+                )
+            })
             .child(self.stage.clone())
+    }
+
+    fn delete_button(&self, picked: Option<&PetPackage>, cx: &App) -> Button {
+        let enabled = picked.is_some_and(|pet| pet.source == PetSource::Imported)
+            && !cx.global::<Pets>().deleting();
+        let package = picked.cloned();
+        ui::click_through(
+            Button::new("pets-delete")
+                .debug_selector(|| "pets-delete".into())
+                .danger()
+                .outline()
+                .small()
+                .flex_shrink_0()
+                .icon(Icon::new(IconName::Trash))
+                .label(t("Delete companion…"))
+                .disabled(!enabled),
+            enabled,
+            move |_, window, cx| {
+                if let Some(package) = package.clone() {
+                    confirm_delete(package, window, cx);
+                }
+            },
+        )
     }
 
     fn library(&self, picked: Option<&PetPackage>, cx: &Context<Self>) -> Div {
@@ -419,6 +450,20 @@ impl Render for Studio {
                     .child(self.create_button("pets-create", cx)),
             )
             .children(self.import_feedback(cx))
+            .when_some(
+                cx.try_global::<Pets>()
+                    .and_then(|pets| match &pets.deletion {
+                        Some(Deletion::Failed(error)) => Some(error),
+                        _ => None,
+                    }),
+                |body, error| {
+                    body.child(
+                        note(format!("{}: {error}", t("Could not delete the companion")))
+                            .text_color(ui::danger())
+                            .debug_selector(|| "pets-delete-error".into()),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
@@ -445,6 +490,42 @@ impl Render for Studio {
                     }),
             )
     }
+}
+
+fn confirm_delete(package: PetPackage, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let package = package.clone();
+        let prompt = t("Delete companion «{name}»? This removes it from Osdy Code.")
+            .replace("{name}", &package.manifest.display_name);
+        dialog.title(t("Delete companion")).child(prompt).footer(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .justify_end()
+                .child(ui::click_through(
+                    Button::new("pets-delete-cancel")
+                        .debug_selector(|| "pets-delete-cancel".into())
+                        .secondary()
+                        .small()
+                        .label(t("Cancel")),
+                    true,
+                    |_, window, cx| window.close_dialog(cx),
+                ))
+                .child(ui::click_through(
+                    Button::new("pets-delete-confirm")
+                        .debug_selector(|| "pets-delete-confirm".into())
+                        .danger()
+                        .small()
+                        .icon(Icon::new(IconName::Trash))
+                        .label(t("Delete companion")),
+                    true,
+                    move |_, window, cx| {
+                        window.close_dialog(cx);
+                        super::delete(package.clone(), cx);
+                    },
+                )),
+        )
+    });
 }
 
 fn change_settings(cx: &mut App, update: impl FnOnce(&mut Settings)) {

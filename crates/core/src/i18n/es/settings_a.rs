@@ -202,6 +202,21 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Choose a name ending in .zip." => "Elige un nombre que termine en .zip.",
         "Companion exported as .zip." => "Se exportó el compañero de trabajo como .zip.",
         "Could not export the companion" => "No se pudo exportar el compañero de trabajo",
+        "Delete companion…" => "Eliminar compañero de trabajo…",
+        "Delete companion" => "Eliminar compañero de trabajo",
+        "Delete companion «{name}»? This removes it from Osdy Code." => {
+            "¿Eliminar el compañero de trabajo «{name}»? Se quita de Osdy Code."
+        }
+        "Lives in ~/.codex/pets; Osdy Code doesn't change it." => {
+            "Vive en ~/.codex/pets; Osdy Code no lo modifica."
+        }
+        "Could not delete the companion" => "No se pudo eliminar el compañero de trabajo",
+        "The companion is not in the app's pet store." => {
+            "El compañero de trabajo no está en la biblioteca de la app."
+        }
+        "The app's pet store overlaps the read-only Codex store." => {
+            "La biblioteca de la app coincide con la biblioteca de solo lectura de Codex."
+        }
         "Sources: Osdy Code and Codex" => "Fuentes: Osdy Code y Codex",
         "Show companion" => "Mostrar compañero de trabajo",
         "Desktop placement is available on macOS and Windows." => {
