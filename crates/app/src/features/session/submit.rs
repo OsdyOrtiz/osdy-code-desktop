@@ -398,7 +398,8 @@ impl SessionView {
     /// Attach what was pasted, dropped or picked and warn about the rest.
     /// Images are referenced at the caret, in the strip's one-based order;
     /// the same bytes can be referenced again without duplicating the tile
-    /// or payload. Non-image files still only add cards to the strip.
+    /// or payload. Non-image files still only add cards to the strip; a
+    /// folder writes its path at the caret, spaced like an image reference.
     pub(super) fn attach(
         &mut self,
         loaded: Vec<Result<attachments::Loaded, attachments::Rejection>>,
@@ -434,6 +435,23 @@ impl SessionView {
                         if trail {
                             state.insert(" ", window, cx);
                         }
+                    });
+                }
+                Ok(attachments::Loaded::Folder(path)) => {
+                    self.composer.update(cx, |state, cx| {
+                        let text = state.value();
+                        let at = state.cursor().min(text.len());
+                        let lead = attachments::needs_lead(text[..at].chars().next_back());
+                        let trail = !text[at..].starts_with(char::is_whitespace);
+                        let mut written = String::new();
+                        if lead {
+                            written.push(' ');
+                        }
+                        written.push_str(&path);
+                        if trail {
+                            written.push(' ');
+                        }
+                        state.replace(written, window, cx);
                     });
                 }
                 Ok(attachments::Loaded::File(file)) => {
@@ -517,9 +535,12 @@ impl SessionView {
                     cursor
                 };
                 let restore = at != cursor
-                    && loaded
-                        .iter()
-                        .any(|item| matches!(item, Ok(attachments::Loaded::Image(_))));
+                    && loaded.iter().any(|item| {
+                        matches!(
+                            item,
+                            Ok(attachments::Loaded::Image(_) | attachments::Loaded::Folder(_))
+                        )
+                    });
                 if restore {
                     this.composer.update(cx, |state, cx| {
                         state.set_selected_range(at..at, cx);
@@ -543,7 +564,7 @@ impl SessionView {
     }
 
     /// The composer's paste hook: clipboard images and copied files become
-    /// attachments (a copied folder is refused, as when dropped), and so does
+    /// attachments (a copied folder writes its path, as when dropped), and so does
     /// long text ([`Self::paste_text`]); anything else pastes as text.
     pub(super) fn paste_clipboard(
         &mut self,

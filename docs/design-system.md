@@ -400,12 +400,12 @@ backdrop.occlude().child(ui::pop_in(
 
 While files are dragged over an agent tab — from Finder or from the sidebar's file tree — the whole tab is the target: no card, no border, no separate composer zone.
 
-- One `ui::veil("drop-veil")` over the conversation and the composer (`popover_bg()` at 88 %; it keeps the pane's colour, unlike the scrim's `backdrop()`), with `ui::pop_in` for the copy: `IconName::Inbox` at 44 px in `petal`, then "Drop files here" (`text_size` 20, `SEMIBOLD`, `fg`) and "Files and images · folders aren’t attached" (13, `muted`), centred with 8 px less bottom padding so the words sit above the middle of the tab.
+- One `ui::veil("drop-veil")` over the conversation and the composer (`popover_bg()` at 88 %; it keeps the pane's colour, unlike the scrim's `backdrop()`), with `ui::pop_in` for the copy: `IconName::Inbox` at 44 px in `petal`, then "Drop files here" (`text_size` 20, `SEMIBOLD`, `fg`) and "Files and images · a folder writes its path" (13, `muted`), centred with 8 px less bottom padding so the words sit above the middle of the tab.
 - Entrance: the veil fades in over 220 ms, `ease_out_quint`, without travel; the icon and words pop in over 340 ms with the app's ~3 % overshoot. With reduced motion both are simply there.
 - The layer takes no mouse (no hitbox, no `occlude()`): a drop anywhere on the tab still reaches its `on_drop`. The `pop_in` is wrapped in an absolute box, never passed an `.absolute()` element (see the motion rules).
 - The live layer is covered: the composer's orbit and the conversation's indicators don't show through it (`.child(self.live_slots.cover())`).
 - GPUI has no drag-leave hook: `SessionView::drop_over` follows every `on_drag_move` of a file drag (its bounds against the pointer), and the veil is only drawn while `cx.has_active_drag()` as well, so a drop, a release elsewhere, `FileDropEvent::Ended` and a drag that leaves the tab all take it down.
-- `files::FileDrag` is the payload a tree row carries (its path, name and whether it is a folder); the tab takes it with the same `attach_paths` route, so a folder is refused and a duplicate keeps one card.
+- `files::FileDrag` is the payload a tree row carries (its path, name and whether it is a folder); the tab takes it with the same `attach_paths` route, so a folder writes its path into the prompt at the caret (as the prompt names attached files: relative inside the tab's folder, else absolute) and a duplicate keeps one card.
 
 ### Session status chips
 

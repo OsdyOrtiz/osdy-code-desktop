@@ -36,10 +36,6 @@ pub struct AttachedFile {
 /// Why a file was not attached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejection {
-    /// A folder: only files attach.
-    Folder {
-        name: String,
-    },
     Unsupported {
         name: String,
     },
@@ -82,9 +78,6 @@ impl fmt::Display for Rejection {
 impl Rejection {
     pub fn message(&self, language: Language) -> String {
         match self {
-            Self::Folder { name } => {
-                tr(language, "{name} is a folder; attach files instead.").replace("{name}", name)
-            }
             Self::Unsupported { name } => tr(
                 language,
                 "{name} is not a PNG, JPEG, GIF, WebP, BMP or TIFF image.",
@@ -173,7 +166,7 @@ fn is_line_break(c: char) -> bool {
 /// it, relative to `cwd` (read there too) with `/` separators when it is
 /// inside it, else absolute. A path the backend can't reach, and a tab with
 /// no backend yet, keep this computer's spelling.
-fn message_path(path: &Path, cwd: &Path, backend: Option<&Backend>) -> String {
+pub fn message_path(path: &Path, cwd: &Path, backend: Option<&Backend>) -> String {
     let (path, cwd) = in_backend(path, cwd, backend);
     relative(&path, &cwd)
 }
@@ -1029,21 +1022,21 @@ mod tests {
     #[test]
     fn refused_paths_give_one_warning_naming_each() {
         assert_eq!(rejection_warning(&[]), None);
-        let folder = Rejection::Folder {
-            name: "shots".to_string(),
-        };
-        assert_eq!(
-            rejection_warning(std::slice::from_ref(&folder)).as_deref(),
-            Some("shots is a folder; attach files instead.")
-        );
-        let unsupported = Rejection::Unsupported {
+        let first = Rejection::Unsupported {
             name: "a.exe".to_string(),
         };
         assert_eq!(
-            rejection_warning(&[folder, unsupported]).as_deref(),
+            rejection_warning(std::slice::from_ref(&first)).as_deref(),
+            Some("a.exe is not a PNG, JPEG, GIF, WebP, BMP or TIFF image.")
+        );
+        let second = Rejection::Unsupported {
+            name: "b.exe".to_string(),
+        };
+        assert_eq!(
+            rejection_warning(&[first, second]).as_deref(),
             Some(
-                "shots is a folder; attach files instead.\n\
-                 a.exe is not a PNG, JPEG, GIF, WebP, BMP or TIFF image."
+                "a.exe is not a PNG, JPEG, GIF, WebP, BMP or TIFF image.\n\
+                 b.exe is not a PNG, JPEG, GIF, WebP, BMP or TIFF image."
             )
         );
     }

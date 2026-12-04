@@ -82,12 +82,15 @@ impl Attachment {
 pub enum Loaded {
     Image(Attachment),
     File(AttachedFile),
+    /// A folder isn't attached: its path, as the prompt names files
+    /// ([`gentle_core::attachments::message_path`]), goes in at the caret.
+    Folder(String),
 }
 
 /// Read a path: an image attaches from its bytes ([`Attachment`]: sniffed,
 /// capped at [`MAX_IMAGE_BYTES`]); any other regular file attaches by path
-/// ([`AttachedFile`]); a folder is refused ([`Rejection::Folder`]), and so is
-/// a path the prompt could not name ([`unprintable`], which judges the line
+/// ([`AttachedFile`]); a folder loads as its path ([`Loaded::Folder`]). A
+/// path the prompt could not name is refused ([`unprintable`], which judges the line
 /// the prompt would carry: `cwd` as `backend` reads it) or one that can't be
 /// read ([`Rejection::Unreadable`]). Reading a path is disk work: the tab runs
 /// this off the UI thread, when the paths are dropped, pasted or picked.
@@ -106,7 +109,9 @@ pub fn load_path(
     };
     let metadata = std::fs::metadata(path).map_err(unreadable)?;
     if metadata.is_dir() {
-        return Err(Rejection::Folder { name });
+        return Ok(Loaded::Folder(gentle_core::attachments::message_path(
+            path, cwd, backend,
+        )));
     }
     if !is_image_file(path).map_err(unreadable)? {
         return Ok(Loaded::File(AttachedFile {
@@ -432,24 +437,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// S2: a folder is still refused, by name.
+    /// A folder isn't attached: it loads as its path, spelled the way the
+    /// prompt names files (relative inside the tab's folder, else absolute).
     #[test]
-    fn folders_are_rejected_by_name() {
+    fn a_folder_loads_as_its_path() {
         let dir = temp_dir("folder");
-        let folder = dir.join("shots");
+        let folder = dir.join("shots").join("march");
         std::fs::create_dir_all(&folder).unwrap();
-        let error = load_path(&folder, &dir, None).unwrap_err();
-        assert_eq!(
-            error,
-            Rejection::Folder {
-                name: "shots".into()
-            }
-        );
-        assert_eq!(
-            error.to_string(),
-            "shots is a folder; attach files instead."
-        );
+        match load_path(&folder, &dir, None) {
+            Ok(Loaded::Folder(path)) => assert_eq!(path, "shots/march"),
+            other => panic!("a folder loads as its path, not {other:?}"),
+        }
+        let elsewhere = temp_dir("folder-cwd");
+        match load_path(&folder, &elsewhere, None) {
+            Ok(Loaded::Folder(path)) => assert_eq!(path, folder.to_string_lossy()),
+            other => panic!("a folder outside the tab is absolute, not {other:?}"),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&elsewhere).unwrap();
     }
 
     #[test]

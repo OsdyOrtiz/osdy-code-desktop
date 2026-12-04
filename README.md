@@ -269,7 +269,7 @@ Click the context percentage to compact now or turn auto-compaction on or off. F
 
 ### Attachments — Files, images and long pastes
 
-Attach files and images with 📎, by pasting (screenshots or copied files), by dragging them from the sidebar's file tree, or by dropping them anywhere on the agent tab: while a file is dragged over it, the tab veils itself (inbox icon and "Drop files here"). Images go to the agent with the prompt: PNG, JPEG, GIF and WebP as they are; BMP and TIFF (what Windows' Snipping Tool and Print Screen copy) are converted to PNG. Any other file goes by path, and the agent reads it with its own tools. Folders are refused.
+Attach files and images with 📎, by pasting (screenshots or copied files), by dragging them from the sidebar's file tree, or by dropping them anywhere on the agent tab: while a file is dragged over it, the tab veils itself (inbox icon and "Drop files here"). Dropping or pasting a folder writes its path into the prompt at the caret instead of attaching it. Images go to the agent with the prompt: PNG, JPEG, GIF and WebP as they are; BMP and TIFF (what Windows' Snipping Tool and Print Screen copy) are converted to PNG. Any other file goes by path, and the agent reads it with its own tools. Folders are refused.
 
 <details>
 <summary><kbd>More</kbd> <strong>Formats, file tiles and paste chips</strong></summary>

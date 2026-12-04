@@ -2550,7 +2550,7 @@ impl Render for SessionView {
                 this.attach_paths(paths.paths().to_vec(), window, cx);
             }))
             // A row dragged out of the file tree attaches by the same route,
-            // with the same rules (a folder is refused, S12).
+            // with the same rules (a folder writes its path, S12).
             .on_drop(cx.listener(
                 |this, drag: &crate::features::files::FileDrag, window, cx| {
                     this.attach_paths(vec![drag.path.clone()], window, cx);
@@ -2800,7 +2800,7 @@ impl SessionView {
                         .text_size(rems(13. / 16.))
                         .line_height(rems(19. / 16.))
                         .text_color(ui::muted())
-                        .child(t("Files and images · folders aren’t attached")),
+                        .child(t("Files and images · a folder writes its path")),
                 ),
         );
         div()

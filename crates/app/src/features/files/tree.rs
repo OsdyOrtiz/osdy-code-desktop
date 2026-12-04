@@ -2290,7 +2290,7 @@ mod drag_tests {
                 (dir.join("report.pdf"), "report.pdf".to_string(), false),
                 (dir.join("notes"), "notes".to_string(), true),
             ],
-            "a folder row drags too, for the tab to refuse"
+            "a folder row drags too, for the tab to write its path"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

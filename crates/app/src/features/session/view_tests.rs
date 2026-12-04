@@ -3975,8 +3975,8 @@ fn drag_onto_the_tab(cx: &mut VisualTestContext, from: &'static str) {
 }
 
 /// S12: a file dragged out of the tree onto the tab raises the same veil a
-/// drag from Finder does and attaches like it; a folder row is refused there
-/// too, so it adds no card.
+/// drag from Finder does and attaches like it; a folder row adds no card:
+/// its path is written into the prompt at the caret instead.
 #[gpui::test]
 fn dragging_a_file_out_of_the_tree_attaches_it(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!("gs-tree-drag-{}", std::process::id()));
@@ -4010,7 +4010,7 @@ fn dragging_a_file_out_of_the_tree_attaches_it(cx: &mut TestAppContext) {
     drag_onto_the_tab(cx, "file-tree-like-folder");
     assert!(
         cx.debug_bounds(super::view::DROP_VEIL).is_some(),
-        "the folder drag raises it too: the tab refuses on the rules, not the target"
+        "the folder drag raises it too"
     );
     let target = bounds(cx, super::view::DROP_TARGET).center();
     cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
@@ -4018,7 +4018,12 @@ fn dragging_a_file_out_of_the_tree_attaches_it(cx: &mut TestAppContext) {
     assert_eq!(
         files(&tab, cx),
         vec![dir.join("report.pdf")],
-        "a folder is refused, so it adds no card"
+        "a folder adds no card"
+    );
+    let text = composer_text(&tab, cx);
+    assert!(
+        text.trim_end().ends_with("notes") && text.ends_with(' '),
+        "the folder's path is written into the prompt, then a space: {text:?}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }

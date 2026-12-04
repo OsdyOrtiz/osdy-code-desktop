@@ -158,7 +158,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Feature name, e.g. payments" => "Nombre de la función, p. ej., pagos",
         "Fetched {count} page" => "Consultó {count} página",
         "Fetched {count} pages" => "Consultó {count} páginas",
-        "Files and images · folders aren’t attached" => {
+        "Files and images · a folder writes its path" => {
             "Archivos e imágenes · no se adjuntan carpetas"
         }
         "Filter: active" => "Filtro: activos",
@@ -653,9 +653,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "{name} has a line break in its path; rename it to attach it." => {
             "La ruta de {name} contiene un salto de línea. Cambia su nombre para adjuntarlo."
-        }
-        "{name} is a folder; attach files instead." => {
-            "{name} es una carpeta. Adjunta archivos en su lugar."
         }
         "{name} is no longer there; remove it from the attachments to send." => {
             "{name} ya no está disponible. Quítalo de los adjuntos para enviar el mensaje."
