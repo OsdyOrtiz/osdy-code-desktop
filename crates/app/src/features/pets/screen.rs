@@ -63,7 +63,9 @@ impl Studio {
 
     fn preview(&self, picked: Option<&PetPackage>, cx: &Context<Self>) -> Div {
         let export = picked.cloned();
-        let codex = picked.is_some_and(|pet| pet.source == PetSource::Codex);
+        let codex = picked
+            .filter(|pet| pet.source == PetSource::Codex)
+            .and_then(|pet| pet.dir.parent());
         v_flex()
             .gap_2()
             .min_w_0()
@@ -106,10 +108,9 @@ impl Studio {
                     )
                     .child(self.delete_button(picked, cx)),
             )
-            .when(codex, |preview| {
+            .when_some(codex, |preview, root| {
                 preview.child(
-                    note(t("Lives in ~/.codex/pets; Osdy Code doesn't change it."))
-                        .debug_selector(|| "pets-delete-codex-hint".into()),
+                    note(codex_hint(root)).debug_selector(|| "pets-delete-codex-hint".into()),
                 )
             })
             .child(self.stage.clone())
@@ -492,9 +493,17 @@ impl Render for Studio {
     }
 }
 
+fn codex_hint(root: &std::path::Path) -> String {
+    t("Lives in {path}; Osdy Code doesn't change it.").replace("{path}", &root.to_string_lossy())
+}
+
 fn confirm_delete(package: PetPackage, window: &mut Window, cx: &mut App) {
+    let Some(identity) = super::prepare_delete(&package, cx) else {
+        return;
+    };
     window.open_dialog(cx, move |dialog, _, _| {
         let package = package.clone();
+        let identity = identity.clone();
         let prompt = t("Delete companion «{name}»? This removes it from Osdy Code.")
             .replace("{name}", &package.manifest.display_name);
         dialog.title(t("Delete companion")).child(prompt).footer(
@@ -521,7 +530,7 @@ fn confirm_delete(package: PetPackage, window: &mut Window, cx: &mut App) {
                     true,
                     move |_, window, cx| {
                         window.close_dialog(cx);
-                        super::delete(package.clone(), cx);
+                        super::delete(package.clone(), identity.clone(), cx);
                     },
                 )),
         )
@@ -639,4 +648,30 @@ fn pick_import_path(
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::codex_hint;
+    use crate::shared::i18n::with_test_language;
+    use gentle_core::i18n::Language;
+    use gentle_core::pets::codex_pets_dir;
+
+    #[test]
+    fn codex_hint_displays_the_actual_store_in_both_languages() {
+        let root = codex_pets_dir(Some("custom-codex-home"), None).unwrap();
+        let path = root.display();
+        with_test_language(Language::English, || {
+            assert_eq!(
+                codex_hint(&root),
+                format!("Lives in {path}; Osdy Code doesn't change it.")
+            );
+        });
+        with_test_language(Language::Spanish, || {
+            assert_eq!(
+                codex_hint(&root),
+                format!("Vive en {path}; Osdy Code no lo modifica.")
+            );
+        });
+    }
 }

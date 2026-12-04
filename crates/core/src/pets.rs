@@ -7,7 +7,8 @@
 //! states; rows 9-10 hold 16 look directions.
 
 use std::fs;
-use std::io;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -93,6 +94,8 @@ pub enum PetError {
     Spritesheet(String),
     /// A stored companion could not be deleted.
     Delete(String),
+    /// The package no longer matches the one shown in the deletion dialog.
+    ChangedSinceConfirmation,
     /// The spritesheet isn't the size its version requires.
     Dimensions {
         expected: (u32, u32),
@@ -109,6 +112,9 @@ impl std::fmt::Display for PetError {
             Self::UnsafePath(path) => write!(f, "spritesheetPath leaves the pet folder: {path}"),
             Self::Spritesheet(reason) => write!(f, "unreadable spritesheet: {reason}"),
             Self::Delete(reason) => f.write_str(reason),
+            Self::ChangedSinceConfirmation => {
+                f.write_str("This companion changed since you confirmed; nothing was deleted.")
+            }
             Self::Dimensions { expected, found } => write!(
                 f,
                 "spritesheet is {}x{}, expected {}x{}",
@@ -346,40 +352,101 @@ pub fn import_package(source_dir: &Path, dest_root: &Path) -> Result<PetPackage,
     Ok(package)
 }
 
-/// Removes a direct child of the application's private pet store. As with
-/// import, the caller must own the store and serialize changes to it. Never
-/// pass a Codex store here.
-pub fn delete_package(dest_root: &Path, id: &str) -> Result<(), PetError> {
-    if !valid_id(id) {
-        return Err(PetError::InvalidId(id.into()));
+/// The identity of the stored companion when deletion is proposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteIdentity {
+    id: String,
+    dir: PathBuf,
+    manifest_hash: u64,
+}
+
+impl DeleteIdentity {
+    /// Read the selected package's identity before showing the dialog.
+    pub fn capture(package: &PetPackage) -> Result<Self, PetError> {
+        if package.source != PetSource::Imported {
+            return Err(PetError::Delete("not an imported companion".into()));
+        }
+        delete_directory(&package.dir)?;
+        let dir = fs::canonicalize(&package.dir).map_err(delete_io)?;
+        let (identity, manifest) = Self::read(dir)?;
+        if manifest != package.manifest {
+            return Err(PetError::ChangedSinceConfirmation);
+        }
+        Ok(identity)
     }
-    // Check the final folder itself even for a caller-supplied trailing `/.`.
+
+    fn read(dir: PathBuf) -> Result<(Self, PetManifest), PetError> {
+        let path = dir.join(MANIFEST_FILE);
+        let meta = fs::symlink_metadata(&path).map_err(delete_io)?;
+        check_delete_entry(&path, &meta)?;
+        if !meta.is_file() {
+            return Err(PetError::Delete("pet.json is not a regular file".into()));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .map_err(delete_io)?
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(delete_io)?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(PetError::Manifest("pet.json is too large".into()));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|e| PetError::Manifest(e.to_string()))?;
+        let manifest = parse_manifest(text)?;
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Ok((
+            Self {
+                id: manifest.id.clone(),
+                dir,
+                manifest_hash: hasher.finish(),
+            },
+            manifest,
+        ))
+    }
+}
+
+/// Removes the confirmed direct child of the application's private pet store.
+/// The caller must own the store, serialize changes to it, and reject Codex
+/// overlap in `check_store`, which receives the exact canonical root used here.
+pub fn delete_package(
+    dest_root: &Path,
+    expected: &DeleteIdentity,
+    check_store: impl FnOnce(&Path) -> Result<(), PetError>,
+) -> Result<(), PetError> {
+    let id = &expected.id;
+    if !valid_id(id) {
+        return Err(PetError::InvalidId(id.clone()));
+    }
+    // Reject a linked store entry even with a trailing `/.`, but allow aliases
+    // in its ancestors. From here on, use only the resolved store path.
     let dest_root: PathBuf = dest_root.components().collect();
-    let root_meta = delete_directory(&dest_root)?;
+    delete_directory(&dest_root)?;
     let root = fs::canonicalize(&dest_root).map_err(delete_io)?;
-    check_delete_entry(&root, &root_meta)?;
+    check_store(&root)?;
+    check_delete_entry(&root, &delete_directory(&root)?)?;
     // Require an actual directory entry, not a constructed path that the OS
     // could resolve as another name (e.g. a trailing dot on Windows).
     let Some(dest) = installed_destination(&root, id).map_err(delete_io)? else {
-        return Err(PetError::Delete(format!(
-            "companion {id:?} is not installed"
-        )));
+        return Err(PetError::ChangedSinceConfirmation);
     };
     delete_directory(&dest)?;
-    if fs::canonicalize(&dest).map_err(delete_io)?.parent() != Some(root.as_path()) {
+    let canonical_dest = fs::canonicalize(&dest).map_err(delete_io)?;
+    if canonical_dest.parent() != Some(root.as_path()) {
         return Err(PetError::Delete(format!(
             "folder is outside the pet store: {}",
             dest.display()
         )));
     }
-    check_delete_tree(&dest)?;
-    let package = load_package(&dest, PetSource::Imported)
-        .map_err(|error| PetError::Delete(error.to_string()))?;
-    if !package.manifest.id.eq_ignore_ascii_case(id) {
-        return Err(PetError::Delete(format!(
-            "companion {id:?} does not match the installed manifest"
-        )));
+    if canonical_dest != expected.dir {
+        return Err(PetError::ChangedSinceConfirmation);
     }
+    check_delete_tree(&dest)?;
+    if !DeleteIdentity::read(canonical_dest).is_ok_and(|(actual, _)| actual == *expected) {
+        return Err(PetError::ChangedSinceConfirmation);
+    }
+    load_package(&dest, PetSource::Imported)
+        .map_err(|error| PetError::Delete(error.to_string()))?;
 
     // Use an empty, unique private container. Its child must not exist for
     // rename on Windows. Never run the import guard's best-effort cleanup:
@@ -1207,14 +1274,68 @@ mod tests {
         let store = fixture.0.join("pets");
         write_pet(&source, &manifest("Moth", 1), "sheet.png", (1536, 1872));
         let imported = import_package(&source, &store).unwrap();
+        // A case-equivalent replacement keeps the original folder spelling.
+        write_pet(&source, &manifest("moth", 1), "sheet.png", (1536, 1872));
+        let installed = import_package(&source, &store).unwrap();
+        assert_eq!(installed.dir, imported.dir);
+        let confirmed = DeleteIdentity::capture(&installed).unwrap();
         let other = store.join("Bee");
         write_pet(&other, &manifest("Bee", 1), "sheet.png", (1536, 1872));
 
-        assert_eq!(delete_package(&store, "moth"), Ok(()));
+        assert_eq!(delete_package(&store, &confirmed, |_| Ok(())), Ok(()));
         assert!(!imported.dir.exists());
         assert!(source.join(MANIFEST_FILE).is_file());
         assert_eq!(list_packages(&store, PetSource::Imported)[0].dir, other);
         assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_through_a_symlinked_ancestor_keeps_siblings() {
+        let fixture = DeleteFixture::new("delete-aliased-ancestor");
+        let outside = fixture.0.join("outside");
+        let store = outside.join("pets");
+        let alias = fixture.0.join("alias");
+        let moth = "Moth";
+        write_pet(
+            &store.join(moth),
+            &manifest(moth, 1),
+            "sheet.png",
+            (1536, 1872),
+        );
+        let sibling = store.join("Bee");
+        write_pet(&sibling, &manifest("Bee", 1), "sheet.png", (1536, 1872));
+        let files = [sibling.join(MANIFEST_FILE), sibling.join("sheet.png")];
+        let before = files.each_ref().map(|file| fs::read(file).unwrap());
+        let sentinel = outside.join("sentinel");
+        fs::write(&sentinel, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, &alias).unwrap();
+
+        let aliased_store = alias.join("pets");
+        let package = load_package(&aliased_store.join(moth), PetSource::Imported).unwrap();
+        let confirmed = DeleteIdentity::capture(&package).unwrap();
+        assert_eq!(
+            delete_package(&aliased_store, &confirmed, |root| {
+                assert_eq!(root, fs::canonicalize(&store).unwrap());
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert!(!store.join(moth).exists());
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+        assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+        assert_eq!(fs::read(sentinel).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(alias).unwrap().is_symlink());
+    }
+
+    // Simulate unusable identities reaching the defensive delete boundary.
+    fn delete_with_unusable_identity(store: &Path, id: &str) -> Result<(), PetError> {
+        let expected = DeleteIdentity {
+            id: id.into(),
+            dir: store.join(id),
+            manifest_hash: 0,
+        };
+        delete_package(store, &expected, |_| Ok(()))
     }
 
     #[test]
@@ -1238,7 +1359,7 @@ mod tests {
             let fixture = DeleteFixture::new("delete-hidden");
             fs::create_dir(fixture.0.join(id)).unwrap();
             assert_eq!(
-                delete_package(&fixture.0, id),
+                delete_with_unusable_identity(&fixture.0, id),
                 Err(PetError::InvalidId(id.into()))
             );
             assert!(fixture.0.join(id).is_dir());
@@ -1252,7 +1373,7 @@ mod tests {
         fs::create_dir(&store).unwrap();
         fs::write(fixture.0.join("outside"), b"keep").unwrap();
         assert_eq!(
-            delete_package(&store, id),
+            delete_with_unusable_identity(&store, id),
             Err(PetError::InvalidId(id.into()))
         );
         assert_eq!(fs::read(fixture.0.join("outside")).unwrap(), b"keep");
@@ -1269,8 +1390,9 @@ mod tests {
     #[test]
     fn delete_rejects_a_missing_id_without_creating_anything() {
         let fixture = DeleteFixture::new("delete-missing");
-        assert!(
-            matches!(delete_package(&fixture.0, "moth"), Err(PetError::Delete(reason)) if reason.contains("not installed"))
+        assert_eq!(
+            delete_with_unusable_identity(&fixture.0, "moth"),
+            Err(PetError::ChangedSinceConfirmation)
         );
         assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
     }
@@ -1286,7 +1408,7 @@ mod tests {
         fs::write(outside.join("sentinel"), b"keep").unwrap();
         std::os::unix::fs::symlink(&outside, store.join("Moth")).unwrap();
         assert!(
-            matches!(delete_package(&store, "moth"), Err(PetError::Delete(reason)) if reason.contains("regular folder"))
+            matches!(delete_with_unusable_identity(&store, "moth"), Err(PetError::Delete(reason)) if reason.contains("regular folder"))
         );
         assert!(
             fs::symlink_metadata(store.join("Moth"))
@@ -1307,7 +1429,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &store).unwrap();
         for candidate in [&store, &store.join(".")] {
             assert!(
-                matches!(delete_package(candidate, "moth"), Err(PetError::Delete(reason)) if reason.contains("regular folder"))
+                matches!(delete_with_unusable_identity(candidate, "moth"), Err(PetError::Delete(reason)) if reason.contains("regular folder"))
             );
         }
         assert!(fs::symlink_metadata(&store).unwrap().is_symlink());

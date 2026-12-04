@@ -3564,6 +3564,80 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn pets_studio_stale_confirmation_keeps_a_case_equivalent_replacement(cx: &mut TestAppContext) {
+        use gentle_core::pets::import_package;
+        use std::fs;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            open_imported_companions(workspace, path, cx, false);
+            let settings = path.join("settings.json");
+            let before_settings = fs::read(&settings).unwrap();
+            let source = path.join("source");
+            let manifest_path = source.join("pet.json");
+            let original = fs::read_to_string(&manifest_path).unwrap();
+            let case_replacement = original
+                .replace("second-pet", "SECOND-PET")
+                .replace("Second Pet", "Replacement Pet");
+            // Whitespace preserves every parsed field but changes the byte hash.
+            for replacement in [format!("{original}\n"), case_replacement] {
+                click_pets(cx, "pets-delete");
+                assert!(cx.debug_bounds("pets-delete-confirm").is_some());
+                fs::write(&manifest_path, replacement).unwrap();
+                let pet = import_package(&source, &path.join("pets")).unwrap();
+                assert_eq!(pet.dir, path.join("pets/second-pet"));
+                let files = [pet.dir.join("pet.json"), pet.spritesheet()];
+                let before = files.each_ref().map(|file| fs::read(file).unwrap());
+
+                click_pets(cx, "pets-delete-confirm");
+
+                assert_eq!(
+                    files.each_ref().map(|file| fs::read(file).ok()),
+                    before.map(Some)
+                );
+                assert_eq!(fs::read(&settings).unwrap(), before_settings);
+                assert_eq!(fs::read_dir(path.join("pets")).unwrap().count(), 1);
+                assert!(cx.debug_bounds("pets-delete-error").is_some());
+                assert!(cx.debug_bounds("pets-delete-confirm").is_none());
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn pets_studio_delete_refuses_canonical_codex_overlap(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use std::{fs, os::unix::fs::symlink};
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let outside = path.join("outside");
+            let alias = path.join("alias");
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, &alias).unwrap();
+            open_imported_companions(workspace, &alias, cx, false);
+
+            let store = outside.join("pets");
+            let package = store.join("second-pet");
+            let files = [package.join("pet.json"), package.join("atlas.png")];
+            let before = files.each_ref().map(|file| fs::read(file).unwrap());
+            let settings = outside.join("settings.json");
+            let before_settings = fs::read(&settings).unwrap();
+            // The app store equals, is inside, or contains a Codex store.
+            for root in [store.clone(), outside, package] {
+                cx.update(|_, cx| pets::set_test_codex_dir(root, cx));
+                click_pets(cx, "pets-delete");
+                assert!(cx.debug_bounds("pets-delete-confirm").is_some());
+                click_pets(cx, "pets-delete-confirm");
+
+                assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+                assert_eq!(fs::read(&settings).unwrap(), before_settings);
+                assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+                assert!(cx.debug_bounds("pets-delete-error").is_some());
+                assert!(cx.debug_bounds("pets-delete-confirm").is_none());
+            }
+        });
+    }
+
+    #[gpui::test]
     fn pets_studio_cancelled_delete_keeps_the_package_and_selection(cx: &mut TestAppContext) {
         use crate::features::pets;
 

@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use gentle_core::pet_archive;
 
-use gentle_core::pets::{self, COLUMNS, Cell, PetPackage, PetState, Settings, SpriteVersion};
+use gentle_core::pets::{
+    self, COLUMNS, Cell, DeleteIdentity, PetError, PetPackage, PetState, Settings, SpriteVersion,
+};
 use gpui_kit::*;
 
 use crate::shared::{data_dir, themes};
@@ -73,6 +75,8 @@ pub struct Pets {
     deletion: Option<Deletion>,
     #[cfg(test)]
     test_store: Option<PathBuf>,
+    #[cfg(all(test, unix))]
+    test_codex_dir: Option<PathBuf>,
 }
 
 impl Global for Pets {}
@@ -99,7 +103,7 @@ enum Deletion {
     Refreshing {
         package: PetPackage,
         selected: Option<Option<String>>,
-        result: Result<(), String>,
+        result: Result<(), PetError>,
     },
     Failed(String),
 }
@@ -143,6 +147,8 @@ pub fn init(cx: &mut App) {
         deletion: None,
         #[cfg(test)]
         test_store: None,
+        #[cfg(all(test, unix))]
+        test_codex_dir: None,
     });
     #[cfg(any(target_os = "macos", windows))]
     desktop::init(cx);
@@ -184,7 +190,14 @@ pub(crate) fn install_test_pet(store: PathBuf, cx: &mut App) {
         import_notice: None,
         deletion: None,
         test_store: Some(store),
+        #[cfg(unix)]
+        test_codex_dir: None,
     });
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn set_test_codex_dir(path: PathBuf, cx: &mut App) {
+    cx.update_global::<Pets, _>(|pets, _| pets.test_codex_dir = Some(path));
 }
 
 #[cfg(test)]
@@ -294,7 +307,8 @@ pub fn rescan(cx: &mut App) {
                         }) = p.deletion.take()
                     {
                         // Do not override a choice made while deletion was running.
-                        if !packages.contains(&package)
+                        if result != Err(PetError::ChangedSinceConfirmation)
+                            && !packages.contains(&package)
                             && (p.settings.pick(&p.packages) == Some(&package)
                                 || selected.as_ref() == Some(&p.settings.pet))
                         {
@@ -302,7 +316,9 @@ pub fn rescan(cx: &mut App) {
                             fallback.pet = packages.first().map(|pet| pet.manifest.id.clone());
                             settings = Some(fallback);
                         }
-                        p.deletion = result.err().map(Deletion::Failed);
+                        p.deletion = result
+                            .err()
+                            .map(|error| Deletion::Failed(delete_error(error)));
                     }
                     p.packages = packages;
                     settings
@@ -318,38 +334,64 @@ pub fn rescan(cx: &mut App) {
     .detach();
 }
 
-/// Delete only a currently listed imported copy, never a Codex package.
-fn delete(package: PetPackage, cx: &mut App) {
+fn delete_error(error: PetError) -> String {
+    if error == PetError::ChangedSinceConfirmation {
+        crate::shared::i18n::t("This companion changed since you confirmed; nothing was deleted.")
+            .into()
+    } else {
+        error.to_string()
+    }
+}
+
+fn report_delete_error(error: impl Into<String>, cx: &mut App) {
+    cx.update_global::<Pets, _>(|p, _| p.deletion = Some(Deletion::Failed(error.into())));
+}
+
+/// Capture the imported copy that the dialog is about, not a fresh lookup
+/// by ID when the person later clicks Confirm.
+fn prepare_delete(package: &PetPackage, cx: &mut App) -> Option<DeleteIdentity> {
     let state = cx.global::<Pets>();
     if state.deleting()
         || package.source != pets::PetSource::Imported
-        || !state.packages.contains(&package)
+        || !state.packages.contains(package)
     {
-        return;
+        return None;
     }
     let Some(dest) = imported_store(cx) else {
-        cx.update_global::<Pets, _>(|p, _| {
-            p.deletion = Some(Deletion::Failed(
-                crate::shared::i18n::t("no app data folder").into(),
-            ));
-        });
-        return;
+        report_delete_error(crate::shared::i18n::t("no app data folder"), cx);
+        return None;
     };
-    let id = package.manifest.id.clone();
     if package.dir.parent() != Some(dest.as_path())
         || !package
             .dir
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(&id))
+            .is_some_and(|name| name.eq_ignore_ascii_case(&package.manifest.id))
     {
-        cx.update_global::<Pets, _>(|p, _| {
-            p.deletion = Some(Deletion::Failed(
-                crate::shared::i18n::t("The companion is not in the app's pet store.").into(),
-            ));
-        });
+        report_delete_error(
+            crate::shared::i18n::t("The companion is not in the app's pet store."),
+            cx,
+        );
+        return None;
+    }
+    match with_store(|| DeleteIdentity::capture(package)) {
+        Ok(identity) => Some(identity),
+        Err(error) => {
+            report_delete_error(delete_error(error), cx);
+            None
+        }
+    }
+}
+
+fn delete(package: PetPackage, identity: DeleteIdentity, cx: &mut App) {
+    let state = cx.global::<Pets>();
+    if state.deleting() {
         return;
     }
+    let Some(dest) = imported_store(cx) else {
+        report_delete_error(crate::shared::i18n::t("no app data folder"), cx);
+        return;
+    };
     let selected = (state.settings.pick(&state.packages) == Some(&package))
         .then(|| state.settings.pet.clone());
     let protected = [
@@ -358,7 +400,11 @@ fn delete(package: PetPackage, cx: &mut App) {
     ];
     #[cfg(test)]
     let protected = if state.test_store.is_some() {
-        [None, None]
+        #[cfg(unix)]
+        let test_codex_dir = state.test_codex_dir.clone();
+        #[cfg(not(unix))]
+        let test_codex_dir = None;
+        [test_codex_dir, None]
     } else {
         protected
     };
@@ -366,19 +412,21 @@ fn delete(package: PetPackage, cx: &mut App) {
     cx.update_global::<Pets, _>(|p, _| p.deletion = Some(Deletion::Running));
     let task = cx.background_executor().spawn(async move {
         with_store(|| {
-            let root = std::fs::canonicalize(&dest).map_err(|error| error.to_string())?;
-            for path in protected.into_iter().flatten() {
-                match std::fs::canonicalize(path) {
-                    Ok(path) => {
-                        if stores_overlap(&root, &path).map_err(|error| error.to_string())? {
-                            return Err(overlap.into());
-                        }
+            pets::delete_package(&dest, &identity, |root| {
+                for path in protected.into_iter().flatten() {
+                    let path = match std::fs::canonicalize(path) {
+                        Ok(path) => path,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(PetError::Delete(error.to_string())),
+                    };
+                    if stores_overlap(root, &path)
+                        .map_err(|error| PetError::Delete(error.to_string()))?
+                    {
+                        return Err(PetError::Delete(overlap.into()));
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.to_string()),
                 }
-            }
-            pets::delete_package(&dest, &id).map_err(|error| error.to_string())
+                Ok(())
+            })
         })
     });
     cx.spawn(async move |cx| {

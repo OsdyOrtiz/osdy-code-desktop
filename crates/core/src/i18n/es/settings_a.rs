@@ -207,8 +207,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Delete companion «{name}»? This removes it from Osdy Code." => {
             "¿Eliminar el compañero de trabajo «{name}»? Se quita de Osdy Code."
         }
-        "Lives in ~/.codex/pets; Osdy Code doesn't change it." => {
-            "Vive en ~/.codex/pets; Osdy Code no lo modifica."
+        "Lives in {path}; Osdy Code doesn't change it." => {
+            "Vive en {path}; Osdy Code no lo modifica."
+        }
+        "This companion changed since you confirmed; nothing was deleted." => {
+            "Este compañero de trabajo cambió desde que confirmaste; no se eliminó nada."
         }
         "Could not delete the companion" => "No se pudo eliminar el compañero de trabajo",
         "The companion is not in the app's pet store." => {
