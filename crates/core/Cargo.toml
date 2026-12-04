@@ -18,7 +18,7 @@ serde_json.workspace = true
 swash = "=0.2.10"
 typst = "=0.13.1"
 typst-pdf = "=0.13.1"
-zip = { version = "=9.5.1", default-features = false }
+zip = { version = "=9.5.1", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 roxmltree = "=0.21.2"

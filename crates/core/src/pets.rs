@@ -9,6 +9,7 @@
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Deserialize;
 
@@ -249,14 +250,15 @@ pub fn load_package(dir: &Path, source: PetSource) -> Result<PetPackage, PetErro
     Ok(package)
 }
 
-/// Every valid pet directly under `root`, sorted by display name. Folders that
-/// fail validation are skipped; a missing root yields none.
+/// Every valid pet directly under `root`, sorted by display name. Hidden and
+/// invalid folders are skipped; a missing root yields none.
 pub fn list_packages(root: &Path, source: PetSource) -> Vec<PetPackage> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
     let mut pets: Vec<PetPackage> = entries
         .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|entry| load_package(&entry.path(), source).ok())
         .collect();
@@ -292,29 +294,150 @@ pub fn codex_pets_dir(codex_home: Option<&str>, home: Option<&Path>) -> Option<P
 }
 
 /// Validates the pet in `source_dir` and copies its manifest and spritesheet
-/// into `dest_root/<id>/`, replacing an earlier import of the same id.
+/// into `dest_root/<id>/`. Replacements match existing folder names regardless
+/// of ASCII case, without rewriting the manifest or the installed folder name.
+/// The application must own `dest_root` and serialize writes to its pet store.
 pub fn import_package(source_dir: &Path, dest_root: &Path) -> Result<PetPackage, PetError> {
     let source = load_package(source_dir, PetSource::Imported)?;
-    let io_err = |e: io::Error| PetError::Spritesheet(e.to_string());
-    let dest = dest_root.join(&source.manifest.id);
-    // Copy into a sibling first so a failed copy never leaves half a pet.
-    let staging = dest_root.join(format!(".{}.importing", source.manifest.id));
-    let _ = fs::remove_dir_all(&staging);
-    let sheet_dest = staging.join(&source.manifest.spritesheet_path);
+    let id = &source.manifest.id;
+    fs::create_dir_all(dest_root).map_err(import_io)?;
+    let dest = import_destination(dest_root, id)?;
+
+    let staging = ImportDir::create(dest_root, id, "importing").map_err(import_io)?;
+    let sheet_dest = staging.path.join(&source.manifest.spritesheet_path);
     if let Some(parent) = sheet_dest.parent() {
-        fs::create_dir_all(parent).map_err(io_err)?;
+        fs::create_dir_all(parent).map_err(import_io)?;
     }
-    let copied = fs::copy(source_dir.join(MANIFEST_FILE), staging.join(MANIFEST_FILE))
-        .and_then(|_| fs::copy(source.spritesheet(), &sheet_dest));
-    if let Err(e) = copied {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(io_err(e));
+    copy_for_import(
+        &source_dir.join(MANIFEST_FILE),
+        &staging.path.join(MANIFEST_FILE),
+    )
+    .and_then(|()| copy_for_import(&source.spritesheet(), &sheet_dest))
+    .map_err(import_io)?;
+    let mut package = load_package(&staging.path, PetSource::Imported)?;
+    if package.manifest != source.manifest {
+        return Err(PetError::Manifest("manifest changed during import".into()));
     }
-    if dest.exists() {
-        fs::remove_dir_all(&dest).map_err(io_err)?;
+
+    if imported_directory_exists(&dest)? {
+        let mut backup = ImportDir::create(dest_root, id, "backup").map_err(import_io)?;
+        // Reserve a unique directory and rename into an unused path inside it
+        // (Windows cannot rename a directory over an existing directory).
+        let previous = backup.path.join("previous");
+        fs::rename(&dest, &previous).map_err(import_io)?;
+        if let Err(error) = fs::rename(&staging.path, &dest) {
+            if let Err(restore) = fs::rename(&previous, &dest) {
+                backup.cleanup = false;
+                return Err(PetError::Spritesheet(format!(
+                    "replacement failed: {error}; could not restore {}: {restore}",
+                    previous.display()
+                )));
+            }
+            return Err(import_io(error));
+        }
+        // Commit succeeded; the guard removes the old copy if possible.
+    } else {
+        fs::rename(&staging.path, &dest).map_err(import_io)?;
     }
-    fs::rename(&staging, &dest).map_err(io_err)?;
-    load_package(&dest, PetSource::Imported)
+    package.dir = dest;
+    Ok(package)
+}
+
+fn import_io(error: io::Error) -> PetError {
+    PetError::Spritesheet(error.to_string())
+}
+
+fn copy_for_import(source: &Path, dest: &Path) -> io::Result<()> {
+    // Copy bytes only: do not inherit source permissions such as read-only.
+    io::copy(
+        &mut fs::File::open(source)?,
+        &mut fs::File::create_new(dest)?,
+    )?;
+    Ok(())
+}
+
+fn import_destination(root: &Path, id: &str) -> Result<PathBuf, PetError> {
+    let mut matching = None;
+    for entry in fs::read_dir(root).map_err(import_io)? {
+        let entry = entry.map_err(import_io)?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(id))
+            && matching.replace(entry.path()).is_some()
+        {
+            return Err(PetError::Spritesheet(format!(
+                "multiple installed folders match pet id {id:?}"
+            )));
+        }
+    }
+    Ok(matching.unwrap_or_else(|| root.join(id)))
+}
+
+fn imported_directory_exists(path: &Path) -> Result<bool, PetError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(import_io(error)),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x0400 != 0 {
+            return Err(PetError::Spritesheet(
+                "destination is a symbolic link or junction".into(),
+            ));
+        }
+    }
+    if !metadata.is_dir() || metadata.is_symlink() {
+        return Err(PetError::Spritesheet(
+            "destination is not a regular folder".into(),
+        ));
+    }
+    Ok(true)
+}
+
+struct ImportDir {
+    path: PathBuf,
+    cleanup: bool,
+}
+
+impl ImportDir {
+    fn create(root: &Path, id: &str, suffix: &str) -> io::Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..16 {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!(".{id}-{}-{seq}.{suffix}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        cleanup: true,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not reserve a temporary pet folder",
+        ))
+    }
+}
+
+impl Drop for ImportDir {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 /// The animation a pet plays.
@@ -792,6 +915,27 @@ mod tests {
     }
 
     #[test]
+    fn lists_only_non_hidden_pets() {
+        let root = scratch("hidden");
+        for folder in ["moth", ".moth-1.importing", ".moth-1.backup"] {
+            write_pet(
+                &root.join(folder),
+                &manifest("moth", 1),
+                "sheet.png",
+                (1536, 1872),
+            );
+        }
+        let found = [PetSource::Imported, PetSource::Codex].map(|source| {
+            list_packages(&root, source)
+                .into_iter()
+                .map(|package| package.dir)
+                .collect::<Vec<_>>()
+        });
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [vec![root.join("moth")], vec![root.join("moth")]]);
+    }
+
+    #[test]
     fn imported_pets_hide_codex_pets_with_the_same_id() {
         let root = scratch("all");
         write_pet(
@@ -837,6 +981,25 @@ mod tests {
         // Importing again replaces the earlier copy.
         assert!(import_package(&src, &root.join("pets")).is_ok());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_replaces_case_aliases_without_recasing_the_manifest() {
+        let root = scratch("case-alias");
+        let src = root.join("download");
+        let dest = root.join("pets");
+        write_pet(&src, &manifest("Moth", 1), "sheet.png", (1536, 1872));
+        let first = import_package(&src, &dest).unwrap();
+        write_pet(&src, &manifest("moth", 2), "sheet.png", (1536, 2288));
+        let replacement = import_package(&src, &dest).unwrap();
+        let stored = fs::read(replacement.dir.join(MANIFEST_FILE)).unwrap();
+        let listed = list_packages(&dest, PetSource::Imported);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(replacement.dir, first.dir);
+        assert_eq!(replacement.manifest.id, "moth");
+        assert_eq!(replacement.manifest.display_name, "moth");
+        assert_eq!(stored, manifest("moth", 2).as_bytes());
+        assert_eq!(listed, [replacement]);
     }
 
     #[test]

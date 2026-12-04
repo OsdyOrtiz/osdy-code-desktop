@@ -1,8 +1,8 @@
-//! Share Codex-compatible pet packages as Stored (uncompressed) ZIPs.
+//! Import Stored or Deflated pet ZIPs and export Codex-compatible Stored ZIPs.
 
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,6 +22,9 @@ const MAX_TOTAL_BYTES: u64 = MAX_ENTRY_BYTES + MAX_MANIFEST_BYTES;
 // Leave headroom for the headers, names and comments of 16 entries.
 const MAX_ZIP_MIB: u64 = 40;
 const MAX_ZIP_BYTES: u64 = MAX_ZIP_MIB * 1024 * 1024;
+const EOCD_LEN: usize = 22;
+const MAX_ZIP_COMMENT: usize = u16::MAX as usize;
+const ZIP64_LOCATOR_LEN: usize = 20;
 const LAYOUT: &str = "expected one pet.json at the root or in one top-level folder";
 
 /// Why a pet ZIP could not be imported or exported.
@@ -119,17 +122,19 @@ pub fn export_package(package: &PetPackage, dest_zip: &Path) -> Result<(), PetAr
     fs::rename(&temp.path, &dest_zip).map_err(io_at(&dest_zip))
 }
 
-/// Import a single pet from a Stored ZIP, with `pet.json` either at the root
+/// Import a single pet from a Stored or Deflated ZIP, with `pet.json` at the root
 /// or under one enclosing folder. Other entries inside that layout are
 /// checked (including size and CRC) but not extracted. Uses the existing
 /// folder importer to validate the atlas and replace a pet with the same ID.
 /// The application must own `dest_root` and serialize writes to its pet store.
 pub fn import_archive(zip: &Path, dest_root: &Path) -> Result<PetPackage, PetArchiveError> {
     let zip = absolute_path(zip)?;
-    let file = open_regular(&zip)?;
-    if file.metadata().map_err(io_at(&zip))?.len() > MAX_ZIP_BYTES {
+    let mut file = open_regular(&zip)?;
+    let length = file.metadata().map_err(io_at(&zip))?.len();
+    if length > MAX_ZIP_BYTES {
         return Err(rejected(format!("pet ZIP file exceeds {MAX_ZIP_MIB} MiB")));
     }
+    check_directory_record(&mut file, length, &zip)?;
     let mut archive = ZipArchive::new(file)?;
     let (entries, manifest_index) = archive_entries(&archive)?;
     let mut total = 0;
@@ -208,6 +213,76 @@ pub fn import_archive(zip: &Path, dest_root: &Path) -> Result<PetPackage, PetArc
     Ok(pets::import_package(&temp.path, &root)?)
 }
 
+fn check_directory_record(
+    file: &mut File,
+    length: u64,
+    path: &Path,
+) -> Result<(), PetArchiveError> {
+    // ZIP's reader indexes the central directory at construction. Bound the
+    // work first, using the end record and its declared comment length.
+    let search_offset = length.saturating_sub((EOCD_LEN + MAX_ZIP_COMMENT) as u64);
+    let read_offset = search_offset.saturating_sub(ZIP64_LOCATOR_LEN as u64);
+    let search_start = (search_offset - read_offset) as usize;
+    let mut tail = vec![0; (length - read_offset) as usize];
+    file.seek(SeekFrom::Start(read_offset))
+        .map_err(io_at(path))?;
+    file.read_exact(&mut tail).map_err(io_at(path))?;
+    let word =
+        |record: &[u8], offset| u16::from_le_bytes(record[offset..offset + 2].try_into().unwrap());
+    let mut records = tail
+        .windows(EOCD_LEN)
+        .enumerate()
+        .skip(search_start)
+        .rev()
+        .filter(|&(i, record)| {
+            record.starts_with(b"PK\x05\x06")
+                && i + EOCD_LEN + usize::from(word(record, 20)) == tail.len()
+        });
+    let (i, record) = records
+        .next()
+        .ok_or_else(|| rejected("invalid pet ZIP: missing end of central directory"))?;
+    if records.next().is_some() {
+        return Err(rejected(
+            "invalid pet ZIP: ambiguous end of central directory",
+        ));
+    }
+    let dword = |offset| u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap());
+    let disk = word(record, 4);
+    let start_disk = word(record, 6);
+    let disk_entries = word(record, 8);
+    let entries = word(record, 10);
+    let size = dword(12);
+    let offset = dword(16);
+    let zip64_locator = i
+        .checked_sub(ZIP64_LOCATOR_LEN)
+        .is_some_and(|start| tail[start..].starts_with(b"PK\x06\x07"));
+    if [disk, start_disk, disk_entries, entries].contains(&u16::MAX)
+        || size == u32::MAX
+        || offset == u32::MAX
+        || zip64_locator
+    {
+        return Err(rejected("pet ZIP uses ZIP64, which is not supported"));
+    }
+    if usize::from(entries) > MAX_ENTRIES {
+        return Err(too_many_entries());
+    }
+    if disk != 0 || start_disk != 0 || disk_entries != entries {
+        return Err(rejected(
+            "invalid pet ZIP: inconsistent disk or entry counts",
+        ));
+    }
+    if u64::from(offset) + u64::from(size) != read_offset + i as u64 {
+        return Err(rejected(
+            "invalid pet ZIP: inconsistent central directory bounds",
+        ));
+    }
+    Ok(())
+}
+
+fn too_many_entries() -> PetArchiveError {
+    rejected(format!("pet ZIP has more than {MAX_ENTRIES} entries"))
+}
+
 struct Entry {
     name: String,
     directory: bool,
@@ -215,9 +290,7 @@ struct Entry {
 
 fn archive_entries(archive: &ZipArchive<File>) -> Result<(Vec<Entry>, usize), PetArchiveError> {
     if archive.len() > MAX_ENTRIES {
-        return Err(rejected(format!(
-            "pet ZIP has more than {MAX_ENTRIES} entries"
-        )));
+        return Err(too_many_entries());
     }
     if archive.has_duplicate_names() {
         return Err(rejected("pet ZIP contains duplicate entry names"));
@@ -245,9 +318,12 @@ fn archive_entries(archive: &ZipArchive<File>) -> Result<(Vec<Entry>, usize), Pe
                 "ZIP entry {name:?} is a symbolic link; repackage it as a regular file"
             )));
         }
-        if entry.compression() != CompressionMethod::Stored {
+        if !matches!(
+            entry.compression(),
+            CompressionMethod::Stored | CompressionMethod::Deflated
+        ) {
             return Err(rejected(format!(
-                "ZIP entry {name:?}: only Stored (uncompressed) entries are supported"
+                "ZIP entry {name:?}: only Stored and Deflated entries are supported"
             )));
         }
         if !directory
@@ -548,13 +624,17 @@ mod tests {
     }
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        archive_with_method(entries, CompressionMethod::Stored)
+    }
+
+    fn archive_with_method(entries: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(method);
         for &(name, bytes) in entries {
             if name.ends_with('/') {
-                zip.add_directory(name, SimpleFileOptions::default())
-                    .unwrap();
+                zip.add_directory(name, options).unwrap();
             } else {
-                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.start_file(name, options).unwrap();
                 zip.write_all(bytes).unwrap();
             }
         }
@@ -724,34 +804,70 @@ mod tests {
     #[test]
     fn rejects_symlink_entries_even_if_unused() {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        zip.start_file(MANIFEST_FILE, SimpleFileOptions::default())
-            .unwrap();
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file(MANIFEST_FILE, options).unwrap();
         zip.write_all(manifest("Moth").as_bytes()).unwrap();
-        zip.start_file(SHEET, SimpleFileOptions::default()).unwrap();
+        zip.start_file(SHEET, options).unwrap();
         zip.write_all(sheet()).unwrap();
-        zip.add_symlink("ignored", "../outside", SimpleFileOptions::default())
-            .unwrap();
+        zip.add_symlink("ignored", "../outside", options).unwrap();
         rejected(&zip.finish().unwrap().into_inner(), "symbolic link");
     }
 
     #[test]
-    fn rejects_too_many_entries() {
-        let names = (0..15).map(|i| format!("extra{i}")).collect::<Vec<_>>();
-        let json = manifest("Moth");
-        let mut entries = vec![(MANIFEST_FILE, json.as_bytes()), (SHEET, sheet())];
-        entries.extend(names.iter().map(|name| (name.as_str(), &b""[..])));
+    fn rejects_too_many_entries_before_parsing_the_directory() {
+        let names = (0..17).map(|i| format!("extra{i}")).collect::<Vec<_>>();
+        let entries = names
+            .iter()
+            .map(|name| (name.as_str(), &b""[..]))
+            .collect::<Vec<_>>();
         rejected(&archive(&entries), "more than 16 entries");
+        for count in [17_u16, u16::MAX] {
+            // A count cannot be trusted as actual records exist. Reject the
+            // oversized declaration before ZIP can try to parse any records.
+            let mut bytes = archive(&[("tiny", b"")]);
+            let eocd = bytes.len() - 22;
+            bytes[eocd + 8..eocd + 10].copy_from_slice(&count.to_le_bytes());
+            bytes[eocd + 10..eocd + 12].copy_from_slice(&count.to_le_bytes());
+            let message = if count == u16::MAX {
+                "ZIP64"
+            } else {
+                "more than 16 entries"
+            };
+            rejected(&bytes, message);
+        }
     }
 
     #[test]
-    fn rejects_non_stored_compression() {
+    fn deflated_imports_use_actual_uncompressed_size_limits() {
+        let (_temp, zip, dest) = setup();
+        let json = manifest("Moth");
+        let oversized = vec![0; 32 * MIB + 1];
+        let compressed = archive_with_method(
+            &[(MANIFEST_FILE, json.as_bytes()), (SHEET, &oversized)],
+            CompressionMethod::Deflated,
+        );
+        assert!(compressed.len() < MIB);
+        rejected(&compressed, "art/sheet.png\" exceeds 33554432 bytes");
+
+        fs::write(
+            &zip,
+            archive_with_method(
+                &[(MANIFEST_FILE, json.as_bytes()), (SHEET, sheet())],
+                CompressionMethod::Deflated,
+            ),
+        )
+        .unwrap();
+        assert_installed(&import_archive(&zip, &dest).unwrap(), &dest, "Moth");
+    }
+
+    #[test]
+    fn rejects_compression_other_than_stored_or_deflated() {
         let mut bytes = archive(&[(MANIFEST_FILE, manifest("Moth").as_bytes())]);
-        // ZipWriter has no Deflated encoder without features; mark the entry as
-        // Deflated in both headers. The importer must reject before decoding.
+        // Mark the entry as Bzip2, which the pet format does not accept.
         let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
-        bytes[8] = 8;
-        bytes[central + 10] = 8;
-        rejected(&bytes, "only Stored (uncompressed) entries are supported");
+        bytes[8] = 12;
+        bytes[central + 10] = 12;
+        rejected(&bytes, "only Stored and Deflated entries are supported");
     }
 
     #[test]
@@ -863,6 +979,76 @@ mod tests {
             .unwrap();
             assert_installed(&import_archive(&zip, &dest).unwrap(), &dest, name);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_read_only_pet_leaves_no_incomplete_import() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let mut staging_leftovers = Vec::new();
+        for from_zip in [false, true] {
+            let (temp, zip, dest) = setup();
+            if fs::metadata(&dest).unwrap().uid() == 0 {
+                return;
+            }
+            let source = temp.0.join("source");
+            fs::create_dir(&source).unwrap();
+            let flat = "sheet.png";
+            let old = manifest("Original").replace(SHEET, flat);
+            fs::write(source.join(MANIFEST_FILE), &old).unwrap();
+            fs::write(source.join(flat), sheet()).unwrap();
+            let installed = pets::import_package(&source, &dest).unwrap();
+            fs::set_permissions(&installed.dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+            let new = manifest("Updated")
+                .replace(SHEET, flat)
+                .replace("\"spriteVersionNumber\":2", "\"spriteVersionNumber\":1");
+            let new_sheet = png(SpriteVersion::V1.atlas_size());
+            let result = if from_zip {
+                fs::write(
+                    &zip,
+                    archive(&[(MANIFEST_FILE, new.as_bytes()), (flat, &new_sheet)]),
+                )
+                .unwrap();
+                import_archive(&zip, &dest)
+            } else {
+                fs::write(source.join(MANIFEST_FILE), &new).unwrap();
+                fs::write(source.join(flat), &new_sheet).unwrap();
+                pets::import_package(&source, &dest).map_err(PetArchiveError::from)
+            };
+
+            for name in paths(&dest) {
+                let dir = dest.join(&name);
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+                for entry in fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))
+                            .unwrap();
+                    }
+                }
+                if name.starts_with(".moth") && name.ends_with(".importing") {
+                    staging_leftovers.push((from_zip, name));
+                }
+            }
+            let (expected_json, expected_sheet) = match result {
+                Ok(package) => {
+                    assert_eq!(package.dir, installed.dir);
+                    (new, new_sheet.as_slice())
+                }
+                Err(_) => (old, sheet()),
+            };
+            assert_eq!(
+                fs::read(installed.dir.join(MANIFEST_FILE)).unwrap(),
+                expected_json.as_bytes()
+            );
+            assert_eq!(fs::read(installed.spritesheet()).unwrap(), expected_sheet);
+        }
+        assert!(
+            staging_leftovers.is_empty(),
+            "leftover staging directories (from_zip, name): {staging_leftovers:?}"
+        );
     }
 
     #[test]
