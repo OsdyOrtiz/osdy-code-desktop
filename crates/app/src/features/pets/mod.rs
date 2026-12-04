@@ -369,7 +369,8 @@ pub fn rescan(cx: &mut App) {
                                 || selected.as_ref() == Some(&p.settings.pet))
                         {
                             let mut fallback = p.settings.clone();
-                            fallback.pet = packages.first().map(|pet| pet.manifest.id.clone());
+                            fallback.pet =
+                                Settings::fallback(&packages).map(|pet| pet.manifest.id.clone());
                             settings = Some(fallback);
                         }
                         p.deletion = result

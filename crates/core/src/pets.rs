@@ -989,7 +989,7 @@ pub enum Place {
 pub struct Settings {
     /// Show a pet at all. Off until the person turns it on.
     pub enabled: bool,
-    /// The chosen pet's id; none (or a missing one) shows the first pet.
+    /// The chosen pet's ID; without a match, only external pets are eligible.
     pub pet: Option<String>,
     /// Hidden binary companions by exact manifest ID; never filters other sources.
     pub hidden_builtins: BTreeSet<String>,
@@ -1068,12 +1068,17 @@ impl Settings {
         value
     }
 
-    /// The pet to show among `pets`: the chosen one, else the first.
+    /// The chosen pet, or the first imported or Codex pet if no ID matches.
     pub fn pick<'a>(&self, pets: &'a [PetPackage]) -> Option<&'a PetPackage> {
         self.pet
             .as_deref()
             .and_then(|id| pets.iter().find(|p| p.manifest.id == id))
-            .or_else(|| pets.first())
+            .or_else(|| Self::fallback(pets))
+    }
+
+    /// Included pets require an explicit choice, even after a deletion.
+    pub fn fallback(pets: &[PetPackage]) -> Option<&PetPackage> {
+        pets.iter().find(|pet| pet.source() != PetSource::Builtin)
     }
 }
 

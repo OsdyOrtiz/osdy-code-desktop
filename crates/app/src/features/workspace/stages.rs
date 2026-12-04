@@ -3523,9 +3523,33 @@ pub(super) mod tests {
                     ("skelly", "Skelly"),
                 ]
             );
-            assert!(cx.debug_bounds("pets-export").is_some());
+            for (row, selected) in [
+                ("pets-library-duodong", "pets-library-selected-duodong"),
+                ("pets-library-pi", "pets-library-selected-pi"),
+                (
+                    "pets-library-codex-puppy",
+                    "pets-library-selected-codex-puppy",
+                ),
+                ("pets-library-skelly", "pets-library-selected-skelly"),
+            ] {
+                assert!(cx.debug_bounds(row).is_some());
+                assert!(cx.debug_bounds(selected).is_none(), "{selected}");
+            }
+            assert!(cx.debug_bounds("pets-hide-included").is_none());
+            click_pets(cx, "pets-export");
+            assert!(!cx.did_prompt_for_new_path());
+            assert_eq!(std::fs::read(&settings).ok(), before);
+
+            click_pets(cx, "pets-library-duodong");
+            assert!(cx.debug_bounds("pets-library-selected-duodong").is_some());
             assert!(cx.debug_bounds("pets-delete").is_none());
             assert!(cx.debug_bounds("pets-hide-included").is_some());
+            cx.update(|_, cx| {
+                assert!(!pets::settings(cx).enabled);
+                assert_eq!(pets::settings(cx).pet.as_deref(), Some("duodong"));
+            });
+            click_pets(cx, "pets-export");
+            assert!(cx.did_prompt_for_new_path());
             // The guarded archive API requires a path without symlink ancestors.
             let archive_dir = path.canonicalize().unwrap();
             for pet in packages {
@@ -3571,6 +3595,41 @@ pub(super) mod tests {
             }
             assert!(!store.exists());
             assert!(!codex.exists());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pets_builtin_keeps_legacy_implicit_codex_selection(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gentle_core::pets::import_package;
+        use std::fs;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let settings = path.join("settings.json");
+            cx.update(|_, cx| {
+                pets::install_test_pet(settings.clone(), cx);
+                pets::add_test_package(path, cx);
+            });
+            import_package(&path.join("source"), &path.join("codex-pets")).unwrap();
+            let legacy = r#"{"pets":{"enabled":true}}"#;
+            fs::write(&settings, legacy).unwrap();
+            cx.update(|_, cx| pets::init_test_catalog(settings.clone(), cx));
+            open_pets_studio(workspace, cx);
+
+            assert!(
+                cx.debug_bounds("pets-library-selected-second-pet")
+                    .is_some()
+            );
+            assert!(cx.debug_bounds("pets-library-duodong").is_some());
+            assert!(cx.debug_bounds("pets-library-selected-duodong").is_none());
+            assert!(cx.debug_bounds("pets-hide-included").is_none());
+            assert!(cx.debug_bounds("pets-delete-codex-hint").is_some());
+            assert!(cx.debug_bounds("pet-overlay").is_some());
+            cx.update(|_, cx| {
+                assert!(pets::settings(cx).enabled);
+                assert_eq!(pets::settings(cx).pet, None);
+            });
+            assert_eq!(fs::read_to_string(&settings).unwrap(), legacy);
         });
     }
 
@@ -3664,6 +3723,8 @@ pub(super) mod tests {
                 sources(cx, "duodong"),
                 [(PetSource::Builtin, "Lilo".into())]
             );
+            assert!(cx.debug_bounds("pets-library-selected-pi").is_some());
+            assert!(cx.debug_bounds("pets-library-selected-duodong").is_none());
             cx.update(|_, cx| pets::init_test_catalog(settings, cx));
             cx.run_until_parked();
             assert_eq!(
@@ -3744,27 +3805,15 @@ pub(super) mod tests {
                 Some("first-pet")
             );
 
-            // With every included companion hidden, removing the last import
-            // still clears the selection and removes the overlay.
-            cx.update(|_, cx| {
-                let mut settings = pets::settings(cx).clone();
-                settings.hidden_builtins.extend(
-                    pets::packages(cx)
-                        .iter()
-                        .filter(|pet| pet.source() == gentle_core::pets::PetSource::Builtin)
-                        .map(|pet| pet.manifest.id.clone()),
-                );
-                pets::set(settings, cx);
-            });
-            cx.run_until_parked();
+            // Removing the last external companion clears the selection, even
+            // though included companions are still in the library.
             click_pets(cx, "pets-delete");
             click_pets(cx, "pets-delete-confirm");
             assert!(!remaining.exists());
+            assert!(cx.debug_bounds("pets-library-duodong").is_some());
+            assert!(cx.debug_bounds("pets-library-selected-duodong").is_none());
             assert!(cx.debug_bounds("pet-overlay").is_none());
-            cx.update(|_, cx| {
-                assert!(pets::packages(cx).is_empty());
-                assert_eq!(pets::settings(cx).pet, None);
-            });
+            cx.update(|_, cx| assert_eq!(pets::settings(cx).pet, None));
             let saved =
                 crate::shared::themes::read_key(&path.join("settings.json"), "pets").unwrap();
             assert_eq!(Settings::from_json(&saved).pet, None);
