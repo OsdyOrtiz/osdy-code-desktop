@@ -193,6 +193,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Import companion .zip…" => "Importar .zip de compañero de trabajo…",
         "Choose a .zip file." => "Elige un archivo .zip.",
+        "Put pet.json at the root or inside one folder in the ZIP." => {
+            "Pon pet.json en la raíz o dentro de una sola carpeta del ZIP."
+        }
         "Export…" => "Exportar…",
         "Export companion…" => "Exportar compañero de trabajo…",
         "Import companion…" => "Importar compañero de trabajo…",

@@ -3517,7 +3517,7 @@ pub(super) mod tests {
             cx.run_until_parked();
             assert!(cx.debug_bounds("pets-import-error").is_some());
             assert!(
-                cx.debug_bounds("expected one pet.json at the root or in one top-level folder")
+                cx.debug_bounds("Put pet.json at the root or inside one folder in the ZIP.")
                     .is_some()
             );
             cx.update(|_, cx| assert_eq!(pets::settings(cx), &before));

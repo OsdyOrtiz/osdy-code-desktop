@@ -11,7 +11,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{ImportNotice, PetOverlay, Pets, creation, hatch, is_zip, stage::Stage};
-use crate::shared::{i18n::t, ui};
+use crate::shared::{
+    i18n::{language, t},
+    ui,
+};
 
 pub(crate) struct Studio {
     stage: Entity<Stage>,
@@ -293,7 +296,9 @@ impl Studio {
             .and_then(|pets| pets.import_notice.clone());
         let (message, failed) = match (self.picker_error.as_ref(), state) {
             (Some(error), _) => (error.clone(), true),
-            (_, Some(ImportNotice::Error(error))) => (error, true),
+            (_, Some(ImportNotice::Error(error))) => {
+                (gentle_core::i18n::tr(language(), &error).to_owned(), true)
+            }
             (_, Some(ImportNotice::Imported(name))) => (
                 t("{companion} was added and selected.").replace("{companion}", &name),
                 false,

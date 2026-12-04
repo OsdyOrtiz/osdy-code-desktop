@@ -13,6 +13,7 @@ use zip::{
 
 use crate::pets::{self, MANIFEST_FILE, PetError, PetManifest, PetPackage};
 
+// Count every ZIP record, including explicit directories and OS metadata.
 const MAX_ENTRIES: usize = 16;
 // Match the folder import's manifest limit. The atlas can be lossless PNG or WebP.
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -25,7 +26,7 @@ const MAX_ZIP_BYTES: u64 = MAX_ZIP_MIB * 1024 * 1024;
 const EOCD_LEN: usize = 22;
 const MAX_ZIP_COMMENT: usize = u16::MAX as usize;
 const ZIP64_LOCATOR_LEN: usize = 20;
-const LAYOUT: &str = "expected one pet.json at the root or in one top-level folder";
+const LAYOUT: &str = "Put pet.json at the root or inside one folder in the ZIP.";
 
 /// Why a pet ZIP could not be imported or exported.
 #[derive(Debug)]
@@ -123,9 +124,10 @@ pub fn export_package(package: &PetPackage, dest_zip: &Path) -> Result<(), PetAr
 }
 
 /// Import a single pet from a Stored or Deflated ZIP, with `pet.json` at the root
-/// or under one enclosing folder. Other entries inside that layout are
-/// checked (including size and CRC) but not extracted. Uses the existing
-/// folder importer to validate the atlas and replace a pet with the same ID.
+/// or under one enclosing folder. OS metadata does not affect the layout.
+/// All entries are checked (including size and CRC), but only the manifest
+/// and spritesheet are extracted. Uses the existing folder importer to
+/// validate the atlas and replace a pet with the same ID.
 /// The application must own `dest_root` and serialize writes to its pet store.
 pub fn import_archive(zip: &Path, dest_root: &Path) -> Result<PetPackage, PetArchiveError> {
     let zip = absolute_path(zip)?;
@@ -157,7 +159,7 @@ pub fn import_archive(zip: &Path, dest_root: &Path) -> Result<PetPackage, PetArc
     };
     let sheet_index = entries
         .iter()
-        .position(|entry| !entry.directory && entry.name == sheet_entry)
+        .position(|entry| !entry.directory && !entry.os_metadata && entry.name == sheet_entry)
         .filter(|&index| index != manifest_index)
         .ok_or_else(|| PetError::Spritesheet(format!("missing {sheet_entry:?} in the ZIP")))?;
 
@@ -286,6 +288,15 @@ fn too_many_entries() -> PetArchiveError {
 struct Entry {
     name: String,
     directory: bool,
+    os_metadata: bool,
+}
+
+fn is_os_metadata(name: &str, directory: bool) -> bool {
+    let basename = name.rsplit('/').next().unwrap_or(name);
+    name.starts_with("__MACOSX/")
+        || (!directory
+            && (basename.starts_with("._")
+                || matches!(basename, ".DS_Store" | "Thumbs.db" | "desktop.ini")))
 }
 
 fn archive_entries(archive: &ZipArchive<File>) -> Result<(Vec<Entry>, usize), PetArchiveError> {
@@ -326,7 +337,10 @@ fn archive_entries(archive: &ZipArchive<File>) -> Result<(Vec<Entry>, usize), Pe
                 "ZIP entry {name:?}: only Stored and Deflated entries are supported"
             )));
         }
+        // Metadata still goes through the same guards and copy_entry byte/CRC checks.
+        let os_metadata = is_os_metadata(&name, directory);
         if !directory
+            && !os_metadata
             && (name == MANIFEST_FILE
                 || name
                     .split_once('/')
@@ -335,16 +349,22 @@ fn archive_entries(archive: &ZipArchive<File>) -> Result<(Vec<Entry>, usize), Pe
         {
             return Err(rejected(LAYOUT));
         }
-        entries.push(Entry { name, directory });
+        entries.push(Entry {
+            name,
+            directory,
+            os_metadata,
+        });
     }
     let manifest = manifest.ok_or_else(|| rejected(LAYOUT))?;
     if let Some((folder, _)) = entries[manifest].name.split_once('/')
-        && entries.iter().any(|entry| {
-            !entry
-                .name
-                .split_once('/')
-                .is_some_and(|(parent, _)| parent == folder)
-        })
+        && entries
+            .iter()
+            .filter(|entry| !entry.os_metadata)
+            .any(|entry| {
+                // An explicit directory record (e.g. `bundle/`) shares the
+                // same enclosing folder as its contents.
+                entry.name.split_once('/').map(|(parent, _)| parent) != Some(folder)
+            })
     {
         return Err(rejected(LAYOUT));
     }
@@ -738,6 +758,7 @@ mod tests {
             &zip,
             archive(&[
                 ("bundle/", b""),
+                ("bundle/art/", b""),
                 ("bundle/pet.json", manifest("Moth").as_bytes()),
                 ("bundle/art/sheet.png", sheet()),
                 ("bundle/readme.txt", b"not installed"),
@@ -745,6 +766,54 @@ mod tests {
         )
         .unwrap();
         assert_installed(&import_archive(&zip, &dest).unwrap(), &dest, "Moth");
+    }
+
+    #[test]
+    fn imports_a_finder_zip_with_nested_art_and_ignores_os_metadata() {
+        let (_temp, zip, dest) = setup();
+        fs::write(
+            &zip,
+            archive_with_method(
+                &[
+                    ("bundle/", b""),
+                    ("bundle/art/", b""),
+                    ("bundle/art/sheet.png", sheet()),
+                    ("__MACOSX/", b""),
+                    ("__MACOSX/bundle/", b""),
+                    ("__MACOSX/bundle/art/", b""),
+                    ("__MACOSX/bundle/art/._sheet.png", b"resource fork"),
+                    ("bundle/pet.json", manifest("Moth").as_bytes()),
+                    ("__MACOSX/bundle/._pet.json", b"resource fork"),
+                    ("__MACOSX/pet.json", b"not a manifest"),
+                    ("._bundle", b"resource fork"),
+                    ("bundle/art/._sheet.png", b"resource fork"),
+                    (".DS_Store", b"metadata"),
+                    ("Thumbs.db", b"metadata"),
+                    ("desktop.ini", b"metadata"),
+                ],
+                CompressionMethod::Deflated,
+            ),
+        )
+        .unwrap();
+        let pet = import_archive(&zip, &dest).unwrap();
+        assert_installed(&pet, &dest, "Moth");
+        assert_eq!(paths(&pet.dir.join("art")), ["sheet.png"]);
+    }
+
+    #[test]
+    fn metadata_cannot_supply_a_spritesheet() {
+        let json = manifest("Moth").replace(SHEET, "art/._sheet.png");
+        let error = rejected(
+            &archive(&[
+                (MANIFEST_FILE, json.as_bytes()),
+                ("art/._sheet.png", sheet()),
+            ]),
+            "missing",
+        );
+        assert_eq!(
+            error.to_string(),
+            "unreadable spritesheet: missing \"art/._sheet.png\" in the ZIP"
+        );
     }
 
     #[test]
@@ -763,9 +832,14 @@ mod tests {
                 ("two/readme", b"extra"),
             ],
         ] {
-            rejected(
-                &archive(&entries),
-                "one pet.json at the root or in one top-level folder",
+            let message = rejected(&archive(&entries), "pet.json").to_string();
+            assert_eq!(
+                message,
+                "Put pet.json at the root or inside one folder in the ZIP."
+            );
+            assert_eq!(
+                crate::i18n::tr(crate::i18n::Language::Spanish, &message),
+                "Pon pet.json en la raíz o dentro de una sola carpeta del ZIP."
             );
         }
     }
@@ -815,11 +889,10 @@ mod tests {
 
     #[test]
     fn rejects_too_many_entries_before_parsing_the_directory() {
-        let names = (0..17).map(|i| format!("extra{i}")).collect::<Vec<_>>();
-        let entries = names
-            .iter()
-            .map(|name| (name.as_str(), &b""[..]))
-            .collect::<Vec<_>>();
+        let json = manifest("Moth");
+        let names = (0..15).map(|i| format!("._extra{i}")).collect::<Vec<_>>();
+        let mut entries = vec![(MANIFEST_FILE, json.as_bytes()), (SHEET, sheet())];
+        entries.extend(names.iter().map(|name| (name.as_str(), &b""[..])));
         rejected(&archive(&entries), "more than 16 entries");
         for count in [17_u16, u16::MAX] {
             // A count cannot be trusted as actual records exist. Reject the
@@ -900,15 +973,17 @@ mod tests {
     #[test]
     fn rejects_oversized_total_including_ignored_entries() {
         let extra = vec![0; 17 * MIB];
-        rejected(
-            &archive(&[
-                (MANIFEST_FILE, manifest("Moth").as_bytes()),
-                (SHEET, sheet()),
-                ("a", &extra),
-                ("b", &extra),
-            ]),
-            "total uncompressed size",
-        );
+        for (a, b) in [("a", "b"), ("__MACOSX/._pet.json", "art/._sheet.png")] {
+            rejected(
+                &archive(&[
+                    (MANIFEST_FILE, manifest("Moth").as_bytes()),
+                    (SHEET, sheet()),
+                    (a, &extra),
+                    (b, &extra),
+                ]),
+                "total uncompressed size",
+            );
+        }
     }
 
     #[test]
