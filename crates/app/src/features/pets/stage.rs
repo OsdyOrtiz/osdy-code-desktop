@@ -8,7 +8,7 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_fle
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{PetOverlay, overlay::sprite_size};
+use super::{PetOverlay, overlay::sprite_size, voice};
 use crate::shared::{i18n::t, ui};
 
 const POSES: [(PetState, &str); 5] = [
@@ -67,6 +67,7 @@ impl Render for Stage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = super::settings(cx);
         let enabled = settings.enabled;
+        let messages = settings.messages;
         let has_pet = settings.pick(super::packages(cx)).is_some();
         let pet = sprite_size(settings.size.scale() * 1.65 * f32::from(window.rem_size()) / 16.);
         let reduce_motion = cx.reduce_motion();
@@ -119,9 +120,20 @@ impl Render for Stage {
                             .child(stage_note(t("Preview"))),
                     )
                     .map(|stage| match image {
-                        Some(image) => {
-                            stage.child(img(ImageSource::Render(image)).w(pet.width).h(pet.height))
-                        }
+                        Some(image) => stage
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(rems(3.))
+                                    .px_3()
+                                    .flex()
+                                    .justify_center()
+                                    .children(
+                                        voice::sample(pose, messages)
+                                            .map(|text| voice::card(text).max_w_full()),
+                                    ),
+                            )
+                            .child(img(ImageSource::Render(image)).w(pet.width).h(pet.height)),
                         None => stage.child(stage_note(if !has_pet {
                             t("Choose a pet to preview its poses.")
                         } else if !enabled {

@@ -5,14 +5,37 @@ use std::time::Duration;
 use gentle_core::pets::{PetSize, PetState, desktop_origin, drag_state};
 use gpui_kit::*;
 
-use super::{PetOverlay, overlay::sprite_size};
+use super::{
+    PetOverlay,
+    overlay::{BUBBLE_GAP, BUBBLE_HEIGHT, BUBBLE_WIDTH, sprite_size},
+};
 use crate::{features::session::SessionView, platform::pet_window};
 
 #[derive(Default)]
 struct Desktop {
     window: Option<WindowHandle<PetOverlay>>,
     // Most recently active workspace last, retaining no sessions on their behalf.
-    sources: Vec<(WindowId, Option<WeakEntity<SessionView>>)>,
+    sources: Vec<Source>,
+}
+
+struct Source {
+    window: WindowId,
+    session: Option<WeakEntity<SessionView>>,
+    active: bool,
+}
+
+impl Source {
+    fn session_id(&self) -> Option<EntityId> {
+        self.session
+            .as_ref()
+            .map(|session| AnyWeakEntity::entity_id(session))
+    }
+}
+
+/// None while the popup has not yet caught up to the visible agent.
+pub(super) fn source_active(session: Option<EntityId>, cx: &App) -> Option<bool> {
+    let source = cx.try_global::<Desktop>()?.sources.last()?;
+    (session.is_some() && source.session_id() == session).then_some(source.active)
 }
 
 impl Global for Desktop {}
@@ -30,19 +53,30 @@ pub fn follow(session: Option<&Entity<SessionView>>, window: &Window, cx: &mut A
     let id = window.window_handle().window_id();
     let active = window.is_window_active();
     let session_id = session.map(Entity::entity_id);
-    let index = desktop.sources.iter().position(|(source, _)| *source == id);
+    let index = desktop
+        .sources
+        .iter()
+        .position(|source| source.window == id);
     if let Some(index) = index {
-        let unchanged = desktop.sources[index]
-            .1
-            .as_ref()
-            .map(|session| AnyWeakEntity::entity_id(session))
-            == session_id;
-        if unchanged && (!active || index + 1 == desktop.sources.len()) {
+        let source = &desktop.sources[index];
+        if source.session_id() == session_id
+            && source.active == active
+            && (!active || index + 1 == desktop.sources.len())
+        {
             return;
         }
     }
     cx.update_global::<Desktop, _>(|desktop, _| {
-        let source = (id, session.map(Entity::downgrade));
+        if active {
+            for other in &mut desktop.sources {
+                other.active = false;
+            }
+        }
+        let source = Source {
+            window: id,
+            session: session.map(Entity::downgrade),
+            active,
+        };
         match index {
             Some(index) if active => {
                 desktop.sources.remove(index);
@@ -60,9 +94,9 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
     let Some(desktop) = cx.try_global::<Desktop>() else {
         return;
     };
-    if desktop.sources.iter().any(|(window, _)| *window == id) {
+    if desktop.sources.iter().any(|source| source.window == id) {
         cx.update_global::<Desktop, _>(|desktop, _| {
-            desktop.sources.retain(|(window, _)| *window != id)
+            desktop.sources.retain(|source| source.window != id)
         });
         cx.defer(sync);
     }
@@ -87,10 +121,11 @@ fn sync(cx: &mut App) {
         close(cx);
         return;
     }
-    let session = source.and_then(|(_, source)| source.as_ref()?.upgrade());
+    let session = source.and_then(|source| source.session.as_ref()?.upgrade());
+    let active = source.is_some_and(|source| source.active);
     if let Some(handle) = desktop.window {
         if handle
-            .update(cx, |pet, _, cx| pet.follow(session.clone(), cx))
+            .update(cx, |pet, _, cx| pet.follow(session.clone(), active, cx))
             .is_ok()
         {
             return;
@@ -113,7 +148,7 @@ fn sync(cx: &mut App) {
     match cx.open_window(options, |window, cx| {
         cx.new(|cx| {
             let mut pet = PetOverlay::desktop(window, cx);
-            pet.follow(session, cx);
+            pet.follow(session, active, cx);
             pet
         })
     }) {
@@ -122,8 +157,12 @@ fn sync(cx: &mut App) {
     }
 }
 
-fn dimensions(size: PetSize) -> Size<Pixels> {
-    sprite_size(size.scale())
+fn dimensions(pet: PetSize) -> Size<Pixels> {
+    let sprite = sprite_size(pet.scale());
+    size(
+        sprite.width.max(BUBBLE_WIDTH),
+        sprite.height + BUBBLE_HEIGHT + BUBBLE_GAP,
+    )
 }
 
 fn fit(window: &Window, cx: &App, position: Option<Point<Pixels>>, size: PetSize) {
@@ -141,6 +180,7 @@ pub(super) struct Sprite {
     _poll: Task<()>,
     size: PetSize,
     drag: Option<Drag>,
+    bubble: Option<Bounds<Pixels>>,
 }
 
 struct Drag {
@@ -159,6 +199,7 @@ impl Sprite {
                 _poll: Task::ready(()),
                 size,
                 drag: None,
+                bubble: None,
             };
         }
         fit(
@@ -186,7 +227,23 @@ impl Sprite {
             _poll: poll,
             size,
             drag: None,
+            bubble: None,
         }
+    }
+
+    pub(super) fn bounds(&self, viewport: Size<Pixels>) -> Bounds<Pixels> {
+        let sprite = sprite_size(self.size.scale());
+        Bounds::new(
+            point(
+                (viewport.width - sprite.width) / 2.,
+                viewport.height - sprite.height,
+            ),
+            sprite,
+        )
+    }
+
+    pub(super) fn set_bubble(&mut self, bubble: Option<Bounds<Pixels>>) {
+        self.bubble = bubble;
     }
 
     pub(super) fn drag_state(&self) -> Option<PetState> {
@@ -250,7 +307,6 @@ impl Sprite {
             }
             changed = true;
         }
-        pet_window::set_click_through(window, !sample.frame.contains(&sample.cursor));
         let delta = sample.cursor - sample.frame.origin;
         let viewport = window.viewport_size();
         if sample.frame.size.width <= px(0.) || sample.frame.size.height <= px(0.) {
@@ -260,6 +316,9 @@ impl Sprite {
             viewport.width * (f32::from(delta.x) / f32::from(sample.frame.size.width)),
             viewport.height * (f32::from(delta.y) / f32::from(sample.frame.size.height)),
         );
+        let interactive = self.bounds(viewport).contains(&relative)
+            || self.bubble.is_some_and(|bounds| bounds.contains(&relative));
+        pet_window::set_click_through(window, !interactive);
         (Some(relative), changed)
     }
 }

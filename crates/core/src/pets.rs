@@ -598,6 +598,8 @@ pub struct Settings {
     /// The chosen pet's id; none (or a missing one) shows the first pet.
     pub pet: Option<String>,
     pub size: PetSize,
+    pub messages: crate::pet_voice::MessageLevel,
+    pub sound: crate::pet_voice::SoundSettings,
     /// Right and bottom offsets in logical pixels; none uses the default corner.
     pub position: Option<(f32, f32)>,
     pub place: Place,
@@ -620,6 +622,8 @@ impl Settings {
                 .filter(|id| !id.is_empty())
                 .map(str::to_string),
             size,
+            messages: crate::pet_voice::MessageLevel::from_json(&value["messages"]),
+            sound: crate::pet_voice::SoundSettings::from_json(&value["sound"]),
             place: match value["place"].as_str() {
                 Some("desktop") => Place::Desktop,
                 _ => Place::Window,
@@ -642,6 +646,8 @@ impl Settings {
             "enabled": self.enabled,
             "pet": self.pet,
             "size": self.size.key(),
+            "messages": self.messages.to_json(),
+            "sound": self.sound.to_json(),
         });
         if let Some((right, bottom)) = self.position {
             value["position"] = serde_json::json!({"right": right, "bottom": bottom});
@@ -1171,7 +1177,10 @@ mod tests {
 
     #[test]
     fn settings_position_round_trips_and_is_optional() {
-        let mut json = serde_json::json!({"enabled": true, "pet": "lisha", "size": "large"});
+        let mut json = serde_json::json!({
+            "enabled": true, "pet": "lisha", "size": "large",
+            "messages": "states", "sound": {"enabled": false, "volume": 0.5}
+        });
         let legacy = Settings::from_json(&json);
         assert_eq!(legacy.position, None);
         assert_eq!(legacy.place, Place::Window);
@@ -1187,6 +1196,7 @@ mod tests {
     fn desktop_placement_and_position_round_trip_independently_of_the_window_offset() {
         let json = serde_json::json!({
             "enabled": true, "pet": "lisha", "size": "large", "place": "desktop",
+            "messages": "states", "sound": {"enabled": false, "volume": 0.5},
             "position": {"right": 12.5, "bottom": 48.25},
             "desktopPosition": {"x": -240.5, "y": 84.25}
         });
@@ -1375,6 +1385,23 @@ mod tests {
         let blank = serde_json::json!({"enabled": true, "pet": " ", "size": "huge"});
         let parsed = Settings::from_json(&blank);
         assert_eq!((parsed.pet, parsed.size), (None, PetSize::Medium));
+    }
+
+    #[test]
+    fn voice_settings_round_trip_and_old_json_defaults() {
+        let old = Settings::from_json(&serde_json::json!({"enabled": true, "size": "large"}));
+        assert!(old.enabled);
+        assert_eq!(old.size, PetSize::Large);
+        assert_eq!(old.to_json()["messages"], "states");
+        assert_eq!(
+            old.to_json()["sound"],
+            serde_json::json!({"enabled": false, "volume": 0.5})
+        );
+
+        let mut json = old.to_json();
+        json["messages"] = "all".into();
+        json["sound"] = serde_json::json!({"enabled": true, "volume": 0.25});
+        assert_eq!(Settings::from_json(&json).to_json(), json);
     }
 
     #[test]

@@ -3,10 +3,13 @@
 
 use std::time::{Duration, Instant};
 
+use gentle_core::pet_voice::{Bubble, BubblePacer, MessageLevel, SoundCue};
 use gentle_core::pets::{
     self, AgentSignals, CELL_HEIGHT, CELL_WIDTH, Cell, FAILED_HOLD_MS, PetState, SpriteVersion,
 };
 use gpui_kit::*;
+
+use super::voice;
 
 use crate::features::session::SessionView;
 
@@ -25,6 +28,9 @@ pub struct Turn {
 const RIGHT: Pixels = px(18.);
 const BOTTOM: Pixels = px(132.);
 const LOOK_HOLD: Duration = Duration::from_secs(3);
+pub(super) const BUBBLE_WIDTH: Pixels = px(244.);
+pub(super) const BUBBLE_HEIGHT: Pixels = px(48.);
+pub(super) const BUBBLE_GAP: Pixels = px(4.);
 
 struct Drag {
     grab: Point<Pixels>,
@@ -96,6 +102,12 @@ pub struct PetOverlay {
     pointer: Option<Pointer>,
     look: Option<Cell>,
     _tick: Task<()>,
+    message_level: MessageLevel,
+    bubbles: BubblePacer,
+    last_bubble: Option<Bubble>,
+    bubble_clock: Instant,
+    _bubble_tick: Task<()>,
+    looking_at_tab: bool,
     #[cfg(any(target_os = "macos", windows))]
     desktop: Option<super::desktop::Sprite>,
 }
@@ -105,7 +117,10 @@ impl PetOverlay {
         Self {
             session: None,
             _observe: None,
-            _settings: cx.observe_global::<super::Pets>(|_, cx| cx.notify()),
+            _settings: cx.observe_global::<super::Pets>(|this, cx| {
+                this.update_message_level(super::settings(cx).messages);
+                cx.notify();
+            }),
             turn: Turn::default(),
             failed_since: None,
             state: PetState::Idle,
@@ -114,6 +129,12 @@ impl PetOverlay {
             pointer: None,
             look: None,
             _tick: Task::ready(()),
+            message_level: super::settings(cx).messages,
+            bubbles: BubblePacer::default(),
+            last_bubble: None,
+            bubble_clock: Instant::now(),
+            _bubble_tick: Task::ready(()),
+            looking_at_tab: false,
             #[cfg(any(target_os = "macos", windows))]
             desktop: None,
         }
@@ -132,15 +153,13 @@ impl PetOverlay {
             return;
         };
         let (pointer, changed) = desktop.poll(window, cx);
+        let sprite = desktop.bounds(window.viewport_size());
         let moved = pointer.is_some_and(|position| {
             self.track_pointer(position)
                 && self.state == PetState::Idle
                 && !cx.reduce_motion()
                 && super::sheet(cx).is_some_and(|sheet| sheet.version == SpriteVersion::V2)
-                && look_at(
-                    position,
-                    Bounds::new(Point::default(), window.viewport_size()),
-                ) != self.look
+                && look_at(position, sprite) != self.look
         });
         if changed || moved {
             cx.notify();
@@ -148,24 +167,100 @@ impl PetOverlay {
     }
 
     /// Follow `session` (the visible tab's agent), or none.
-    pub fn follow(&mut self, session: Option<Entity<SessionView>>, cx: &mut Context<Self>) {
+    pub fn follow(
+        &mut self,
+        session: Option<Entity<SessionView>>,
+        looking_at_tab: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.looking_at_tab = looking_at_tab;
         let id = session.as_ref().map(Entity::entity_id);
         if id == self.session {
             return;
         }
         self.session = id;
+        self.clear_bubble();
+        self.turn = Turn::default();
+        self.failed_since = None;
         self._observe = session
             .as_ref()
             .map(|session| cx.observe(session, |this, session, cx| this.read(&session, cx)));
-        match session {
-            Some(session) => self.read(&session, cx),
-            None => self.set_turn(Turn::default(), cx),
+        if let Some(session) = session {
+            self.set_turn(session.read(cx).pet_turn(), cx);
         }
+        cx.notify();
     }
 
     fn read(&mut self, session: &Entity<SessionView>, cx: &mut Context<Self>) {
+        let previous = self.agent_state();
         let turn = session.read(cx).pet_turn();
         self.set_turn(turn, cx);
+        let state = self.agent_state();
+        self.update_message_level(super::settings(cx).messages);
+        if !self.shows_pet(cx) {
+            return;
+        }
+        if let Some(cue) = SoundCue::for_transition(previous, state) {
+            let looking = Some(self.looking_at_tab);
+            #[cfg(any(target_os = "macos", windows))]
+            let looking = if self.is_desktop() {
+                super::desktop::source_active(self.session, cx)
+            } else {
+                looking
+            };
+            if let Some(looking) = looking {
+                voice::play(cue, super::settings(cx).sound.enabled, looking, cx);
+            }
+        }
+        let candidate = session.read(cx).pet_bubble(self.message_level, state);
+        let Some(candidate) = candidate else {
+            self.last_bubble = None;
+            return;
+        };
+        if self.last_bubble.as_ref() == Some(&candidate) {
+            return;
+        }
+        let now = self.bubble_ms();
+        if self.bubbles.offer(candidate.clone(), now) {
+            self.last_bubble = Some(candidate);
+            if let Some(ms) = self.bubbles.remaining_ms(now) {
+                self._bubble_tick = cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ms))
+                        .await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    fn is_desktop(&self) -> bool {
+        #[cfg(any(target_os = "macos", windows))]
+        return self.desktop.is_some();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        false
+    }
+
+    fn shows_pet(&self, cx: &App) -> bool {
+        self.is_desktop() == super::desktop_placement(cx) && super::sheet(cx).is_some()
+    }
+
+    fn bubble_ms(&self) -> u64 {
+        self.bubble_clock.elapsed().as_millis() as u64
+    }
+
+    fn clear_bubble(&mut self) {
+        self.bubbles.clear();
+        self.last_bubble = None;
+        self._bubble_tick = Task::ready(());
+    }
+
+    fn update_message_level(&mut self, level: MessageLevel) {
+        if level != self.message_level {
+            self.message_level = level;
+            self.clear_bubble();
+        }
     }
 
     fn set_turn(&mut self, turn: Turn, cx: &mut Context<Self>) {
@@ -238,16 +333,15 @@ impl PetOverlay {
 
 impl Render for PetOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(any(target_os = "macos", windows))]
-        let desktop = self.desktop.is_some();
-        #[cfg(not(any(target_os = "macos", windows)))]
-        let desktop = false;
+        let desktop = self.is_desktop();
+        self.update_message_level(super::settings(cx).messages);
         let Some(sheet) = super::sheet(cx).filter(|_| desktop == super::desktop_placement(cx))
         else {
             self.drag = None;
             self.pointer = None;
             self.look = None;
             self._tick = Task::ready(());
+            self.clear_bubble();
             return div().into_any_element();
         };
         let failed_ago = self.failed_ago();
@@ -261,25 +355,17 @@ impl Render for PetOverlay {
         }
         let viewport = window.viewport_size();
         let settings = super::settings(cx);
-        let pet = if desktop {
-            viewport
-        } else {
-            pet_size(settings.size.scale(), viewport)
-        };
-        let (right, bottom) = if desktop {
-            (0., 0.)
-        } else {
-            self.drag.as_ref().map_or_else(
-                || {
-                    clamped(
-                        settings.position.unwrap_or((RIGHT.into(), BOTTOM.into())),
-                        pet,
-                        viewport,
-                    )
-                },
-                |drag| drag.offset(pet, viewport),
-            )
-        };
+        let pet = pet_size(settings.size.scale(), viewport);
+        let (right, bottom) = self.drag.as_ref().map_or_else(
+            || {
+                clamped(
+                    settings.position.unwrap_or((RIGHT.into(), BOTTOM.into())),
+                    pet,
+                    viewport,
+                )
+            },
+            |drag| drag.offset(pet, viewport),
+        );
         let bounds = Bounds::new(
             point(
                 viewport.width - pet.width - px(right),
@@ -287,6 +373,44 @@ impl Render for PetOverlay {
             ),
             pet,
         );
+        #[cfg(any(target_os = "macos", windows))]
+        let bounds = self
+            .desktop
+            .as_ref()
+            .map_or(bounds, |sprite| sprite.bounds(viewport));
+
+        let bubble = self
+            .bubbles
+            .visible(self.bubble_ms())
+            .map(voice::text)
+            .map(|text| {
+                let scale = if desktop {
+                    1.
+                } else {
+                    f32::from(window.rem_size()) / 16.
+                };
+                let width = (BUBBLE_WIDTH * scale).min(viewport.width);
+                let height = (BUBBLE_HEIGHT * scale).min(viewport.height);
+                let x = (bounds.center().x - width / 2.).clamp(px(0.), viewport.width - width);
+                let above = bounds.origin.y - height - BUBBLE_GAP;
+                let below = bounds.origin.y + bounds.size.height + BUBBLE_GAP;
+                // Dragging the pet flush to the top can leave no room above it.
+                let y = if above < px(0.) && below + height <= viewport.height {
+                    below
+                } else {
+                    above.max(px(0.))
+                };
+                (Bounds::new(point(x, y), size(width, height)), text)
+            });
+        let bubble_card = bubble.as_ref().map(|(bounds, text)| {
+            voice::card(text.clone())
+                .debug_selector(|| "pet-bubble".into())
+                .absolute()
+                .left(bounds.origin.x)
+                .top(bounds.origin.y)
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+        });
         let reduce_motion = cx.reduce_motion();
         let can_look = state == PetState::Idle
             && drag_state.is_none()
@@ -338,9 +462,14 @@ impl Render for PetOverlay {
             return div().into_any_element();
         };
         #[cfg(any(target_os = "macos", windows))]
-        if desktop {
-            return div()
-                .size_full()
+        if let Some(sprite) = self.desktop.as_mut() {
+            sprite.set_bubble(bubble.map(|(bounds, _)| bounds));
+            let sprite = div()
+                .absolute()
+                .left(bounds.origin.x)
+                .top(bounds.origin.y)
+                .w(bounds.size.width)
+                .h(bounds.size.height)
                 .cursor_grab()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -356,11 +485,15 @@ impl Render for PetOverlay {
                         }
                     }),
                 )
-                .child(img(ImageSource::Render(image)).size_full())
+                .child(img(ImageSource::Render(image)).size_full());
+            return div()
+                .size_full()
+                .child(sprite)
+                .children(bubble_card)
                 .into_any_element();
         }
         let entity = cx.entity();
-        div()
+        let sprite = div()
             .debug_selector(|| "pet-overlay".into())
             .absolute()
             .right(px(right))
@@ -425,7 +558,12 @@ impl Render for PetOverlay {
                     },
                 )
                 .absolute(),
-            )
+            );
+        div()
+            .absolute()
+            .size_full()
+            .child(sprite)
+            .children(bubble_card)
             .into_any_element()
     }
 }

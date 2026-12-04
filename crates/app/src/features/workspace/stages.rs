@@ -1678,7 +1678,7 @@ pub(super) mod tests {
                     tab_search_language: crate::shared::i18n::language(),
                     save_task: Some(Task::ready(())),
                     _title_poll: Task::ready(()),
-                    _lifecycle: Vec::new(),
+                    _lifecycle: vec![cx.observe_window_activation(window, |_, _, cx| cx.notify())],
                     notices: cx.new(|_| Notices::default()),
                     announced_update: None,
                     renaming: None,
@@ -3248,6 +3248,134 @@ pub(super) mod tests {
         test(&workspace, &path, &mut cx);
     }
 
+    fn pet_agent(
+        workspace: &Entity<Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Entity<crate::features::session::SessionView> {
+        workspace.update_in(cx, |ws, window, cx| {
+            let pane = ws.new_agent_pane(ws.space().root.clone(), None, None, false, window, cx);
+            let session = ws.panes[&pane].session.as_ref().unwrap().clone();
+            session.update(cx, |session, _| session.suppress_backend_start());
+            ws.push_pane_tab(pane, window, cx);
+            session
+        })
+    }
+
+    fn pet_event(
+        session: &Entity<crate::features::session::SessionView>,
+        event: serde_json::Value,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        session.update_in(cx, |session, window, cx| {
+            session.receive_for_test(vec![pi_rpc::Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn pets_bubbles_follow_events_and_clear_on_tab_change(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use serde_json::json;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| pets::install_test_pet(path.join("settings.json"), cx));
+            let session = pet_agent(workspace, cx);
+            let set_level = |level: &str, cx: &mut gpui_kit::VisualTestContext| {
+                cx.update(|_, cx| {
+                    let mut json = pets::settings(cx).to_json();
+                    json["messages"] = json!(level);
+                    pets::set(gentle_core::pets::Settings::from_json(&json), cx);
+                });
+                cx.run_until_parked();
+            };
+            let edit = |id| {
+                json!({
+                    "type": "tool_execution_start", "toolCallId": id,
+                    "toolName": "edit", "args": {"path": "src/overlay.rs"}
+                })
+            };
+            let detail = match crate::shared::i18n::language() {
+                gentle_core::i18n::Language::Spanish => "pet-bubble:Editando overlay.rs",
+                gentle_core::i18n::Language::English => "pet-bubble:Editing overlay.rs",
+            };
+            set_level("all", cx);
+            pet_event(&session, json!({"type": "agent_start"}), cx);
+            pet_event(&session, edit("first"), cx);
+            let bubble = cx.debug_bounds(detail).expect("running edit bubble");
+            let pet = cx.debug_bounds("pet-overlay").expect("pet");
+            assert!(bubble.origin.y + bubble.size.height <= pet.origin.y);
+
+            set_level("states", cx);
+            pet_event(&session, edit("states"), cx);
+            assert!(cx.debug_bounds(detail).is_none());
+
+            set_level("none", cx);
+            pet_event(&session, edit("none"), cx);
+            assert!(cx.debug_bounds("pet-bubble").is_none());
+
+            set_level("all", cx);
+            pet_event(&session, edit("again"), cx);
+            assert!(cx.debug_bounds(detail).is_some());
+            pet_agent(workspace, cx);
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("pet-bubble").is_none());
+            pet_event(&session, edit("hidden"), cx);
+            assert!(cx.debug_bounds("pet-bubble").is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn pets_sound_requires_opt_in_and_an_unattended_visible_agent(cx: &mut TestAppContext) {
+        pet_sound_follows_main_window(cx, gentle_core::pets::Place::Window);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[gpui::test]
+    fn pets_desktop_sound_uses_main_window_attention_not_popup_attention(cx: &mut TestAppContext) {
+        pet_sound_follows_main_window(cx, gentle_core::pets::Place::Desktop);
+    }
+
+    fn pet_sound_follows_main_window(cx: &mut TestAppContext, place: gentle_core::pets::Place) {
+        use crate::features::{alerts::TestPetTones, pets};
+        use serde_json::json;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| {
+                #[cfg(any(target_os = "macos", windows))]
+                pets::desktop::init(cx);
+                pets::install_test_pet(path.join("settings.json"), cx);
+                cx.set_global(TestPetTones::default());
+                let mut settings = pets::settings(cx).clone();
+                settings.place = place;
+                pets::set(settings, cx);
+            });
+            let session = pet_agent(workspace, cx);
+            let finish = |cx: &mut gpui_kit::VisualTestContext| {
+                pet_event(&session, json!({"type": "agent_start"}), cx);
+                pet_event(&session, json!({"type": "agent_settled"}), cx);
+            };
+            cx.deactivate_window();
+            cx.run_until_parked();
+            finish(cx);
+            cx.update(|_, cx| {
+                assert!(cx.global::<TestPetTones>().0.is_empty());
+                let mut json = pets::settings(cx).to_json();
+                json["sound"] = json!({"enabled": true});
+                pets::set(gentle_core::pets::Settings::from_json(&json), cx);
+            });
+
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            finish(cx);
+            cx.update(|_, cx| assert!(cx.global::<TestPetTones>().0.is_empty()));
+
+            cx.deactivate_window();
+            cx.run_until_parked();
+            finish(cx);
+            cx.update(|_, cx| assert_eq!(cx.global::<TestPetTones>().0, ["builtin:success"]));
+        });
+    }
+
     #[gpui::test]
     fn pets_studio_is_separate_from_settings_appearance(cx: &mut TestAppContext) {
         use super::super::Overlay;
@@ -3318,6 +3446,11 @@ pub(super) mod tests {
             let real_pet = cx.debug_bounds("pet-overlay").expect("real pet");
             click_pets(cx, "pets-pose-running");
             assert!(cx.debug_bounds("pets-stage-pose-running").is_some());
+            let sample = match crate::shared::i18n::language() {
+                gentle_core::i18n::Language::Spanish => "pet-bubble:Trabajando…",
+                gentle_core::i18n::Language::English => "pet-bubble:Working…",
+            };
+            assert!(cx.debug_bounds(sample).is_some());
             assert_eq!(cx.debug_bounds("pet-overlay"), Some(real_pet));
             workspace.read_with(cx, |ws, cx| {
                 assert_eq!(ws.pet.read(cx).state_for_test(), PetState::Idle);

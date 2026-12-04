@@ -355,7 +355,9 @@ impl Render for Workspace {
         let visible = self.visible_session();
         #[cfg(any(target_os = "macos", windows))]
         crate::features::pets::desktop::follow(visible.as_ref(), window, cx);
-        self.pet.update(cx, |pet, cx| pet.follow(visible, cx));
+        self.pet.update(cx, |pet, cx| {
+            pet.follow(visible, window.is_window_active(), cx)
+        });
         v_flex()
             .size_full()
             .text_color(ui::fg())

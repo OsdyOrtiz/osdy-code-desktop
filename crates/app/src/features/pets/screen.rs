@@ -1,9 +1,9 @@
 //! The workspace's Pets studio: a live stage, library, and companion controls.
 
-use gentle_core::pet_archive;
 #[cfg(any(target_os = "macos", windows))]
 use gentle_core::pets::Place;
 use gentle_core::pets::{PetPackage, PetSize, PetSource, Settings};
+use gentle_core::{pet_archive, pet_voice::MessageLevel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -224,6 +224,13 @@ impl PetsView {
         let settings = super::settings(cx);
         let enabled = settings.enabled;
         let size = settings.size;
+        let levels = [
+            MessageLevel::All,
+            MessageLevel::StatesOnly,
+            MessageLevel::None,
+        ];
+        let messages = settings.messages;
+        let sound = settings.sound.enabled;
         #[cfg(any(target_os = "macos", windows))]
         let on_desktop = settings.place == Place::Desktop;
         let inspector = studio_card()
@@ -262,11 +269,29 @@ impl PetsView {
             .child(note(t(
                 "Desktop placement is available on macOS and Windows.",
             )));
-        inspector.child(note(if cx.reduce_motion() {
-            t("Reduced motion is on: the pet holds its resting pose.")
-        } else {
-            t("Reduced motion follows the app setting.")
-        }))
+        inspector
+            .child(ui::section_label(t("Messages")))
+            .child(segmented(
+                "pets-messages",
+                &[t("All"), t("States only"), t("None")],
+                levels.iter().position(|level| *level == messages),
+                move |i, _, cx| change_settings(cx, |settings| settings.messages = levels[*i]),
+            ))
+            .child(note(t(
+                "Use States only or None to hide details when sharing your screen.",
+            )))
+            .child(ui::section_label(t("Sound")))
+            .child(segmented(
+                "pets-sound",
+                &[t("Off"), t("On")],
+                Some(usize::from(sound)),
+                |i, _, cx| change_settings(cx, |settings| settings.sound.enabled = *i == 1),
+            ))
+            .child(note(if cx.reduce_motion() {
+                t("Reduced motion is on: the pet holds its resting pose.")
+            } else {
+                t("Reduced motion follows the app setting.")
+            }))
     }
 
     fn import_feedback(&self, cx: &Context<Self>) -> Option<Div> {

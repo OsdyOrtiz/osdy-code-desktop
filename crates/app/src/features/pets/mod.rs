@@ -25,6 +25,7 @@ pub mod hatch;
 mod overlay;
 mod screen;
 mod stage;
+mod voice;
 
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use desktop::{close as close_desktop, is_window as is_desktop_window, window_closed};
@@ -178,14 +179,7 @@ pub(crate) fn add_test_package(path: &Path, cx: &mut App) {
 }
 
 /// Pets are off when the app's setup didn't run (views built in tests).
-static OFF: Settings = Settings {
-    enabled: false,
-    pet: None,
-    size: pets::PetSize::Medium,
-    position: None,
-    place: pets::Place::Window,
-    desktop_position: None,
-};
+static OFF: std::sync::LazyLock<Settings> = std::sync::LazyLock::new(Settings::default);
 
 pub fn settings(cx: &App) -> &Settings {
     cx.try_global::<Pets>().map_or(&OFF, |p| &p.settings)

@@ -11,6 +11,7 @@ use crate::{
 };
 
 const MAX_DETAIL_CHARS: usize = 60;
+const MAX_DETAIL_INPUT: usize = 2_048;
 const MIN_BUBBLE_MS: u64 = 1_200;
 const HOLD_BUBBLE_MS: u64 = 3_500;
 const SOUND_INTERVAL_MS: u64 = 4_000;
@@ -128,7 +129,7 @@ impl MessageLevel {
                     .iter()
                     .rev()
                     .find_map(|block| match block {
-                        Block::Thinking(text) if !text.trim().is_empty() => Some(text),
+                        Block::Thinking(text) if !text.is_empty() => Some(text),
                         _ => None,
                     })
                     .and_then(|text| excerpt(text, true))
@@ -142,7 +143,12 @@ impl MessageLevel {
 fn tool_bubble(name: &str, args: &Value) -> Bubble {
     use ToolKind::*;
 
-    let arg = |key: &str| args[key].as_str().unwrap_or_default();
+    let arg = |key: &str| {
+        args[key]
+            .as_str()
+            .filter(|s| s.len() <= MAX_DETAIL_INPUT)
+            .unwrap_or_default()
+    };
     let file = || {
         let path = arg("path");
         if private_detail(path) {
@@ -218,18 +224,25 @@ fn private_detail(text: &str) -> bool {
 }
 
 fn excerpt(text: &str, thinking: bool) -> Option<String> {
+    let text = if text.len() <= MAX_DETAIL_INPUT {
+        text
+    } else if thinking {
+        // On a long stream process only the tail, starting after a sentence
+        // boundary so a partial word (possibly a credential) cannot leak.
+        let start = text.ceil_char_boundary(text.len() - MAX_DETAIL_INPUT);
+        let tail = &text[start..];
+        let boundary = sentence_ends(tail).next()?;
+        &tail[boundary..]
+    } else {
+        // Keep privacy checks on the whole field rather than a truncated prefix.
+        return None;
+    };
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() || private_detail(&normalized) {
         return None;
     }
     let (text, tail) = if thinking {
-        let mut ends = normalized.char_indices().rev().filter_map(|(at, ch)| {
-            let end = at + ch.len_utf8();
-            (matches!(ch, '。' | '！' | '？')
-                || (matches!(ch, '.' | '!' | '?' | '…')
-                    && matches!(normalized.as_bytes().get(end), None | Some(b' '))))
-            .then_some(end)
-        });
+        let mut ends = sentence_ends(&normalized).rev();
         match ends.next() {
             Some(end) => (normalized[ends.next().unwrap_or(0)..end].trim(), false),
             None => (normalized.as_str(), true),
@@ -252,6 +265,16 @@ fn excerpt(text: &str, thinking: bool) -> Option<String> {
             ),
             None => text.to_owned(),
         }
+    })
+}
+
+fn sentence_ends(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    text.char_indices().filter_map(|(at, ch)| {
+        let end = at + ch.len_utf8();
+        (matches!(ch, '。' | '！' | '？')
+            || (matches!(ch, '.' | '!' | '?' | '…')
+                && text[end..].chars().next().is_none_or(char::is_whitespace)))
+        .then_some(end)
     })
 }
 
@@ -281,6 +304,13 @@ impl BubblePacer {
     pub fn visible(&self, now_ms: u64) -> Option<&Bubble> {
         let (bubble, since) = self.current.as_ref()?;
         (now_ms.saturating_sub(*since) < HOLD_BUBBLE_MS).then_some(bubble)
+    }
+
+    /// Delay until the visible bubble expires, even when animation is disabled.
+    pub fn remaining_ms(&self, now_ms: u64) -> Option<u64> {
+        let (_, since) = self.current.as_ref()?;
+        let remaining = HOLD_BUBBLE_MS.saturating_sub(now_ms.saturating_sub(*since));
+        (remaining > 0).then_some(remaining)
     }
 
     /// Discard the current bubble when switching tabs or changing privacy level.

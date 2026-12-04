@@ -634,9 +634,114 @@ impl SessionView {
             running,
             awaiting_user: self.needs_you() || self.desktop.sections().question_pending(),
             // Review tools only run during a turn; skip the scan otherwise.
-            reviewing: running && gentle_core::pets::reviewing(items),
+            reviewing: running
+                && self.transcript.running_tools() > 0
+                && gentle_core::pets::reviewing(items),
             failed: !running && gentle_core::pets::last_turn_failed(items),
         }
+    }
+
+    /// A speech candidate derived only from data the session already has.
+    pub(in crate::features) fn pet_bubble(
+        &self,
+        level: gentle_core::pet_voice::MessageLevel,
+        state: gentle_core::pets::PetState,
+    ) -> Option<gentle_core::pet_voice::Bubble> {
+        use gentle_core::{
+            pet_voice::{Bubble, BubbleEvent, MessageLevel},
+            pets::PetState,
+            transcript::{Item, ToolStatus},
+        };
+
+        if level == MessageLevel::None {
+            return None;
+        }
+        let sections = self.desktop.sections();
+        if state == PetState::Waiting {
+            use pi_rpc::UiMethod;
+
+            let title = self
+                .extension
+                .dialogs
+                .front()
+                .and_then(|dialog| match &dialog.method {
+                    UiMethod::Select { title, .. }
+                    | UiMethod::Confirm { title, .. }
+                    | UiMethod::Input { title, .. }
+                    | UiMethod::Editor { title, .. } => Some(title.as_str()),
+                    _ => None,
+                });
+            return title
+                .or_else(|| {
+                    sections
+                        .pending_question(std::time::Instant::now())
+                        .map(|question| question.question.as_str())
+                })
+                .and_then(|title| level.select(BubbleEvent::Question(title)));
+        }
+
+        // Never walk the conversation on each streamed delta. Borrow the tail;
+        // the selector bounds and filters the text before allocating details.
+        let tail = || {
+            self.transcript
+                .items
+                .iter()
+                .rev()
+                .take(24)
+                .take_while(|item| !matches!(item, Item::User { .. }))
+        };
+        let assistant = tail().find(|item| matches!(item, Item::Assistant { .. }));
+        if state == PetState::Failed {
+            return assistant
+                .and_then(|item| level.select(BubbleEvent::Transcript(item)))
+                .or(Some(Bubble::Failed(None)));
+        }
+        if let Some(
+            item @ Item::Tool {
+                status: ToolStatus::Failed,
+                ..
+            },
+        ) = tail().find(|item| matches!(item, Item::Tool { .. } | Item::Assistant { .. }))
+        {
+            return level.select(BubbleEvent::Transcript(item));
+        }
+        if !matches!(state, PetState::Running | PetState::Review) {
+            return None;
+        }
+        let phase = || {
+            sections
+                .phase_label()
+                .and_then(|phase| level.select(BubbleEvent::Phase(phase)))
+        };
+        if level == MessageLevel::StatesOnly {
+            return phase().or(Some(Bubble::Phase(None)));
+        }
+        if let Some(item) = tail().find(|item| {
+            matches!(
+                item,
+                Item::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                }
+            )
+        }) {
+            return level.select(BubbleEvent::Transcript(item));
+        }
+        assistant
+            .and_then(|item| match item {
+                Item::Assistant {
+                    streaming: true, ..
+                } => level.select(BubbleEvent::Transcript(item)),
+                _ => None,
+            })
+            .or_else(|| {
+                self.todo
+                    .tasks
+                    .iter()
+                    .find(|task| task.status == "in_progress")
+                    .and_then(|task| level.select(BubbleEvent::Task(&task.title)))
+            })
+            .or_else(phase)
     }
 
     /// Whether this conversation is on screen with nothing over the window;

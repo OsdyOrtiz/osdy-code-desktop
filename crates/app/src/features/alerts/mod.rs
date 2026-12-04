@@ -44,6 +44,26 @@ pub fn preview_sound(value: &str) {
     sound::play(value.to_owned());
 }
 
+/// Pet tones share the alert player, but not notification policy or attention.
+pub(in crate::features) fn play_pet_tone(value: &str, cx: &mut gpui_kit::App) {
+    #[cfg(test)]
+    if cx.try_global::<TestPetTones>().is_some() {
+        cx.global_mut::<TestPetTones>().0.push(value.to_owned());
+    }
+    #[cfg(not(test))]
+    {
+        let _ = cx;
+        sound::play(value.to_owned());
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::features) struct TestPetTones(pub Vec<String>);
+
+#[cfg(test)]
+impl gpui_kit::Global for TestPetTones {}
+
 /// Play/attend per the user's Gentle Shell notifications.json policy.
 /// `window_active` = the app window is frontmost and focused.
 pub fn fire(alert: Alert, window_active: bool, cx: &mut gpui_kit::App) {
