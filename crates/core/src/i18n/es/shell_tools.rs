@@ -264,6 +264,27 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "No memories match." => "No hay recuerdos que coincidan.",
         "Load older memories" => "Cargar recuerdos anteriores",
+        "Sync" => "Sincronizar",
+        "Run engram sync here: export this project's new memories to .engram/" => {
+            "Ejecutar engram sync aquí: exporta los recuerdos nuevos de este proyecto a .engram/"
+        }
+        "Engram sync finished." => "Engram sync terminó.",
+        "Engram is not installed." => "Engram no está instalado.",
+        "engram sync failed ({status})" => "engram sync falló ({status})",
+        "git ignores .engram/ ({rule}), so this sync won't be shared through the repository." => {
+            "git ignora .engram/ ({rule}), así que este sync no se compartirá por el repositorio."
+        }
+        "Stop ignoring" => "Dejar de ignorar",
+        "Append !.engram/ to the repository's .gitignore" => {
+            "Agregar !.engram/ al .gitignore del repositorio"
+        }
+        "This folder is not in a git repository." => "Esta carpeta no está en un repositorio git.",
+        "Added !.engram/ to .gitignore: commit .engram/ to share these memories." => {
+            "Se agregó !.engram/ al .gitignore: haz commit de .engram/ para compartir estos recuerdos."
+        }
+        "Added !.engram/ to .gitignore, but {rule} still ignores it: change that rule by hand." => {
+            "Se agregó !.engram/ al .gitignore, pero {rule} todavía lo ignora: cambia esa regla a mano."
+        }
         "{count} revision" => "{count} revisión",
         "{count} revisions" => "{count} revisiones",
         "What" => "Qué",

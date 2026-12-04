@@ -89,7 +89,7 @@ impl From<String> for Text {
 
 /// A row dragged out of the file tree, the payload the agent tab takes
 /// (S12): dropped on one it attaches like a path dropped from Finder, so a
-/// folder is refused there the same way. The tree keeps its own gestures (a
+/// folder writes its path into the prompt the same way. The tree keeps its own gestures (a
 /// click opens or toggles, the context menu renames).
 #[derive(Clone)]
 pub struct FileDrag {

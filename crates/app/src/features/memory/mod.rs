@@ -1,12 +1,16 @@
 //! Memory: browse and search Engram, Gentle Shell's persistent memory, over
-//! its local HTTP API (`gentle-engram` talks to the same server). Read-only:
-//! the agent owns writes through `mem_save` / `mem_update`.
+//! its local HTTP API (`gentle-engram` talks to the same server). Browsing is
+//! read-only: the agent owns writes through `mem_save` / `mem_update`. The
+//! header's sync button runs `engram sync` in the workspace folder, exporting
+//! the project's new memories to its `.engram/` (as from a terminal there),
+//! and offers to stop git ignoring that folder when it does (`sync`).
 //!
 //! `client` talks HTTP to Engram, `view` renders; the protocol model and
 //! decoding live in `gentle_core::engram`. The title-bar button can open
 //! directly to the active session's Engram project and memory ([`MemoryTarget`]).
 
 mod client;
+mod sync;
 mod view;
 
 use std::path::PathBuf;
@@ -42,6 +46,13 @@ pub struct MemoryView {
     error: Option<crate::shared::i18n::Message>,
     loading: bool,
     _load: Task<()>,
+    /// `engram sync` is running, and what the last run reported.
+    syncing: bool,
+    sync_result: Option<Result<sync::SyncReport, crate::shared::i18n::Message>>,
+    /// **Stop ignoring** is running, and what it reported.
+    unignoring: bool,
+    unignore_result: Option<Result<String, crate::shared::i18n::Message>>,
+    _sync: Task<()>,
     _subscription: Subscription,
 }
 
@@ -87,6 +98,11 @@ impl MemoryView {
             error: None,
             loading: false,
             _load: Task::ready(()),
+            syncing: false,
+            sync_result: None,
+            unignoring: false,
+            unignore_result: None,
+            _sync: Task::ready(()),
             _subscription: subscription,
         };
         #[cfg(test)]
@@ -107,6 +123,64 @@ impl MemoryView {
         self.listed = self.query.read(cx).value().to_string();
         self.shown = RECENT_PAGE;
         self.load(None, cx);
+    }
+
+    /// Runs `engram sync` in the workspace folder, in the background.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        if self.syncing {
+            return;
+        }
+        let cwd = self.cwd.clone();
+        self.syncing = true;
+        self.sync_result = None;
+        self.unignore_result = None;
+        self._sync = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { sync::sync(&cwd) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.syncing = false;
+                this.sync_result = Some(result);
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    /// Appends `!.engram/` to the repo's `.gitignore`, in the background.
+    fn unignore(&mut self, cx: &mut Context<Self>) {
+        if self.unignoring || self.syncing {
+            return;
+        }
+        let cwd = self.cwd.clone();
+        self.unignoring = true;
+        self._sync = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { sync::unignore(&cwd) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.unignoring = false;
+                this.unignore_result = Some(result.map(|still| match still {
+                    None => {
+                        if let Some(Ok(report)) = this.sync_result.as_mut() {
+                            report.ignored = None;
+                        }
+                        crate::shared::i18n::t(
+                            "Added !.engram/ to .gitignore: commit .engram/ to share these memories.",
+                        )
+                        .to_string()
+                    }
+                    Some(rule) => crate::shared::i18n::t(
+                        "Added !.engram/ to .gitignore, but {rule} still ignores it: change that rule by hand.",
+                    )
+                    .replace("{rule}", &rule.describe()),
+                }));
+                cx.notify();
+            });
+        });
+        cx.notify();
     }
 
     /// The next page of older observations for the same listing.

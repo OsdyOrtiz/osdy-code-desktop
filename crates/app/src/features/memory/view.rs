@@ -38,6 +38,30 @@ fn section_color(kind: SectionKind) -> Hsla {
     }
 }
 
+/// One line of the sync strip: a check or alert icon and the text.
+fn sync_line(ok: bool, text: String) -> Div {
+    h_flex()
+        .gap_2()
+        .child(
+            Icon::new(if ok {
+                IconName::CircleCheck
+            } else {
+                IconName::CircleAlert
+            })
+            .small()
+            .text_color(if ok { ui::success() } else { ui::danger() }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(ui::fg())
+                .child(text),
+        )
+}
+
 impl Render for MemoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_placeholder(
@@ -334,6 +358,18 @@ impl Render for MemoryView {
                             d.child(Spinner::new().small().color(ui::accent()))
                         })
                         .child(
+                            Button::new("memory-sync")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .label(t("Sync"))
+                                .loading(self.syncing)
+                                .tooltip(t(
+                                    "Run engram sync here: export this project's new memories to .engram/",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
+                        )
+                        .child(
                             Button::new("memory-close")
                                 .ghost()
                                 .xsmall()
@@ -376,6 +412,70 @@ impl Render for MemoryView {
                                 .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                         ),
                 )
+                .when_some(self.sync_result.clone(), |d, result| {
+                    let (ok, text, ignored) = match result {
+                        Ok(report) => (true, report.summary, report.ignored),
+                        Err(error) => (false, error.render().to_string(), None),
+                    };
+                    let unignored = self.unignore_result.clone().map(|r| match r {
+                        Ok(text) => (true, text),
+                        Err(error) => (false, error.render().to_string()),
+                    });
+                    d.child(
+                        v_flex()
+                            .px_4()
+                            .py_2()
+                            .gap_1p5()
+                            .bg(if ok { ui::success() } else { ui::danger() }.opacity(0.08))
+                            .child(
+                                sync_line(ok, text).child(
+                                    Button::new("memory-sync-dismiss")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::X))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sync_result = None;
+                                            this.unignore_result = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                            .when_some(ignored, |d, rule| {
+                                d.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::TriangleAlert)
+                                                .small()
+                                                .text_color(ui::warning()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(ui::fg())
+                                                .child(
+                                                    t("git ignores .engram/ ({rule}), so this sync won't be shared through the repository.")
+                                                        .replace("{rule}", &rule.describe()),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("memory-unignore")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(t("Stop ignoring"))
+                                                .tooltip(t("Append !.engram/ to the repository's .gitignore"))
+                                                .loading(self.unignoring)
+                                                .on_click(
+                                                    cx.listener(|this, _, _, cx| this.unignore(cx)),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when_some(unignored, |d, (ok, text)| d.child(sync_line(ok, text))),
+                    )
+                })
                 .child(div().flex_1().min_h_0().child(body)),
         ))
     }
