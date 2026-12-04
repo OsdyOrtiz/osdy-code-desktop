@@ -3511,21 +3511,26 @@ pub(super) mod tests {
             });
             assert_eq!(std::fs::read(&settings).ok(), before);
             assert!(cx.debug_bounds("pet-overlay").is_none());
+            let mut previous_bottom = None;
+            for (row, selected) in [
+                ("pets-library-osdy-bit", "pets-library-selected-osdy-bit"),
+                ("pets-library-pi", "pets-library-selected-pi"),
+                ("pets-library-duodong", "pets-library-selected-duodong"),
+            ] {
+                let bounds = cx.debug_bounds(row).expect(row);
+                if let Some(bottom) = previous_bottom {
+                    assert!(bottom <= bounds.top(), "{row} is out of order");
+                }
+                previous_bottom = Some(bounds.bottom());
+                assert!(cx.debug_bounds(selected).is_none(), "{selected}");
+            }
             assert_eq!(
                 packages
                     .iter()
                     .map(|pet| (pet.manifest.id.as_str(), pet.manifest.display_name.as_str()))
                     .collect::<Vec<_>>(),
-                [("duodong", "Lilo"), ("osdy-bit", "Osdy Bit"), ("pi", "Pi")]
+                [("osdy-bit", "Osdy Bit"), ("pi", "Pi"), ("duodong", "Lilo")]
             );
-            for (row, selected) in [
-                ("pets-library-duodong", "pets-library-selected-duodong"),
-                ("pets-library-osdy-bit", "pets-library-selected-osdy-bit"),
-                ("pets-library-pi", "pets-library-selected-pi"),
-            ] {
-                assert!(cx.debug_bounds(row).is_some());
-                assert!(cx.debug_bounds(selected).is_none(), "{selected}");
-            }
             assert!(cx.debug_bounds("pets-hide-included").is_none());
             click_pets(cx, "pets-export");
             assert!(!cx.did_prompt_for_new_path());
@@ -3560,12 +3565,8 @@ pub(super) mod tests {
                 let reimport =
                     pet_archive::import_archive(&archive, &archive_dir.join("round-trip")).unwrap();
                 assert_eq!(reimport.manifest, pet.manifest);
-                let expected = if matches!(id.as_str(), "duodong" | "osdy-bit") {
-                    SpriteVersion::V2
-                } else {
-                    SpriteVersion::V1
-                };
-                assert_eq!(pet.manifest.version, expected);
+                let expected = SpriteVersion::V2;
+                assert_eq!(pet.manifest.version, expected, "included companion {id}");
                 let sheet = reimport.spritesheet().unwrap();
                 assert_eq!(
                     std::fs::read(reimport.dir().unwrap().join("pet.json")).unwrap(),

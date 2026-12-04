@@ -2,5 +2,6 @@
   "id": "pi",
   "displayName": "Pi",
   "description": "A friendly programmer companion.",
-  "spritesheetPath": "spritesheet.webp"
+  "spritesheetPath": "spritesheet.webp",
+  "spriteVersionNumber": 2
 }

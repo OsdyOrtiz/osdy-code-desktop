@@ -22,7 +22,7 @@ macro_rules! embedded {
 }
 
 const FILES: [(&str, &EmbeddedPet); 3] =
-    [embedded!("duodong"), embedded!("osdy-bit"), embedded!("pi")];
+    [embedded!("osdy-bit"), embedded!("pi"), embedded!("duodong")];
 
 static PACKAGES: LazyLock<Vec<PetPackage>> = LazyLock::new(|| {
     FILES
