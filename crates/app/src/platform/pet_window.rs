@@ -287,7 +287,8 @@ mod native {
                 return LRESULT(HTTRANSPARENT as isize);
             }
             WM_NCDESTROY => {
-                unsafe { RemoveWindowSubclass(hwnd, Some(pet_messages), id) };
+                // The window is going away; a failed removal leaves nothing to undo.
+                let _ = unsafe { RemoveWindowSubclass(hwnd, Some(pet_messages), id) };
             }
             _ => {}
         }
