@@ -307,7 +307,7 @@ fn engram_bin() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn engram() -> Option<PathBuf> {
+pub(crate) fn engram() -> Option<PathBuf> {
     engram_bin().or_else(|| pi_rpc::find_program("engram"))
 }
 

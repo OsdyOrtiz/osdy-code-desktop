@@ -25,6 +25,7 @@ use serde_json::json;
 
 use crate::shared::i18n::{language, t};
 
+pub(crate) use extras::engram as engram_program;
 pub use probe::platform_label;
 use probe::{DEADLINE, Version, capture, parse_version};
 

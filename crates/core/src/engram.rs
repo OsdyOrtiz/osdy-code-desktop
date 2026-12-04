@@ -178,11 +178,87 @@ pub fn status_target(status: &str) -> Option<MemoryTarget> {
     })
 }
 
+/// The `.gitignore` line that stops ignoring Engram's sync folder.
+pub const ENGRAM_UNIGNORE: &str = "!.engram/";
+
+/// The rule that makes git ignore a path, from `git check-ignore -v`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoreRule {
+    /// The file holding the rule, as git names it.
+    pub source: String,
+    pub line: u32,
+    pub pattern: String,
+}
+
+impl IgnoreRule {
+    /// `source:line (pattern)`, for messages.
+    pub fn describe(&self) -> String {
+        format!("{}:{} ({})", self.source, self.line, self.pattern)
+    }
+}
+
+/// Parses `git check-ignore -v`'s `<source>:<line>:<pattern>\t<path>`. A
+/// negated pattern (`!…`) means the path is not ignored: `None`.
+pub fn parse_check_ignore(stdout: &str) -> Option<IgnoreRule> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let (rule, _path) = line.split_once('\t')?;
+    // The source may hold colons (`C:\…`); the first `:<digits>:` ends it.
+    let bytes = rule.as_bytes();
+    let (source_end, number_end) = (0..bytes.len()).find_map(|i| {
+        if bytes[i] != b':' {
+            return None;
+        }
+        let digits = bytes[i + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let end = i + 1 + digits;
+        (digits > 0 && bytes.get(end) == Some(&b':')).then_some((i, end))
+    })?;
+    let pattern = &rule[number_end + 1..];
+    if pattern.starts_with('!') {
+        return None;
+    }
+    Some(IgnoreRule {
+        source: rule[..source_end].to_string(),
+        line: rule[source_end + 1..number_end].parse().ok()?,
+        pattern: pattern.to_string(),
+    })
+}
+
+/// `existing` `.gitignore` text with [`ENGRAM_UNIGNORE`] appended on its own
+/// line, unchanged when it already holds it. Nothing else is touched.
+pub fn with_unignore(existing: &str) -> String {
+    if existing.lines().any(|l| l.trim() == ENGRAM_UNIGNORE) {
+        return existing.to_string();
+    }
+    let mut text = existing.to_string();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(ENGRAM_UNIGNORE);
+    text.push('\n');
+    text
+}
+
+/// The line to show after `engram sync`: its last non-empty output line
+/// (stdout, else stderr), so the screen echoes what the CLI reported.
+pub fn sync_summary(stdout: &str, stderr: &str) -> Option<String> {
+    let last = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(str::to_string)
+    };
+    last(stdout).or_else(|| last(stderr))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ContentSection, MemoryTarget, SectionKind, encode, parse_observations, parse_sections,
-        recent_page, status_target,
+        ContentSection, IgnoreRule, MemoryTarget, SectionKind, encode, parse_check_ignore,
+        parse_observations, parse_sections, recent_page, status_target, sync_summary,
+        with_unignore,
     };
 
     #[test]
@@ -314,5 +390,52 @@ Learned: preload() avoids the N+1.";
         );
         assert_eq!(parse_sections("Intro line\n**What**: something"), None);
         assert_eq!(parse_sections("   \n  "), None);
+    }
+
+    #[test]
+    fn sync_summary_is_the_last_line_reported() {
+        assert_eq!(
+            sync_summary("Exporting...\nExported 3 memories to .engram/\n\n", "warn"),
+            Some("Exported 3 memories to .engram/".into())
+        );
+        assert_eq!(
+            sync_summary("  \n", "error: not a project\n"),
+            Some("error: not a project".into())
+        );
+        assert_eq!(sync_summary("", " \n"), None);
+    }
+
+    #[test]
+    fn check_ignore_names_the_rule_or_nothing() {
+        assert_eq!(
+            parse_check_ignore(".gitignore:1:.*\t.engram/\n"),
+            Some(IgnoreRule {
+                source: ".gitignore".into(),
+                line: 1,
+                pattern: ".*".into(),
+            })
+        );
+        assert_eq!(
+            parse_check_ignore("C:\\Users\\me\\.gitignore_global:12:.engram:x\t.engram/"),
+            Some(IgnoreRule {
+                source: "C:\\Users\\me\\.gitignore_global".into(),
+                line: 12,
+                pattern: ".engram:x".into(),
+            })
+        );
+        assert_eq!(parse_check_ignore(".gitignore:2:!.engram/\t.engram/"), None);
+        assert_eq!(parse_check_ignore(""), None);
+        assert_eq!(
+            parse_check_ignore("sub/.gitignore:3:.engram\t.engram/").map(|r| r.describe()),
+            Some("sub/.gitignore:3 (.engram)".into())
+        );
+    }
+
+    #[test]
+    fn unignore_appends_once_on_its_own_line() {
+        assert_eq!(with_unignore(""), "!.engram/\n");
+        assert_eq!(with_unignore("target\n.*"), "target\n.*\n!.engram/\n");
+        assert_eq!(with_unignore(".*\n"), ".*\n!.engram/\n");
+        assert_eq!(with_unignore(".*\n!.engram/\n"), ".*\n!.engram/\n");
     }
 }
