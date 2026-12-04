@@ -63,9 +63,11 @@ impl Studio {
 
     fn preview(&self, picked: Option<&PetPackage>, cx: &Context<Self>) -> Div {
         let export = picked.cloned();
+        let builtin = picked.filter(|pet| pet.source() == PetSource::Builtin);
         let codex = picked
-            .filter(|pet| pet.source == PetSource::Codex)
-            .and_then(|pet| pet.dir.parent());
+            .filter(|pet| pet.source() == PetSource::Codex)
+            .and_then(PetPackage::dir)
+            .and_then(std::path::Path::parent);
         v_flex()
             .gap_2()
             .min_w_0()
@@ -106,7 +108,25 @@ impl Studio {
                                 }
                             })),
                     )
-                    .child(self.delete_button(picked, cx)),
+                    .map(|actions| {
+                        if let Some(pet) = builtin {
+                            let id = pet.manifest.id.clone();
+                            actions.child(
+                                Button::new("pets-hide-included")
+                                    .debug_selector(|| "pets-hide-included".into())
+                                    .secondary()
+                                    .small()
+                                    .label(t("Hide included companion"))
+                                    .on_click(move |_, _, cx| {
+                                        change_settings(cx, |settings| {
+                                            settings.hidden_builtins.insert(id.clone());
+                                        });
+                                    }),
+                            )
+                        } else {
+                            actions.child(self.delete_button(picked, cx))
+                        }
+                    }),
             )
             .when_some(codex, |preview, root| {
                 preview.child(
@@ -117,7 +137,7 @@ impl Studio {
     }
 
     fn delete_button(&self, picked: Option<&PetPackage>, cx: &App) -> Button {
-        let enabled = picked.is_some_and(|pet| pet.source == PetSource::Imported)
+        let enabled = picked.is_some_and(|pet| pet.source() == PetSource::Imported)
             && !cx.global::<Pets>().deleting();
         let package = picked.cloned();
         ui::click_through(
@@ -157,77 +177,73 @@ impl Studio {
                             .on_click(|_, _, cx| super::rescan(cx)),
                     ),
             )
+            .children(hidden_builtins(cx))
             .when(!packages.is_empty(), |library| {
-                library
-                    .child(note(t("Imported into Osdy Code and found in Codex.")))
-                    .child(
-                        v_flex()
-                            .id("pets-library-rows")
-                            .max_h(rems(15.))
-                            .overflow_y_scroll()
-                            .gap_1()
-                            .children(packages.iter().map(|package| {
-                                let selected = picked == Some(package);
-                                let id = package.manifest.id.clone();
-                                let row_id = SharedString::from(format!("pets-library-{id}"));
-                                let selector = row_id.clone();
-                                let name = package.manifest.display_name.clone();
-                                let source = match package.source {
-                                    PetSource::Imported => ui::chip(t("Imported"), ui::muted()),
-                                    PetSource::Codex => ui::chip("Codex", ui::champagne()),
-                                }
-                                .border_0()
-                                .flex_shrink_0();
-                                let check = format!("pets-library-selected-{id}");
-                                Button::new(row_id)
-                                    .debug_selector(move || selector.to_string())
-                                    .ghost()
-                                    .small()
-                                    .w_full()
-                                    .bg(if selected {
-                                        ui::raised()
-                                    } else {
-                                        ui::surface()
-                                    })
-                                    .tooltip(package.manifest.description.clone())
-                                    .accessibility_label(name.clone())
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .w_full()
-                                            .child(
-                                                Icon::new(IconName::PawPrint)
-                                                    .xsmall()
-                                                    .text_color(ui::muted()),
+                library.child(
+                    v_flex()
+                        .id("pets-library-rows")
+                        .max_h(rems(15.))
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .children(packages.iter().map(|package| {
+                            let selected = picked == Some(package);
+                            let id = package.manifest.id.clone();
+                            let row_id = SharedString::from(format!("pets-library-{id}"));
+                            let selector = row_id.clone();
+                            let name = package.manifest.display_name.clone();
+                            let source = match package.source() {
+                                PetSource::Imported => ui::chip(t("Imported"), ui::muted()),
+                                PetSource::Builtin => ui::chip(t("Included"), ui::champagne()),
+                                PetSource::Codex => ui::chip("Codex", ui::champagne()),
+                            }
+                            .border_0()
+                            .flex_shrink_0();
+                            let check = format!("pets-library-selected-{id}");
+                            Button::new(row_id)
+                                .debug_selector(move || selector.to_string())
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .bg(if selected {
+                                    ui::raised()
+                                } else {
+                                    ui::surface()
+                                })
+                                .tooltip(package.manifest.description.clone())
+                                .accessibility_label(name.clone())
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .w_full()
+                                        .child(
+                                            Icon::new(IconName::PawPrint)
+                                                .xsmall()
+                                                .text_color(ui::muted()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_left()
+                                                .child(name),
+                                        )
+                                        .child(source)
+                                        .when(selected, |row| {
+                                            row.child(
+                                                div().debug_selector(move || check.clone()).child(
+                                                    Icon::new(IconName::Check)
+                                                        .xsmall()
+                                                        .text_color(ui::champagne()),
+                                                ),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_left()
-                                                    .child(name),
-                                            )
-                                            .child(source)
-                                            .when(selected, |row| {
-                                                row.child(
-                                                    div()
-                                                        .debug_selector(move || check.clone())
-                                                        .child(
-                                                            Icon::new(IconName::Check)
-                                                                .xsmall()
-                                                                .text_color(ui::champagne()),
-                                                        ),
-                                                )
-                                            }),
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        change_settings(cx, |settings| {
-                                            settings.pet = Some(id.clone())
-                                        })
-                                    })
-                            })),
-                    )
+                                        }),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    change_settings(cx, |settings| settings.pet = Some(id.clone()))
+                                })
+                        })),
+                )
             })
             .when(packages.is_empty(), |library| {
                 library.child(
@@ -479,7 +495,7 @@ impl Render for Studio {
                 h_flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(note(t("Sources: Osdy Code and Codex")).flex_1())
+                    .child(note(t("Sources: Imported, Included, and Codex")).flex_1())
                     .when_some(self.export_notice.as_ref(), |footer, notice| {
                         footer.child(match notice {
                             Ok(message) => note(message.clone()).text_color(ui::champagne()),
@@ -491,6 +507,48 @@ impl Render for Studio {
                     }),
             )
     }
+}
+
+fn hidden_builtins(cx: &App) -> Option<Div> {
+    let hidden = &super::settings(cx).hidden_builtins;
+    if hidden.is_empty() {
+        return None;
+    }
+    let mut packages = super::builtin::packages()
+        .iter()
+        .filter(|pet| hidden.contains(&pet.manifest.id))
+        .peekable();
+    packages.peek()?;
+    Some(
+        v_flex()
+            .gap_1()
+            .child(note(t("Hidden included companions")))
+            .children(packages.map(|pet| {
+                let id = pet.manifest.id.clone();
+                let control = format!("pets-show-{id}");
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(pet.manifest.display_name.clone()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(control.clone()))
+                            .debug_selector(move || control.clone())
+                            .secondary()
+                            .small()
+                            .label(t("Show again"))
+                            .on_click(move |_, _, cx| {
+                                change_settings(cx, |settings| {
+                                    settings.hidden_builtins.remove(&id);
+                                });
+                            }),
+                    )
+            })),
+    )
 }
 
 fn codex_hint(root: &std::path::Path) -> String {

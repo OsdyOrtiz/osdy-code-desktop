@@ -6,9 +6,10 @@
 //! sheets have the first 9 rows only (1536x1872). Rows 0-8 are animation
 //! states; rows 9-10 hold 16 look directions.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -199,28 +200,124 @@ pub fn check_dimensions(version: SpriteVersion, width: u32, height: u32) -> Resu
 pub enum PetSource {
     /// Copied into the app's own data folder.
     Imported,
+    /// Included in the binary; never extracted to a store.
+    Builtin,
     /// Installed for Codex; read, never written.
     Codex,
 }
 
-/// A pet folder whose manifest and spritesheet passed validation.
+/// The original files of an included companion.
+pub struct EmbeddedPet {
+    pub manifest: &'static str,
+    pub sprite_path: &'static str,
+    pub spritesheet: &'static [u8],
+}
+
+impl std::fmt::Debug for EmbeddedPet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedPet")
+            .field("sprite_path", &self.sprite_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for EmbeddedPet {
+    fn eq(&self, other: &Self) -> bool {
+        // Each compiled-in pair has one static identity. Comparing artwork
+        // byte by byte would be unnecessary on every render.
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for EmbeddedPet {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PetLocation {
+    Imported(PathBuf),
+    Builtin(&'static EmbeddedPet),
+    Codex(PathBuf),
+}
+
+/// A pet whose manifest and spritesheet passed validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PetPackage {
     pub manifest: PetManifest,
-    pub dir: PathBuf,
-    pub source: PetSource,
+    pub location: PetLocation,
 }
 
 impl PetPackage {
-    /// The spritesheet file.
-    pub fn spritesheet(&self) -> PathBuf {
-        self.dir.join(&self.manifest.spritesheet_path)
+    pub fn source(&self) -> PetSource {
+        match self.location {
+            PetLocation::Imported(_) => PetSource::Imported,
+            PetLocation::Builtin(_) => PetSource::Builtin,
+            PetLocation::Codex(_) => PetSource::Codex,
+        }
     }
+
+    pub fn dir(&self) -> Option<&Path> {
+        match &self.location {
+            PetLocation::Imported(dir) | PetLocation::Codex(dir) => Some(dir),
+            PetLocation::Builtin(_) => None,
+        }
+    }
+
+    /// The spritesheet path, for filesystem packages only.
+    pub fn spritesheet(&self) -> Option<PathBuf> {
+        self.dir()
+            .map(|dir| dir.join(&self.manifest.spritesheet_path))
+    }
+}
+
+/// Validate the manifest and dimensions directly from the compiled-in pair.
+pub fn load_builtin(id: &str, files: &'static EmbeddedPet) -> Result<PetPackage, PetError> {
+    if files.manifest.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(PetError::Manifest("included manifest is too large".into()));
+    }
+    let manifest = parse_manifest(files.manifest)?;
+    if manifest.id != id {
+        return Err(PetError::Manifest(format!(
+            "expected included companion {id}"
+        )));
+    }
+    if manifest.spritesheet_path != Path::new(files.sprite_path) {
+        return Err(PetError::UnsafePath(
+            manifest.spritesheet_path.display().to_string(),
+        ));
+    }
+    validate_atlas(
+        image::ImageReader::new(Cursor::new(files.spritesheet)),
+        manifest.version,
+    )?;
+    Ok(PetPackage {
+        manifest,
+        location: PetLocation::Builtin(files),
+    })
+}
+
+fn validate_atlas(
+    reader: image::ImageReader<impl io::BufRead + io::Seek>,
+    version: SpriteVersion,
+) -> Result<(), PetError> {
+    let (width, height) = reader
+        .with_guessed_format()
+        .map_err(|e| PetError::Spritesheet(e.to_string()))?
+        .into_dimensions()
+        .map_err(|e| PetError::Spritesheet(e.to_string()))?;
+    check_dimensions(version, width, height)
 }
 
 /// Reads and validates the pet in `dir`: manifest, path and atlas size (read
 /// from the image header, without decoding the pixels).
 pub fn load_package(dir: &Path, source: PetSource) -> Result<PetPackage, PetError> {
+    let location = match source {
+        PetSource::Imported => PetLocation::Imported(dir.to_path_buf()),
+        PetSource::Codex => PetLocation::Codex(dir.to_path_buf()),
+        PetSource::Builtin => {
+            return Err(PetError::Manifest(
+                "included companions are not folders".into(),
+            ));
+        }
+    };
     let manifest_path = dir.join(MANIFEST_FILE);
     let size = fs::metadata(&manifest_path)
         .map_err(|e| PetError::Manifest(e.to_string()))?
@@ -230,12 +327,7 @@ pub fn load_package(dir: &Path, source: PetSource) -> Result<PetPackage, PetErro
     }
     let text = fs::read_to_string(&manifest_path).map_err(|e| PetError::Manifest(e.to_string()))?;
     let manifest = parse_manifest(&text)?;
-    let package = PetPackage {
-        manifest,
-        dir: dir.to_path_buf(),
-        source,
-    };
-    let sheet = package.spritesheet();
+    let sheet = dir.join(&manifest.spritesheet_path);
     // A symlink could point the sheet outside the folder.
     let meta = fs::symlink_metadata(&sheet).map_err(|e| PetError::Spritesheet(e.to_string()))?;
     if !meta.is_file() {
@@ -247,16 +339,13 @@ pub fn load_package(dir: &Path, source: PetSource) -> Result<PetPackage, PetErro
         .map_err(|e| PetError::Spritesheet(e.to_string()))?;
     if !inside {
         return Err(PetError::UnsafePath(
-            package.manifest.spritesheet_path.display().to_string(),
+            manifest.spritesheet_path.display().to_string(),
         ));
     }
-    let (width, height) = image::ImageReader::open(&sheet)
-        .and_then(|reader| reader.with_guessed_format())
-        .map_err(|e| PetError::Spritesheet(e.to_string()))?
-        .into_dimensions()
-        .map_err(|e| PetError::Spritesheet(e.to_string()))?;
-    check_dimensions(package.manifest.version, width, height)?;
-    Ok(package)
+    let reader =
+        image::ImageReader::open(&sheet).map_err(|e| PetError::Spritesheet(e.to_string()))?;
+    validate_atlas(reader, manifest.version)?;
+    Ok(PetPackage { manifest, location })
 }
 
 /// Every valid pet directly under `root`, sorted by display name. Hidden and
@@ -283,15 +372,24 @@ pub fn list_packages(root: &Path, source: PetSource) -> Vec<PetPackage> {
 
 /// Pets from both places; an imported pet hides a Codex pet with the same id.
 pub fn list_all(imported_root: &Path, codex_root: Option<&Path>) -> Vec<PetPackage> {
-    let mut pets = list_packages(imported_root, PetSource::Imported);
-    if let Some(codex_root) = codex_root {
-        for pet in list_packages(codex_root, PetSource::Codex) {
-            if !pets.iter().any(|p| p.manifest.id == pet.manifest.id) {
-                pets.push(pet);
-            }
-        }
-    }
-    pets
+    merge_packages(
+        list_packages(imported_root, PetSource::Imported)
+            .into_iter()
+            .chain(
+                codex_root
+                    .into_iter()
+                    .flat_map(|dir| list_packages(dir, PetSource::Codex)),
+            ),
+    )
+}
+
+/// Keep the first package for each exact manifest ID, in precedence order.
+pub fn merge_packages(packages: impl IntoIterator<Item = PetPackage>) -> Vec<PetPackage> {
+    let mut seen = std::collections::HashSet::new();
+    packages
+        .into_iter()
+        .filter(|package| seen.insert(package.manifest.id.clone()))
+        .collect()
 }
 
 /// The Codex pets folder: `$CODEX_HOME/pets`, else `~/.codex/pets`.
@@ -321,7 +419,12 @@ pub fn import_package(source_dir: &Path, dest_root: &Path) -> Result<PetPackage,
         &source_dir.join(MANIFEST_FILE),
         &staging.path.join(MANIFEST_FILE),
     )
-    .and_then(|()| copy_for_import(&source.spritesheet(), &sheet_dest))
+    .and_then(|()| {
+        copy_for_import(
+            &source_dir.join(&source.manifest.spritesheet_path),
+            &sheet_dest,
+        )
+    })
     .map_err(import_io)?;
     let mut package = load_package(&staging.path, PetSource::Imported)?;
     if package.manifest != source.manifest {
@@ -348,7 +451,7 @@ pub fn import_package(source_dir: &Path, dest_root: &Path) -> Result<PetPackage,
     } else {
         fs::rename(&staging.path, &dest).map_err(import_io)?;
     }
-    package.dir = dest;
+    package.location = PetLocation::Imported(dest);
     Ok(package)
 }
 
@@ -365,17 +468,16 @@ impl DeleteIdentity {
     /// Read the selected package's identity before showing the dialog.
     /// The caller owns the store and serializes changes to it, as in deletion.
     pub fn capture(package: &PetPackage) -> Result<Self, PetError> {
-        if package.source != PetSource::Imported {
+        let PetLocation::Imported(dir) = &package.location else {
             return Err(PetError::Delete("not an imported companion".into()));
-        }
-        let root = package
-            .dir
+        };
+        let root = dir
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let root: PathBuf = root.components().collect();
         delete_directory(&root)?;
-        let dir = checked_package_dir(&package.dir, &fs::canonicalize(root).map_err(delete_io)?)?;
+        let dir = checked_package_dir(dir, &fs::canonicalize(root).map_err(delete_io)?)?;
         let (identity, manifest) = Self::read(dir)?;
         if manifest != package.manifest {
             return Err(PetError::ChangedSinceConfirmation);
@@ -889,6 +991,8 @@ pub struct Settings {
     pub enabled: bool,
     /// The chosen pet's id; none (or a missing one) shows the first pet.
     pub pet: Option<String>,
+    /// Hidden binary companions by exact manifest ID; never filters other sources.
+    pub hidden_builtins: BTreeSet<String>,
     pub size: PetSize,
     pub messages: crate::pet_voice::MessageLevel,
     pub sound: crate::pet_voice::SoundSettings,
@@ -913,6 +1017,14 @@ impl Settings {
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_string),
+            hidden_builtins: value["hiddenBuiltins"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|id| valid_id(id))
+                .map(str::to_string)
+                .collect(),
             size,
             messages: crate::pet_voice::MessageLevel::from_json(&value["messages"]),
             sound: crate::pet_voice::SoundSettings::from_json(&value["sound"]),
@@ -941,6 +1053,9 @@ impl Settings {
             "messages": self.messages.to_json(),
             "sound": self.sound.to_json(),
         });
+        if !self.hidden_builtins.is_empty() {
+            value["hiddenBuiltins"] = serde_json::json!(self.hidden_builtins);
+        }
         if let Some((right, bottom)) = self.position {
             value["position"] = serde_json::json!({"right": right, "bottom": bottom});
         }
@@ -1257,7 +1372,7 @@ mod tests {
         let found = [PetSource::Imported, PetSource::Codex].map(|source| {
             list_packages(&root, source)
                 .into_iter()
-                .map(|package| package.dir)
+                .map(|package| package.dir().unwrap().to_path_buf())
                 .collect::<Vec<_>>()
         });
         fs::remove_dir_all(&root).unwrap();
@@ -1288,7 +1403,7 @@ mod tests {
         let pets = list_all(&root.join("mine"), Some(&root.join("codex")));
         let got: Vec<_> = pets
             .iter()
-            .map(|p| (p.manifest.id.as_str(), p.source))
+            .map(|p| (p.manifest.id.as_str(), p.source()))
             .collect();
         assert_eq!(
             got,
@@ -1303,9 +1418,9 @@ mod tests {
         let src = root.join("download");
         write_pet(&src, &manifest("bee", 2), "sheet.png", (1536, 2288));
         let pet = import_package(&src, &root.join("pets")).unwrap();
-        assert_eq!(pet.dir, root.join("pets/bee"));
-        assert_eq!(pet.source, PetSource::Imported);
-        assert!(pet.spritesheet().is_file());
+        assert_eq!(pet.dir().unwrap(), root.join("pets/bee"));
+        assert_eq!(pet.source(), PetSource::Imported);
+        assert!(pet.spritesheet().unwrap().is_file());
         assert!(src.join("sheet.png").is_file());
         // Importing again replaces the earlier copy.
         assert!(import_package(&src, &root.join("pets")).is_ok());
@@ -1321,10 +1436,10 @@ mod tests {
         let first = import_package(&src, &dest).unwrap();
         write_pet(&src, &manifest("moth", 2), "sheet.png", (1536, 2288));
         let replacement = import_package(&src, &dest).unwrap();
-        let stored = fs::read(replacement.dir.join(MANIFEST_FILE)).unwrap();
+        let stored = fs::read(replacement.dir().unwrap().join(MANIFEST_FILE)).unwrap();
         let listed = list_packages(&dest, PetSource::Imported);
         fs::remove_dir_all(&root).unwrap();
-        assert_eq!(replacement.dir, first.dir);
+        assert_eq!(replacement.dir(), first.dir());
         assert_eq!(replacement.manifest.id, "moth");
         assert_eq!(replacement.manifest.display_name, "moth");
         assert_eq!(stored, manifest("moth", 2).as_bytes());
@@ -1379,15 +1494,18 @@ mod tests {
         // A case-equivalent replacement keeps the original folder spelling.
         write_pet(&source, &manifest("moth", 1), "sheet.png", (1536, 1872));
         let installed = import_package(&source, &store).unwrap();
-        assert_eq!(installed.dir, imported.dir);
+        assert_eq!(installed.dir(), imported.dir());
         let confirmed = DeleteIdentity::capture(&installed).unwrap();
         let other = store.join("Bee");
         write_pet(&other, &manifest("Bee", 1), "sheet.png", (1536, 1872));
 
         assert_eq!(delete_package(&store, &confirmed, |_| Ok(())), Ok(()));
-        assert!(!imported.dir.exists());
+        assert!(!imported.dir().unwrap().exists());
         assert!(source.join(MANIFEST_FILE).is_file());
-        assert_eq!(list_packages(&store, PetSource::Imported)[0].dir, other);
+        assert_eq!(
+            list_packages(&store, PetSource::Imported)[0].dir().unwrap(),
+            other
+        );
         assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
     }
 
@@ -2033,8 +2151,7 @@ mod tests {
     fn pick_prefers_the_chosen_pet_and_falls_back_to_the_first() {
         let pet = |id: &str| PetPackage {
             manifest: parse_manifest(&manifest(id, 2)).unwrap(),
-            dir: PathBuf::from(id),
-            source: PetSource::Codex,
+            location: PetLocation::Codex(PathBuf::from(id)),
         };
         let pets = [pet("ant"), pet("bee")];
         let mut settings = Settings::default();

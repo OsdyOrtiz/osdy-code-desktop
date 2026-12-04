@@ -11,7 +11,7 @@ use zip::{
     write::SimpleFileOptions,
 };
 
-use crate::pets::{self, MANIFEST_FILE, PetError, PetManifest, PetPackage};
+use crate::pets::{self, MANIFEST_FILE, PetError, PetLocation, PetManifest, PetPackage};
 
 // Count every ZIP record, including explicit directories and OS metadata.
 const MAX_ENTRIES: usize = 16;
@@ -89,7 +89,16 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> PetArchiveError + '_ {
 pub fn export_package(package: &PetPackage, dest_zip: &Path) -> Result<(), PetArchiveError> {
     let dest_zip = absolute_path(dest_zip)?;
     check_destination(&dest_zip, false)?;
-    let manifest_path = absolute_path(&package.dir.join(MANIFEST_FILE))?;
+    let dir = match &package.location {
+        PetLocation::Imported(dir) | PetLocation::Codex(dir) => dir,
+        PetLocation::Builtin(files) => {
+            let json = files.manifest.as_bytes();
+            let manifest = manifest_from_bytes(json)?;
+            let sheet_name = manifest_paths(&manifest)?;
+            return export_files(&dest_zip, &manifest, &sheet_name, json, files.spritesheet);
+        }
+    };
+    let manifest_path = absolute_path(&dir.join(MANIFEST_FILE))?;
     let mut json = Vec::new();
     let manifest_file = open_regular(&manifest_path)?;
     manifest_file
@@ -101,26 +110,39 @@ pub fn export_package(package: &PetPackage, dest_zip: &Path) -> Result<(), PetAr
     }
     let manifest = manifest_from_bytes(&json)?;
     let sheet_name = manifest_paths(&manifest)?;
-    let sheet_path = absolute_path(&package.dir.join(&manifest.spritesheet_path))?;
+    let sheet_path = absolute_path(&dir.join(&manifest.spritesheet_path))?;
     let sheet = open_regular(&sheet_path)?;
-    let (temp, file) = Temporary::create(parent(&dest_zip)?, "zipping", |path| {
+    export_files(&dest_zip, &manifest, &sheet_name, &json, sheet)
+}
+
+fn export_files(
+    dest_zip: &Path,
+    manifest: &PetManifest,
+    sheet_name: &str,
+    json: &[u8],
+    sheet: impl Read,
+) -> Result<(), PetArchiveError> {
+    if json.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(oversized(MANIFEST_FILE, MAX_MANIFEST_BYTES));
+    }
+    let (temp, file) = Temporary::create(parent(dest_zip)?, "zipping", |path| {
         OpenOptions::new().write(true).create_new(true).open(path)
     })?;
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     zip.start_file(format!("{}/{MANIFEST_FILE}", manifest.id), options)?;
-    zip.write_all(&json).map_err(io_at(&dest_zip))?;
+    zip.write_all(json).map_err(io_at(dest_zip))?;
     zip.start_file(format!("{}/{sheet_name}", manifest.id), options)?;
     let bytes =
-        io::copy(&mut sheet.take(MAX_ENTRY_BYTES + 1), &mut zip).map_err(io_at(&dest_zip))?;
+        io::copy(&mut sheet.take(MAX_ENTRY_BYTES + 1), &mut zip).map_err(io_at(dest_zip))?;
     if bytes > MAX_ENTRY_BYTES {
-        return Err(oversized(&sheet_name, MAX_ENTRY_BYTES));
+        return Err(oversized(sheet_name, MAX_ENTRY_BYTES));
     }
     let file = zip.finish()?;
-    file.sync_all().map_err(io_at(&dest_zip))?;
+    file.sync_all().map_err(io_at(dest_zip))?;
     drop(file);
-    check_destination(&dest_zip, false)?;
-    fs::rename(&temp.path, &dest_zip).map_err(io_at(&dest_zip))
+    check_destination(dest_zip, false)?;
+    fs::rename(&temp.path, dest_zip).map_err(io_at(dest_zip))
 }
 
 /// Import a single pet from a Stored or Deflated ZIP, with `pet.json` at the root
@@ -695,17 +717,17 @@ mod tests {
     }
 
     fn assert_installed(pet: &PetPackage, dest: &Path, name: &str) {
-        assert_eq!(pet.source, PetSource::Imported);
-        assert_eq!(pet.dir, dest.join("moth"));
+        assert_eq!(pet.source(), PetSource::Imported);
+        assert_eq!(pet.dir().unwrap(), dest.join("moth"));
         assert_eq!(pet.manifest.display_name, name);
         assert_eq!(pet.manifest.version, SpriteVersion::V2);
         assert_eq!(
-            fs::read(pet.dir.join(MANIFEST_FILE)).unwrap(),
+            fs::read(pet.dir().unwrap().join(MANIFEST_FILE)).unwrap(),
             manifest(name).as_bytes()
         );
-        assert_eq!(fs::read(pet.spritesheet()).unwrap(), sheet());
+        assert_eq!(fs::read(pet.spritesheet().unwrap()).unwrap(), sheet());
         assert_eq!(paths(dest), ["moth"]);
-        assert_eq!(paths(&pet.dir), ["art", "pet.json"]);
+        assert_eq!(paths(pet.dir().unwrap()), ["art", "pet.json"]);
     }
 
     fn make_source(root: &Path) -> PetPackage {
@@ -797,7 +819,7 @@ mod tests {
         .unwrap();
         let pet = import_archive(&zip, &dest).unwrap();
         assert_installed(&pet, &dest, "Moth");
-        assert_eq!(paths(&pet.dir.join("art")), ["sheet.png"]);
+        assert_eq!(paths(&pet.dir().unwrap().join("art")), ["sheet.png"]);
     }
 
     #[test]
@@ -1074,7 +1096,8 @@ mod tests {
             fs::write(source.join(MANIFEST_FILE), &old).unwrap();
             fs::write(source.join(flat), sheet()).unwrap();
             let installed = pets::import_package(&source, &dest).unwrap();
-            fs::set_permissions(&installed.dir, fs::Permissions::from_mode(0o500)).unwrap();
+            fs::set_permissions(installed.dir().unwrap(), fs::Permissions::from_mode(0o500))
+                .unwrap();
 
             let new = manifest("Updated")
                 .replace(SHEET, flat)
@@ -1109,16 +1132,19 @@ mod tests {
             }
             let (expected_json, expected_sheet) = match result {
                 Ok(package) => {
-                    assert_eq!(package.dir, installed.dir);
+                    assert_eq!(package.dir().unwrap(), installed.dir().unwrap());
                     (new, new_sheet.as_slice())
                 }
                 Err(_) => (old, sheet()),
             };
             assert_eq!(
-                fs::read(installed.dir.join(MANIFEST_FILE)).unwrap(),
+                fs::read(installed.dir().unwrap().join(MANIFEST_FILE)).unwrap(),
                 expected_json.as_bytes()
             );
-            assert_eq!(fs::read(installed.spritesheet()).unwrap(), expected_sheet);
+            assert_eq!(
+                fs::read(installed.spritesheet().unwrap()).unwrap(),
+                expected_sheet
+            );
         }
         assert!(
             staging_leftovers.is_empty(),
@@ -1133,7 +1159,7 @@ mod tests {
         fs::write(&zip, b"previous archive").unwrap();
         fs::OpenOptions::new()
             .write(true)
-            .open(source.spritesheet())
+            .open(source.spritesheet().unwrap())
             .unwrap()
             .set_len(32 * MIB as u64 + 1)
             .unwrap();
@@ -1166,8 +1192,8 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"untouched");
         fs::remove_file(&zip).unwrap();
         fs::write(&zip, b"previous archive").unwrap();
-        fs::rename(source.dir.join("art"), temp.0.join("art")).unwrap();
-        symlink(temp.0.join("art"), source.dir.join("art")).unwrap();
+        fs::rename(source.dir().unwrap().join("art"), temp.0.join("art")).unwrap();
+        symlink(temp.0.join("art"), source.dir().unwrap().join("art")).unwrap();
         assert!(
             export_package(&source, &zip)
                 .unwrap_err()

@@ -175,9 +175,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Library" => "Biblioteca",
         "Imported" => "Importado",
-        "Imported into Osdy Code and found in Codex." => {
-            "Importados en Osdy Code y encontrados en Codex."
-        }
+        "Included" => "Incluido",
+        "Hide included companion" => "Ocultar compañero de trabajo incluido",
+        "Hidden included companions" => "Compañeros de trabajo incluidos ocultos",
+        "Show again" => "Volver a mostrar",
         "Import a folder or .zip, or make a companion with Codex." => {
             "Importa una carpeta o un .zip, o crea un compañero de trabajo con Codex."
         }
@@ -220,7 +221,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The app's pet store overlaps the read-only Codex store." => {
             "La biblioteca de la app coincide con la biblioteca de solo lectura de Codex."
         }
-        "Sources: Osdy Code and Codex" => "Fuentes: Osdy Code y Codex",
+        "Sources: Imported, Included, and Codex" => "Fuentes: importados, incluidos y Codex",
         "Show companion" => "Mostrar compañero de trabajo",
         "Desktop placement is available on macOS and Windows." => {
             "El escritorio está disponible en macOS y Windows."

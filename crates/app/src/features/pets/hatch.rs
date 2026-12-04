@@ -647,10 +647,10 @@ mod import_tests {
             .unwrap();
         let pet = import().unwrap();
         assert_eq!(pet.manifest.display_name, "Luna");
-        assert_eq!(pet.dir, store.join("luna"));
+        assert_eq!(pet.dir().unwrap(), store.join("luna"));
         for name in ["pet.json", "spritesheet.webp"] {
             assert_eq!(
-                fs::read(pet.dir.join(name)).unwrap(),
+                fs::read(pet.dir().unwrap().join(name)).unwrap(),
                 fs::read(source.join(name)).unwrap()
             );
         }
@@ -839,7 +839,7 @@ EOF
                 .import(&store)
                 .unwrap();
             assert_eq!(pet.manifest.display_name, "Luna");
-            assert_eq!(pet.dir, store.join("luna"));
+            assert_eq!(pet.dir().unwrap(), store.join("luna"));
         }
     }
 

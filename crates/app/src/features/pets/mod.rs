@@ -4,22 +4,25 @@
 //! the pets found, the chosen one's decoded frames and the settings
 //! (the Pets screen, `pets` in the app's `settings.json`).
 //!
-//! Pets come from two folders: `<app data dir>/pets/` (imported copies, the
-//! app's own) and `${CODEX_HOME:-~/.codex}/pets/` (Codex's, only read).
+//! Imported copies live in `<app data dir>/pets/`. Included companions live
+//! in the binary, and `${CODEX_HOME:-~/.codex}/pets/` is read-only.
 
 use std::collections::HashMap;
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use gentle_core::pet_archive;
 
 use gentle_core::pets::{
-    self, COLUMNS, Cell, DeleteIdentity, PetError, PetPackage, PetState, Settings, SpriteVersion,
+    self, COLUMNS, Cell, DeleteIdentity, PetError, PetLocation, PetPackage, PetSource, PetState,
+    Settings, SpriteVersion,
 };
 use gpui_kit::*;
 
 use crate::shared::{data_dir, themes};
 
+mod builtin;
 mod creation;
 #[cfg(any(target_os = "macos", windows))]
 pub(super) mod desktop;
@@ -64,8 +67,11 @@ impl Sheet {
 
 pub struct Pets {
     settings: Settings,
-    /// Every valid pet found, imported ones first in precedence.
+    /// All packages in source order, including hidden or shadowed ones.
+    found: Vec<PetPackage>,
     packages: Vec<PetPackage>,
+    /// Completion of the last queued settings write.
+    saved: Option<async_channel::Receiver<()>>,
     sheet: Option<Arc<Sheet>>,
     /// Bumped on every reload so a slow decode never replaces a newer one.
     generation: u64,
@@ -133,13 +139,23 @@ pub fn codex_dir() -> Option<PathBuf> {
 
 /// Load the saved settings and look for pets in the background.
 pub fn init(cx: &mut App) {
-    let settings = themes::store_path()
-        .and_then(|path| themes::read_key(&path, KEY))
+    let path = themes::store_path();
+    init_state(path.as_deref(), cx);
+    #[cfg(any(target_os = "macos", windows))]
+    desktop::init(cx);
+    rescan(cx);
+}
+
+fn init_state(path: Option<&Path>, cx: &mut App) {
+    let settings = path
+        .and_then(|path| themes::read_key(path, KEY))
         .map(|value| Settings::from_json(&value))
         .unwrap_or_default();
     cx.set_global(Pets {
         settings,
+        found: Vec::new(),
         packages: Vec::new(),
+        saved: None,
         sheet: None,
         generation: 0,
         decoding: None,
@@ -151,8 +167,12 @@ pub fn init(cx: &mut App) {
         #[cfg(all(test, unix))]
         test_codex_dir: None,
     });
-    #[cfg(any(target_os = "macos", windows))]
-    desktop::init(cx);
+}
+
+#[cfg(test)]
+pub(crate) fn init_test_catalog(store: PathBuf, cx: &mut App) {
+    init_state(Some(&store), cx);
+    cx.update_global::<Pets, _>(|pets, _| pets.test_store = Some(store));
     rescan(cx);
 }
 
@@ -164,8 +184,7 @@ pub(crate) fn install_test_pet(store: PathBuf, cx: &mut App) {
             r#"{"id":"test-pet","spriteVersionNumber":2,"spritesheetPath":"unused.webp"}"#,
         )
         .unwrap(),
-        dir: store.parent().unwrap().to_path_buf(),
-        source: pets::PetSource::Imported,
+        location: PetLocation::Imported(store.parent().unwrap().to_path_buf()),
     };
     let pixel = image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
     let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixel)]));
@@ -184,7 +203,9 @@ pub(crate) fn install_test_pet(store: PathBuf, cx: &mut App) {
             version,
             cells,
         })),
+        found: vec![package.clone()],
         packages: vec![package],
+        saved: None,
         generation: 0,
         decoding: None,
         scan: 0,
@@ -249,20 +270,44 @@ fn imported_store(_cx: &App) -> Option<PathBuf> {
     imported_dir()
 }
 
+fn visible_packages(settings: &Settings, found: &[PetPackage]) -> Vec<PetPackage> {
+    pets::merge_packages(
+        found
+            .iter()
+            .filter(|pet| {
+                pet.source() != PetSource::Builtin
+                    || !settings.hidden_builtins.contains(&pet.manifest.id)
+            })
+            .cloned(),
+    )
+}
+
 /// Save new settings and load the pet they pick.
 pub fn set(settings: Settings, cx: &mut App) {
-    cx.update_global::<Pets, _>(|p, _| p.settings = settings.clone());
+    cx.update_global::<Pets, _>(|p, _| {
+        if p.settings.hidden_builtins != settings.hidden_builtins {
+            p.packages = visible_packages(&settings, &p.found);
+        }
+        p.settings = settings.clone();
+    });
     load_sheet(cx);
     let path = themes::store_path;
     #[cfg(test)]
     let path = || cx.global::<Pets>().test_store.clone().or_else(path);
     if let Some(path) = path() {
         let value = settings.to_json();
+        let (finished, saved) = async_channel::bounded(1);
+        let previous = cx.update_global::<Pets, _>(|p, _| p.saved.replace(saved));
         cx.background_executor()
             .spawn(async move {
+                // A slower earlier save must not undo a newer hide or restore.
+                if let Some(previous) = previous {
+                    let _ = previous.recv().await;
+                }
                 if let Err(err) = themes::write_key(&path, KEY, value) {
                     eprintln!("gentle-shell-gpui: could not save the pet settings: {err}");
                 }
+                drop(finished);
             })
             .detach();
     }
@@ -276,30 +321,40 @@ pub fn rescan(cx: &mut App) {
     let imported = imported_store(cx);
     let codex = codex_dir();
     #[cfg(test)]
-    let codex = if cx.global::<Pets>().test_store.is_some() {
-        None
-    } else {
-        codex
-    };
+    let codex = cx
+        .global::<Pets>()
+        .test_store
+        .as_ref()
+        .map_or(codex, |store| {
+            store.parent().map(|path| path.join("codex-pets"))
+        });
     let scan = cx.update_global::<Pets, _>(|pets, _| {
         pets.scan += 1;
         pets.scan
     });
     let task = cx.background_executor().spawn(async move {
         // Don't enumerate a partially installed package's staging folder.
-        with_store(|| match imported {
-            Some(imported) => pets::list_all(&imported, codex.as_deref()),
-            None => codex
-                .map(|codex| pets::list_packages(&codex, pets::PetSource::Codex))
-                .unwrap_or_default(),
+        let builtins = builtin::packages();
+        with_store(|| {
+            imported
+                .iter()
+                .flat_map(|dir| pets::list_packages(dir, PetSource::Imported))
+                .chain(builtins.iter().cloned())
+                .chain(
+                    codex
+                        .iter()
+                        .flat_map(|dir| pets::list_packages(dir, PetSource::Codex)),
+                )
+                .collect::<Vec<_>>()
         })
     });
     cx.spawn(async move |cx| {
-        let packages = task.await;
+        let found = task.await;
         cx.update(|cx| {
             if cx.global::<Pets>().scan == scan {
                 let settings = cx.update_global::<Pets, _>(|p, _| {
                     let mut settings = None;
+                    let packages = visible_packages(&p.settings, &found);
                     if matches!(p.deletion, Some(Deletion::Refreshing { .. }))
                         && let Some(Deletion::Refreshing {
                             package,
@@ -321,6 +376,7 @@ pub fn rescan(cx: &mut App) {
                             .err()
                             .map(|error| Deletion::Failed(delete_error(error)));
                     }
+                    p.found = found;
                     p.packages = packages;
                     settings
                 });
@@ -351,20 +407,19 @@ fn report_delete_error(error: impl Into<String>, cx: &mut App) {
 /// Capture the imported copy that the dialog is about, not a fresh lookup
 /// by ID when the person later clicks Confirm.
 fn prepare_delete(package: PetPackage, window: &mut Window, cx: &mut App) {
+    let PetLocation::Imported(dir) = &package.location else {
+        return;
+    };
     let state = cx.global::<Pets>();
-    if state.deleting()
-        || package.source != pets::PetSource::Imported
-        || !state.packages.contains(&package)
-    {
+    if state.deleting() || !state.packages.contains(&package) {
         return;
     }
     let Some(dest) = imported_store(cx) else {
         report_delete_error(crate::shared::i18n::t("no app data folder"), cx);
         return;
     };
-    if package.dir.parent() != Some(dest.as_path())
-        || !package
-            .dir
+    if dir.parent() != Some(dest.as_path())
+        || !dir
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.eq_ignore_ascii_case(&package.manifest.id))
@@ -403,7 +458,7 @@ fn prepare_delete(package: PetPackage, window: &mut Window, cx: &mut App) {
 
 fn delete(package: PetPackage, identity: DeleteIdentity, cx: &mut App) {
     let state = cx.global::<Pets>();
-    if state.deleting() {
+    if state.deleting() || package.source() != PetSource::Imported {
         return;
     }
     let Some(dest) = imported_store(cx) else {
@@ -593,7 +648,19 @@ fn load_sheet(cx: &mut App) {
         p.generation
     });
     let task = cx.background_executor().spawn(async move {
-        decode(&package.spritesheet(), package.manifest.version).map(|cells| (package, cells))
+        let version = package.manifest.version;
+        let cells = match &package.location {
+            PetLocation::Builtin(files) => decode(
+                image::ImageReader::new(Cursor::new(files.spritesheet)),
+                version,
+            ),
+            PetLocation::Imported(dir) | PetLocation::Codex(dir) => {
+                let reader = image::ImageReader::open(dir.join(&package.manifest.spritesheet_path))
+                    .map_err(|error| error.to_string())?;
+                decode(reader, version)
+            }
+        }?;
+        Ok::<_, String>((package, cells))
     });
     cx.spawn(async move |cx| {
         let decoded = task.await;
@@ -629,9 +696,12 @@ fn load_sheet(cx: &mut App) {
 
 /// The animation and look cells, cut from the atlas as BGRA (what
 /// `RenderImage` expects). The atlas size was checked when the pet was found.
-fn decode(path: &Path, version: SpriteVersion) -> Result<Vec<(Cell, image::RgbaImage)>, String> {
-    let atlas = image::ImageReader::open(path)
-        .and_then(|reader| reader.with_guessed_format())
+fn decode(
+    reader: image::ImageReader<impl io::BufRead + io::Seek>,
+    version: SpriteVersion,
+) -> Result<Vec<(Cell, image::RgbaImage)>, String> {
+    let atlas = reader
+        .with_guessed_format()
         .map_err(|e| e.to_string())?
         .decode()
         .map_err(|e| e.to_string())?
@@ -664,7 +734,15 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::decode;
+    use super::decode as decode_reader;
+    use std::path::Path;
+
+    fn decode(
+        path: &Path,
+        version: SpriteVersion,
+    ) -> Result<Vec<(Cell, image::RgbaImage)>, String> {
+        decode_reader(image::ImageReader::open(path).unwrap(), version)
+    }
     use gentle_core::pets::{COLUMNS, Cell, SpriteVersion};
 
     struct Scratch(PathBuf);

@@ -1,0 +1,7 @@
+{
+  "id": "duodong",
+  "displayName": "Lilo",
+  "description": "Una Lilo enojada porque quiere que juegue con ella y deje de programar. Esas croquetas no se pagan solas...",
+  "spritesheetPath": "spritesheet.webp",
+  "kind": "creature"
+}

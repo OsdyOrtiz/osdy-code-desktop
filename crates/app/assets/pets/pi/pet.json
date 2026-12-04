@@ -1,0 +1,6 @@
+{
+  "id": "pi",
+  "displayName": "Pi",
+  "description": "A friendly programmer companion.",
+  "spritesheetPath": "spritesheet.webp"
+}

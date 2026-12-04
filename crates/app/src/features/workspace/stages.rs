@@ -3488,6 +3488,201 @@ pub(super) mod tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn pets_builtin_catalog_starts_off_and_exports_read_only_packages(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gentle_core::{
+            pet_archive,
+            pets::{Cell, DeleteIdentity, PetError, PetLocation, PetSource, SpriteVersion},
+        };
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let settings = path.join("settings.json");
+            let store = path.join("pets");
+            let codex = path.join("codex-pets");
+            let before = std::fs::read(&settings).ok();
+            cx.update(|_, cx| pets::init_test_catalog(settings.clone(), cx));
+            open_pets_studio(workspace, cx);
+            let packages = cx.update(|_, cx| {
+                assert!(!pets::settings(cx).enabled);
+                assert_eq!(pets::settings(cx).pet, None);
+                assert!(pets::sheet(cx).is_none());
+                pets::packages(cx).to_vec()
+            });
+            assert_eq!(std::fs::read(&settings).ok(), before);
+            assert!(cx.debug_bounds("pet-overlay").is_none());
+            assert_eq!(
+                packages
+                    .iter()
+                    .map(|pet| (pet.manifest.id.as_str(), pet.manifest.display_name.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("duodong", "Lilo"),
+                    ("pi", "Pi"),
+                    ("codex-puppy", "Puppy"),
+                    ("skelly", "Skelly"),
+                ]
+            );
+            assert!(cx.debug_bounds("pets-export").is_some());
+            assert!(cx.debug_bounds("pets-delete").is_none());
+            assert!(cx.debug_bounds("pets-hide-included").is_some());
+            // The guarded archive API requires a path without symlink ancestors.
+            let archive_dir = path.canonicalize().unwrap();
+            for pet in packages {
+                let id = &pet.manifest.id;
+                assert_eq!(pet.source(), PetSource::Builtin);
+                assert!(pet.dir().is_none());
+                assert!(pet.spritesheet().is_none());
+                assert_eq!(
+                    DeleteIdentity::capture(&pet),
+                    Err(PetError::Delete("not an imported companion".into()))
+                );
+                let PetLocation::Builtin(files) = pet.location else {
+                    unreachable!()
+                };
+                let archive = archive_dir.join(format!("{id}.zip"));
+                pet_archive::export_package(&pet, &archive).unwrap();
+                let reimport =
+                    pet_archive::import_archive(&archive, &archive_dir.join("round-trip")).unwrap();
+                assert_eq!(reimport.manifest, pet.manifest);
+                assert_eq!(pet.manifest.version, SpriteVersion::V1);
+                let sheet = reimport.spritesheet().unwrap();
+                assert_eq!(
+                    std::fs::read(reimport.dir().unwrap().join("pet.json")).unwrap(),
+                    files.manifest.as_bytes()
+                );
+                assert_eq!(std::fs::read(&sheet).unwrap(), files.spritesheet);
+                assert_eq!(image::image_dimensions(&sheet).unwrap(), (1536, 1872));
+
+                cx.update(|_, cx| {
+                    let mut settings = pets::settings(cx).clone();
+                    settings.enabled = true;
+                    settings.pet = Some(id.clone());
+                    pets::set(settings, cx);
+                });
+                cx.run_until_parked();
+                cx.update(|_, cx| {
+                    let sheet = pets::sheet(cx).expect("embedded artwork decoded");
+                    assert!(sheet.cell(Cell { column: 0, row: 0 }).is_some());
+                    assert!(sheet.cell(Cell { column: 0, row: 9 }).is_none());
+                });
+                assert!(cx.debug_bounds("pets-stage-pose-idle").is_some());
+                assert!(cx.debug_bounds("pet-overlay").is_some());
+            }
+            assert!(!store.exists());
+            assert!(!codex.exists());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pets_builtin_visibility_is_persisted_without_hiding_external_companions(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::pets;
+        use gentle_core::pets::{PetSource, import_package};
+        use std::fs;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let settings = path.join("settings.json");
+            cx.update(|_, cx| {
+                pets::install_test_pet(settings.clone(), cx);
+                pets::add_test_package(path, cx);
+            });
+            let source = path.join("source");
+            let manifest = fs::read_to_string(source.join("pet.json")).unwrap();
+            let set_id = |id: &str, name: &str| {
+                fs::write(
+                    source.join("pet.json"),
+                    manifest
+                        .replace("second-pet", id)
+                        .replace("Second Pet", name),
+                )
+                .unwrap();
+            };
+            let store = path.join("pets");
+            set_id("pi", "Imported Pi");
+            import_package(&source, &store).unwrap();
+            let codex = path.join("codex-pets");
+            set_id("duodong", "Codex Lilo");
+            import_package(&source, &codex).unwrap();
+            set_id("pi", "Codex Pi");
+            import_package(&source, &codex).unwrap();
+            let files = [
+                store.join("pi/pet.json"),
+                store.join("pi/atlas.png"),
+                codex.join("pi/pet.json"),
+                codex.join("pi/atlas.png"),
+                codex.join("duodong/pet.json"),
+                codex.join("duodong/atlas.png"),
+            ];
+            let before = files.each_ref().map(|file| fs::read(file).unwrap());
+            cx.update(|_, cx| pets::init_test_catalog(settings.clone(), cx));
+            open_pets_studio(workspace, cx);
+            let sources = |cx: &mut gpui_kit::VisualTestContext, id: &str| {
+                cx.update(|_, cx| {
+                    pets::packages(cx)
+                        .iter()
+                        .filter(|pet| pet.manifest.id == id)
+                        .map(|pet| (pet.source(), pet.manifest.display_name.clone()))
+                        .collect::<Vec<_>>()
+                })
+            };
+            assert_eq!(
+                sources(cx, "pi"),
+                [(PetSource::Imported, "Imported Pi".into())]
+            );
+            assert_eq!(
+                sources(cx, "duodong"),
+                [(PetSource::Builtin, "Lilo".into())]
+            );
+            click_pets(cx, "pets-library-duodong");
+            click_pets(cx, "pets-hide-included");
+            assert_eq!(
+                sources(cx, "duodong"),
+                [(PetSource::Codex, "Codex Lilo".into())]
+            );
+            assert_eq!(
+                sources(cx, "pi"),
+                [(PetSource::Imported, "Imported Pi".into())]
+            );
+            assert!(cx.debug_bounds("pets-library-selected-duodong").is_some());
+            assert!(cx.debug_bounds("pets-library-skelly").is_some());
+            click_pets(cx, "pets-library-skelly");
+            click_pets(cx, "pets-hide-included");
+            assert!(sources(cx, "skelly").is_empty());
+            assert!(cx.debug_bounds("pets-library-selected-pi").is_some());
+            cx.update(|_, cx| pets::init_test_catalog(settings.clone(), cx));
+            cx.run_until_parked();
+            assert_eq!(
+                sources(cx, "duodong"),
+                [(PetSource::Codex, "Codex Lilo".into())]
+            );
+            assert!(sources(cx, "skelly").is_empty());
+            assert!(cx.debug_bounds("pets-library-selected-pi").is_some());
+            click_pets(cx, "pets-show-duodong");
+            assert_eq!(
+                sources(cx, "duodong"),
+                [(PetSource::Builtin, "Lilo".into())]
+            );
+            cx.update(|_, cx| pets::init_test_catalog(settings, cx));
+            cx.run_until_parked();
+            assert_eq!(
+                sources(cx, "duodong"),
+                [(PetSource::Builtin, "Lilo".into())]
+            );
+            assert!(sources(cx, "skelly").is_empty());
+            set_id("skelly", "Imported Skelly");
+            import_package(&source, &store).unwrap();
+            cx.update(|_, cx| pets::rescan(cx));
+            cx.run_until_parked();
+            assert_eq!(
+                sources(cx, "skelly"),
+                [(PetSource::Imported, "Imported Skelly".into())]
+            );
+            assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+        });
+    }
+
     fn open_imported_companions(
         workspace: &Entity<Workspace>,
         path: &std::path::Path,
@@ -3549,6 +3744,19 @@ pub(super) mod tests {
                 Some("first-pet")
             );
 
+            // With every included companion hidden, removing the last import
+            // still clears the selection and removes the overlay.
+            cx.update(|_, cx| {
+                let mut settings = pets::settings(cx).clone();
+                settings.hidden_builtins.extend(
+                    pets::packages(cx)
+                        .iter()
+                        .filter(|pet| pet.source() == gentle_core::pets::PetSource::Builtin)
+                        .map(|pet| pet.manifest.id.clone()),
+                );
+                pets::set(settings, cx);
+            });
+            cx.run_until_parked();
             click_pets(cx, "pets-delete");
             click_pets(cx, "pets-delete-confirm");
             assert!(!remaining.exists());
@@ -3584,8 +3792,11 @@ pub(super) mod tests {
                 assert!(cx.debug_bounds("pets-delete-confirm").is_some());
                 fs::write(&manifest_path, replacement).unwrap();
                 let pet = import_package(&source, &path.join("pets")).unwrap();
-                assert_eq!(pet.dir, path.join("pets/second-pet"));
-                let files = [pet.dir.join("pet.json"), pet.spritesheet()];
+                assert_eq!(pet.dir().unwrap(), path.join("pets/second-pet"));
+                let files = [
+                    pet.dir().unwrap().join("pet.json"),
+                    pet.spritesheet().unwrap(),
+                ];
                 let before = files.each_ref().map(|file| fs::read(file).unwrap());
 
                 click_pets(cx, "pets-delete-confirm");
@@ -3630,7 +3841,7 @@ pub(super) mod tests {
             sheet.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
             sheet.save(source.join("atlas.png")).unwrap();
             let replacement = import_package(&source, &store).unwrap();
-            assert_eq!(replacement.dir, store.join("second-pet"));
+            assert_eq!(replacement.dir().unwrap(), store.join("second-pet"));
             assert_eq!(replacement.manifest.id, "second-pet");
             let replacement_sheet = fs::read(source.join("atlas.png")).unwrap();
             assert_ne!(replacement_sheet, original_sheet);
