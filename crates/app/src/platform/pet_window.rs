@@ -213,7 +213,11 @@ mod native {
 mod native {
     use gentle_core::pets::DesktopArea;
     use gpui_kit::{App, Window};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmSetWindowAttribute,
+    };
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
@@ -306,6 +310,23 @@ mod native {
                 hwnd,
                 GWL_EXSTYLE,
                 style | (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).0 as isize,
+            );
+            // Windows 11 outlines and rounds every top-level window, even a
+            // transparent one, which frames the pet in a visible box. Windows 10
+            // has neither attribute; the calls just fail there.
+            let border = COLORREF(DWMWA_COLOR_NONE);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const _ as *const std::ffi::c_void,
+                std::mem::size_of_val(&border) as u32,
+            );
+            let corners = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corners as *const _ as *const std::ffi::c_void,
+                std::mem::size_of_val(&corners) as u32,
             );
             if !SetWindowSubclass(hwnd, Some(pet_messages), 1, 0).as_bool() {
                 eprintln!(
