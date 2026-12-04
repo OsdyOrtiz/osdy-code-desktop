@@ -947,31 +947,49 @@ pub fn last_turn_failed(items: &[Item]) -> bool {
     false
 }
 
-/// How big the pet shows, as a share of its 192x208 cell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PetSize {
-    Small,
-    #[default]
-    Medium,
-    Large,
+/// How big the pet shows, as a percentage of its 192x208 cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PetSize(u8);
+
+impl Default for PetSize {
+    fn default() -> Self {
+        Self::MEDIUM
+    }
 }
 
 impl PetSize {
-    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+    pub const MIN_PERCENT: u8 = 25;
+    pub const MAX_PERCENT: u8 = 150;
+    pub const SMALL: Self = Self(40);
+    pub const MEDIUM: Self = Self(55);
+    pub const LARGE: Self = Self(75);
+    pub const ALL: [Self; 3] = [Self::SMALL, Self::MEDIUM, Self::LARGE];
 
-    pub fn scale(self) -> f32 {
-        match self {
-            Self::Small => 0.4,
-            Self::Medium => 0.55,
-            Self::Large => 0.75,
+    pub fn from_percent(percent: f64) -> Self {
+        if !percent.is_finite() {
+            return Self::default();
         }
+        Self(
+            percent
+                .round()
+                .clamp(Self::MIN_PERCENT.into(), Self::MAX_PERCENT.into()) as u8,
+        )
     }
 
-    fn key(self) -> &'static str {
+    pub fn percent(self) -> u8 {
+        self.0
+    }
+
+    pub fn scale(self) -> f32 {
+        f32::from(self.percent()) / 100.
+    }
+
+    fn to_json(self) -> serde_json::Value {
         match self {
-            Self::Small => "small",
-            Self::Medium => "medium",
-            Self::Large => "large",
+            Self::SMALL => "small".into(),
+            Self::MEDIUM => "medium".into(),
+            Self::LARGE => "large".into(),
+            _ => self.percent().into(),
         }
     }
 }
@@ -1006,9 +1024,12 @@ pub struct Settings {
 impl Settings {
     pub fn from_json(value: &serde_json::Value) -> Self {
         let size = match value["size"].as_str() {
-            Some("small") => PetSize::Small,
-            Some("large") => PetSize::Large,
-            _ => PetSize::Medium,
+            Some("small") => PetSize::SMALL,
+            Some("large") => PetSize::LARGE,
+            _ => value["size"]
+                .as_f64()
+                .map(PetSize::from_percent)
+                .unwrap_or_default(),
         };
         Self {
             enabled: value["enabled"].as_bool().unwrap_or(false),
@@ -1049,7 +1070,7 @@ impl Settings {
         let mut value = serde_json::json!({
             "enabled": self.enabled,
             "pet": self.pet,
-            "size": self.size.key(),
+            "size": self.size.to_json(),
             "messages": self.messages.to_json(),
             "sound": self.sound.to_json(),
         });
@@ -1873,7 +1894,7 @@ mod tests {
 
     #[test]
     fn desktop_popup_keeps_its_logical_size_across_windows_dpi_changes() {
-        let sprite = sprite_size(PetSize::Large.scale());
+        let sprite = sprite_size(PetSize::LARGE.scale());
         assert_eq!(sprite, (144., 156.));
         assert_eq!(sprite.0 * 208., sprite.1 * 192.);
         let logical = (244., sprite.1 + 48. + 4.);
@@ -1908,7 +1929,7 @@ mod tests {
 
     #[test]
     fn desktop_popup_size_in_appkit_points_does_not_use_the_backing_scale() {
-        let sprite = sprite_size(PetSize::Large.scale());
+        let sprite = sprite_size(PetSize::LARGE.scale());
         let logical = (244., sprite.1 + 48. + 4.);
         let before = (700., 100.);
         let after = (1000., 100.);
@@ -2122,24 +2143,62 @@ mod tests {
         let off = Settings::from_json(&serde_json::Value::Null);
         assert_eq!(off, Settings::default());
         assert!(!off.enabled);
-        assert_eq!(off.size, PetSize::Medium);
+        assert_eq!(off.size, PetSize::MEDIUM);
         let on = Settings {
             enabled: true,
             pet: Some("lisha".into()),
-            size: PetSize::Large,
+            size: PetSize::LARGE,
             ..Settings::default()
         };
         assert_eq!(Settings::from_json(&on.to_json()), on);
         let blank = serde_json::json!({"enabled": true, "pet": " ", "size": "huge"});
         let parsed = Settings::from_json(&blank);
-        assert_eq!((parsed.pet, parsed.size), (None, PetSize::Medium));
+        assert_eq!((parsed.pet, parsed.size), (None, PetSize::MEDIUM));
+    }
+
+    #[test]
+    fn size_settings_keep_legacy_presets() {
+        for (key, scale) in [("small", 0.4), ("medium", 0.55), ("large", 0.75)] {
+            let settings = Settings::from_json(&serde_json::json!({"size": key}));
+            assert_eq!(settings.size.scale(), scale);
+            assert_eq!(settings.to_json()["size"], key);
+        }
+    }
+
+    #[test]
+    fn size_settings_round_trip_custom_percentage() {
+        let settings = Settings::from_json(&serde_json::json!({"size": 113}));
+        assert_eq!(settings.size.scale(), 1.13);
+        assert_eq!(settings.to_json()["size"], 113);
+        assert_eq!(Settings::from_json(&settings.to_json()), settings);
+    }
+
+    #[test]
+    fn size_settings_clamp_numbers_and_fall_back_for_invalid_types() {
+        use serde_json::json;
+
+        for (input, expected) in [
+            (json!(-10), 25),
+            (json!(25), 25),
+            (json!(150), 150),
+            (json!(900), 150),
+        ] {
+            let settings = Settings::from_json(&json!({"size": input}));
+            assert_eq!(settings.to_json()["size"], expected);
+            assert_eq!(settings.size.scale(), expected as f32 / 100.);
+        }
+        for input in [json!(null), json!(true), json!("oops"), json!([])] {
+            let settings = Settings::from_json(&json!({"size": input}));
+            assert_eq!(settings.size.scale(), 0.55);
+            assert_eq!(settings.to_json()["size"], "medium");
+        }
     }
 
     #[test]
     fn voice_settings_round_trip_and_old_json_defaults() {
         let old = Settings::from_json(&serde_json::json!({"enabled": true, "size": "large"}));
         assert!(old.enabled);
-        assert_eq!(old.size, PetSize::Large);
+        assert_eq!(old.size, PetSize::LARGE);
         assert_eq!(old.to_json()["messages"], "states");
         assert_eq!(
             old.to_json()["sound"],

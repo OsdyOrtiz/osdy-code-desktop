@@ -178,22 +178,20 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Hide included companion" => "Ocultar compañero de trabajo incluido",
         "Hidden included companions" => "Compañeros de trabajo incluidos ocultos",
         "Show again" => "Volver a mostrar",
-        "Import a folder or .zip, or make a companion with Codex." => {
-            "Importa una carpeta o un .zip, o crea un compañero de trabajo con Codex."
+        "Import a folder, or make a companion with Codex." => {
+            "Importa una carpeta o crea un compañero de trabajo con Codex."
         }
-        "Drop a .zip or companion folder onto the studio." => {
-            "Arrastra al estudio un .zip o una carpeta de compañero de trabajo."
+        "Drop a companion folder onto the studio." => {
+            "Arrastra al estudio una carpeta de compañero de trabajo."
         }
-        "Drop one .zip or companion folder at a time." => {
-            "Arrastra un solo .zip o una carpeta de compañero de trabajo a la vez."
+        "Drop one companion folder at a time." => {
+            "Arrastra solo una carpeta de compañero de trabajo a la vez."
+        }
+        "Unzip the archive, then import the folder." => {
+            "Descomprime el archivo ZIP e importa la carpeta."
         }
         "Import a companion" => "Importar un compañero de trabajo",
-        "ZIP file" => "Archivo ZIP",
         "Contains pet.json and its spritesheet." => "Contiene pet.json y su hoja de sprites.",
-        "From Osdy Pal, Codex, Finder, or Explorer." => {
-            "De Osdy Pal, Codex, Finder o el Explorador de archivos."
-        }
-        "Choose a .zip file." => "Elige un archivo .zip.",
         "Put pet.json at the root or inside one folder in the ZIP." => {
             "Pon pet.json en la raíz o dentro de una sola carpeta del ZIP."
         }

@@ -68,7 +68,7 @@ impl Render for Stage {
         let settings = super::settings(cx);
         let messages = settings.messages;
         let has_pet = settings.pick(super::packages(cx)).is_some();
-        let pet = sprite_size(settings.size.scale() * 1.65 * f32::from(window.rem_size()) / 16.);
+        let pet = sprite_size(super::size(cx).scale() * 1.65 * f32::from(window.rem_size()) / 16.);
         let reduce_motion = cx.reduce_motion();
         let pose = self
             .preview
@@ -108,7 +108,8 @@ impl Render for Stage {
                 ui::well_box()
                     .border_0()
                     .relative()
-                    .h(rems(18.))
+                    .min_h(rems(18.))
+                    .py_2()
                     .items_center()
                     .justify_center()
                     .child(
@@ -119,24 +120,31 @@ impl Render for Stage {
                             .child(stage_note(t("Preview"))),
                     )
                     .map(|stage| match image {
-                        Some(image) => {
-                            stage
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(rems(3.))
-                                        .px_3()
-                                        .flex()
-                                        .justify_center()
-                                        .children(
-                                            voice::sample(pose, messages)
-                                                .map(|text| voice::card(text).max_w_full()),
-                                        ),
-                                )
-                                .child(div().debug_selector(|| "pets-stage-artwork".into()).child(
-                                    img(ImageSource::Render(image)).w(pet.width).h(pet.height),
-                                ))
-                        }
+                        Some(image) => stage
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(rems(3.))
+                                    .px_3()
+                                    .flex()
+                                    .justify_center()
+                                    .children(
+                                        voice::sample(pose, messages)
+                                            .map(|text| voice::card(text).max_w_full()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "pets-stage-artwork".into())
+                                    .w(pet.width)
+                                    .max_w_full()
+                                    .child(
+                                        img(ImageSource::Render(image))
+                                            .w_full()
+                                            .h(pet.height)
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                            ),
                         None => {
                             let status = if has_pet {
                                 t("Loading preview…")

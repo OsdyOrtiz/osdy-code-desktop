@@ -6,7 +6,10 @@ use gentle_core::pets::{DeleteIdentity, PetPackage, PetSize, PetSource, Settings
 use gentle_core::{pet_archive, pet_voice::MessageLevel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::{
+    Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -22,18 +25,36 @@ pub(crate) struct Studio {
     export_notice: Option<Result<String, String>>,
     exporting: bool,
     picker_error: Option<String>,
-    _changes: [Subscription; 2],
+    size_slider: Entity<SliderState>,
+    _changes: [Subscription; 3],
 }
 
 impl Studio {
     pub fn new(companion: Entity<PetOverlay>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let percent = super::size(cx).percent();
+        let size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(PetSize::MIN_PERCENT.into())
+                .max(PetSize::MAX_PERCENT.into())
+                .step(1.)
+                .default_value(f32::from(percent))
+        });
+        let size_changes = cx.subscribe(&size_slider, |_, _, event: &SliderEvent, cx| {
+            let (value, persist) = match event {
+                SliderEvent::Change(value) => (value.start(), false),
+                SliderEvent::Release(value) => (value.start(), true),
+            };
+            super::set_size(PetSize::from_percent(value.into()), persist, cx);
+        });
         Self {
             stage: cx.new(|cx| Stage::new(companion, cx)),
             form: cx.new(|cx| creation::Form::new(window, cx)),
             export_notice: None,
             exporting: false,
             picker_error: None,
+            size_slider,
             _changes: [
+                size_changes,
                 cx.observe_global::<Pets>(|_, cx| cx.notify()),
                 cx.observe_global::<hatch::Hatch>(|_, cx| cx.notify()),
             ],
@@ -249,9 +270,7 @@ impl Studio {
                 library.child(
                     studio_card()
                         .child(heading(t("No companions found yet.")))
-                        .child(note(t(
-                            "Import a folder or .zip, or make a companion with Codex.",
-                        )))
+                        .child(note(t("Import a folder, or make a companion with Codex.")))
                         .child(
                             h_flex()
                                 .gap_2()
@@ -261,13 +280,13 @@ impl Studio {
                         ),
                 )
             })
-            .child(note(t("Drop a .zip or companion folder onto the studio.")))
+            .child(note(t("Drop a companion folder onto the studio.")))
     }
 
     fn inspector(&self, cx: &mut Context<Self>) -> Div {
         let settings = super::settings(cx);
         let enabled = settings.enabled;
-        let size = settings.size;
+        let size = super::size(cx);
         let levels = [
             MessageLevel::All,
             MessageLevel::StatesOnly,
@@ -286,13 +305,43 @@ impl Studio {
                 Some(usize::from(enabled)),
                 |i, _, cx| change_settings(cx, |settings| settings.enabled = *i == 1),
             ))
-            .child(ui::section_label(t("Size")))
-            .child(segmented(
-                "pets-size",
-                &[t("Small"), t("Medium"), t("Large")],
-                PetSize::ALL.iter().position(|option| *option == size),
-                |i, _, cx| change_settings(cx, |settings| settings.size = PetSize::ALL[*i]),
-            ));
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(ui::section_label(t("Size")))
+                    .child({
+                        let label = format!("{}%", size.percent());
+                        note(label.clone()).debug_selector(move || label.clone())
+                    }),
+            )
+            .child(
+                div().debug_selector(|| "pets-size-slider".into()).child(
+                    Slider::new(&self.size_slider)
+                        .horizontal()
+                        .accessibility_label(t("Size")),
+                ),
+            )
+            .child(
+                h_flex().flex_wrap().gap_1().children(
+                    [
+                        ("pets-size-small", t("Small")),
+                        ("pets-size-medium", t("Medium")),
+                        ("pets-size-large", t("Large")),
+                    ]
+                    .into_iter()
+                    .zip(PetSize::ALL)
+                    .map(|((id, label), preset)| {
+                        Button::new(id)
+                            .debug_selector(move || id.into())
+                            .small()
+                            .secondary()
+                            .selected(size == preset)
+                            .label(label)
+                            .on_click(move |_, _, cx| super::set_size(preset, true, cx))
+                    }),
+                ),
+            );
         #[cfg(any(target_os = "macos", windows))]
         let inspector = inspector
             .child(ui::section_label(t("Where")))
@@ -428,6 +477,11 @@ impl Studio {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let percent = f32::from(super::size(cx).percent());
+        if self.size_slider.read(cx).value().start() != percent {
+            self.size_slider
+                .update(cx, |slider, cx| slider.set_value(percent, window, cx));
+        }
         let picked = super::settings(cx).pick(super::packages(cx));
         // Configuration reserves space for its own navigation rail.
         let stacked = window.viewport_size().width < rems(58.).to_pixels(window.rem_size());
@@ -454,7 +508,7 @@ impl Render for Studio {
                     [] => return,
                     _ => {
                         this.picker_error =
-                            Some(t("Drop one .zip or companion folder at a time.").to_owned())
+                            Some(t("Drop one companion folder at a time.").to_owned())
                     }
                 }
                 cx.notify();
@@ -635,128 +689,92 @@ fn segmented(
     div().child(ui::segmented(id, labels, selected, set).border_0())
 }
 
-actions!(osdy_pal_import, [SwitchFormat, OpenPicker]);
+actions!(osdy_pal_import, [OpenPicker]);
 
 struct ImportKeys;
 impl Global for ImportKeys {}
 
-// Several native pickers cannot select both files and directories in one
-// dialog. Keep each choice a distinct action with the format visible up front.
 fn show_import_picker(window: &mut Window, cx: &mut Context<Studio>) {
     const KEYS: &str = "OsdyPalImport";
     if !cx.has_global::<ImportKeys>() {
         cx.bind_keys([
-            KeyBinding::new("tab", SwitchFormat, Some(KEYS)),
-            KeyBinding::new("shift-tab", SwitchFormat, Some(KEYS)),
             KeyBinding::new("enter", OpenPicker, Some(KEYS)),
             KeyBinding::new("space", OpenPicker, Some(KEYS)),
         ]);
         cx.set_global(ImportKeys);
     }
     let view = cx.weak_entity();
-    let folder_focus = cx.focus_handle();
-    let zip_focus = cx.focus_handle();
+    let focus = cx.focus_handle();
     let needs_focus = std::cell::Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
-        // Let the dialog mount and claim its focus before focusing its first choice.
+        // Let the dialog mount and claim its focus before focusing Folder.
         if needs_focus.replace(false) {
-            let initial_focus = folder_focus.clone();
+            let initial_focus = focus.clone();
             window.defer(cx, move |window, cx| {
                 if window.has_active_dialog(cx) {
                     window.focus(&initial_focus, cx);
                 }
             });
         }
-        let choices = [
-            (
-                "pets-import-folder",
-                t("Folder"),
-                t("Contains pet.json and its spritesheet."),
-                IconName::FolderOpen,
-                true,
-                &folder_focus,
-                &zip_focus,
-            ),
-            (
-                "pets-import-zip",
-                t("ZIP file"),
-                t("From Osdy Pal, Codex, Finder, or Explorer."),
-                IconName::Archive,
-                false,
-                &zip_focus,
-                &folder_focus,
-            ),
-        ];
-        dialog
-            .title(t("Import a companion"))
-            .child(v_flex().gap_2().children(choices.map(
-                |(id, label, hint, icon, directory, focus, other)| {
-                    let view = view.clone();
-                    let choose = move |window: &mut Window, cx: &mut App| {
-                        window.close_dialog(cx);
-                        let _ =
-                            view.update(cx, |_, cx| pick_import_path(directory, label, window, cx));
-                    };
-                    let click = choose.clone();
-                    let other = other.clone();
-                    div()
-                        .id(focus)
-                        .track_focus(focus)
-                        .key_context(KEYS)
-                        .on_action(move |_: &SwitchFormat, window, cx| window.focus(&other, cx))
-                        .on_action(move |_: &OpenPicker, window, cx| choose(window, cx))
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(if focus.is_focused(window) {
-                            ui::accent()
-                        } else {
-                            ui::accent().opacity(0.)
-                        })
+        let view = view.clone();
+        let choose = move |window: &mut Window, cx: &mut App| {
+            window.close_dialog(cx);
+            let _ = view.update(cx, |_, cx| pick_import_folder(window, cx));
+        };
+        let click = choose.clone();
+        let label = t("Folder");
+        let hint = t("Contains pet.json and its spritesheet.");
+        dialog.title(t("Import a companion")).child(
+            div()
+                .id(&focus)
+                .track_focus(&focus)
+                .key_context(KEYS)
+                .on_action(move |_: &OpenPicker, window, cx| choose(window, cx))
+                .rounded_lg()
+                .border_1()
+                .border_color(if focus.is_focused(window) {
+                    ui::accent()
+                } else {
+                    ui::accent().opacity(0.)
+                })
+                .child(
+                    Button::new("pets-import-folder")
+                        .debug_selector(|| "pets-import-folder".into())
+                        .secondary()
+                        .w_full()
+                        .h_auto()
+                        .p_3()
+                        .accessibility_label(format!("{label}. {hint}"))
                         .child(
-                            Button::new(id)
-                                .debug_selector(move || id.to_owned())
-                                .secondary()
+                            h_flex()
                                 .w_full()
-                                .h_auto()
-                                .p_3()
-                                .accessibility_label(format!("{label}. {hint}"))
+                                .gap_3()
                                 .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_3()
-                                        .child(Icon::new(icon).small().text_color(ui::muted()))
-                                        .child(
-                                            v_flex()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .text_left()
-                                                .child(
-                                                    heading(label)
-                                                        .debug_selector(move || label.into()),
-                                                )
-                                                .child(
-                                                    note(hint).debug_selector(move || hint.into()),
-                                                ),
-                                        ),
+                                    Icon::new(IconName::FolderOpen)
+                                        .small()
+                                        .text_color(ui::muted()),
                                 )
-                                .on_click(move |_, window, cx| click(window, cx)),
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_left()
+                                        .child(heading(label).debug_selector(move || label.into()))
+                                        .child(note(hint).debug_selector(move || hint.into())),
+                                ),
                         )
-                },
-            )))
+                        .on_click(move |_, window, cx| click(window, cx)),
+                ),
+        )
     });
 }
 
-fn pick_import_path(
-    directory: bool,
-    label: &'static str,
-    window: &mut Window,
-    cx: &mut Context<Studio>,
-) {
+fn pick_import_folder(window: &mut Window, cx: &mut Context<Studio>) {
     let picked = cx.prompt_for_paths(PathPromptOptions {
-        files: !directory,
-        directories: directory,
+        files: false,
+        directories: true,
         multiple: false,
-        prompt: Some(label.into()),
+        prompt: Some(t("Folder").into()),
     });
     cx.spawn_in(window, async move |this, cx| {
         let result = picked.await;
@@ -766,12 +784,8 @@ fn pick_import_path(
                     let Some(path) = paths.into_iter().next() else {
                         return;
                     };
-                    if directory || is_zip(&path) {
-                        super::import(path, cx);
-                        None
-                    } else {
-                        Some(t("Choose a .zip file.").to_owned())
-                    }
+                    super::import(path, cx);
+                    None
                 }
                 Ok(Err(error)) => Some(error.to_string()),
                 _ => return,

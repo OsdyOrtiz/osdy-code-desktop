@@ -319,7 +319,7 @@ impl PetOverlay {
         drag.pointer = position;
         let mut settings = super::settings(cx).clone();
         let viewport = window.viewport_size();
-        let offset = drag.offset(pet_size(settings.size.scale(), viewport), viewport);
+        let offset = drag.offset(pet_size(super::size(cx).scale(), viewport), viewport);
         if settings.position != Some(offset) {
             settings.position = Some(offset);
             super::set(settings, cx);
@@ -358,7 +358,7 @@ impl Render for PetOverlay {
             .as_ref()
             .map_or(viewport, |sprite| sprite.viewport());
         let settings = super::settings(cx);
-        let pet = pet_size(settings.size.scale(), viewport);
+        let pet = pet_size(super::size(cx).scale(), viewport);
         let (right, bottom) = self.drag.as_ref().map_or_else(
             || {
                 clamped(

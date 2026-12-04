@@ -132,8 +132,7 @@ fn sync(cx: &mut App) {
         }
         cx.update_global::<Desktop, _>(|desktop, _| desktop.window = None);
     }
-    let settings = super::settings(cx);
-    let size = dimensions(settings.size);
+    let size = dimensions(super::size(cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(size, cx)),
         kind: WindowKind::PopUp,
@@ -211,7 +210,7 @@ struct Drag {
 impl Sprite {
     pub(super) fn new(window: &Window, cx: &mut Context<PetOverlay>) -> Self {
         let settings = super::settings(cx);
-        let size = settings.size;
+        let size = super::size(cx);
         if !pet_window::initialize(window) {
             // The headless GPUI test backend has no native handle.
             return Self {
@@ -310,7 +309,7 @@ impl Sprite {
         let Some(mut sample) = pet_window::sample(window) else {
             return (None, false);
         };
-        let size = super::settings(cx).size;
+        let size = super::size(cx);
         let mut changed = size != self.size;
         if changed {
             self.size = size;

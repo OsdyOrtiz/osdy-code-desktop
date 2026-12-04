@@ -12,11 +12,9 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use gentle_core::pet_archive;
-
 use gentle_core::pets::{
-    self, COLUMNS, Cell, DeleteIdentity, PetError, PetLocation, PetPackage, PetSource, PetState,
-    Settings, SpriteVersion,
+    self, COLUMNS, Cell, DeleteIdentity, PetError, PetLocation, PetPackage, PetSize, PetSource,
+    PetState, Settings, SpriteVersion,
 };
 use gpui_kit::*;
 
@@ -67,6 +65,8 @@ impl Sheet {
 
 pub struct Pets {
     settings: Settings,
+    /// Live slider position until release; other settings writes ignore it.
+    preview_size: Option<PetSize>,
     /// All packages in source order, including hidden or shadowed ones.
     found: Vec<PetPackage>,
     packages: Vec<PetPackage>,
@@ -87,8 +87,8 @@ pub struct Pets {
 
 impl Global for Pets {}
 
-// The archive importer uses the same staging folder as folder import and
-// Codex generation. Serialize writes across all application windows.
+// Folder import and Codex generation share a staging folder. Serialize
+// store writes across all application windows.
 static STORE: Mutex<()> = Mutex::new(());
 
 fn with_store<T>(action: impl FnOnce() -> T) -> T {
@@ -153,6 +153,7 @@ fn init_state(path: Option<&Path>, cx: &mut App) {
         .unwrap_or_default();
     cx.set_global(Pets {
         settings,
+        preview_size: None,
         found: Vec::new(),
         packages: Vec::new(),
         saved: None,
@@ -198,6 +199,7 @@ pub(crate) fn install_test_pet(store: PathBuf, cx: &mut App) {
             pet: Some(package.manifest.id.clone()),
             ..Settings::default()
         },
+        preview_size: None,
         sheet: Some(Arc::new(Sheet {
             package: package.clone(),
             version,
@@ -240,6 +242,31 @@ static OFF: std::sync::LazyLock<Settings> = std::sync::LazyLock::new(Settings::d
 
 pub fn settings(cx: &App) -> &Settings {
     cx.try_global::<Pets>().map_or(&OFF, |p| &p.settings)
+}
+
+fn size(cx: &App) -> PetSize {
+    cx.try_global::<Pets>().map_or(PetSize::default(), |p| {
+        p.preview_size.unwrap_or(p.settings.size)
+    })
+}
+
+fn set_size(size: PetSize, persist: bool, cx: &mut App) {
+    if !cx.has_global::<Pets>() {
+        return;
+    }
+    if persist {
+        let mut settings = settings(cx).clone();
+        let changed = settings.size != size;
+        if cx.global::<Pets>().preview_size.is_some() {
+            cx.update_global::<Pets, _>(|p, _| p.preview_size = None);
+        }
+        if changed {
+            settings.size = size;
+            set(settings, cx);
+        }
+    } else if self::size(cx) != size {
+        cx.update_global::<Pets, _>(|p, _| p.preview_size = Some(size));
+    }
 }
 
 pub fn desktop_placement(cx: &App) -> bool {
@@ -548,7 +575,7 @@ fn is_zip(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
 }
 
-/// Validate a folder or archive and install it into the app's own pet store.
+/// Validate a folder and install it into the app's own pet store.
 fn import(path: PathBuf, cx: &mut App) {
     if !cx.has_global::<Pets>() {
         return;
@@ -563,13 +590,10 @@ fn import(path: PathBuf, cx: &mut App) {
     };
     cx.update_global::<Pets, _>(|p, _| p.import_notice = None);
     let task = cx.background_executor().spawn(async move {
-        with_store(|| {
-            if is_zip(&path) && !path.is_dir() {
-                pet_archive::import_archive(&path, &dest).map_err(|err| err.to_string())
-            } else {
-                pets::import_package(&path, &dest).map_err(|err| err.to_string())
-            }
-        })
+        if is_zip(&path) && !path.is_dir() {
+            return Err("Unzip the archive, then import the folder.".into());
+        }
+        with_store(|| pets::import_package(&path, &dest).map_err(|err| err.to_string()))
     });
     cx.spawn(async move |cx| {
         let result = task.await;

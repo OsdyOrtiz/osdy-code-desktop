@@ -3516,10 +3516,11 @@ pub(super) mod tests {
                     .iter()
                     .map(|pet| (pet.manifest.id.as_str(), pet.manifest.display_name.as_str()))
                     .collect::<Vec<_>>(),
-                [("duodong", "Lilo"), ("pi", "Pi")]
+                [("duodong", "Lilo"), ("osdy-bit", "Osdy Bit"), ("pi", "Pi")]
             );
             for (row, selected) in [
                 ("pets-library-duodong", "pets-library-selected-duodong"),
+                ("pets-library-osdy-bit", "pets-library-selected-osdy-bit"),
                 ("pets-library-pi", "pets-library-selected-pi"),
             ] {
                 assert!(cx.debug_bounds(row).is_some());
@@ -3559,14 +3560,22 @@ pub(super) mod tests {
                 let reimport =
                     pet_archive::import_archive(&archive, &archive_dir.join("round-trip")).unwrap();
                 assert_eq!(reimport.manifest, pet.manifest);
-                assert_eq!(pet.manifest.version, SpriteVersion::V1);
+                let expected = if id == "osdy-bit" {
+                    SpriteVersion::V2
+                } else {
+                    SpriteVersion::V1
+                };
+                assert_eq!(pet.manifest.version, expected);
                 let sheet = reimport.spritesheet().unwrap();
                 assert_eq!(
                     std::fs::read(reimport.dir().unwrap().join("pet.json")).unwrap(),
                     files.manifest.as_bytes()
                 );
                 assert_eq!(std::fs::read(&sheet).unwrap(), files.spritesheet);
-                assert_eq!(image::image_dimensions(&sheet).unwrap(), (1536, 1872));
+                assert_eq!(
+                    image::image_dimensions(&sheet).unwrap(),
+                    expected.atlas_size()
+                );
 
                 cx.update(|_, cx| {
                     let mut settings = pets::settings(cx).clone();
@@ -3578,7 +3587,10 @@ pub(super) mod tests {
                 cx.update(|_, cx| {
                     let sheet = pets::sheet(cx).expect("embedded artwork decoded");
                     assert!(sheet.cell(Cell { column: 0, row: 0 }).is_some());
-                    assert!(sheet.cell(Cell { column: 0, row: 9 }).is_none());
+                    assert_eq!(
+                        sheet.cell(Cell { column: 0, row: 9 }).is_some(),
+                        expected == SpriteVersion::V2
+                    );
                 });
                 assert!(cx.debug_bounds("pets-stage-pose-idle").is_some());
                 assert!(cx.debug_bounds("pet-overlay").is_some());
@@ -4027,9 +4039,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn pets_studio_import_choices_explain_formats_and_open_matching_pickers(
-        cx: &mut TestAppContext,
-    ) {
+    fn pets_studio_import_offers_only_the_folder_picker(cx: &mut TestAppContext) {
         use crate::features::pets;
         use crate::shared::i18n::with_test_language;
         use gentle_core::i18n::Language;
@@ -4039,31 +4049,24 @@ pub(super) mod tests {
                 let settings = path.join("settings.json");
                 cx.update(|_, cx| pets::init_test_catalog(settings.clone(), cx));
                 open_pets_studio(workspace, cx);
-                for (keys, label, directory) in
-                    [("enter", "Folder", true), ("tab enter", "ZIP file", false)]
-                {
-                    click_pets(cx, "pets-import");
-                    for text in [
-                        "Folder",
-                        "Contains pet.json and its spritesheet.",
-                        "ZIP file",
-                        "From Osdy Pal, Codex, Finder, or Explorer.",
-                    ] {
-                        assert!(cx.debug_bounds(text).is_some(), "missing {text}");
-                    }
-                    cx.simulate_keystrokes(keys);
-                    cx.run_until_parked();
-                    assert!(cx.did_prompt_for_paths(), "missing picker for {label}");
-                    cx.simulate_path_prompt_response(|options| {
-                        assert_eq!(options.prompt.as_deref(), Some(label));
-                        assert_eq!(options.directories, directory);
-                        assert_eq!(options.files, !directory);
-                        assert!(!options.multiple);
-                        None
-                    });
-                    cx.run_until_parked();
-                    assert!(cx.debug_bounds(label).is_none());
-                }
+                click_pets(cx, "pets-import");
+                assert!(cx.debug_bounds("Folder").is_some());
+                assert!(
+                    cx.debug_bounds("Contains pet.json and its spritesheet.")
+                        .is_some()
+                );
+                assert!(cx.debug_bounds("pets-import-zip").is_none());
+                assert!(cx.debug_bounds("ZIP file").is_none());
+                cx.simulate_keystrokes("enter");
+                cx.run_until_parked();
+                assert!(cx.did_prompt_for_paths());
+                cx.simulate_path_prompt_response(|options| {
+                    assert_eq!(options.prompt.as_deref(), Some("Folder"));
+                    assert!(options.directories && !options.files && !options.multiple);
+                    None
+                });
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("Folder").is_none());
                 assert!(!settings.exists());
                 assert!(!path.join("pets").exists());
                 cx.update(|_, cx| {
@@ -4135,7 +4138,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn pets_studio_rejects_invalid_zip_without_changing_the_store(cx: &mut TestAppContext) {
+    fn pets_studio_rejects_invalid_folder_without_changing_the_store(cx: &mut TestAppContext) {
         use crate::features::pets;
         use std::fs;
 
@@ -4143,29 +4146,23 @@ pub(super) mod tests {
             let store = path.join("pets");
             fs::create_dir(&store).unwrap();
             fs::write(store.join("existing"), b"untouched").unwrap();
-            // An empty ZIP has a valid end-of-central-directory record but no pet.
-            let zip = dunce::canonicalize(path).unwrap().join("invalid.zip");
-            let mut empty_zip = [0; 22];
-            empty_zip[..4].copy_from_slice(b"PK\x05\x06");
-            fs::write(&zip, empty_zip).unwrap();
+            let invalid = path.join("invalid");
+            fs::create_dir(&invalid).unwrap();
+            fs::write(invalid.join("pet.json"), b"{}").unwrap();
             let before = cx.update(|_, cx| {
                 pets::install_test_pet(path.join("settings.json"), cx);
                 pets::settings(cx).clone()
             });
             open_pets_studio(workspace, cx);
             click_pets(cx, "pets-import");
-            click_pets(cx, "pets-import-zip");
+            click_pets(cx, "pets-import-folder");
             assert!(cx.did_prompt_for_paths());
             cx.simulate_path_prompt_response(|options| {
-                assert!(options.files && !options.directories && !options.multiple);
-                Some(vec![zip])
+                assert!(!options.files && options.directories && !options.multiple);
+                Some(vec![invalid])
             });
             cx.run_until_parked();
             assert!(cx.debug_bounds("pets-import-error").is_some());
-            assert!(
-                cx.debug_bounds("Put pet.json at the root or inside one folder in the ZIP.")
-                    .is_some()
-            );
             cx.update(|_, cx| assert_eq!(pets::settings(cx), &before));
             assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
             assert_eq!(fs::read(store.join("existing")).unwrap(), b"untouched");
@@ -4202,23 +4199,27 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn pets_studio_drop_imports_the_zip_selects_it_and_offers_export(cx: &mut TestAppContext) {
+    fn pets_studio_does_not_import_a_dropped_zip(cx: &mut TestAppContext) {
         use crate::features::pets;
+        use crate::shared::i18n::t;
         use gpui_kit::{ExternalPaths, FileDropEvent};
 
         with_manual_workspace(cx, |workspace, path, cx| {
             let path = dunce::canonicalize(path).unwrap();
-            let zip = path.join("second-pet.zip");
-            cx.update(|_, cx| {
-                pets::install_test_pet(path.join("settings.json"), cx);
+            let store = path.join("settings.json");
+            let zip = path.join("second-pet.ZIP");
+            let before = cx.update(|_, cx| {
+                pets::install_test_pet(store.clone(), cx);
                 pets::add_test_package(&path, cx);
                 let mut settings = pets::settings(cx).clone();
                 settings.enabled = false;
-                pets::set(settings, cx);
+                pets::set(settings.clone(), cx);
                 let source = &pets::packages(cx)[1];
                 gentle_core::pet_archive::export_package(source, &zip).unwrap();
+                settings
             });
             open_pets_studio(workspace, cx);
+            let saved = std::fs::read(&store).unwrap();
             let position = cx.debug_bounds("settings-page-osdy-pal").unwrap().center();
             cx.simulate_event(FileDropEvent::Entered {
                 position,
@@ -4227,19 +4228,117 @@ pub(super) mod tests {
             cx.simulate_event(FileDropEvent::Submit { position });
             cx.run_until_parked();
 
-            assert!(cx.debug_bounds("pets-import-success").is_some());
+            assert!(cx.debug_bounds("pets-import-success").is_none());
             assert!(
-                cx.debug_bounds("pets-library-selected-second-pet")
+                cx.debug_bounds(t("Unzip the archive, then import the folder."))
                     .is_some()
             );
+            assert!(
+                cx.debug_bounds("pets-library-selected-second-pet")
+                    .is_none()
+            );
+            cx.update(|_, cx| assert_eq!(pets::settings(cx), &before));
+            assert!(!path.join("pets").exists());
+            assert_eq!(std::fs::read(store).unwrap(), saved);
+        });
+    }
+
+    #[gpui::test]
+    fn pets_size_slider_resizes_preview_and_live_pal_and_saves_on_release(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use crate::shared::themes;
+        use gpui_kit::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px, size,
+        };
+        use serde_json::json;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let store = path.join("settings.json");
             cx.update(|_, cx| {
-                assert_eq!(pets::settings(cx).pet.as_deref(), Some("second-pet"));
-                assert!(pets::settings(cx).enabled);
+                pets::install_test_pet(store.clone(), cx);
+                pets::set(pets::settings(cx).clone(), cx);
             });
-            assert!(path.join("pets/second-pet/pet.json").is_file());
-            assert!(path.join("pets/second-pet/atlas.png").is_file());
-            click_pets(cx, "pets-export");
-            assert!(cx.did_prompt_for_new_path());
+            open_pets_studio(workspace, cx);
+            cx.simulate_resize(size(px(1440.), px(1050.)));
+            cx.run_until_parked();
+            let slider = cx.debug_bounds("pets-size-slider").expect("size slider");
+            let start = point(
+                slider.origin.x + slider.size.width * (30. / 125.),
+                slider.center().y,
+            );
+            let modifiers = Modifiers::none();
+            let on_disk = || themes::read_key(&store, "pets").unwrap()["size"].clone();
+            let initial = on_disk();
+            let original_preview = cx.debug_bounds("pets-stage-artwork").unwrap().size;
+            assert!(cx.debug_bounds("pet-overlay").is_some());
+            cx.simulate_event(MouseMoveEvent {
+                position: start,
+                modifiers,
+                pressed_button: None,
+            });
+            cx.run_until_parked();
+            cx.simulate_event(MouseDownEvent {
+                position: start,
+                button: MouseButton::Left,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            });
+            // Let GPUI recognize the drag while the pointer is still on the control.
+            cx.simulate_event(MouseMoveEvent {
+                position: slider.center(),
+                modifiers,
+                pressed_button: Some(MouseButton::Left),
+            });
+            cx.run_until_parked();
+            for (x, label, larger) in [
+                (slider.origin.x + px(0.1), "25%", false),
+                (slider.origin.x + slider.size.width - px(0.1), "150%", true),
+            ] {
+                let position = point(x, start.y);
+                cx.simulate_event(MouseMoveEvent {
+                    position,
+                    modifiers,
+                    pressed_button: Some(MouseButton::Left),
+                });
+                cx.run_until_parked();
+                assert!(
+                    cx.debug_bounds(label).is_some(),
+                    "slider did not reach {label}; slider bounds {slider:?}, current 55% label {:?}",
+                    cx.debug_bounds("55%"),
+                );
+                let preview = cx.debug_bounds("pets-stage-artwork").unwrap().size;
+                let live = cx.debug_bounds("pet-overlay").unwrap().size;
+                if larger {
+                    assert!(preview.height > original_preview.height);
+                    assert_eq!(live, size(px(288.), px(312.)));
+                } else {
+                    assert!(preview.height < original_preview.height);
+                    assert_eq!(live, size(px(48.), px(52.)));
+                }
+                assert_eq!(on_disk(), initial);
+            }
+            cx.simulate_event(MouseUpEvent {
+                position: point(slider.origin.x + slider.size.width - px(1.), start.y),
+                button: MouseButton::Left,
+                modifiers,
+                click_count: 1,
+            });
+            cx.run_until_parked();
+            assert_eq!(on_disk(), json!(150));
+            cx.update(|_, cx| pets::init_test_catalog(store.clone(), cx));
+            cx.run_until_parked();
+            cx.update(|_, cx| assert_eq!(pets::settings(cx).to_json()["size"], json!(150)));
+
+            for (button, key, percent) in [
+                ("pets-size-small", "small", "40%"),
+                ("pets-size-medium", "medium", "55%"),
+                ("pets-size-large", "large", "75%"),
+            ] {
+                click_pets(cx, button);
+                assert!(cx.debug_bounds(percent).is_some());
+                assert_eq!(on_disk(), json!(key));
+            }
         });
     }
 
