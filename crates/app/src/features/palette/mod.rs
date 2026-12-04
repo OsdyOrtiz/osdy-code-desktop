@@ -35,6 +35,7 @@ pub enum PaletteAction {
     Profiles,
     Sessions,
     Usage,
+    WhatsNew,
     Docs,
     History,
     Devices,

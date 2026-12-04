@@ -9,12 +9,24 @@ use std::time::Duration;
 use super::release::{Release, hex, parse_release};
 use super::{Phase, Problem, SUMS, fail};
 
-const LATEST_API: &str = "https://api.github.com/repos/OsdyOrtiz/osdy-code-desktop/releases/latest";
+pub(crate) const RELEASES_API: &str =
+    "https://api.github.com/repos/OsdyOrtiz/osdy-code-desktop/releases";
 const USER_AGENT: &str = concat!("gentle-shell-gpui/", env!("CARGO_PKG_VERSION"));
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn agent(download: bool) -> ureq::Agent {
-    let config = ureq::Agent::config_builder().http_status_as_error(false);
+    http_agent(download, false)
+}
+
+pub(crate) fn notes_agent() -> ureq::Agent {
+    http_agent(false, true)
+}
+
+fn http_agent(download: bool, no_redirects: bool) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder().http_status_as_error(false);
+    if no_redirects {
+        config = config.max_redirects(0);
+    }
     let config = if download {
         config
             .timeout_connect(Some(Duration::from_secs(20)))
@@ -41,22 +53,28 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<ureq::http::Response<ureq::Body
     }
 }
 
+pub(crate) fn github_get(
+    agent: &ureq::Agent,
+    url: &str,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    agent
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call()
+}
+
 pub(super) fn fetch_release() -> Result<Release, Problem> {
     fetch_release_with(|url| {
-        agent(false)
-            .get(url)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .call()
-            .map_err(|e| Problem::new("Couldn't reach GitHub").cause(e))
+        github_get(&agent(false), url).map_err(|e| Problem::new("Couldn't reach GitHub").cause(e))
     })
 }
 
 fn fetch_release_with(
     request: impl FnOnce(&str) -> Result<ureq::http::Response<ureq::Body>, Problem>,
 ) -> Result<Release, Problem> {
-    let mut response = request(LATEST_API)?;
+    let mut response = request(&format!("{RELEASES_API}/latest"))?;
     match response.status().as_u16() {
         200..=299 => {}
         404 => return Err(Problem::new("No release has been published yet.")),

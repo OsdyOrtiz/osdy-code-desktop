@@ -20,6 +20,8 @@ How Osdy Code Desktop connects to Gentle Shell (the `gentle-shell --mode rpc` ba
 | Gentle Shell update | `features/updates/`, `settings/upgrade.rs`, `state::desktop::reads` | Gentle Desktop RPC (`get_update_status`) when the active agent tab's backend advertises it; HTTPS (npm registry) otherwise |
 | Gentle Shell status | `settings/shell_status.rs`, `settings/pages/general.rs`, `state::desktop::reads` | Gentle Desktop RPC (`get_status`) when the active agent tab's backend advertises it; nothing shown otherwise (there was no structured status before) |
 | App update | `features/app_update/` | HTTPS (GitHub releases) |
+| What's new | `features/whats_new/`, `gentle_core::whats_new` | Anonymous GitHub Releases API GETs; app-owned `settings.json` |
+
 | First-run installers | `features/setup/`, `features/onboarding/` | Processes, HTTPS |
 | Git | `features/git/` | `git` process |
 | Gentle Design canvas | `features/browser/`, `state::desktop::design` | Gentle Desktop RPC (`get_design_canvas`, `design_canvas`) when the backend advertises it; legacy `notify` text and `gentle_design` result; system web view |
@@ -33,6 +35,12 @@ How Osdy Code Desktop connects to Gentle Shell (the `gentle-shell --mode rpc` ba
 | Generative UI (`gentle_ui`) | `features/genui/` (`extension.rs`, `gentle-ui.ts`), `gentle_core::genui` | Pi extension the app writes and passes with `--extension`; `gentle_ui` tool results, `gentle-ui.event` custom messages and `gentle-ui.outcome` widget lines in; `/gentle-ui:event` prompt out |
 
 Common rule: every child process is created with `pi_rpc::command` (never `std::process::Command::new` directly) and, if it needs to find the user's tools, it gets `pi_rpc::child_path()` as `PATH`.
+
+## What's new: desktop release notes
+
+The Desktop owns `whatsNew: {"seen": "X.Y.Z"}` in its own `settings.json`. It uses the shared settings writer, not Gentle Shell's configuration, `onboarding.version`, or the updater cache. A new installation records its version silently; an existing profile with no marker sees the installed version once. Closing the overlay records the installed version, including after an offline fetch. A downgrade never rolls back the marker.
+
+The overlay makes background HTTPS GETs to `api.github.com/repos/OsdyOrtiz/osdy-code-desktop/releases`, using `/tags/vX.Y.Z` (or the unprefixed tag) for the installed release, and the paginated list for intermediate stable releases. It never uses `/latest`, reads no token, follows no redirects, and stops on rate limits. The UI renders GitHub's original Markdown with literal HTML and no image loads; only HTTP(S) links can open in the system browser.
 
 ## Launcher: `crates/pi-rpc/src/launch.rs`
 

@@ -272,30 +272,37 @@ fn bind_keys(cx: &mut App) {
 pub(crate) fn set_menus(cx: &mut App) {
     use crate::shared::i18n::t;
 
-    cx.set_menus(vec![Menu {
-        name: "Osdy Code".into(),
-        items: vec![
-            MenuItem::action(t("New Tab"), NewTab),
-            MenuItem::action(t("New Terminal Tab"), NewTerminalTab),
-            MenuItem::action(t("New Canvas Tab"), NewCanvasTab),
-            MenuItem::action(t("New browser tab"), NewBrowserTab),
-            MenuItem::action(t("New Browser Card"), NewBrowserCard),
-            MenuItem::action(t("New Pane (Tiled)"), TilePane),
-            MenuItem::action(t("Split Right"), SplitRight),
-            MenuItem::action(t("Split Down"), SplitDown),
-            MenuItem::action(t("Close Pane"), ClosePane),
-            MenuItem::action(t("Close Tab"), CloseTab),
-            MenuItem::action(t("Reopen Closed Pane"), ReopenClosed),
-            MenuItem::separator(),
-            MenuItem::action(t("Toggle Sidebar"), ToggleSidebar),
-            MenuItem::action(t("Configuration…"), workspace::OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action(t("Zoom In"), ZoomIn),
-            MenuItem::action(t("Zoom Out"), ZoomOut),
-            MenuItem::action(t("Actual Size"), ActualSize),
-            MenuItem::separator(),
-            MenuItem::action(t("Quit Osdy Code"), Quit),
-        ],
-        disabled: false,
-    }]);
+    cx.set_menus(vec![
+        Menu {
+            name: "Osdy Code".into(),
+            items: vec![
+                MenuItem::action(t("New Tab"), NewTab),
+                MenuItem::action(t("New Terminal Tab"), NewTerminalTab),
+                MenuItem::action(t("New Canvas Tab"), NewCanvasTab),
+                MenuItem::action(t("New browser tab"), NewBrowserTab),
+                MenuItem::action(t("New Browser Card"), NewBrowserCard),
+                MenuItem::action(t("New Pane (Tiled)"), TilePane),
+                MenuItem::action(t("Split Right"), SplitRight),
+                MenuItem::action(t("Split Down"), SplitDown),
+                MenuItem::action(t("Close Pane"), ClosePane),
+                MenuItem::action(t("Close Tab"), CloseTab),
+                MenuItem::action(t("Reopen Closed Pane"), ReopenClosed),
+                MenuItem::separator(),
+                MenuItem::action(t("Toggle Sidebar"), ToggleSidebar),
+                MenuItem::action(t("Configuration…"), workspace::OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action(t("Zoom In"), ZoomIn),
+                MenuItem::action(t("Zoom Out"), ZoomOut),
+                MenuItem::action(t("Actual Size"), ActualSize),
+                MenuItem::separator(),
+                MenuItem::action(t("Quit Osdy Code"), Quit),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: t("Help").into(),
+            items: vec![MenuItem::action(t("What's new"), workspace::OpenWhatsNew)],
+            disabled: false,
+        },
+    ]);
 }

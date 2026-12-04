@@ -35,6 +35,7 @@ pub mod tower;
 pub mod updates;
 pub mod usage;
 pub mod welcome;
+pub(crate) mod whats_new;
 pub mod workspace;
 pub mod workspaces;
 pub mod worktrees;

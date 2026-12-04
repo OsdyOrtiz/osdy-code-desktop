@@ -37,6 +37,7 @@ use crate::features::settings::{SettingsEvent, SettingsView};
 use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
+use crate::features::whats_new::{self, WhatsNewView};
 use crate::features::workspaces::{
     self, Badge, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
 };
@@ -128,6 +129,7 @@ actions!(
         OpenPalette,
         OpenWorkspaces,
         OpenSettings,
+        OpenWhatsNew,
         OpenExplorer,
         CloseOverlay,
         Quit
@@ -154,6 +156,7 @@ enum Overlay {
     Palette(Entity<PaletteView>),
     Explorer(Entity<ExplorerView>),
     Usage(Entity<UsageView>),
+    WhatsNew(Entity<WhatsNewView>),
     WorkspaceAgents(Entity<workspace_agents::WorkspaceAgentsView>),
     Memory(Entity<MemoryView>),
     Docs(Entity<DocsView>),
@@ -730,7 +733,9 @@ impl Workspace {
         // at the machine itself while its banner writes in), so the chat
         // never flashes underneath. Later, something required missing: the
         // onboarding screen, once the checks (blocking; PATH probes) return.
-        if crate::features::setup::first_run() {
+        let first_run = crate::features::setup::first_run();
+        whats_new::init(!first_run, cx);
+        if first_run {
             this.open_welcome(None, window, cx);
         } else {
             cx.spawn_in(window, async move |this, cx| {
@@ -763,13 +768,12 @@ impl Workspace {
                     cx.background_executor().timer(POLL).await;
                 }
                 let probe = cx.background_executor().spawn(async { Probe::run() }).await;
-                if !probe.needs_onboarding() {
-                    return;
-                }
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if this.overlay.is_none() {
+                    if probe.needs_onboarding() && this.overlay.is_none() {
                         this.open_onboarding(Some(probe), window, cx);
                     }
+                    whats_new::health_checked(cx);
+                    this.maybe_open_whats_new(window, cx);
                 });
             })
             .detach();

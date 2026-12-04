@@ -1150,6 +1150,150 @@ pub(super) mod tests {
         });
     }
 
+    struct WhatsNewScratch(PathBuf);
+
+    impl WhatsNewScratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "osdy-whats-new-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn settings(&self) -> PathBuf {
+            self.0.join("settings.json")
+        }
+    }
+
+    impl Drop for WhatsNewScratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn whats_new_action_fetches_notes_retries_and_saves_on_close(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use gentle_core::whats_new::ReleaseNotes;
+        use gpui_kit::{Modifiers, VisualTestContext};
+
+        use super::super::{CloseOverlay, OpenWhatsNew};
+        use crate::features::whats_new;
+
+        let scratch = WhatsNewScratch::new();
+        let settings = scratch.settings();
+        let before = serde_json::json!({"unrelated": true, "whatsNew": {"seen": "2.2.0"}});
+        std::fs::write(&settings, before.to_string()).unwrap();
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let attempts = requests.clone();
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            whats_new::inject(
+                settings.clone(),
+                "2.4.0",
+                Some("2.2.0"),
+                move || {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(());
+                    }
+                    Ok([("2.4.0", "## Highlights\n\n- A change"), ("2.3.0", "")]
+                        .into_iter()
+                        .map(|(version, body)| ReleaseNotes {
+                            version: version.into(),
+                            title: String::new(),
+                            body: body.into(),
+                            html_url: String::new(),
+                            published_at: Some("2026-02-01T01:00:00Z".into()),
+                        })
+                        .collect())
+                },
+                cx,
+            );
+        });
+        // The inert workspace starts in a hidden root; mount the actual render
+        // tree so the same action listener as the Help menu handles dispatch.
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| gpui_kit::base::Root::new(workspace.clone(), window, cx))
+            })
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        workspace.update_in(&mut cx, |ws, window, cx| ws.focus_active(window, cx));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.dispatch_action(Box::new(OpenWhatsNew), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("whats-new-screen").is_some());
+        let retry = cx
+            .debug_bounds("whats-new-retry")
+            .expect("failure offers Retry");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&settings).unwrap())
+                .unwrap(),
+            before
+        );
+        cx.simulate_click(retry.center(), Modifiers::none());
+        cx.run_until_parked();
+        let recent = cx.debug_bounds("whats-new-2.4.0").expect("installed notes");
+        let prior = cx
+            .debug_bounds("whats-new-2.3.0")
+            .expect("intermediate notes");
+        assert!(recent.top() < prior.top());
+        assert!(cx.debug_bounds("whats-new-retry").is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        cx.update(|window, cx| window.dispatch_action(Box::new(CloseOverlay), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("whats-new-screen").is_none());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&settings).unwrap())
+                .unwrap(),
+            serde_json::json!({"unrelated": true, "whatsNew": {"seen": "2.4.0"}})
+        );
+    }
+
+    #[gpui::test]
+    fn whats_new_waits_for_welcome_and_onboarding(cx: &mut TestAppContext) {
+        let scratch = WhatsNewScratch::new();
+        let settings = scratch.settings();
+        with_workspace(cx, vec![space_with("A", &[])], 0, move |ws, window, cx| {
+            crate::features::whats_new::inject(
+                settings.clone(),
+                "2.4.0",
+                Some("2.3.0"),
+                || Ok(Vec::new()),
+                cx,
+            );
+            ws.open_welcome(None, window, cx);
+            ws.maybe_open_whats_new(window, cx);
+            assert!(matches!(ws.overlay, Some((Overlay::Welcome(_), _))));
+            ws.open_onboarding(None, window, cx);
+            ws.maybe_open_whats_new(window, cx);
+            assert!(matches!(ws.overlay, Some((Overlay::Onboarding(_), _))));
+            assert!(!settings.exists());
+            ws.close_overlay(window, cx);
+            ws.maybe_open_whats_new(window, cx);
+            assert!(matches!(ws.overlay, Some((Overlay::WhatsNew(_), _))));
+            ws.close_overlay(window, cx);
+            ws.maybe_open_whats_new(window, cx);
+            assert!(ws.overlay.is_none());
+        });
+    }
+
     #[gpui::test]
     fn files_sidebar_follows_active_worktree(cx: &mut TestAppContext) {
         use crate::app::integration::attach_sidebar;
