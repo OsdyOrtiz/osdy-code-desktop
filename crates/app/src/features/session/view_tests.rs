@@ -5058,6 +5058,48 @@ fn a_booting_tab_shows_the_models_its_backend_answered_last(cx: &mut TestAppCont
     assert!(names(cx).is_empty());
 }
 
+/// Profiles opened before the tab's backend answered `get_available_models`
+/// (just after connecting a provider) takes the list once it arrives,
+/// instead of keeping the empty one it opened with.
+#[gpui::test]
+fn profiles_follows_the_models_its_tab_loads_later(cx: &mut TestAppContext) {
+    use crate::features::profiles::ProfilesView;
+    use gpui_kit::AppContext as _;
+
+    let (view, cx) = tab(cx);
+    let cwd = std::env::temp_dir().join(format!(
+        "gentle-profiles-models-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&cwd).unwrap();
+    let session = view.clone();
+    let dir = cwd.clone();
+    let profiles = cx.update(|window, cx| {
+        cx.new(|cx| ProfilesView::new(dir, Vec::new(), Some(session), window, cx))
+    });
+    assert!(profiles.read_with(cx, |p, _| p.model_ids()).is_empty());
+
+    view.update(cx, |view, cx| {
+        view.models.available = vec![
+            super::state::ModelInfo::parse(
+                &json!({"provider": "anthropic", "id": "claude", "name": "Claude"}),
+            )
+            .unwrap(),
+        ];
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        profiles.read_with(cx, |p, _| p.model_ids()),
+        ["anthropic/claude"]
+    );
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
 /// A tab keeps the list it already has (a restart of the same tab) rather
 /// than taking another tab's.
 #[gpui::test]

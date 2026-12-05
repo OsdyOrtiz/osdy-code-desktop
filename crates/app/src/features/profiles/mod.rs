@@ -441,6 +441,27 @@ impl ProfilesView {
         cx.notify();
     }
 
+    /// The models `session` offers now, in the order its picker shows them.
+    pub fn session_models(session: &Entity<SessionView>, cx: &App) -> Vec<ModelChoice> {
+        session
+            .read(cx)
+            .model_choices()
+            .into_iter()
+            .map(|(provider, id, name, reasoning)| ModelChoice {
+                provider,
+                id,
+                name,
+                reasoning,
+            })
+            .collect()
+    }
+
+    /// The route ids of the models the screen offers, in order.
+    #[cfg(test)]
+    pub(crate) fn model_ids(&self) -> Vec<String> {
+        self.models.iter().map(ModelChoice::route_id).collect()
+    }
+
     /// The tab's session changed: follow its profile binding, decide the
     /// path once its Shell has said, and on the RPC path take the answers and
     /// store changes meant for the screen.
@@ -451,6 +472,13 @@ impl ProfilesView {
         let in_session = session.read(cx).session_profile().map(str::to_string);
         if in_session != self.in_session {
             self.in_session = in_session;
+            cx.notify();
+        }
+        // The tab's backend answers `get_available_models` after the screen
+        // opened (a fresh start, or a reload after connecting a provider).
+        let models = Self::session_models(&session, cx);
+        if *self.models != models {
+            self.models = Rc::new(models);
             cx.notify();
         }
         match self.backend {

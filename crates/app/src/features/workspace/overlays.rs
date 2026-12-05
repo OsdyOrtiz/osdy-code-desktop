@@ -537,16 +537,8 @@ impl Workspace {
         };
         let models = self
             .active_session()
-            .map(|t| t.read(cx).model_choices())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(provider, id, name, reasoning)| ModelChoice {
-                provider,
-                id,
-                name,
-                reasoning,
-            })
-            .collect();
+            .map(|t| ProfilesView::session_models(&t, cx))
+            .unwrap_or_default();
         let session = self.active_session();
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
         let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
