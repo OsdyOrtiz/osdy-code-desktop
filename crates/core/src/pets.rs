@@ -4,7 +4,7 @@
 //! A pet is a folder with a `pet.json` manifest and a spritesheet. Version 2
 //! sheets are 8 columns by 11 rows of 192x208 cells (1536x2288); version 1
 //! sheets have the first 9 rows only (1536x1872). Rows 0-8 are animation
-//! states; rows 9-10 hold 16 look directions.
+//! states (row 3, `waving`, is not played); rows 9-10 hold 16 look directions.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -841,6 +841,8 @@ pub enum PetState {
     Idle,
     RunningRight,
     RunningLeft,
+    /// Codex's `jumping` row: subagents or background jobs are running.
+    Jumping,
     Running,
     Waiting,
     Failed,
@@ -854,6 +856,7 @@ impl PetState {
             Self::Idle => 0,
             Self::RunningRight => 1,
             Self::RunningLeft => 2,
+            Self::Jumping => 4,
             Self::Failed => 5,
             Self::Waiting => 6,
             Self::Running => 7,
@@ -867,6 +870,7 @@ impl PetState {
             Self::Idle => &[280, 110, 110, 140, 140, 320],
             Self::RunningRight | Self::RunningLeft => &[120, 120, 120, 120, 120, 120, 120, 220],
             Self::Running => &[120, 120, 120, 120, 120, 220],
+            Self::Jumping => &[140, 140, 140, 140, 280],
             Self::Waiting => &[150, 150, 150, 150, 150, 260],
             Self::Failed => &[140, 140, 140, 140, 140, 140, 140, 240],
             Self::Review => &[150, 150, 150, 150, 150, 280],
@@ -886,7 +890,8 @@ pub fn drag_state(dx: f32, previous: PetState) -> PetState {
     }
 }
 
-/// What the visible tab's agent is doing, as the pet needs it.
+/// What an agent (or every agent, [`AgentSignals::merge`]) is doing, as the
+/// pet needs it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AgentSignals {
     /// A turn is in progress.
@@ -895,13 +900,33 @@ pub struct AgentSignals {
     pub awaiting_user: bool,
     /// A review is in progress.
     pub reviewing: bool,
+    /// Subagents or background jobs are running.
+    pub background: bool,
     /// Milliseconds since the last turn ended in an error, if it did.
     pub failed_ago_ms: Option<u64>,
 }
 
+impl AgentSignals {
+    /// Several agents as one: a flag set in any of them holds, and the most
+    /// recent failure counts. No agents is an idle pet.
+    pub fn merge(signals: impl IntoIterator<Item = Self>) -> Self {
+        signals.into_iter().fold(Self::default(), |all, one| Self {
+            running: all.running || one.running,
+            awaiting_user: all.awaiting_user || one.awaiting_user,
+            reviewing: all.reviewing || one.reviewing,
+            background: all.background || one.background,
+            failed_ago_ms: match (all.failed_ago_ms, one.failed_ago_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        })
+    }
+}
+
 /// The animation for the agent's situation. Asking the person wins over
-/// everything, a review over plain work, and a recent failure shows only
-/// while nothing else is going on.
+/// everything, a review over plain work, plain work over subagents and
+/// background jobs, and a recent failure shows only while nothing else is
+/// going on.
 pub fn state_for(signals: AgentSignals) -> PetState {
     if signals.awaiting_user {
         PetState::Waiting
@@ -909,6 +934,8 @@ pub fn state_for(signals: AgentSignals) -> PetState {
         PetState::Review
     } else if signals.running {
         PetState::Running
+    } else if signals.background {
+        PetState::Jumping
     } else if signals
         .failed_ago_ms
         .is_some_and(|ago| ago < FAILED_HOLD_MS)
@@ -1794,9 +1821,100 @@ mod tests {
     }
 
     #[test]
+    fn background_work_ranks_below_the_turn_and_above_a_recent_failure() {
+        let background = AgentSignals {
+            background: true,
+            ..AgentSignals::default()
+        };
+        assert_eq!(state_for(background), PetState::Jumping);
+        assert_eq!(
+            state_for(AgentSignals {
+                failed_ago_ms: Some(0),
+                ..background
+            }),
+            PetState::Jumping
+        );
+        for (signals, expected) in [
+            (
+                AgentSignals {
+                    running: true,
+                    ..background
+                },
+                PetState::Running,
+            ),
+            (
+                AgentSignals {
+                    reviewing: true,
+                    ..background
+                },
+                PetState::Review,
+            ),
+            (
+                AgentSignals {
+                    awaiting_user: true,
+                    ..background
+                },
+                PetState::Waiting,
+            ),
+        ] {
+            assert_eq!(state_for(signals), expected);
+        }
+    }
+
+    #[test]
+    fn merged_signals_keep_every_flag_and_the_most_recent_failure() {
+        let none = AgentSignals::merge([]);
+        assert_eq!(none, AgentSignals::default());
+        assert_eq!(state_for(none), PetState::Idle);
+
+        let merged = AgentSignals::merge([
+            AgentSignals {
+                failed_ago_ms: Some(3_000),
+                ..AgentSignals::default()
+            },
+            AgentSignals {
+                background: true,
+                failed_ago_ms: Some(500),
+                ..AgentSignals::default()
+            },
+            AgentSignals {
+                awaiting_user: true,
+                ..AgentSignals::default()
+            },
+            AgentSignals {
+                running: true,
+                reviewing: true,
+                ..AgentSignals::default()
+            },
+        ]);
+        assert_eq!(
+            merged,
+            AgentSignals {
+                running: true,
+                awaiting_user: true,
+                reviewing: true,
+                background: true,
+                failed_ago_ms: Some(500),
+            }
+        );
+        assert_eq!(state_for(merged), PetState::Waiting);
+
+        // An idle agent elsewhere doesn't calm a busy one.
+        let busy = AgentSignals::merge([
+            AgentSignals::default(),
+            AgentSignals {
+                background: true,
+                ..AgentSignals::default()
+            },
+        ]);
+        assert_eq!(state_for(busy), PetState::Jumping);
+    }
+
+    #[test]
     fn rows_and_frame_counts_follow_the_codex_contract() {
         let table = [
             (PetState::Idle, 0, 6),
+            (PetState::Jumping, 4, 5),
             (PetState::Failed, 5, 8),
             (PetState::Waiting, 6, 6),
             (PetState::Running, 7, 6),
@@ -1806,6 +1924,23 @@ mod tests {
             assert_eq!(state.row(), row);
             assert_eq!(state.durations().len(), frames);
         }
+    }
+
+    #[test]
+    fn jumping_follows_the_contract_timing_and_loop() {
+        for column in 0..5 {
+            let at = u64::from(column) * 140;
+            let duration = if column == 4 { 280 } else { 140 };
+            let cell = Cell { column, row: 4 };
+            assert_eq!(
+                frame_at(PetState::Jumping, at, false),
+                (cell, Some(duration))
+            );
+        }
+        assert_eq!(
+            frame_at(PetState::Jumping, 840, false),
+            frame_at(PetState::Jumping, 0, false)
+        );
     }
 
     #[test]

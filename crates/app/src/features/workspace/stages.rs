@@ -3426,6 +3426,90 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn pets_animate_from_hidden_agents_and_keep_their_details_private(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gentle_core::pets::PetState;
+        use serde_json::json;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| {
+                pets::install_test_pet(path.join("settings.json"), cx);
+                let mut json = pets::settings(cx).to_json();
+                json["messages"] = json!("all");
+                pets::set(gentle_core::pets::Settings::from_json(&json), cx);
+            });
+            let hidden = pet_agent(workspace, cx);
+            let visible = pet_agent(workspace, cx);
+            let state = |cx: &mut gpui_kit::VisualTestContext| {
+                workspace.read_with(cx, |ws, cx| ws.pet.read(cx).agent_state(cx))
+            };
+            assert_eq!(state(cx), PetState::Idle);
+
+            // A turn in a tab nobody is looking at moves the Pal, but its
+            // tools never reach the bubble.
+            pet_event(&hidden, json!({"type": "agent_start"}), cx);
+            pet_event(
+                &hidden,
+                json!({
+                    "type": "tool_execution_start", "toolCallId": "t1",
+                    "toolName": "edit", "args": {"path": "src/overlay.rs"}
+                }),
+                cx,
+            );
+            assert_eq!(state(cx), PetState::Running);
+            assert!(cx.debug_bounds("pet-bubble").is_none());
+            pet_event(&hidden, json!({"type": "agent_settled"}), cx);
+            assert_eq!(state(cx), PetState::Idle);
+
+            // A question there makes the Pal wait and say where.
+            hidden.update_in(cx, |session, window, cx| {
+                let request = pi_rpc::UiRequest {
+                    id: "q1".into(),
+                    timeout: None,
+                    method: pi_rpc::UiMethod::Confirm {
+                        title: "Deploy?".into(),
+                        message: String::new(),
+                    },
+                };
+                session.receive_for_test(vec![pi_rpc::Incoming::Ui(request)], window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(state(cx), PetState::Waiting);
+            let folder = workspace.read_with(cx, |ws, _| {
+                ws.space()
+                    .root
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            let bubble = match crate::shared::i18n::language() {
+                gentle_core::i18n::Language::Spanish => {
+                    format!("pet-bubble:Te esperan en {folder}")
+                }
+                gentle_core::i18n::Language::English => {
+                    format!("pet-bubble:Waiting for you in {folder}")
+                }
+            };
+            assert!(cx.debug_bounds(bubble.leak()).is_some());
+            assert!(cx.debug_bounds("pet-bubble:Deploy?").is_none());
+
+            // Closing that tab releases its agent, and the Pal rests again.
+            let released = hidden.downgrade();
+            drop(hidden);
+            workspace.update_in(cx, |ws, window, cx| {
+                let index = ws.space().tabs.len() - 2;
+                ws.close_tab_now(index, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(released.upgrade().is_none());
+            assert_eq!(state(cx), PetState::Idle);
+            pet_event(&visible, json!({"type": "agent_start"}), cx);
+            assert_eq!(state(cx), PetState::Running);
+        });
+    }
+
+    #[gpui::test]
     fn pets_sound_requires_opt_in_and_an_unattended_visible_agent(cx: &mut TestAppContext) {
         pet_sound_follows_main_window(cx, gentle_core::pets::Place::Window);
     }

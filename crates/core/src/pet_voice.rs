@@ -40,13 +40,16 @@ pub enum Bubble {
     Phase(Option<String>),
     Task(String),
     Question(Option<String>),
+    /// An agent the person isn't looking at waits for them; the detail is
+    /// where (its folder).
+    WaitingElsewhere(Option<String>),
     Thinking(String),
 }
 
 impl Bubble {
     fn priority(&self) -> u8 {
         match self {
-            Self::Question(_) | Self::Failed(_) => 4,
+            Self::Question(_) | Self::WaitingElsewhere(_) | Self::Failed(_) => 4,
             Self::Task(_) | Self::Phase(_) => 3,
             Self::Tool { .. } => 2,
             Self::Thinking(_) => 1,
@@ -61,6 +64,8 @@ pub enum BubbleEvent<'a> {
     Phase(&'a str),
     Task(&'a str),
     Question(&'a str),
+    /// The place of an agent that isn't on screen and waits for the person.
+    WaitingElsewhere(&'a str),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +108,7 @@ impl MessageLevel {
         match event {
             BubbleEvent::Phase(label) => Some(Bubble::Phase(detail(label))),
             BubbleEvent::Question(title) => Some(Bubble::Question(detail(title))),
+            BubbleEvent::WaitingElsewhere(place) => Some(Bubble::WaitingElsewhere(detail(place))),
             BubbleEvent::Task(title) => detail(title).map(Bubble::Task),
             BubbleEvent::Transcript(item) => match item {
                 Item::Tool {
@@ -659,6 +665,26 @@ mod tests {
         assert_eq!(
             MessageLevel::None.select(BubbleEvent::Question("Which one?")),
             None
+        );
+    }
+
+    #[test]
+    fn waiting_elsewhere_names_the_place_only_at_the_full_level() {
+        assert_eq!(
+            MessageLevel::All.select(BubbleEvent::WaitingElsewhere("osdy-code")),
+            Some(Bubble::WaitingElsewhere(Some("osdy-code".into())))
+        );
+        assert_eq!(
+            MessageLevel::StatesOnly.select(BubbleEvent::WaitingElsewhere("osdy-code")),
+            Some(Bubble::WaitingElsewhere(None))
+        );
+        assert_eq!(
+            MessageLevel::None.select(BubbleEvent::WaitingElsewhere("osdy-code")),
+            None
+        );
+        assert_eq!(
+            MessageLevel::All.select(BubbleEvent::WaitingElsewhere("")),
+            Some(Bubble::WaitingElsewhere(None))
         );
     }
 

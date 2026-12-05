@@ -340,6 +340,7 @@ impl SessionView {
         let id = cx.entity_id();
         cx.on_release(move |this, cx| {
             crate::shared::agent_chat::set_working(id, false, cx);
+            crate::features::pets::forget(id, cx);
             // GPUI keeps decoded images until told to drop them.
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
@@ -869,6 +870,19 @@ impl SessionView {
             models: self.models.rev,
             skills: self.skill_dirs.len(),
         };
+        // Every Pal animates from every agent; review and failure aren't in
+        // the chrome, so this reports even when the chrome stays the same.
+        crate::features::pets::report(
+            cx.entity_id(),
+            self.pet_turn(),
+            !chrome.background.is_idle(),
+            &self
+                .cwd
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_default(),
+            cx,
+        );
         if self.chrome.as_ref() != Some(&chrome) {
             crate::shared::agent_chat::set_working(
                 cx.entity_id(),
