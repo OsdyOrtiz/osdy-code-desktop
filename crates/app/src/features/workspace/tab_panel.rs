@@ -1112,6 +1112,7 @@ pub(super) mod tests {
                         _lifecycle: Vec::new(),
                         notices: cx.new(|_| Notices::default()),
                         announced_update: None,
+                        startup_settled: false,
                         renaming: None,
                         surge: None,
                         surge_runs: 0,

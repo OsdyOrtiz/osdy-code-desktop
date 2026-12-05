@@ -527,6 +527,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "{version} (development build)" => "{version} (versión de desarrollo)",
         "Osdy Code Desktop {version} is available" => "Osdy Code Desktop {version} está disponible",
+        "Update available" => "Actualización disponible",
+        "Osdy Code Desktop {version} is available. Download and install it now?" => {
+            "Osdy Code Desktop {version} está disponible. ¿Quieres descargarla e instalarla ahora?"
+        }
+        "Not now" => "Ahora no",
         "you have {version}" => "tienes la versión {version}",
         "Downloading Osdy Code Desktop {version}…" => "Descargando Osdy Code Desktop {version}…",
         "Verified. Installing Osdy Code Desktop {version}…" => {

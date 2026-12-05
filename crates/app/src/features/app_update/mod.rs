@@ -157,6 +157,9 @@ impl Status {
 
 pub struct AppUpdate {
     pub status: Status,
+    /// The version the automatic startup check found, until the window
+    /// offers it once ([`take_startup_offer`]).
+    startup_offer: Option<String>,
     _job: Task<()>,
 }
 
@@ -174,29 +177,56 @@ pub fn status(cx: &App) -> Status {
     status
 }
 
-/// The title-bar pill: `(label, tooltip)` while an update waits for the user.
-pub fn badge(cx: &App) -> Option<(&'static str, String)> {
+/// The title-bar pill: `(label, tooltip, pending)` while an update waits for
+/// the user; `pending` is true only while one is available and not started,
+/// the state the pill's pulsing dot calls attention to.
+pub fn badge(cx: &App) -> Option<(&'static str, String, bool)> {
     match &cx.try_global::<AppUpdate>()?.status {
         Status::Available(r) => Some((
             t("Update"),
             t("Osdy Code Desktop {version} is available").replace("{version}", &r.version),
+            true,
         )),
         Status::Downloading { release: r, .. } | Status::Installing(r) => Some((
             t("Updating…"),
             t("Installing Osdy Code Desktop {version}").replace("{version}", &r.version),
+            false,
         )),
         Status::Ready { release: r, .. } => Some((
             t("Restart to update"),
             t("Osdy Code Desktop {version} is installed").replace("{version}", &r.version),
+            false,
         )),
         _ => None,
     }
+}
+
+/// The release the automatic startup check found, once: it is still the
+/// one available (not skipped, installing or replaced by a manual check).
+pub fn take_startup_offer(cx: &mut App) -> Option<Release> {
+    let update = cx.try_global::<AppUpdate>()?;
+    let Status::Available(release) = &update.status else {
+        return None;
+    };
+    if update.startup_offer.as_ref() != Some(&release.version) {
+        return None;
+    }
+    let release = release.clone();
+    cx.global_mut::<AppUpdate>().startup_offer = None;
+    Some(release)
+}
+
+/// Whether `version` is still the release on offer (a dialog asked about it).
+pub fn offers(version: &str, cx: &App) -> bool {
+    cx.try_global::<AppUpdate>()
+        .is_some_and(|u| matches!(&u.status, Status::Available(r) if r.version == version))
 }
 
 /// Register the state and, for release builds, check in the background.
 pub fn init(cx: &mut App) {
     cx.set_global(AppUpdate {
         status: Status::Idle,
+        startup_offer: None,
         _job: Task::ready(()),
     });
     cx.background_executor()
@@ -229,9 +259,20 @@ pub fn check(manual: bool, cx: &mut App) {
             },
             Err(_) => Status::Idle,
         };
-        cx.update(|cx| set_status(status, cx));
+        cx.update(|cx| finish_check(manual, status, cx));
     });
     cx.global_mut::<AppUpdate>()._job = job;
+}
+
+/// Publish a check's answer. An automatic check that finds a release
+/// remembers it for the startup offer; a manual one drops an offer not
+/// shown yet, so its answer never pops the startup dialog.
+fn finish_check(manual: bool, status: Status, cx: &mut App) {
+    cx.global_mut::<AppUpdate>().startup_offer = match (manual, &status) {
+        (false, Status::Available(release)) => Some(release.version.clone()),
+        _ => None,
+    };
+    set_status(status, cx)
 }
 
 /// Download & install the offered release; only ever from a user's click.
@@ -352,5 +393,63 @@ mod test_support {
         fs::create_dir_all(&macos).unwrap();
         fs::write(macos.join(BINARY), body).unwrap();
         bundle
+    }
+}
+
+#[cfg(test)]
+mod startup_offer_tests {
+    use super::test_support::release;
+    use super::*;
+
+    fn setup(cx: &mut App) {
+        cx.set_global(AppUpdate {
+            status: Status::Idle,
+            startup_offer: None,
+            _job: Task::ready(()),
+        });
+    }
+
+    #[gpui::test]
+    fn the_startup_offer_is_taken_once(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            let found = release("9.0.0");
+            finish_check(false, Status::Available(found.clone()), cx);
+            assert_eq!(take_startup_offer(cx), Some(found));
+            assert_eq!(take_startup_offer(cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_manual_check_never_offers_at_startup(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            finish_check(true, Status::Available(release("9.0.0")), cx);
+            assert_eq!(take_startup_offer(cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_manual_recheck_drops_an_unshown_startup_offer(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            let found = release("9.0.0");
+            // Startup found it, but a screen kept the dialog from showing.
+            finish_check(false, Status::Available(found.clone()), cx);
+            set_status(Status::Checking, cx);
+            finish_check(true, Status::Available(found), cx);
+            assert_eq!(take_startup_offer(cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn a_skipped_or_replaced_release_is_not_offered(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            setup(cx);
+            finish_check(false, Status::Available(release("9.0.0")), cx);
+            set_status(Status::Skipped("9.0.0".into()), cx);
+            assert_eq!(take_startup_offer(cx), None);
+            assert!(!offers("9.0.0", cx));
+        });
     }
 }

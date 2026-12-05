@@ -516,6 +516,9 @@ pub struct Workspace {
     /// The app update last announced in the bell, so a recheck of the same
     /// version does not announce it again.
     announced_update: Option<String>,
+    /// Startup's own screens (onboarding, What's new) had their turn, so the
+    /// startup update offer may show.
+    startup_settled: bool,
     renaming: Option<TabRename>,
     /// The max-effort surge playing over the window (its run number and when
     /// it started), and the timer that clears it.
@@ -618,10 +621,15 @@ impl Workspace {
             cx.on_release(|this, cx| this.save_now(cx)),
             // The title-bar update pill follows this app's own update state.
             // It is also announced once per version in the bell.
-            cx.observe_global::<crate::features::app_update::AppUpdate>(|this, cx| {
-                this.announce_update(cx);
-                cx.notify();
-            }),
+            // An update the startup check finds is also offered in a dialog.
+            cx.observe_global_in::<crate::features::app_update::AppUpdate>(
+                window,
+                |this, window, cx| {
+                    this.announce_update(cx);
+                    this.maybe_offer_update(window, cx);
+                    cx.notify();
+                },
+            ),
             // The water reminder paints over the window while it shows.
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             cx.observe_global::<crate::features::active_break::ActiveBreak>(|_, cx| cx.notify()),
@@ -682,6 +690,7 @@ impl Workspace {
             save_task: None,
             notices: cx.new(|_| Notices::default()),
             announced_update: None,
+            startup_settled: false,
             renaming: None,
             surge: None,
             surge_runs: 0,
@@ -778,6 +787,8 @@ impl Workspace {
                     }
                     whats_new::health_checked(cx);
                     this.maybe_open_whats_new(window, cx);
+                    this.startup_settled = true;
+                    this.maybe_offer_update(window, cx);
                 });
             })
             .detach();

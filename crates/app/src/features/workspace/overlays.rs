@@ -790,6 +790,75 @@ impl Workspace {
         self.open_whats_new(window, cx);
     }
 
+    /// Offers, once, the update the startup check found: after startup's own
+    /// screens, with no overlay or dialog over the window. Download & install
+    /// starts it (the title-bar pill shows the progress), Skip this version
+    /// skips it, Not now leaves it in the title bar.
+    pub(super) fn maybe_offer_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::features::app_update;
+        if !self.startup_settled
+            || self.overlay.is_some()
+            || whats_new::auto_pending(cx)
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let Some(release) = app_update::take_startup_offer(cx) else {
+            return;
+        };
+        let version = release.version;
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (skip, install) = (version.clone(), version.clone());
+            dialog
+                .title(t("Update available"))
+                .child(
+                    t("Osdy Code Desktop {version} is available. Download and install it now?")
+                        .replace("{version}", &version),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(ui::click_through(
+                            Button::new("app-update-offer-skip")
+                                .ghost()
+                                .small()
+                                .label(t("Skip this version")),
+                            true,
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                if app_update::offers(&skip, cx) {
+                                    app_update::skip(cx);
+                                }
+                            },
+                        ))
+                        .child(ui::click_through(
+                            Button::new("app-update-offer-later")
+                                .secondary()
+                                .small()
+                                .label(t("Not now")),
+                            true,
+                            |_, window, cx| window.close_dialog(cx),
+                        ))
+                        .child(ui::click_through(
+                            Button::new("app-update-offer-install")
+                                .primary()
+                                .small()
+                                .icon(Icon::new(IconName::ArrowDown))
+                                .label(t("Download & install")),
+                            true,
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                if app_update::offers(&install, cx) {
+                                    app_update::install(cx);
+                                }
+                            },
+                        )),
+                )
+        });
+    }
+
     pub(super) fn maybe_open_whats_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.is_none() && whats_new::auto_pending(cx) {
             self.open_whats_new(window, cx);

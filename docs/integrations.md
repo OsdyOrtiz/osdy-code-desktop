@@ -797,6 +797,10 @@ Engram (`engram.rs`): the installed version from `engram version`, the latest fr
 
 `network.rs` queries `https://api.github.com/repos/OsdyOrtiz/osdy-code-desktop/releases/latest`; `release.rs` (pure) accepts only published `vX.Y.Z` tags, picks the asset with `asset_name` (`gentle-shell-gpui-<v>-macos-<arch>.zip`, `-windows-x86_64.zip`, `-linux-x86_64.tar.gz`) and verifies it against `SHA256SUMS`. `archive.rs` extracts, `install.rs` replaces the binary per OS and `relaunch.rs` reopens the app on exit. 6 h cache and skipped version in `app-update.json`. Dev versions (`is_dev`) are not checked automatically.
 
+The title bar's pill comes from `badge`: **Update** while a release is available (with a dot in a fixed yellow, the same in every theme, that breathes with `ui::pulse`, steady with reduced motion), **Updating…** while it downloads or installs, **Restart to update** once installed. It rises in once with `ui::appear` when it shows (not with reduced motion). Clicking it opens Settings → Updates.
+
+A release the automatic startup check finds (`check(false)`, network or cache) is also offered once per launch in a dialog (`Workspace::maybe_offer_update`, after onboarding and What's new had their turn and with no overlay or dialog open): **Download & install** calls `install`, **Skip this version** calls `skip`, **Not now** only closes it and leaves the pill. A manual check never opens it and drops an offer not shown yet. Dev builds don't check automatically, so they never show it. A dialog dismissed without closing an overlay (the quit confirmation) doesn't retry it; the next overlay close or update change does.
+
 ### Installers (`features/setup/`)
 
 `run_checks()` evaluates each `CheckId` in `check_order` order (Node, Go on Windows only, GentleShell, Setup, Provider, Git, Engram, Codegraph) with minimums `MIN_NODE` 22.19.0, `MIN_GO` 1.25.10, `MIN_PI` 1.2.0, `MIN_ENGRAM` 3.0.0. The app doesn't offer the Claude bridge; Provider still counts an already installed `pi-claude-bridge` with Claude Code signed in. Each `Check` carries a `Status` and a `Fix` (`Auto`, `Terminal(cmd)`, `SignIn`, `None`). `install(id, log)`:

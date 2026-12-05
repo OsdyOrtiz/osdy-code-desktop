@@ -1710,6 +1710,7 @@ pub(super) mod tests {
                     _lifecycle: vec![cx.observe_window_activation(window, |_, _, cx| cx.notify())],
                     notices: cx.new(|_| Notices::default()),
                     announced_update: None,
+                    startup_settled: false,
                     renaming: None,
                     surge: None,
                     surge_runs: 0,
