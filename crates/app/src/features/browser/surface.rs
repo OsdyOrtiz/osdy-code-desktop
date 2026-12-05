@@ -76,6 +76,8 @@ pub struct WebSurface {
     external: Option<chrome::Chrome>,
     /// The view is being built (see `place`).
     creating: bool,
+    host: Option<AnyWindowHandle>,
+    build_epoch: u64,
     failed: Option<NativeFailure>,
     /// This view's share of the GTK pump while a native view exists (Linux).
     _pump: Option<Rc<Task<()>>>,
@@ -113,6 +115,8 @@ impl WebSurface {
             view: None,
             external: None,
             creating: false,
+            host: None,
+            build_epoch: 0,
             failed: None,
             _pump: None,
             _window_moves: None,
@@ -255,10 +259,50 @@ impl WebSurface {
             .map_or_else(|| self.view.is_some(), |page| !page.is_closed())
     }
 
+    /// Keep this surface's identity and profile, but rebuild the native child
+    /// in the destination. A queued build and its relays belong to the old host.
+    pub(super) fn move_to_host(&mut self, host: AnyWindowHandle, cx: &mut Context<Self>) {
+        if let Some(url) = self.view.as_ref().and_then(native::NativeView::url)
+            && super::tab::allowed_address(&url)
+            && (url != gentle_core::web::BLANK_PAGE || self.url == url)
+        {
+            self.url = url;
+        }
+        self.host = Some(host);
+        self.build_epoch = self.build_epoch.wrapping_add(1);
+        self.creating = false;
+        self.view = None;
+        self._pump = None;
+        self._window_moves = None;
+        self.failed = None;
+        self.layout_bounds = None;
+        self.dock_overlay = None;
+        self.invalidate_manual_placement();
+        if self.popups.is_some() {
+            self.follow_popups(cx);
+        }
+        if self.page_loads.is_some() && self.external.is_none() {
+            self.follow_navigation(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn host_window(&self) -> Option<AnyWindowHandle> {
+        self.host
+    }
+
+    fn belongs_to(&self, window: &Window) -> bool {
+        self.host.is_none_or(|host| host == window.window_handle())
+    }
+
     /// Make sure the page runs, even out of sight (an agent drives it): a
     /// view is built at [`PARKED`] size when none exists.
     pub fn ensure_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.external.is_some() || self.view.is_some() || self.creating || self.failed.is_some()
+        if !self.belongs_to(window)
+            || self.external.is_some()
+            || self.view.is_some()
+            || self.creating
+            || self.failed.is_some()
         {
             return;
         }
@@ -468,6 +512,9 @@ impl WebSurface {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.belongs_to(window) {
+            return;
+        }
         let overlay = bounds.map(browser_frame);
         if self.dock_overlay != overlay {
             self.dock_overlay = overlay;
@@ -511,7 +558,12 @@ impl WebSurface {
     /// WebView2 pumps the thread's messages while it starts and GPUI's window
     /// procedure would re-enter a borrowed window and abort the app.
     fn place(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        if self.external.is_some() || self.failed.is_some() || self.creating || self.hidden {
+        if !self.belongs_to(window)
+            || self.external.is_some()
+            || self.failed.is_some()
+            || self.creating
+            || self.hidden
+        {
             return;
         }
         if self.layout_bounds != Some(bounds) {
@@ -566,7 +618,15 @@ impl WebSurface {
         };
         let background = page_background();
         let handle = window.window_handle();
+        let epoch = self.build_epoch;
         cx.spawn(async move |this, cx| {
+            if !matches!(
+                this.update(cx, |surface, _| surface.build_epoch == epoch),
+                Ok(true)
+            ) || !cx.update(|cx| cx.windows().contains(&handle))
+            {
+                return;
+            }
             let view = native::NativeView::new(
                 host,
                 &url,
@@ -580,6 +640,9 @@ impl WebSurface {
             // it; one hidden meanwhile (and not driven) drops it right here.
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |surface, cx| {
+                    if surface.build_epoch != epoch {
+                        return;
+                    }
                     surface.creating = false;
                     if surface.external.is_some() || (surface.hidden && !surface.live) {
                         return;
@@ -623,7 +686,7 @@ fn browser_frame(bounds: Bounds<Pixels>) -> BrowserFrame {
 
 impl Render for WebSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self._window_moves.is_none() {
+        if self.belongs_to(window) && self._window_moves.is_none() {
             self._window_moves = Some(cx.observe_window_bounds(window, |this, _, cx| {
                 this.invalidate_manual_placement();
                 cx.notify();

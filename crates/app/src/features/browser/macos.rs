@@ -148,6 +148,10 @@ impl NativeView {
         }
     }
 
+    pub(super) fn url(&self) -> Option<String> {
+        self.webview.url().ok()
+    }
+
     pub(super) fn load_url(&self, url: &str) {
         let _ = self.webview.load_url(url);
     }

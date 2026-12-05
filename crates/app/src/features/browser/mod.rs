@@ -44,6 +44,7 @@ pub(in crate::features) mod manual;
 pub(in crate::features) mod manual_editor;
 mod surface;
 mod tab;
+mod window;
 pub use surface::WebSurface;
 pub use tab::{BrowserTabChanged, BrowserView};
 
@@ -548,6 +549,8 @@ pub struct BrowserPanel {
     /// A screen covers the window (see [`Self::set_covered`]).
     screen_covered: bool,
     responsive_suspended: bool,
+    home_hidden: bool,
+    popped: Option<(AnyWindowHandle, AnyWindowHandle)>,
     /// Docked in the window's right column, or floating over the window.
     mode: Mode,
     requested_at: Instant,
@@ -591,6 +594,8 @@ impl BrowserPanel {
             manual_error: None,
             screen_covered: false,
             responsive_suspended: false,
+            home_hidden: false,
+            popped: None,
             mode: if card_layout(cx).docked {
                 Mode::Docked
             } else {
@@ -634,6 +639,70 @@ impl BrowserPanel {
         set_card_layout(layout, true, cx);
         cx.emit(BrowserEvent::Layout);
         cx.notify();
+    }
+
+    pub fn is_popped(&self) -> bool {
+        self.popped.is_some()
+    }
+
+    pub fn raise_popup(&self, cx: &mut App) -> bool {
+        self.popped.is_some_and(|(_, popup)| {
+            popup
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        })
+    }
+
+    fn pop_out(&mut self, home: &mut Window, cx: &mut Context<Self>) {
+        if self.raise_popup(cx) || self.surface.read(cx).external_page().is_some() {
+            return;
+        }
+        let home = home.window_handle();
+        match window::BrowserWindow::open(cx.entity(), self.title(), home, cx) {
+            Ok(popup) => {
+                self.popped = Some((home, popup));
+                self.move_page(popup, cx);
+                self.card.end_drag();
+                cx.emit(BrowserEvent::Layout);
+            }
+            Err(error) => {
+                eprintln!("gentle-shell-gpui: could not open the browser window: {error}")
+            }
+        }
+    }
+
+    fn move_page(&mut self, host: AnyWindowHandle, cx: &mut Context<Self>) {
+        // These inputs subscribe in the window where they were opened.
+        self.choosing = None;
+        self.asking = None;
+        let visible = self.is_popped() || !self.home_hidden;
+        let url = self.surface.update(cx, |surface, cx| {
+            surface.move_to_host(host, cx);
+            if visible {
+                surface.show(cx);
+            } else {
+                surface.hide(cx);
+            }
+            surface.url().to_string()
+        });
+        self.set_url(url, cx);
+        self.cover(cx);
+        cx.notify();
+    }
+
+    fn dock(&mut self, cx: &mut Context<Self>) {
+        if let Some((home, _)) = self.popped.take() {
+            self.request_attention();
+            self.move_page(home, cx);
+            cx.emit(BrowserEvent::Layout);
+        }
+    }
+
+    pub fn close_popup(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, popup)) = self.popped {
+            self.dock(cx);
+            let _ = popup.update(cx, |_, window, _| window.remove_window());
+        }
     }
 
     pub fn surface(&self) -> &Entity<WebSurface> {
@@ -733,7 +802,7 @@ impl BrowserPanel {
     /// The page's native view hides under a screen and under the profile
     /// chooser (it would draw over both).
     fn cover(&mut self, cx: &mut Context<Self>) {
-        let covered = self.screen_covered || self.choosing.is_some();
+        let covered = (!self.is_popped() && self.screen_covered) || self.choosing.is_some();
         self.surface
             .update(cx, |surface, cx| surface.set_covered(covered, cx));
     }
@@ -833,11 +902,17 @@ impl BrowserPanel {
     /// process behind it, so a hidden page costs nothing. Showing it again
     /// builds a fresh view on [`Self::url`].
     pub fn hide(&mut self, cx: &mut Context<Self>) {
-        self.surface.update(cx, |surface, cx| surface.hide(cx));
+        self.home_hidden = true;
+        if !self.is_popped() {
+            self.surface.update(cx, |surface, cx| surface.hide(cx));
+        }
     }
 
     pub fn show(&mut self, cx: &mut Context<Self>) {
-        self.surface.update(cx, |surface, cx| surface.show(cx));
+        self.home_hidden = false;
+        if !self.is_popped() {
+            self.surface.update(cx, |surface, cx| surface.show(cx));
+        }
     }
 
     /// What the header and the tray call this page.
@@ -936,7 +1011,7 @@ impl BrowserPanel {
         }
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, detached: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.title();
         let icon = if self.label.is_some() {
             IconName::Palette
@@ -952,6 +1027,8 @@ impl BrowserPanel {
         let maximized = self.card.maximized();
         let docked = self.mode == Mode::Docked;
         let card = self.tab_address.is_none();
+        let tab = self.tab_address.as_ref().filter(|_| !detached);
+        let at_home = !self.is_popped();
         let profile_label = self.profile(cx).localized_label(language());
         let external = self.surface.read(cx).external_page().is_some();
         h_flex()
@@ -962,7 +1039,7 @@ impl BrowserPanel {
             .gap_2()
             .items_center()
             // A docked card stays in its column: no moving, no maximizing.
-            .when(card && !docked, |header| {
+            .when(at_home && card && !docked, |header| {
                 header.cursor(CursorStyle::OpenHand).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -985,7 +1062,7 @@ impl BrowserPanel {
                     .truncate()
                     .child(title),
             )
-            .child(if let Some(input) = &self.tab_address {
+            .child(if let Some(input) = tab {
                 input.element()
             } else {
                 div()
@@ -1004,21 +1081,22 @@ impl BrowserPanel {
                     .flex_none()
                     .gap_0p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(
-                        self.tab_address
-                            .as_ref()
-                            .map(|address| address.agent_button(cx)),
-                    )
-                    .children(
-                        self.tab_address
-                            .as_ref()
-                            .map(|address| address.manual_button(cx)),
-                    )
+                    .children(tab.map(|address| address.agent_button(cx)))
+                    .children(tab.map(|address| address.manual_button(cx)))
                     .when(!external, |row| {
-                        row.children(
-                            self.tab_address
-                                .as_ref()
-                                .map(tab::Address::edit_manual_button),
+                        row.children(tab.map(tab::Address::edit_manual_button))
+                    })
+                    .when(!detached && !external, |row| {
+                        row.child(
+                            Button::new("browser-page-pop-out")
+                                .debug_selector(|| "browser-page-pop-out".into())
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::ExternalLink))
+                                .tooltip(t("Open in its own window"))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.pop_out(window, cx)),
+                                ),
                         )
                     })
                     .when(card, |row| {
@@ -1049,7 +1127,7 @@ impl BrowserPanel {
                                 .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx))),
                         )
                     })
-                    .when(!external, |row| {
+                    .when(!external && (at_home || detached), |row| {
                         row.child(
                             Button::new("browser-profile")
                                 .ghost()
@@ -1083,7 +1161,7 @@ impl BrowserPanel {
                             .tooltip(t("Open in your browser"))
                             .on_click(move |_, _, cx| external::open(&url, cx)),
                     )
-                    .when(card, |row| {
+                    .when(at_home && card, |row| {
                         row.child(
                             Button::new("browser-dock")
                                 .debug_selector(|| "browser-dock-toggle".into())
@@ -1103,7 +1181,7 @@ impl BrowserPanel {
                                 })),
                         )
                     })
-                    .when(card && !docked, |row| {
+                    .when(at_home && card && !docked, |row| {
                         // Maximized, the way back is named: an icon among
                         // the others is easy to miss with the page this big.
                         row.child(
@@ -1128,7 +1206,7 @@ impl BrowserPanel {
                             ),
                         )
                     })
-                    .when(card, |row| {
+                    .when(at_home && card, |row| {
                         row.child(
                             Button::new("browser-hide")
                                 .ghost()
@@ -1149,6 +1227,17 @@ impl BrowserPanel {
             )
     }
 
+    fn detached_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .track_focus(&self.focus)
+            .flex_1()
+            .min_h_0()
+            .child(self.header(true, cx))
+            .children(self.asking.as_ref().map(Self::ask_row))
+            .child(self.body(cx))
+            .into_any_element()
+    }
+
     fn body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_1()
@@ -1160,7 +1249,9 @@ impl BrowserPanel {
             .overflow_hidden()
             .map(|body| match &self.choosing {
                 Some(choosing) => body.child(self.chooser(choosing, cx)),
-                None => body.child(self.surface.clone()),
+                None => body
+                    .debug_selector(|| "browser-native-page".into())
+                    .child(self.surface.clone()),
             })
     }
 
@@ -1305,11 +1396,12 @@ impl Render for BrowserPanel {
         }
         if let Some(address) = &mut self.tab_address {
             address.sync(&self.url, window, cx);
+            let page = (!self.is_popped()).then(|| tab::page_column(self, cx));
             return v_flex()
                 .track_focus(&self.focus)
                 .size_full()
-                .child(self.header(cx))
-                .child(tab::page_column(self, cx))
+                .child(self.header(false, cx))
+                .children(page)
                 .into_any_element();
         }
         let ask_row = self.asking.as_ref().map(Self::ask_row);
@@ -1324,7 +1416,7 @@ impl Render for BrowserPanel {
                 .rounded_xl()
                 .bg(ui::panel())
                 .overflow_hidden()
-                .child(self.header(cx))
+                .child(self.header(false, cx))
                 .children(ask_row)
                 .child(self.body(cx))
                 .into_any_element();
@@ -1340,7 +1432,7 @@ impl Render for BrowserPanel {
             .occlude()
             .shadow(floating::shadow(self.card.dragging()))
             .map(|card| floating::position(&self.card, card))
-            .child(self.header(cx))
+            .child(self.header(false, cx))
             .children(ask_row)
             .child(self.body(cx))
             .children(self.grips(cx));

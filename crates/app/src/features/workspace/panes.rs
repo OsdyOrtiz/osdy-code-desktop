@@ -1450,7 +1450,7 @@ impl Workspace {
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
             if let Some(browser) = self.browser_view(pane) {
-                browser.update(cx, |browser, cx| browser.close_manual_browser(cx));
+                browser.update(cx, |browser, cx| browser.close_page(cx));
             }
             self.panes.remove(&pane);
         }

@@ -63,8 +63,8 @@ impl BrowserView {
             panel.tab_address = Some(Address::new(owner, window, cx));
             panel.surface.update(cx, |surface, cx| {
                 surface.follow_navigation(cx);
-                surface.hide(cx);
             });
+            panel.hide(cx);
             cx.observe(&panel.surface, |panel, surface, cx| {
                 panel.set_url(surface.read(cx).url().into(), cx);
             })
@@ -425,6 +425,7 @@ impl BrowserView {
                     this.manual_start = None;
                     match result {
                         Ok(browser) => {
+                            this.panel.update(cx, BrowserPanel::close_popup);
                             surface.update(cx, |surface, cx| {
                                 surface.set_external(browser, navigation, cx)
                             });
@@ -455,7 +456,8 @@ impl BrowserView {
         });
     }
 
-    pub(in crate::features) fn close_manual_browser(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::features) fn close_page(&mut self, cx: &mut Context<Self>) {
+        self.panel.update(cx, BrowserPanel::close_popup);
         self.manual_start = None;
         self.manual_watch = None;
         self.manual_editor = None;
@@ -863,6 +865,97 @@ mod tests {
             assert!(view.agent_session().is_none());
             assert!(view.manual_draft().processes().is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn browser_tab_page_pops_out_docks_at_current_url_and_closes_with_owner(
+        test: &mut TestAppContext,
+    ) {
+        let (view, page) = manual_browser(test);
+        let initial = "https://example.invalid/first";
+        view.update_in(page, |view, _, cx| {
+            view.restore(
+                &crate::features::workspaces::SavedBrowser {
+                    url: initial.into(),
+                    profile: "shared".into(),
+                },
+                cx,
+            );
+        });
+        page.run_until_parked();
+        let owner = page.update(|window, _| window.window_handle());
+        let mut page = VisualTestContext::from_window(owner, test);
+        let pop = |page: &mut VisualTestContext| {
+            let at = page
+                .debug_bounds("browser-page-pop-out")
+                .expect("pop out")
+                .center();
+            page.simulate_click(at, Modifiers::none());
+            page.run_until_parked();
+            assert!(page.debug_bounds("browser-native-page").is_none());
+            page.update(|_, cx| {
+                assert_eq!(cx.windows().len(), 2);
+                cx.windows()
+                    .into_iter()
+                    .find(|handle| *handle != owner)
+                    .unwrap()
+            })
+        };
+        let handle = pop(&mut page);
+        let mut popup = VisualTestContext::from_window(handle, test);
+        assert!(popup.debug_bounds("browser-native-page").is_some());
+        let next = "https://example.invalid/next";
+        view.update_in(&mut popup, |view, _, cx| {
+            view.restore(
+                &crate::features::workspaces::SavedBrowser {
+                    url: next.into(),
+                    profile: "shared".into(),
+                },
+                cx,
+            );
+        });
+        popup.run_until_parked();
+        let at = popup
+            .debug_bounds("browser-window-dock")
+            .expect("dock")
+            .center();
+        popup.simulate_click(at, Modifiers::none());
+        popup.run_until_parked();
+
+        let mut page = VisualTestContext::from_window(owner, test);
+        page.update(|_, cx| assert_eq!(cx.windows(), vec![owner]));
+        assert!(page.debug_bounds("browser-native-page").is_some());
+        assert_eq!(
+            view.read_with(&page, |view, cx| view.snapshot(cx).url),
+            next
+        );
+
+        let floating = pop(&mut page);
+        page.update(|window, _| window.remove_window());
+        page.run_until_parked();
+        test.update(|cx| {
+            assert!(!cx.windows().contains(&floating));
+            // The window's close, not dropping the externally held view, took
+            // the page down with it.
+            assert!(!view.read(cx).panel().read(cx).is_popped());
+        });
+    }
+
+    #[gpui::test]
+    fn generating_a_manual_from_a_popped_page_keeps_the_paired_tab(test: &mut TestAppContext) {
+        let (view, page) = manual_browser(test);
+        let owner = page.update(|window, _| window.window_handle());
+        let at = page.debug_bounds("browser-page-pop-out").unwrap().center();
+        page.simulate_click(at, Modifiers::none());
+        page.run_until_parked();
+        page.update(|_, cx| assert_eq!(cx.windows().len(), 2));
+
+        click_manual(page);
+        page.update(|_, cx| assert_eq!(cx.windows(), vec![owner]));
+        assert!(page.debug_bounds("browser-page-pop-out").is_none());
+        assert!(view.read_with(page, |view, _| view.has_embedded_manual_editor()));
+        let session = view.read_with(page, |view, _| view.agent_session().unwrap());
+        assert_focused_unsent(&session, page);
     }
 
     #[gpui::test]

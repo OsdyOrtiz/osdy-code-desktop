@@ -268,6 +268,10 @@ impl NativeView {
             .then_some([f64::from(popup.x), f64::from(popup.y), width, height])
     }
 
+    pub(super) fn url(&self) -> Option<String> {
+        self.webview.as_ref()?.url().ok()
+    }
+
     pub(super) fn load_url(&self, url: &str) {
         if let Some(webview) = &self.webview {
             let _ = webview.load_url(url);

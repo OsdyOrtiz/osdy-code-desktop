@@ -36,15 +36,19 @@ impl Stage {
         self.panel.read(cx).mode() == floating::Mode::Docked
     }
 
+    fn in_page(&self, cx: &App) -> bool {
+        self.shown && !self.panel.read(cx).is_popped()
+    }
+
     /// The floating card, while shown.
     pub(super) fn element(&self, cx: &App) -> Option<AnyElement> {
-        (self.shown && !self.docked(cx) && !self.panel.read(cx).responsive_suspended())
+        (self.in_page(cx) && !self.docked(cx) && !self.panel.read(cx).responsive_suspended())
             .then(|| self.panel.clone().into_any_element())
     }
 
     /// The card in the docked column, while shown.
     pub(super) fn docked_element(&self, cx: &App) -> Option<AnyElement> {
-        (self.shown && self.docked(cx)).then(|| self.panel.clone().into_any_element())
+        (self.in_page(cx) && self.docked(cx)).then(|| self.panel.clone().into_any_element())
     }
 
     fn set_shown(&mut self, shown: bool, cx: &mut App) {
@@ -322,6 +326,12 @@ impl Workspace {
         let Some(stage) = self.stages.iter_mut().find(|stage| stage.id == id) else {
             return;
         };
+        if stage.panel.read(cx).is_popped() {
+            stage.panel.update(cx, |panel, cx| {
+                panel.raise_popup(cx);
+            });
+            return;
+        }
         if stage.shown == shown {
             if shown && (stage.docked(cx) || stage.panel.read(cx).responsive_suspended()) {
                 stage.panel.update(cx, |panel, _| panel.request_attention());
@@ -335,8 +345,10 @@ impl Workspace {
     }
 
     fn hide_all_stages(&mut self, cx: &mut Context<Self>) {
-        for stage in self.stages.iter_mut().filter(|stage| stage.shown) {
-            stage.set_shown(false, cx);
+        for stage in &mut self.stages {
+            if stage.in_page(cx) {
+                stage.set_shown(false, cx);
+            }
         }
         cx.notify();
     }
@@ -347,6 +359,7 @@ impl Workspace {
             return;
         };
         let stage = self.stages.remove(index);
+        stage.panel.update(cx, BrowserPanel::close_popup);
         if stage.shown {
             self.tile_stages(window, cx);
         }
@@ -359,7 +372,7 @@ impl Workspace {
         let stage = self
             .stages
             .iter()
-            .find(|stage| stage.shown && stage.panel.read(cx).has_keyboard(window, cx))?;
+            .find(|stage| stage.in_page(cx) && stage.panel.read(cx).has_keyboard(window, cx))?;
         let panel = stage.panel.read(cx);
         Some(BrowserCard {
             stage: stage.id,
@@ -393,7 +406,7 @@ impl Workspace {
         let Some(panel) = self
             .stages
             .iter()
-            .find(|stage| stage.id == id && stage.shown)
+            .find(|stage| stage.id == id && stage.in_page(cx))
             .map(|stage| stage.panel.clone())
         else {
             return;
@@ -981,7 +994,15 @@ impl Workspace {
     ) {
         match page {
             BrowserPage::Card(id) => self.set_stage_shown(id, true, window, cx),
-            BrowserPage::Tab(id) => self.reveal_pane(id, window, cx),
+            BrowserPage::Tab(id) => {
+                let raised = self.browser_view(id).is_some_and(|view| {
+                    let panel = view.read(cx).panel().clone();
+                    panel.update(cx, |panel, cx| panel.raise_popup(cx))
+                });
+                if !raised {
+                    self.reveal_pane(id, window, cx);
+                }
+            }
         }
     }
 
@@ -1068,7 +1089,8 @@ impl Workspace {
             .flat_map(Tab::leaves)
             .filter_map(|id| {
                 let view = self.browser_view(id)?;
-                let shown = self.tab().is_some_and(|tab| tab.state.contains(&id));
+                let shown = self.tab().is_some_and(|tab| tab.state.contains(&id))
+                    || view.read(cx).panel().read(cx).is_popped();
                 Some(entry(
                     BrowserPage::Tab(id),
                     view.read(cx).panel().read(cx),
@@ -1089,7 +1111,10 @@ impl Workspace {
         let browser_overlay = (layout.overlay == Some(DockOverlay::Browser))
             .then(|| self.latest_docked_stage(cx))
             .flatten();
-        for stage in self.stages.iter().filter(|stage| stage.shown) {
+        for stage in &self.stages {
+            if !stage.in_page(cx) {
+                continue;
+            }
             let suspended = if stage.docked(cx) {
                 layout.browser.width == 0. && browser_overlay.is_none_or(|s| s.id != stage.id)
             } else {
@@ -1135,7 +1160,11 @@ impl Workspace {
             if let Some(browser) = self.browser_view(*id) {
                 let shown = in_tab.contains(id);
                 browser.update(cx, |view, cx| view.set_shown(shown, covered, cx));
-                let surface = browser.read(cx).panel().read(cx).surface().clone();
+                let panel = browser.read(cx).panel().read(cx);
+                if panel.is_popped() {
+                    continue;
+                }
+                let surface = panel.surface().clone();
                 if shown && has_overlay_card {
                     browser_surfaces.push(surface);
                 } else {
@@ -1179,7 +1208,7 @@ impl Workspace {
     pub(super) fn floating_stages(&self, cx: &App) -> usize {
         self.stages
             .iter()
-            .filter(|stage| stage.shown && !stage.docked(cx))
+            .filter(|stage| stage.in_page(cx) && !stage.docked(cx))
             .count()
     }
 
@@ -1192,7 +1221,7 @@ impl Workspace {
         let shown: Vec<&Stage> = self
             .stages
             .iter()
-            .filter(|stage| stage.shown && !stage.docked(cx))
+            .filter(|stage| stage.in_page(cx) && !stage.docked(cx))
             .collect();
         let frame = crate::features::browser::opening_frame(cx);
         let sizes: Vec<(f32, f32)> = shown.iter().map(|_| (frame.w, frame.h)).collect();
@@ -1216,7 +1245,7 @@ impl Workspace {
         let browser = self
             .stages
             .iter()
-            .filter(|stage| stage.shown && !stage.docked(cx))
+            .filter(|stage| stage.in_page(cx) && !stage.docked(cx))
             .map(|stage| stage.panel.read(cx).requested_at())
             .max();
         let devices = self.devices.read(cx);
@@ -1231,7 +1260,7 @@ impl Workspace {
     fn latest_docked_stage(&self, cx: &App) -> Option<&Stage> {
         self.stages
             .iter()
-            .filter(|stage| stage.shown && stage.docked(cx))
+            .filter(|stage| stage.in_page(cx) && stage.docked(cx))
             .max_by_key(|stage| stage.panel.read(cx).requested_at())
     }
 
@@ -1722,6 +1751,77 @@ pub(super) mod tests {
         let (reply, _answer) = std::sync::mpsc::channel();
         let op = serde_json::json!({"op": "open", "url": CANVAS, "name": "gentle-design"});
         workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+    }
+
+    #[gpui::test]
+    fn design_stage_pops_out_without_losing_its_address_and_docks_back(test: &mut TestAppContext) {
+        use crate::features::browser::set_card_layout;
+        use gentle_core::browser::CardLayout;
+        use gpui_kit::{Modifiers, VisualTestContext};
+
+        let mut setup = None;
+        with_manual_workspace(test, |workspace, _, cx| {
+            workspace.update_in(cx, |w, window, cx| {
+                set_card_layout(
+                    CardLayout {
+                        docked: false,
+                        ..CardLayout::default()
+                    },
+                    false,
+                    cx,
+                );
+                w.show_design_canvas(
+                    CanvasNotice::Open {
+                        url: CANVAS.into(),
+                        refreshed: false,
+                    },
+                    1,
+                    window,
+                    cx,
+                );
+                w.set_stage_shown(w.stages[0].id, true, window, cx);
+            });
+            cx.run_until_parked();
+            setup = Some((
+                workspace.clone(),
+                cx.update(|window, _| window.window_handle()),
+            ));
+        });
+        let (workspace, owner) = setup.unwrap();
+        let mut page = VisualTestContext::from_window(owner, test);
+        let at = page
+            .debug_bounds("browser-page-pop-out")
+            .expect("pop out design")
+            .center();
+        page.simulate_click(at, Modifiers::none());
+        page.run_until_parked();
+        assert!(page.debug_bounds("browser-page-pop-out").is_none());
+        let popup = page.update(|_, cx| {
+            let w = workspace.read(cx);
+            assert_eq!(w.floating_stages(cx), 0);
+            let (_, panel) = w.find_stage("1", cx).expect("same automation address");
+            assert_eq!(panel.read(cx).url(), CANVAS);
+            assert_eq!(w.browser_tabs(cx)[0]["shown"], true);
+            assert_eq!(cx.windows().len(), 2);
+            cx.windows()
+                .into_iter()
+                .find(|handle| *handle != owner)
+                .unwrap()
+        });
+        let mut child = VisualTestContext::from_window(popup, test);
+        assert!(child.debug_bounds("browser-native-page").is_some());
+        let at = child
+            .debug_bounds("browser-window-dock")
+            .expect("dock design")
+            .center();
+        child.simulate_click(at, Modifiers::none());
+        child.run_until_parked();
+        let mut page = VisualTestContext::from_window(owner, test);
+        assert!(page.debug_bounds("browser-page-pop-out").is_some());
+        page.update(|_, cx| {
+            assert_eq!(cx.windows(), vec![owner]);
+            assert_eq!(workspace.read(cx).browser_tabs(cx)[0]["url"], CANVAS);
+        });
     }
 
     #[gpui::test]
