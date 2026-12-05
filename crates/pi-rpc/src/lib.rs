@@ -315,8 +315,11 @@ fn stderr_lines(stderr: impl Read, mut emit: impl FnMut(String) -> bool) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        let end = buf.strip_suffix(b"\n").unwrap_or(&buf);
-        let end = end.strip_suffix(b"\r").unwrap_or(end);
+        // Like `BufRead::lines`: a `\r` goes only with the `\n` after it.
+        let end = match buf.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => &buf,
+        };
         if !emit(String::from_utf8_lossy(end).into_owned()) {
             break;
         }
@@ -454,6 +457,12 @@ mod stderr_tests {
             ["hola", "mu\u{f1}do", "", "end"]
         );
         assert!(read(b"").is_empty());
+    }
+
+    #[test]
+    fn a_carriage_return_without_newline_stays_in_the_line() {
+        assert_eq!(read(b"10%\r20%\r"), ["10%\r20%\r"]);
+        assert_eq!(read(b"a\r\nb\r"), ["a", "b\r"]);
     }
 
     #[test]
