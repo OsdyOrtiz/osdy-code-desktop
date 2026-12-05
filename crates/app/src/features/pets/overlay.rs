@@ -122,6 +122,9 @@ impl PetOverlay {
             _observe: None,
             _settings: cx.observe_global::<super::Pets>(|this, cx| {
                 this.update_message_level(super::settings(cx).messages);
+                if this.shows_pet(cx) {
+                    this.refresh_bubble(cx);
+                }
                 cx.notify();
             }),
             _activity: super::activity::observe(cx, |this, cx| {
@@ -198,14 +201,17 @@ impl PetOverlay {
         if let Some(session) = session {
             self.set_turn(session.read(cx).pet_turn(), cx);
         }
+        if self.shows_pet(cx) {
+            self.refresh_bubble(cx);
+        }
         cx.notify();
     }
 
     fn read(&mut self, session: &Entity<SessionView>, cx: &mut Context<Self>) {
-        let previous = self.visible_state();
+        let previous = self.visible_state(cx);
         let turn = session.read(cx).pet_turn();
         self.set_turn(turn, cx);
-        let state = self.visible_state();
+        let state = self.visible_state(cx);
         self.update_message_level(super::settings(cx).messages);
         if !self.shows_pet(cx) {
             return;
@@ -225,23 +231,23 @@ impl PetOverlay {
         self.refresh_bubble(cx);
     }
 
-    /// Offer the visible agent's bubble or, when it isn't waiting itself,
-    /// say that another agent waits.
+    /// Prefer a waiting question over other visible-session bubbles.
     fn refresh_bubble(&mut self, cx: &mut Context<Self>) {
-        let state = self.visible_state();
-        let candidate = self
-            .followed
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .and_then(|session| session.read(cx).pet_bubble(self.message_level, state))
-            .or_else(|| {
-                if state == PetState::Waiting {
-                    return None;
-                }
-                let place = super::activity::waiting_elsewhere(self.session, cx)?;
+        let state = self.visible_state(cx);
+        let elsewhere = if state == PetState::Waiting {
+            None
+        } else {
+            super::activity::waiting_elsewhere(self.session, cx).and_then(|place| {
                 self.message_level
                     .select(BubbleEvent::WaitingElsewhere(&place))
-            });
+            })
+        };
+        let candidate = elsewhere.or_else(|| {
+            self.followed
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .and_then(|session| session.read(cx).pet_bubble(self.message_level, state))
+        });
         let Some(candidate) = candidate else {
             self.last_bubble = None;
             return;
@@ -306,23 +312,23 @@ impl PetOverlay {
     }
 
     /// The visible agent alone; its bubble and sounds follow this.
-    fn visible_signals(&self) -> AgentSignals {
+    fn visible_signals(&self, cx: &App) -> AgentSignals {
         AgentSignals {
             running: self.turn.running,
             awaiting_user: self.turn.awaiting_user,
             reviewing: self.turn.reviewing,
             background: false,
-            failed_ago_ms: self.failed_ago(),
+            failed_ago_ms: self.failed_ago(cx),
         }
     }
 
-    fn visible_state(&self) -> PetState {
-        pets::state_for(self.visible_signals())
+    fn visible_state(&self, cx: &App) -> PetState {
+        pets::state_for(self.visible_signals(cx))
     }
 
     /// Every agent, the visible one included even before it reports.
     fn signals(&self, cx: &App) -> AgentSignals {
-        AgentSignals::merge([super::activity::signals(cx), self.visible_signals()])
+        AgentSignals::merge([super::activity::signals(cx), self.visible_signals(cx)])
     }
 
     /// What the pet plays when nobody drags it.
@@ -330,9 +336,16 @@ impl PetOverlay {
         pets::state_for(self.signals(cx))
     }
 
-    fn failed_ago(&self) -> Option<u64> {
-        self.failed_since
-            .map(|since| since.elapsed().as_millis() as u64)
+    fn failed_ago(&self, cx: &App) -> Option<u64> {
+        if !self.turn.failed {
+            return None;
+        }
+        self.session
+            .and_then(|id| super::activity::failed_ago(id, cx))
+            .unwrap_or_else(|| {
+                self.failed_since
+                    .map(|since| since.elapsed().as_millis() as u64)
+            })
     }
 
     #[cfg(test)]
