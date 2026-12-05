@@ -400,6 +400,11 @@ impl Workspace {
             cx.defer_in(window, |this, window, cx| {
                 this.maybe_open_whats_new(window, cx)
             });
+        } else {
+            // The startup update offer waits for startup's screens.
+            cx.defer_in(window, |this, window, cx| {
+                this.maybe_offer_update(window, cx)
+            });
         }
         cx.notify();
     }

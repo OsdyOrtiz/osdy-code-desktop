@@ -517,29 +517,58 @@ impl Render for Workspace {
                                             })
                                             .when_some(
                                                 crate::features::app_update::badge(cx),
-                                                |d, (label, tip)| {
-                                                    d.child(
-                                                        div()
-                                                            .id("app-update-pill")
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.opacity(0.8))
-                                                            .tooltip(move |window, cx| {
-                                                                Tooltip::new(tip.clone())
-                                                                    .build(window, cx)
-                                                            })
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                |_, _, cx| cx.stop_propagation(),
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.open_app_updates(
-                                                                        window, cx,
-                                                                    )
-                                                                },
-                                                            ))
-                                                            .child(ui::chip(label, ui::accent())),
-                                                    )
+                                                |d, (label, tip, pending)| {
+                                                    // A pending update gets a
+                                                    // breathing dot after its
+                                                    // label, the same yellow in
+                                                    // every theme (asked for);
+                                                    // still with reduced motion.
+                                                    let dot = div()
+                                                        .flex_shrink_0()
+                                                        .size(rems(6. / 16.))
+                                                        .rounded_full()
+                                                        .bg(gpui::hsla(48. / 360., 0.96, 0.53, 1.));
+                                                    let dot = if cx.reduce_motion() {
+                                                        dot
+                                                    } else {
+                                                        ui::pulse(dot)
+                                                    };
+                                                    let pill = ui::chip(label, ui::accent())
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .when(pending, |c| c.child(dot));
+                                                    let reduce = cx.reduce_motion();
+                                                    let button = div()
+                                                        .id("app-update-pill")
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.8))
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(tip.clone())
+                                                                .build(window, cx)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.open_app_updates(window, cx)
+                                                            },
+                                                        ))
+                                                        .child(pill);
+                                                    // It rises in once when it
+                                                    // appears, then only the dot
+                                                    // moves.
+                                                    d.child(if reduce {
+                                                        button.into_any_element()
+                                                    } else {
+                                                        ui::appear(
+                                                            "app-update-pill-in",
+                                                            div().child(button),
+                                                        )
+                                                        .into_any_element()
+                                                    })
                                                 },
                                             )
                                             .children(crate::features::music::title_button(

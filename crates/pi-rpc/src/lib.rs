@@ -119,12 +119,9 @@ impl PiProcess {
             std::thread::Builder::new()
                 .name("pi-rpc-stderr".into())
                 .spawn(move || {
-                    for line in BufReader::new(stderr).lines() {
-                        let Ok(line) = line else { break };
-                        if tx.send_blocking(Incoming::Stderr(line)).is_err() {
-                            break;
-                        }
-                    }
+                    stderr_lines(stderr, |line| {
+                        tx.send_blocking(Incoming::Stderr(line)).is_ok()
+                    });
                 })?;
         }
         {
@@ -306,6 +303,29 @@ pub enum UiAnswer {
     Cancelled,
 }
 
+/// Hands each line of `stderr` to `emit` until it ends, fails to read, or
+/// `emit` returns false. Bytes that are not UTF-8 read as U+FFFD: one such
+/// line must not end the log and lose the lines after it.
+fn stderr_lines(stderr: impl Read, mut emit: impl FnMut(String) -> bool) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // Like `BufRead::lines`: a `\r` goes only with the `\n` after it.
+        let end = match buf.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => &buf,
+        };
+        if !emit(String::from_utf8_lossy(end).into_owned()) {
+            break;
+        }
+    }
+}
+
 fn read_records(
     stdout: impl Read,
     pending: &Pending,
@@ -401,6 +421,59 @@ fn signal(signal: &str, target: &str) -> Option<Child> {
         .stderr(Stdio::null())
         .spawn()
         .ok()
+}
+
+#[cfg(test)]
+mod stderr_tests {
+    use super::stderr_lines;
+
+    fn read(bytes: &[u8]) -> Vec<String> {
+        let mut lines = Vec::new();
+        stderr_lines(bytes, |line| {
+            lines.push(line);
+            true
+        });
+        lines
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_kept_and_the_next_ones_still_arrive() {
+        let lines = read(b"first\nbad \xff\xfe byte\r\nthird\nlast without newline");
+        assert_eq!(
+            lines,
+            [
+                "first",
+                "bad \u{FFFD}\u{FFFD} byte",
+                "third",
+                "last without newline"
+            ]
+        );
+    }
+
+    #[test]
+    fn utf8_lines_read_as_before() {
+        assert_eq!(
+            read(b"hola\r\nmu\xc3\xb1do\n\nend\n"),
+            ["hola", "mu\u{f1}do", "", "end"]
+        );
+        assert!(read(b"").is_empty());
+    }
+
+    #[test]
+    fn a_carriage_return_without_newline_stays_in_the_line() {
+        assert_eq!(read(b"10%\r20%\r"), ["10%\r20%\r"]);
+        assert_eq!(read(b"a\r\nb\r"), ["a", "b\r"]);
+    }
+
+    #[test]
+    fn reading_stops_when_nobody_listens() {
+        let mut seen = 0;
+        stderr_lines(&b"a\nb\nc\n"[..], |_| {
+            seen += 1;
+            false
+        });
+        assert_eq!(seen, 1);
+    }
 }
 
 #[cfg(all(test, unix))]

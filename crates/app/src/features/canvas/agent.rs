@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::features::session::SessionView;
+use crate::features::session::agent_window::AgentWindowEvent;
+use crate::shared::i18n::t;
+
+const AGENT_SUBTITLE: &str = "sees and draws on this canvas";
 pub(super) use crate::features::session::floating_agent::{AGENT_W, FloatingAgent};
 
 /// The variable naming the canvas an agent works on.
@@ -182,6 +186,10 @@ impl CanvasView {
     /// hides it; hidden, it keeps working.
     pub(super) fn toggle_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &mut self.agent {
+            Some(agent) if agent.popped() => {
+                agent.raise_window(cx);
+                return;
+            }
             Some(agent) if agent.shown => {
                 agent.shown = false;
                 window.focus(&self.focus, cx);
@@ -202,10 +210,7 @@ impl CanvasView {
                     session.ensure_started(window, cx);
                     session
                 });
-                let agent = FloatingAgent {
-                    session,
-                    shown: true,
-                };
+                let agent = FloatingAgent::new(session, true);
                 agent.focus(window, cx);
                 cx.emit(CanvasEvent::AgentStarted(agent.session.clone()));
                 self.agent = Some(agent);
@@ -221,7 +226,9 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         if let Some(agent) = &self.agent {
-            if agent.shown {
+            if agent.popped() {
+                agent.raise_window(cx);
+            } else if agent.shown {
                 agent.focus(window, cx);
             } else {
                 self.toggle_agent(window, cx);
@@ -229,9 +236,30 @@ impl CanvasView {
         }
     }
 
+    fn pop_out_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(agent) = &mut self.agent {
+            agent.pop_out(
+                t(AGENT_SUBTITLE),
+                window,
+                cx,
+                |this, event, window, cx| match event {
+                    AgentWindowEvent::Dock => {
+                        if let Some(agent) = &mut this.agent {
+                            agent.docked(window, cx);
+                            cx.notify();
+                        }
+                    }
+                    AgentWindowEvent::End => this.close_agent(window, cx),
+                },
+            );
+            cx.notify();
+        }
+    }
+
     /// Ends the agent: its backend stops; the next one starts fresh.
     fn close_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(agent) = self.agent.take() {
+            agent.close_window(cx);
             agent.session.read(cx).shutdown_backend();
         }
         window.focus(&self.focus, cx);
@@ -240,6 +268,10 @@ impl CanvasView {
 
     pub(super) fn agent_shown(&self) -> bool {
         self.agent.as_ref().is_some_and(|a| a.shown)
+    }
+
+    pub(super) fn agent_visible(&self) -> bool {
+        self.agent.as_ref().is_some_and(|a| a.shown || a.popped())
     }
 
     /// The agent's card, floating at the right of the page.
@@ -251,10 +283,12 @@ impl CanvasView {
                     [
                         "canvas-agent-card",
                         "canvas-agent-hide",
+                        "canvas-agent-pop-out",
                         "canvas-agent-close",
                     ],
-                    crate::shared::i18n::t("sees and draws on this canvas"),
+                    t(AGENT_SUBTITLE),
                     cx.listener(|this, _, window, cx| this.toggle_agent(window, cx)),
+                    cx.listener(|this, _, window, cx| this.pop_out_agent(window, cx)),
                     cx.listener(|this, _, window, cx| this.close_agent(window, cx)),
                     cx,
                 )

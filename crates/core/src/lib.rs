@@ -10,6 +10,7 @@ pub mod backend;
 pub mod background;
 pub mod browser;
 pub mod canvas;
+pub mod chat_title;
 pub mod codex_accounts;
 pub mod commands;
 pub mod composer_placeholder;

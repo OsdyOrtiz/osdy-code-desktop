@@ -71,6 +71,48 @@ fn undo_keys() -> &'static str {
 }
 
 #[gpui::test]
+fn floating_canvas_agent_docks_back_into_the_same_card(test: &mut TestAppContext) {
+    let (view, page, path) = open(test);
+    view.update_in(page, |view, window, cx| {
+        view.set_cwd(path.with_extension("missing"));
+        view.toggle_agent(window, cx);
+    });
+    page.run_until_parked();
+    let parent = page.update(|window, _| window.window_handle());
+    let session = view.read_with(page, |view, _| view.agent_session().unwrap());
+    // The original toggle still hides and reveals the running conversation.
+    view.update_in(page, CanvasView::toggle_agent);
+    assert!(!view.read_with(page, |view, _| view.agent_shown()));
+    view.update_in(page, CanvasView::toggle_agent);
+    page.run_until_parked();
+    let at = page.debug_bounds("canvas-agent-pop-out").unwrap().center();
+    page.simulate_click(at, Modifiers::none());
+    page.run_until_parked();
+    assert!(!view.read_with(page, |view, _| view.agent_shown()));
+    view.update_in(page, CanvasView::toggle_agent);
+    assert!(!view.read_with(page, |view, _| view.agent_shown()));
+    let popup = page.update(|_, cx| {
+        assert_eq!(cx.windows().len(), 2);
+        cx.windows()
+            .into_iter()
+            .find(|handle| *handle != parent)
+            .unwrap()
+    });
+    let mut popup = VisualTestContext::from_window(popup, test);
+    let at = popup.debug_bounds("agent-window-dock").unwrap().center();
+    popup.simulate_click(at, Modifiers::none());
+    popup.run_until_parked();
+
+    let mut page = VisualTestContext::from_window(parent, test);
+    page.update(|_, cx| assert_eq!(cx.windows(), vec![parent]));
+    assert!(view.read_with(&page, |view, _| view.agent_shown()));
+    assert_eq!(
+        view.read_with(&page, |view, _| view.agent_session()),
+        Some(session)
+    );
+}
+
+#[gpui::test]
 fn a_loop_drawn_with_the_pen_closes_and_undo_takes_it_back(cx: &mut TestAppContext) {
     let (view, cx, _) = open(cx);
     let circle: Vec<_> = (0..=48)

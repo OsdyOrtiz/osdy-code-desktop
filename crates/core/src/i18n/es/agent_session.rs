@@ -354,6 +354,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Reading this helper's activity…" => "Leyendo la actividad de este subagente…",
         "Reasoning" => "Razonamiento",
         "Record a decision" => "Registrar una decisión",
+        "Relaunch and resume" => "Relanzar y retomar la conversación",
         "Rename this session: /name <title>" => "Cambiar el nombre de esta sesión: /name <title>",
         "Restart Gentle Shell, keeping the conversation" => {
             "Reiniciar Gentle Shell sin perder la conversación"

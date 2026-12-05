@@ -2670,7 +2670,23 @@ impl Render for SessionView {
                 // Bar docks the composer in a strip across the pane, on a
                 // hairline; Prompt adds its status strip along the bottom.
                 let dock = super::input_style::style(cx) == InputStyle::Bar;
-                main.child(
+                main.when(self.can_relaunch(), |main| {
+                    main.child(
+                        h_flex().justify_center().pb_2().child(
+                            div().debug_selector(|| "agent-relaunch".into()).child(
+                                Button::new("agent-relaunch")
+                                    .small()
+                                    .primary()
+                                    .icon(Icon::new(IconName::RotateCw))
+                                    .label(t("Relaunch and resume"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.relaunch(window, cx);
+                                    })),
+                            ),
+                        ),
+                    )
+                })
+                .child(
                     h_flex()
                         .w_full()
                         .justify_center()

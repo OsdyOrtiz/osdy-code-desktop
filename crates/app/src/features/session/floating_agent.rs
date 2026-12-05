@@ -5,6 +5,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::SessionView;
+use super::agent_window::{AgentWindow, AgentWindowEvent};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -14,9 +15,80 @@ pub struct FloatingAgent {
     pub session: Entity<SessionView>,
     /// Hidden keeps it running; the button shows it again.
     pub shown: bool,
+    popped: Option<PoppedAgent>,
+}
+
+struct PoppedAgent {
+    handle: AnyWindowHandle,
+    // Closing drops the window root before queued events are delivered.
+    _view: Entity<AgentWindow>,
+    _events: Subscription,
 }
 
 impl FloatingAgent {
+    pub fn new(session: Entity<SessionView>, shown: bool) -> Self {
+        Self {
+            session,
+            shown,
+            popped: None,
+        }
+    }
+
+    pub fn pop_out<T: 'static>(
+        &mut self,
+        subtitle: &'static str,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        on_event: impl Fn(&mut T, AgentWindowEvent, &mut Window, &mut Context<T>) + 'static,
+    ) {
+        if !self.shown || self.popped() {
+            return;
+        }
+        match AgentWindow::open(&cx.entity(), self.session.clone(), subtitle, cx) {
+            Ok((handle, view)) => {
+                let events = cx.subscribe_in(&view, window, move |owner, _, event, window, cx| {
+                    on_event(owner, *event, window, cx);
+                });
+                self.popped = Some(PoppedAgent {
+                    handle,
+                    _view: view,
+                    _events: events,
+                });
+                self.shown = false;
+            }
+            Err(err) => eprintln!("gentle-shell-gpui: could not open the agent window: {err}"),
+        }
+    }
+
+    pub fn popped(&self) -> bool {
+        self.popped.is_some()
+    }
+
+    pub fn docked(&mut self, window: &mut Window, cx: &mut App) {
+        self.popped = None;
+        self.session
+            .update(cx, |session, cx| session.move_to_window(window, cx));
+        self.shown = true;
+        self.focus(window, cx);
+    }
+
+    pub fn with_popped_window(&self, cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
+        if let Some(popped) = &self.popped {
+            let _ = popped.handle.update(cx, |_, window, cx| f(window, cx));
+        }
+    }
+
+    pub fn raise_window(&self, cx: &mut App) {
+        self.with_popped_window(cx, |window, cx| {
+            window.activate_window();
+            self.focus(window, cx);
+        });
+    }
+
+    pub fn close_window(&self, cx: &mut App) {
+        self.with_popped_window(cx, |window, _| window.remove_window());
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         let composer = self.session.read(cx).composer();
         composer.update(cx, |c, cx| c.focus(window, cx));
@@ -25,9 +97,10 @@ impl FloatingAgent {
     /// The page owns the card's placement: over a canvas or beside a web view.
     pub fn card(
         &self,
-        [card_id, hide_id, end_id]: [&'static str; 3],
+        [card_id, hide_id, pop_id, end_id]: [&'static str; 4],
         subtitle: &'static str,
         hide: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        pop: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         end: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &App,
     ) -> Stateful<Div> {
@@ -82,6 +155,11 @@ impl FloatingAgent {
                     )
                     .child(
                         button(hide_id, IconName::Minus, t("Hide (keeps working)")).on_click(hide),
+                    )
+                    .child(
+                        button(pop_id, IconName::ExternalLink, t("Open in its own window"))
+                            .debug_selector(move || pop_id.into())
+                            .on_click(pop),
                     )
                     .child(button(end_id, IconName::X, t("End this agent")).on_click(end)),
             )

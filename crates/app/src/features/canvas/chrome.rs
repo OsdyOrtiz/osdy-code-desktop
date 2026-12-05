@@ -677,7 +677,7 @@ impl CanvasView {
                         tool_button(
                             "canvas-agent",
                             IconName::Bot,
-                            self.agent_shown(),
+                            self.agent_visible(),
                             crate::shared::i18n::t("Agent: reads, sees and draws on this canvas"),
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_agent(window, cx))),

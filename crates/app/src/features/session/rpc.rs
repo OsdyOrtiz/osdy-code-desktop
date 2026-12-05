@@ -848,7 +848,7 @@ impl SessionView {
 
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.set_model_default(None, cx);
-        self.request(json!({"type": "get_state"}), cx, |this, result, _| {
+        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
             if let Some(state) = this.report(result) {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
@@ -857,6 +857,9 @@ impl SessionView {
                 this.session_name = state["sessionName"].as_str().map(str::to_string);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
                 this.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
+                let messages = state["messageCount"].as_u64().unwrap_or(0);
+                this.state_seen = Some((this.title_key(), messages));
+                this.name_chat_when_ready(cx);
             }
         });
         self.refresh_models(cx);
@@ -893,7 +896,7 @@ impl SessionView {
                 }
                 self.apply_messages(messages);
             }
-            Preload::Off | Preload::Reading => self.apply_messages(messages),
+            Preload::Off | Preload::Reading | Preload::Retained => self.apply_messages(messages),
         }
     }
 
@@ -1140,8 +1143,17 @@ impl SessionView {
         });
     }
 
-    /// RPC `set_session_name`; the tab title follows.
+    /// A name set by hand (`/name`, the tab's field): RPC `set_session_name`;
+    /// the tab title follows.
     pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
+        if !name.trim().is_empty() {
+            self.named_by_hand = Some(self.title_key());
+        }
+        self.send_session_name(name, cx);
+    }
+
+    /// RPC `set_session_name`.
+    pub(super) fn send_session_name(&mut self, name: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name.is_empty() {
             return;
@@ -1287,6 +1299,9 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let steer = self.transcript.running;
+        if !steer {
+            self.name_chat_from(&text, cx);
+        }
         let command = attachments::prompt_command(&text, &images, steer);
         for image in &images {
             self.image_cache.insert(image);

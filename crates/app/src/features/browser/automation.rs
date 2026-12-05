@@ -157,10 +157,17 @@ fn needs_target(action: Action) -> bool {
 async fn running(surface: &Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Result<(), Value> {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
-        let state = surface.update_in(cx, |s, window, cx| {
+        let start = |s: &mut WebSurface, window: &mut Window, cx: &mut Context<WebSurface>| {
             s.ensure_running(window, cx);
             (s.is_running(), s.failure(), s.external_page().is_some())
-        });
+        };
+        let state = if let Some(host) = surface.read_with(cx, |s, _| s.host_window()) {
+            host.update(cx, |_, window, cx| {
+                surface.update(cx, |s, cx| start(s, window, cx))
+            })
+        } else {
+            surface.update_in(cx, start)
+        };
         match state {
             Ok((true, _, _)) => return Ok(()),
             Ok((false, _, true)) => return Err(cdp_error(chrome::CLOSED.into())),

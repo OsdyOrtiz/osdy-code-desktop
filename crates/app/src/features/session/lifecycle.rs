@@ -121,13 +121,32 @@ impl SessionView {
         let never_ran = match &self.backend.status {
             BackendStatus::Failed(_) | BackendStatus::FolderMissing => true,
             BackendStatus::Exited(_) => {
-                self.transcript.items.is_empty()
-                    || matches!(self.backend.preload, Preload::Shown(_))
+                !self.backend.shutdown_requested.get()
+                    && (self.transcript.items.is_empty()
+                        || matches!(self.backend.preload, Preload::Shown(_)))
             }
             BackendStatus::Starting | BackendStatus::Ready(_) => false,
         };
         if self.backend.started && never_ran {
             self.start(window, cx);
+        }
+    }
+
+    pub(super) fn can_relaunch(&self) -> bool {
+        !self.backend.shutdown_requested.get()
+            && (matches!(self.backend.status, BackendStatus::Exited(_))
+                || (matches!(self.backend.status, BackendStatus::Failed(_))
+                    && self.backend.preload == Preload::Retained))
+            && self
+                .session_file()
+                .is_some_and(|path| !path.as_os_str().is_empty())
+    }
+
+    /// Resume the stopped agent on the same conversation, on request only.
+    pub(super) fn relaunch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_relaunch() {
+            self.backend.preload = Preload::Retained;
+            self.restart_backend(window, cx);
         }
     }
 
@@ -141,6 +160,9 @@ impl SessionView {
         self.git.seq += 1;
         // A conversation still waiting to be resumed belongs to the old folder.
         self.backend.pending_session = None;
+        // A model-written title asked for there belongs to the old folder too.
+        self.title_epoch += 1;
+        self.title_pending = None;
         if self.backend.started {
             self.start(window, cx);
         } else {
@@ -310,6 +332,7 @@ impl SessionView {
         let BackendStatus::Ready(process) = &self.backend.status else {
             return false;
         };
+        self.backend.shutdown_requested.set(true);
         process.shutdown(Duration::from_secs(3));
         true
     }
@@ -354,6 +377,7 @@ impl SessionView {
         self.backend.after_setup = false;
         self._after_setup = Task::ready(());
         self.shutdown_backend();
+        self.backend.shutdown_requested.set(false);
         crate::shared::agent_chat::set_working(cx.entity_id(), false, cx);
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
@@ -363,10 +387,16 @@ impl SessionView {
         // Desktop answers and event numbering are gone.
         self.desktop.reset();
         self.permission.reset(self.desktop.session());
-        self.transcript = Transcript::default();
-        self.localized_notices.clear();
-        self.markdown.clear();
-        self.expanded.clear();
+        let retaining =
+            self.backend.preload == Preload::Retained && self.backend.pending_session.is_some();
+        if !retaining {
+            self.transcript = Transcript::default();
+            self.localized_notices.clear();
+            self.markdown.clear();
+            self.expanded.clear();
+            self.todo.apply(Vec::new());
+            self.session_name = None;
+        }
         self.live = view::Live::default();
         self.extension.dialogs.clear();
         self.extension.statuses.clear();
@@ -377,8 +407,6 @@ impl SessionView {
         self.activity.jobs.clear();
         self.activity.job_commands.clear();
         self.activity.phase = None;
-        self.todo.apply(Vec::new());
-        self.session_name = None;
         self.title = None;
         self.capture = None;
         self.usage.compacting = false;
@@ -392,7 +420,9 @@ impl SessionView {
             // The replaced backend's events (its exit) and a pending read of
             // its conversation no longer reach the tab.
             self._io = Task::ready(());
-            self.backend.preload = Preload::Off;
+            if !retaining {
+                self.backend.preload = Preload::Off;
+            }
             self._preload = Task::ready(());
             self.sync_chrome(cx);
             cx.notify();
@@ -406,12 +436,14 @@ impl SessionView {
         // one starts in Normal.
         let resume = self.backend.pending_session.take();
         let launched = resume.clone();
-        match &resume {
-            Some(path) => self.preload_session(path.clone(), cx),
-            None => {
-                self.backend.preload = Preload::Off;
-                self._preload = Task::ready(());
-            }
+        self.session_file = launched.clone();
+        if retaining {
+            self._preload = Task::ready(());
+        } else if let Some(path) = &resume {
+            self.preload_session(path.clone(), cx);
+        } else {
+            self.backend.preload = Preload::Off;
+            self._preload = Task::ready(());
         }
         let genui_mode = crate::features::genui::mode::mode(cx);
         let env = self.launch_env(genui_mode, cx);
@@ -480,9 +512,6 @@ impl SessionView {
                         this.show_known_models(cx);
                         this.genui_mode = genui_mode;
                         this.sync_genui_mode(cx);
-                        if let Some(path) = launched {
-                            this.session_file = Some(path);
-                        }
                         this.refresh_state(cx);
                         // Kept until the switch lands, so the window saves this
                         // path rather than the blank session it replaces.
@@ -502,6 +531,9 @@ impl SessionView {
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
+                        if retaining && this.backend.pending_session.is_none() {
+                            this.backend.pending_session = launched;
+                        }
                         cx.notify();
                     });
                     return;
@@ -523,11 +555,26 @@ impl SessionView {
                 while let Ok(first) = rx.recv().await {
                     // One update (and one frame) for everything already queued.
                     let batch = drain_queued(first, &rx);
-                    if this
-                        .update_in(cx, |this, window, cx| this.handle_batch(batch, window, cx))
-                        .is_err()
-                    {
-                        break;
+                    // The window that last drew the session; right after a
+                    // popped-out agent's window closes there is none until
+                    // its page draws it again, so the window it was moved to
+                    // (`window_move`) takes the batch instead.
+                    let mut batch = Some(batch);
+                    let drawn = this.update_in(cx, |this, window, cx| {
+                        this.handle_batch(batch.take().unwrap_or_default(), window, cx)
+                    });
+                    if drawn.is_err() {
+                        let Ok(home) = this.read_with(cx, |this, _| this.window_handle) else {
+                            break;
+                        };
+                        let this = this.clone();
+                        let batch = batch.take().unwrap_or_default();
+                        let handled = cx.update_window(home, |_, window, cx| {
+                            this.update(cx, |this, cx| this.handle_batch(batch, window, cx))
+                        });
+                        if !matches!(handled, Ok(Ok(_))) {
+                            break;
+                        }
                     }
                 }
             };
@@ -626,6 +673,7 @@ impl SessionView {
 
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
+        self.session_file = None;
         self.transcript = Transcript::default();
         self.localized_notices.clear();
         self.backend.preload = Preload::Off;

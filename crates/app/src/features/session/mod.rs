@@ -9,15 +9,17 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
+use pi_rpc::UiAnswer;
 use pi_rpc::desktop_rpc::DesktopMethod;
-use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::ui;
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
+pub(super) mod agent_window;
 pub(in crate::features) mod agents;
 mod attachments;
+mod auto_title;
 mod builtins;
 mod events;
 pub(super) mod floating_agent;
@@ -31,6 +33,7 @@ mod submit;
 mod view;
 #[cfg(test)]
 mod view_tests;
+mod window_move;
 #[cfg(all(test, unix))]
 pub(in crate::features) use view_tests::Backend as TestBackend;
 
@@ -242,6 +245,20 @@ pub struct SessionView {
     /// replaces it on this backend (⌘N, `/new`, `/clone`, switching to
     /// another session); a restart or resume on the same one keeps it.
     conversation: u64,
+    /// The conversation (see `conversation`) whose model-written title was
+    /// already asked for: one request per conversation.
+    titled: Option<(u64, u64)>,
+    /// The first message waiting for the session's model to name the chat.
+    title_pending: Option<((u64, u64), String)>,
+    /// The conversation (see `title_key`) someone named by hand: a
+    /// model-written title never replaces it, even before the backend answers.
+    named_by_hand: Option<(u64, u64)>,
+    /// Counts folder changes, which start a conversation without counting it
+    /// in `conversation`.
+    title_epoch: u64,
+    /// The conversation (see `title_key`) whose `get_state` answered last, and
+    /// its `messageCount` then.
+    state_seen: Option<((u64, u64), u64)>,
     title: Option<String>,
     active_shell: Option<usize>,
     banner: crate::shared::banner::BannerConfig,
@@ -332,48 +349,10 @@ impl SessionView {
         .detach();
         let weak = cx.entity().downgrade();
         crate::features::diagnostics::watch_tab(weak.clone());
+        // Window-bound, at the indices `window_move` replaces.
         let subscriptions = vec![
-            cx.subscribe_in(
-                &composer,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                    InputEvent::Change => {
-                        this.sync_pasted(window, cx);
-                        this.emit_typing_particle(cx);
-                        cx.notify();
-                    }
-                    InputEvent::Focus | InputEvent::Blur => {
-                        this.composer_focused = matches!(event, InputEvent::Focus);
-                        if this.composer_focused {
-                            this.start_composer_pulse(cx);
-                        }
-                        cx.notify();
-                    }
-                    _ => {}
-                },
-            ),
-            cx.subscribe_in(
-                &dialog_input,
-                window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter {
-                        secondary,
-                        shift: false,
-                    } = event
-                    {
-                        let submits = match this.extension.dialogs.front().map(|d| &d.method) {
-                            Some(UiMethod::Input { .. }) => true,
-                            Some(UiMethod::Editor { .. }) => *secondary,
-                            _ => false,
-                        };
-                        if submits {
-                            let value = this.dialog_input.read(cx).value().to_string();
-                            this.answer_dialog(UiAnswer::Value(value), window, cx);
-                        }
-                    }
-                },
-            ),
+            Self::subscribe_composer(&composer, window, cx),
+            Self::subscribe_dialog(&dialog_input, window, cx),
             cx.subscribe(&model_search, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     this.model_query_changed(cx);
@@ -485,6 +464,11 @@ impl SessionView {
             session_name: None,
             session_file: None,
             conversation: 0,
+            titled: None,
+            title_pending: None,
+            named_by_hand: None,
+            title_epoch: 0,
+            state_seen: None,
             title: None,
             active_shell: None,
             credentials_reload: None,
