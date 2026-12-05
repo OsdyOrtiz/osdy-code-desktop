@@ -33,6 +33,8 @@ pub(super) fn text(bubble: &Bubble) -> String {
         Bubble::Failed(None) => t("Something failed").into(),
         Bubble::Question(Some(title)) => fill("Waiting for you: {detail}", title),
         Bubble::Question(None) => t("Waiting for you").into(),
+        Bubble::WaitingElsewhere(Some(place)) => fill("Waiting for you in {detail}", place),
+        Bubble::WaitingElsewhere(None) => t("An agent is waiting for you").into(),
         Bubble::Phase(Some(label)) | Bubble::Task(label) | Bubble::Thinking(label) => label.clone(),
         Bubble::Phase(None) => t("Working…").into(),
     }

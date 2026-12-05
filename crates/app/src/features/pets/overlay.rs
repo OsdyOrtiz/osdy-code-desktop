@@ -1,9 +1,11 @@
-//! The window's draggable pet. It follows the agent in the visible tab and
-//! repaints itself for animation frames and changes in pointer direction.
+//! The window's draggable pet. It animates from every agent's activity
+//! (`super::activity`), speaks and sounds only for the agent in the visible
+//! tab, and repaints itself for animation frames and changes in pointer
+//! direction.
 
 use std::time::{Duration, Instant};
 
-use gentle_core::pet_voice::{Bubble, BubblePacer, MessageLevel, SoundCue};
+use gentle_core::pet_voice::{Bubble, BubbleEvent, BubblePacer, MessageLevel, SoundCue};
 use gentle_core::pets::{
     self, AgentSignals, CELL_HEIGHT, CELL_WIDTH, Cell, FAILED_HOLD_MS, PetState, SpriteVersion,
 };
@@ -88,8 +90,10 @@ fn look_at(position: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<Cell> {
 
 pub struct PetOverlay {
     session: Option<EntityId>,
+    followed: Option<WeakEntity<SessionView>>,
     _observe: Option<Subscription>,
     _settings: Subscription,
+    _activity: Subscription,
     turn: Turn,
     /// When the turn on record started failing.
     failed_since: Option<Instant>,
@@ -114,9 +118,19 @@ impl PetOverlay {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             session: None,
+            followed: None,
             _observe: None,
             _settings: cx.observe_global::<super::Pets>(|this, cx| {
                 this.update_message_level(super::settings(cx).messages);
+                if this.shows_pet(cx) {
+                    this.refresh_bubble(false, cx);
+                }
+                cx.notify();
+            }),
+            _activity: super::activity::observe(cx, |this, cx| {
+                if this.shows_pet(cx) {
+                    this.refresh_bubble(false, cx);
+                }
                 cx.notify();
             }),
             turn: Turn::default(),
@@ -177,6 +191,7 @@ impl PetOverlay {
             return;
         }
         self.session = id;
+        self.followed = session.as_ref().map(Entity::downgrade);
         self.clear_bubble();
         self.turn = Turn::default();
         self.failed_since = None;
@@ -186,14 +201,17 @@ impl PetOverlay {
         if let Some(session) = session {
             self.set_turn(session.read(cx).pet_turn(), cx);
         }
+        if self.shows_pet(cx) {
+            self.refresh_bubble(false, cx);
+        }
         cx.notify();
     }
 
     fn read(&mut self, session: &Entity<SessionView>, cx: &mut Context<Self>) {
-        let previous = self.agent_state();
+        let previous = self.visible_state(cx);
         let turn = session.read(cx).pet_turn();
         self.set_turn(turn, cx);
-        let state = self.agent_state();
+        let state = self.visible_state(cx);
         self.update_message_level(super::settings(cx).messages);
         if !self.shows_pet(cx) {
             return;
@@ -210,7 +228,32 @@ impl PetOverlay {
                 voice::play(cue, super::settings(cx).sound.enabled, looking, cx);
             }
         }
-        let candidate = session.read(cx).pet_bubble(self.message_level, state);
+        self.refresh_bubble(true, cx);
+    }
+
+    /// Offer another agent's waiting question first. Only a change in the
+    /// visible agent (`visible`) offers its own bubble: switching tabs, a
+    /// settings change or another agent's activity must not replay an old
+    /// tool result from its transcript.
+    fn refresh_bubble(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let state = self.visible_state(cx);
+        let elsewhere = if state == PetState::Waiting {
+            None
+        } else {
+            super::activity::waiting_elsewhere(self.session, cx).and_then(|place| {
+                self.message_level
+                    .select(BubbleEvent::WaitingElsewhere(&place))
+            })
+        };
+        if elsewhere.is_none() && !visible {
+            return;
+        }
+        let candidate = elsewhere.or_else(|| {
+            self.followed
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .and_then(|session| session.read(cx).pet_bubble(self.message_level, state))
+        });
         let Some(candidate) = candidate else {
             self.last_bubble = None;
             return;
@@ -274,18 +317,41 @@ impl PetOverlay {
         cx.notify();
     }
 
-    pub(super) fn agent_state(&self) -> PetState {
-        pets::state_for(AgentSignals {
+    /// The visible agent alone; its bubble and sounds follow this.
+    fn visible_signals(&self, cx: &App) -> AgentSignals {
+        AgentSignals {
             running: self.turn.running,
             awaiting_user: self.turn.awaiting_user,
             reviewing: self.turn.reviewing,
-            failed_ago_ms: self.failed_ago(),
-        })
+            background: false,
+            failed_ago_ms: self.failed_ago(cx),
+        }
     }
 
-    fn failed_ago(&self) -> Option<u64> {
-        self.failed_since
-            .map(|since| since.elapsed().as_millis() as u64)
+    fn visible_state(&self, cx: &App) -> PetState {
+        pets::state_for(self.visible_signals(cx))
+    }
+
+    /// Every agent, the visible one included even before it reports.
+    fn signals(&self, cx: &App) -> AgentSignals {
+        AgentSignals::merge([super::activity::signals(cx), self.visible_signals(cx)])
+    }
+
+    /// What the pet plays when nobody drags it.
+    pub(crate) fn agent_state(&self, cx: &App) -> PetState {
+        pets::state_for(self.signals(cx))
+    }
+
+    fn failed_ago(&self, cx: &App) -> Option<u64> {
+        if !self.turn.failed {
+            return None;
+        }
+        self.session
+            .and_then(|id| super::activity::failed_ago(id, cx))
+            .unwrap_or_else(|| {
+                self.failed_since
+                    .map(|since| since.elapsed().as_millis() as u64)
+            })
     }
 
     #[cfg(test)]
@@ -342,11 +408,12 @@ impl Render for PetOverlay {
             self.clear_bubble();
             return div().into_any_element();
         };
-        let failed_ago = self.failed_ago();
+        let signals = self.signals(cx);
+        let failed_ago = signals.failed_ago_ms;
         let drag_state = self.drag.as_ref().map(|drag| drag.state);
         #[cfg(any(target_os = "macos", windows))]
         let drag_state = drag_state.or_else(|| self.desktop.as_ref()?.drag_state());
-        let state = drag_state.unwrap_or_else(|| self.agent_state());
+        let state = drag_state.unwrap_or_else(|| pets::state_for(signals));
         if state != self.state {
             self.state = state;
             self.since = Instant::now();

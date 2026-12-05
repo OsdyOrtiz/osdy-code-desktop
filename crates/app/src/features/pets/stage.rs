@@ -11,9 +11,10 @@ use gpui_kit::*;
 use super::{PetOverlay, overlay::sprite_size, voice};
 use crate::shared::{i18n::t, ui};
 
-const POSES: [(PetState, &str); 5] = [
+const POSES: [(PetState, &str); 6] = [
     (PetState::Idle, "idle"),
     (PetState::Running, "running"),
+    (PetState::Jumping, "background"),
     (PetState::Waiting, "waiting"),
     (PetState::Failed, "failed"),
     (PetState::Review, "review"),
@@ -23,6 +24,7 @@ fn pose_label(pose: PetState) -> &'static str {
     match pose {
         PetState::Idle => t("At rest"),
         PetState::Running | PetState::RunningRight | PetState::RunningLeft => t("Working"),
+        PetState::Jumping => t("Working in the background"),
         PetState::Waiting => t("Waiting for you"),
         PetState::Failed => t("With an error"),
         PetState::Review => t("Reviewing"),
@@ -46,7 +48,7 @@ impl Stage {
                 if this.preview.is_none()
                     && this
                         .shown
-                        .is_some_and(|shown| shown != companion.read(cx).agent_state())
+                        .is_some_and(|shown| shown != companion.read(cx).agent_state(cx))
                 {
                     cx.notify();
                 }
@@ -84,7 +86,7 @@ impl Render for Stage {
         let reduce_motion = cx.reduce_motion();
         let pose = self
             .preview
-            .unwrap_or_else(|| self.companion.read(cx).agent_state());
+            .unwrap_or_else(|| self.companion.read(cx).agent_state(cx));
         if self.shown != Some(pose) {
             self.since = Instant::now();
         }

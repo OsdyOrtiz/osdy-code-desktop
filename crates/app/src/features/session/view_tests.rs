@@ -5836,6 +5836,56 @@ fn idle_background_updates_emit_chrome_changed(cx: &mut TestAppContext) {
     assert_eq!(seen, [(0, 1), (1, 1), (0, 1), (0, 0)]);
 }
 
+// Any agent's running subagents and jobs reach the Pal, whatever tab it's in,
+// and leave it when they finish.
+#[gpui::test]
+fn background_work_reaches_the_pal_while_it_runs(cx: &mut TestAppContext) {
+    use gentle_core::pets::PetState;
+
+    let (view, cx) = open(&[], cx);
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.sync_chrome(cx));
+    let state = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| gentle_core::pets::state_for(crate::features::pets::signals(cx)))
+    };
+    // The harness seeds one running job.
+    assert_eq!(state(cx), PetState::Jumping);
+    for (seq, event, data, expected) in [
+        (
+            2,
+            "agents_update",
+            json!({"agents": [{
+                "id": "agent-1", "agent": "worker", "status": "running",
+                "lastStep": "writing", "usage": {"total": 100, "cost": 0.01}
+            }]}),
+            PetState::Jumping,
+        ),
+        (3, "jobs_update", json!({"jobs": []}), PetState::Jumping),
+        (
+            4,
+            "agents_update",
+            json!({"agents": [{
+                "id": "agent-1", "agent": "worker", "status": "done",
+                "lastStep": "writing", "usage": {"total": 100, "cost": 0.01}
+            }]}),
+            PetState::Idle,
+        ),
+    ] {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch(
+                vec![pi_rpc::Incoming::Ui(widget(json!({
+                    "schema": SCHEMA, "kind": "event", "seq": seq,
+                    "event": event, "data": data,
+                })))],
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(state(cx), expected, "after {event} {seq}");
+    }
+}
+
 fn report_sleep_job(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
     view.update_in(cx, |view, window, cx| {
         view.handle_batch(

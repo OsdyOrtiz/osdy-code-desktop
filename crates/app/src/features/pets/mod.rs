@@ -1,5 +1,6 @@
 //! Pets: a Codex-compatible animated companion in the window's corner that
-//! follows what the visible tab's agent is doing. The package format, its
+//! animates from what every agent is doing ([`activity`]) and speaks for the
+//! visible tab's agent. The package format, its
 //! validation and the timing rules are `gentle_core::pets`; this module keeps
 //! the pets found, the chosen one's decoded frames and the settings
 //! (the Pets screen, `pets` in the app's `settings.json`).
@@ -20,6 +21,7 @@ use gpui_kit::*;
 
 use crate::shared::{data_dir, themes};
 
+mod activity;
 mod builtin;
 mod creation;
 #[cfg(any(target_os = "macos", windows))]
@@ -33,6 +35,9 @@ mod voice;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use desktop::{close as close_desktop, is_window as is_desktop_window, window_closed};
 
+#[cfg(test)]
+pub(crate) use activity::signals;
+pub(crate) use activity::{forget, report};
 pub use overlay::{PetOverlay, Turn};
 pub(crate) use screen::Studio;
 
@@ -40,10 +45,11 @@ pub(crate) use screen::Studio;
 const KEY: &str = "pets";
 
 /// The animations the pet plays now; their cells are the ones decoded.
-const STATES: [PetState; 7] = [
+const STATES: [PetState; 8] = [
     PetState::Idle,
     PetState::RunningRight,
     PetState::RunningLeft,
+    PetState::Jumping,
     PetState::Running,
     PetState::Waiting,
     PetState::Failed,
@@ -829,7 +835,7 @@ mod tests {
                 (1, COLUMNS),
                 (2, COLUMNS),
                 (3, 0),
-                (4, 0),
+                (4, 5),
                 (5, 8),
                 (6, 6),
                 (7, 6),
