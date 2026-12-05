@@ -6284,10 +6284,15 @@ fn a_saved_chat_switched_to_waits_for_its_state_before_a_title(cx: &mut TestAppC
         view.state_seen = Some((key, 6));
         assert!(!view.name_chat_when_ready(cx));
         assert_eq!(view.title_pending, None);
-        // A new chat (at most the prompt just sent) is named.
+        // One saved message is history too.
+        view.conversation += 1;
+        view.name_chat_from("Continue the investigation", cx);
+        view.state_seen = Some((view.title_key(), 1));
+        assert!(!view.name_chat_when_ready(cx));
+        // A new chat, empty when its state answered, is named.
         view.conversation += 1;
         view.name_chat_from("Fix the login bug", cx);
-        view.state_seen = Some((view.title_key(), 1));
+        view.state_seen = Some((view.title_key(), 0));
         assert!(view.name_chat_when_ready(cx));
     });
 }

@@ -51,7 +51,7 @@ impl SessionView {
     /// once both are known for this conversation; whether it started. A
     /// saved conversation switched to is only known to be empty once its
     /// `get_state` (`messageCount`) answered: until then the request waits,
-    /// and one with history never asks (at most the prompt just sent counts).
+    /// and one with any message never asks.
     pub(super) fn name_chat_when_ready(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(key) = self.title_pending.as_ref().map(|(key, _)| *key) else {
             return false;
@@ -72,7 +72,9 @@ impl SessionView {
         let Some((_, text)) = self.title_pending.take() else {
             return false;
         };
-        if messages > 1 {
+        // `get_state` goes out before the prompt that asks (at launch, after
+        // a switch), so any message it counts is history.
+        if messages > 0 {
             return false;
         }
         // Unit tests drive fake backends: never start a real model run there.
