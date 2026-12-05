@@ -5,6 +5,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "sees and draws on this canvas" => "ve este lienzo y dibuja en él",
         "Hide (keeps working)" => "Ocultar (sigue trabajando)",
         "End this agent" => "Finalizar este agente",
+        "Open in its own window" => "Abrir en su propia ventana",
+        "Back into the page" => "Volver a la página",
         "Ellipse (O) · click again for rectangle" => {
             "Elipse (O) · haz clic de nuevo para usar el rectángulo"
         }

@@ -11,9 +11,12 @@ use gpui_kit::component::input::Position;
 use super::manual_editor::ManualEditor;
 use super::*;
 use crate::features::session::SessionView;
+use crate::features::session::agent_window::AgentWindowEvent;
 use crate::features::session::floating_agent::{AGENT_W, FloatingAgent};
 use crate::features::workspaces::SavedBrowser;
 use crate::shared::pane::PaneId;
+
+const AGENT_SUBTITLE: &str = "paired with this browser tab";
 
 pub enum BrowserTabChanged {
     Page,
@@ -273,10 +276,7 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) -> Entity<SessionView> {
         let session = self.prepare_agent(window, cx).unwrap();
-        self.agent = Some(FloatingAgent {
-            session: session.clone(),
-            shown: false,
-        });
+        self.agent = Some(FloatingAgent::new(session.clone(), false));
         session
     }
 
@@ -284,8 +284,10 @@ impl BrowserView {
         self.agent_resume = Some(path);
     }
 
-    fn agent_shown(&self) -> bool {
-        self.agent.as_ref().is_some_and(|agent| agent.shown)
+    fn agent_visible(&self) -> bool {
+        self.agent
+            .as_ref()
+            .is_some_and(|agent| agent.shown || agent.popped())
     }
 
     fn prepare_agent(
@@ -308,6 +310,10 @@ impl BrowserView {
 
     fn toggle_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &mut self.agent {
+            Some(agent) if agent.popped() => {
+                agent.raise_window(cx);
+                return;
+            }
             Some(agent) if agent.shown => {
                 agent.shown = false;
                 window.focus(&self.focus_handle(cx), cx);
@@ -320,10 +326,7 @@ impl BrowserView {
                 let Some(session) = self.prepare_agent(window, cx) else {
                     return;
                 };
-                let agent = FloatingAgent {
-                    session: session.clone(),
-                    shown: true,
-                };
+                let agent = FloatingAgent::new(session.clone(), true);
                 session.update(cx, |session, cx| session.ensure_started(window, cx));
                 agent.focus(window, cx);
                 self.agent = Some(agent);
@@ -340,11 +343,33 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) {
         if let Some(agent) = &self.agent {
-            if agent.shown {
+            if agent.popped() {
+                agent.raise_window(cx);
+            } else if agent.shown {
                 agent.focus(window, cx);
             } else {
                 self.toggle_agent(window, cx);
             }
+        }
+    }
+
+    fn pop_out_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(agent) = &mut self.agent {
+            agent.pop_out(
+                t(AGENT_SUBTITLE),
+                window,
+                cx,
+                |this, event, window, cx| match event {
+                    AgentWindowEvent::Dock => {
+                        if let Some(agent) = &mut this.agent {
+                            agent.docked(window, cx);
+                            this.refresh_agent_ui(cx);
+                        }
+                    }
+                    AgentWindowEvent::End => this.end_agent(window, cx),
+                },
+            );
+            self.refresh_agent_ui(cx);
         }
     }
 
@@ -444,15 +469,25 @@ impl BrowserView {
     }
 
     fn prefill_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.agent_shown() {
+        if self.agent.is_some() {
+            self.reveal_existing_agent(window, cx);
+        } else {
             self.toggle_agent(window, cx);
-        } else if let Some(agent) = &self.agent {
-            agent.focus(window, cx);
         }
 
-        let Some(session) = self.agent_session() else {
+        let Some(agent) = &self.agent else {
             return;
         };
+        if agent.popped() {
+            agent.with_popped_window(cx, |window, cx| {
+                Self::fill_manual_composer(&agent.session, window, cx);
+            });
+        } else {
+            Self::fill_manual_composer(&agent.session, window, cx);
+        }
+    }
+
+    fn fill_manual_composer(session: &Entity<SessionView>, window: &mut Window, cx: &mut App) {
         let composer = session.read(cx).composer();
         if composer.read(cx).value().is_empty() {
             composer.update(cx, |composer, cx| {
@@ -468,6 +503,7 @@ impl BrowserView {
 
     fn end_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(agent) = self.agent.take() {
+            agent.close_window(cx);
             agent.session.read(cx).shutdown_backend();
             cx.emit(BrowserTabChanged::AgentEnded);
         }
@@ -566,11 +602,15 @@ impl Render for BrowserView {
                                         [
                                             "browser-agent-card",
                                             "browser-agent-hide",
+                                            "browser-agent-pop-out",
                                             "browser-agent-end",
                                         ],
-                                        t("paired with this browser tab"),
+                                        t(AGENT_SUBTITLE),
                                         cx.listener(|this, _, window, cx| {
                                             this.toggle_agent(window, cx)
+                                        }),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.pop_out_agent(window, cx)
                                         }),
                                         cx.listener(|this, _, window, cx| {
                                             this.end_agent(window, cx)
@@ -649,7 +689,7 @@ impl Address {
         let owner = self.owner.clone();
         let shown = owner
             .upgrade()
-            .is_some_and(|view| view.read(cx).agent_shown());
+            .is_some_and(|view| view.read(cx).agent_visible());
         Button::new("browser-tab-agent")
             .ghost()
             .xsmall()
@@ -823,6 +863,86 @@ mod tests {
             assert!(view.agent_session().is_none());
             assert!(view.manual_draft().processes().is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn floating_browser_agent_docks_with_its_draft_and_ends_from_its_window(
+        test: &mut TestAppContext,
+    ) {
+        let (view, page) = manual_browser(test);
+        let page_width = |page: &mut VisualTestContext| {
+            page.debug_bounds("browser-tab-page-column")
+                .unwrap()
+                .size
+                .width
+        };
+        let full_width = page_width(page);
+        view.update_in(page, BrowserView::toggle_agent);
+        page.run_until_parked();
+        assert!(page_width(page) < full_width);
+        let parent = page.update(|window, _| window.window_handle());
+        let session = view.read_with(page, |view, _| view.agent_session().unwrap());
+
+        for button in ["agent-window-dock", "agent-window-end"] {
+            let mut page = VisualTestContext::from_window(parent, test);
+            let at = page.debug_bounds("browser-agent-pop-out").unwrap().center();
+            page.simulate_click(at, Modifiers::none());
+            page.run_until_parked();
+            assert!(page.debug_bounds("browser-tab-chat-card").is_none());
+            assert_eq!(page_width(&mut page), full_width);
+            assert_eq!(
+                view.read_with(&page, |view, _| view.agent_session()),
+                Some(session.clone())
+            );
+
+            // Generating a draft while popped must not bring the card back.
+            view.update_in(&mut page, BrowserView::prefill_manual_prompt);
+            page.run_until_parked();
+            assert!(page.debug_bounds("browser-tab-chat-card").is_none());
+
+            let popup = page.update(|_, cx| {
+                assert_eq!(cx.windows().len(), 2);
+                cx.windows()
+                    .into_iter()
+                    .find(|handle| *handle != parent)
+                    .unwrap()
+            });
+            let mut popup = VisualTestContext::from_window(popup, test);
+            let draft = session.update_in(&mut popup, |session, window, cx| {
+                let composer = session.composer();
+                assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+                let draft = composer.read(cx).value().to_string();
+                assert!(!draft.is_empty());
+                draft
+            });
+            let at = popup.debug_bounds(button).unwrap().center();
+            popup.simulate_click(at, Modifiers::none());
+            popup.run_until_parked();
+
+            let mut page = VisualTestContext::from_window(parent, test);
+            page.update(|_, cx| assert_eq!(cx.windows(), vec![parent]));
+            if button == "agent-window-dock" {
+                assert_focused_unsent(&session, &mut page);
+                assert!(page_width(&mut page) < full_width);
+                assert_eq!(
+                    view.read_with(&page, |view, _| view.agent_session()),
+                    Some(session.clone())
+                );
+                assert_eq!(
+                    session.read_with(&page, |session, cx| {
+                        session.composer().read(cx).value().to_string()
+                    }),
+                    draft
+                );
+            } else {
+                assert!(page.debug_bounds("browser-tab-chat-card").is_none());
+                assert_eq!(page_width(&mut page), full_width);
+                assert!(
+                    view.read_with(&page, |view, _| view.agent_session())
+                        .is_none()
+                );
+            }
+        }
     }
 
     #[gpui::test]
@@ -1364,10 +1484,7 @@ mod tests {
             );
             // Draw a real SessionView without launching a real backend.
             session.update(cx, |session, _| session.suppress_backend_start());
-            view.agent = Some(FloatingAgent {
-                session: session.clone(),
-                shown: false,
-            });
+            view.agent = Some(FloatingAgent::new(session.clone(), false));
             view.toggle_agent(window, cx);
             session
         });

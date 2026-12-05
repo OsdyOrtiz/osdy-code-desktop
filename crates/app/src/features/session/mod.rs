@@ -9,13 +9,14 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
+use pi_rpc::UiAnswer;
 use pi_rpc::desktop_rpc::DesktopMethod;
-use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::ui;
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
+pub(super) mod agent_window;
 pub(in crate::features) mod agents;
 mod attachments;
 mod auto_title;
@@ -32,6 +33,7 @@ mod submit;
 mod view;
 #[cfg(test)]
 mod view_tests;
+mod window_move;
 #[cfg(all(test, unix))]
 pub(in crate::features) use view_tests::Backend as TestBackend;
 
@@ -336,48 +338,10 @@ impl SessionView {
         .detach();
         let weak = cx.entity().downgrade();
         crate::features::diagnostics::watch_tab(weak.clone());
+        // Window-bound, at the indices `window_move` replaces.
         let subscriptions = vec![
-            cx.subscribe_in(
-                &composer,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                    InputEvent::Change => {
-                        this.sync_pasted(window, cx);
-                        this.emit_typing_particle(cx);
-                        cx.notify();
-                    }
-                    InputEvent::Focus | InputEvent::Blur => {
-                        this.composer_focused = matches!(event, InputEvent::Focus);
-                        if this.composer_focused {
-                            this.start_composer_pulse(cx);
-                        }
-                        cx.notify();
-                    }
-                    _ => {}
-                },
-            ),
-            cx.subscribe_in(
-                &dialog_input,
-                window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter {
-                        secondary,
-                        shift: false,
-                    } = event
-                    {
-                        let submits = match this.extension.dialogs.front().map(|d| &d.method) {
-                            Some(UiMethod::Input { .. }) => true,
-                            Some(UiMethod::Editor { .. }) => *secondary,
-                            _ => false,
-                        };
-                        if submits {
-                            let value = this.dialog_input.read(cx).value().to_string();
-                            this.answer_dialog(UiAnswer::Value(value), window, cx);
-                        }
-                    }
-                },
-            ),
+            Self::subscribe_composer(&composer, window, cx),
+            Self::subscribe_dialog(&dialog_input, window, cx),
             cx.subscribe(&model_search, |this, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     this.model_query_changed(cx);
