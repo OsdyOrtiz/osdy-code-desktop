@@ -160,6 +160,9 @@ impl SessionView {
         self.git.seq += 1;
         // A conversation still waiting to be resumed belongs to the old folder.
         self.backend.pending_session = None;
+        // A model-written title asked for there belongs to the old folder too.
+        self.title_epoch += 1;
+        self.title_pending = None;
         if self.backend.started {
             self.start(window, cx);
         } else {

@@ -20,21 +20,21 @@ impl SessionView {
     /// which model it runs (a prompt given at launch), the request waits for
     /// `get_state` (see [`Self::name_chat_when_ready`]).
     pub(super) fn name_chat_from(&mut self, text: &str, cx: &mut Context<Self>) {
-        // Unit tests drive fake backends: never start a real model run there.
-        if cfg!(test) || !agent_chat::get(Preference::AutoChatTitle, cx) {
+        if !agent_chat::get(Preference::AutoChatTitle, cx) {
             return;
         }
-        let conversation = self.conversation;
+        let key = self.title_key();
         let first = !self
             .transcript
             .items
             .iter()
             .any(|item| matches!(item, Item::User { .. }));
         // A resumed conversation (its history still loading, or kept over a
-        // relaunch) is not a new one.
+        // relaunch) is not a new one; one with no message of its own is.
         let resuming =
             self.backend.pending_session.is_some() || !matches!(self.backend.preload, Preload::Off);
-        if self.titled == Some(conversation)
+        if self.titled == Some(key)
+            || self.named_by_hand == Some(key)
             || self.session_name.is_some()
             || resuming
             || !first
@@ -42,8 +42,8 @@ impl SessionView {
         {
             return;
         }
-        self.titled = Some(conversation);
-        self.title_pending = Some((conversation, text.to_string()));
+        self.titled = Some(key);
+        self.title_pending = Some((key, text.to_string()));
         self.name_chat_when_ready(cx);
     }
 
@@ -52,10 +52,15 @@ impl SessionView {
         let Some(model) = self.models.current.clone() else {
             return;
         };
-        let Some((conversation, text)) = self.title_pending.take() else {
+        let Some((key, text)) = self.title_pending.take() else {
             return;
         };
-        if conversation != self.conversation || self.session_name.is_some() {
+        if key != self.title_key() || self.named_by_hand == Some(key) || self.session_name.is_some()
+        {
+            return;
+        }
+        // Unit tests drive fake backends: never start a real model run there.
+        if cfg!(test) {
             return;
         }
         // Which conversation asked: another one (a new folder, a switch) by
@@ -100,18 +105,32 @@ impl SessionView {
             let Some(title) = title else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| {
-                // Another conversation, or a name set while the model wrote:
-                // theirs stands.
-                if this.conversation == conversation
-                    && this.session_file() == file
-                    && this.session_name.is_none()
-                    && this.names_in_flight == 0
-                {
-                    this.rename(title, cx);
-                }
-            });
+            let _ = this.update(cx, |this, cx| this.apply_chat_title(key, file, title, cx));
         })
         .detach();
+    }
+
+    /// Which conversation a title is for: replaced (`conversation`) or
+    /// started over in another folder (`title_epoch`), it is another one.
+    pub(super) fn title_key(&self) -> (u64, u64) {
+        (self.conversation, self.title_epoch)
+    }
+
+    /// Names the chat `title` when the conversation that asked (`key`, its
+    /// session `file`) is still shown and nobody named it meanwhile; whether
+    /// it did.
+    pub(super) fn apply_chat_title(
+        &mut self,
+        key: (u64, u64),
+        file: Option<std::path::PathBuf>,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let same = key == self.title_key() && self.session_file() == file;
+        if !same || self.named_by_hand == Some(key) || self.session_name.is_some() {
+            return false;
+        }
+        self.send_session_name(title, cx);
+        true
     }
 }

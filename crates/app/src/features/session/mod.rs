@@ -247,12 +247,15 @@ pub struct SessionView {
     conversation: u64,
     /// The conversation (see `conversation`) whose model-written title was
     /// already asked for: one request per conversation.
-    titled: Option<u64>,
+    titled: Option<(u64, u64)>,
     /// The first message waiting for the session's model to name the chat.
-    title_pending: Option<(u64, String)>,
-    /// `set_session_name` requests not answered yet: a model-written title
-    /// never lands over a name someone is setting.
-    names_in_flight: u32,
+    title_pending: Option<((u64, u64), String)>,
+    /// The conversation (see `title_key`) someone named by hand: a
+    /// model-written title never replaces it, even before the backend answers.
+    named_by_hand: Option<(u64, u64)>,
+    /// Counts folder changes, which start a conversation without counting it
+    /// in `conversation`.
+    title_epoch: u64,
     title: Option<String>,
     active_shell: Option<usize>,
     banner: crate::shared::banner::BannerConfig,
@@ -460,7 +463,8 @@ impl SessionView {
             conversation: 0,
             titled: None,
             title_pending: None,
-            names_in_flight: 0,
+            named_by_hand: None,
+            title_epoch: 0,
             title: None,
             active_shell: None,
             credentials_reload: None,

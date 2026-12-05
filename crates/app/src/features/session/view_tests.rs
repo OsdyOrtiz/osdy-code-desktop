@@ -6208,3 +6208,63 @@ fn a_tab_whose_folder_is_gone_offers_its_ways_out(cx: &mut TestAppContext) {
     // The tab itself moves nothing: the window does.
     view.read_with(cx, |view, _| assert_eq!(view.cwd(), &gone));
 }
+
+#[gpui::test]
+fn a_new_chats_first_message_waits_for_the_model_to_be_named(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.name_chat_from("/model", cx);
+        view.name_chat_from("!ls", cx);
+        assert_eq!(view.title_pending, None);
+        view.name_chat_from("fix the login bug", cx);
+        let key = view.title_key();
+        assert_eq!(view.titled, Some(key));
+        // No model yet: the request waits for `get_state`.
+        assert_eq!(
+            view.title_pending,
+            Some((key, "fix the login bug".to_string()))
+        );
+        view.title_pending = None;
+        view.name_chat_from("and the signup one", cx);
+        assert_eq!(view.title_pending, None, "one title per conversation");
+    });
+}
+
+#[gpui::test]
+fn a_name_set_by_hand_wins_over_a_late_title(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        let key = view.title_key();
+        // Even unanswered (no backend here), the manual name stands.
+        view.rename("Manual name".to_string(), cx);
+        assert_eq!(view.named_by_hand, Some(key));
+        assert!(!view.apply_chat_title(key, None, "Model title".into(), cx));
+        view.name_chat_from("fix the login bug", cx);
+        assert_eq!(view.title_pending, None);
+    });
+}
+
+#[gpui::test]
+fn a_late_title_never_names_another_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let key = view.update(cx, |view, cx| {
+        view.name_chat_from("fix the login bug", cx);
+        // Change folders without launching a real backend there.
+        view.backend.started = false;
+        view.title_key()
+    });
+    let other = std::env::temp_dir();
+    view.update_in(cx, |view, window, cx| view.change_cwd(other, window, cx));
+    view.update(cx, |view, cx| {
+        assert_ne!(
+            view.title_key(),
+            key,
+            "another folder is another conversation"
+        );
+        assert_eq!(view.title_pending, None);
+        assert!(!view.apply_chat_title(key, None, "Old title".into(), cx));
+        let wrong_file = Some(std::path::PathBuf::from("/elsewhere.jsonl"));
+        assert!(!view.apply_chat_title(view.title_key(), wrong_file, "Old".into(), cx));
+        assert!(view.apply_chat_title(view.title_key(), view.session_file(), "New".into(), cx));
+    });
+}

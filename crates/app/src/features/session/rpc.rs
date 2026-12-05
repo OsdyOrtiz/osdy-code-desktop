@@ -1141,16 +1141,23 @@ impl SessionView {
         });
     }
 
-    /// RPC `set_session_name`; the tab title follows.
+    /// A name set by hand (`/name`, the tab's field): RPC `set_session_name`;
+    /// the tab title follows.
     pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
+        if !name.trim().is_empty() {
+            self.named_by_hand = Some(self.title_key());
+        }
+        self.send_session_name(name, cx);
+    }
+
+    /// RPC `set_session_name`.
+    pub(super) fn send_session_name(&mut self, name: String, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name.is_empty() {
             return;
         }
         let command = json!({"type": "set_session_name", "name": name});
-        self.names_in_flight += 1;
         self.request(command, cx, move |this, result, _| {
-            this.names_in_flight = this.names_in_flight.saturating_sub(1);
             if this.report(result).is_some() {
                 // `sync_chrome` (after this) tells the window.
                 this.session_name = Some(name);
