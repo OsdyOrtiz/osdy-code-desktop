@@ -14,7 +14,7 @@ use crate::{features::genui, shared::ui};
 fn hint(mode: Mode) -> &'static str {
     t(match mode {
         Mode::Proactive => {
-            "The agent shows a diagram, table, form, checklist, chart or review on its own when one clearly beats a text answer: a system with several parts, a plan of four or more steps, options to compare, several questions at once, risky edits. Never for short answers, and at most one new UI per reply."
+            "The agent shows a diagram, table, form, checklist or chart on its own when one clearly beats a text answer: a system with several parts, a plan of four or more steps, options to compare, several questions at once. Change reviews only when you ask. Never for short answers, and at most one new UI per reply."
         }
         Mode::WhenAsked => {
             "Only when you ask for one (\"draw it\", \"as a table\", \"let me review the changes first\"), or to update one already shown."

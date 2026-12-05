@@ -364,7 +364,7 @@ Tables, charts and checklists can be live, filled by the app from the session's 
 
 ### Change review — Accept or reject each hunk
 
-Before writing a large or risky change (or every change, when you ask for review mode), the agent can show it as a review (`gentle_ui` kind `review`): its files and hunks in the app's diff viewer, with syntax colors. Accept, reject or comment each hunk (or a whole file, or everything) by clicking or with j/k, a/r, c; "5 of 9 hunks decided" tracks it, and Send decisions tells the agent exactly which hunks to apply and which comments to address.
+When you ask to review changes before they're written, the agent shows them as a review (never on its own, and never for changes already written) (`gentle_ui` kind `review`): its files and hunks in the app's diff viewer, with syntax colors. Accept, reject or comment each hunk (or a whole file, or everything) by clicking or with j/k, a/r, c; "5 of 9 hunks decided" tracks it, and Send decisions tells the agent exactly which hunks to apply and which comments to address.
 
 <details>
 <summary><kbd>More</kbd> <strong>How a review works</strong></summary>
@@ -424,7 +424,7 @@ Pin any surface to a side panel of the tab so it stays in sight while you scroll
 
 ### Agent UI setting — When the agent reaches for a panel
 
-The agent reaches for these surfaces on its own when one clearly beats a text answer (Proactive, the default): a diagram when it explains or proposes a system with four or more interacting parts, a run-plan checklist for a plan of four or more steps it will carry out, a table to compare three or more options, one form when it needs two or more decisions from you, a chart for numbers, a review before multi-file or risky edits, and sequence diagrams, data models, state machines and timelines where they fit.
+The agent reaches for these surfaces on its own when one clearly beats a text answer (Proactive, the default): a diagram when it explains or proposes a system with four or more interacting parts, a run-plan checklist for a plan of four or more steps it will carry out, a table to compare three or more options, one form when it needs two or more decisions from you, a chart for numbers, and sequence diagrams, data models, state machines and timelines where they fit. A change review appears only when you ask to review changes before they're written.
 
 <details>
 <summary><kbd>More</kbd> <strong>Proactive, When asked and Off</strong></summary>

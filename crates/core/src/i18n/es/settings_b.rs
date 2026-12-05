@@ -38,8 +38,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Shows UIs" => "Muestra interfaces",
         "Proactive" => "Proactivamente",
         "When asked" => "Si lo pides",
-        "The agent shows a diagram, table, form, checklist, chart or review on its own when one clearly beats a text answer: a system with several parts, a plan of four or more steps, options to compare, several questions at once, risky edits. Never for short answers, and at most one new UI per reply." => {
-            "El agente muestra por iniciativa propia un diagrama, una tabla, un formulario, una lista, un gráfico o una revisión si es más útil que el texto: para un sistema con varias partes, un plan de cuatro pasos o más, opciones para comparar, varias preguntas a la vez o cambios arriesgados. Nunca lo hace en respuestas breves y muestra como máximo una interfaz nueva por respuesta."
+        "The agent shows a diagram, table, form, checklist or chart on its own when one clearly beats a text answer: a system with several parts, a plan of four or more steps, options to compare, several questions at once. Change reviews only when you ask. Never for short answers, and at most one new UI per reply." => {
+            "El agente muestra por iniciativa propia un diagrama, una tabla, un formulario, una lista o un gráfico si es más útil que el texto: para un sistema con varias partes, un plan de cuatro pasos o más, opciones para comparar o varias preguntas a la vez. La revisión de cambios, solo si la pides. Nunca lo hace en respuestas breves y muestra como máximo una interfaz nueva por respuesta."
         }
         "Only when you ask for one (\"draw it\", \"as a table\", \"let me review the changes first\"), or to update one already shown." => {
             "Solo si lo pides («dibújalo», «en una tabla», «déjame revisar los cambios primero») o si actualiza una interfaz que ya mostró."
