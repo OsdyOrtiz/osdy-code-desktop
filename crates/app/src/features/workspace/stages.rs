@@ -3483,6 +3483,53 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn pets_selecting_idle_tab_does_not_replay_failed_tool(cx: &mut TestAppContext) {
+        use gentle_core::pets::PetState;
+        use serde_json::json;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| {
+                crate::features::pets::install_test_pet(path.join("settings.json"), cx);
+            });
+            pet_set_message_level(cx, "all");
+            let hidden = pet_agent(workspace, cx);
+            let visible = pet_agent(workspace, cx);
+            pet_event(&hidden, json!({"type": "agent_start"}), cx);
+            pet_event(
+                &hidden,
+                json!({"type": "tool_execution_start", "toolCallId": "t",
+                       "toolName": "edit", "args": {"path": "src/old.rs"}}),
+                cx,
+            );
+            pet_event(
+                &hidden,
+                json!({"type": "tool_execution_end", "toolCallId": "t",
+                       "toolName": "edit", "isError": true,
+                       "result": {"content": [{"type": "text", "text": "Old error"}]}}),
+                cx,
+            );
+            pet_event(&hidden, json!({"type": "agent_settled"}), cx);
+            assert!(cx.debug_bounds("pet-bubble").is_none());
+
+            workspace.update_in(cx, |ws, window, cx| {
+                ws.activate(ws.space().tabs.len() - 2, window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                workspace.read_with(cx, |ws, cx| ws.pet.read(cx).state_for_test()),
+                PetState::Idle
+            );
+            assert!(cx.debug_bounds("pet-bubble").is_none());
+
+            // Another agent's activity or a settings change doesn't replay it either.
+            pet_event(&visible, json!({"type": "agent_start"}), cx);
+            pet_set_message_level(cx, "states");
+            pet_set_message_level(cx, "all");
+            assert!(cx.debug_bounds("pet-bubble").is_none());
+        });
+    }
+
+    #[gpui::test]
     fn pets_failure_age_is_global_across_windows(cx: &mut TestAppContext) {
         use gentle_core::pets::{FAILED_HOLD_MS, PetState};
         use serde_json::json;

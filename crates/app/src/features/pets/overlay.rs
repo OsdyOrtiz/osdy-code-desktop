@@ -123,13 +123,13 @@ impl PetOverlay {
             _settings: cx.observe_global::<super::Pets>(|this, cx| {
                 this.update_message_level(super::settings(cx).messages);
                 if this.shows_pet(cx) {
-                    this.refresh_bubble(cx);
+                    this.refresh_bubble(false, cx);
                 }
                 cx.notify();
             }),
             _activity: super::activity::observe(cx, |this, cx| {
                 if this.shows_pet(cx) {
-                    this.refresh_bubble(cx);
+                    this.refresh_bubble(false, cx);
                 }
                 cx.notify();
             }),
@@ -202,7 +202,7 @@ impl PetOverlay {
             self.set_turn(session.read(cx).pet_turn(), cx);
         }
         if self.shows_pet(cx) {
-            self.refresh_bubble(cx);
+            self.refresh_bubble(false, cx);
         }
         cx.notify();
     }
@@ -228,11 +228,14 @@ impl PetOverlay {
                 voice::play(cue, super::settings(cx).sound.enabled, looking, cx);
             }
         }
-        self.refresh_bubble(cx);
+        self.refresh_bubble(true, cx);
     }
 
-    /// Prefer a waiting question over other visible-session bubbles.
-    fn refresh_bubble(&mut self, cx: &mut Context<Self>) {
+    /// Offer another agent's waiting question first. Only a change in the
+    /// visible agent (`visible`) offers its own bubble: switching tabs, a
+    /// settings change or another agent's activity must not replay an old
+    /// tool result from its transcript.
+    fn refresh_bubble(&mut self, visible: bool, cx: &mut Context<Self>) {
         let state = self.visible_state(cx);
         let elsewhere = if state == PetState::Waiting {
             None
@@ -242,6 +245,9 @@ impl PetOverlay {
                     .select(BubbleEvent::WaitingElsewhere(&place))
             })
         };
+        if elsewhere.is_none() && !visible {
+            return;
+        }
         let candidate = elsewhere.or_else(|| {
             self.followed
                 .as_ref()
