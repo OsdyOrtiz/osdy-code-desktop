@@ -6268,3 +6268,26 @@ fn a_late_title_never_names_another_conversation(cx: &mut TestAppContext) {
         assert!(view.apply_chat_title(view.title_key(), view.session_file(), "New".into(), cx));
     });
 }
+
+#[gpui::test]
+fn a_saved_chat_switched_to_waits_for_its_state_before_a_title(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.models.current = super::state::ModelInfo::parse(&json!({"id": "test-model"}));
+        // Switched: the model is known, this conversation's state is not.
+        view.conversation += 1;
+        view.name_chat_from("Continue the investigation", cx);
+        let key = view.title_key();
+        assert!(!view.name_chat_when_ready(cx), "waits for get_state");
+        assert!(view.title_pending.is_some());
+        // Its state says it has history: no title.
+        view.state_seen = Some((key, 6));
+        assert!(!view.name_chat_when_ready(cx));
+        assert_eq!(view.title_pending, None);
+        // A new chat (at most the prompt just sent) is named.
+        view.conversation += 1;
+        view.name_chat_from("Fix the login bug", cx);
+        view.state_seen = Some((view.title_key(), 1));
+        assert!(view.name_chat_when_ready(cx));
+    });
+}

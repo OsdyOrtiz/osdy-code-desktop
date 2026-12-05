@@ -857,6 +857,8 @@ impl SessionView {
                 this.session_name = state["sessionName"].as_str().map(str::to_string);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
                 this.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
+                let messages = state["messageCount"].as_u64().unwrap_or(0);
+                this.state_seen = Some((this.title_key(), messages));
                 this.name_chat_when_ready(cx);
             }
         });

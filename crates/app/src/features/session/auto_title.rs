@@ -47,21 +47,37 @@ impl SessionView {
         self.name_chat_when_ready(cx);
     }
 
-    /// Starts the title request waiting for the session's model, once known.
-    pub(super) fn name_chat_when_ready(&mut self, cx: &mut Context<Self>) {
-        let Some(model) = self.models.current.clone() else {
-            return;
-        };
-        let Some((key, text)) = self.title_pending.take() else {
-            return;
+    /// Starts the title request waiting for the session's model and state,
+    /// once both are known for this conversation; whether it started. A
+    /// saved conversation switched to is only known to be empty once its
+    /// `get_state` (`messageCount`) answered: until then the request waits,
+    /// and one with history never asks (at most the prompt just sent counts).
+    pub(super) fn name_chat_when_ready(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(key) = self.title_pending.as_ref().map(|(key, _)| *key) else {
+            return false;
         };
         if key != self.title_key() || self.named_by_hand == Some(key) || self.session_name.is_some()
         {
-            return;
+            self.title_pending = None;
+            return false;
+        }
+        let messages = match self.state_seen {
+            Some((seen, messages)) if seen == key => messages,
+            // This conversation's state has not answered yet: wait for it.
+            _ => return false,
+        };
+        let Some(model) = self.models.current.clone() else {
+            return false;
+        };
+        let Some((_, text)) = self.title_pending.take() else {
+            return false;
+        };
+        if messages > 1 {
+            return false;
         }
         // Unit tests drive fake backends: never start a real model run there.
         if cfg!(test) {
-            return;
+            return true;
         }
         // Which conversation asked: another one (a new folder, a switch) by
         // the time the model answers keeps its own name.
@@ -108,6 +124,7 @@ impl SessionView {
             let _ = this.update(cx, |this, cx| this.apply_chat_title(key, file, title, cx));
         })
         .detach();
+        true
     }
 
     /// Which conversation a title is for: replaced (`conversation`) or

@@ -256,6 +256,9 @@ pub struct SessionView {
     /// Counts folder changes, which start a conversation without counting it
     /// in `conversation`.
     title_epoch: u64,
+    /// The conversation (see `title_key`) whose `get_state` answered last, and
+    /// its `messageCount` then.
+    state_seen: Option<((u64, u64), u64)>,
     title: Option<String>,
     active_shell: Option<usize>,
     banner: crate::shared::banner::BannerConfig,
@@ -465,6 +468,7 @@ impl SessionView {
             title_pending: None,
             named_by_hand: None,
             title_epoch: 0,
+            state_seen: None,
             title: None,
             active_shell: None,
             credentials_reload: None,
