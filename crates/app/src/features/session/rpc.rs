@@ -848,7 +848,7 @@ impl SessionView {
 
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.set_model_default(None, cx);
-        self.request(json!({"type": "get_state"}), cx, |this, result, _| {
+        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
             if let Some(state) = this.report(result) {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
@@ -857,6 +857,7 @@ impl SessionView {
                 this.session_name = state["sessionName"].as_str().map(str::to_string);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
                 this.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
+                this.name_chat_when_ready(cx);
             }
         });
         self.refresh_models(cx);
@@ -1147,7 +1148,9 @@ impl SessionView {
             return;
         }
         let command = json!({"type": "set_session_name", "name": name});
+        self.names_in_flight += 1;
         self.request(command, cx, move |this, result, _| {
+            this.names_in_flight = this.names_in_flight.saturating_sub(1);
             if this.report(result).is_some() {
                 // `sync_chrome` (after this) tells the window.
                 this.session_name = Some(name);

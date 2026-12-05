@@ -11,11 +11,14 @@ use gentle_core::transcript::Item;
 use gpui_kit::*;
 
 use super::SessionView;
+use super::state::Preload;
 use crate::shared::agent_chat::{self, Preference};
 
 impl SessionView {
     /// Asks for a title when `text`, about to be sent, is the first message of
-    /// a conversation that has no name yet.
+    /// a new conversation that has no name yet. Before the backend has said
+    /// which model it runs (a prompt given at launch), the request waits for
+    /// `get_state` (see [`Self::name_chat_when_ready`]).
     pub(super) fn name_chat_from(&mut self, text: &str, cx: &mut Context<Self>) {
         // Unit tests drive fake backends: never start a real model run there.
         if cfg!(test) || !agent_chat::get(Preference::AutoChatTitle, cx) {
@@ -27,23 +30,43 @@ impl SessionView {
             .items
             .iter()
             .any(|item| matches!(item, Item::User { .. }));
+        // A resumed conversation (its history still loading, or kept over a
+        // relaunch) is not a new one.
+        let resuming =
+            self.backend.pending_session.is_some() || !matches!(self.backend.preload, Preload::Off);
         if self.titled == Some(conversation)
             || self.session_name.is_some()
+            || resuming
             || !first
             || !chat_title::wants_title(text)
         {
             return;
         }
+        self.titled = Some(conversation);
+        self.title_pending = Some((conversation, text.to_string()));
+        self.name_chat_when_ready(cx);
+    }
+
+    /// Starts the title request waiting for the session's model, once known.
+    pub(super) fn name_chat_when_ready(&mut self, cx: &mut Context<Self>) {
         let Some(model) = self.models.current.clone() else {
             return;
         };
-        self.titled = Some(conversation);
+        let Some((conversation, text)) = self.title_pending.take() else {
+            return;
+        };
+        if conversation != self.conversation || self.session_name.is_some() {
+            return;
+        }
+        // Which conversation asked: another one (a new folder, a switch) by
+        // the time the model answers keeps its own name.
+        let file = self.session_file();
         let runs_on = self
             .runs_on
             .clone()
             .unwrap_or_else(|| crate::features::backend::for_tab(&self.cwd));
         let cwd = self.cwd.clone();
-        let prompt = chat_title::prompt(text);
+        let prompt = chat_title::prompt(&text);
         cx.spawn(async move |this, cx| {
             let reply = cx
                 .background_executor()
@@ -80,7 +103,11 @@ impl SessionView {
             let _ = this.update(cx, |this, cx| {
                 // Another conversation, or a name set while the model wrote:
                 // theirs stands.
-                if this.conversation == conversation && this.session_name.is_none() {
+                if this.conversation == conversation
+                    && this.session_file() == file
+                    && this.session_name.is_none()
+                    && this.names_in_flight == 0
+                {
                     this.rename(title, cx);
                 }
             });

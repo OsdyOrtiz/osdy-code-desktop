@@ -552,11 +552,26 @@ impl SessionView {
                 while let Ok(first) = rx.recv().await {
                     // One update (and one frame) for everything already queued.
                     let batch = drain_queued(first, &rx);
-                    if this
-                        .update_in(cx, |this, window, cx| this.handle_batch(batch, window, cx))
-                        .is_err()
-                    {
-                        break;
+                    // The window that last drew the session; right after a
+                    // popped-out agent's window closes there is none until
+                    // its page draws it again, so the window it was moved to
+                    // (`window_move`) takes the batch instead.
+                    let mut batch = Some(batch);
+                    let drawn = this.update_in(cx, |this, window, cx| {
+                        this.handle_batch(batch.take().unwrap_or_default(), window, cx)
+                    });
+                    if drawn.is_err() {
+                        let Ok(home) = this.read_with(cx, |this, _| this.window_handle) else {
+                            break;
+                        };
+                        let this = this.clone();
+                        let batch = batch.take().unwrap_or_default();
+                        let handled = cx.update_window(home, |_, window, cx| {
+                            this.update(cx, |this, cx| this.handle_batch(batch, window, cx))
+                        });
+                        if !matches!(handled, Ok(Ok(_))) {
+                            break;
+                        }
                     }
                 }
             };
