@@ -63,8 +63,11 @@ impl SessionView {
             }
             Incoming::Exited(code) => {
                 self.backend.status = BackendStatus::Exited(code);
+                // A queued restart is for a live turn, not a crash recovery.
+                self.backend.restart_pending = false;
                 self.usage.compacting = false;
                 self.transcript.interrupt();
+                self.live.pending = None;
                 self.extension.dialogs.clear();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();

@@ -893,7 +893,7 @@ impl SessionView {
                 }
                 self.apply_messages(messages);
             }
-            Preload::Off | Preload::Reading => self.apply_messages(messages),
+            Preload::Off | Preload::Reading | Preload::Retained => self.apply_messages(messages),
         }
     }
 

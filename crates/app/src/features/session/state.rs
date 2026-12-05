@@ -1,5 +1,6 @@
 //! Groups of [`super::SessionView`] fields that always change together.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +33,8 @@ pub(super) struct Backend {
     pub(super) status: BackendStatus,
     /// The backend was started at least once (tabs start when first shown).
     pub(super) started: bool,
+    /// The current process was explicitly asked to exit.
+    pub(super) shutdown_requested: Cell<bool>,
     /// Its start waits for setup to stop installing.
     pub(super) after_setup: bool,
     pub(super) version: Option<String>,
@@ -62,6 +65,8 @@ pub(super) enum Preload {
     Reading,
     /// The transcript holds the file's conversation, not the backend's yet.
     Shown(Preloaded),
+    /// A crash relaunch keeps the live transcript until the backend answers.
+    Retained,
 }
 
 /// The file's conversation the tab shows, and what loading it seeded over.
@@ -82,6 +87,7 @@ impl Backend {
         Self {
             status: BackendStatus::Starting,
             started: false,
+            shutdown_requested: Cell::new(false),
             after_setup: false,
             version: None,
             stderr: VecDeque::new(),

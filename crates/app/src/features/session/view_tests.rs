@@ -4491,6 +4491,169 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
 done"#;
 
+#[cfg(unix)]
+#[gpui::test]
+fn a_crashed_agent_relaunches_on_the_same_conversation(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf, time::Duration};
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Fixture(std::env::temp_dir().join(format!(
+        "gs-agent-relaunch-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    fs::create_dir(&dir.0).unwrap();
+    let launcher = dir.0.join("gentle-shell");
+    let saved = dir.0.join("saved conversation.jsonl");
+    fs::write(&saved, "").unwrap();
+    fs::write(
+        dir.0.join("state.json"),
+        json!({"sessionFile": saved}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+case " $* " in
+  *' --version '*) echo 'gentle-shell 9.9.9'; exit 0 ;;
+  *' --mode rpc '*) ;;
+  *) exit 1 ;;
+esac
+cd "${0%/*}" || exit 1
+resumed=no
+if [ -e launch-args ]; then resumed=yes; fi
+printf '%s\n' launch "$@" >> launch-args
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*) data=$(cat state.json) ;;
+    *'"type":"get_messages"'*)
+      if [ "$resumed" = yes ]; then
+        i=0
+        while [ ! -e release ]; do
+          i=$((i + 1)); [ "$i" -gt 200 ] && exit 1
+          sleep 0.05
+        done
+      fi
+      data='{"messages":[{"role":"user","content":"keep this thread"},{"role":"assistant","content":[{"type":"text","text":"saved answer"}]}]}' ;;
+    *'"type":"crash_fixture"'*) echo 'fixture crashed' >&2; exit 23 ;;
+    *) data='{}' ;;
+  esac
+  printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+
+    cx.executor().allow_parking();
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.cwd = dir.0.clone();
+        view.runs_on = Some(gentle_core::backend::Backend::Command {
+            prefix: vec![launcher.to_string_lossy().into_owned()],
+        });
+        view.backend.started = false;
+        view.ensure_started(window, cx);
+    });
+    let wait = |cx: &mut VisualTestContext,
+                step: &str,
+                ready: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if ready(cx) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "backend did not settle: {step}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(cx, "initial conversation", &mut |cx| {
+        view.read_with(cx, |view, _| view.session_file() == Some(saved.clone()))
+            && user_texts(&view, cx) == ["keep this thread"]
+    });
+    let args = || fs::read_to_string(dir.0.join("launch-args")).unwrap();
+    let assert_answer = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            assert!(matches!(view.transcript.items.as_slice(), [Item::User { .. }, Item::Assistant { blocks, .. }]
+                if matches!(blocks.as_slice(), [Block::Text(text)] if text == "saved answer")));
+        });
+    };
+    assert_answer(cx);
+    assert_eq!(args().lines().filter(|arg| *arg == "launch").count(), 1);
+    assert!(!args().lines().any(|arg| arg == "--session"));
+
+    view.read_with(cx, |view, _| {
+        drop(
+            view.process()
+                .unwrap()
+                .request(json!({"type": "crash_fixture"})),
+        );
+    });
+    wait(cx, "crash", &mut |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(
+                view.backend.status,
+                super::state::BackendStatus::Exited(Some(23))
+            )
+        })
+    });
+    assert_eq!(
+        view.read_with(cx, |view, _| view.session_file()),
+        Some(saved.clone())
+    );
+    assert_eq!(user_texts(&view, cx), ["keep this thread"]);
+    assert_eq!(args().lines().filter(|arg| *arg == "launch").count(), 1);
+    assert!(
+        drawn(cx, "agent-relaunch"),
+        "a post-start crash offers to relaunch and resume"
+    );
+    click(cx, "agent-relaunch");
+    wait(cx, "relaunch", &mut |_| {
+        args().lines().filter(|arg| *arg == "launch").count() == 2
+    });
+    assert!(
+        args()
+            .lines()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| pair == ["--session", saved.to_str().unwrap()])
+    );
+    assert!(
+        drawn(cx, "user-text-0"),
+        "the conversation stays drawn while relaunching"
+    );
+    assert_answer(cx);
+    assert!(!drawn(cx, "agent-relaunch"));
+    fs::write(dir.0.join("release"), "").unwrap();
+    wait(cx, "resumed conversation", &mut |cx| {
+        view.read_with(cx, |view, _| {
+            view.resources().startup.unwrap().messages_ms.is_some()
+        })
+    });
+    assert_eq!(user_texts(&view, cx), ["keep this thread"]);
+    assert_answer(cx);
+
+    view.read_with(cx, |view, _| assert!(view.shutdown_backend()));
+    wait(cx, "deliberate shutdown", &mut |cx| {
+        view.read_with(cx, |view, _| !view.backend.is_ready())
+    });
+    assert!(
+        !drawn(cx, "agent-relaunch"),
+        "an intentional stop is not a crash"
+    );
+}
+
 /// A tab whose backend is [`FAKE_BACKEND`]; its commands go to `log`.
 #[cfg(unix)]
 pub(in crate::features) struct Backend {
