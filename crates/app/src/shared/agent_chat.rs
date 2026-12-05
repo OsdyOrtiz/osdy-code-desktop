@@ -10,6 +10,7 @@ use crate::platform::keep_awake::Inhibitor;
 pub enum Preference {
     KeepScreenAwake,
     ShowGitBranch,
+    AutoChatTitle,
 }
 
 impl Preference {
@@ -17,17 +18,19 @@ impl Preference {
         match self {
             Self::KeepScreenAwake => "keepScreenAwake",
             Self::ShowGitBranch => "showGitBranch",
+            Self::AutoChatTitle => "autoChatTitles",
         }
     }
 
     fn default_value(self) -> bool {
-        matches!(self, Self::ShowGitBranch)
+        matches!(self, Self::ShowGitBranch | Self::AutoChatTitle)
     }
 }
 
 pub struct Preferences {
     keep_screen_awake: bool,
     show_git_branch: bool,
+    auto_chat_title: bool,
 }
 
 impl Global for Preferences {}
@@ -65,6 +68,7 @@ pub fn init(cx: &mut App) {
     let prefs = Preferences {
         keep_screen_awake: read(Preference::KeepScreenAwake),
         show_git_branch: read(Preference::ShowGitBranch),
+        auto_chat_title: read(Preference::AutoChatTitle),
     };
     let mut activity = Activity::default();
     activity.policy.set_enabled(prefs.keep_screen_awake);
@@ -85,6 +89,7 @@ pub fn get(pref: Preference, cx: &App) -> bool {
         |prefs| match pref {
             Preference::KeepScreenAwake => prefs.keep_screen_awake,
             Preference::ShowGitBranch => prefs.show_git_branch,
+            Preference::AutoChatTitle => prefs.auto_chat_title,
         },
     )
 }
@@ -100,6 +105,7 @@ pub fn set(pref: Preference, value: bool, cx: &mut App) {
             activity.apply(transition);
         }
         Preference::ShowGitBranch => prefs.show_git_branch = value,
+        Preference::AutoChatTitle => prefs.auto_chat_title = value,
     }
     // Same writer as the other UI preferences; issued in click order.
     if let Some(path) = themes::store_path()

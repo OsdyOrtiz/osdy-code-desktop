@@ -1287,6 +1287,9 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let steer = self.transcript.running;
+        if !steer {
+            self.name_chat_from(&text, cx);
+        }
         let command = attachments::prompt_command(&text, &images, steer);
         for image in &images {
             self.image_cache.insert(image);

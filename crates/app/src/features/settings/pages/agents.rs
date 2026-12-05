@@ -32,6 +32,13 @@ pub(super) fn render(
                     t("Show the Git branch and worktree in the agent chat"),
                     t("Shows the current branch, and the worktree when the chat runs in a linked one, in the top-left corner of the chat."),
                     cx,
+                ))
+                .child(chat_switch(
+                    Preference::AutoChatTitle,
+                    "auto-chat-title",
+                    t("Name new chats with the session's model"),
+                    t("After the first message, asks the session's model for a short title in a separate request and uses it as the tab's name. A name you set yourself is never replaced."),
+                    cx,
                 )),
         )
 }

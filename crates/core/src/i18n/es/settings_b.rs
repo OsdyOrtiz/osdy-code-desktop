@@ -108,6 +108,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Prevents idle sleep and locking while an agent, subagent, or background job is running, where supported." => {
             "Evita que la pantalla se apague o se bloquee por inactividad mientras esté activo un agente, un subagente o una tarea en segundo plano, si el sistema lo permite."
         }
+        "Name new chats with the session's model" => {
+            "Nombrar los chats nuevos con el modelo de la sesión"
+        }
+        "After the first message, asks the session's model for a short title in a separate request and uses it as the tab's name. A name you set yourself is never replaced." => {
+            "Después del primer mensaje, le pide al modelo de la sesión un título corto en una petición aparte y lo usa como nombre de la pestaña. Nunca reemplaza un nombre que hayas puesto vos."
+        }
         "Show the Git branch and worktree in the agent chat" => {
             "Mostrar la rama y el worktree de Git en el chat del agente"
         }

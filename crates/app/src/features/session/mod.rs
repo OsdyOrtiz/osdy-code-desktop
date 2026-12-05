@@ -18,6 +18,7 @@ use gentle_core::transcript::{NoticeLevel, Transcript};
 
 pub(in crate::features) mod agents;
 mod attachments;
+mod auto_title;
 mod builtins;
 mod events;
 pub(super) mod floating_agent;
@@ -242,6 +243,9 @@ pub struct SessionView {
     /// replaces it on this backend (⌘N, `/new`, `/clone`, switching to
     /// another session); a restart or resume on the same one keeps it.
     conversation: u64,
+    /// The conversation (see `conversation`) whose model-written title was
+    /// already asked for: one request per conversation.
+    titled: Option<u64>,
     title: Option<String>,
     active_shell: Option<usize>,
     banner: crate::shared::banner::BannerConfig,
@@ -485,6 +489,7 @@ impl SessionView {
             session_name: None,
             session_file: None,
             conversation: 0,
+            titled: None,
             title: None,
             active_shell: None,
             credentials_reload: None,
