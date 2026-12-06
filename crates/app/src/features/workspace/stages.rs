@@ -3921,6 +3921,10 @@ pub(super) mod tests {
                 ("pets-library-osdy-bit", "pets-library-selected-osdy-bit"),
                 ("pets-library-pi", "pets-library-selected-pi"),
                 ("pets-library-duodong", "pets-library-selected-duodong"),
+                (
+                    "pets-library-chaty-del-cafe",
+                    "pets-library-selected-chaty-del-cafe",
+                ),
             ] {
                 let bounds = cx.debug_bounds(row).expect(row);
                 if let Some(bottom) = previous_bottom {
@@ -3934,7 +3938,12 @@ pub(super) mod tests {
                     .iter()
                     .map(|pet| (pet.manifest.id.as_str(), pet.manifest.display_name.as_str()))
                     .collect::<Vec<_>>(),
-                [("osdy-bit", "Osdy Bit"), ("pi", "Pi"), ("duodong", "Lilo")]
+                [
+                    ("osdy-bit", "Osdy Bit"),
+                    ("pi", "Pi"),
+                    ("duodong", "Lilo"),
+                    ("chaty-del-cafe", "Chaty")
+                ]
             );
             assert!(cx.debug_bounds("pets-hide-included").is_none());
             click_pets(cx, "pets-export");

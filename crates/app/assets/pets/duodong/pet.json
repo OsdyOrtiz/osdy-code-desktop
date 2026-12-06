@@ -1,7 +1,7 @@
 {
   "id": "duodong",
   "displayName": "Lilo",
-  "description": "Una Lilo enojada porque quiere que juegue con ella y deje de programar. Esas croquetas no se pagan solas...",
+  "description": "Lilo con orejotas caricaturescas, hocico con pecas y la mirada de supervisora de pausas.",
   "spritesheetPath": "spritesheet.webp",
   "kind": "creature",
   "spriteVersionNumber": 2
