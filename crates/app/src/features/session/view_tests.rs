@@ -4591,8 +4591,11 @@ done
             && has_answer(cx)
     });
     let args = || fs::read_to_string(dir.0.join("launch-args")).unwrap();
-    let assert_answer = |cx: &mut VisualTestContext| assert!(has_answer(cx));
-    assert_answer(cx);
+    let assert_answer = |cx: &mut VisualTestContext, step: &str| {
+        let items = view.read_with(cx, |view, _| format!("{:?}", view.transcript.items));
+        assert!(has_answer(cx), "{step}: {items}");
+    };
+    assert_answer(cx, "initial");
     assert_eq!(args().lines().filter(|arg| *arg == "launch").count(), 1);
     assert!(!args().lines().any(|arg| arg == "--session"));
 
@@ -4636,7 +4639,7 @@ done
         drawn(cx, "user-text-0"),
         "the conversation stays drawn while relaunching"
     );
-    assert_answer(cx);
+    assert_answer(cx, "relaunching");
     assert!(!drawn(cx, "agent-relaunch"));
     fs::write(dir.0.join("release"), "").unwrap();
     wait(cx, "resumed conversation", &mut |cx| {
@@ -4645,7 +4648,7 @@ done
         }) && has_answer(cx)
     });
     assert_eq!(user_texts(&view, cx), ["keep this thread"]);
-    assert_answer(cx);
+    assert_answer(cx, "resumed");
 
     view.read_with(cx, |view, _| assert!(view.shutdown_backend()));
     wait(cx, "deliberate shutdown", &mut |cx| {
