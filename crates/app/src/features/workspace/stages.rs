@@ -3785,22 +3785,48 @@ pub(super) mod tests {
     fn pets_studio_opens_settings_on_osdy_pal(cx: &mut TestAppContext) {
         use super::super::Overlay;
         use crate::features::{pets, settings::SettingsView};
-        use gpui_kit::{Modifiers, px, size};
+        use gpui_kit::{Modifiers, Point, ScrollDelta, ScrollEvent, point, px, size};
 
         with_manual_workspace(cx, |workspace, path, cx| {
-            cx.simulate_resize(size(px(1200.), px(850.)));
-            cx.update(|window, cx| {
+            cx.simulate_resize(size(px(1440.), px(1200.)));
+            let view = cx.update(|window, cx| {
                 pets::install_test_pet(path.join("settings.json"), cx);
                 workspace.update(cx, |ws, cx| {
                     let view = cx
                         .new(|cx| SettingsView::for_layout_test(workspace.clone(), ws, window, cx));
                     let observer = cx.observe(&view, |_, _, _| {});
-                    ws.overlay = Some((Overlay::Settings(view), observer));
+                    ws.overlay = Some((Overlay::Settings(view.clone()), observer));
                     cx.notify();
-                });
+                    view
+                })
             });
+            let body_scroll =
+                cx.update(|_, cx| view.read(cx).body_scroll_for_layout_test().clone());
+            let settle_entrance = |cx: &mut gpui_kit::VisualTestContext| {
+                // The panel and ordinary page content slide into place on entry.
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(350));
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            let assert_at_top = |cx: &mut gpui_kit::VisualTestContext, transition| {
+                assert_eq!(
+                    body_scroll.offset(),
+                    Point::default(),
+                    "{transition}: body scroll offset"
+                );
+                settle_entrance(cx);
+                let first = body_scroll.bounds_for_item(0).expect("first body element");
+                assert_eq!(
+                    first.top() + body_scroll.offset().y,
+                    body_scroll.bounds().top(),
+                    "{transition}: first element should start at the top of the body",
+                );
+            };
             cx.run_until_parked();
-            assert!(cx.debug_bounds("settings-panels-and-tabs").is_some());
+            settle_entrance(cx);
+            let appearance_section = cx.debug_bounds("settings-panels-and-tabs").unwrap();
             assert!(cx.debug_bounds("settings-pet-section").is_none());
             let button = cx
                 .debug_bounds("title-osdy-pal")
@@ -3814,13 +3840,28 @@ pub(super) mod tests {
             assert!(cx.debug_bounds("pets-screen").is_none());
 
             click_pets(cx, "settings-nav-appearance");
-            assert!(cx.debug_bounds("settings-panels-and-tabs").is_some());
+            assert_at_top(cx, "Osdy Pal → Appearance");
+            assert_eq!(
+                cx.debug_bounds("settings-panels-and-tabs"),
+                Some(appearance_section),
+            );
             assert!(cx.debug_bounds("settings-pet-section").is_none());
             assert!(cx.debug_bounds("settings-page-osdy-pal").is_none());
             click_pets(cx, "settings-nav-osdy-pal");
             assert!(cx.debug_bounds("settings-page-osdy-pal").is_some());
+            assert_at_top(cx, "Appearance → Osdy Pal");
 
             click_pets(cx, "settings-nav-appearance");
+            cx.simulate_event(ScrollEvent {
+                position: body_scroll.bounds().center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(body_scroll.offset().y < px(0.), "Appearance should scroll");
+            click_pets(cx, "settings-nav-general");
+            assert_at_top(cx, "scrolled Appearance → General");
+
             workspace.update_in(cx, |ws, window, cx| {
                 ws.run_palette_action(super::super::PaletteAction::OsdyPal, window, cx);
             });
@@ -3830,6 +3871,13 @@ pub(super) mod tests {
     }
 
     fn click_pets(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
+        if matches!(
+            selector,
+            "pets-delete" | "pets-export" | "pets-hide-included" | "pets-show-duodong"
+        ) {
+            // Management actions moved below poses or into the settings column.
+            reveal_pets_control(cx, selector);
+        }
         let target = cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("missing {selector}"));
@@ -3837,9 +3885,26 @@ pub(super) mod tests {
         cx.run_until_parked();
     }
 
+    fn reveal_pets_control(cx: &mut gpui_kit::VisualTestContext, selector: &'static str) {
+        use gpui_kit::{ScrollDelta, ScrollEvent, point, px};
+        let body = cx.debug_bounds("pets-settings-body").unwrap();
+        let target = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        if target.top() < body.top() || target.bottom() > body.bottom() {
+            cx.simulate_event(ScrollEvent {
+                position: point(target.center().x, body.center().y),
+                delta: ScrollDelta::Pixels(point(px(0.), body.center().y - target.center().y)),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
+    }
+
     fn open_pets_studio(workspace: &Entity<Workspace>, cx: &mut gpui_kit::VisualTestContext) {
         use gpui_kit::{px, size};
-        cx.simulate_resize(size(px(1200.), px(850.)));
+        // Exercise the wide workbench by default; layout tests resize explicitly.
+        cx.simulate_resize(size(px(1440.), px(900.)));
         cx.update(|window, cx| {
             let focus = workspace.read(cx).focus.clone();
             window.focus(&focus, cx);
@@ -3921,6 +3986,10 @@ pub(super) mod tests {
                 ("pets-library-osdy-bit", "pets-library-selected-osdy-bit"),
                 ("pets-library-pi", "pets-library-selected-pi"),
                 ("pets-library-duodong", "pets-library-selected-duodong"),
+                (
+                    "pets-library-chaty-del-cafe",
+                    "pets-library-selected-chaty-del-cafe",
+                ),
             ] {
                 let bounds = cx.debug_bounds(row).expect(row);
                 if let Some(bottom) = previous_bottom {
@@ -3934,7 +4003,12 @@ pub(super) mod tests {
                     .iter()
                     .map(|pet| (pet.manifest.id.as_str(), pet.manifest.display_name.as_str()))
                     .collect::<Vec<_>>(),
-                [("osdy-bit", "Osdy Bit"), ("pi", "Pi"), ("duodong", "Lilo")]
+                [
+                    ("osdy-bit", "Osdy Bit"),
+                    ("pi", "Pi"),
+                    ("duodong", "Lilo"),
+                    ("chaty-del-cafe", "Chaty")
+                ]
             );
             assert!(cx.debug_bounds("pets-hide-included").is_none());
             click_pets(cx, "pets-export");
@@ -4576,6 +4650,382 @@ pub(super) mod tests {
         });
     }
 
+    /// One ZIP per collection companion, built like the published release assets.
+    fn collection_zips(path: &std::path::Path) -> std::collections::HashMap<String, Vec<u8>> {
+        use crate::features::pets;
+        use gentle_core::{pet_archive, pets::SpriteVersion};
+
+        let (width, height) = SpriteVersion::V1.atlas_size();
+        // The guarded archive API requires a path without symlink ancestors.
+        let path = path.canonicalize().unwrap();
+        pets::COLLECTION_IDS
+            .iter()
+            .map(|id| {
+                let dir = path.join("release").join(id);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    dir.join("pet.json"),
+                    format!(
+                        r#"{{"id":"{id}","displayName":"{id}","spriteVersionNumber":1,"spritesheetPath":"atlas.png"}}"#
+                    ),
+                )
+                .unwrap();
+                image::RgbaImage::new(width, height)
+                    .save(dir.join("atlas.png"))
+                    .unwrap();
+                let package =
+                    gentle_core::pets::load_package(&dir, gentle_core::pets::PetSource::Codex)
+                        .unwrap();
+                let zip = path.join("release").join(format!("{id}.zip"));
+                pet_archive::export_package(&package, &zip).unwrap();
+                (pets::collection_url(id), std::fs::read(zip).unwrap())
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn pets_studio_workbench_collection_modal_can_be_cancelled(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let seen = requests.clone();
+            cx.update(|_, cx| {
+                pets::init_test_catalog(path.join("settings.json"), cx);
+                cx.set_global(pets::TestFetch(Arc::new(move |_| {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    Err("unexpected download".into())
+                })));
+            });
+            open_pets_studio(workspace, cx);
+            let import = cx.debug_bounds("pets-import").unwrap();
+            let create = cx.debug_bounds("pets-create").unwrap();
+            let collection = cx
+                .debug_bounds("pets-collection-open")
+                .expect("Leasing TI toolbar action");
+            let toolbar = cx.debug_bounds("pets-toolbar").unwrap();
+            for button in [import, collection, create] {
+                assert_pet_inside(button, toolbar);
+            }
+            assert!(import.right() < collection.left() && collection.right() < create.left());
+            assert!(cx.debug_bounds("pets-collection-card").is_none());
+            assert!(cx.debug_bounds("pets-download-collection").is_none());
+            click_pets(cx, "pets-collection-open");
+            assert!(cx.debug_bounds("pets-collection-member-list").is_some());
+            for name in [
+                "Ada", "Daniela", "Edgardo", "Fabiola", "Gabriel", "Jeanine", "Juan", "Lisha",
+                "Mario", "Maryury", "Nohelia", "Osdy", "Romario", "Udaldo",
+            ] {
+                assert!(cx.debug_bounds(name).is_some(), "missing {name}");
+            }
+            assert!(cx.debug_bounds("pets-download-collection").is_some());
+            click_pets(cx, "pets-collection-cancel");
+            assert!(cx.debug_bounds("pets-collection-member-list").is_none());
+            assert!(cx.debug_bounds("pets-download-collection").is_none());
+            assert!(cx.debug_bounds("pets-import-error").is_none());
+            assert!(cx.debug_bounds("pets-import-success").is_none());
+            assert_eq!(requests.load(Ordering::Relaxed), 0);
+            assert!(!path.join("pets").exists());
+            assert!(!path.join("settings.json").exists());
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_workbench_shows_idle_thumbnails_and_a_fallback(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use std::fs;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| pets::init_test_catalog(path.join("settings.json"), cx));
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                pets::add_test_package(path, cx);
+                // Keep the package in the library but make its art unreadable.
+                fs::write(path.join("source/atlas.png"), b"not an image").unwrap();
+            });
+            open_pets_studio(workspace, cx);
+            let row = cx.debug_bounds("pets-library-pi").unwrap();
+            assert_pet_inside(
+                cx.debug_bounds("pets-thumb-pi")
+                    .expect("decoded idle thumbnail for an unselected Pal"),
+                row,
+            );
+            assert!(cx.debug_bounds("pets-stage-artwork").is_none());
+            let fallback_row = cx.debug_bounds("pets-library-second-pet").unwrap();
+            assert_pet_inside(
+                cx.debug_bounds("pets-thumb-fallback-second-pet")
+                    .expect("fallback icon"),
+                fallback_row,
+            );
+            assert!(cx.debug_bounds("pets-thumb-second-pet").is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_workbench_library_rescan_fits_its_header(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use crate::shared::i18n::with_test_language;
+        use gentle_core::i18n::Language;
+
+        with_test_language(Language::Spanish, || {
+            with_manual_workspace(cx, |workspace, path, cx| {
+                cx.update(|_, cx| pets::init_test_catalog(path.join("settings.json"), cx));
+                open_pets_studio(workspace, cx);
+                let header = cx.debug_bounds("pets-library-header").unwrap();
+                let rescan = cx.debug_bounds("pets-rescan").unwrap();
+                assert_pet_inside(rescan, header);
+                click_pets(cx, "pets-rescan");
+                assert!(cx.debug_bounds("pets-library-pi").is_some());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_workbench_scrolls_only_the_wide_library(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gpui_kit::{ScrollDelta, ScrollEvent, point, px, size};
+        use std::sync::Arc;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let zips = collection_zips(path);
+            cx.update(|_, cx| {
+                pets::init_test_catalog(path.join("settings.json"), cx);
+                cx.set_global(pets::TestFetch(Arc::new(move |url| Ok(zips[url].clone()))));
+            });
+            open_pets_studio(workspace, cx);
+            cx.simulate_resize(size(px(1440.), px(900.)));
+            cx.run_until_parked();
+            click_pets(cx, "pets-collection-open");
+            click_pets(cx, "pets-download-collection");
+            let preview = cx.debug_bounds("pets-stage-well").unwrap();
+            let slider = cx.debug_bounds("pets-size-slider").unwrap();
+            let toolbar = cx.debug_bounds("pets-toolbar").unwrap();
+            let roster = cx
+                .debug_bounds("pets-library-scroll")
+                .expect("library viewport");
+            let last = "pets-library-udaldo-chibi";
+            let last_before = cx.debug_bounds(last).unwrap();
+            for _ in 0..2 {
+                cx.simulate_event(ScrollEvent {
+                    position: roster.center(),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-1600.))),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+                assert_eq!(cx.debug_bounds("pets-stage-well"), Some(preview));
+                assert_eq!(cx.debug_bounds("pets-size-slider"), Some(slider));
+                assert_eq!(cx.debug_bounds("pets-toolbar"), Some(toolbar));
+            }
+            let last_after = cx.debug_bounds(last).unwrap();
+            assert!(last_before.top() >= roster.bottom());
+            assert!(last_after.top() < last_before.top());
+            assert_pet_inside(last_after, roster);
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_workbench_keeps_controls_visible_and_preview_large(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            install_max_size_pet(path, cx);
+            open_pets_studio(workspace, cx);
+            let viewport = size(px(1440.), px(900.));
+            cx.simulate_resize(viewport);
+            cx.run_until_parked();
+            let well = cx.debug_bounds("pets-stage-well").unwrap();
+            let sprite = cx.debug_bounds("pets-stage-artwork").unwrap();
+            // At 150%, the old stage fits a 192:208 sprite, capped by its
+            // 1.65x ceiling and 40% of the viewport minus the bubble/padding.
+            let before = (viewport.height * 0.4 - px(64.)).min(px(312.) * 1.65);
+            assert!(sprite.size.height >= before - px(1.));
+            assert!(well.size.height >= px(288.).min(viewport.height * 0.4));
+            let slider = cx.debug_bounds("pets-size-slider").unwrap();
+            assert!(
+                slider.left() > well.right(),
+                "settings are not beside the preview"
+            );
+            let body = cx
+                .debug_bounds("pets-settings-body")
+                .expect("settings viewport");
+            for id in [
+                "pets-enabled",
+                "pets-size-slider",
+                "pets-messages",
+                "pets-sound",
+            ] {
+                assert_pet_inside(cx.debug_bounds(id).expect(id), body);
+            }
+            #[cfg(any(target_os = "macos", windows))]
+            assert_pet_inside(cx.debug_bounds("pets-place").unwrap(), body);
+
+            // At the wide breakpoint, the previous 960px Settings panel
+            // could give the preview 372px of width. A tall window makes the
+            // width limit, rather than the height limit, observable.
+            cx.simulate_resize(size(px(1280.), px(1200.)));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("pets-stage-artwork").unwrap().size.width >= px(371.));
+            cx.simulate_resize(size(px(1440.), px(480.)));
+            cx.run_until_parked();
+            reveal_pets_control(cx, "pets-sound");
+            assert_pet_inside(
+                cx.debug_bounds("pets-sound").unwrap(),
+                cx.debug_bounds("pets-settings-body").unwrap(),
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_workbench_stacks_and_scrolls_as_one_page(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gentle_core::pets::PetSize;
+        use gpui_kit::{ScrollDelta, ScrollEvent, point, px, size};
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| pets::init_test_catalog(path.join("settings.json"), cx));
+            open_pets_studio(workspace, cx);
+            cx.simulate_resize(size(px(720.), px(480.)));
+            cx.run_until_parked();
+            reveal_pets_control(cx, "pets-library-osdy-bit");
+            let toolbar = cx.debug_bounds("pets-toolbar").unwrap();
+            let row = cx.debug_bounds("pets-library-osdy-bit").unwrap();
+            let preview = cx.debug_bounds("pets-stage-well").unwrap();
+            let slider = cx.debug_bounds("pets-size-slider").unwrap();
+            assert!(row.bottom() < preview.top() && preview.bottom() < slider.top());
+            let body = cx.debug_bounds("pets-settings-body").unwrap();
+            assert_pet_inside(row, body);
+            cx.simulate_event(ScrollEvent {
+                position: row.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-110.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let advance = preview.top() - cx.debug_bounds("pets-stage-well").unwrap().top();
+            assert!(advance > px(0.));
+            assert_eq!(cx.debug_bounds("pets-toolbar"), Some(toolbar));
+            for id in ["pets-import", "pets-collection-open", "pets-create"] {
+                assert_pet_inside(cx.debug_bounds(id).unwrap(), toolbar);
+            }
+            assert_eq!(
+                row.top() - cx.debug_bounds("pets-library-osdy-bit").unwrap().top(),
+                advance
+            );
+
+            cx.simulate_event(ScrollEvent {
+                position: body.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-2400.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert_pet_inside(cx.debug_bounds("pets-sound").unwrap(), body);
+            reveal_pets_control(cx, "pets-size-large");
+            assert_pet_inside(cx.debug_bounds("pets-size-large").unwrap(), body);
+            click_pets(cx, "pets-size-large");
+            cx.update(|_, cx| assert_eq!(pets::settings(cx).size, PetSize::LARGE));
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_downloads_the_whole_collection(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use std::sync::{Arc, Mutex};
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let zips = collection_zips(path);
+            let requested = Arc::new(Mutex::new(Vec::new()));
+            let seen = requested.clone();
+            cx.update(|_, cx| {
+                pets::init_test_catalog(path.join("settings.json"), cx);
+                cx.set_global(pets::TestFetch(Arc::new(move |url: &str| {
+                    seen.lock().unwrap().push(url.to_owned());
+                    Ok(zips[url].clone())
+                })));
+            });
+            open_pets_studio(workspace, cx);
+            click_pets(cx, "pets-collection-open");
+            click_pets(cx, "pets-download-collection");
+            cx.run_until_parked();
+            assert_eq!(
+                *requested.lock().unwrap(),
+                pets::COLLECTION_IDS
+                    .iter()
+                    .map(|id| format!(
+                        "https://github.com/OsdyOrtiz/osdy-code-desktop/releases/download/pals-leasing-ti-v1/{id}.zip"
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            assert!(cx.debug_bounds("pets-import-success").is_some());
+            assert!(
+                cx.debug_bounds("The Leasing TI collection was added: 14 companions.")
+                    .is_some()
+            );
+            for id in pets::COLLECTION_IDS {
+                assert!(
+                    path.join("pets").join(id).join("pet.json").is_file(),
+                    "{id}"
+                );
+                assert!(
+                    cx.debug_bounds(format!("pets-library-{id}").leak())
+                        .is_some(),
+                    "{id}"
+                );
+            }
+            cx.update(|_, cx| {
+                // Downloading installs; it doesn't pick or turn on a companion.
+                assert!(!pets::settings(cx).enabled);
+                assert_eq!(pets::settings(cx).pet, None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_reports_a_partial_collection_download(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let zips = collection_zips(path);
+            let failed_requests = Arc::new(AtomicUsize::new(0));
+            let seen = failed_requests.clone();
+            cx.update(|_, cx| {
+                pets::init_test_catalog(path.join("settings.json"), cx);
+                cx.set_global(pets::TestFetch(Arc::new(move |url: &str| {
+                    if url.ends_with("/juan-chibi.zip") {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                        Err("HTTP 404 Not Found".to_owned())
+                    } else {
+                        Ok(zips[url].clone())
+                    }
+                })));
+            });
+            open_pets_studio(workspace, cx);
+            click_pets(cx, "pets-collection-open");
+            click_pets(cx, "pets-download-collection");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("pets-import-error").is_some());
+            assert!(
+                cx.debug_bounds(
+                    "13 of 14 Leasing TI companions were installed. juan-chibi: HTTP 404 Not Found"
+                )
+                .is_some()
+            );
+            assert!(!path.join("pets/juan-chibi").exists());
+            assert!(path.join("pets/ada-chibi/pet.json").is_file());
+            assert!(cx.debug_bounds("pets-library-ada-chibi").is_some());
+            assert_eq!(failed_requests.load(Ordering::Relaxed), 1);
+            click_pets(cx, "pets-collection-open");
+            click_pets(cx, "pets-download-collection");
+            assert_eq!(failed_requests.load(Ordering::Relaxed), 2);
+        });
+    }
+
     #[gpui::test]
     fn pets_studio_retains_folder_import(cx: &mut TestAppContext) {
         use crate::features::pets;
@@ -4700,7 +5150,7 @@ pub(super) mod tests {
     fn pets_max_size_stage_artwork_stays_inside_its_well_and_window(cx: &mut TestAppContext) {
         use crate::features::pets;
         use gentle_core::pets::PetSize;
-        use gpui_kit::{Bounds, ScrollDelta, ScrollEvent, point, px, size};
+        use gpui_kit::{Bounds, point, px, size};
         with_manual_workspace(cx, |workspace, path, cx| {
             install_max_size_pet(path, cx);
             open_pets_studio(workspace, cx);
@@ -4711,17 +5161,9 @@ pub(super) mod tests {
             ] {
                 cx.simulate_resize(viewport);
                 cx.run_until_parked();
-                if viewport.height == px(480.) {
-                    // The compact settings navigation takes more vertical room.
-                    // Scroll the preview into view as with the other settings.
-                    let well = cx.debug_bounds("pets-stage-well").expect("preview well");
-                    cx.simulate_event(ScrollEvent {
-                        position: point(well.center().x, well.top() + px(12.)),
-                        delta: ScrollDelta::Pixels(point(px(0.), px(-140.))),
-                        ..Default::default()
-                    });
-                    cx.run_until_parked();
-                }
+                // The stacked library precedes the preview. Reveal the well
+                // before checking containment at every slider step.
+                reveal_pets_control(cx, "pets-stage-well");
                 let mut previous = px(0.);
                 for percent in [55., 75., 100., 150.] {
                     cx.update(|_, cx| {

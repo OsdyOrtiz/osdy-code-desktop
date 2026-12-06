@@ -70,8 +70,8 @@ impl Render for Stage {
         let settings = super::settings(cx);
         let messages = settings.messages;
         let has_pet = settings.pick(super::packages(cx)).is_some();
-        // Fit the largest pose to the preview first so every slider step can
-        // still change the artwork size in a shorter or narrower window.
+        // Fit the largest pose to the window, never to the workbench's column
+        // height. In a short window the page scrolls rather than shrinking it.
         let viewport = window.viewport_size();
         let rem = window.rem_size();
         let bubble_height = rems(3.).to_pixels(rem);
@@ -192,14 +192,12 @@ impl Render for Stage {
                     stage_note(status).debug_selector(move || format!("pets-stage-pose-{id}")),
                 )
             })
+            .child(ui::section_label(t("Try poses")))
+            .child(pose_button("auto", t("Follow the agent"), None).w_full())
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(pose_button("auto", t("Follow the agent"), None))
-                    .children(
-                        POSES.map(|(pose, id)| pose_button(id, pose_label(pose), Some(pose))),
-                    ),
+                h_flex().flex_wrap().gap_1().children(
+                    POSES.map(|(pose, id)| pose_button(id, pose_label(pose), Some(pose))),
+                ),
             )
             .child(stage_note(t("Trying a pose only changes this preview.")))
     }

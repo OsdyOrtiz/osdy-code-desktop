@@ -176,6 +176,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Probar una pose solo cambia esta vista previa."
         }
         "Library" => "Biblioteca",
+        "Companions: {count}" => "Compañeros: {count}",
+        "{count} companions to add to your library together." => {
+            "{count} compañeros para añadir juntos a tu biblioteca."
+        }
+        "Source: GitHub release ({release})." => "Fuente: publicación en GitHub ({release}).",
+        "About {size} MB to download." => "Unos {size} MB de descarga.",
+        "Try poses" => "Probar poses",
+        "Live companion settings" => "Ajustes del compañero en uso",
         "Imported" => "Importado",
         "Included" => "Incluido",
         "Hide included companion" => "Ocultar compañero de trabajo incluido",
@@ -201,6 +209,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Export…" => "Exportar…",
         "Export companion…" => "Exportar compañero de trabajo…",
         "Import companion…" => "Importar compañero de trabajo…",
+        "Download {collection}" => "Descargar {collection}",
+        "Downloading {collection}…" => "Descargando {collection}…",
+        "The {collection} collection was added: {count} companions." => {
+            "Se agregó la colección {collection}: {count} compañeros de trabajo."
+        }
+        "{installed} of {total} {collection} companions were installed. {error}" => {
+            "Se instalaron {installed} de {total} compañeros de trabajo de {collection}. {error}"
+        }
         "Choose a name ending in .zip." => "Elige un nombre que termine en .zip.",
         "Companion exported as .zip." => "Se exportó el compañero de trabajo como .zip.",
         "Could not export the companion" => "No se pudo exportar el compañero de trabajo",

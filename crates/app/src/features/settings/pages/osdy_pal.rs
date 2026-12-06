@@ -10,8 +10,20 @@ pub(super) fn render(
     window: &mut Window,
     cx: &mut Context<SettingsView>,
 ) -> Div {
-    let studio = settings
-        .osdy_pal
-        .get_or_insert_with(|| cx.new(|cx| Studio::new(settings.companion.clone(), window, cx)));
-    div().child(studio.clone())
+    let studio = settings.osdy_pal.get_or_insert_with(|| {
+        cx.new(|cx| {
+            Studio::new(
+                settings.companion.clone(),
+                settings.body_scroll.clone(),
+                window,
+                cx,
+            )
+        })
+    });
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(studio.clone())
 }

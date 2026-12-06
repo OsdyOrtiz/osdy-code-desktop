@@ -2,10 +2,13 @@
 
 #[cfg(any(target_os = "macos", windows))]
 use gentle_core::pets::Place;
+use std::{collections::HashMap, sync::Arc};
+
 use gentle_core::pets::{DeleteIdentity, PetPackage, PetSize, PetSource, Settings};
 use gentle_core::{pet_archive, pet_voice::MessageLevel};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
@@ -26,11 +29,21 @@ pub(crate) struct Studio {
     exporting: bool,
     picker_error: Option<String>,
     size_slider: Entity<SliderState>,
+    body_scroll: ScrollHandle,
+    library_scroll: ScrollHandle,
+    thumbnail_catalog: Option<(u64, Vec<PetPackage>)>,
+    thumbnails: HashMap<String, Option<Arc<RenderImage>>>,
+    thumbnail_task: Task<()>,
     _changes: [Subscription; 3],
 }
 
 impl Studio {
-    pub fn new(companion: Entity<PetOverlay>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        companion: Entity<PetOverlay>,
+        body_scroll: ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let percent = super::size(cx).percent();
         let size_slider = cx.new(|_| {
             SliderState::new()
@@ -53,6 +66,11 @@ impl Studio {
             exporting: false,
             picker_error: None,
             size_slider,
+            body_scroll,
+            library_scroll: ScrollHandle::new(),
+            thumbnail_catalog: None,
+            thumbnails: HashMap::new(),
+            thumbnail_task: Task::ready(()),
             _changes: [
                 size_changes,
                 cx.observe_global::<Pets>(|_, cx| cx.notify()),
@@ -71,9 +89,81 @@ impl Studio {
             .on_click(cx.listener(|_, _, window, cx| show_import_picker(window, cx)))
     }
 
+    fn collection_button(&self, cx: &App) -> Button {
+        let busy = super::collection::downloading(cx);
+        Button::new("pets-collection-open")
+            .debug_selector(|| "pets-collection-open".into())
+            .secondary()
+            .small()
+            .flex_shrink_0()
+            .label(if busy {
+                t("Downloading {collection}…").replace("{collection}", super::collection::NAME)
+            } else {
+                super::collection::NAME.to_owned()
+            })
+            .loading(busy)
+            .disabled(busy)
+            .on_click(|_, window, cx| show_collection_dialog(window, cx))
+    }
+
+    fn load_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let Some(pets) = cx.try_global::<Pets>() else {
+            return;
+        };
+        if self
+            .thumbnail_catalog
+            .as_ref()
+            .is_some_and(|(scan, packages)| *scan == pets.scan && *packages == pets.packages)
+        {
+            return;
+        }
+        if let Some((scan, previous)) = &self.thumbnail_catalog
+            && *scan == pets.scan
+        {
+            self.thumbnails.retain(|id, _| {
+                pets.packages
+                    .iter()
+                    .any(|package| &package.manifest.id == id && previous.contains(package))
+            });
+        } else {
+            // A rescan can replace artwork without changing any manifest field.
+            self.thumbnails.clear();
+        }
+        self.thumbnail_catalog = Some((pets.scan, pets.packages.clone()));
+        let pending: Vec<_> = pets
+            .packages
+            .iter()
+            .filter(|package| !self.thumbnails.contains_key(&package.manifest.id))
+            .cloned()
+            .collect();
+        self.thumbnail_task = cx.spawn(async move |this, cx| {
+            // Work one sheet at a time, so a long library does not decode
+            // many full atlases concurrently. Only an idle frame survives.
+            for package in pending {
+                let (id, image) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let image = super::thumbnail(&package);
+                        (package.manifest.id, image)
+                    })
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        this.thumbnails.insert(id, image);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
     fn create_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
         let form = self.form.clone();
         Button::new(id)
+            .debug_selector(move || id.to_owned())
             .primary()
             .small()
             .icon(Icon::new(IconName::Plus))
@@ -82,22 +172,21 @@ impl Studio {
             .on_click(move |_, window, cx| creation::open(form.clone(), window, cx))
     }
 
-    fn preview(&self, picked: Option<&PetPackage>, cx: &Context<Self>) -> Div {
+    fn preview(&self, picked: Option<&PetPackage>, stacked: bool, cx: &Context<Self>) -> Div {
         let export = picked.cloned();
         let builtin = picked.filter(|pet| pet.source() == PetSource::Builtin);
         let codex = picked
             .filter(|pet| pet.source() == PetSource::Codex)
             .and_then(PetPackage::dir)
             .and_then(std::path::Path::parent);
-        v_flex()
-            .gap_2()
+        studio_card()
             .min_w_0()
             .flex_1()
+            .when(stacked, |preview| preview.px_0().bg(ui::screen_bg()))
             .child(
                 h_flex()
                     .gap_2()
                     .justify_between()
-                    .flex_wrap()
                     .child(
                         v_flex()
                             .flex_1()
@@ -114,6 +203,13 @@ impl Studio {
                                 ),
                             ),
                     )
+                    .children(picked.map(|pet| source_chip(pet.source()))),
+            )
+            .child(self.stage.clone())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
                     .child(
                         Button::new("pets-export")
                             .debug_selector(|| "pets-export".into())
@@ -154,7 +250,6 @@ impl Studio {
                     note(codex_hint(root)).debug_selector(|| "pets-delete-codex-hint".into()),
                 )
             })
-            .child(self.stage.clone())
     }
 
     fn delete_button(&self, picked: Option<&PetPackage>, cx: &App) -> Button {
@@ -180,90 +275,128 @@ impl Studio {
         )
     }
 
-    fn library(&self, picked: Option<&PetPackage>, cx: &Context<Self>) -> Div {
+    fn library(&self, picked: Option<&PetPackage>, stacked: bool, cx: &Context<Self>) -> Div {
         let packages = super::packages(cx);
-        v_flex()
-            .gap_2()
+        studio_card()
+            .min_w_0()
             .child(
                 h_flex()
+                    .debug_selector(|| "pets-library-header".into())
                     .gap_2()
                     .justify_between()
-                    .child(heading(t("Library")))
+                    .child(v_flex().min_w_0().child(heading(t("Library"))).child(note(
+                        t("Companions: {count}").replace("{count}", &packages.len().to_string()),
+                    )))
                     .child(
                         Button::new("pets-rescan")
+                            .debug_selector(|| "pets-rescan".into())
                             .ghost()
                             .small()
+                            .flex_shrink_0()
                             .icon(Icon::new(IconName::RefreshCw))
-                            .label(t("Look again"))
+                            .tooltip(t("Look again"))
+                            .accessibility_label(t("Look again"))
                             .on_click(|_, _, cx| super::rescan(cx)),
                     ),
             )
-            .children(hidden_builtins(cx))
             .when(!packages.is_empty(), |library| {
                 library.child(
-                    v_flex()
-                        .id("pets-library-rows")
-                        .max_h(rems(15.))
-                        .overflow_y_scroll()
-                        .gap_1()
-                        .children(packages.iter().map(|package| {
-                            let selected = picked == Some(package);
-                            let id = package.manifest.id.clone();
-                            let row_id = SharedString::from(format!("pets-library-{id}"));
-                            let selector = row_id.clone();
-                            let name = package.manifest.display_name.clone();
-                            let source = match package.source() {
-                                PetSource::Imported => ui::chip(t("Imported"), ui::muted()),
-                                PetSource::Builtin => ui::chip(t("Included"), ui::champagne()),
-                                PetSource::Codex => ui::chip("Codex", ui::champagne()),
-                            }
-                            .border_0()
-                            .flex_shrink_0();
-                            let check = format!("pets-library-selected-{id}");
-                            Button::new(row_id)
-                                .debug_selector(move || selector.to_string())
-                                .ghost()
-                                .small()
-                                .w_full()
-                                .bg(if selected {
-                                    ui::raised()
-                                } else {
-                                    ui::surface()
+                    div()
+                        .relative()
+                        .when(!stacked, |viewport| {
+                            // The roster consumes the wheel even at its ends.
+                            // Outside it, the page can still scroll when needed.
+                            viewport.on_scroll(|_, _, cx| cx.stop_propagation())
+                        })
+                        .child(
+                            v_flex()
+                                .id("pets-library-rows")
+                                .debug_selector(|| "pets-library-scroll".into())
+                                .rounded_lg()
+                                .bg(ui::well())
+                                .p_1()
+                                .when(!stacked, |rows| {
+                                    rows.max_h(rems(17.25))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.library_scroll)
+                                        .pr_3()
                                 })
-                                .tooltip(package.manifest.description.clone())
-                                .accessibility_label(name.clone())
-                                .child(
-                                    h_flex()
-                                        .gap_2()
+                                .gap_1()
+                                .children(packages.iter().map(|package| {
+                                    let selected = picked == Some(package);
+                                    let id = package.manifest.id.clone();
+                                    let row_id = SharedString::from(format!("pets-library-{id}"));
+                                    let selector = row_id.clone();
+                                    let name = package.manifest.display_name.clone();
+                                    let source = source_chip(package.source());
+                                    let check = format!("pets-library-selected-{id}");
+                                    let thumbnail = self.thumbnails.get(&id).and_then(Clone::clone);
+                                    let thumb_id = id.clone();
+                                    Button::new(row_id)
+                                        .debug_selector(move || selector.to_string())
+                                        .ghost()
+                                        .small()
+                                        .h_8()
                                         .w_full()
+                                        .bg(if selected {
+                                            ui::raised()
+                                        } else {
+                                            ui::surface()
+                                        })
+                                        .tooltip(package.manifest.description.clone())
+                                        .accessibility_label(name.clone())
                                         .child(
-                                            Icon::new(IconName::PawPrint)
-                                                .xsmall()
-                                                .text_color(ui::muted()),
+                                            h_flex()
+                                                .gap_2()
+                                                .w_full()
+                                                .child(
+                                                    h_flex()
+                                                        .size_6()
+                                                        .flex_shrink_0()
+                                                        .justify_center()
+                                                        .map(|slot| match thumbnail {
+                                                            Some(image) => slot.child(
+                                                                img(ImageSource::Render(image))
+                                                                    .debug_selector(move || format!("pets-thumb-{thumb_id}"))
+                                                                    .size_full()
+                                                                    .object_fit(ObjectFit::Contain),
+                                                            ),
+                                                            None => slot
+                                                                .debug_selector(move || format!("pets-thumb-fallback-{thumb_id}"))
+                                                                .child(Icon::new(IconName::PawPrint).xsmall().text_color(ui::muted())),
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_left()
+                                                        .child(name),
+                                                )
+                                                .child(source)
+                                                .when(selected, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .debug_selector(move || check.clone())
+                                                            .child(
+                                                                Icon::new(IconName::Check)
+                                                                    .xsmall()
+                                                                    .text_color(ui::champagne()),
+                                                            ),
+                                                    )
+                                                }),
                                         )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_left()
-                                                .child(name),
-                                        )
-                                        .child(source)
-                                        .when(selected, |row| {
-                                            row.child(
-                                                div().debug_selector(move || check.clone()).child(
-                                                    Icon::new(IconName::Check)
-                                                        .xsmall()
-                                                        .text_color(ui::champagne()),
-                                                ),
-                                            )
-                                        }),
-                                )
-                                .on_click(move |_, _, cx| {
-                                    change_settings(cx, |settings| settings.pet = Some(id.clone()))
-                                })
-                        })),
+                                        .on_click(move |_, _, cx| {
+                                            change_settings(cx, |settings| {
+                                                settings.pet = Some(id.clone())
+                                            })
+                                        })
+                                })),
+                        )
+                        .when(!stacked, |viewport| {
+                            viewport.vertical_scrollbar(&self.library_scroll)
+                        }),
                 )
             })
             .when(packages.is_empty(), |library| {
@@ -296,8 +429,7 @@ impl Studio {
         let sound = settings.sound.enabled;
         #[cfg(any(target_os = "macos", windows))]
         let on_desktop = settings.place == Place::Desktop;
-        let inspector = studio_card()
-            .child(heading(t("Settings")))
+        let appearance = studio_card()
             .child(ui::section_label(t("Show companion")))
             .child(segmented(
                 "pets-enabled",
@@ -343,7 +475,7 @@ impl Studio {
                 ),
             );
         #[cfg(any(target_os = "macos", windows))]
-        let inspector = inspector
+        let appearance = appearance
             .child(ui::section_label(t("Where")))
             .child(segmented(
                 "pets-place",
@@ -362,7 +494,7 @@ impl Studio {
             .child(note(t(
                 "Desktop placement is available on macOS and Windows.",
             )));
-        inspector
+        let behavior = studio_card()
             .child(ui::section_label(t("Messages")))
             .child(segmented(
                 "pets-messages",
@@ -384,7 +516,14 @@ impl Studio {
                 t("Reduced motion is on: the companion holds its resting pose.")
             } else {
                 t("Reduced motion follows the app setting.")
-            }))
+            }));
+        v_flex()
+            .min_w_0()
+            .gap_2()
+            .child(heading(t("Live companion settings")))
+            .child(appearance)
+            .child(behavior)
+            .children(hidden_builtins(cx).map(|hidden| studio_card().child(hidden)))
     }
 
     fn import_feedback(&self, cx: &Context<Self>) -> Option<Div> {
@@ -398,6 +537,12 @@ impl Studio {
             }
             (_, Some(ImportNotice::Imported(name))) => (
                 t("{companion} was added and selected.").replace("{companion}", &name),
+                false,
+            ),
+            (_, Some(ImportNotice::Collection(count))) => (
+                t("The {collection} collection was added: {count} companions.")
+                    .replace("{collection}", super::collection::NAME)
+                    .replace("{count}", &count.to_string()),
                 false,
             ),
             _ => return None,
@@ -482,22 +627,26 @@ impl Render for Studio {
             self.size_slider
                 .update(cx, |slider, cx| slider.set_value(percent, window, cx));
         }
+        self.load_thumbnails(cx);
         let picked = super::settings(cx).pick(super::packages(cx));
-        // Configuration reserves space for its own navigation rail.
-        let stacked = window.viewport_size().width < rems(58.).to_pixels(window.rem_size());
-        let sidebar = v_flex()
-            .min_w_0()
-            .gap_4()
-            .when(!stacked, |sidebar| sidebar.w(rems(20.)).flex_shrink_0())
-            .child(self.library(picked, cx));
-        let preview = self.preview(picked, cx);
-        let inspector = self.inspector(cx);
+        // Allow for the Settings rail, gutters, and the previous preview's
+        // full width before putting a roster and live settings beside it.
+        let stacked = window.viewport_size().width < rems(80.).to_pixels(window.rem_size());
+        let library = self
+            .library(picked, stacked, cx)
+            .when(!stacked, |library| library.w(rems(14.5)).flex_shrink_0());
+        let preview = self.preview(picked, stacked, cx);
+        let inspector = self
+            .inspector(cx)
+            .when(!stacked, |inspector| inspector.w(rems(18.)).flex_shrink_0());
 
         v_flex()
             .id("pets-drop-target")
             .debug_selector(|| "settings-page-osdy-pal".into())
             .w_full()
-            .gap_4()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(ui::surface_hover()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 match paths.paths() {
@@ -515,52 +664,143 @@ impl Render for Studio {
             }))
             .child(
                 h_flex()
+                    .debug_selector(|| "pets-toolbar".into())
+                    .flex_shrink_0()
                     .gap_2()
                     .flex_wrap()
-                    .child(self.import_button("pets-import", cx))
-                    .child(self.create_button("pets-create", cx)),
-            )
-            .children(self.import_feedback(cx))
-            .when_some(
-                cx.try_global::<Pets>()
-                    .and_then(|pets| match &pets.deletion {
-                        Some(Deletion::Failed(error)) => Some(error),
-                        _ => None,
-                    }),
-                |body, error| {
-                    body.child(
-                        note(format!("{}: {error}", t("Could not delete the companion")))
-                            .text_color(ui::danger())
-                            .debug_selector(|| "pets-delete-error".into()),
-                    )
-                },
+                    .child(self.import_button("pets-import", cx).flex_shrink_0())
+                    .child(self.collection_button(cx))
+                    .child(self.create_button("pets-create", cx).flex_shrink_0()),
             )
             .child(
                 div()
-                    .flex()
-                    .gap_4()
-                    .items_start()
-                    .when(stacked, |row| row.flex_col().items_stretch())
-                    .child(preview)
-                    .child(sidebar.child(inspector)),
-            )
-            .children(creation::job(cx))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(note(t("Sources: Imported, Included, and Codex")).flex_1())
-                    .when_some(self.export_notice.as_ref(), |footer, notice| {
-                        footer.child(match notice {
-                            Ok(message) => note(message.clone()).text_color(ui::champagne()),
-                            Err(error) => {
-                                note(format!("{}: {error}", t("Could not export the companion")))
-                                    .text_color(ui::danger())
-                            }
-                        })
-                    }),
+                    .id("pets-settings-body")
+                    .debug_selector(|| "pets-settings-body".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.body_scroll)
+                    .child(
+                        v_flex()
+                            .gap_4()
+                            .children(self.import_feedback(cx))
+                            .when_some(
+                                cx.try_global::<Pets>()
+                                    .and_then(|pets| match &pets.deletion {
+                                        Some(Deletion::Failed(error)) => Some(error),
+                                        _ => None,
+                                    }),
+                                |body, error| {
+                                    body.child(
+                                        note(format!(
+                                            "{}: {error}",
+                                            t("Could not delete the companion")
+                                        ))
+                                        .text_color(ui::danger())
+                                        .debug_selector(|| "pets-delete-error".into()),
+                                    )
+                                },
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .items_start()
+                                    .when(stacked, |row| row.flex_col().items_stretch())
+                                    .child(library)
+                                    .child(preview)
+                                    .child(inspector),
+                            )
+                            .children(creation::job(cx))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        note(t("Sources: Imported, Included, and Codex")).flex_1(),
+                                    )
+                                    .when_some(self.export_notice.as_ref(), |footer, notice| {
+                                        footer.child(match notice {
+                                            Ok(message) => {
+                                                note(message.clone()).text_color(ui::champagne())
+                                            }
+                                            Err(error) => note(format!(
+                                                "{}: {error}",
+                                                t("Could not export the companion")
+                                            ))
+                                            .text_color(ui::danger()),
+                                        })
+                                    }),
+                            ),
+                    ),
             )
     }
+}
+
+fn show_collection_dialog(window: &mut Window, cx: &mut App) {
+    if window.has_active_dialog(cx) || super::collection::downloading(cx) {
+        return;
+    }
+    window.open_dialog(cx, |dialog, _, _| {
+        let count = super::collection::IDS.len().to_string();
+        dialog
+            .title(super::collection::NAME)
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(note(
+                        t("{count} companions to add to your library together.")
+                            .replace("{count}", &count),
+                    ))
+                    .child(note(
+                        t("Source: GitHub release ({release}).")
+                            .replace("{release}", super::collection::TAG),
+                    ))
+                    .child(note(t("About {size} MB to download.").replace(
+                        "{size}",
+                        &super::collection::DOWNLOAD_MB.to_string(),
+                    )))
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "pets-collection-member-list".into())
+                            .flex_wrap()
+                            .gap_2()
+                            .children(super::collection::IDS.map(|id| {
+                                // The release ZIP IDs begin with the member's name.
+                                let name = id.split_once('-').map_or(id, |(name, _)| name);
+                                let name =
+                                    format!("{}{}", name[..1].to_ascii_uppercase(), &name[1..]);
+                                ui::chip(name.clone(), ui::muted())
+                                    .debug_selector(move || name.clone())
+                            })),
+                    ),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("pets-collection-cancel")
+                            .debug_selector(|| "pets-collection-cancel".into())
+                            .secondary()
+                            .small()
+                            .label(t("Cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("pets-download-collection")
+                            .debug_selector(|| "pets-download-collection".into())
+                            .primary()
+                            .small()
+                            .label(t("Download & install"))
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                                super::collection::download(cx);
+                            }),
+                    ),
+            )
+    });
 }
 
 fn hidden_builtins(cx: &App) -> Option<Div> {
@@ -664,6 +904,16 @@ fn change_settings(cx: &mut App, update: impl FnOnce(&mut Settings)) {
     }
 }
 
+fn source_chip(source: PetSource) -> Div {
+    match source {
+        PetSource::Imported => ui::chip(t("Imported"), ui::muted()),
+        PetSource::Builtin => ui::chip(t("Included"), ui::champagne()),
+        PetSource::Codex => ui::chip("Codex", ui::champagne()),
+    }
+    .border_0()
+    .flex_shrink_0()
+}
+
 fn studio_card() -> Div {
     ui::card().border_0().p_3().gap_2()
 }
@@ -686,7 +936,10 @@ fn segmented(
     selected: Option<usize>,
     set: impl Fn(&usize, &mut Window, &mut App) + 'static,
 ) -> Div {
-    div().child(ui::segmented(id, labels, selected, set).border_0())
+    ui::segmented(id, labels, selected, set)
+        .debug_selector(move || id.into())
+        .flex_wrap()
+        .border_0()
 }
 
 actions!(osdy_pal_import, [OpenPicker]);

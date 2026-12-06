@@ -9,7 +9,10 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{SettingsEvent, SettingsView, navigation};
+use super::{
+    SettingsEvent, SettingsView,
+    navigation::{self, SettingsPage},
+};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -27,16 +30,19 @@ impl Render for SettingsView {
         let compact = window.viewport_size().width < rems(820. / 16.).to_pixels(window.rem_size());
         let page = self.page;
         let body = self.render_page(page, window, cx);
-        let (backdrop, panel) = ui::screen(Some(960.));
+        let studio = page == SettingsPage::OsdyPal;
+        let width = if studio { 1280. } else { 960. };
+        let (backdrop, panel) = ui::screen(Some(width));
         backdrop.occlude().child(ui::pop_in(
             "settings-screen",
             panel
                 .w_full()
-                .max_w(rems(960. / 16.))
+                .max_w(rems(width / 16.))
                 // A definite, viewport-clamped height is required for nested
                 // flex children to shrink and for settings-body to scroll.
                 // ui::screen already applies max_h_full() to the panel.
-                .h(rems(720. / 16.))
+                .when(studio, |panel| panel.h_full())
+                .when(!studio, |panel| panel.h(rems(720. / 16.)))
                 .child(
                     ui::screen_header()
                         .flex_shrink_0()
@@ -130,8 +136,10 @@ impl Render for SettingsView {
                                         .id("settings-body")
                                         .flex_1()
                                         .min_h_0()
-                                        .overflow_y_scroll()
-                                        .track_scroll(&self.body_scroll)
+                                        .when(studio, |body| body.flex().flex_col())
+                                        .when(!studio, |body| {
+                                            body.overflow_y_scroll().track_scroll(&self.body_scroll)
+                                        })
                                         .child(body),
                                 ),
                         ),
