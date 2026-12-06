@@ -4580,11 +4580,13 @@ done
     };
     let has_answer = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| {
-            matches!(view.transcript.items.as_slice(), [Item::User { .. }, Item::Assistant { blocks, .. }]
+            matches!(view.transcript.items.as_slice(), [Item::User { .. }, Item::Assistant { blocks, .. }, ..]
                 if matches!(blocks.as_slice(), [Block::Text(text)] if text == "saved answer"))
         })
     };
-    // The user's message can be drawn before the answer; wait for both.
+    // The user's message can be drawn before the answer; wait for both. The
+    // fixture lists no Gentle Desktop command, so a warning notice may follow
+    // the conversation at any point; only the conversation itself is checked.
     wait(cx, "initial conversation", &mut |cx| {
         view.read_with(cx, |view, _| view.session_file() == Some(saved.clone()))
             && user_texts(&view, cx) == ["keep this thread"]
