@@ -309,6 +309,11 @@ impl SettingsView {
         self.sidebar_compact
     }
 
+    #[cfg(test)]
+    pub(crate) fn body_scroll_for_layout_test(&self) -> &ScrollHandle {
+        &self.body_scroll
+    }
+
     pub(crate) fn showing_osdy_pal(&self) -> bool {
         self.page == SettingsPage::OsdyPal
     }
@@ -318,7 +323,7 @@ impl SettingsView {
         self.compact_categories_open = false;
         if self.page != page {
             self.page = page;
-            self.body_scroll.scroll_to_item(0);
+            self.body_scroll.set_offset(Point::default());
             cx.emit(SettingsEvent::PageChanged);
         }
         cx.notify();

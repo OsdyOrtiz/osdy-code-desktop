@@ -13,8 +13,7 @@ use crate::shared::i18n::t;
 
 /// The collection's name, shown on its button and notices.
 pub(super) const NAME: &str = "Leasing TI";
-const RELEASE: &str =
-    "https://github.com/OsdyOrtiz/osdy-code-desktop/releases/download/pals-leasing-ti-v1";
+pub(super) const TAG: &str = "pals-leasing-ti-v1";
 /// Manifest IDs of the collection; each is published as `<id>.zip`.
 pub(crate) const IDS: [&str; 14] = [
     "ada-chibi",
@@ -33,7 +32,10 @@ pub(crate) const IDS: [&str; 14] = [
     "udaldo-chibi",
 ];
 /// The archive importer's own size limit, enforced while downloading too.
-const MAX_ZIP: u64 = 40 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const MAX_ZIP: u64 = 40 * MIB;
+/// Total size of the 14 ZIPs published in the release, rounded up.
+pub(super) const DOWNLOAD_MB: u64 = 24;
 const USER_AGENT: &str = concat!("gentle-shell-gpui/", env!("CARGO_PKG_VERSION"));
 
 type Fetch = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
@@ -45,7 +47,7 @@ pub(crate) struct TestFetch(pub Fetch);
 impl Global for TestFetch {}
 
 pub(crate) fn url(id: &str) -> String {
-    format!("{RELEASE}/{id}.zip")
+    format!("https://github.com/OsdyOrtiz/osdy-code-desktop/releases/download/{TAG}/{id}.zip")
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {

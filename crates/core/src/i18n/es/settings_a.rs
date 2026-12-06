@@ -176,6 +176,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Probar una pose solo cambia esta vista previa."
         }
         "Library" => "Biblioteca",
+        "Companions: {count}" => "Compañeros: {count}",
+        "{count} companions to add to your library together." => {
+            "{count} compañeros para añadir juntos a tu biblioteca."
+        }
+        "Source: GitHub release ({release})." => "Fuente: publicación en GitHub ({release}).",
+        "About {size} MB to download." => "Unos {size} MB de descarga.",
+        "Try poses" => "Probar poses",
+        "Live companion settings" => "Ajustes del compañero en uso",
         "Imported" => "Importado",
         "Included" => "Incluido",
         "Hide included companion" => "Ocultar compañero de trabajo incluido",

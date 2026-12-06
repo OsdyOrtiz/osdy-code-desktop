@@ -689,18 +689,7 @@ fn load_sheet(cx: &mut App) {
         p.generation
     });
     let task = cx.background_executor().spawn(async move {
-        let version = package.manifest.version;
-        let cells = match &package.location {
-            PetLocation::Builtin(files) => decode(
-                image::ImageReader::new(Cursor::new(files.spritesheet)),
-                version,
-            ),
-            PetLocation::Imported(dir) | PetLocation::Codex(dir) => {
-                let reader = image::ImageReader::open(dir.join(&package.manifest.spritesheet_path))
-                    .map_err(|error| error.to_string())?;
-                decode(reader, version)
-            }
-        }?;
+        let cells = decode(&read_package_atlas(&package)?, package.manifest.version)?;
         Ok::<_, String>((package, cells))
     });
     cx.spawn(async move |cx| {
@@ -735,39 +724,68 @@ fn load_sheet(cx: &mut App) {
     .detach();
 }
 
-/// The animation and look cells, cut from the atlas as BGRA (what
-/// `RenderImage` expects). The atlas size was checked when the pet was found.
-fn decode(
+fn read_package_atlas(package: &PetPackage) -> Result<image::RgbaImage, String> {
+    match &package.location {
+        PetLocation::Builtin(files) => {
+            read_atlas(image::ImageReader::new(Cursor::new(files.spritesheet)))
+        }
+        PetLocation::Imported(dir) | PetLocation::Codex(dir) => {
+            let reader = image::ImageReader::open(dir.join(&package.manifest.spritesheet_path))
+                .map_err(|error| error.to_string())?;
+            read_atlas(reader)
+        }
+    }
+}
+
+fn read_atlas(
     reader: image::ImageReader<impl io::BufRead + io::Seek>,
-    version: SpriteVersion,
-) -> Result<Vec<(Cell, image::RgbaImage)>, String> {
-    let atlas = reader
+) -> Result<image::RgbaImage, String> {
+    Ok(reader
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .decode()
         .map_err(|e| e.to_string())?
-        .into_rgba8();
+        .into_rgba8())
+}
+
+const IDLE_CELL: Cell = Cell { column: 0, row: 0 };
+
+fn thumbnail(package: &PetPackage) -> Option<Arc<RenderImage>> {
+    // Decode only the resting frame, not every animation into the cache.
+    let atlas = read_package_atlas(package).ok()?;
+    let frame = cut_cell(&atlas, IDLE_CELL).ok()?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(frame)])))
+}
+
+/// The animation and look cells, cut from the atlas as BGRA (what
+/// `RenderImage` expects). The atlas size was checked when the pet was found.
+fn decode(
+    atlas: &image::RgbaImage,
+    version: SpriteVersion,
+) -> Result<Vec<(Cell, image::RgbaImage)>, String> {
     let animations = STATES.map(|state| (state.row(), state.durations().len() as u32));
     let look = (SpriteVersion::V1.rows()..version.rows()).map(|row| (row, COLUMNS));
     animations
         .into_iter()
         .chain(look)
         .flat_map(|(row, columns)| (0..columns).map(move |column| Cell { column, row }))
-        .map(|cell| {
-            let (x, y, w, h) = cell.rect();
-            if x + w > atlas.width() || y + h > atlas.height() {
-                return Err(format!(
-                    "the atlas has no cell {},{}",
-                    cell.column, cell.row
-                ));
-            }
-            let mut buffer = image::imageops::crop_imm(&atlas, x, y, w, h).to_image();
-            for pixel in buffer.pixels_mut() {
-                pixel.0.swap(0, 2);
-            }
-            Ok((cell, buffer))
-        })
+        .map(|cell| Ok((cell, cut_cell(atlas, cell)?)))
         .collect()
+}
+
+fn cut_cell(atlas: &image::RgbaImage, cell: Cell) -> Result<image::RgbaImage, String> {
+    let (x, y, w, h) = cell.rect();
+    if x + w > atlas.width() || y + h > atlas.height() {
+        return Err(format!(
+            "the atlas has no cell {},{}",
+            cell.column, cell.row
+        ));
+    }
+    let mut buffer = image::imageops::crop_imm(atlas, x, y, w, h).to_image();
+    for pixel in buffer.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Ok(buffer)
 }
 
 #[cfg(test)]
@@ -775,14 +793,17 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::decode as decode_reader;
+    use super::{decode as decode_atlas, read_atlas};
     use std::path::Path;
 
     fn decode(
         path: &Path,
         version: SpriteVersion,
     ) -> Result<Vec<(Cell, image::RgbaImage)>, String> {
-        decode_reader(image::ImageReader::open(path).unwrap(), version)
+        decode_atlas(
+            &read_atlas(image::ImageReader::open(path).unwrap())?,
+            version,
+        )
     }
     use gentle_core::pets::{COLUMNS, Cell, SpriteVersion};
 
