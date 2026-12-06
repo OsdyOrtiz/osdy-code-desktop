@@ -4796,6 +4796,64 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn pets_studio_compact_scroll_reaches_library_and_inspector(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gentle_core::pets::PetSize;
+        use gpui_kit::{ScrollDelta, ScrollEvent, VisualTestContext, point, px, size};
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| pets::init_test_catalog(path.join("settings.json"), cx));
+            open_pets_studio(workspace, cx);
+
+            for (width, row, id, control, expected) in [
+                (
+                    720.,
+                    "pets-library-pi",
+                    "pi",
+                    "pets-size-small",
+                    PetSize::SMALL,
+                ),
+                (
+                    1200.,
+                    "pets-library-duodong",
+                    "duodong",
+                    "pets-size-large",
+                    PetSize::LARGE,
+                ),
+            ] {
+                cx.simulate_resize(size(px(width), px(480.)));
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("pets-inspector-scroll").is_none());
+
+                let cursor = point(px(width * 0.7), px(312.));
+                let wheel = |cx: &mut VisualTestContext, dy| {
+                    cx.simulate_event(ScrollEvent {
+                        position: cursor,
+                        delta: ScrollDelta::Pixels(point(px(0.), dy)),
+                        ..Default::default()
+                    });
+                    cx.run_until_parked();
+                };
+                let reveal = |cx: &mut VisualTestContext, selector| {
+                    let target = cx.debug_bounds(selector).expect(selector);
+                    wheel(cx, cursor.y - target.center().y);
+                };
+
+                wheel(cx, px(2000.));
+                let preview = cx.debug_bounds("pets-stage-well").unwrap();
+                reveal(cx, row);
+                assert!(cx.debug_bounds("pets-stage-well").unwrap().top() < preview.top());
+                click_pets(cx, row);
+                cx.update(|_, cx| assert_eq!(pets::settings(cx).pet.as_deref(), Some(id)));
+
+                reveal(cx, control);
+                click_pets(cx, control);
+                cx.update(|_, cx| assert_eq!(pets::settings(cx).size, expected));
+            }
+        });
+    }
+
+    #[gpui::test]
     fn pets_studio_retains_folder_import(cx: &mut TestAppContext) {
         use crate::features::pets;
 
