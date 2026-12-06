@@ -4578,17 +4578,20 @@ done
             std::thread::sleep(Duration::from_millis(5));
         }
     };
+    let has_answer = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            matches!(view.transcript.items.as_slice(), [Item::User { .. }, Item::Assistant { blocks, .. }]
+                if matches!(blocks.as_slice(), [Block::Text(text)] if text == "saved answer"))
+        })
+    };
+    // The user's message can be drawn before the answer; wait for both.
     wait(cx, "initial conversation", &mut |cx| {
         view.read_with(cx, |view, _| view.session_file() == Some(saved.clone()))
             && user_texts(&view, cx) == ["keep this thread"]
+            && has_answer(cx)
     });
     let args = || fs::read_to_string(dir.0.join("launch-args")).unwrap();
-    let assert_answer = |cx: &mut VisualTestContext| {
-        view.read_with(cx, |view, _| {
-            assert!(matches!(view.transcript.items.as_slice(), [Item::User { .. }, Item::Assistant { blocks, .. }]
-                if matches!(blocks.as_slice(), [Block::Text(text)] if text == "saved answer")));
-        });
-    };
+    let assert_answer = |cx: &mut VisualTestContext| assert!(has_answer(cx));
     assert_answer(cx);
     assert_eq!(args().lines().filter(|arg| *arg == "launch").count(), 1);
     assert!(!args().lines().any(|arg| arg == "--session"));
@@ -4639,7 +4642,7 @@ done
     wait(cx, "resumed conversation", &mut |cx| {
         view.read_with(cx, |view, _| {
             view.resources().startup.unwrap().messages_ms.is_some()
-        })
+        }) && has_answer(cx)
     });
     assert_eq!(user_texts(&view, cx), ["keep this thread"]);
     assert_answer(cx);
