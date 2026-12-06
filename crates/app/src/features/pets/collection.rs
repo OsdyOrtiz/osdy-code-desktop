@@ -149,7 +149,13 @@ fn import_zip(id: &str, bytes: &[u8], dest: &Path) -> Result<(), String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
-    std::fs::write(&zip, bytes).map_err(|e| e.to_string())?;
+    // A new file only: never write through something already at that path.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&zip)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+        .map_err(|e| e.to_string())?;
     let result = with_store(|| {
         // Same resolution as the temporary ZIP: a data folder under a system
         // symlink (macOS's /var, e.g. an isolated `mktemp -d` data dir) is valid.
