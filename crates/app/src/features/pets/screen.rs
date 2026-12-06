@@ -71,6 +71,26 @@ impl Studio {
             .on_click(cx.listener(|_, _, window, cx| show_import_picker(window, cx)))
     }
 
+    fn collection_button(&self, cx: &Context<Self>) -> Button {
+        let busy = super::collection::downloading(cx);
+        Button::new("pets-download-collection")
+            .debug_selector(|| "pets-download-collection".into())
+            .secondary()
+            .small()
+            .icon(Icon::new(IconName::ArrowDown))
+            .label(
+                t(if busy {
+                    "Downloading {collection}…"
+                } else {
+                    "Download {collection}"
+                })
+                .replace("{collection}", super::collection::NAME),
+            )
+            .loading(busy)
+            .disabled(busy)
+            .on_click(|_, _, cx| super::collection::download(cx))
+    }
+
     fn create_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
         let form = self.form.clone();
         Button::new(id)
@@ -400,6 +420,12 @@ impl Studio {
                 t("{companion} was added and selected.").replace("{companion}", &name),
                 false,
             ),
+            (_, Some(ImportNotice::Collection(count))) => (
+                t("The {collection} collection was added: {count} companions.")
+                    .replace("{collection}", super::collection::NAME)
+                    .replace("{count}", &count.to_string()),
+                false,
+            ),
             _ => return None,
         };
         Some(
@@ -518,6 +544,7 @@ impl Render for Studio {
                     .gap_2()
                     .flex_wrap()
                     .child(self.import_button("pets-import", cx))
+                    .child(self.collection_button(cx))
                     .child(self.create_button("pets-create", cx)),
             )
             .children(self.import_feedback(cx))

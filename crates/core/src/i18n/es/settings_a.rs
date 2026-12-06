@@ -201,6 +201,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Export…" => "Exportar…",
         "Export companion…" => "Exportar compañero de trabajo…",
         "Import companion…" => "Importar compañero de trabajo…",
+        "Download {collection}" => "Descargar {collection}",
+        "Downloading {collection}…" => "Descargando {collection}…",
+        "The {collection} collection was added: {count} companions." => {
+            "Se agregó la colección {collection}: {count} compañeros de trabajo."
+        }
+        "{installed} of {total} {collection} companions were installed. {error}" => {
+            "Se instalaron {installed} de {total} compañeros de trabajo de {collection}. {error}"
+        }
         "Choose a name ending in .zip." => "Elige un nombre que termine en .zip.",
         "Companion exported as .zip." => "Se exportó el compañero de trabajo como .zip.",
         "Could not export the companion" => "No se pudo exportar el compañero de trabajo",

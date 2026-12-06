@@ -23,6 +23,7 @@ use crate::shared::{data_dir, themes};
 
 mod activity;
 mod builtin;
+mod collection;
 mod creation;
 #[cfg(any(target_os = "macos", windows))]
 pub(super) mod desktop;
@@ -84,6 +85,8 @@ pub struct Pets {
     decoding: Option<PetPackage>,
     scan: u64,
     import_notice: Option<ImportNotice>,
+    /// The Leasing TI collection is downloading.
+    downloading: bool,
     deletion: Option<Deletion>,
     #[cfg(test)]
     test_store: Option<PathBuf>,
@@ -107,6 +110,8 @@ fn with_store<T>(action: impl FnOnce() -> T) -> T {
 #[derive(Clone)]
 enum ImportNotice {
     Imported(String),
+    /// How many companions of the downloaded collection were installed.
+    Collection(usize),
     Error(String),
 }
 
@@ -168,6 +173,7 @@ fn init_state(path: Option<&Path>, cx: &mut App) {
         decoding: None,
         scan: 0,
         import_notice: None,
+        downloading: false,
         deletion: None,
         #[cfg(test)]
         test_store: None,
@@ -175,6 +181,9 @@ fn init_state(path: Option<&Path>, cx: &mut App) {
         test_codex_dir: None,
     });
 }
+
+#[cfg(test)]
+pub(crate) use collection::{IDS as COLLECTION_IDS, TestFetch, url as collection_url};
 
 #[cfg(test)]
 pub(crate) fn init_test_catalog(store: PathBuf, cx: &mut App) {
@@ -218,6 +227,7 @@ pub(crate) fn install_test_pet(store: PathBuf, cx: &mut App) {
         decoding: None,
         scan: 0,
         import_notice: None,
+        downloading: false,
         deletion: None,
         test_store: Some(store),
         #[cfg(unix)]

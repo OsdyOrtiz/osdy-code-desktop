@@ -4585,6 +4585,125 @@ pub(super) mod tests {
         });
     }
 
+    /// One ZIP per collection companion, built like the published release assets.
+    fn collection_zips(path: &std::path::Path) -> std::collections::HashMap<String, Vec<u8>> {
+        use crate::features::pets;
+        use gentle_core::{pet_archive, pets::SpriteVersion};
+
+        let (width, height) = SpriteVersion::V1.atlas_size();
+        // The guarded archive API requires a path without symlink ancestors.
+        let path = path.canonicalize().unwrap();
+        pets::COLLECTION_IDS
+            .iter()
+            .map(|id| {
+                let dir = path.join("release").join(id);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    dir.join("pet.json"),
+                    format!(
+                        r#"{{"id":"{id}","displayName":"{id}","spriteVersionNumber":1,"spritesheetPath":"atlas.png"}}"#
+                    ),
+                )
+                .unwrap();
+                image::RgbaImage::new(width, height)
+                    .save(dir.join("atlas.png"))
+                    .unwrap();
+                let package =
+                    gentle_core::pets::load_package(&dir, gentle_core::pets::PetSource::Codex)
+                        .unwrap();
+                let zip = path.join("release").join(format!("{id}.zip"));
+                pet_archive::export_package(&package, &zip).unwrap();
+                (pets::collection_url(id), std::fs::read(zip).unwrap())
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn pets_studio_downloads_the_whole_collection(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use std::sync::{Arc, Mutex};
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let zips = collection_zips(path);
+            let requested = Arc::new(Mutex::new(Vec::new()));
+            let seen = requested.clone();
+            cx.update(|_, cx| {
+                pets::init_test_catalog(path.join("settings.json"), cx);
+                cx.set_global(pets::TestFetch(Arc::new(move |url: &str| {
+                    seen.lock().unwrap().push(url.to_owned());
+                    Ok(zips[url].clone())
+                })));
+            });
+            open_pets_studio(workspace, cx);
+            click_pets(cx, "pets-download-collection");
+            cx.run_until_parked();
+            assert_eq!(
+                *requested.lock().unwrap(),
+                pets::COLLECTION_IDS
+                    .iter()
+                    .map(|id| format!(
+                        "https://github.com/OsdyOrtiz/osdy-code-desktop/releases/download/pals-leasing-ti-v1/{id}.zip"
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            assert!(cx.debug_bounds("pets-import-success").is_some());
+            assert!(
+                cx.debug_bounds("The Leasing TI collection was added: 14 companions.")
+                    .is_some()
+            );
+            for id in pets::COLLECTION_IDS {
+                assert!(
+                    path.join("pets").join(id).join("pet.json").is_file(),
+                    "{id}"
+                );
+                assert!(
+                    cx.debug_bounds(format!("pets-library-{id}").leak())
+                        .is_some(),
+                    "{id}"
+                );
+            }
+            cx.update(|_, cx| {
+                // Downloading installs; it doesn't pick or turn on a companion.
+                assert!(!pets::settings(cx).enabled);
+                assert_eq!(pets::settings(cx).pet, None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_reports_a_partial_collection_download(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use std::sync::Arc;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let zips = collection_zips(path);
+            cx.update(|_, cx| {
+                pets::init_test_catalog(path.join("settings.json"), cx);
+                cx.set_global(pets::TestFetch(Arc::new(move |url: &str| {
+                    if url.ends_with("/juan-chibi.zip") {
+                        Err("HTTP 404 Not Found".to_owned())
+                    } else {
+                        Ok(zips[url].clone())
+                    }
+                })));
+            });
+            open_pets_studio(workspace, cx);
+            click_pets(cx, "pets-download-collection");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("pets-import-error").is_some());
+            assert!(
+                cx.debug_bounds(
+                    "13 of 14 Leasing TI companions were installed. juan-chibi: HTTP 404 Not Found"
+                )
+                .is_some()
+            );
+            assert!(!path.join("pets/juan-chibi").exists());
+            assert!(path.join("pets/ada-chibi/pet.json").is_file());
+            assert!(cx.debug_bounds("pets-library-ada-chibi").is_some());
+            assert!(cx.debug_bounds("pets-download-collection").is_some());
+        });
+    }
+
     #[gpui::test]
     fn pets_studio_retains_folder_import(cx: &mut TestAppContext) {
         use crate::features::pets;
