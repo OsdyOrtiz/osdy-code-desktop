@@ -9,10 +9,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{
-    SettingsEvent, SettingsView,
-    navigation::{self, SettingsPage},
-};
+use super::{SettingsEvent, SettingsView, navigation};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -133,12 +130,8 @@ impl Render for SettingsView {
                                         .id("settings-body")
                                         .flex_1()
                                         .min_h_0()
-                                        .when(page == SettingsPage::OsdyPal, |body| {
-                                            body.flex().flex_col()
-                                        })
-                                        .when(page != SettingsPage::OsdyPal, |body| {
-                                            body.overflow_y_scroll().track_scroll(&self.body_scroll)
-                                        })
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.body_scroll)
                                         .child(body),
                                 ),
                         ),

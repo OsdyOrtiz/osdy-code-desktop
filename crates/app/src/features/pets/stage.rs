@@ -35,7 +35,6 @@ pub(super) struct Stage {
     companion: Entity<PetOverlay>,
     preview: Option<PetState>,
     shown: Option<PetState>,
-    max_well_height: Option<Pixels>,
     since: Instant,
     _tick: Task<()>,
     _changes: Vec<Subscription>,
@@ -59,38 +58,10 @@ impl Stage {
             companion,
             preview: None,
             shown: None,
-            max_well_height: None,
             since: Instant::now(),
             _tick: Task::ready(()),
             _changes,
         }
-    }
-
-    pub(super) fn clear_height_limit(&mut self, cx: &mut Context<Self>) {
-        if self.max_well_height.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub(super) fn measure_pane(stage: Entity<Self>) -> impl IntoElement {
-        canvas(
-            move |bounds, window, cx| {
-                // Budget only the artwork well; headings and pose controls
-                // keep their natural height above the scrolling inspector.
-                let limit = Some(bounds.size.height * 0.25);
-                if stage.read(cx).max_well_height != limit {
-                    window.defer(cx, move |_, cx| {
-                        stage.update(cx, |stage, cx| {
-                            stage.max_well_height = limit;
-                            cx.notify();
-                        });
-                    });
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .inset_0()
     }
 }
 
@@ -109,7 +80,7 @@ impl Render for Stage {
         let fraction = super::size(cx).scale() / max_size.scale();
         let largest = sprite_size(max_size.scale() * 1.65 * f32::from(rem) / 16.);
         let ratio = largest.width / largest.height;
-        let well_height = self.max_well_height.unwrap_or(viewport.height * 0.4);
+        let well_height = viewport.height * 0.4;
         let artwork_height = (well_height - bubble_height - padding).max(px(1.));
         let artwork_width = largest.width.min(artwork_height * ratio) * fraction;
         let reduce_motion = cx.reduce_motion();
