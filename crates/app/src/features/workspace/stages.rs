@@ -4619,6 +4619,36 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn pets_studio_places_collection_download_above_library_rows(cx: &mut TestAppContext) {
+        use crate::features::pets;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| pets::init_test_catalog(path.join("settings.json"), cx));
+            open_pets_studio(workspace, cx);
+            let import = cx.debug_bounds("pets-import").expect("top import action");
+            let download = cx
+                .debug_bounds("pets-download-collection")
+                .expect("collection download action");
+            let first = cx.debug_bounds("pets-library-osdy-bit").expect("first Pal");
+            let preview = cx.debug_bounds("pets-stage-well").expect("preview well");
+
+            assert!(
+                download.top() >= import.bottom(),
+                "download is still in the top action row"
+            );
+            assert!(
+                download.bottom() <= first.top(),
+                "download is not above the library rows"
+            );
+            assert!(download.left() >= first.left() && download.right() <= first.right());
+            assert!(
+                first.right() < preview.left(),
+                "library is not left of the preview"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn pets_studio_downloads_the_whole_collection(cx: &mut TestAppContext) {
         use crate::features::pets;
         use std::sync::{Arc, Mutex};
@@ -4667,6 +4697,67 @@ pub(super) mod tests {
                 assert!(!pets::settings(cx).enabled);
                 assert_eq!(pets::settings(cx).pet, None);
             });
+        });
+    }
+
+    #[gpui::test]
+    fn pets_studio_scrolls_library_and_inspector_independently(cx: &mut TestAppContext) {
+        use crate::features::pets;
+        use gpui_kit::{ScrollDelta, ScrollEvent, point, px};
+        use std::sync::Arc;
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            let zips = collection_zips(path);
+            cx.update(|_, cx| {
+                pets::init_test_catalog(path.join("settings.json"), cx);
+                cx.set_global(pets::TestFetch(Arc::new(move |url: &str| {
+                    Ok(zips[url].clone())
+                })));
+            });
+            open_pets_studio(workspace, cx);
+            click_pets(cx, "pets-download-collection");
+
+            let bounds = |cx: &mut gpui_kit::VisualTestContext, id| {
+                cx.debug_bounds(id)
+                    .unwrap_or_else(|| panic!("missing {id}"))
+            };
+            let preview = bounds(cx, "pets-stage-well");
+            let slider = bounds(cx, "pets-size-slider");
+            let download = bounds(cx, "pets-download-collection");
+            let last_row = "pets-library-udaldo-chibi";
+            let wheel = |cx: &mut gpui_kit::VisualTestContext, position| {
+                cx.simulate_event(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+            };
+
+            let list = bounds(cx, "pets-library-scroll");
+            let inspector = bounds(cx, "pets-inspector-scroll");
+            assert!(
+                inspector.size.height >= slider.size.height,
+                "inspector is clipped: {inspector:?}"
+            );
+            assert!(
+                bounds(cx, last_row).top() >= list.bottom(),
+                "last Pal is already in view"
+            );
+            wheel(cx, list.center());
+            let scrolled_row = bounds(cx, last_row);
+            assert_pet_inside(scrolled_row, list);
+            assert_eq!(bounds(cx, "pets-download-collection"), download);
+            assert_eq!(bounds(cx, "pets-stage-well"), preview);
+            assert_eq!(bounds(cx, "pets-size-slider"), slider);
+
+            wheel(cx, inspector.center());
+            assert!(
+                bounds(cx, "pets-size-slider").top() < slider.top(),
+                "inspector did not scroll"
+            );
+            assert_eq!(bounds(cx, "pets-stage-well"), preview);
+            assert_eq!(bounds(cx, last_row), scrolled_row);
         });
     }
 
@@ -4881,7 +4972,8 @@ pub(super) mod tests {
         use crate::features::pets;
         use crate::shared::themes;
         use gpui_kit::{
-            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px, size,
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
+            ScrollEvent, point, px, size,
         };
         use serde_json::json;
 
@@ -4895,6 +4987,24 @@ pub(super) mod tests {
             cx.simulate_resize(size(px(1440.), px(1050.)));
             cx.run_until_parked();
             let slider = cx.debug_bounds("pets-size-slider").expect("size slider");
+            let inspector = cx
+                .debug_bounds("pets-inspector-scroll")
+                .expect("inspector viewport");
+            if slider.bottom() > inspector.bottom() {
+                cx.simulate_event(ScrollEvent {
+                    position: inspector.center(),
+                    delta: ScrollDelta::Pixels(point(
+                        px(0.),
+                        inspector.bottom() - slider.bottom() - px(4.),
+                    )),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+            }
+            let slider = cx
+                .debug_bounds("pets-size-slider")
+                .expect("size slider after scrolling");
+            assert_pet_inside(slider, inspector);
             let start = point(
                 slider.origin.x + slider.size.width * (30. / 125.),
                 slider.center().y,
