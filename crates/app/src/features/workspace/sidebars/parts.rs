@@ -174,6 +174,10 @@ impl Workspace {
                 "sidebar-tab-{}-{}",
                 tab.space, tab.index
             )))
+            .debug_selector({
+                let (space, index) = (tab.space, tab.index);
+                move || format!("sidebar-tab-{space}-{index}")
+            })
             .group("sidebar-tab")
             .relative()
             .flex_none()
@@ -348,8 +352,9 @@ impl Workspace {
 
     /// A workspace as a row 10 % larger than a tab's: `chevron` (open or closed) when it
     /// folds, its badge, name, activity dot and tab count. A right-click
-    /// opens its menu. The chevron only folds the group; the name selects
-    /// the workspace with one click. Dragging a row reorders workspaces.
+    /// opens its menu. The chevron only toggles the group; the name toggles
+    /// the current group or switches to another workspace and opens it.
+    /// Dragging a row reorders workspaces.
     pub(super) fn space_row(
         &self,
         space: &SpaceEntry,
@@ -393,6 +398,7 @@ impl Workspace {
                 d.child(
                     h_flex()
                         .id(("workspace-chevron", index))
+                        .debug_selector(move || format!("workspace-chevron-{index}"))
                         .flex_none()
                         .h(rems(ROW * SPACE_SCALE / 16.))
                         .px_1()
@@ -415,6 +421,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .id(("workspace-select", index))
+                    .debug_selector(move || format!("workspace-select-{index}"))
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -423,7 +430,13 @@ impl Workspace {
                         !self.renaming_workspace(index, WorkspaceMenuSource::SidebarRow),
                         |d| {
                             d.on_click(cx.listener(move |this, _, window, cx| {
-                                if this.current != index {
+                                let switching = this.current != index;
+                                if chevron.is_some()
+                                    && (!switching || !this.sidebar_space_open(index))
+                                {
+                                    this.toggle_sidebar_space(index, cx);
+                                }
+                                if switching {
                                     this.switch_workspace(index, window, cx);
                                 }
                             }))

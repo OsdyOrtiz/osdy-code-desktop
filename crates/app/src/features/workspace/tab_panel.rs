@@ -2285,26 +2285,32 @@ pub(super) mod tests {
         cx: &mut TestAppContext,
         spaces: Vec<Space>,
         compact: bool,
-    ) -> (
-        gpui_kit::Entity<Workspace>,
-        &mut gpui_kit::VisualTestContext,
-    ) {
+    ) -> (gpui_kit::Entity<Workspace>, gpui_kit::VisualTestContext) {
         let (_, workspace) = test_workspace(cx, spaces, 0);
         workspace.update(cx, |ws, _| {
             ws.tab_layout = TabLayout::Vertical;
             ws.sidebar_compact = compact;
         });
-        let (_, cx) = cx.add_window_view(|_, cx| {
-            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
-            TestNavigator(workspace.clone())
-        });
-        cx.run_until_parked();
-        (workspace, cx)
+        let (handle, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let navigator = cx.new(|cx| {
+                        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+                        TestNavigator(workspace.clone())
+                    });
+                    cx.new(|cx| gpui_kit::base::Root::new(navigator, window, cx))
+                })
+            })
+            .unwrap();
+        let visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+        visual.run_until_parked();
+        (workspace, visual)
     }
 
     #[gpui::test]
     fn sidebar_search_button_compacts_and_the_rail_button_expands(cx: &mut TestAppContext) {
-        let (workspace, cx) = test_navigator(cx, vec![space_with("A", &[1])], false);
+        let (workspace, mut visual) = test_navigator(cx, vec![space_with("A", &[1])], false);
+        let cx = &mut visual;
         let bounds = |cx: &mut gpui_kit::VisualTestContext, id| {
             cx.debug_bounds(id)
                 .unwrap_or_else(|| panic!("missing navigator element {id}"))
@@ -2336,6 +2342,74 @@ pub(super) mod tests {
         assert_eq!(bounds(cx, search), field);
     }
 
+    fn click_navigator_element(cx: &mut gpui_kit::VisualTestContext, id: &'static str) {
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing navigator element {id}"));
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn workspace_sidebar_name_switches_to_a_closed_workspace_and_opens_it(cx: &mut TestAppContext) {
+        let mut second = space_with("B", &[2]);
+        second.sidebar_expanded = false;
+        let (workspace, mut visual) =
+            test_navigator(cx, vec![space_with("A", &[1]), second], false);
+        let cx = &mut visual;
+        assert!(cx.debug_bounds("sidebar-tab-1-0").is_none());
+        assert!(!workspace.read_with(cx, |ws, cx| ws.snapshot(cx).workspaces[1].sidebar_expanded));
+
+        click_navigator_element(cx, "workspace-select-1");
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| ws.space().name.clone()),
+            "B"
+        );
+        assert!(cx.debug_bounds("sidebar-tab-1-0").is_some());
+        assert!(workspace.read_with(cx, |ws, cx| ws.snapshot(cx).workspaces[1].sidebar_expanded));
+
+        click_navigator_element(cx, "workspace-select-0");
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| ws.space().name.clone()),
+            "A"
+        );
+        assert!(cx.debug_bounds("sidebar-tab-0-0").is_some());
+    }
+
+    #[gpui::test]
+    fn workspace_sidebar_name_toggles_the_active_workspace(cx: &mut TestAppContext) {
+        let (workspace, mut visual) = test_navigator(cx, vec![space_with("A", &[1])], false);
+        let cx = &mut visual;
+        assert!(cx.debug_bounds("sidebar-tab-0-0").is_some());
+
+        for open in [false, true] {
+            click_navigator_element(cx, "workspace-select-0");
+            assert_eq!(cx.debug_bounds("sidebar-tab-0-0").is_some(), open);
+            let saved = workspace.read_with(cx, |ws, cx| ws.snapshot(cx));
+            assert_eq!(saved.current, 0);
+            assert_eq!(saved.workspaces[0].sidebar_expanded, open);
+        }
+    }
+
+    #[gpui::test]
+    fn workspace_sidebar_chevron_toggles_without_switching_workspaces(cx: &mut TestAppContext) {
+        let (workspace, mut visual) = test_navigator(
+            cx,
+            vec![space_with("A", &[1]), space_with("B", &[2])],
+            false,
+        );
+        let cx = &mut visual;
+        assert!(cx.debug_bounds("sidebar-tab-1-0").is_some());
+
+        for open in [false, true] {
+            click_navigator_element(cx, "workspace-chevron-1");
+            assert_eq!(cx.debug_bounds("sidebar-tab-1-0").is_some(), open);
+            let saved = workspace.read_with(cx, |ws, cx| ws.snapshot(cx));
+            assert_eq!(saved.current, 0);
+            assert_eq!(saved.workspaces[1].sidebar_expanded, open);
+        }
+    }
+
     #[gpui::test]
     fn compact_sidebar_indents_single_sessions_split_panes_and_add_buttons(
         cx: &mut TestAppContext,
@@ -2350,7 +2424,8 @@ pub(super) mod tests {
             first: Box::new(split.layout.clone()),
             second: Box::new(split.layout.clone()),
         };
-        let (_, cx) = test_navigator(cx, vec![first, space_with("B", &[3])], true);
+        let (_, mut visual) = test_navigator(cx, vec![first, space_with("B", &[3])], true);
+        let cx = &mut visual;
         let mut bounds = |id| {
             cx.debug_bounds(id)
                 .unwrap_or_else(|| panic!("missing {id}"))

@@ -333,6 +333,8 @@ Once a workspace is selected, tabs have exactly one effective placement: horizon
 
 There is no Hidden setting for tabs. A legacy hidden preference restores its saved orientation and navigator style. Compacting vertical navigation keeps access to its tabs; switching orientations replaces one presentation atomically with the other. Derive the title bar, navigator, settings and command state from the same placement. The right Files / Changes / Branches sidebar is independent. Compact or expand the vertical navigator from its own header or rail, not the title bar.
 
+In the expanded vertical navigator, clicking an inactive workspace’s name switches to it and opens its tab group. Clicking the active workspace’s name toggles its group. The chevron toggles the group without switching workspaces. The navigator remembers each group’s open or closed state; search still reveals matching groups temporarily, and the compact rail ignores that state.
+
 ### Workspace chooser
 
 When startup has no workspace to show, the body asks **Select a workspace**. The primary **Open folder…** button opens the native directory picker. Saved workspaces with existing folders appear as selectable name-and-path rows. No tab navigator or Files sidebar appears until a workspace is selected; first-run Welcome still takes precedence.
