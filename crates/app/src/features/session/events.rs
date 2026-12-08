@@ -16,7 +16,8 @@ use super::state::{BackendStatus, Dialog, TurnActivity};
 use super::{SessionEvent, SessionView, view};
 use crate::features::browser::CanvasNotice;
 use crate::features::genui::{DiagramEvent, Surface, TemplatesEvent, TemplatesView};
-use crate::features::git;
+use crate::features::{git, remote};
+use gentle_core::remote::protocol::{ErrorCode, Event as RemoteEvent, Reply};
 use gentle_core::tools;
 use gentle_core::transcript::{self, NoticeLevel};
 use gentle_core::web;
@@ -68,7 +69,8 @@ impl SessionView {
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.live.pending = None;
-                self.extension.dialogs.clear();
+                self.close_dialogs(cx.entity_id(), cx);
+                self.remote_mode_reply = None;
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
@@ -214,20 +216,22 @@ impl SessionView {
             return;
         }
         if request.method.is_dialog() {
-            if let Some(timeout) = request.timeout {
+            let expiry = request.timeout.map(|timeout| {
                 let id = request.id.clone();
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(timeout))
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        this.extension.dialogs.retain(|d| d.id != id);
-                        this.sync_chrome(cx);
-                        cx.notify();
+                        if let Some(index) = this.extension.dialogs.iter().position(|d| d.id == id)
+                        {
+                            this.remove_dialog(index, cx);
+                            this.sync_chrome(cx);
+                            cx.notify();
+                        }
                     });
                 })
-                .detach();
-            }
+            });
             let first = self.extension.dialogs.is_empty();
             crate::features::alerts::fire(
                 gentle_core::notifications::Alert::NeedsYou,
@@ -237,10 +241,23 @@ impl SessionView {
             cx.emit(SessionEvent::Alert(
                 gentle_core::notifications::Alert::NeedsYou,
             ));
-            self.extension.dialogs.push_back(Dialog {
+            let dialog = Dialog {
                 id: request.id,
                 method: request.method,
-            });
+                timeout_ms: request.timeout,
+                _expiry: expiry,
+            };
+            let wire = dialog.wire();
+            self.extension.dialogs.push_back(dialog);
+            if let Some(dialog) = wire {
+                remote::publish_dialog(
+                    RemoteEvent::DialogOpened {
+                        agent_id: remote::agent_id(cx.entity_id()),
+                        dialog,
+                    },
+                    cx,
+                );
+            }
             if first {
                 self.prepare_dialog(window, cx);
             }
@@ -381,6 +398,23 @@ impl SessionView {
                 let applied = self
                     .permission
                     .apply_decoded(self.desktop.session(), decoded);
+                let remote_reply = if pending == Some(DesktopMethod::SetPermissionMode)
+                    && self.permission.requested().is_none()
+                {
+                    self.remote_mode_reply.take()
+                } else {
+                    None
+                };
+                let remote_result = remote_reply.as_ref().map(|_| {
+                    if let Some(result) = &applied.mode_set {
+                        remote::InventoryReply::ModeSet(gentle_core::remote::protocol::ModeSet {
+                            mode: super::from_desktop_mode(result.mode),
+                            persisted: result.persisted,
+                        })
+                    } else {
+                        Self::remote_mode_rejected()
+                    }
+                });
                 let mut legacy_fallback = false;
                 match applied.report.as_ref() {
                     // Events were lost: the channel owns the get_snapshot
@@ -391,7 +425,9 @@ impl SessionView {
                         self.send_desktop(sends, cx);
                     }
                     Some(desktop::permission::Report::UnsupportedMethod) => {
-                        if let Some(mode) = requested_mode {
+                        if remote_reply.is_none()
+                            && let Some(mode) = requested_mode
+                        {
                             self.legacy_choose_mode_deferred(mode, cx);
                             legacy_fallback = true;
                         } else {
@@ -399,6 +435,9 @@ impl SessionView {
                         }
                     }
                     _ => self.apply_permission(applied, cx),
+                }
+                if let Some((reply, result)) = remote_reply.zip(remote_result) {
+                    let _ = reply.send(result);
                 }
                 if !legacy_fallback {
                     self.sync_supervision(cx);
@@ -631,7 +670,69 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(dialog) = self.extension.dialogs.pop_front() else {
+        self.finish_dialog(0, answer, window, cx);
+    }
+
+    /// Answer exactly the named dialog; a non-front answer leaves the
+    /// current desktop dialog's input and focus intact.
+    pub(crate) fn answer_dialog_by_id(
+        &mut self,
+        id: &str,
+        reply: Reply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ErrorCode> {
+        let index = self
+            .extension
+            .dialogs
+            .iter()
+            .position(|d| d.id == id)
+            .ok_or(ErrorCode::StaleRequest)?;
+        let answer = match (reply, &self.extension.dialogs[index].method) {
+            (
+                Reply::Value(value),
+                UiMethod::Select { .. } | UiMethod::Input { .. } | UiMethod::Editor { .. },
+            ) => UiAnswer::Value(value),
+            (Reply::Confirmed(confirmed), UiMethod::Confirm { .. }) => {
+                UiAnswer::Confirmed(confirmed)
+            }
+            (Reply::Cancelled, _) => UiAnswer::Cancelled,
+            _ => return Err(ErrorCode::BadRequest),
+        };
+        self.finish_dialog(index, answer, window, cx);
+        Ok(())
+    }
+
+    fn remove_dialog(&mut self, index: usize, cx: &Context<Self>) -> Option<Dialog> {
+        let dialog = self.extension.dialogs.remove(index)?;
+        Self::dialog_closed(cx.entity_id(), dialog.id.clone(), cx);
+        Some(dialog)
+    }
+
+    pub(super) fn close_dialogs(&mut self, id: EntityId, cx: &App) {
+        for dialog in self.extension.dialogs.drain(..) {
+            Self::dialog_closed(id, dialog.id, cx);
+        }
+    }
+
+    fn dialog_closed(id: EntityId, request_id: String, cx: &App) {
+        remote::publish_dialog(
+            RemoteEvent::DialogClosed {
+                agent_id: remote::agent_id(id),
+                request_id,
+            },
+            cx,
+        );
+    }
+
+    fn finish_dialog(
+        &mut self,
+        index: usize,
+        answer: UiAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.remove_dialog(index, cx) else {
             return;
         };
         if let Some(process) = self.process()
@@ -640,7 +741,9 @@ impl SessionView {
             self.transcript
                 .notice(NoticeLevel::Error, format!("{error:#}"));
         }
-        self.prepare_dialog(window, cx);
+        if index == 0 {
+            self.prepare_dialog(window, cx);
+        }
         self.sync_chrome(cx);
         cx.notify();
     }

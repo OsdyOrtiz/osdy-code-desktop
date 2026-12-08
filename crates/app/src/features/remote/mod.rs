@@ -23,8 +23,20 @@ use serde_json::Value;
 
 use crate::features::browser::manual::new_grant;
 use crate::shared::{data_dir, themes};
+pub(crate) use server::InventoryReply;
 use server::{Ask, INVENTORY_QUEUE, Identity, Server, Shared, lock, now_ms};
 pub use tailscale::Missing;
+
+pub(crate) fn agent_id(id: gpui_kit::EntityId) -> String {
+    // A live entity's generational id stays with the pane across restarts.
+    format!("a{}", id.as_u64())
+}
+
+pub(crate) fn publish_dialog(event: gentle_core::remote::protocol::Event, cx: &App) {
+    if let Some(bridge) = cx.try_global::<Bridge>() {
+        bridge.shared.publish_dialog(event);
+    }
+}
 
 const ENABLED_KEY: &str = "remoteAccess";
 const PORT_KEY: &str = "remoteAccessPort";
@@ -83,6 +95,7 @@ impl Bridge {
         let (inventory, inventory_requests) = async_channel::bounded(INVENTORY_QUEUE);
         let shared = Arc::new(Shared {
             inventory,
+            dialog_listeners: Default::default(),
             latest_inventory: Mutex::new(None),
             transcripts: Default::default(),
             pairing: Mutex::new(None),
@@ -358,6 +371,103 @@ mod tests {
     use gentle_core::remote::protocol::Platform;
     use gpui::TestAppContext;
     use std::sync::mpsc;
+
+    #[gpui::test]
+    fn session_dialog_transitions_and_answers_by_id(cx: &mut TestAppContext) {
+        use crate::features::session::SessionView;
+        use gentle_core::remote::protocol::{ErrorCode, Reply};
+        use pi_rpc::{Incoming, UiMethod, UiRequest};
+        use serde_json::json;
+
+        let events = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            let bridge = Bridge::new(cx);
+            let events = bridge.shared.listen_dialogs();
+            cx.set_global(bridge);
+            events
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.suppress_backend_start();
+            view
+        });
+        let agent = agent_id(view.entity_id());
+        let open = |id: &str, timeout| {
+            Incoming::Ui(UiRequest {
+                id: id.into(),
+                timeout,
+                method: UiMethod::Confirm {
+                    title: id.into(),
+                    message: "Proceed?".into(),
+                },
+            })
+        };
+        let event = || -> Value {
+            serde_json::from_str(&events.try_recv().expect("dialog event")).unwrap()
+        };
+        let opened = |id: &str, timeout: Option<u64>| {
+            let mut dialog = json!({"id":id,"kind":"confirm","title":id,"message":"Proceed?"});
+            if let Some(timeout) = timeout {
+                dialog["timeoutMs"] = json!(timeout);
+            }
+            json!({"event":"dialog_opened","data":{"agentId":agent,"dialog":dialog}})
+        };
+        let closed =
+            |id: &str| json!({"event":"dialog_closed","data":{"agentId":agent,"requestId":id}});
+
+        view.update_in(cx, |view, window, cx| {
+            view.receive_for_test(
+                vec![
+                    open("front", Some(100)),
+                    open("second", None),
+                    open("exit", None),
+                ],
+                window,
+                cx,
+            );
+            assert_eq!(event(), opened("front", Some(100)));
+            assert_eq!(event(), opened("second", None));
+            assert_eq!(event(), opened("exit", None));
+            assert_eq!(
+                view.remote_agent(agent.clone()).dialogs[0].timeout_ms,
+                Some(100)
+            );
+            assert_eq!(
+                view.answer_dialog_by_id("second", Reply::Value("wrong shape".into()), window, cx),
+                Err(ErrorCode::BadRequest)
+            );
+            assert!(events.is_empty());
+            assert_eq!(
+                view.answer_dialog_by_id("second", Reply::Confirmed(false), window, cx),
+                Ok(())
+            );
+            assert_eq!(event(), closed("second"));
+            assert_eq!(
+                view.answer_dialog_by_id("second", Reply::Cancelled, window, cx),
+                Err(ErrorCode::StaleRequest)
+            );
+            assert!(events.is_empty());
+            assert_eq!(
+                view.remote_agent(agent.clone())
+                    .dialogs
+                    .iter()
+                    .map(|dialog| dialog.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["front", "exit"]
+            );
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(event(), closed("front"));
+        view.update_in(cx, |view, window, cx| {
+            view.receive_for_test(vec![Incoming::Exited(None)], window, cx);
+            assert!(view.remote_agent(agent.clone()).dialogs.is_empty());
+        });
+        assert_eq!(event(), closed("exit"));
+        assert!(events.is_empty());
+    }
 
     #[gpui::test]
     fn inventory_lists_and_starts_an_existing_background_split_tab(cx: &mut TestAppContext) {

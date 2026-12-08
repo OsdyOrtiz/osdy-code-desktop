@@ -934,9 +934,7 @@ impl Workspace {
     }
 
     fn remote_agent_id(session: &Entity<SessionView>) -> String {
-        // A live GPUI entity's generational id stays with the pane, even
-        // when focus, backend or conversation changes.
-        format!("a{}", session.entity_id().as_u64())
+        crate::features::remote::agent_id(session.entity_id())
     }
 
     // ── Public hooks ────────────────────────────────────────────────────────

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
-use gentle_core::remote::protocol::{Agents, ErrorCode};
+use gentle_core::remote::protocol::{Agents, ErrorCode, Method};
 use gentle_core::remote::{subscription::Conversation, wire};
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
 
@@ -104,6 +104,70 @@ fn start_tab(id: &str, cx: &mut App) -> InventoryReply {
     InventoryReply::Error(ErrorCode::NotFound, format!("No tab {id}"))
 }
 
+fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: &mut App) {
+    let agent_id = match &method {
+        Method::Prompt { agent_id, .. }
+        | Method::Stop { agent_id }
+        | Method::Answer { agent_id, .. }
+        | Method::SetPermissionMode { agent_id, .. } => agent_id,
+        _ => unreachable!("only agent control methods are dispatched here"),
+    };
+    let Some((handle, session)) = windows(cx).into_iter().find_map(|handle| {
+        let session = handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                workspace(root.read(cx))?
+                    .read(cx)
+                    .remote_session(agent_id)
+                    .cloned()
+            })
+            .ok()
+            .flatten()?;
+        Some((handle, session))
+    }) else {
+        let _ = answer.send(InventoryReply::Error(
+            ErrorCode::NotFound,
+            format!("No agent {agent_id}"),
+        ));
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        session.update(cx, |session, cx| {
+            let reply = match method {
+                Method::SetPermissionMode { mode, .. } => {
+                    session.remote_set_permission_mode(mode, answer, cx);
+                    return;
+                }
+                Method::Answer {
+                    request_id, reply, ..
+                } => match session.answer_dialog_by_id(&request_id, reply, window, cx) {
+                    Ok(()) => InventoryReply::Done,
+                    Err(ErrorCode::StaleRequest) => InventoryReply::Error(
+                        ErrorCode::StaleRequest,
+                        format!("No pending dialog {request_id}"),
+                    ),
+                    Err(code) => InventoryReply::Error(
+                        code,
+                        "The reply does not match the dialog kind".into(),
+                    ),
+                },
+                _ if !session.remote_ready() => {
+                    InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into())
+                }
+                Method::Prompt { text, .. } => {
+                    session.send_prompt(text, cx);
+                    InventoryReply::Done
+                }
+                Method::Stop { .. } => {
+                    session.stop(cx);
+                    InventoryReply::Done
+                }
+                _ => unreachable!("only agent control methods are dispatched here"),
+            };
+            let _ = answer.send(reply);
+        });
+    });
+}
+
 pub(super) async fn answer(
     cx: &mut AsyncApp,
     shared: Arc<Shared>,
@@ -115,6 +179,7 @@ pub(super) async fn answer(
                 return;
             }
             let reply = match ask.op {
+                InventoryOp::Control(method) => return control(method, ask.answer, cx),
                 InventoryOp::List => InventoryReply::Agents(list(cx)),
                 InventoryOp::Start(id) => start_tab(&id, cx),
                 InventoryOp::Follow(id) => follow(id, cx, &shared),

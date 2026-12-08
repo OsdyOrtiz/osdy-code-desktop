@@ -130,6 +130,7 @@ pub struct SessionView {
     /// Gentle Desktop's permission-mode state on this backend (see
     /// [`state::desktop::permission`]); it borrows `desktop`'s session.
     permission: state::desktop::permission::Permission,
+    remote_mode_reply: Option<std::sync::mpsc::Sender<crate::features::remote::InventoryReply>>,
     /// A `reload_credentials` sent after a sign-in, until it answers: a
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
@@ -343,6 +344,7 @@ impl SessionView {
             crate::features::pets::forget(id, cx);
             // GPUI keeps decoded images until told to drop them.
             this.image_cache.release_all(cx);
+            this.close_dialogs(id, cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
             }
@@ -411,6 +413,7 @@ impl SessionView {
             backend: state::Backend::new(prompt),
             desktop: state::desktop::Desktop::default(),
             permission: state::desktop::permission::Permission::default(),
+            remote_mode_reply: None,
             transcript: Transcript::default(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
@@ -535,8 +538,7 @@ impl SessionView {
 
     pub(crate) fn remote_agent(&self, id: String) -> gentle_core::remote::protocol::Agent {
         use gentle_core::background::Light;
-        use gentle_core::remote::protocol::{Agent, AgentState, Dialog, DialogKind};
-        use pi_rpc::UiMethod;
+        use gentle_core::remote::protocol::{Agent, AgentState};
 
         let state = match self.backend.status {
             state::BackendStatus::Starting => AgentState::Starting,
@@ -550,41 +552,7 @@ impl SessionView {
             .extension
             .dialogs
             .iter()
-            .filter_map(|dialog| {
-                let (title, kind) = match &dialog.method {
-                    UiMethod::Select { title, options } => (
-                        title,
-                        DialogKind::Select {
-                            options: options.clone(),
-                        },
-                    ),
-                    UiMethod::Confirm { title, message } => (
-                        title,
-                        DialogKind::Confirm {
-                            message: message.clone(),
-                        },
-                    ),
-                    UiMethod::Input { title, placeholder } => (
-                        title,
-                        DialogKind::Input {
-                            placeholder: placeholder.clone(),
-                        },
-                    ),
-                    UiMethod::Editor { title, prefill } => (
-                        title,
-                        DialogKind::Editor {
-                            prefill: prefill.clone(),
-                        },
-                    ),
-                    _ => return None,
-                };
-                Some(Dialog {
-                    id: dialog.id.clone(),
-                    title: title.clone(),
-                    kind,
-                    timeout_ms: None,
-                })
-            })
+            .filter_map(state::Dialog::wire)
             .collect();
         Agent {
             id,

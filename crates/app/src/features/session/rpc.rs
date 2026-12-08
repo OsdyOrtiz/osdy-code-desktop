@@ -114,6 +114,10 @@ impl SessionView {
         self.extension.codex_usage_registered && self.process().is_some()
     }
 
+    pub(crate) fn remote_ready(&self) -> bool {
+        matches!(self.backend.status, BackendStatus::Ready(_))
+    }
+
     pub(super) fn process(&self) -> Option<Arc<PiProcess>> {
         match &self.backend.status {
             BackendStatus::Ready(process) => Some(process.clone()),
@@ -528,6 +532,7 @@ impl SessionView {
     /// reset with the channel; the design canvas re-seeds once behind the new
     /// probe.
     pub(super) fn reset_desktop_channel(&mut self) {
+        self.remote_mode_reply = None;
         self.desktop.reset();
     }
 
@@ -537,6 +542,13 @@ impl SessionView {
     pub(super) fn cancel_running_job(&mut self, id: String, cx: &mut Context<Self>) {
         let applied = self.desktop.cancel_job(id);
         self.apply_supervision(applied, cx);
+    }
+
+    pub(super) fn remote_mode_rejected() -> crate::features::remote::InventoryReply {
+        crate::features::remote::InventoryReply::Error(
+            gentle_core::remote::protocol::ErrorCode::Unsupported,
+            "The agent rejected the permission change".into(),
+        )
     }
 
     /// Act on a permission decision: say what failed or warn about a default
@@ -633,7 +645,13 @@ impl SessionView {
             }
             DesktopMethod::GetPermissionMode | DesktopMethod::SetPermissionMode => {
                 let applied = self.permission.expire(self.desktop.session(), generation);
+                let timed_out =
+                    method == DesktopMethod::SetPermissionMode && applied.report.is_some();
                 self.apply_permission(applied, cx);
+                if timed_out {
+                    // Dropping the sender yields the bridge's not_ready reply.
+                    self.remote_mode_reply = None;
+                }
             }
             DesktopMethod::ListSubagents
             | DesktopMethod::ListJobs
@@ -710,7 +728,12 @@ impl SessionView {
                 let applied = self
                     .permission
                     .outer(self.desktop.session(), generation, handled);
+                let rejected =
+                    method == DesktopMethod::SetPermissionMode && applied.report.is_some();
                 self.apply_permission(applied, cx);
+                if rejected && let Some(reply) = self.remote_mode_reply.take() {
+                    let _ = reply.send(Self::remote_mode_rejected());
+                }
             }
             DesktopMethod::ListSubagents
             | DesktopMethod::ListJobs
@@ -1061,7 +1084,7 @@ impl SessionView {
     /// Stop what is running: a `!command` with `abort_bash` (its `bash`
     /// response then settles the card), the turn with `abort` (the activity
     /// line reads "stopping…" until it ends).
-    pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         if self.transcript.shells_running() {
             self.request(json!({"type": "abort_bash"}), cx, |this, result, _| {
                 this.report(result);
@@ -1287,7 +1310,7 @@ impl SessionView {
         );
     }
 
-    pub(super) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
         self.send_prompt_with(text, Vec::new(), cx);
     }
 

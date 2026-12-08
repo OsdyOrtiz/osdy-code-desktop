@@ -74,9 +74,9 @@ Once `pair` or `hello` succeeds, the connection is authenticated, and every othe
 | `start_tab` | `tabId` | `{agentIds: [string]}`. Builds an existing restored tab, so its agents start; does not create tabs. | `not_found`, `not_ready` |
 | `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found`, `not_ready` |
 | `unsubscribe` | `agentId` | `{}` | — |
-| `prompt` | `agentId`, `text` | `{}`. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
-| `stop` | `agentId` | `{}` | `not_found` |
-| `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` | `not_found`, `stale_request`, `bad_request` |
+| `prompt` | `agentId`, `text` | `{}`. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
+| `stop` | `agentId` | `{}` | `not_found`, `not_ready` |
+| `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}`. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. | `not_found`, `stale_request`, `bad_request` |
 | `set_permission_mode` | `agentId`, `mode: "normal" \| "auto" \| "yolo" \| "super-yolo"` | `{mode, persisted}` | `not_found`, `not_ready`, `unsupported` |
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, 50 per page | `not_found` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Opens the conversation in a new agent tab; one already open returns its tab. | `not_found` |
@@ -84,7 +84,7 @@ Once `pair` or `hello` succeeds, the connection is authenticated, and every othe
 
 Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript events for that agent. Reconnecting requires subscribing again.
 
-The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop applies the mode exactly as its own permission picker does.
+The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
 
 ## Events
 
@@ -93,8 +93,8 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 | `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
 | `snapshot` | `{agentId, epoch, omitted, items: [Item]}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
 | `patch` | `{agentId, epoch, from, items: [Item], running}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
-| `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every connection. |
-| `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled. |
+| `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
+| `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled, including when the agent exits or restarts. |
 
 ## Types
 
@@ -149,8 +149,8 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
 | `not_found` | The workspace, tab, agent, session or request doesn't exist. |
-| `not_ready` | The agent is still starting or failed to start; the desktop didn't answer an inventory or subscribe request in time; or the tab must first be opened on the desktop to repair its saved layout. |
-| `stale_request` | The dialog was already answered, timed out or was cancelled. |
+| `not_ready` | The agent is still starting or failed to start; the desktop didn't answer a request in time; or the tab must first be opened on the desktop to repair its saved layout. |
+| `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |
 | `unauthorized` | Any request before `pair` or `hello` succeeds. |
 | `pairing_refused`, `pairing_expired` | See close code `4002`. |

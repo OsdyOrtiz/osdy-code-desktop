@@ -40,6 +40,7 @@ const TICK: Duration = Duration::from_millis(200);
 const GRACE: Duration = Duration::from_secs(2);
 const INVENTORY_WAIT: Duration = Duration::from_secs(2);
 pub const INVENTORY_QUEUE: usize = 16;
+const DIALOG_QUEUE: usize = 64;
 
 /// What a connection needs to recognize a phone.
 #[derive(Clone)]
@@ -54,6 +55,8 @@ pub struct Identity {
 /// What the bridge's screen and its connections share.
 pub struct Shared {
     pub inventory: async_channel::Sender<InventoryAsk>,
+    /// Ordered transitions, separate from the coalesced inventory.
+    pub(super) dialog_listeners: Mutex<Vec<async_channel::Sender<Arc<String>>>>,
     /// A broadcast slot, not a queue: slow phones pick up only the latest
     /// inventory, independently, and never make GPUI wait on a socket.
     pub latest_inventory: Mutex<Option<Arc<String>>>,
@@ -90,12 +93,15 @@ struct Follow {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InventoryOp {
+    Control(Method),
     List,
     Start(String),
     Follow(String),
 }
 
 pub enum InventoryReply {
+    Done,
+    ModeSet(protocol::ModeSet),
     Agents(protocol::Agents),
     Started(protocol::Started),
     Following {
@@ -120,6 +126,33 @@ impl InventoryAsk {
         Instant::now() < self.deadline
             && !self.stop.load(Ordering::Relaxed)
             && !is_revoked(Some(&self.device), shared)
+    }
+}
+
+impl Shared {
+    pub(super) fn listen_dialogs(&self) -> async_channel::Receiver<Arc<String>> {
+        let (send, receive) = async_channel::bounded(DIALOG_QUEUE);
+        let mut listeners = lock(&self.dialog_listeners);
+        listeners.retain(|listener| !listener.is_closed());
+        listeners.push(send);
+        receive
+    }
+
+    pub(super) fn publish_dialog(&self, event: protocol::Event) {
+        let mut listeners = lock(&self.dialog_listeners);
+        if listeners.is_empty() {
+            return;
+        }
+        let frame = Arc::new(event.frame());
+        listeners.retain(|listener| {
+            if listener.try_send(frame.clone()).is_ok() {
+                true
+            } else {
+                // Do not keep a phone connected with stale dialog state.
+                listener.close();
+                false
+            }
+        });
     }
 }
 
@@ -317,6 +350,7 @@ fn serve(
     let mut seen_inventory: Option<Arc<String>> = None;
     let mut last_event: Option<Instant> = None;
     let mut follows = HashMap::<String, Follow>::new();
+    let mut dialogs: Option<async_channel::Receiver<Arc<String>>> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
@@ -327,6 +361,24 @@ fn serve(
                 CloseCode::from(close::UNAUTHORIZED),
                 "This device was revoked",
             );
+        }
+        if let Some(dialogs) = &dialogs {
+            if dialogs.is_closed() {
+                return;
+            }
+            // Read requests too, even during sustained extension activity.
+            for _ in 0..DIALOG_QUEUE {
+                let Ok(frame) = dialogs.try_recv() else { break };
+                if !deliver(
+                    &mut socket,
+                    Message::text(frame.as_ref().clone()),
+                    stop,
+                    device.as_deref(),
+                    &identity.shared,
+                ) {
+                    return;
+                }
+            }
         }
         for (agent, follow) in &mut follows {
             let current = lock(&follow.transcript).clone();
@@ -381,6 +433,7 @@ fn serve(
                 if opening && device.is_some() {
                     lock(connections).get_mut(&id).unwrap().device = device.clone();
                     seen_inventory = lock(&identity.shared.latest_inventory).clone();
+                    dialogs = Some(identity.shared.listen_dialogs());
                 }
                 if is_revoked(device.as_deref(), &identity.shared) {
                     continue;
@@ -509,15 +562,24 @@ fn answer(
         }
         (
             true,
-            method @ (Method::ListAgents | Method::StartTab { .. } | Method::Subscribe { .. }),
+            method @ (Method::ListAgents
+            | Method::StartTab { .. }
+            | Method::Subscribe { .. }
+            | Method::Prompt { .. }
+            | Method::Stop { .. }
+            | Method::Answer { .. }
+            | Method::SetPermissionMode { .. }),
         ) => {
             let op = match method {
                 Method::StartTab { tab_id } => InventoryOp::Start(tab_id),
                 Method::Subscribe { agent_id } => InventoryOp::Follow(agent_id),
-                _ => InventoryOp::List,
+                Method::ListAgents => InventoryOp::List,
+                method => InventoryOp::Control(method),
             };
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
             let frame = match reply {
+                InventoryReply::Done => protocol::result(&request.id, &json!({})),
+                InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
                 InventoryReply::Agents(agents) => protocol::result(&request.id, &agents),
                 InventoryReply::Started(started) => protocol::result(&request.id, &started),
                 InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
@@ -798,6 +860,7 @@ mod tests {
         let (paired, heard) = async_channel::unbounded();
         let shared = Arc::new(Shared {
             inventory,
+            dialog_listeners: Default::default(),
             latest_inventory: Mutex::new(None),
             transcripts: Default::default(),
             pairing: Mutex::new(None),
@@ -1174,6 +1237,146 @@ mod tests {
     }
 
     #[test]
+    fn remote_prompt() {
+        control_cases(
+            "prompt",
+            json!({"text":"!plain text"}),
+            &[None, Some(ErrorCode::NotFound), Some(ErrorCode::NotReady)],
+        );
+        control_cases("prompt", json!({"text":"/plain text"}), &[None]);
+    }
+
+    #[test]
+    fn remote_stop() {
+        control_cases(
+            "stop",
+            json!({}),
+            &[None, Some(ErrorCode::NotFound), Some(ErrorCode::NotReady)],
+        );
+    }
+
+    #[test]
+    fn remote_answer() {
+        control_cases(
+            "answer",
+            json!({"requestId":"req","value":"text"}),
+            &[
+                None,
+                Some(ErrorCode::NotFound),
+                Some(ErrorCode::StaleRequest),
+                Some(ErrorCode::BadRequest),
+            ],
+        );
+        control_cases(
+            "answer",
+            json!({"requestId":"req","confirmed":false}),
+            &[None],
+        );
+        control_cases(
+            "answer",
+            json!({"requestId":"req","cancelled":true}),
+            &[None],
+        );
+    }
+
+    #[test]
+    fn remote_permission_mode() {
+        for mode in ["normal", "auto", "yolo", "super-yolo"] {
+            control_cases("set_permission_mode", json!({"mode":mode}), &[None]);
+        }
+        control_cases(
+            "set_permission_mode",
+            json!({"mode":"normal"}),
+            &[
+                Some(ErrorCode::NotFound),
+                Some(ErrorCode::NotReady),
+                Some(ErrorCode::Unsupported),
+            ],
+        );
+    }
+
+    fn control_cases(method: &str, mut params: Value, errors: &[Option<ErrorCode>]) {
+        let dir = folder(method);
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        params["agentId"] = json!("a1");
+        for error in errors {
+            let (outcome, expected) = if let Some(code) = error {
+                (
+                    InventoryReply::Error(*code, "failed".into()),
+                    json!({"id":"r","error":{"code":code,"message":"failed"}}),
+                )
+            } else if method == "set_permission_mode" {
+                // Deliberately not an echo of the requested mode.
+                (
+                    InventoryReply::ModeSet(protocol::ModeSet {
+                        mode: gentle_core::gentle_state::PermissionMode::Yolo,
+                        persisted: false,
+                    }),
+                    json!({"id":"r","result":{"mode":"yolo","persisted":false}}),
+                )
+            } else {
+                (InventoryReply::Done, json!({"id":"r","result":{}}))
+            };
+            let frame = json!({"id":"r","method":method,"params":params});
+            let parsed = Request::parse(&frame.to_string()).unwrap();
+            send(&mut phone, frame);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if let Ok(ask) = requests.try_recv() {
+                    assert_eq!(ask.op, InventoryOp::Control(parsed.method));
+                    ask.answer.send(outcome).unwrap();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(reply(&mut phone), expected);
+        }
+    }
+
+    #[test]
+    fn remote_dialog_events() {
+        let dir = folder("dialogs");
+        let (server, shared, _, _) = start_sharing(&dir);
+        let mut first = authenticate(&server);
+        let mut second = authenticate(&server);
+        let mut unpaired = connect(&server);
+        shared.publish_dialog(protocol::Event::DialogOpened {
+            agent_id: "a1".into(),
+            dialog: protocol::Dialog {
+                id: "req".into(),
+                title: "Confirm".into(),
+                kind: protocol::DialogKind::Confirm {
+                    message: "Proceed?".into(),
+                },
+                timeout_ms: Some(25),
+            },
+        });
+        shared.publish_dialog(protocol::Event::DialogClosed {
+            agent_id: "a1".into(),
+            request_id: "req".into(),
+        });
+        for phone in [&mut first, &mut second] {
+            assert_eq!(
+                reply(phone),
+                json!({"event":"dialog_opened","data":{"agentId":"a1","dialog":{"id":"req","kind":"confirm","title":"Confirm","message":"Proceed?","timeoutMs":25}}})
+            );
+            assert_eq!(
+                reply(phone),
+                json!({"event":"dialog_closed","data":{"agentId":"a1","requestId":"req"}})
+            );
+        }
+        send(&mut unpaired, hello("secret"));
+        assert_eq!(reply(&mut unpaired)["result"]["device"]["id"], "d1");
+        send(
+            &mut unpaired,
+            json!({"id":"after","method":"unsubscribe","params":{"agentId":"a1"}}),
+        );
+        assert_eq!(reply(&mut unpaired), json!({"id":"after","result":{}}));
+    }
+
+    #[test]
     fn a_paired_token_is_welcomed() {
         let dir = folder("welcome");
         let server = start(&dir);
@@ -1456,6 +1659,7 @@ mod tests {
             },
             shared: Arc::new(Shared {
                 inventory: async_channel::bounded(INVENTORY_QUEUE).0,
+                dialog_listeners: Default::default(),
                 latest_inventory: Mutex::new(None),
                 transcripts: Default::default(),
                 pairing: Mutex::new(None),
