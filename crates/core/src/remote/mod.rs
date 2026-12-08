@@ -3,6 +3,7 @@
 //! mobile app, and the conversation's wire form.
 
 pub mod devices;
+pub mod pairing;
 pub mod protocol;
 pub mod tailscale;
 pub mod wire;

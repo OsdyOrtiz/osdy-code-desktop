@@ -3,19 +3,26 @@
 //! access; while on, it listens only on this computer's Tailscale address,
 //! which it looks for again every 30 seconds.
 
+mod devices;
+mod qr;
 mod server;
 mod tailscale;
 
+use std::collections::HashSet;
 use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gentle_core::remote::protocol::Desktop;
+use gentle_core::remote::devices::Device;
+use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing, qr_url};
+use gentle_core::remote::protocol::{Desktop, DeviceInfo};
 use gentle_core::remote::tailscale::Node;
-use gpui_kit::{App, AsyncApp, BorrowAppContext as _, Global, Task};
+use gpui_kit::{App, AsyncApp, BorrowAppContext as _, Global, RenderImage, Task};
 use serde_json::Value;
 
+use crate::features::browser::manual::new_grant;
 use crate::shared::{data_dir, themes};
-use server::{Identity, Server};
+use server::{Ask, Identity, Server, Shared, lock, now_ms};
 pub use tailscale::Missing;
 
 const ENABLED_KEY: &str = "remoteAccess";
@@ -41,20 +48,148 @@ pub struct Bridge {
     enabled: bool,
     status: Status,
     server: Option<Server>,
+    desktop_name: String,
+    shared: Arc<Shared>,
+    qr: Option<OpenQr>,
+    pending: Option<Ask>,
     _watch: Task<()>,
+    _asks: Task<()>,
+    _paired: Task<()>,
+}
+
+struct OpenQr {
+    url: String,
+    image: Arc<RenderImage>,
+    _expiry: Task<()>,
 }
 
 impl Global for Bridge {}
 
 pub fn init(cx: &mut App) {
-    cx.set_global(Bridge {
-        enabled: false,
-        status: Status::Off,
-        server: None,
-        _watch: Task::ready(()),
-    });
+    let bridge = Bridge::new(cx);
+    cx.set_global(bridge);
     if read(ENABLED_KEY).and_then(|value| value.as_bool()) == Some(true) {
         apply(true, cx);
+    }
+}
+
+impl Bridge {
+    fn new(cx: &mut App) -> Self {
+        let (asks, requests) = async_channel::unbounded();
+        let (paired, saved) = async_channel::unbounded();
+        Self {
+            enabled: false,
+            status: Status::Off,
+            server: None,
+            desktop_name: String::new(),
+            shared: Arc::new(Shared {
+                pairing: Mutex::new(None),
+                asks,
+                paired,
+                revoked: Mutex::new(HashSet::new()),
+            }),
+            qr: None,
+            pending: None,
+            _watch: Task::ready(()),
+            _asks: cx.spawn(async move |cx| {
+                while let Ok(ask) = requests.recv().await {
+                    cx.update_global::<Bridge, _>(|bridge, _| {
+                        if bridge.pending.is_none()
+                            && lock(&bridge.shared.pairing)
+                                .as_ref()
+                                .is_some_and(|pairing| pairing.code() == ask.code)
+                        {
+                            bridge.pending = Some(ask);
+                        }
+                    });
+                }
+            }),
+            _paired: cx.spawn(async move |cx| {
+                while saved.recv().await.is_ok() {
+                    cx.update_global::<Bridge, _>(|_, _| {});
+                }
+            }),
+        }
+    }
+
+    fn close_pairing(&mut self) {
+        *lock(&self.shared.pairing) = None;
+        self.qr = None;
+        self.pending = None;
+    }
+
+    fn stop_listening(&mut self) {
+        self.close_pairing();
+        self.server = None;
+    }
+}
+
+pub fn open_pairing(cx: &mut App) {
+    cx.update_global::<Bridge, _>(|bridge, cx| {
+        let Status::Listening(address) = bridge.status else {
+            return;
+        };
+        if bridge.qr.is_some() {
+            return;
+        }
+        let Some(code) = new_grant() else { return };
+        let url = qr_url(*address.ip(), address.port(), &bridge.desktop_name, &code);
+        let Some(image) = qr::render_image(&url) else {
+            return;
+        };
+        *lock(&bridge.shared.pairing) = Some(Pairing::open(code, now_ms()));
+        let expiry = cx
+            .background_executor()
+            .timer(Duration::from_millis(CODE_LIFETIME_MS));
+        bridge.qr = Some(OpenQr {
+            url,
+            image,
+            _expiry: cx.spawn(async move |cx| {
+                expiry.await;
+                cx.update(close_pairing);
+            }),
+        });
+    });
+}
+
+pub fn close_pairing(cx: &mut App) {
+    cx.update_global::<Bridge, _>(|bridge, _| bridge.close_pairing());
+}
+
+pub fn pairing_url(cx: &App) -> Option<&str> {
+    Some(&cx.try_global::<Bridge>()?.qr.as_ref()?.url)
+}
+
+pub fn pairing_image(cx: &App) -> Option<Arc<RenderImage>> {
+    Some(cx.try_global::<Bridge>()?.qr.as_ref()?.image.clone())
+}
+
+pub fn pending_ask(cx: &App) -> Option<DeviceInfo> {
+    Some(cx.try_global::<Bridge>()?.pending.as_ref()?.device.clone())
+}
+
+pub fn answer_ask(allow: bool, cx: &mut App) {
+    cx.update_global::<Bridge, _>(|bridge, _| {
+        if let Some(ask) = bridge.pending.take() {
+            let _ = ask.answer.send(allow);
+            bridge.close_pairing();
+        }
+    });
+}
+
+pub fn paired_devices(_cx: &App) -> Vec<Device> {
+    devices_path()
+        .and_then(|path| devices::read(&path).ok())
+        .map_or_else(Vec::new, |store| store.devices)
+}
+
+pub fn revoke(id: &str, cx: &mut App) {
+    let Some(path) = devices_path() else { return };
+    match devices::remove(&path, id) {
+        Ok(_) => cx.update_global::<Bridge, _>(|bridge, _| {
+            lock(&bridge.shared.revoked).insert(id.to_owned());
+        }),
+        Err(error) => eprintln!("gentle-shell-gpui: could not revoke the paired device: {error}"),
     }
 }
 
@@ -84,7 +219,7 @@ fn apply(enabled: bool, cx: &mut App) {
     };
     cx.update_global::<Bridge, _>(|bridge, _| {
         bridge.enabled = enabled;
-        bridge.server = None;
+        bridge.stop_listening();
         bridge.status = if enabled {
             Status::Starting
         } else {
@@ -103,7 +238,7 @@ async fn watch(cx: &mut AsyncApp) {
         match found {
             Ok(node) => listen(node, cx).await,
             Err(missing) => cx.update_global::<Bridge, _>(|bridge, _| {
-                bridge.server = None;
+                bridge.stop_listening();
                 bridge.status = Status::Waiting(missing);
             }),
         }
@@ -113,31 +248,37 @@ async fn watch(cx: &mut AsyncApp) {
 
 /// Listen on `node`'s address, unless the bridge already does.
 async fn listen(node: Node, cx: &mut AsyncApp) {
-    let listening = cx.update(|cx| {
+    let (listening, shared) = cx.update(|cx| {
         let bridge = cx.global::<Bridge>();
-        bridge
+        let listening = bridge
             .server
             .as_ref()
-            .is_some_and(|server| server.address().ip() == node.address)
+            .is_some_and(|server| server.address().ip() == node.address);
+        (listening, bridge.shared.clone())
     });
     if listening {
         return;
     }
-    cx.update_global::<Bridge, _>(|bridge, _| bridge.server = None);
+    cx.update_global::<Bridge, _>(|bridge, _| {
+        bridge.stop_listening();
+        bridge.status = Status::Starting;
+    });
     let saved = read(PORT_KEY)
         .and_then(|value| value.as_u64())
         .and_then(|port| u16::try_from(port).ok());
     let address = SocketAddrV4::new(node.address, saved.unwrap_or(0));
+    let desktop_name = if node.name.is_empty() {
+        "Osdy Code".to_owned()
+    } else {
+        node.name
+    };
     let identity = Identity {
         devices: devices_path(),
         desktop: Desktop {
-            name: if node.name.is_empty() {
-                "Osdy Code".to_owned()
-            } else {
-                node.name
-            },
+            name: desktop_name.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         },
+        shared,
     };
     let started = cx
         .background_executor()
@@ -152,6 +293,7 @@ async fn listen(node: Node, cx: &mut AsyncApp) {
                 write(PORT_KEY, Value::from(bound.port()));
             }
             bridge.status = Status::Listening(bound);
+            bridge.desktop_name = desktop_name;
             bridge.server = Some(server);
         }
         Err(error) => {
@@ -178,5 +320,159 @@ fn write(key: &str, value: Value) {
         && let Err(err) = themes::write_key(&path, key, value)
     {
         eprintln!("gentle-shell-gpui: could not save {key}: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gentle_core::remote::protocol::Platform;
+    use gpui::TestAppContext;
+    use std::sync::mpsc;
+
+    fn listening(cx: &mut App) {
+        cx.update_global::<Bridge, _>(|bridge, _| {
+            bridge.status = Status::Listening("100.64.0.1:47615".parse().unwrap());
+            bridge.desktop_name = "Work Mac".into();
+        });
+    }
+
+    fn current_code(cx: &App) -> String {
+        lock(&cx.global::<Bridge>().shared.pairing)
+            .as_ref()
+            .unwrap()
+            .code()
+            .to_owned()
+    }
+
+    fn ask(cx: &App, code: String) -> mpsc::Receiver<bool> {
+        let (answer, response) = mpsc::channel();
+        assert!(
+            cx.global::<Bridge>()
+                .shared
+                .asks
+                .try_send(Ask {
+                    code,
+                    device: DeviceInfo {
+                        name: "Galaxy".into(),
+                        platform: Platform::Android
+                    },
+                    answer,
+                })
+                .is_ok()
+        );
+        response
+    }
+
+    #[gpui::test]
+    fn pairing_is_listening_only_and_expires(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let bridge = Bridge::new(cx);
+            cx.set_global(bridge);
+            open_pairing(cx);
+            assert!(pairing_url(cx).is_none());
+            listening(cx);
+            open_pairing(cx);
+            assert!(pairing_url(cx).is_some_and(|url| {
+                url.starts_with(
+                    "osdy-remote://pair?v=1&host=100.64.0.1&port=47615&name=Work%20Mac&code=",
+                )
+            }));
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(Duration::from_millis(CODE_LIFETIME_MS - 1));
+        cx.update(|cx| assert!(pairing_url(cx).is_some()));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(pairing_url(cx).is_none());
+            assert!(lock(&cx.global::<Bridge>().shared.pairing).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn only_the_current_qr_asks_and_answering_closes_it(cx: &mut TestAppContext) {
+        let stale = cx.update(|cx| {
+            let bridge = Bridge::new(cx);
+            cx.set_global(bridge);
+            listening(cx);
+            open_pairing(cx);
+            let old_code = current_code(cx);
+            close_pairing(cx);
+            open_pairing(cx);
+            ask(cx, old_code)
+        });
+        cx.run_until_parked();
+        assert_eq!(stale.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        for allow in [true, false] {
+            let response = cx.update(|cx| {
+                assert!(pending_ask(cx).is_none());
+                open_pairing(cx);
+                ask(cx, current_code(cx))
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert_eq!(
+                    pending_ask(cx),
+                    Some(DeviceInfo {
+                        name: "Galaxy".into(),
+                        platform: Platform::Android
+                    })
+                );
+                answer_ask(allow, cx);
+                assert!(pending_ask(cx).is_none());
+                assert!(pairing_url(cx).is_none());
+                assert!(lock(&cx.global::<Bridge>().shared.pairing).is_none());
+            });
+            assert_eq!(response.try_recv(), Ok(allow));
+        }
+    }
+
+    #[gpui::test]
+    fn cancelling_or_turning_off_refuses_a_pending_phone(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let bridge = Bridge::new(cx);
+            cx.set_global(bridge);
+            listening(cx);
+        });
+        for turn_off in [false, true] {
+            let response = cx.update(|cx| {
+                open_pairing(cx);
+                ask(cx, current_code(cx))
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert!(pending_ask(cx).is_some());
+                if turn_off {
+                    apply(false, cx);
+                } else {
+                    close_pairing(cx);
+                }
+                assert!(pending_ask(cx).is_none());
+                assert!(pairing_url(cx).is_none());
+                assert!(lock(&cx.global::<Bridge>().shared.pairing).is_none());
+            });
+            assert_eq!(response.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
+        cx.update(|cx| assert_eq!(status(cx), Status::Off));
+    }
+
+    #[gpui::test]
+    fn a_save_notification_reaches_bridge_observers(cx: &mut TestAppContext) {
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (paired, _observer) = cx.update(|cx| {
+            let bridge = Bridge::new(cx);
+            let paired = bridge.shared.paired.clone();
+            cx.set_global(bridge);
+            let seen = seen.clone();
+            let observer = cx.observe_global::<Bridge>(move |_| seen.set(seen.get() + 1));
+            (paired, observer)
+        });
+        cx.run_until_parked();
+        let before = seen.get();
+        paired.try_send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(seen.get(), before + 1);
     }
 }

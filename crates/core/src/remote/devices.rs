@@ -2,11 +2,11 @@
 //! app's data folder keeps them: each one's name and the SHA-256 of its
 //! token, never the token itself.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::protocol::Platform;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Device {
     pub id: String,
@@ -15,11 +15,11 @@ pub struct Device {
     /// The token's SHA-256, lowercase hex.
     pub token_sha256: String,
     pub paired_at_ms: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Devices {
     #[serde(default)]
     pub devices: Vec<Device>,
@@ -35,6 +35,22 @@ impl Devices {
         self.devices
             .iter()
             .find(|device| device.token_sha256 == token_sha256)
+    }
+
+    /// The store as `remote-devices.json` keeps it.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("plain data always serializes")
+    }
+
+    pub fn add(&mut self, device: Device) {
+        self.devices.push(device);
+    }
+
+    /// Forget a device; `false` when none has that id.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.devices.len();
+        self.devices.retain(|device| device.id != id);
+        self.devices.len() != before
     }
 }
 
@@ -59,6 +75,38 @@ mod tests {
         assert_eq!(devices.find("aa11").unwrap().last_seen_ms, Some(5));
         assert!(devices.find("cc33").is_none());
         assert!(devices.find("").is_none());
+    }
+
+    #[test]
+    fn a_written_store_reads_back_the_same() {
+        let mut devices = Devices::parse(STORE).unwrap();
+        devices.add(Device {
+            id: "d3".into(),
+            name: "Galaxy".into(),
+            platform: Platform::Android,
+            token_sha256: "cc33".into(),
+            paired_at_ms: 3,
+            last_seen_ms: None,
+        });
+        let json = devices.to_json();
+        assert_eq!(Devices::parse(&json).unwrap(), devices);
+        assert_eq!(devices.find("cc33").unwrap().id, "d3");
+        let stored: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            stored["devices"][2],
+            serde_json::json!({"id": "d3", "name": "Galaxy", "platform": "android", "tokenSha256": "cc33", "pairedAtMs": 3})
+        );
+        assert_eq!(stored["devices"][0]["lastSeenMs"], 5);
+    }
+
+    #[test]
+    fn removing_a_device_keeps_the_others() {
+        let mut devices = Devices::parse(STORE).unwrap();
+        assert!(devices.remove("d1"));
+        assert!(devices.find("aa11").is_none());
+        assert_eq!(devices.find("bb22").unwrap().id, "d2");
+        assert!(!devices.remove("d1"));
+        assert_eq!(devices.devices.len(), 1);
     }
 
     #[test]

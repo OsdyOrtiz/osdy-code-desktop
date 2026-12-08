@@ -22,6 +22,20 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Tailscale answered something unexpected." => "Tailscale respondió algo inesperado.",
         "Looking again every 30 seconds." => "Se vuelve a buscar cada 30 segundos.",
+        "Pair a phone" => "Vincular un teléfono",
+        "Scan it with Osdy Code Go. The code works once and expires in 2 minutes." => {
+            "Escanealo con Osdy Code Go. El código se puede usar una sola vez y vence en 2 minutos."
+        }
+        "Cancel" => "Cancelar",
+        "{name} ({platform}) wants to pair with this computer." => {
+            "{name} ({platform}) quiere vincularse con esta computadora."
+        }
+        "Allow" => "Permitir",
+        "Deny" => "Denegar",
+        "Paired phones" => "Teléfonos vinculados",
+        "Revoke" => "Revocar",
+        "Android" => "Android",
+        "iOS" => "iOS",
         _ => return None,
     })
 }

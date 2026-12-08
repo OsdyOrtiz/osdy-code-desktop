@@ -4,16 +4,20 @@
 //! it hasn't heard from in 40. Dropping the [`Server`] closes everything;
 //! a phone that stops reading is dropped once a write stalls 10 seconds.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use gentle_core::remote::devices::Devices;
+use gentle_core::remote::devices::Device;
+use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
 use gentle_core::remote::protocol::{
-    self, Desktop, DeviceRef, ErrorCode, Method, Request, VERSION, Welcome, close,
+    self, Desktop, DeviceInfo, DeviceRef, ErrorCode, Method, Paired, Request, VERSION, Welcome,
+    close,
 };
 use serde_json::json;
 use tungstenite::handshake::server::{ErrorResponse, Request as Upgrade, Response};
@@ -39,6 +43,42 @@ pub struct Identity {
     /// refused at once; `None` (no data folder): no device is paired.
     pub devices: Option<PathBuf>,
     pub desktop: Desktop,
+    pub shared: Arc<Shared>,
+}
+
+/// What the bridge's screen and its connections share.
+pub struct Shared {
+    /// The open pairing QR's code; `None` while no QR is open.
+    pub pairing: Mutex<Option<Pairing>>,
+    /// Where `pair` asks the computer's user to allow a phone.
+    pub asks: async_channel::Sender<Ask>,
+    /// Told after a phone is saved, so the screen lists it.
+    pub paired: async_channel::Sender<()>,
+    /// Devices revoked while the app runs: their connections close `4001`.
+    pub revoked: Mutex<HashSet<String>>,
+}
+
+/// A phone with the QR's code waiting for the user to allow it. Dropping
+/// it unanswered refuses the phone.
+pub struct Ask {
+    /// The code of the QR the phone scanned: an ask from a QR that has
+    /// since closed is refused.
+    pub code: String,
+    pub device: DeviceInfo,
+    pub answer: mpsc::Sender<bool>,
+}
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Milliseconds since the Unix epoch, the clock pairing codes use.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 pub struct Server {
@@ -146,12 +186,21 @@ fn serve(stream: TcpStream, identity: &Identity, stop: &AtomicBool) {
         if stop.load(Ordering::Relaxed) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
         }
+        if let Some(id) = &device
+            && lock(&identity.shared.revoked).contains(id)
+        {
+            return close(
+                &mut socket,
+                CloseCode::from(close::UNAUTHORIZED),
+                "This device was revoked",
+            );
+        }
         match socket.read() {
             // A frame after the deadline doesn't get to say hello.
             Ok(Message::Text(_)) if device.is_none() && accepted.elapsed() >= HELLO_WITHIN => {}
             Ok(Message::Text(text)) => {
                 heard = Instant::now();
-                let (frame, closing) = answer(text.as_str(), &mut device, identity);
+                let (frame, closing) = answer(text.as_str(), &mut device, identity, stop);
                 if !deliver(&mut socket, Message::text(frame), stop) {
                     return;
                 }
@@ -191,6 +240,7 @@ fn answer(
     text: &str,
     device: &mut Option<String>,
     identity: &Identity,
+    stop: &AtomicBool,
 ) -> (String, Option<(u16, &'static str)>) {
     let request = match Request::parse(text) {
         Ok(request) => request,
@@ -247,15 +297,14 @@ fn answer(
                 Some((close::UNAUTHORIZED, "Unknown or revoked device")),
             ),
         },
-        (false, Method::Pair { .. }) => (
-            protocol::error(
-                id,
-                ErrorCode::PairingExpired,
-                "No pairing QR is open on the computer",
-                None,
-            ),
-            Some((close::PAIRING, "No pairing QR is open")),
-        ),
+        (
+            false,
+            Method::Pair {
+                code,
+                device: phone,
+                ..
+            },
+        ) => pair(&request.id, &code, phone, device, identity, stop),
         (false, _) => (unauthorized(id), None),
         (true, _) => (
             protocol::error(id, ErrorCode::Unsupported, "Not available yet", None),
@@ -273,10 +322,104 @@ fn unauthorized(id: Option<&str>) -> String {
     )
 }
 
+/// `pair`: spend the open QR's code, ask the computer's user, and save the
+/// phone with a new token.
+fn pair(
+    id: &str,
+    code: &str,
+    phone: DeviceInfo,
+    device: &mut Option<String>,
+    identity: &Identity,
+    stop: &AtomicBool,
+) -> (String, Option<(u16, &'static str)>) {
+    let refuse = |code, message: &'static str| {
+        (
+            protocol::error(Some(id), code, message, None),
+            Some((close::PAIRING, message)),
+        )
+    };
+    let redeemed = lock(&identity.shared.pairing)
+        .as_mut()
+        .is_some_and(|pairing| pairing.redeem(code, now_ms()).is_ok());
+    if !redeemed {
+        return refuse(
+            ErrorCode::PairingExpired,
+            "No pairing QR is open, or its code expired or was used",
+        );
+    }
+    let (answer, answered) = mpsc::channel();
+    let ask = Ask {
+        code: code.to_owned(),
+        device: phone.clone(),
+        answer,
+    };
+    if identity.shared.asks.try_send(ask).is_err() {
+        return refuse(
+            ErrorCode::PairingRefused,
+            "Pairing was refused on the computer",
+        );
+    }
+    let asked = Instant::now();
+    let allowed = loop {
+        match answered.recv_timeout(TICK) {
+            Ok(allowed) => break allowed,
+            Err(RecvTimeoutError::Timeout)
+                if !stop.load(Ordering::Relaxed)
+                    && asked.elapsed() < Duration::from_millis(CODE_LIFETIME_MS) => {}
+            Err(_) => break false,
+        }
+    };
+    if !allowed {
+        return refuse(
+            ErrorCode::PairingRefused,
+            "Pairing was refused on the computer",
+        );
+    }
+    let (Some(store), Some(token), Some(grant)) = (
+        identity.devices.as_deref(),
+        crate::features::browser::manual::new_grant(),
+        crate::features::browser::manual::new_grant(),
+    ) else {
+        return refuse(
+            ErrorCode::PairingRefused,
+            "This computer can't save devices",
+        );
+    };
+    let device_id: String = grant.chars().take(12).collect();
+    let saved = super::devices::add(
+        store,
+        Device {
+            id: device_id.clone(),
+            name: phone.name,
+            platform: phone.platform,
+            token_sha256: token_hash(&token),
+            paired_at_ms: now_ms(),
+            last_seen_ms: None,
+        },
+    );
+    if let Err(error) = saved {
+        eprintln!("gentle-shell-gpui: could not save the paired device: {error}");
+        return refuse(
+            ErrorCode::PairingRefused,
+            "This computer can't save devices",
+        );
+    }
+    let paired = Paired {
+        token,
+        device: DeviceRef {
+            id: device_id.clone(),
+        },
+        desktop: identity.desktop.clone(),
+    };
+    let _ = identity.shared.paired.try_send(());
+    *device = Some(device_id);
+    (protocol::result(id, &paired), None)
+}
+
 /// The id of the paired device `token` belongs to.
 fn paired(store: Option<&Path>, token: &str) -> Option<String> {
-    let devices = Devices::parse(&std::fs::read_to_string(store?).ok()?).ok()?;
-    devices
+    super::devices::read(store?)
+        .ok()?
         .find(&token_hash(token))
         .map(|device| device.id.clone())
 }
@@ -351,7 +494,28 @@ mod tests {
     }
 
     fn start(dir: &Path) -> Server {
-        Server::start(
+        start_sharing(dir).0
+    }
+
+    /// A server, what it shares with the screen, and the screen's ends of
+    /// the pairing questions and of "a phone was saved".
+    fn start_sharing(
+        dir: &Path,
+    ) -> (
+        Server,
+        Arc<Shared>,
+        async_channel::Receiver<Ask>,
+        async_channel::Receiver<()>,
+    ) {
+        let (asks, asked) = async_channel::unbounded();
+        let (paired, heard) = async_channel::unbounded();
+        let shared = Arc::new(Shared {
+            pairing: Mutex::new(None),
+            asks,
+            paired,
+            revoked: Mutex::new(HashSet::new()),
+        });
+        let server = Server::start(
             SocketAddr::from(([127, 0, 0, 1], 0)),
             Identity {
                 devices: Some(dir.join("remote-devices.json")),
@@ -359,9 +523,28 @@ mod tests {
                     name: "Osdy's Mac".into(),
                     version: "9.9.9".into(),
                 },
+                shared: shared.clone(),
             },
         )
-        .unwrap()
+        .unwrap();
+        (server, shared, asked, heard)
+    }
+
+    /// The screen: answer the next phone that asks, `allow`ing it or not.
+    fn answer_next(
+        asked: async_channel::Receiver<Ask>,
+        allow: bool,
+    ) -> std::thread::JoinHandle<DeviceInfo> {
+        std::thread::spawn(move || {
+            let ask = asked.recv_blocking().unwrap();
+            assert_eq!(ask.code, "qr-code");
+            ask.answer.send(allow).unwrap();
+            ask.device
+        })
+    }
+
+    fn pair(code: &str) -> Value {
+        json!({"id": "p", "method": "pair", "params": {"protocol": 1, "code": code, "device": {"name": "Galaxy", "platform": "android"}}})
     }
 
     fn connect(server: &Server) -> Client {
@@ -495,6 +678,109 @@ mod tests {
         );
         assert_eq!(reply(&mut client)["error"]["code"], "pairing_expired");
         assert_eq!(closed_with(&mut client), CloseCode::from(4002));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_allowed_phone_is_saved_and_can_say_hello() {
+        let dir = folder("pair-allowed");
+        let (server, shared, asked, heard) = start_sharing(&dir);
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let screen = answer_next(asked, true);
+        let mut client = connect(&server);
+        send(&mut client, pair("qr-code"));
+        let paired = reply(&mut client);
+        // The screen hears that a phone was saved.
+        assert_eq!(heard.try_recv(), Ok(()));
+        assert_eq!(
+            screen.join().unwrap(),
+            DeviceInfo {
+                name: "Galaxy".into(),
+                platform: gentle_core::remote::protocol::Platform::Android
+            }
+        );
+        let token = paired["result"]["token"].as_str().unwrap().to_owned();
+        let id = paired["result"]["device"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(token.len(), 43);
+        assert_eq!(
+            paired["result"]["desktop"],
+            json!({"name": "Osdy's Mac", "version": "9.9.9"})
+        );
+        // The connection is authenticated: other methods pass the gate.
+        send(&mut client, json!({"id": "2", "method": "list_agents"}));
+        assert_eq!(reply(&mut client)["error"]["code"], "unsupported");
+        // The store keeps the token's hash, never the token.
+        let store = std::fs::read_to_string(dir.join("remote-devices.json")).unwrap();
+        assert!(!store.contains(&token));
+        let saved = super::super::devices::read(&dir.join("remote-devices.json")).unwrap();
+        let device = saved.find(&token_hash(&token)).unwrap();
+        assert_eq!(
+            (device.id.as_str(), device.name.as_str()),
+            (id.as_str(), "Galaxy")
+        );
+        assert_eq!(saved.devices.len(), 2);
+        // A new connection says hello with the token.
+        let mut again = connect(&server);
+        send(&mut again, hello(&token));
+        assert_eq!(reply(&mut again)["result"]["device"]["id"], json!(id));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_phone_is_closed_and_not_saved() {
+        let dir = folder("pair-refused");
+        let (server, shared, asked, heard) = start_sharing(&dir);
+        let store = dir.join("remote-devices.json");
+        let before = std::fs::read(&store).unwrap();
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let screen = answer_next(asked, false);
+        let mut client = connect(&server);
+        send(&mut client, pair("qr-code"));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "p", "error": {"code": "pairing_refused", "message": "Pairing was refused on the computer"}})
+        );
+        assert_eq!(closed_with(&mut client), CloseCode::from(4002));
+        screen.join().unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+        assert!(heard.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_qr_code_pairs_once_and_a_wrong_code_is_not_asked() {
+        let dir = folder("pair-once");
+        let (server, shared, asked, _heard) = start_sharing(&dir);
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let mut wrong = connect(&server);
+        send(&mut wrong, pair("guess"));
+        assert_eq!(reply(&mut wrong)["error"]["code"], "pairing_expired");
+        assert_eq!(closed_with(&mut wrong), CloseCode::from(4002));
+        assert!(asked.is_empty());
+        let screen = answer_next(asked, true);
+        let mut first = connect(&server);
+        send(&mut first, pair("qr-code"));
+        assert!(reply(&mut first)["result"]["token"].is_string());
+        screen.join().unwrap();
+        let mut second = connect(&server);
+        send(&mut second, pair("qr-code"));
+        assert_eq!(reply(&mut second)["error"]["code"], "pairing_expired");
+        assert_eq!(closed_with(&mut second), CloseCode::from(4002));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_revoked_device_is_disconnected() {
+        let dir = folder("revoked");
+        let (server, shared, _asked, _heard) = start_sharing(&dir);
+        let mut client = connect(&server);
+        send(&mut client, hello("secret"));
+        reply(&mut client);
+        lock(&shared.revoked).insert("d1".into());
+        assert_eq!(closed_with(&mut client), CloseCode::from(4001));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
