@@ -215,9 +215,9 @@ fn open_session_files(cx: &App) -> Vec<(String, PathBuf)> {
 
 fn project_sessions(agent_home: &Path, folder: &Path) -> Vec<SessionSummary> {
     let mut rows = discovery::list_sessions(agent_home, folder, Scope::Project);
-    // Per-project directory names flatten punctuation and can collide. If a
-    // session records its folder, that folder must also agree with the request.
-    rows.retain(|row| row.cwd.as_os_str().is_empty() || discovery::same_file(folder, &row.cwd));
+    // Per-project directory names flatten punctuation and can collide. The
+    // summary leaves cwd empty for a missing or non-string header field.
+    rows.retain(|row| !row.cwd.as_os_str().is_empty() && discovery::same_file(folder, &row.cwd));
     rows
 }
 
@@ -481,6 +481,41 @@ mod tests {
                 {"id":"old","title":"First message","modified":older}
             ]})
         );
+    }
+
+    #[test]
+    fn ambiguous_bucket_requires_a_matching_cwd() {
+        let dir = FixtureFolder::new("ambiguous-bucket");
+        let first = dir.join("a-b");
+        let second = dir.join("a/b");
+        assert_eq!(session_dir_name(&first), session_dir_name(&second));
+        let bucket = dir.join("sessions").join(session_dir_name(&first));
+        std::fs::create_dir_all(&bucket).unwrap();
+        let files = [
+            ("absent", json!({"type":"session","id":"absent"})),
+            ("empty", json!({"type":"session","id":"empty","cwd":""})),
+            (
+                "non-string",
+                json!({"type":"session","id":"non-string","cwd":77}),
+            ),
+        ]
+        .map(|(id, header)| {
+            let path = bucket.join(format!("{id}.jsonl"));
+            let bytes = format!("{header}\n").into_bytes();
+            std::fs::write(&path, &bytes).unwrap();
+            (path, bytes)
+        });
+        for folder in [first, second] {
+            // The same project scan supplies the list and the resume lookup.
+            let rows = project_sessions(&dir, &folder);
+            assert!(
+                rows.is_empty(),
+                "unexpected sessions in {folder:?}: {rows:?}"
+            );
+        }
+        for (path, bytes) in files {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
     }
 
     #[gpui::test]

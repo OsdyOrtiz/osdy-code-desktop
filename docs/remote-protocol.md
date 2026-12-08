@@ -34,7 +34,9 @@ Phone → desktop, a request:
 {"id": "r7", "method": "prompt", "params": {"agentId": "a3", "text": "run the tests"}}
 ```
 
-Desktop → phone, its response (`id` echoed; `null` when the frame had no `id`). Each response carries `result` or `error`, never both:
+Request IDs are strings of at most 256 UTF-8 bytes. A longer ID returns `bad_request` with `id: null`, even before authentication.
+
+Desktop → phone, its response (`id` echoed; `null` when the frame had no usable `id`). Each response carries `result` or `error`, never both:
 
 ```json
 {"id": "r7", "result": {}}
@@ -79,10 +81,10 @@ Once `pair` or `hello` succeeds, the connection is authenticated, and every othe
 | `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` once written to the backend. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. If writing fails, the dialog stays pending. A desktop-only dialog returns `not_found`. | `not_found`, `stale_request`, `bad_request`, `not_ready` |
 | `set_permission_mode` | `agentId`, `mode: "normal" \| "auto" \| "yolo" \| "super-yolo"` | `{mode, persisted}` | `not_found`, `not_ready`, `unsupported` |
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
-| `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. Neither changes the desktop's selection. | `not_found`, `not_ready` |
+| `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
 | `register_push` | `expoToken: string \| null` (`null` stops pushes) | `{}` | `bad_request` |
 
-Omit `cursor` for the first page of `list_sessions`. Pass `nextCursor` back unchanged for the next page; it is absent on the last page. A cursor is an opaque offset, not a snapshot: the listing can change between requests. An invalid or out-of-range cursor returns `bad_request`. A page that cannot fit the frame limit returns `not_ready`.
+Omit `cursor` for the first page of `list_sessions`. Pass `nextCursor` back unchanged for the next page; it is absent on the last page. A cursor is an opaque offset, not a snapshot: the listing can change between requests. A cursor must be a string if present; `null`, an invalid string, or an out-of-range cursor returns `bad_request`. A page that cannot fit the frame limit returns `not_ready`.
 
 Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript events for that agent. Reconnecting requires subscribing again.
 

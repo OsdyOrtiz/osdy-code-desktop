@@ -19,6 +19,8 @@ pub const VERSION: u32 = 1;
 /// Maximum size in bytes of a WebSocket text frame.
 pub const MAX_FRAME: usize = 1 << 20;
 
+const MAX_REQUEST_ID_BYTES: usize = 256;
+
 /// WebSocket close codes the desktop ends a connection with.
 pub mod close {
     /// Unknown or revoked token, or the device was revoked while connected.
@@ -114,7 +116,7 @@ pub struct Request {
 }
 
 /// A frame that isn't a request the desktop can run. Answer it with
-/// [`error`] and this `id`: `None` when the frame had none.
+/// [`error`] and this `id`: `None` when no usable id was supplied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected {
     pub id: Option<String>,
@@ -133,15 +135,24 @@ impl Request {
             code: ErrorCode::BadRequest,
             message: format!("Not JSON: {e}"),
         })?;
-        let id = frame.get("id").and_then(Value::as_str).map(str::to_owned);
+        let id = frame.get("id").and_then(Value::as_str);
+        if id.is_some_and(|id| id.len() > MAX_REQUEST_ID_BYTES) {
+            // Reject the envelope before classifying the method for auth.
+            return Err(Rejected {
+                id: None,
+                method: None,
+                code: ErrorCode::BadRequest,
+                message: format!("A request id must be at most {MAX_REQUEST_ID_BYTES} bytes"),
+            });
+        }
         let named = frame.get("method").and_then(Value::as_str);
         let reject = |(code, message)| Rejected {
-            id: id.clone(),
+            id: id.map(str::to_owned),
             method: named.map(str::to_owned),
             code,
             message,
         };
-        let Some(request_id) = id.clone() else {
+        let Some(request_id) = id else {
             return Err(reject(bad("A request needs a string \"id\"")));
         };
         let Some(name) = named else {
@@ -150,7 +161,7 @@ impl Request {
         let params = frame.get("params").cloned().unwrap_or(Value::Null);
         let method = Method::parse(name, params).map_err(reject)?;
         Ok(Self {
-            id: request_id,
+            id: request_id.to_owned(),
             method,
         })
     }
@@ -318,7 +329,14 @@ struct ModeParams {
 #[serde(rename_all = "camelCase")]
 struct SessionsParams {
     workspace_id: String,
+    #[serde(default, deserialize_with = "present_session_cursor")]
     cursor: Option<String>,
+}
+
+fn present_session_cursor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -362,7 +380,15 @@ pub fn error(id: Option<&str>, code: ErrorCode, message: &str, data: Option<Valu
     if let Some(data) = data {
         error["data"] = data;
     }
-    json!({"id": id, "error": error}).to_string()
+    let frame = json!({"id": id, "error": error}).to_string();
+    if frame.len() <= MAX_FRAME {
+        frame
+    } else {
+        // A bounded request id alone doesn't bound the details: parse
+        // errors can also quote a method name that fills the input frame.
+        json!({"id": id, "error": {"code": code, "message": "Error details exceed the frame limit"}})
+            .to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -848,6 +874,74 @@ mod tests {
         assert_eq!(
             rejected(r#"{"id": "9", "method": "format_disk", "params": {}}"#),
             (Some("9".into()), ErrorCode::UnknownMethod)
+        );
+    }
+
+    #[test]
+    fn an_explicit_null_session_cursor_is_not_omission() {
+        let parse = |params| {
+            Request::parse(&json!({"id":"r","method":"list_sessions","params":params}).to_string())
+        };
+        assert_eq!(
+            parse(json!({"workspaceId":"w"})).unwrap().method,
+            Method::ListSessions {
+                workspace_id: "w".into(),
+                cursor: None
+            }
+        );
+        assert_eq!(
+            parse(json!({"workspaceId":"w","cursor":"50"}))
+                .unwrap()
+                .method,
+            Method::ListSessions {
+                workspace_id: "w".into(),
+                cursor: Some("50".into())
+            }
+        );
+        let rejected = parse(json!({"workspaceId":"w","cursor":null})).unwrap_err();
+        assert_eq!(rejected.id.as_deref(), Some("r"));
+        assert_eq!(rejected.code, ErrorCode::BadRequest);
+        assert_eq!(
+            rejected.message,
+            "Bad params: invalid type: null, expected a string"
+        );
+    }
+
+    #[test]
+    fn a_request_id_longer_than_256_bytes_is_not_echoed() {
+        let id = "é".repeat(128);
+        let parse = |id: &str, method: &str| {
+            Request::parse(
+                &json!({"id":id,"method":method,"params":{"protocol":1,"token":"test"}})
+                    .to_string(),
+            )
+        };
+        assert_eq!(parse(&id, "list_agents").unwrap().id, id);
+        let too_long = format!("{id}x");
+        for method in ["hello", "list_agents", "list_sessions", "future_method"] {
+            let rejected = parse(&too_long, method).unwrap_err();
+            assert_eq!(rejected.id, None);
+            assert_eq!(rejected.code, ErrorCode::BadRequest);
+            assert_eq!(rejected.message, "A request id must be at most 256 bytes");
+        }
+    }
+
+    #[test]
+    fn a_frame_sized_unknown_method_gets_a_bounded_error() {
+        let envelope = json!({"id":"r","method":""}).to_string();
+        let frame = json!({"id":"r","method":"a".repeat(MAX_FRAME - envelope.len())}).to_string();
+        assert_eq!(frame.len(), MAX_FRAME);
+        let rejected = Request::parse(&frame).unwrap_err();
+        let reply = error(
+            rejected.id.as_deref(),
+            rejected.code,
+            &rejected.message,
+            None,
+        );
+        assert!(reply.len() <= MAX_FRAME);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"id":"r","error":{"code":"unknown_method","message":"Error details exceed the frame limit"}})
         );
     }
 

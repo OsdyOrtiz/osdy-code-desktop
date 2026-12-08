@@ -1220,6 +1220,88 @@ mod tests {
     }
 
     #[test]
+    fn oversized_history_page_has_a_bounded_reply() {
+        let dir = folder("oversized-history");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        let request = |id| json!({"id":id,"method":"list_sessions","params":{"workspaceId":"w"}});
+        let id = "\0".repeat(256); // Six JSON bytes for each decoded byte.
+        let too_long = "x".repeat(MAX_FRAME - request("").to_string().len());
+        let bad = request(too_long.as_str());
+        assert_eq!(bad.to_string().len(), MAX_FRAME);
+        send(&mut phone, bad);
+        let rejected = phone.read().unwrap().into_text().unwrap();
+        assert!(rejected.len() <= MAX_FRAME, "{} bytes", rejected.len());
+        assert_eq!(
+            serde_json::from_str::<Value>(&rejected).unwrap(),
+            json!({"id":null,"error":{"code":"bad_request","message":"A request id must be at most 256 bytes"}})
+        );
+        assert!(requests.is_empty());
+
+        send(&mut phone, request(id.as_str()));
+        let until = Instant::now() + Duration::from_secs(1);
+        let ask = loop {
+            if let Ok(ask) = requests.try_recv() {
+                break ask;
+            }
+            assert!(Instant::now() < until, "missing GPUI request");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            ask.op,
+            InventoryOp::ListSessions {
+                workspace_id: "w".into(),
+                cursor: None
+            }
+        );
+        ask.answer
+            .send(InventoryReply::Sessions(protocol::Sessions {
+                sessions: vec![protocol::Session {
+                    id: "s".into(),
+                    title: "x".repeat(MAX_FRAME),
+                    modified: "2024-01-01T00:00:00.000Z".into(),
+                    message_count: Some(1),
+                    tab_id: None,
+                }],
+                next_cursor: None,
+            }))
+            .unwrap();
+        let fallback = phone.read().unwrap().into_text().unwrap();
+        assert!(fallback.len() <= MAX_FRAME, "{} bytes", fallback.len());
+        assert_eq!(
+            serde_json::from_str::<Value>(&fallback).unwrap(),
+            json!({"id":id,"error":{"code":"not_ready","message":"The session page exceeds the frame limit"}})
+        );
+    }
+
+    #[test]
+    fn oversized_request_ids_are_rejected_before_and_after_authentication() {
+        let dir = folder("request-id-limit");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        let mut phone = authenticate(&server);
+        let id = "x".repeat(257);
+        let denied = json!({"id":null,"error":{"code":"bad_request","message":"A request id must be at most 256 bytes"}});
+        send(
+            &mut guest,
+            json!({"id":id,"method":"hello","params":{"protocol":1,"token":"secret"}}),
+        );
+        assert_eq!(reply(&mut guest), denied);
+        send(&mut guest, json!({"id":"valid","method":"list_agents"}));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id":"valid","error":{"code":"unauthorized","message":"Say hello with a paired device's token first"}})
+        );
+        for client in [&mut guest, &mut phone] {
+            send(client, json!({"id":id,"method":"list_agents"}));
+            assert_eq!(reply(client), denied);
+        }
+        assert!(requests.is_empty());
+    }
+
+    #[test]
     fn an_unresponsive_ui_returns_not_ready() {
         let dir = folder("unresponsive-ui");
         let (tx, _rx) = async_channel::bounded::<InventoryAsk>(1);

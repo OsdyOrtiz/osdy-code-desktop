@@ -692,6 +692,32 @@ mod tests {
                 [(resumed.tab_id, path)]
             );
             assert_eq!(remote_test_selection(workspace), selection);
+
+            // The selected workspace is still empty: its first remote resume
+            // gives it a tab, not a different selected workspace.
+            let first = workspace
+                .resume_remote_tab(&before[0].id, root.join("first.jsonl"), window, cx)
+                .unwrap();
+            let (selected_space, selected_tab) = remote_test_selection(workspace);
+            assert_eq!(selected_space, selection.0);
+            let selected_id = gentle_core::remote::inventory::tab_id(scope, selected_tab.unwrap());
+            assert_eq!(selected_id, first.tab_id);
+            let now = workspace.remote_workspaces(scope, cx);
+            assert_eq!(now[0].tabs.len(), 1);
+            assert_eq!(now[0].tabs[0].id, first.tab_id);
+            assert_eq!(now[1], after[1]);
+
+            let second = workspace
+                .resume_remote_tab(&before[0].id, root.join("second.jsonl"), window, cx)
+                .unwrap();
+            assert_eq!(
+                remote_test_selection(workspace),
+                (selected_space, selected_tab)
+            );
+            let now = workspace.remote_workspaces(scope, cx);
+            assert_eq!(now[0].tabs.len(), 2);
+            assert_eq!(now[0].tabs[0].id, first.tab_id);
+            assert_eq!(now[0].tabs[1].id, second.tab_id);
         });
     }
 
