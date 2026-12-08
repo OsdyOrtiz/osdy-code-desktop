@@ -70,6 +70,8 @@ pub struct Shared {
     pub changed: async_channel::Sender<Change>,
     /// Devices revoked while the app runs: their connections close `4001`.
     pub revoked: Mutex<HashSet<String>>,
+    /// The listener's live registry, including any listener still closing its sockets.
+    pub(super) connections: Mutex<Vec<Weak<ConnectionRegistry>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +193,35 @@ impl Drop for DialogListener {
 }
 
 impl Shared {
+    fn track_connections(&self, connections: &Connections) {
+        let mut registries = lock(&self.connections);
+        registries.retain(|registry| registry.strong_count() != 0);
+        registries.push(Arc::downgrade(connections));
+    }
+
+    pub(super) fn connected_devices(&self) -> HashSet<String> {
+        let mut devices = HashSet::new();
+        for connections in lock(&self.connections).iter().filter_map(Weak::upgrade) {
+            devices.extend(
+                lock(&connections)
+                    .values()
+                    .filter_map(|conn| conn.device.clone()),
+            );
+        }
+        devices
+    }
+
+    pub(super) fn is_connected(&self, device: &str) -> bool {
+        lock(&self.connections)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|connections| {
+                lock(&connections)
+                    .values()
+                    .any(|conn| conn.device.as_deref() == Some(device))
+            })
+    }
+
     pub(super) fn publish_inventory(&self, workspaces: Vec<protocol::Workspace>) {
         let frame = change_frame(workspaces);
         *lock(&self.latest_inventory) = frame.map(Arc::new);
@@ -247,9 +278,10 @@ pub fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-type Connections = Arc<Mutex<HashMap<u64, Conn>>>;
+pub(super) type ConnectionRegistry = Mutex<HashMap<u64, Conn>>;
+type Connections = Arc<ConnectionRegistry>;
 
-struct Conn {
+pub(super) struct Conn {
     stream: TcpStream,
     device: Option<String>,
     doomed_since: Option<Instant>,
@@ -294,6 +326,7 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let connections = Connections::default();
+        identity.shared.track_connections(&connections);
         let registry = connections.clone();
         std::thread::Builder::new()
             .name("remote-accept".into())
@@ -314,13 +347,6 @@ impl Server {
         lock(&self.connections)
             .values()
             .any(|conn| conn.device.is_some())
-    }
-
-    pub(super) fn connected_devices(&self) -> HashSet<String> {
-        lock(&self.connections)
-            .values()
-            .filter_map(|conn| conn.device.clone())
-            .collect()
     }
 }
 
@@ -400,7 +426,7 @@ fn idle(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
 }
 
-fn is_revoked(device: Option<&str>, shared: &Shared) -> bool {
+pub(super) fn is_revoked(device: Option<&str>, shared: &Shared) -> bool {
     device.is_some_and(|id| lock(&shared.revoked).contains(id))
 }
 
@@ -1020,7 +1046,7 @@ mod tests {
     use tungstenite::stream::MaybeTlsStream;
     use tungstenite::{Message, WebSocket};
 
-    use super::super::FixtureFolder;
+    use super::super::{FixtureFolder, devices};
     use super::*;
 
     type Client = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -1090,6 +1116,7 @@ mod tests {
             asks,
             changed,
             revoked: Mutex::new(HashSet::new()),
+            connections: Default::default(),
         });
         let weak = Arc::downgrade(&shared);
         std::thread::spawn(move || {
@@ -1256,8 +1283,10 @@ mod tests {
         bridge: &mut super::super::Bridge,
     ) -> async_channel::Receiver<Change> {
         let (server, _, _, changes) = start_sharing(dir);
+        // Socket workers use a separate Shared so they don't wake GPUI's test scheduler.
+        bridge.shared.track_connections(&server.connections);
         bridge.server = Some(server);
-        bridge.enabled = true;
+        bridge.enabled = Some(Arc::new(()));
         changes
     }
 
@@ -1449,6 +1478,193 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
             initial
+        );
+    }
+
+    fn push_batch_store(dir: &Path) -> PathBuf {
+        let path = dir.join("remote-devices.json");
+        for (id, name, token) in [("d1", "First", "first"), ("d2", "Next", "next")] {
+            devices::add(
+                &path,
+                Device {
+                    id: id.into(),
+                    name: name.into(),
+                    platform: protocol::Platform::Ios,
+                    token_sha256: token_hash(token),
+                    paired_at_ms: 1,
+                    last_seen_ms: None,
+                    expo_token: Some(format!("{token}-token")),
+                },
+            )
+            .unwrap();
+        }
+        path
+    }
+
+    fn assert_next_phone_skipped(
+        name: &str,
+        during_first_post: impl Fn(&Path, &Server, &Shared) + Send + Sync + 'static,
+    ) {
+        use super::super::push;
+        use gentle_core::remote::push::Kind;
+
+        let dir = FixtureFolder::new(name);
+        let path = push_batch_store(&dir);
+        let (server, shared, _, _) = start_sharing(&dir);
+        let permit = Arc::new(());
+        let active = Arc::downgrade(&permit);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let send: push::Sender = {
+            let (sent, shared, path) = (sent.clone(), shared.clone(), path.clone());
+            Arc::new(move |body| {
+                let token = body["to"].as_str().unwrap().to_owned();
+                if token == "first-token" {
+                    during_first_post(&path, &server, &shared);
+                }
+                lock(&sent).push(token);
+                Ok(json!({"data":{"status":"ok","id":"ticket"}}))
+            })
+        };
+        push::deliver(&path, "Work", Kind::Finished, &shared, &active, &send);
+        assert_eq!(*lock(&sent), ["first-token"]);
+    }
+
+    #[test]
+    fn revocation_during_an_earlier_post_skips_the_next_phone() {
+        assert_next_phone_skipped("revoked-during-push", |_, _, shared| {
+            lock(&shared.revoked).insert("d2".into());
+        });
+    }
+
+    #[test]
+    fn removal_during_an_earlier_post_skips_the_next_phone() {
+        assert_next_phone_skipped("removed-during-push", |path, _, _| {
+            assert_eq!(devices::remove(path, "d2"), Ok(true));
+        });
+    }
+
+    #[test]
+    fn registration_changed_during_an_earlier_post_skips_the_next_phone() {
+        assert_next_phone_skipped("token-changed-during-push", |path, _, _| {
+            assert_eq!(
+                devices::set_push_token(path, "d2", Some("new-token".into()), None),
+                Ok(true)
+            );
+        });
+    }
+
+    #[test]
+    fn authentication_during_an_earlier_post_skips_the_next_phone() {
+        let connected = Mutex::new(None);
+        assert_next_phone_skipped("connected-during-push", move |_, server, _| {
+            let mut phone = connect(server);
+            send(&mut phone, hello("next"));
+            assert_eq!(reply(&mut phone)["result"]["device"]["id"], "d2");
+            *lock(&connected) = Some(phone);
+        });
+    }
+
+    #[gpui::test]
+    fn turning_off_during_an_earlier_post_skips_the_next_phone(cx: &mut gpui::TestAppContext) {
+        use super::super::{Bridge, apply, push};
+        use gentle_core::remote::push::Kind;
+
+        let dir = FixtureFolder::new("off-during-push");
+        let path = push_batch_store(&dir);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let (started, posting) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let resumed = Mutex::new(resumed);
+        let (shared, active, sender) = cx.update(|cx| {
+            let observed = sent.clone();
+            let mut bridge = Bridge::with_push_sender(
+                cx,
+                Some(path.clone()),
+                Arc::new(move |body| {
+                    let token = body["to"].as_str().unwrap().to_owned();
+                    if token == "first-token" {
+                        started.send(()).unwrap();
+                        lock(&resumed).recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    lock(&observed).push(token);
+                    Ok(json!({"data":{"status":"ok","id":"ticket"}}))
+                }),
+            );
+            install_bridge(&dir, &mut bridge);
+            let delivery = (
+                bridge.shared.clone(),
+                Arc::downgrade(bridge.enabled.as_ref().unwrap()),
+                bridge.push_sender.clone(),
+            );
+            cx.set_global(bridge);
+            delivery
+        });
+        std::thread::scope(|scope| {
+            scope.spawn(|| push::deliver(&path, "Work", Kind::Finished, &shared, &active, &sender));
+            posting.recv_timeout(Duration::from_secs(5)).unwrap();
+            cx.update(|cx| apply(false, cx));
+            resume.send(()).unwrap();
+        });
+        assert_eq!(*lock(&sent), ["first-token"]);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_floating_agent_sends_a_content_free_push_for_its_owning_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::Bridge;
+        use crate::features::workspace::with_remote_test_workspace;
+
+        let dir = folder("floating-push");
+        let path = dir.join("remote-devices.json");
+        assert_eq!(
+            super::super::devices::set_push_token(&path, "d1", Some("away-token".into()), None),
+            Ok(true)
+        );
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            let observed = sent.clone();
+            let mut bridge = Bridge::with_push_sender(
+                cx,
+                Some(path),
+                Arc::new(move |body| {
+                    lock(&observed).push(body);
+                    Ok(json!({"data":{"status":"ok","id":"ticket"}}))
+                }),
+            );
+            install_bridge(&dir, &mut bridge);
+            cx.set_global(bridge);
+        });
+        with_remote_test_workspace(cx, dir.to_path_buf(), vec![], |workspace, window, cx| {
+            let agent = workspace.remote_test_floating_agent(1, window, cx);
+            let scope = window.window_handle().window_id().as_u64();
+            let saved = &workspace.remote_workspaces(scope, cx)[1];
+            assert_eq!(saved.name, "Saved");
+            assert_eq!(saved.tabs.len(), 1);
+            assert!(saved.tabs[0].agents.is_empty());
+            agent.update(cx, |agent, cx| {
+                agent.receive_for_test(
+                    vec![pi_rpc::Incoming::Event(
+                        json!({"type":"agent_settled","output":"private output"}),
+                    )],
+                    window,
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *lock(&sent),
+            [
+                json!({"to":"away-token","title":"Saved","body":"finished","data":{"kind":"finished"}})
+            ]
         );
     }
 
@@ -2627,6 +2843,7 @@ mod tests {
                 pairing: Mutex::new(None),
                 asks: async_channel::unbounded().0,
                 changed: async_channel::unbounded().0,
+                connections: Default::default(),
                 revoked: Mutex::new(if revoke {
                     HashSet::from(["d1".into()])
                 } else {

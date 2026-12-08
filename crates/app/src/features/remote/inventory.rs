@@ -46,6 +46,19 @@ pub(super) fn list(cx: &App) -> Agents {
     Agents { workspaces }
 }
 
+pub(super) fn notification_workspace(agent: gpui_kit::EntityId, cx: &App) -> Option<String> {
+    windows(cx).into_iter().find_map(|handle| {
+        handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                workspace(root.read(cx))?
+                    .read(cx)
+                    .notification_workspace(agent, cx)
+            })
+            .ok()
+            .flatten()
+    })
+}
+
 pub(super) fn transcript(agent_id: &str, cx: &App) -> Option<Conversation> {
     windows(cx).into_iter().find_map(|handle| {
         handle

@@ -1,14 +1,17 @@
 //! Expo posts are blocking and only run on the background executor.
 
-use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use gentle_core::remote::devices::Devices;
 use gentle_core::remote::push::{self, Kind, Ticket};
 use serde_json::Value;
 
-use super::devices;
+use super::{
+    devices,
+    server::{Shared, is_revoked},
+};
 
 pub(super) type Sender = Arc<dyn Fn(Value) -> Result<Value, &'static str> + Send + Sync>;
 
@@ -33,21 +36,48 @@ pub(super) fn post(body: Value) -> Result<Value, &'static str> {
     serde_json::from_str(&text).map_err(|_| "could not parse the Expo response")
 }
 
+fn read_devices(path: &Path) -> Option<Devices> {
+    match devices::read(path) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            eprintln!("gentle-shell-gpui: could not read devices for Expo push: {error}");
+            None
+        }
+    }
+}
+
 pub(super) fn deliver(
     path: &Path,
     workspace: &str,
     kind: Kind,
-    connected: &HashSet<String>,
+    shared: &Shared,
+    active: &Weak<()>,
     send: &Sender,
 ) {
-    let store = match devices::read(path) {
-        Ok(store) => store,
-        Err(error) => {
-            eprintln!("gentle-shell-gpui: could not read devices for Expo push: {error}");
-            return;
-        }
+    let Some(store) = read_devices(path) else {
+        return;
     };
-    for (id, token) in push::recipients(&store, connected) {
+    for (id, token) in push::recipients(&store, &shared.connected_devices()) {
+        if active.strong_count() == 0 {
+            break;
+        }
+        // The preceding POST may have blocked while a phone connected,
+        // replaced its token, or was revoked. Never send to a stale recipient.
+        let Some(current) = read_devices(path) else {
+            break;
+        };
+        if !current
+            .devices
+            .iter()
+            .any(|device| device.id == id && device.expo_token.as_deref() == Some(token))
+            || is_revoked(Some(id), shared)
+            || shared.is_connected(id)
+        {
+            continue;
+        }
+        if active.strong_count() == 0 {
+            break;
+        }
         match send(push::body(token, workspace, kind)) {
             Ok(reply) => match push::ticket(&reply) {
                 Ticket::Accepted => {}

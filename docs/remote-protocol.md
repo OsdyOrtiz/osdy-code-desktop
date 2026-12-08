@@ -95,7 +95,7 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 
 ## Push notifications
 
-With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body is “needs you” or “finished”, and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
+With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body is “needs you” or “finished”, and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. Browser and canvas floating agents can trigger pushes without appearing in `list_agents`. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
 
 ## Events
 

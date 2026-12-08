@@ -917,6 +917,24 @@ impl Workspace {
         self.start_tab_agents(tab, window, cx);
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn remote_test_floating_agent(
+        &mut self,
+        space: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SessionView> {
+        crate::app::integration::register(cx);
+        let root = self.spaces[space].root.clone();
+        let pane = self
+            .new_factory_pane_at(PaneKind::Browser, root.clone(), &root, window, cx)
+            .unwrap();
+        self.append_pane_tab(space, pane);
+        self.browser_view(pane)
+            .unwrap()
+            .update(cx, |browser, cx| browser.test_manual_pair(window, cx))
+    }
+
     pub(super) fn tab_agents(&self, tab: &Tab) -> impl Iterator<Item = &Entity<SessionView>> {
         tab.leaves()
             .into_iter()

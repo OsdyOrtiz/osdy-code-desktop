@@ -189,7 +189,7 @@ impl SessionView {
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
                 remote::publish_push(
-                    remote::agent_id(cx.entity_id()),
+                    cx.entity_id(),
                     gentle_core::remote::push::Kind::Finished,
                     cx,
                 );
@@ -248,7 +248,7 @@ impl SessionView {
             ));
             let agent_id = remote::agent_id(cx.entity_id());
             remote::publish_push(
-                agent_id.clone(),
+                cx.entity_id(),
                 gentle_core::remote::push::Kind::NeedsYou,
                 cx,
             );

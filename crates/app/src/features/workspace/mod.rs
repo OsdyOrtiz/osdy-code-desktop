@@ -966,6 +966,26 @@ impl Workspace {
             .collect()
     }
 
+    /// Pushes name the owner of an agent, even if that agent is not part
+    /// of the remote inventory (for example, one floating in a browser).
+    pub(crate) fn notification_workspace(
+        &self,
+        agent: gpui_kit::EntityId,
+        cx: &App,
+    ) -> Option<String> {
+        self.spaces
+            .iter()
+            .find(|space| {
+                space.tabs.iter().any(|tab| {
+                    tab.leaves().into_iter().any(|pane| {
+                        self.closing_agent(pane, cx)
+                            .is_some_and(|session| session.entity_id() == agent)
+                    })
+                })
+            })
+            .map(|space| space.name.clone())
+    }
+
     pub(crate) fn remote_session(&self, agent_id: &str) -> Option<&Entity<SessionView>> {
         self.spaces
             .iter()

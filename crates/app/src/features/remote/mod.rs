@@ -42,41 +42,32 @@ pub(crate) fn publish_dialog(event: gentle_core::remote::protocol::Event, cx: &A
     }
 }
 
-pub(crate) fn publish_push(agent_id: String, kind: Kind, cx: &mut App) {
+pub(crate) fn publish_push(agent: gpui_kit::EntityId, kind: Kind, cx: &mut App) {
     let Some(bridge) = cx.try_global::<Bridge>() else {
         return;
     };
-    if !bridge.enabled || bridge.devices.is_none() {
+    let Some(active) = bridge.enabled.as_ref().map(Arc::downgrade) else {
         return;
-    }
+    };
     // The emitting SessionView may be borrowed until this update finishes.
     cx.defer(move |cx| {
-        let Some(bridge) = cx.try_global::<Bridge>().filter(|bridge| bridge.enabled) else {
+        if active.strong_count() == 0 {
+            return;
+        }
+        let Some(bridge) = cx.try_global::<Bridge>() else {
             return;
         };
         let Some(path) = bridge.devices.clone() else {
             return;
         };
-        let Some(workspace) = inventory::list(cx)
-            .workspaces
-            .into_iter()
-            .find(|workspace| {
-                workspace
-                    .tabs
-                    .iter()
-                    .any(|tab| tab.agents.iter().any(|agent| agent.id == agent_id))
-            })
-        else {
+        let Some(workspace) = inventory::notification_workspace(agent, cx) else {
             return;
         };
-        let connected = bridge
-            .server
-            .as_ref()
-            .map_or_else(HashSet::new, Server::connected_devices);
+        let shared = bridge.shared.clone();
         let send = bridge.push_sender.clone();
         cx.background_executor()
             .spawn(async move {
-                push::deliver(&path, &workspace.name, kind, &connected, &send);
+                push::deliver(&path, &workspace, kind, &shared, &active, &send);
             })
             .detach();
     });
@@ -102,7 +93,9 @@ pub enum Status {
 }
 
 pub struct Bridge {
-    enabled: bool,
+    // Only the bridge owns this activation. Pending push work holds a weak
+    // reference, so turning off (even briefly) cancels its remaining posts.
+    enabled: Option<Arc<()>>,
     status: Status,
     server: Option<Server>,
     desktop_name: String,
@@ -178,10 +171,11 @@ impl Bridge {
             asks,
             changed,
             revoked: Mutex::new(HashSet::new()),
+            connections: Default::default(),
         });
         let inventory_shared = shared.clone();
         Self {
-            enabled: false,
+            enabled: None,
             status: Status::Off,
             server: None,
             desktop_name: String::new(),
@@ -340,7 +334,7 @@ pub fn revoke(id: &str, cx: &mut App) {
 
 pub fn enabled(cx: &App) -> bool {
     cx.try_global::<Bridge>()
-        .is_some_and(|bridge| bridge.enabled)
+        .is_some_and(|bridge| bridge.enabled.is_some())
 }
 
 pub fn status(cx: &App) -> Status {
@@ -363,7 +357,7 @@ fn apply(enabled: bool, cx: &mut App) {
         Task::ready(())
     };
     cx.update_global::<Bridge, _>(|bridge, cx| {
-        bridge.enabled = enabled;
+        bridge.enabled = enabled.then(|| Arc::new(()));
         bridge.stop_listening();
         bridge._inventory_poll = if enabled {
             let shared = bridge.shared.clone();
