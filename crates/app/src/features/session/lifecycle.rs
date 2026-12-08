@@ -250,11 +250,8 @@ impl SessionView {
         let applied = self.request_permission_mode(mode);
         if let Some(report) = &applied.report {
             let code = match report {
-                Report::NotReady
-                | Report::Failure(pi_rpc::desktop_rpc::DesktopRpcError::RequestInFlight {
-                    ..
-                }) => ErrorCode::NotReady,
-                _ => ErrorCode::Unsupported,
+                Report::Unsupported | Report::UnsupportedMethod => ErrorCode::Unsupported,
+                _ => ErrorCode::NotReady,
             };
             let _ = reply.send(InventoryReply::Error(code, report.message()));
             return;

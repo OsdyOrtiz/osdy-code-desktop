@@ -241,22 +241,12 @@ impl SessionView {
             cx.emit(SessionEvent::Alert(
                 gentle_core::notifications::Alert::NeedsYou,
             ));
-            let dialog = Dialog {
-                id: request.id,
-                method: request.method,
-                timeout_ms: request.timeout,
-                _expiry: expiry,
-            };
-            let wire = dialog.wire();
+            let agent_id = remote::agent_id(cx.entity_id());
+            let dialog = Dialog::new(request, &agent_id, expiry);
+            let wire = dialog.wire.clone();
             self.extension.dialogs.push_back(dialog);
             if let Some(dialog) = wire {
-                remote::publish_dialog(
-                    RemoteEvent::DialogOpened {
-                        agent_id: remote::agent_id(cx.entity_id()),
-                        dialog,
-                    },
-                    cx,
-                );
+                remote::publish_dialog(RemoteEvent::DialogOpened { agent_id, dialog }, cx);
             }
             if first {
                 self.prepare_dialog(window, cx);
@@ -412,7 +402,7 @@ impl SessionView {
                             persisted: result.persisted,
                         })
                     } else {
-                        Self::remote_mode_rejected()
+                        Self::remote_mode_rejected(applied.report.as_ref())
                     }
                 });
                 let mut legacy_fallback = false;
@@ -688,41 +678,53 @@ impl SessionView {
             .iter()
             .position(|d| d.id == id)
             .ok_or(ErrorCode::StaleRequest)?;
-        let answer = match (reply, &self.extension.dialogs[index].method) {
-            (
-                Reply::Value(value),
-                UiMethod::Select { .. } | UiMethod::Input { .. } | UiMethod::Editor { .. },
-            ) => UiAnswer::Value(value),
+        let dialog = &self.extension.dialogs[index];
+        let wire = dialog.wire.as_ref().ok_or(ErrorCode::NotFound)?;
+        let answer = match (reply, &dialog.method) {
+            (Reply::Value(value), UiMethod::Select { options, .. }) => UiAnswer::Value(
+                wire.select_reply(options, value)
+                    .ok_or(ErrorCode::BadRequest)?,
+            ),
+            (Reply::Value(value), UiMethod::Input { .. } | UiMethod::Editor { .. }) => {
+                UiAnswer::Value(value)
+            }
             (Reply::Confirmed(confirmed), UiMethod::Confirm { .. }) => {
                 UiAnswer::Confirmed(confirmed)
             }
             (Reply::Cancelled, _) => UiAnswer::Cancelled,
             _ => return Err(ErrorCode::BadRequest),
         };
-        self.finish_dialog(index, answer, window, cx);
+        self.process()
+            .ok_or(ErrorCode::NotReady)?
+            .respond_ui(id, answer)
+            .map_err(|_| ErrorCode::NotReady)?;
+        self.remove_dialog(index, cx);
+        self.refresh_after_dialog(index, window, cx);
         Ok(())
     }
 
     fn remove_dialog(&mut self, index: usize, cx: &Context<Self>) -> Option<Dialog> {
         let dialog = self.extension.dialogs.remove(index)?;
-        Self::dialog_closed(cx.entity_id(), dialog.id.clone(), cx);
+        Self::dialog_closed(cx.entity_id(), &dialog, cx);
         Some(dialog)
     }
 
     pub(super) fn close_dialogs(&mut self, id: EntityId, cx: &App) {
         for dialog in self.extension.dialogs.drain(..) {
-            Self::dialog_closed(id, dialog.id, cx);
+            Self::dialog_closed(id, &dialog, cx);
         }
     }
 
-    fn dialog_closed(id: EntityId, request_id: String, cx: &App) {
-        remote::publish_dialog(
-            RemoteEvent::DialogClosed {
-                agent_id: remote::agent_id(id),
-                request_id,
-            },
-            cx,
-        );
+    fn dialog_closed(id: EntityId, dialog: &Dialog, cx: &App) {
+        if dialog.wire.is_some() {
+            remote::publish_dialog(
+                RemoteEvent::DialogClosed {
+                    agent_id: remote::agent_id(id),
+                    request_id: dialog.id.clone(),
+                },
+                cx,
+            );
+        }
     }
 
     fn finish_dialog(
@@ -741,6 +743,10 @@ impl SessionView {
             self.transcript
                 .notice(NoticeLevel::Error, format!("{error:#}"));
         }
+        self.refresh_after_dialog(index, window, cx);
+    }
+
+    fn refresh_after_dialog(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index == 0 {
             self.prepare_dialog(window, cx);
         }

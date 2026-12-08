@@ -176,19 +176,37 @@ impl PiProcess {
     /// compaction) never keeps the process alive.
     pub fn request(&self, command: Value) -> impl Future<Output = Result<Response>> + use<> {
         let sent = self.send(command);
-        async move {
-            let response = sent?
-                .recv()
-                .await
-                .map_err(|_| anyhow!("gentle-shell exited before answering"))?;
-            if response.success {
-                Ok(response)
-            } else {
-                Err(anyhow!(
-                    "{}",
-                    response.error.unwrap_or_else(|| "command failed".into())
-                ))
-            }
+        async move { Self::receive_response(sent?).await }
+    }
+
+    /// Like [`Self::request`], but returns any stdin write error now, separately
+    /// from the future for a successfully written command's response.
+    pub fn try_request(
+        &self,
+        command: Value,
+    ) -> Result<impl Future<Output = Result<Response>> + use<>> {
+        self.send(command).map(Self::receive_response)
+    }
+
+    /// Whether the child is still running and stdin has not been closed.
+    /// A later write can still fail, even if this check passed.
+    pub fn transport_ready(&self) -> bool {
+        self.stdin.lock().unwrap().is_some()
+            && matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+    }
+
+    async fn receive_response(receiver: async_channel::Receiver<Response>) -> Result<Response> {
+        let response = receiver
+            .recv()
+            .await
+            .map_err(|_| anyhow!("gentle-shell exited before answering"))?;
+        if response.success {
+            Ok(response)
+        } else {
+            Err(anyhow!(
+                "{}",
+                response.error.unwrap_or_else(|| "command failed".into())
+            ))
         }
     }
 
@@ -479,6 +497,36 @@ mod stderr_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_write_outcome_is_separate_from_the_backends_response() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"read -r line; echo '{"type":"response","id":"gs-1","success":false,"error":"command refused"}'; exec cat >/dev/null"#.into(),
+            ],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let (process, _incoming) = PiProcess::spawn(&spec).unwrap();
+        assert!(process.transport_ready());
+        let response = process
+            .try_request(json!({"type":"prompt"}))
+            .expect("written");
+        assert_eq!(
+            pollster::block_on(response).unwrap_err().to_string(),
+            "command refused"
+        );
+        process.shutdown(Duration::ZERO);
+        assert!(!process.transport_ready());
+        let Err(write_error) = process.try_request(json!({"type":"prompt"})) else {
+            panic!("a closed stdin cannot accept a write");
+        };
+        assert_eq!(write_error.to_string(), "gentle-shell is shutting down");
+    }
 
     /// The first record's time is when the backend first wrote, not when
     /// it was spawned: a backend that only answers once spoken to has none

@@ -3,11 +3,13 @@
 //! and the types they carry. The field names here are the contract; the
 //! tests pin them.
 
+use std::collections::HashMap;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
-use super::wire::Item;
+use super::wire::{Item, TEXT_LIMIT, head_slice};
 use crate::background::Light;
 use crate::gentle_state::PermissionMode;
 
@@ -524,6 +526,98 @@ pub struct Dialog {
     pub kind: DialogKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+}
+
+impl Dialog {
+    /// Fit the event with its actual envelope. `None` means the dialog must
+    /// stay on the desktop: it is either too large or ambiguous to answer.
+    pub fn fit(
+        agent_id: &str,
+        id: String,
+        title: String,
+        kind: DialogKind,
+        timeout_ms: Option<u64>,
+    ) -> Option<Self> {
+        let mut limit = TEXT_LIMIT;
+        let mut event = Event::DialogOpened {
+            agent_id: agent_id.into(),
+            dialog: Self {
+                id,
+                title,
+                kind,
+                timeout_ms,
+                truncated: false,
+            },
+        };
+        loop {
+            let Event::DialogOpened { dialog, .. } = &mut event else {
+                unreachable!();
+            };
+            dialog.cut(limit)?;
+            if event.frame().len() <= MAX_FRAME {
+                let Event::DialogOpened { dialog, .. } = event else {
+                    unreachable!();
+                };
+                return Some(dialog);
+            }
+            if limit == 0 {
+                return None;
+            }
+            limit /= 2;
+        }
+    }
+
+    fn cut(&mut self, limit: usize) -> Option<()> {
+        let mut cut = |text: &mut String| {
+            let len = head_slice(text, limit).len();
+            self.truncated |= len < text.len();
+            text.truncate(len);
+        };
+        cut(&mut self.title);
+        match &mut self.kind {
+            DialogKind::Select { options } => {
+                if options.iter().any(|option| option.len() > limit) {
+                    let mut originals = HashMap::new();
+                    for option in options.iter() {
+                        let head = head_slice(option, limit);
+                        if let Some(previous) = originals.insert(head, option)
+                            && previous != option
+                        {
+                            // Shortening further cannot undo a prefix collision.
+                            return None;
+                        }
+                    }
+                    for option in options {
+                        cut(option);
+                    }
+                }
+            }
+            DialogKind::Confirm { message } => cut(message),
+            DialogKind::Input {
+                placeholder: Some(text),
+            }
+            | DialogKind::Editor {
+                prefill: Some(text),
+            } => cut(text),
+            _ => {}
+        }
+        Some(())
+    }
+
+    /// Translate the displayed text using the original options in the same
+    /// order. A phone cannot submit an unlisted value for a truncated select.
+    pub fn select_reply(&self, originals: &[String], value: String) -> Option<String> {
+        let DialogKind::Select { options } = &self.kind else {
+            return None;
+        };
+        if !self.truncated {
+            return Some(value);
+        }
+        let index = options.iter().position(|option| option == &value)?;
+        originals.get(index).cloned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -923,6 +1017,158 @@ mod tests {
     }
 
     #[test]
+    fn a_large_select_fits_the_frame_with_every_option() {
+        let options = (0..200)
+            .map(|index| format!("{index:03}{}", "x".repeat(16 * 1024 - 3)))
+            .collect::<Vec<_>>();
+        let frame = Event::DialogOpened {
+            agent_id: "a1".into(),
+            dialog: Dialog::fit(
+                "a1",
+                "req".into(),
+                "t".repeat(16 * 1024),
+                DialogKind::Select { options },
+                None,
+            )
+            .unwrap(),
+        }
+        .frame();
+        assert!(frame.len() <= MAX_FRAME, "frame was {} bytes", frame.len());
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        let dialog = &frame["data"]["dialog"];
+        assert_eq!(dialog["truncated"], true);
+        assert_eq!(dialog["title"], "t".repeat(4096));
+        let options = dialog["options"].as_array().unwrap();
+        assert_eq!(options.len(), 200);
+        for (index, option) in options.iter().enumerate() {
+            assert_eq!(option, &format!("{index:03}{}", "x".repeat(4096 - 3)));
+        }
+    }
+
+    #[test]
+    fn cut_select_options_that_collide_stay_on_the_desktop() {
+        let options = (0..200)
+            .map(|index| {
+                let prefix = if index < 2 { 0 } else { index };
+                format!(
+                    "{prefix:03}{}{index:03}{}",
+                    "x".repeat(5000),
+                    "x".repeat(16 * 1024 - 5006)
+                )
+            })
+            .collect();
+        assert!(
+            Dialog::fit(
+                "a1",
+                "req".into(),
+                "Choose".into(),
+                DialogKind::Select { options },
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn an_oversized_dialog_with_no_text_left_to_cut_stays_on_the_desktop() {
+        assert!(
+            Dialog::fit(
+                "a1",
+                "r".repeat(MAX_FRAME),
+                String::new(),
+                DialogKind::Input { placeholder: None },
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_truncated_select_reply_maps_to_the_original_option() {
+        let choice = "a".repeat(16 * 1024 - 1);
+        let originals = vec![format!("{choice}é"), "Other".into()];
+        let dialog = Dialog::fit(
+            "a1",
+            "req".into(),
+            "Choose".into(),
+            DialogKind::Select {
+                options: originals.clone(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            dialog.select_reply(&originals, choice),
+            Some(originals[0].clone())
+        );
+        assert_eq!(
+            dialog.select_reply(&originals, "Other".into()),
+            Some("Other".into())
+        );
+        assert_eq!(dialog.select_reply(&originals, originals[0].clone()), None);
+    }
+
+    #[test]
+    fn dialog_text_keeps_the_head_on_a_utf8_boundary() {
+        let head = "a".repeat(16 * 1024 - 1);
+        let long = format!("{head}é");
+        let exact = "b".repeat(16 * 1024);
+        for (kind, field, expected) in [
+            (
+                DialogKind::Confirm {
+                    message: long.clone(),
+                },
+                "message",
+                json!(head),
+            ),
+            (
+                DialogKind::Select {
+                    options: vec![exact.clone(), long.clone()],
+                },
+                "options",
+                json!([exact, head]),
+            ),
+            (
+                DialogKind::Input {
+                    placeholder: Some(long.clone()),
+                },
+                "placeholder",
+                json!(head),
+            ),
+            (
+                DialogKind::Editor {
+                    prefill: Some(long.clone()),
+                },
+                "prefill",
+                json!(head),
+            ),
+        ] {
+            let dialog = Dialog::fit("a1", "req".into(), long.clone(), kind, Some(25)).unwrap();
+            let frame = serde_json::to_value(dialog).unwrap();
+            assert_eq!(frame["title"], head);
+            assert_eq!(frame[field], expected);
+            assert_eq!(frame["truncated"], true);
+            assert_eq!(frame["id"], "req");
+            assert_eq!(frame["timeoutMs"], 25);
+        }
+        let dialog = Dialog::fit(
+            "a1",
+            "req".into(),
+            exact.clone(),
+            DialogKind::Select {
+                options: vec![exact.clone()],
+            },
+            None,
+        )
+        .unwrap();
+        let frame = serde_json::to_value(dialog).unwrap();
+        assert_eq!(
+            frame,
+            json!({"id":"req","kind":"select","title":exact,"options":[exact]})
+        );
+    }
+
+    #[test]
     fn workspaces_tabs_and_agents_serialize_as_the_contract_shows() {
         let confirm = Dialog {
             id: "req-12".into(),
@@ -931,6 +1177,7 @@ mod tests {
                 message: "The agent wants to run a command".into(),
             },
             timeout_ms: Some(30_000),
+            truncated: false,
         };
         let event = Event::AgentsChanged {
             workspaces: vec![Workspace {
@@ -1005,6 +1252,7 @@ mod tests {
                 title: "T".into(),
                 kind,
                 timeout_ms,
+                truncated: false,
             })
             .unwrap()
         };
@@ -1091,6 +1339,7 @@ mod tests {
                     message: "Sure?".into(),
                 },
                 timeout_ms: None,
+                truncated: false,
             },
         };
         assert_eq!(

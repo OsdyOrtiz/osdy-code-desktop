@@ -74,9 +74,9 @@ Once `pair` or `hello` succeeds, the connection is authenticated, and every othe
 | `start_tab` | `tabId` | `{agentIds: [string]}`. Builds an existing restored tab, so its agents start; does not create tabs. | `not_found`, `not_ready` |
 | `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found`, `not_ready` |
 | `unsubscribe` | `agentId` | `{}` | — |
-| `prompt` | `agentId`, `text` | `{}`. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
+| `prompt` | `agentId`, `text` | `{}` once written to the backend, without waiting for its reply. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
 | `stop` | `agentId` | `{}` | `not_found`, `not_ready` |
-| `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}`. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. | `not_found`, `stale_request`, `bad_request` |
+| `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` once written to the backend. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. If writing fails, the dialog stays pending. A desktop-only dialog returns `not_found`. | `not_found`, `stale_request`, `bad_request`, `not_ready` |
 | `set_permission_mode` | `agentId`, `mode: "normal" \| "auto" \| "yolo" \| "super-yolo"` | `{mode, persisted}` | `not_found`, `not_ready`, `unsupported` |
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, 50 per page | `not_found` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Opens the conversation in a new agent tab; one already open returns its tab. | `not_found` |
@@ -127,7 +127,11 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 {"id": "req-12", "kind": "select | confirm | input | editor", "title": "…", "message": "…", "options": ["…"], "placeholder": "…", "prefill": "…", "timeoutMs": 30000}
 ```
 
-Only the fields of its `kind` appear: `message` for `confirm`, `options` for `select`, `placeholder` for `input`, `prefill` for `editor`. `timeoutMs` appears only when the agent set one.
+Only the fields of its `kind` appear: `message` for `confirm`, `options` for `select`, `placeholder` for `input`, `prefill` for `editor`. `timeoutMs` appears only when the agent set one. The desktop keeps the first 16 KiB of the title, message, placeholder, prefill and each option, cutting only at a UTF-8 boundary. If any field was cut, the dialog includes `truncated: true`; otherwise that field is omitted. The phone must not send back an editor value built from a truncated prefill.
+
+If `dialog_opened` exceeds 1 MiB, the desktop halves the cap for every text field until the event fits, without dropping options. A dialog that still does not fit at a zero-byte text cap, or whose distinct options become identical after cutting, stays desktop-only: no open or close event and no inventory entry, but the agent still shows `needs_you`.
+
+For a truncated select, the phone sends the option text exactly as received and the desktop restores the original option before forwarding the reply. Editor and input values are forwarded unchanged.
 
 **Item**, one conversation row (the wire form of `gentle_core::transcript`'s items):
 
@@ -149,7 +153,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
 | `not_found` | The workspace, tab, agent, session or request doesn't exist. |
-| `not_ready` | The agent is still starting or failed to start; the desktop didn't answer a request in time; or the tab must first be opened on the desktop to repair its saved layout. |
+| `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |
 | `unauthorized` | Any request before `pair` or `hello` succeeds. |

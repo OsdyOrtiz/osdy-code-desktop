@@ -220,14 +220,12 @@ fn message(text: &str) -> Item {
 
 /// `text` cut to [`TEXT_LIMIT`] bytes keeping its start, and whether it was.
 fn head(text: &str) -> (String, bool) {
-    if text.len() <= TEXT_LIMIT {
-        return (text.to_owned(), false);
-    }
-    let end = (0..=TEXT_LIMIT)
-        .rev()
-        .find(|&i| text.is_char_boundary(i))
-        .unwrap_or(0);
-    (text[..end].to_owned(), true)
+    let kept = head_slice(text, TEXT_LIMIT);
+    (kept.to_owned(), kept.len() != text.len())
+}
+
+pub(super) fn head_slice(text: &str, limit: usize) -> &str {
+    &text[..text.floor_char_boundary(limit)]
 }
 
 /// `text` cut to [`TEXT_LIMIT`] bytes keeping its end (a command's errors

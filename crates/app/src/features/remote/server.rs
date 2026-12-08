@@ -40,7 +40,7 @@ const TICK: Duration = Duration::from_millis(200);
 const GRACE: Duration = Duration::from_secs(2);
 const INVENTORY_WAIT: Duration = Duration::from_secs(2);
 pub const INVENTORY_QUEUE: usize = 16;
-const DIALOG_QUEUE: usize = 64;
+const DIALOG_BATCH: usize = 64;
 
 /// What a connection needs to recognize a phone.
 #[derive(Clone)]
@@ -129,30 +129,38 @@ impl InventoryAsk {
     }
 }
 
-impl Shared {
-    pub(super) fn listen_dialogs(&self) -> async_channel::Receiver<Arc<String>> {
-        let (send, receive) = async_channel::bounded(DIALOG_QUEUE);
-        let mut listeners = lock(&self.dialog_listeners);
+pub(super) struct DialogListener {
+    shared: Arc<Shared>,
+    pub(super) receiver: async_channel::Receiver<Arc<String>>,
+}
+
+impl Drop for DialogListener {
+    fn drop(&mut self) {
+        let mut listeners = lock(&self.shared.dialog_listeners);
+        self.receiver.close();
         listeners.retain(|listener| !listener.is_closed());
-        listeners.push(send);
-        receive
+    }
+}
+
+impl Shared {
+    pub(super) fn listen_dialogs(self: &Arc<Self>) -> DialogListener {
+        let (send, receiver) = async_channel::unbounded();
+        lock(&self.dialog_listeners).push(send);
+        DialogListener {
+            shared: self.clone(),
+            receiver,
+        }
     }
 
     pub(super) fn publish_dialog(&self, event: protocol::Event) {
-        let mut listeners = lock(&self.dialog_listeners);
+        let listeners = lock(&self.dialog_listeners);
         if listeners.is_empty() {
             return;
         }
         let frame = Arc::new(event.frame());
-        listeners.retain(|listener| {
-            if listener.try_send(frame.clone()).is_ok() {
-                true
-            } else {
-                // Do not keep a phone connected with stale dialog state.
-                listener.close();
-                false
-            }
-        });
+        for listener in &*listeners {
+            let _ = listener.try_send(frame.clone());
+        }
     }
 }
 
@@ -350,7 +358,7 @@ fn serve(
     let mut seen_inventory: Option<Arc<String>> = None;
     let mut last_event: Option<Instant> = None;
     let mut follows = HashMap::<String, Follow>::new();
-    let mut dialogs: Option<async_channel::Receiver<Arc<String>>> = None;
+    let mut dialogs = None::<DialogListener>;
     loop {
         if stop.load(Ordering::Relaxed) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
@@ -363,12 +371,11 @@ fn serve(
             );
         }
         if let Some(dialogs) = &dialogs {
-            if dialogs.is_closed() {
-                return;
-            }
             // Read requests too, even during sustained extension activity.
-            for _ in 0..DIALOG_QUEUE {
-                let Ok(frame) = dialogs.try_recv() else { break };
+            for _ in 0..DIALOG_BATCH {
+                let Ok(frame) = dialogs.receiver.try_recv() else {
+                    break;
+                };
                 if !deliver(
                     &mut socket,
                     Message::text(frame.as_ref().clone()),
@@ -1336,6 +1343,62 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_burst_preserves_all_transitions_in_order() {
+        let dir = folder("dialog-burst");
+        let (_server, shared, _, _) = start_sharing(&dir);
+        let listener = shared.listen_dialogs();
+        for index in 0..70 {
+            shared.publish_dialog(protocol::Event::DialogClosed {
+                agent_id: "a1".into(),
+                request_id: format!("req-{index}"),
+            });
+        }
+        assert!(!listener.receiver.is_closed());
+        for index in 0..70 {
+            let frame = listener.receiver.try_recv().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&frame).unwrap(),
+                json!({"event":"dialog_closed","data":{"agentId":"a1","requestId":format!("req-{index}")}})
+            );
+        }
+        assert!(listener.receiver.is_empty());
+    }
+
+    #[test]
+    fn a_large_editor_dialog_stays_within_the_frame_limit() {
+        let dir = folder("large-editor");
+        let (_server, shared, _, _) = start_sharing(&dir);
+        let listener = shared.listen_dialogs();
+        for prefill in ["x".repeat(MAX_FRAME), "normal draft".into()] {
+            let expected = if prefill.len() == MAX_FRAME {
+                json!({"id":"req","title":"Edit","kind":"editor",
+                    "prefill":"x".repeat(16 * 1024),"truncated":true})
+            } else {
+                json!({"id":"req","title":"Edit","kind":"editor","prefill":prefill})
+            };
+            shared.publish_dialog(protocol::Event::DialogOpened {
+                agent_id: "a1".into(),
+                dialog: protocol::Dialog::fit(
+                    "a1",
+                    "req".into(),
+                    "Edit".into(),
+                    protocol::DialogKind::Editor {
+                        prefill: Some(prefill),
+                    },
+                    None,
+                )
+                .unwrap(),
+            });
+            let frame = listener.receiver.try_recv().unwrap();
+            assert!(frame.len() <= MAX_FRAME, "frame was {} bytes", frame.len());
+            assert_eq!(
+                serde_json::from_str::<Value>(&frame).unwrap(),
+                json!({"event":"dialog_opened","data":{"agentId":"a1","dialog":expected}})
+            );
+        }
+    }
+
+    #[test]
     fn remote_dialog_events() {
         let dir = folder("dialogs");
         let (server, shared, _, _) = start_sharing(&dir);
@@ -1344,14 +1407,16 @@ mod tests {
         let mut unpaired = connect(&server);
         shared.publish_dialog(protocol::Event::DialogOpened {
             agent_id: "a1".into(),
-            dialog: protocol::Dialog {
-                id: "req".into(),
-                title: "Confirm".into(),
-                kind: protocol::DialogKind::Confirm {
+            dialog: protocol::Dialog::fit(
+                "a1",
+                "req".into(),
+                "Confirm".into(),
+                protocol::DialogKind::Confirm {
                     message: "Proceed?".into(),
                 },
-                timeout_ms: Some(25),
-            },
+                Some(25),
+            )
+            .unwrap(),
         });
         shared.publish_dialog(protocol::Event::DialogClosed {
             agent_id: "a1".into(),

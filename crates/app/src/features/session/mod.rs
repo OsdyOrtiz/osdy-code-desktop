@@ -552,7 +552,7 @@ impl SessionView {
             .extension
             .dialogs
             .iter()
-            .filter_map(state::Dialog::wire)
+            .filter_map(|dialog| dialog.wire.clone())
             .collect();
         Agent {
             id,

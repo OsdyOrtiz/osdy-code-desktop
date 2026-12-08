@@ -145,17 +145,26 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
                         ErrorCode::StaleRequest,
                         format!("No pending dialog {request_id}"),
                     ),
+                    Err(ErrorCode::NotFound) => InventoryReply::Error(
+                        ErrorCode::NotFound,
+                        format!("No remote dialog {request_id}"),
+                    ),
+                    Err(ErrorCode::NotReady) => {
+                        InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into())
+                    }
                     Err(code) => InventoryReply::Error(
                         code,
                         "The reply does not match the dialog kind".into(),
                     ),
                 },
+                Method::Prompt { text, .. } => match session.remote_prompt(text, cx) {
+                    Ok(()) => InventoryReply::Done,
+                    Err(_) => {
+                        InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into())
+                    }
+                },
                 _ if !session.remote_ready() => {
                     InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into())
-                }
-                Method::Prompt { text, .. } => {
-                    session.send_prompt(text, cx);
-                    InventoryReply::Done
                 }
                 Method::Stop { .. } => {
                     session.stop(cx);

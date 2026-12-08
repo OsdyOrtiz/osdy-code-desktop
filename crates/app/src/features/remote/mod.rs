@@ -372,6 +372,7 @@ mod tests {
     use gpui::TestAppContext;
     use std::sync::mpsc;
 
+    #[cfg(unix)]
     #[gpui::test]
     fn session_dialog_transitions_and_answers_by_id(cx: &mut TestAppContext) {
         use crate::features::session::SessionView;
@@ -392,6 +393,8 @@ mod tests {
             view.suppress_backend_start();
             view
         });
+        let backend = crate::features::session::TestBackend::start(&view, cx);
+        let events = &events.receiver;
         let agent = agent_id(view.entity_id());
         let open = |id: &str, timeout| {
             Incoming::Ui(UiRequest {
@@ -421,14 +424,30 @@ mod tests {
                 vec![
                     open("front", Some(100)),
                     open("second", None),
-                    open("exit", None),
+                    Incoming::Ui(UiRequest {
+                        id: "desktop-only".into(),
+                        timeout: None,
+                        method: UiMethod::Select {
+                            title: "Ambiguous after cutting".into(),
+                            options: ["a", "b"]
+                                .map(|suffix| format!("{}{suffix}", "x".repeat(16 * 1024)))
+                                .into(),
+                        },
+                    }),
                 ],
                 window,
                 cx,
             );
             assert_eq!(event(), opened("front", Some(100)));
             assert_eq!(event(), opened("second", None));
-            assert_eq!(event(), opened("exit", None));
+            assert!(
+                events.is_empty(),
+                "desktop-only dialog emitted dialog_opened"
+            );
+            assert_eq!(
+                view.answer_dialog_by_id("desktop-only", Reply::Cancelled, window, cx),
+                Err(ErrorCode::NotFound)
+            );
             assert_eq!(
                 view.remote_agent(agent.clone()).dialogs[0].timeout_ms,
                 Some(100)
@@ -454,7 +473,7 @@ mod tests {
                     .iter()
                     .map(|dialog| dialog.id.as_str())
                     .collect::<Vec<_>>(),
-                ["front", "exit"]
+                ["front"]
             );
         });
         cx.run_until_parked();
@@ -462,11 +481,20 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(event(), closed("front"));
         view.update_in(cx, |view, window, cx| {
+            let inventory = view.remote_agent(agent.clone());
+            assert!(inventory.dialogs.is_empty());
+            assert_eq!(
+                inventory.light,
+                Some(gentle_core::background::Light::NeedsYou)
+            );
+            view.receive_for_test(vec![open("exit", None)], window, cx);
+            assert_eq!(event(), opened("exit", None));
             view.receive_for_test(vec![Incoming::Exited(None)], window, cx);
             assert!(view.remote_agent(agent.clone()).dialogs.is_empty());
         });
         assert_eq!(event(), closed("exit"));
         assert!(events.is_empty());
+        backend.stop(&view, cx);
     }
 
     #[gpui::test]

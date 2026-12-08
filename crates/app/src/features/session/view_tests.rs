@@ -4778,6 +4778,115 @@ impl Backend {
 
 #[cfg(unix)]
 #[gpui::test]
+fn remote_controls_do_not_succeed_after_backend_shutdown(cx: &mut TestAppContext) {
+    use gentle_core::remote::protocol::{ErrorCode, Reply};
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    view.update(cx, |view, cx| {
+        assert!(view.remote_ready());
+        assert!(view.remote_prompt("hello from phone".into(), cx).is_ok());
+    });
+    assert_eq!(
+        backend.settle(&view, cx, |read| read.contains(&"prompt".into())),
+        ["prompt"]
+    );
+    let (ready, prompt, answer, queued) = view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Ui(UiRequest {
+                id: "req".into(),
+                timeout: None,
+                method: UiMethod::Confirm {
+                    title: "Confirm".into(),
+                    message: "Proceed?".into(),
+                },
+            })],
+            window,
+            cx,
+        );
+        assert!(view.shutdown_backend());
+        let ready = view.remote_ready();
+        let prompt = view.remote_prompt("not delivered".into(), cx);
+        let answer = view.answer_dialog_by_id("req", Reply::Confirmed(true), window, cx);
+        (
+            ready,
+            prompt,
+            answer,
+            view.extension
+                .dialogs
+                .front()
+                .map(|dialog| dialog.id.clone()),
+        )
+    });
+    backend.stop(&view, cx);
+    assert_eq!(
+        (ready, prompt.is_err(), answer, queued.as_deref()),
+        (false, true, Err(ErrorCode::NotReady), Some("req"))
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_permission_transport_failure_is_not_unsupported(cx: &mut TestAppContext) {
+    use crate::features::remote::InventoryReply;
+    use gentle_core::{gentle_state::PermissionMode, remote::protocol::ErrorCode};
+    use pi_rpc::desktop_rpc::Capabilities;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let (reply, result) = std::sync::mpsc::channel();
+    let code = |result: &std::sync::mpsc::Receiver<_>| match result.try_recv() {
+        Ok(InventoryReply::Error(code, _)) => Some(code),
+        _ => None,
+    };
+    view.update(cx, |view, cx| {
+        let probe = view.desktop.ready(true).sends.remove(0);
+        let methods = ["capabilities", "get_snapshot", "set_permission_mode"];
+        let snapshot = view
+            .desktop
+            .ui(&response(
+                probe.request.request_id(),
+                json!({
+                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                    "methods": methods, "events": [],
+                }),
+            ))
+            .sends
+            .remove(0);
+        view.desktop.ui(&response(
+            snapshot.request.request_id(),
+            json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
+        ));
+        assert!(view.desktop.session().pending().is_none());
+        view.permission.set_capabilities(Capabilities {
+            methods: methods.map(str::to_owned).into(),
+            events: Vec::new(),
+            schema: Some(SCHEMA.into()),
+            command: Some(PROMPT_COMMAND.into()),
+            widget: Some(WIDGET_KEY.into()),
+        });
+        view.remote_set_permission_mode(PermissionMode::Yolo, reply, cx);
+    });
+    // The fake backend doesn't handle the outer Desktop prompt.
+    backend.settle(&view, cx, |read| read.contains(&"prompt".into()));
+    let outer = code(&result);
+
+    let (reply, result) = std::sync::mpsc::channel();
+    view.update(cx, |view, cx| {
+        assert!(view.shutdown_backend());
+        view.remote_set_permission_mode(PermissionMode::Yolo, reply, cx);
+    });
+    cx.run_until_parked();
+    let closed = code(&result);
+    backend.stop(&view, cx);
+    assert_eq!(
+        (outer, closed),
+        (Some(ErrorCode::NotReady), Some(ErrorCode::NotReady))
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
 fn export_non_markdown_path_keeps_the_exact_html_rpc(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     let backend = Backend::start(&view, cx);

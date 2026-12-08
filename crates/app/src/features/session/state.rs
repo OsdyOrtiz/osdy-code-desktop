@@ -251,16 +251,33 @@ impl Usage {
 pub(super) struct Dialog {
     pub(super) id: String,
     pub(super) method: UiMethod,
-    pub(super) timeout_ms: Option<u64>,
+    pub(super) wire: Option<gentle_core::remote::protocol::Dialog>,
     // Dropping the dialog cancels its timer, even if another backend
     // subsequently opens a dialog with the same id.
     pub(super) _expiry: Option<gpui_kit::Task<()>>,
 }
 
 impl Dialog {
-    pub(super) fn wire(&self) -> Option<gentle_core::remote::protocol::Dialog> {
+    pub(super) fn new(
+        request: pi_rpc::UiRequest,
+        agent_id: &str,
+        expiry: Option<gpui_kit::Task<()>>,
+    ) -> Self {
+        let wire = Self::fit(&request, agent_id);
+        Self {
+            id: request.id,
+            method: request.method,
+            wire,
+            _expiry: expiry,
+        }
+    }
+
+    fn fit(
+        request: &pi_rpc::UiRequest,
+        agent_id: &str,
+    ) -> Option<gentle_core::remote::protocol::Dialog> {
         use gentle_core::remote::protocol::{Dialog, DialogKind};
-        let (title, kind) = match &self.method {
+        let (title, kind) = match &request.method {
             UiMethod::Select { title, options } => (
                 title,
                 DialogKind::Select {
@@ -287,12 +304,13 @@ impl Dialog {
             ),
             _ => return None,
         };
-        Some(Dialog {
-            id: self.id.clone(),
-            title: title.clone(),
+        Dialog::fit(
+            agent_id,
+            request.id.clone(),
+            title.clone(),
             kind,
-            timeout_ms: self.timeout_ms,
-        })
+            request.timeout,
+        )
     }
 }
 
