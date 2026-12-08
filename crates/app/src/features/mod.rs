@@ -25,6 +25,7 @@ pub mod palette;
 pub mod pets;
 pub mod profiles;
 pub mod providers;
+pub mod remote;
 pub mod review;
 pub mod screen;
 pub mod session;

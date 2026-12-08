@@ -14,6 +14,7 @@ No tool detects malicious code reliably. The checks narrow down what a person mu
 | CI, to steal or publish | Workflow changes, script injection, `pull_request_target` | Read-only token, no secrets on PRs, Code Owners on `.github/` |
 | Releases | Pushing a `v*` tag publishes binaries that installed apps update to | Tag ruleset: only maintainers create `v*` tags |
 | Reviewers' eyes | Hidden Unicode that makes code read differently than it compiles | Review of the diff |
+| This computer, through the remote bridge | A phone or tailnet peer that runs agents' commands remotely (Osdy Code Go) | Off by default; listens only on the Tailscale address; a paired device's token (only its SHA-256 is stored) or a one-time pairing code; revoking a device refuses it at its next `hello` ([ADR-0005](adr/0005-remote-access-over-tailscale.md)) |
 
 ## External manual browser
 

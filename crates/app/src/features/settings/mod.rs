@@ -93,6 +93,7 @@ pub struct SettingsView {
     shell_update: upgrade::ShellUpdateUiState,
     /// Re-render as this app's own update moves along.
     _app_update: Subscription,
+    _remote: Subscription,
     /// Notification configuration write feedback.
     notifications: notifications::NotificationUiState,
     /// Setup & requirements: the onboarding checklist, embedded.
@@ -233,6 +234,7 @@ impl SettingsView {
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),
+            _remote: cx.observe_global::<crate::features::remote::Bridge>(|_, cx| cx.notify()),
             notifications: notifications::NotificationUiState::default(),
             setup,
             _setup: setup_sub,
