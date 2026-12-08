@@ -910,11 +910,65 @@ impl Workspace {
     /// first time they are shown rather than all at launch.
     pub(super) fn start_shown(&self, window: &mut Window, cx: &mut App) {
         let Some(tab) = self.tab() else { return };
-        for id in tab.leaves() {
-            if let Some(session) = self.panes.get(&id).and_then(|p| p.session.as_ref()) {
-                session.update(cx, |s, cx| s.ensure_started(window, cx));
-            }
+        self.start_tab_agents(tab, window, cx);
+    }
+
+    pub(super) fn tab_agents(&self, tab: &Tab) -> impl Iterator<Item = &Entity<SessionView>> {
+        tab.leaves()
+            .into_iter()
+            .filter_map(|id| self.panes.get(&id)?.session.as_ref())
+    }
+
+    fn start_tab_agents(&self, tab: &Tab, window: &mut Window, cx: &mut App) {
+        for session in self.tab_agents(tab) {
+            session.update(cx, |s, cx| s.ensure_started(window, cx));
         }
+    }
+
+    /// Build the existing tab in place, without changing the selected space
+    /// or tab in the desktop window.
+    pub(crate) fn start_remote_tab(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<remote_protocol::Started, remote_protocol::ErrorCode> {
+        use remote_protocol::ErrorCode;
+        let scope = window.window_handle().window_id().as_u64();
+        let (space, index, tab) = self
+            .spaces
+            .iter()
+            .enumerate()
+            .find_map(|(space, s)| {
+                s.tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, tab)| tab_id(scope, tab.id) == id)
+                    .map(|(index, tab)| (space, index, tab))
+            })
+            .ok_or(ErrorCode::NotFound)?;
+        let local_id = tab.id;
+        if let Some(saved) = tab.state.unbuilt() {
+            // Restoring a legacy mixed browser layout can split it into
+            // new tabs. Leave it for normal desktop activation to repair.
+            if saved.layout.len() > 1
+                && !Self::allows_tiling(saved.layout.leaves().into_iter().map(|pane| pane.kind))
+            {
+                return Err(ErrorCode::NotReady);
+            }
+            self.ensure_tab_built(space, index, window, cx);
+            self.schedule_save(cx);
+            cx.notify();
+        }
+        let tab = self.spaces[space]
+            .tabs
+            .get(index)
+            .filter(|tab| tab.id == local_id)
+            .ok_or(ErrorCode::NotFound)?;
+        self.start_tab_agents(tab, window, cx);
+        Ok(remote_protocol::Started {
+            agent_ids: self.tab_agents(tab).map(Self::remote_agent_id).collect(),
+        })
     }
 
     /// Focus the active tab's focused pane, or the workspace's own root

@@ -68,8 +68,8 @@ Once `pair` or `hello` succeeds, the connection is authenticated, and every othe
 
 | Method | Params | Result | Errors |
 | --- | --- | --- | --- |
-| `list_agents` | — | `{workspaces: [Workspace]}` | — |
-| `start_tab` | `tabId` | `{agentIds: [string]}`. Builds a tab restored but not opened yet, so its agents start. | `not_found` |
+| `list_agents` | — | `{workspaces: [Workspace]}` | `not_ready` |
+| `start_tab` | `tabId` | `{agentIds: [string]}`. Builds an existing restored tab, so its agents start; does not create tabs. | `not_found`, `not_ready` |
 | `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found` |
 | `unsubscribe` | `agentId` | `{}` | — |
 | `prompt` | `agentId`, `text` | `{}`. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
@@ -145,7 +145,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
 | `not_found` | The workspace, tab, agent, session or request doesn't exist. |
-| `not_ready` | The agent is still starting or failed to start. |
+| `not_ready` | The agent is still starting or failed to start; the desktop didn't answer an inventory request in time; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | The dialog was already answered, timed out or was cancelled. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |
 | `unauthorized` | Any request before `pair` or `hello` succeeds. |

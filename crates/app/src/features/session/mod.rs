@@ -524,6 +524,71 @@ impl SessionView {
         &self.cwd
     }
 
+    pub(crate) fn remote_agent(&self, id: String) -> gentle_core::remote::protocol::Agent {
+        use gentle_core::background::Light;
+        use gentle_core::remote::protocol::{Agent, AgentState, Dialog, DialogKind};
+        use pi_rpc::UiMethod;
+
+        let state = match self.backend.status {
+            state::BackendStatus::Starting => AgentState::Starting,
+            state::BackendStatus::Ready(_) => AgentState::Ready,
+            state::BackendStatus::Failed(_)
+            | state::BackendStatus::FolderMissing
+            | state::BackendStatus::Exited(_) => AgentState::Failed,
+        };
+        let running = self.is_running();
+        let dialogs = self
+            .extension
+            .dialogs
+            .iter()
+            .filter_map(|dialog| {
+                let (title, kind) = match &dialog.method {
+                    UiMethod::Select { title, options } => (
+                        title,
+                        DialogKind::Select {
+                            options: options.clone(),
+                        },
+                    ),
+                    UiMethod::Confirm { title, message } => (
+                        title,
+                        DialogKind::Confirm {
+                            message: message.clone(),
+                        },
+                    ),
+                    UiMethod::Input { title, placeholder } => (
+                        title,
+                        DialogKind::Input {
+                            placeholder: placeholder.clone(),
+                        },
+                    ),
+                    UiMethod::Editor { title, prefill } => (
+                        title,
+                        DialogKind::Editor {
+                            prefill: prefill.clone(),
+                        },
+                    ),
+                    _ => return None,
+                };
+                Some(Dialog {
+                    id: dialog.id.clone(),
+                    title: title.clone(),
+                    kind,
+                    timeout_ms: None,
+                })
+            })
+            .collect();
+        Agent {
+            id,
+            title: self.title(),
+            cwd: self.cwd().to_string_lossy().into_owned(),
+            state,
+            light: Light::of(self.needs_you(), running, self.background()),
+            running,
+            mode: self.mode,
+            dialogs,
+        }
+    }
+
     /// Read the folder's Git state again (after a branch switch made outside
     /// the conversation).
     pub fn refresh_branch(&mut self, cx: &mut Context<Self>) {

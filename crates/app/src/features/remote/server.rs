@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gentle_core::remote::devices::Device;
+use gentle_core::remote::inventory::event_due;
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
 use gentle_core::remote::protocol::{
     self, Desktop, DeviceInfo, DeviceRef, ErrorCode, Method, Paired, Request, VERSION, Welcome,
@@ -37,6 +38,8 @@ const TICK: Duration = Duration::from_millis(200);
 /// Give workers a chance to send a close frame before cutting off the TCP stream.
 const GRACE: Duration = Duration::from_secs(2);
 const MAX_FRAME: usize = 1 << 20;
+const INVENTORY_WAIT: Duration = Duration::from_secs(2);
+pub const INVENTORY_QUEUE: usize = 16;
 
 /// What a connection needs to recognize a phone.
 #[derive(Clone)]
@@ -50,6 +53,10 @@ pub struct Identity {
 
 /// What the bridge's screen and its connections share.
 pub struct Shared {
+    pub inventory: async_channel::Sender<InventoryAsk>,
+    /// A broadcast slot, not a queue: slow phones pick up only the latest
+    /// inventory, independently, and never make GPUI wait on a socket.
+    pub latest_inventory: Mutex<Option<Arc<String>>>,
     /// The open pairing QR's code; `None` while no QR is open.
     pub pairing: Mutex<Option<Pairing>>,
     /// Where `pair` asks the computer's user to allow a phone.
@@ -68,6 +75,36 @@ pub struct Ask {
     pub code: String,
     pub device: DeviceInfo,
     pub answer: mpsc::Sender<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InventoryOp {
+    List,
+    Start(String),
+}
+
+pub enum InventoryReply {
+    Agents(protocol::Agents),
+    Started(protocol::Started),
+    Error(ErrorCode, String),
+}
+
+pub struct InventoryAsk {
+    pub op: InventoryOp,
+    pub answer: mpsc::Sender<InventoryReply>,
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
+    device: String,
+}
+
+impl InventoryAsk {
+    /// Don't start a tab for a request that expired in the GPUI queue, or
+    /// for a connection whose server stopped or whose device was revoked.
+    pub fn is_current(&self, shared: &Shared) -> bool {
+        Instant::now() < self.deadline
+            && !self.stop.load(Ordering::Relaxed)
+            && !is_revoked(Some(&self.device), shared)
+    }
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -210,7 +247,7 @@ fn is_revoked(device: Option<&str>, shared: &Shared) -> bool {
 fn serve(
     stream: TcpStream,
     identity: &Identity,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     connections: &Connections,
     id: u64,
 ) {
@@ -261,6 +298,8 @@ fn serve(
     };
     let mut device: Option<String> = None;
     let (mut heard, mut pinged) = (Instant::now(), Instant::now());
+    let mut seen_inventory: Option<Arc<String>> = None;
+    let mut last_event: Option<Instant> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
@@ -272,6 +311,26 @@ fn serve(
                 "This device was revoked",
             );
         }
+        if device.is_some() && last_event.is_none_or(|time| event_due(time.elapsed())) {
+            let latest = lock(&identity.shared.latest_inventory).clone();
+            if let Some(frame) = latest
+                && !seen_inventory
+                    .as_ref()
+                    .is_some_and(|seen| Arc::ptr_eq(seen, &frame))
+            {
+                if !deliver(
+                    &mut socket,
+                    Message::text(frame.as_ref().clone()),
+                    stop,
+                    device.as_deref(),
+                    &identity.shared,
+                ) {
+                    return;
+                }
+                seen_inventory = Some(frame);
+                last_event = Some(Instant::now());
+            }
+        }
         match socket.read() {
             // A frame after the deadline doesn't get to say hello.
             Ok(Message::Text(_)) if device.is_none() && accepted.elapsed() >= HELLO_WITHIN => {}
@@ -281,6 +340,7 @@ fn serve(
                 let (frame, closing) = answer(text.as_str(), &mut device, identity, stop);
                 if opening && device.is_some() {
                     lock(connections).get_mut(&id).unwrap().device = device.clone();
+                    seen_inventory = lock(&identity.shared.latest_inventory).clone();
                 }
                 if is_revoked(device.as_deref(), &identity.shared) {
                     continue;
@@ -336,7 +396,7 @@ fn answer(
     text: &str,
     device: &mut Option<String>,
     identity: &Identity,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
 ) -> (String, Option<(u16, &'static str)>) {
     let request = match Request::parse(text) {
         Ok(request) => request,
@@ -402,11 +462,68 @@ fn answer(
             },
         ) => pair(&request.id, &code, phone, device, identity, stop),
         (false, _) => (unauthorized(id), None),
+        (true, method @ (Method::ListAgents | Method::StartTab { .. })) => {
+            let op = match method {
+                Method::StartTab { tab_id } => InventoryOp::Start(tab_id),
+                _ => InventoryOp::List,
+            };
+            (
+                ask_inventory(
+                    &request.id,
+                    op,
+                    device.as_deref().unwrap(),
+                    &identity.shared,
+                    stop,
+                ),
+                None,
+            )
+        }
         (true, _) => (
             protocol::error(id, ErrorCode::Unsupported, "Not available yet", None),
             None,
         ),
     }
+}
+
+fn ask_inventory(
+    id: &str,
+    op: InventoryOp,
+    device: &str,
+    shared: &Shared,
+    stop: &Arc<AtomicBool>,
+) -> String {
+    let (answer, reply) = mpsc::channel();
+    let deadline = Instant::now() + INVENTORY_WAIT;
+    let ask = InventoryAsk {
+        op,
+        answer,
+        deadline,
+        stop: stop.clone(),
+        device: device.to_owned(),
+    };
+    if ask.is_current(shared) && shared.inventory.try_send(ask).is_ok() {
+        while !stop.load(Ordering::Relaxed) && !is_revoked(Some(device), shared) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match reply.recv_timeout(remaining.min(TICK)) {
+                Ok(InventoryReply::Agents(agents)) => return protocol::result(id, &agents),
+                Ok(InventoryReply::Started(started)) => return protocol::result(id, &started),
+                Ok(InventoryReply::Error(code, message)) => {
+                    return protocol::error(Some(id), code, &message, None);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+    protocol::error(
+        Some(id),
+        ErrorCode::NotReady,
+        "The desktop did not answer in time",
+        None,
+    )
 }
 
 fn unauthorized(id: Option<&str>) -> String {
@@ -608,9 +725,26 @@ mod tests {
         async_channel::Receiver<Ask>,
         async_channel::Receiver<()>,
     ) {
+        let (inventory, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let parts = start_with_inventory(dir, inventory);
+        drop(requests);
+        parts
+    }
+
+    fn start_with_inventory(
+        dir: &Path,
+        inventory: async_channel::Sender<InventoryAsk>,
+    ) -> (
+        Server,
+        Arc<Shared>,
+        async_channel::Receiver<Ask>,
+        async_channel::Receiver<()>,
+    ) {
         let (asks, asked) = async_channel::unbounded();
         let (paired, heard) = async_channel::unbounded();
         let shared = Arc::new(Shared {
+            inventory,
+            latest_inventory: Mutex::new(None),
             pairing: Mutex::new(None),
             asks,
             paired,
@@ -686,6 +820,148 @@ mod tests {
 
     fn hello(token: &str) -> Value {
         json!({"id": "h", "method": "hello", "params": {"protocol": 1, "token": token}})
+    }
+
+    struct InventoryFolder(PathBuf);
+
+    impl Drop for InventoryFolder {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn authenticate(server: &Server) -> Client {
+        let mut client = connect(server);
+        send(&mut client, hello("secret"));
+        assert_eq!(reply(&mut client)["result"]["device"]["id"], "d1");
+        client
+    }
+
+    fn workspaces(name: &str) -> Vec<protocol::Workspace> {
+        vec![protocol::Workspace {
+            id: "w1".into(),
+            name: name.into(),
+            root: "/project".into(),
+            tabs: vec![protocol::Tab {
+                id: "tab1".into(),
+                title: "Saved".into(),
+                started: false,
+                agents: vec![],
+            }],
+        }]
+    }
+
+    #[test]
+    fn authenticated_list_agents_returns_the_ui_inventory() {
+        let dir = InventoryFolder(folder("inventory"));
+        let (tx, rx) = async_channel::bounded::<InventoryAsk>(1);
+        let (server, _, _, _) = start_with_inventory(&dir.0, tx);
+        let mut client = authenticate(&server);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let ask = rx.recv_blocking().unwrap();
+                assert_eq!(ask.op, InventoryOp::List);
+                ask.answer
+                    .send(InventoryReply::Agents(protocol::Agents {
+                        workspaces: workspaces("Work"),
+                    }))
+                    .unwrap();
+            });
+            send(&mut client, json!({"id": "l", "method": "list_agents"}));
+            let result = reply(&mut client);
+            rx.close();
+            assert_eq!(
+                result,
+                json!({"id": "l", "result": {"workspaces": workspaces("Work")}})
+            );
+        });
+    }
+
+    #[test]
+    fn start_tab_returns_agent_ids_or_not_found() {
+        let dir = InventoryFolder(folder("start-tab"));
+        let (tx, rx) = async_channel::bounded::<InventoryAsk>(1);
+        let (server, _, _, _) = start_with_inventory(&dir.0, tx);
+        let mut client = authenticate(&server);
+        for (tab, expected) in [
+            (
+                "tab1",
+                json!({"id": "s", "result": {"agentIds": ["a1", "a2"]}}),
+            ),
+            (
+                "tab1",
+                json!({"id": "s", "result": {"agentIds": ["a1", "a2"]}}),
+            ),
+            (
+                "missing",
+                json!({"id": "s", "error": {"code": "not_found", "message": "No tab missing"}}),
+            ),
+        ] {
+            send(
+                &mut client,
+                json!({"id": "s", "method": "start_tab", "params": {"tabId": tab}}),
+            );
+            // The phone cannot receive the reply until the fake GPUI side answers.
+            let until = Instant::now() + Duration::from_secs(1);
+            while rx.is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Ok(ask) = rx.try_recv() {
+                assert_eq!(ask.op, InventoryOp::Start(tab.into()));
+                let answer = if tab == "missing" {
+                    InventoryReply::Error(ErrorCode::NotFound, "No tab missing".into())
+                } else {
+                    InventoryReply::Started(protocol::Started {
+                        agent_ids: vec!["a1".into(), "a2".into()],
+                    })
+                };
+                ask.answer.send(answer).unwrap();
+            }
+            assert_eq!(reply(&mut client), expected);
+        }
+    }
+
+    #[test]
+    fn an_unresponsive_ui_returns_not_ready() {
+        let dir = InventoryFolder(folder("unresponsive-ui"));
+        let (tx, _rx) = async_channel::bounded::<InventoryAsk>(1);
+        let (server, _, _, _) = start_with_inventory(&dir.0, tx);
+        let mut client = authenticate(&server);
+        send(&mut client, json!({"id": "l", "method": "list_agents"}));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "l", "error": {"code": "not_ready", "message": "The desktop did not answer in time"}})
+        );
+    }
+
+    #[test]
+    fn inventory_events_reach_all_authenticated_phones_and_coalesce() {
+        let dir = InventoryFolder(folder("inventory-events"));
+        let (server, shared, _, _) = start_sharing(&dir.0);
+        let mut first = authenticate(&server);
+        let mut second = authenticate(&server);
+        let mut guest = connect(&server);
+        let event = |name| protocol::Event::AgentsChanged {
+            workspaces: workspaces(name),
+        };
+        let publish = |name| *lock(&shared.latest_inventory) = Some(Arc::new(event(name).frame()));
+        publish("First");
+        for phone in [&mut first, &mut second] {
+            assert_eq!(reply(phone), json!(event("First")));
+        }
+        let earliest = Instant::now() + Duration::from_millis(500);
+        publish("Intermediate");
+        publish("Latest");
+        for phone in [&mut first, &mut second] {
+            assert_eq!(reply(phone), json!(event("Latest")));
+        }
+        // Allow for the time it took the client to read the prior event.
+        assert!(Instant::now() + Duration::from_millis(50) >= earliest);
+        send(&mut guest, json!({"id": "g", "method": "list_agents"}));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id": "g", "error": {"code": "unauthorized", "message": "Say hello with a paired device's token first"}})
+        );
     }
 
     #[test]
@@ -811,7 +1087,10 @@ mod tests {
             json!({"name": "Osdy's Mac", "version": "9.9.9"})
         );
         // The connection is authenticated: other methods pass the gate.
-        send(&mut client, json!({"id": "2", "method": "list_agents"}));
+        send(
+            &mut client,
+            json!({"id": "2", "method": "subscribe", "params": {"agentId": "a1"}}),
+        );
         assert_eq!(reply(&mut client)["error"]["code"], "unsupported");
         // The store keeps the token's hash, never the token.
         let store = std::fs::read_to_string(dir.join("remote-devices.json")).unwrap();
@@ -980,6 +1259,8 @@ mod tests {
                 version: String::new(),
             },
             shared: Arc::new(Shared {
+                inventory: async_channel::bounded(INVENTORY_QUEUE).0,
+                latest_inventory: Mutex::new(None),
                 pairing: Mutex::new(None),
                 asks: async_channel::unbounded().0,
                 paired: async_channel::unbounded().0,

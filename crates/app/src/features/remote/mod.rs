@@ -4,6 +4,7 @@
 //! which it looks for again every 30 seconds.
 
 mod devices;
+mod inventory;
 mod qr;
 mod server;
 mod tailscale;
@@ -22,7 +23,7 @@ use serde_json::Value;
 
 use crate::features::browser::manual::new_grant;
 use crate::shared::{data_dir, themes};
-use server::{Ask, Identity, Server, Shared, lock, now_ms};
+use server::{Ask, INVENTORY_QUEUE, Identity, Server, Shared, lock, now_ms};
 pub use tailscale::Missing;
 
 const ENABLED_KEY: &str = "remoteAccess";
@@ -55,6 +56,8 @@ pub struct Bridge {
     _watch: Task<()>,
     _asks: Task<()>,
     _paired: Task<()>,
+    _inventory_requests: Task<()>,
+    _inventory_poll: Task<()>,
 }
 
 struct OpenQr {
@@ -77,17 +80,22 @@ impl Bridge {
     fn new(cx: &mut App) -> Self {
         let (asks, requests) = async_channel::unbounded();
         let (paired, saved) = async_channel::unbounded();
+        let (inventory, inventory_requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let shared = Arc::new(Shared {
+            inventory,
+            latest_inventory: Mutex::new(None),
+            pairing: Mutex::new(None),
+            asks,
+            paired,
+            revoked: Mutex::new(HashSet::new()),
+        });
+        let inventory_shared = shared.clone();
         Self {
             enabled: false,
             status: Status::Off,
             server: None,
             desktop_name: String::new(),
-            shared: Arc::new(Shared {
-                pairing: Mutex::new(None),
-                asks,
-                paired,
-                revoked: Mutex::new(HashSet::new()),
-            }),
+            shared,
             qr: None,
             pending: None,
             _watch: Task::ready(()),
@@ -109,6 +117,10 @@ impl Bridge {
                     cx.update_global::<Bridge, _>(|_, _| {});
                 }
             }),
+            _inventory_requests: cx.spawn(async move |cx| {
+                inventory::answer(cx, inventory_shared, inventory_requests).await
+            }),
+            _inventory_poll: Task::ready(()),
         }
     }
 
@@ -227,9 +239,15 @@ fn apply(enabled: bool, cx: &mut App) {
     } else {
         Task::ready(())
     };
-    cx.update_global::<Bridge, _>(|bridge, _| {
+    cx.update_global::<Bridge, _>(|bridge, cx| {
         bridge.enabled = enabled;
         bridge.stop_listening();
+        bridge._inventory_poll = if enabled {
+            let shared = bridge.shared.clone();
+            cx.spawn(async move |cx| inventory::watch(cx, shared).await)
+        } else {
+            Task::ready(())
+        };
         bridge.status = if enabled {
             Status::Starting
         } else {
@@ -339,6 +357,117 @@ mod tests {
     use gentle_core::remote::protocol::Platform;
     use gpui::TestAppContext;
     use std::sync::mpsc;
+
+    #[gpui::test]
+    fn inventory_lists_and_starts_an_existing_background_split_tab(cx: &mut TestAppContext) {
+        use crate::features::workspace::with_remote_test_workspace;
+        use crate::features::workspaces::{SavedPane, SavedTab};
+        use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
+        use gentle_core::remote::protocol::{AgentState, ErrorCode};
+
+        // A missing folder makes the real startup path settle without a child process.
+        let root = std::env::temp_dir().join(format!("osdy-remote-missing-{}", now_ms()));
+        assert!(!root.exists());
+        let agent = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            browser: None,
+        };
+        let split = SavedTab {
+            layout: PaneTree::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                first: Box::new(PaneTree::Leaf(agent.clone())),
+                second: Box::new(PaneTree::Leaf(agent.clone())),
+            },
+            pinned: false,
+            focused: 0,
+        };
+        let legacy = SavedTab {
+            layout: PaneTree::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                first: Box::new(PaneTree::Leaf(agent.clone())),
+                second: Box::new(PaneTree::Leaf(SavedPane {
+                    kind: PaneKind::Browser,
+                    ..agent
+                })),
+            },
+            pinned: false,
+            focused: 0,
+        };
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        with_remote_test_workspace(cx, root.clone(), vec![split.clone()], |_, _, _| {});
+        with_remote_test_workspace(
+            cx,
+            root.clone(),
+            vec![split, legacy],
+            move |workspace, window, cx| {
+                let scope = window.window_handle().window_id().as_u64();
+                let before = workspace.remote_workspaces(scope, cx);
+                assert_eq!(before.len(), 2);
+                assert_eq!((&*before[0].name, &*before[1].name), ("Open", "Saved"));
+                assert!(before[0].tabs.is_empty());
+                assert_eq!(before[1].root, root.to_string_lossy());
+                assert_eq!(before[1].tabs.len(), 2);
+                let tab = &before[1].tabs[0];
+                assert!(!tab.started);
+                assert!(tab.agents.is_empty());
+                let legacy = &before[1].tabs[1];
+                assert_eq!(
+                    workspace.start_remote_tab("unknown", window, cx),
+                    Err(ErrorCode::NotFound)
+                );
+                assert_eq!(
+                    workspace.start_remote_tab(&legacy.id, window, cx),
+                    Err(ErrorCode::NotReady)
+                );
+                assert_eq!(workspace.remote_workspaces(scope, cx), before);
+
+                let started = workspace.start_remote_tab(&tab.id, window, cx).unwrap();
+                assert_eq!(started.agent_ids.len(), 2);
+                assert_ne!(started.agent_ids[0], started.agent_ids[1]);
+                let after = workspace.remote_workspaces(scope, cx);
+                assert_eq!((&after[0], &after[1].id), (&before[0], &before[1].id));
+                assert_eq!(after[1].tabs.len(), 2);
+                assert_eq!(&after[1].tabs[1], legacy);
+                let built = &after[1].tabs[0];
+                assert_eq!(built.id, tab.id);
+                assert!(built.started);
+                for (agent, id) in built.agents.iter().zip(&started.agent_ids) {
+                    assert_eq!(&agent.id, id);
+                    assert_eq!(agent.cwd, root.to_string_lossy());
+                    assert_eq!(agent.state, AgentState::Failed);
+                    assert_eq!(agent.light, None);
+                    assert!(!agent.running);
+                    assert_eq!(agent.mode, None);
+                    assert!(agent.dialogs.is_empty());
+                }
+                assert_eq!(workspace.start_remote_tab(&tab.id, window, cx), Ok(started));
+                assert_eq!(workspace.remote_workspaces(scope, cx), after);
+            },
+        );
+        cx.update(|cx| {
+            let inventory = inventory::list(cx);
+            assert_eq!(inventory.workspaces.len(), 4);
+            let first = &inventory.workspaces[1];
+            let second = &inventory.workspaces[3];
+            assert_eq!(first.root, second.root);
+            assert_ne!(first.id, second.id);
+            assert_ne!(first.tabs[0].id, second.tabs[0].id);
+            assert!(!first.tabs[0].started);
+            assert!(second.tabs[0].started);
+        });
+    }
 
     fn listening(cx: &mut App) {
         cx.update_global::<Bridge, _>(|bridge, _| {

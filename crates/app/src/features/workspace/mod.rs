@@ -50,6 +50,7 @@ use crate::shared::pane::{
 use crate::shared::ui;
 use gentle_core::background::{Background, Light};
 use gentle_core::commands::Screen;
+use gentle_core::remote::{inventory::tab_id, protocol as remote_protocol};
 
 mod actions;
 mod badge;
@@ -331,6 +332,9 @@ impl Tab {
 
 /// One named workspace.
 struct Space {
+    /// Runtime-only identity: assigned once, not derived from a mutable
+    /// name, root or position. The bridge uses it without a separate map.
+    remote_id: u64,
     name: String,
     root: PathBuf,
     last_active: u64,
@@ -347,7 +351,9 @@ struct Space {
 
 impl Space {
     fn new(name: String, root: PathBuf) -> Self {
+        static NEXT_REMOTE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            remote_id: NEXT_REMOTE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             name,
             root,
             last_active: workspaces::now(),
@@ -561,6 +567,33 @@ pub struct Workspace {
     focus: gpui_kit::FocusHandle,
 }
 
+#[cfg(test)]
+pub(crate) fn with_remote_test_workspace(
+    cx: &mut gpui::TestAppContext,
+    root: PathBuf,
+    tabs: Vec<SavedTab>,
+    body: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) {
+    let open = Space::new("Open".into(), root.clone());
+    let mut saved = Space::new("Saved".into(), root);
+    saved.tabs = tabs
+        .into_iter()
+        .enumerate()
+        .map(|(index, tab)| Tab {
+            id: index + 1,
+            pinned: tab.pinned,
+            state: TabState::Unbuilt(tab),
+        })
+        .collect();
+    tab_panel::tests::with_workspace(cx, vec![open, saved], 0, move |workspace, window, cx| {
+        let entity = cx.entity();
+        window.replace_root(cx, |window, cx| {
+            gpui_kit::base::Root::new(entity, window, cx)
+        });
+        body(workspace, window, cx);
+    });
+}
+
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
@@ -582,16 +615,11 @@ impl Workspace {
             .into_iter()
             .map(|w| {
                 restored.push((w.tabs, w.active_tab));
-                Space {
-                    name: w.name,
-                    root: w.root,
-                    last_active: w.last_active,
-                    tabs: Vec::new(),
-                    active: 0,
-                    previous: None,
-                    badge: w.badge,
-                    sidebar_expanded: w.sidebar_expanded,
-                }
+                let mut space = Space::new(w.name, w.root);
+                space.last_active = w.last_active;
+                space.badge = w.badge;
+                space.sidebar_expanded = w.sidebar_expanded;
+                space
             })
             .collect();
         let tab_search = cx.new(|cx| {
@@ -856,6 +884,51 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    pub(crate) fn remote_workspaces(
+        &self,
+        window_id: u64,
+        cx: &App,
+    ) -> Vec<remote_protocol::Workspace> {
+        self.spaces
+            .iter()
+            .map(|space| remote_protocol::Workspace {
+                id: format!("w{}", space.remote_id),
+                name: space.name.clone(),
+                root: space.root.to_string_lossy().into_owned(),
+                tabs: space
+                    .tabs
+                    .iter()
+                    .map(|tab| {
+                        let title = tab
+                            .focused()
+                            .map(|pane| self.pane_title(pane))
+                            .or_else(|| tab.state.saved_focused().map(sidebars::saved_title))
+                            .unwrap_or_default();
+                        remote_protocol::Tab {
+                            id: tab_id(window_id, tab.id),
+                            title: title.to_string(),
+                            started: tab.is_built(),
+                            agents: self
+                                .tab_agents(tab)
+                                .map(|session| {
+                                    session
+                                        .read(cx)
+                                        .remote_agent(Self::remote_agent_id(session))
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn remote_agent_id(session: &Entity<SessionView>) -> String {
+        // A live GPUI entity's generational id stays with the pane, even
+        // when focus, backend or conversation changes.
+        format!("a{}", session.entity_id().as_u64())
     }
 
     // ── Public hooks ────────────────────────────────────────────────────────
