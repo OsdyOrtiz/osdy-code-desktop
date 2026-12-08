@@ -6,5 +6,6 @@ pub mod devices;
 pub mod inventory;
 pub mod pairing;
 pub mod protocol;
+pub mod subscription;
 pub mod tailscale;
 pub mod wire;

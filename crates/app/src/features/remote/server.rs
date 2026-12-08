@@ -10,16 +10,17 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use gentle_core::remote::devices::Device;
 use gentle_core::remote::inventory::event_due;
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
 use gentle_core::remote::protocol::{
-    self, Desktop, DeviceInfo, DeviceRef, ErrorCode, Method, Paired, Request, VERSION, Welcome,
-    close,
+    self, Desktop, DeviceInfo, DeviceRef, ErrorCode, MAX_FRAME, Method, Paired, Request, VERSION,
+    Welcome, close,
 };
+use gentle_core::remote::subscription::{Conversation, Subscription};
 use serde_json::json;
 use tungstenite::handshake::server::{ErrorResponse, Request as Upgrade, Response};
 use tungstenite::protocol::WebSocketConfig;
@@ -37,7 +38,6 @@ const WRITE_WITHIN: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(200);
 /// Give workers a chance to send a close frame before cutting off the TCP stream.
 const GRACE: Duration = Duration::from_secs(2);
-const MAX_FRAME: usize = 1 << 20;
 const INVENTORY_WAIT: Duration = Duration::from_secs(2);
 pub const INVENTORY_QUEUE: usize = 16;
 
@@ -57,6 +57,8 @@ pub struct Shared {
     /// A broadcast slot, not a queue: slow phones pick up only the latest
     /// inventory, independently, and never make GPUI wait on a socket.
     pub latest_inventory: Mutex<Option<Arc<String>>>,
+    /// The UI updates only agents with a live connection holding their slot.
+    pub transcripts: Mutex<HashMap<String, Weak<Transcript>>>,
     /// The open pairing QR's code; `None` while no QR is open.
     pub pairing: Mutex<Option<Pairing>>,
     /// Where `pair` asks the computer's user to allow a phone.
@@ -77,15 +79,29 @@ pub struct Ask {
     pub answer: mpsc::Sender<bool>,
 }
 
+type Transcript = Mutex<Arc<Conversation>>;
+type TranscriptSlot = Arc<Transcript>;
+
+struct Follow {
+    transcript: TranscriptSlot,
+    subscription: Subscription,
+    snapshot: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InventoryOp {
     List,
     Start(String),
+    Follow(String),
 }
 
 pub enum InventoryReply {
     Agents(protocol::Agents),
     Started(protocol::Started),
+    Following {
+        agent_id: String,
+        transcript: TranscriptSlot,
+    },
     Error(ErrorCode, String),
 }
 
@@ -300,6 +316,7 @@ fn serve(
     let (mut heard, mut pinged) = (Instant::now(), Instant::now());
     let mut seen_inventory: Option<Arc<String>> = None;
     let mut last_event: Option<Instant> = None;
+    let mut follows = HashMap::<String, Follow>::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
@@ -310,6 +327,28 @@ fn serve(
                 CloseCode::from(close::UNAUTHORIZED),
                 "This device was revoked",
             );
+        }
+        for (agent, follow) in &mut follows {
+            let current = lock(&follow.transcript).clone();
+            if let Some(frame) = follow.subscription.observe(
+                agent,
+                current,
+                Instant::now(),
+                std::mem::take(&mut follow.snapshot),
+            ) {
+                if !deliver(
+                    &mut socket,
+                    Message::text(frame.text),
+                    stop,
+                    device.as_deref(),
+                    &identity.shared,
+                ) {
+                    return;
+                }
+                if frame.is_patch {
+                    follow.subscription.patch_delivered(Instant::now());
+                }
+            }
         }
         if device.is_some() && last_event.is_none_or(|time| event_due(time.elapsed())) {
             let latest = lock(&identity.shared.latest_inventory).clone();
@@ -337,7 +376,8 @@ fn serve(
             Ok(Message::Text(text)) => {
                 heard = Instant::now();
                 let opening = device.is_none();
-                let (frame, closing) = answer(text.as_str(), &mut device, identity, stop);
+                let (frame, closing) =
+                    answer(text.as_str(), &mut device, identity, stop, &mut follows);
                 if opening && device.is_some() {
                     lock(connections).get_mut(&id).unwrap().device = device.clone();
                     seen_inventory = lock(&identity.shared.latest_inventory).clone();
@@ -397,6 +437,7 @@ fn answer(
     device: &mut Option<String>,
     identity: &Identity,
     stop: &Arc<AtomicBool>,
+    follows: &mut HashMap<String, Follow>,
 ) -> (String, Option<(u16, &'static str)>) {
     let request = match Request::parse(text) {
         Ok(request) => request,
@@ -462,21 +503,40 @@ fn answer(
             },
         ) => pair(&request.id, &code, phone, device, identity, stop),
         (false, _) => (unauthorized(id), None),
-        (true, method @ (Method::ListAgents | Method::StartTab { .. })) => {
+        (true, Method::Unsubscribe { agent_id }) => {
+            follows.remove(&agent_id);
+            (protocol::result(&request.id, &json!({})), None)
+        }
+        (
+            true,
+            method @ (Method::ListAgents | Method::StartTab { .. } | Method::Subscribe { .. }),
+        ) => {
             let op = match method {
                 Method::StartTab { tab_id } => InventoryOp::Start(tab_id),
+                Method::Subscribe { agent_id } => InventoryOp::Follow(agent_id),
                 _ => InventoryOp::List,
             };
-            (
-                ask_inventory(
-                    &request.id,
-                    op,
-                    device.as_deref().unwrap(),
-                    &identity.shared,
-                    stop,
-                ),
-                None,
-            )
+            let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
+            let frame = match reply {
+                InventoryReply::Agents(agents) => protocol::result(&request.id, &agents),
+                InventoryReply::Started(started) => protocol::result(&request.id, &started),
+                InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
+                InventoryReply::Following {
+                    agent_id,
+                    transcript,
+                } => {
+                    // The loop delivers this reply before sending the snapshot.
+                    let follow = follows.entry(agent_id).or_insert_with(|| Follow {
+                        transcript: transcript.clone(),
+                        subscription: Subscription::default(),
+                        snapshot: true,
+                    });
+                    follow.transcript = transcript;
+                    follow.snapshot = true;
+                    protocol::result(&request.id, &json!({}))
+                }
+            };
+            (frame, None)
         }
         (true, _) => (
             protocol::error(id, ErrorCode::Unsupported, "Not available yet", None),
@@ -486,12 +546,11 @@ fn answer(
 }
 
 fn ask_inventory(
-    id: &str,
     op: InventoryOp,
     device: &str,
     shared: &Shared,
     stop: &Arc<AtomicBool>,
-) -> String {
+) -> InventoryReply {
     let (answer, reply) = mpsc::channel();
     let deadline = Instant::now() + INVENTORY_WAIT;
     let ask = InventoryAsk {
@@ -508,21 +567,15 @@ fn ask_inventory(
                 break;
             }
             match reply.recv_timeout(remaining.min(TICK)) {
-                Ok(InventoryReply::Agents(agents)) => return protocol::result(id, &agents),
-                Ok(InventoryReply::Started(started)) => return protocol::result(id, &started),
-                Ok(InventoryReply::Error(code, message)) => {
-                    return protocol::error(Some(id), code, &message, None);
-                }
+                Ok(reply) => return reply,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     }
-    protocol::error(
-        Some(id),
+    InventoryReply::Error(
         ErrorCode::NotReady,
-        "The desktop did not answer in time",
-        None,
+        "The desktop did not answer in time".into(),
     )
 }
 
@@ -696,13 +749,14 @@ mod tests {
     type Client = WebSocket<MaybeTlsStream<TcpStream>>;
 
     /// A data folder with one paired phone whose token is `secret`.
-    fn folder(name: &str) -> PathBuf {
+    fn folder(name: &str) -> FixtureFolder {
         let dir = std::env::temp_dir().join(format!(
             "osdy-remote-{name}-{}-{:?}",
             std::process::id(),
             std::time::SystemTime::now()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = FixtureFolder(dir);
         let store = json!({"devices": [{
             "id": "d1", "name": "Pixel 8", "platform": "android",
             "tokenSha256": token_hash("secret"), "pairedAtMs": 1
@@ -745,6 +799,7 @@ mod tests {
         let shared = Arc::new(Shared {
             inventory,
             latest_inventory: Mutex::new(None),
+            transcripts: Default::default(),
             pairing: Mutex::new(None),
             asks,
             paired,
@@ -822,11 +877,23 @@ mod tests {
         json!({"id": "h", "method": "hello", "params": {"protocol": 1, "token": token}})
     }
 
-    struct InventoryFolder(PathBuf);
+    struct FixtureFolder(PathBuf);
 
-    impl Drop for InventoryFolder {
+    impl std::ops::Deref for FixtureFolder {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for FixtureFolder {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
+            if let Err(error) = std::fs::remove_dir_all(&self.0)
+                && !std::thread::panicking()
+            {
+                panic!("could not remove fixture {}: {error}", self.display());
+            }
         }
     }
 
@@ -853,9 +920,9 @@ mod tests {
 
     #[test]
     fn authenticated_list_agents_returns_the_ui_inventory() {
-        let dir = InventoryFolder(folder("inventory"));
+        let dir = folder("inventory");
         let (tx, rx) = async_channel::bounded::<InventoryAsk>(1);
-        let (server, _, _, _) = start_with_inventory(&dir.0, tx);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
         let mut client = authenticate(&server);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -879,9 +946,9 @@ mod tests {
 
     #[test]
     fn start_tab_returns_agent_ids_or_not_found() {
-        let dir = InventoryFolder(folder("start-tab"));
+        let dir = folder("start-tab");
         let (tx, rx) = async_channel::bounded::<InventoryAsk>(1);
-        let (server, _, _, _) = start_with_inventory(&dir.0, tx);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
         let mut client = authenticate(&server);
         for (tab, expected) in [
             (
@@ -923,9 +990,9 @@ mod tests {
 
     #[test]
     fn an_unresponsive_ui_returns_not_ready() {
-        let dir = InventoryFolder(folder("unresponsive-ui"));
+        let dir = folder("unresponsive-ui");
         let (tx, _rx) = async_channel::bounded::<InventoryAsk>(1);
-        let (server, _, _, _) = start_with_inventory(&dir.0, tx);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
         let mut client = authenticate(&server);
         send(&mut client, json!({"id": "l", "method": "list_agents"}));
         assert_eq!(
@@ -936,8 +1003,8 @@ mod tests {
 
     #[test]
     fn inventory_events_reach_all_authenticated_phones_and_coalesce() {
-        let dir = InventoryFolder(folder("inventory-events"));
-        let (server, shared, _, _) = start_sharing(&dir.0);
+        let dir = folder("inventory-events");
+        let (server, shared, _, _) = start_sharing(&dir);
         let mut first = authenticate(&server);
         let mut second = authenticate(&server);
         let mut guest = connect(&server);
@@ -964,6 +1031,148 @@ mod tests {
         );
     }
 
+    fn follow_request(id: &str, method: &str, agent: &str) -> Value {
+        json!({"id": id, "method": method, "params": {"agentId": agent}})
+    }
+
+    fn conversation(id: u64, text: &str, running: bool) -> Arc<Conversation> {
+        Arc::new(Conversation {
+            id,
+            items: vec![gentle_core::remote::wire::Item::User {
+                text: text.into(),
+                truncated: false,
+            }],
+            running,
+        })
+    }
+
+    fn following_phone() -> (FixtureFolder, Server, Client, TranscriptSlot) {
+        let dir = folder("following");
+        let (tx, rx) = async_channel::bounded::<InventoryAsk>(1);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let slot = Arc::new(Mutex::new(conversation(42, "initial", false)));
+        let fake = slot.clone();
+        std::thread::spawn(move || {
+            while let Ok(ask) = rx.recv_blocking() {
+                let answer = match ask.op {
+                    InventoryOp::Follow(agent_id) if agent_id == "a1" => {
+                        InventoryReply::Following {
+                            agent_id,
+                            transcript: fake.clone(),
+                        }
+                    }
+                    InventoryOp::Follow(agent) => {
+                        InventoryReply::Error(ErrorCode::NotFound, format!("No agent {agent}"))
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                let _ = ask.answer.send(answer);
+            }
+        });
+        let client = authenticate(&server);
+        (dir, server, client, slot)
+    }
+
+    fn snapshot(epoch: u64, text: &str) -> Value {
+        json!({"event": "snapshot", "data": {"agentId": "a1", "epoch": epoch, "omitted": 0,
+            "items": [{"kind": "user", "text": text}]}})
+    }
+
+    fn patch(epoch: u64, text: &str, running: bool) -> Value {
+        json!({"event": "patch", "data": {"agentId": "a1", "epoch": epoch, "from": 0,
+            "items": [{"kind": "user", "text": text}], "running": running}})
+    }
+
+    fn subscribe(client: &mut Client) {
+        send(client, follow_request("s", "subscribe", "a1"));
+        assert_eq!(reply(client), json!({"id": "s", "result": {}}));
+        assert_eq!(reply(client), snapshot(1, "initial"));
+    }
+
+    #[test]
+    fn subscribe_needs_authentication_and_a_known_agent() {
+        let (_dir, server, mut phone, _) = following_phone();
+        let mut guest = connect(&server);
+        send(&mut guest, follow_request("s", "subscribe", "a1"));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id": "s", "error": {"code": "unauthorized",
+            "message":"Say hello with a paired device's token first"}})
+        );
+        send(&mut phone, follow_request("m", "subscribe", "missing"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id": "m", "error":{"code":"not_found","message":"No agent missing"}})
+        );
+        subscribe(&mut phone);
+    }
+
+    #[test]
+    fn subscribed_phone_gets_snapshot_then_patch_and_a_new_epoch() {
+        let (_dir, _server, mut phone, state) = following_phone();
+        subscribe(&mut phone);
+        *lock(&state) = conversation(42, "updated", true);
+        assert_eq!(reply(&mut phone), patch(1, "updated", true));
+        *lock(&state) = conversation(43, "updated", true);
+        assert_eq!(reply(&mut phone), snapshot(2, "updated"));
+        *lock(&state) = conversation(43, "updated", false);
+        assert_eq!(
+            reply(&mut phone),
+            json!({"event":"patch","data":{
+                "agentId":"a1", "epoch":2, "from":1, "items":[], "running":false,
+            }})
+        );
+    }
+
+    fn assert_no_transcript(client: &mut Client) {
+        let MaybeTlsStream::Plain(stream) = client.get_ref() else {
+            panic!("expected loopback TCP");
+        };
+        stream.set_read_timeout(Some(TICK * 2)).unwrap();
+        assert!(matches!(client.read(), Err(error) if idle(&error)));
+        let MaybeTlsStream::Plain(stream) = client.get_ref() else {
+            unreachable!()
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+    }
+
+    #[test]
+    fn unsubscribe_and_disconnect_are_local_to_each_phone() {
+        let (_dir, server, mut first, state) = following_phone();
+        let mut second = authenticate(&server);
+        subscribe(&mut first);
+        subscribe(&mut second);
+        send(&mut first, follow_request("u", "unsubscribe", "a1"));
+        assert_eq!(reply(&mut first), json!({"id":"u","result":{}}));
+        send(&mut first, follow_request("u", "unsubscribe", "missing"));
+        assert_eq!(reply(&mut first), json!({"id":"u","result":{}}));
+        *lock(&state) = conversation(42, "live", true);
+        assert_eq!(reply(&mut second), patch(1, "live", true));
+        assert_no_transcript(&mut first);
+        drop(second);
+        let mut reconnected = authenticate(&server);
+        assert_no_transcript(&mut reconnected);
+    }
+
+    #[test]
+    fn a_busy_subscribed_phone_gets_the_final_state_within_the_rate_cap() {
+        let (_dir, _server, mut phone, state) = following_phone();
+        subscribe(&mut phone);
+        let started = Instant::now();
+        *lock(&state) = conversation(42, "first", true);
+        // Wake the connection instead of relying on its 200 ms read tick.
+        phone.send(Message::Pong(Default::default())).unwrap();
+        assert_eq!(reply(&mut phone), patch(1, "first", true));
+        *lock(&state) = conversation(42, "intermediate", true);
+        *lock(&state) = conversation(42, "final", false);
+        phone.send(Message::Pong(Default::default())).unwrap();
+        assert_eq!(reply(&mut phone), patch(1, "final", false));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_no_transcript(&mut phone);
+    }
+
     #[test]
     fn a_paired_token_is_welcomed() {
         let dir = folder("welcome");
@@ -974,7 +1183,6 @@ mod tests {
             reply(&mut client),
             json!({"id": "h", "result": {"device": {"id": "d1"}, "desktop": {"name": "Osdy's Mac", "version": "9.9.9"}}})
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -995,7 +1203,6 @@ mod tests {
         send(&mut client, hello("secret"));
         assert_eq!(reply(&mut client)["error"]["code"], "unauthorized");
         assert_eq!(closed_with(&mut client), CloseCode::from(4001));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1011,7 +1218,6 @@ mod tests {
         assert_eq!(error["error"]["code"], "unsupported_protocol");
         assert_eq!(error["error"]["data"], json!({"supported": [1]}));
         assert_eq!(closed_with(&mut client), CloseCode::from(4003));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1027,7 +1233,6 @@ mod tests {
         // The connection stays open for the hello.
         send(&mut client, hello("secret"));
         assert_eq!(reply(&mut client)["result"]["device"]["id"], "d1");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1041,7 +1246,6 @@ mod tests {
             (&error["id"], &error["error"]["code"]),
             (&Value::Null, &json!("bad_request"))
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1055,7 +1259,6 @@ mod tests {
         );
         assert_eq!(reply(&mut client)["error"]["code"], "pairing_expired");
         assert_eq!(closed_with(&mut client), CloseCode::from(4002));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1086,12 +1289,13 @@ mod tests {
             paired["result"]["desktop"],
             json!({"name": "Osdy's Mac", "version": "9.9.9"})
         );
-        // The connection is authenticated: other methods pass the gate.
-        send(
-            &mut client,
-            json!({"id": "2", "method": "subscribe", "params": {"agentId": "a1"}}),
+        // The connection is authenticated: subscribe reaches the desktop
+        // request path, but this fixture has no UI to answer it.
+        send(&mut client, follow_request("2", "subscribe", "a1"));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "2", "error": {"code": "not_ready", "message": "The desktop did not answer in time"}})
         );
-        assert_eq!(reply(&mut client)["error"]["code"], "unsupported");
         // The store keeps the token's hash, never the token.
         let store = std::fs::read_to_string(dir.join("remote-devices.json")).unwrap();
         assert!(!store.contains(&token));
@@ -1106,7 +1310,6 @@ mod tests {
         let mut again = connect(&server);
         send(&mut again, hello(&token));
         assert_eq!(reply(&mut again)["result"]["device"]["id"], json!(id));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1127,7 +1330,6 @@ mod tests {
         screen.join().unwrap();
         assert_eq!(std::fs::read(&store).unwrap(), before);
         assert!(heard.is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1149,7 +1351,6 @@ mod tests {
         send(&mut second, pair("qr-code"));
         assert_eq!(reply(&mut second)["error"]["code"], "pairing_expired");
         assert_eq!(closed_with(&mut second), CloseCode::from(4002));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1161,7 +1362,6 @@ mod tests {
         reply(&mut client);
         lock(&shared.revoked).insert("d1".into());
         assert_eq!(closed_with(&mut client), CloseCode::from(4001));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1173,7 +1373,6 @@ mod tests {
             panic!("expected an HTTP refusal, got {refused:?}");
         };
         assert_eq!(response.status(), 404);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1192,7 +1391,6 @@ mod tests {
             json!({"id": "p", "error": {"code": "unauthorized", "message": "Say hello with a paired device's token first"}})
         );
         assert_eq!(std::fs::read(&store).unwrap(), before);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1206,7 +1404,6 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(closed_with(&mut client), CloseCode::from(4008));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1218,7 +1415,6 @@ mod tests {
         reply(&mut client);
         client.send(Message::binary(vec![1, 2, 3])).unwrap();
         assert_eq!(closed_with(&mut client), CloseCode::Unsupported);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1261,6 +1457,7 @@ mod tests {
             shared: Arc::new(Shared {
                 inventory: async_channel::bounded(INVENTORY_QUEUE).0,
                 latest_inventory: Mutex::new(None),
+                transcripts: Default::default(),
                 pairing: Mutex::new(None),
                 asks: async_channel::unbounded().0,
                 paired: async_channel::unbounded().0,
@@ -1320,7 +1517,6 @@ mod tests {
         drop(server);
         std::thread::sleep(Duration::from_secs(2));
         assert_dropped(&mut client);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1332,7 +1528,6 @@ mod tests {
         std::thread::sleep(GRACE + Duration::from_secs(1));
         assert_dropped(&mut client);
         drop(server);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A phone sending a frame a byte at a time keeps the desktop's read
@@ -1380,7 +1575,6 @@ mod tests {
                 "the trickling phone is still connected"
             );
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1391,7 +1585,6 @@ mod tests {
         std::thread::sleep(WRITE_WITHIN + Duration::from_secs(3));
         assert_dropped(&mut client);
         drop(server);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1410,6 +1603,5 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "still listening");
             std::thread::sleep(Duration::from_millis(50));
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

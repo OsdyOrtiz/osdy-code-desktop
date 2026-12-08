@@ -925,6 +925,14 @@ impl Workspace {
             .collect()
     }
 
+    pub(crate) fn remote_session(&self, agent_id: &str) -> Option<&Entity<SessionView>> {
+        self.spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .flat_map(|tab| self.tab_agents(tab))
+            .find(|session| Self::remote_agent_id(session) == agent_id)
+    }
+
     fn remote_agent_id(session: &Entity<SessionView>) -> String {
         // A live GPUI entity's generational id stays with the pane, even
         // when focus, backend or conversation changes.

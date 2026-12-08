@@ -44,8 +44,10 @@ Desktop → phone, its response (`id` echoed; `null` when the frame had no `id`)
 Desktop → phone, an event (no `id`):
 
 ```json
-{"event": "patch", "data": {"agentId": "a3", "epoch": 2, "from": 41, "items": []}}
+{"event": "patch", "data": {"agentId": "a3", "epoch": 2, "from": 41, "items": [], "running": true}}
 ```
+
+The desktop keeps transcript frames within 1 MiB by omitting older items from a snapshot and replacing an oversized patch with a fitted snapshot in the same epoch.
 
 ## Opening a connection
 
@@ -70,7 +72,7 @@ Once `pair` or `hello` succeeds, the connection is authenticated, and every othe
 | --- | --- | --- | --- |
 | `list_agents` | — | `{workspaces: [Workspace]}` | `not_ready` |
 | `start_tab` | `tabId` | `{agentIds: [string]}`. Builds an existing restored tab, so its agents start; does not create tabs. | `not_found`, `not_ready` |
-| `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found` |
+| `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found`, `not_ready` |
 | `unsubscribe` | `agentId` | `{}` | — |
 | `prompt` | `agentId`, `text` | `{}`. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
 | `stop` | `agentId` | `{}` | `not_found` |
@@ -80,6 +82,8 @@ Once `pair` or `hello` succeeds, the connection is authenticated, and every othe
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Opens the conversation in a new agent tab; one already open returns its tab. | `not_found` |
 | `register_push` | `expoToken: string \| null` (`null` stops pushes) | `{}` | `bad_request` |
 
+Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript events for that agent. Reconnecting requires subscribing again.
+
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop applies the mode exactly as its own permission picker does.
 
 ## Events
@@ -88,7 +92,7 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 | --- | --- | --- |
 | `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
 | `snapshot` | `{agentId, epoch, omitted, items: [Item]}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
-| `patch` | `{agentId, epoch, from, items: [Item], running}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. At most 10 per second per agent. |
+| `patch` | `{agentId, epoch, from, items: [Item], running}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every connection. |
 | `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled. |
 
@@ -145,7 +149,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
 | `not_found` | The workspace, tab, agent, session or request doesn't exist. |
-| `not_ready` | The agent is still starting or failed to start; the desktop didn't answer an inventory request in time; or the tab must first be opened on the desktop to repair its saved layout. |
+| `not_ready` | The agent is still starting or failed to start; the desktop didn't answer an inventory or subscribe request in time; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | The dialog was already answered, timed out or was cancelled. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |
 | `unauthorized` | Any request before `pair` or `hello` succeeds. |

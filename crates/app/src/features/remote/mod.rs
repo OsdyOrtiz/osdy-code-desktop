@@ -84,6 +84,7 @@ impl Bridge {
         let shared = Arc::new(Shared {
             inventory,
             latest_inventory: Mutex::new(None),
+            transcripts: Default::default(),
             pairing: Mutex::new(None),
             asks,
             paired,
@@ -466,6 +467,11 @@ mod tests {
             assert_ne!(first.tabs[0].id, second.tabs[0].id);
             assert!(!first.tabs[0].started);
             assert!(second.tabs[0].started);
+            let agent = &second.tabs[0].agents[0];
+            let transcript = inventory::transcript(&agent.id, cx).expect("live agent transcript");
+            assert!(transcript.items.is_empty());
+            assert_eq!(transcript.running, agent.running);
+            assert!(inventory::transcript("missing", cx).is_none());
         });
     }
 

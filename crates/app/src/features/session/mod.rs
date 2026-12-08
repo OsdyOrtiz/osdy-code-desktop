@@ -524,6 +524,15 @@ impl SessionView {
         &self.cwd
     }
 
+    /// Read the remote transcript without consuming the view's dirty marker.
+    pub(crate) fn remote_transcript(&self) -> (&[gentle_core::transcript::Item], bool, u64) {
+        (
+            &self.transcript.items,
+            self.is_running(),
+            self.conversation(),
+        )
+    }
+
     pub(crate) fn remote_agent(&self, id: String) -> gentle_core::remote::protocol::Agent {
         use gentle_core::background::Light;
         use gentle_core::remote::protocol::{Agent, AgentState, Dialog, DialogKind};

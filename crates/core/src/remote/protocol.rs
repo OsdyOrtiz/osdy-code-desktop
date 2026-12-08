@@ -14,6 +14,9 @@ use crate::gentle_state::PermissionMode;
 /// The protocol version this desktop speaks.
 pub const VERSION: u32 = 1;
 
+/// Maximum size in bytes of a WebSocket text frame.
+pub const MAX_FRAME: usize = 1 << 20;
+
 /// WebSocket close codes the desktop ends a connection with.
 pub mod close {
     /// Unknown or revoked token, or the device was revoked while connected.
