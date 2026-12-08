@@ -177,9 +177,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let index = self.append_pane_tab(self.current, pane);
+        self.activate(index, window, cx);
+    }
+
+    fn append_pane_tab(&mut self, space: usize, pane: PaneId) -> usize {
         let id = self.alloc_id();
-        let space = self.space_mut();
-        space.tabs.push(Tab {
+        let tabs = &mut self.spaces[space].tabs;
+        tabs.push(Tab {
             id,
             pinned: false,
             state: TabState::Built {
@@ -187,8 +192,7 @@ impl Workspace {
                 focused: pane,
             },
         });
-        let index = space.tabs.len() - 1;
-        self.activate(index, window, cx);
+        tabs.len() - 1
     }
 
     /// Approximate on-screen size of each pane in the current tab.
@@ -969,6 +973,31 @@ impl Workspace {
         Ok(remote_protocol::Started {
             agent_ids: self.tab_agents(tab).map(Self::remote_agent_id).collect(),
         })
+    }
+
+    pub(crate) fn resume_remote_tab(
+        &mut self,
+        workspace_id: &str,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<remote_protocol::Resumed, remote_protocol::ErrorCode> {
+        let space = self
+            .remote_space_index(workspace_id)
+            .ok_or(remote_protocol::ErrorCode::NotFound)?;
+        let cwd = self.spaces[space].root.clone();
+        let pane = self.new_agent_pane(cwd, None, Some(path), false, window, cx);
+        let index = self.append_pane_tab(space, pane);
+        let tab = &self.spaces[space].tabs[index];
+        self.start_tab_agents(tab, window, cx);
+        let scope = window.window_handle().window_id().as_u64();
+        let result = remote_protocol::Resumed {
+            tab_id: tab_id(scope, tab.id),
+            agent_ids: self.tab_agents(tab).map(Self::remote_agent_id).collect(),
+        };
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(result)
     }
 
     /// Focus the active tab's focused pane, or the workspace's own root

@@ -78,9 +78,11 @@ Once `pair` or `hello` succeeds, the connection is authenticated, and every othe
 | `stop` | `agentId` | `{}` | `not_found`, `not_ready` |
 | `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` once written to the backend. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. If writing fails, the dialog stays pending. A desktop-only dialog returns `not_found`. | `not_found`, `stale_request`, `bad_request`, `not_ready` |
 | `set_permission_mode` | `agentId`, `mode: "normal" \| "auto" \| "yolo" \| "super-yolo"` | `{mode, persisted}` | `not_found`, `not_ready`, `unsupported` |
-| `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, 50 per page | `not_found` |
-| `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Opens the conversation in a new agent tab; one already open returns its tab. | `not_found` |
+| `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
+| `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. Neither changes the desktop's selection. | `not_found`, `not_ready` |
 | `register_push` | `expoToken: string \| null` (`null` stops pushes) | `{}` | `bad_request` |
+
+Omit `cursor` for the first page of `list_sessions`. Pass `nextCursor` back unchanged for the next page; it is absent on the last page. A cursor is an opaque offset, not a snapshot: the listing can change between requests. An invalid or out-of-range cursor returns `bad_request`. A page that cannot fit the frame limit returns `not_ready`.
 
 Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript events for that agent. Reconnecting requires subscribing again.
 
@@ -119,7 +121,7 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 
 `mode` is `null` when that agent's Gentle Shell doesn't report it. The ids (`Workspace.id`, `Tab.id`, `Agent.id`) are opaque and last while the desktop app runs; after reconnecting, the phone calls `list_agents` again.
 
-**Session:** `{id, title, modified, messageCount?, tabId?}`. `title` is the conversation's name, or its first message when it has none. `modified` is ISO 8601. `tabId` is set when a tab already has it open.
+**Session:** `{id, title, modified, messageCount?, tabId?}`. `title` is the conversation's name, or its first message when it has none. `modified` is ISO 8601 in UTC. `messageCount` is included when known. `tabId` is set when a tab already has it open, including a restored tab that has not started.
 
 **Dialog:**
 

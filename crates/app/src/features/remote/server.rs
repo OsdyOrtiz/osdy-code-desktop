@@ -97,6 +97,14 @@ pub enum InventoryOp {
     List,
     Start(String),
     Follow(String),
+    ListSessions {
+        workspace_id: String,
+        cursor: Option<String>,
+    },
+    ResumeSession {
+        workspace_id: String,
+        session_id: String,
+    },
 }
 
 pub enum InventoryReply {
@@ -104,6 +112,8 @@ pub enum InventoryReply {
     ModeSet(protocol::ModeSet),
     Agents(protocol::Agents),
     Started(protocol::Started),
+    Sessions(protocol::Sessions),
+    Resumed(protocol::Resumed),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -114,18 +124,48 @@ pub enum InventoryReply {
 pub struct InventoryAsk {
     pub op: InventoryOp,
     pub answer: mpsc::Sender<InventoryReply>,
-    deadline: Instant,
+    // None only while processing on the background executor.
+    deadline: Arc<Mutex<Option<Instant>>>,
     stop: Arc<AtomicBool>,
     device: String,
 }
 
 impl InventoryAsk {
+    pub(super) fn new(
+        op: InventoryOp,
+        stop: &Arc<AtomicBool>,
+        device: &str,
+    ) -> (Self, mpsc::Receiver<InventoryReply>) {
+        let (answer, reply) = mpsc::channel();
+        let ask = Self {
+            op,
+            answer,
+            deadline: Arc::new(Mutex::new(Some(Instant::now() + INVENTORY_WAIT))),
+            stop: stop.clone(),
+            device: device.to_owned(),
+        };
+        (ask, reply)
+    }
+
     /// Don't start a tab for a request that expired in the GPUI queue, or
     /// for a connection whose server stopped or whose device was revoked.
     pub fn is_current(&self, shared: &Shared) -> bool {
-        Instant::now() < self.deadline
+        lock(&self.deadline).is_none_or(|deadline| Instant::now() < deadline)
             && !self.stop.load(Ordering::Relaxed)
             && !is_revoked(Some(&self.device), shared)
+    }
+
+    pub fn begin_scan(&self) -> bool {
+        let mut deadline = lock(&self.deadline);
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        *deadline = None;
+        true
+    }
+
+    pub fn await_ui(&self) {
+        *lock(&self.deadline) = Some(Instant::now() + INVENTORY_WAIT);
     }
 }
 
@@ -575,12 +615,28 @@ fn answer(
             | Method::Prompt { .. }
             | Method::Stop { .. }
             | Method::Answer { .. }
-            | Method::SetPermissionMode { .. }),
+            | Method::SetPermissionMode { .. }
+            | Method::ListSessions { .. }
+            | Method::ResumeSession { .. }),
         ) => {
             let op = match method {
                 Method::StartTab { tab_id } => InventoryOp::Start(tab_id),
                 Method::Subscribe { agent_id } => InventoryOp::Follow(agent_id),
                 Method::ListAgents => InventoryOp::List,
+                Method::ListSessions {
+                    workspace_id,
+                    cursor,
+                } => InventoryOp::ListSessions {
+                    workspace_id,
+                    cursor,
+                },
+                Method::ResumeSession {
+                    workspace_id,
+                    session_id,
+                } => InventoryOp::ResumeSession {
+                    workspace_id,
+                    session_id,
+                },
                 method => InventoryOp::Control(method),
             };
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
@@ -589,6 +645,20 @@ fn answer(
                 InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
                 InventoryReply::Agents(agents) => protocol::result(&request.id, &agents),
                 InventoryReply::Started(started) => protocol::result(&request.id, &started),
+                InventoryReply::Sessions(sessions) => {
+                    let result = protocol::result(&request.id, &sessions);
+                    if result.len() > MAX_FRAME {
+                        protocol::error(
+                            id,
+                            ErrorCode::NotReady,
+                            "The session page exceeds the frame limit",
+                            None,
+                        )
+                    } else {
+                        result
+                    }
+                }
+                InventoryReply::Resumed(resumed) => protocol::result(&request.id, &resumed),
                 InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
                 InventoryReply::Following {
                     agent_id,
@@ -620,22 +690,17 @@ fn ask_inventory(
     shared: &Shared,
     stop: &Arc<AtomicBool>,
 ) -> InventoryReply {
-    let (answer, reply) = mpsc::channel();
-    let deadline = Instant::now() + INVENTORY_WAIT;
-    let ask = InventoryAsk {
-        op,
-        answer,
-        deadline,
-        stop: stop.clone(),
-        device: device.to_owned(),
-    };
+    let (ask, reply) = InventoryAsk::new(op, stop, device);
+    let deadline = ask.deadline.clone();
     if ask.is_current(shared) && shared.inventory.try_send(ask).is_ok() {
         while !stop.load(Ordering::Relaxed) && !is_revoked(Some(device), shared) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let wait = lock(&deadline).map_or(TICK, |deadline| {
+                deadline.saturating_duration_since(Instant::now()).min(TICK)
+            });
+            if wait.is_zero() {
                 break;
             }
-            match reply.recv_timeout(remaining.min(TICK)) {
+            match reply.recv_timeout(wait) {
                 Ok(reply) => return reply,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -813,19 +878,14 @@ mod tests {
     use tungstenite::stream::MaybeTlsStream;
     use tungstenite::{Message, WebSocket};
 
+    use super::super::FixtureFolder;
     use super::*;
 
     type Client = WebSocket<MaybeTlsStream<TcpStream>>;
 
     /// A data folder with one paired phone whose token is `secret`.
     fn folder(name: &str) -> FixtureFolder {
-        let dir = std::env::temp_dir().join(format!(
-            "osdy-remote-{name}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dir = FixtureFolder(dir);
+        let dir = FixtureFolder::new(name);
         let store = json!({"devices": [{
             "id": "d1", "name": "Pixel 8", "platform": "android",
             "tokenSha256": token_hash("secret"), "pairedAtMs": 1
@@ -947,26 +1007,6 @@ mod tests {
         json!({"id": "h", "method": "hello", "params": {"protocol": 1, "token": token}})
     }
 
-    struct FixtureFolder(PathBuf);
-
-    impl std::ops::Deref for FixtureFolder {
-        type Target = Path;
-
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for FixtureFolder {
-        fn drop(&mut self) {
-            if let Err(error) = std::fs::remove_dir_all(&self.0)
-                && !std::thread::panicking()
-            {
-                panic!("could not remove fixture {}: {error}", self.display());
-            }
-        }
-    }
-
     fn authenticate(server: &Server) -> Client {
         let mut client = connect(server);
         send(&mut client, hello("secret"));
@@ -1055,6 +1095,127 @@ mod tests {
                 ask.answer.send(answer).unwrap();
             }
             assert_eq!(reply(&mut client), expected);
+        }
+    }
+
+    #[test]
+    fn remote_session_requests_require_authentication_and_report_errors() {
+        let dir = folder("session-errors");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        let mut phone = authenticate(&server);
+        for (method, params, code, message) in [
+            (
+                "list_sessions",
+                json!({"workspaceId":"missing"}),
+                ErrorCode::NotFound,
+                "No workspace missing",
+            ),
+            (
+                "list_sessions",
+                json!({"workspaceId":"w1","cursor":"invalid"}),
+                ErrorCode::BadRequest,
+                "Invalid session cursor",
+            ),
+            (
+                "resume_session",
+                json!({"workspaceId":"missing","sessionId":"s1"}),
+                ErrorCode::NotFound,
+                "No workspace missing",
+            ),
+            (
+                "resume_session",
+                json!({"workspaceId":"w1","sessionId":"missing"}),
+                ErrorCode::NotFound,
+                "No session missing",
+            ),
+        ] {
+            let frame = json!({"id":"r","method":method,"params":params});
+            send(&mut guest, frame.clone());
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"r","error":{"code":"unauthorized","message":"Say hello with a paired device's token first"}})
+            );
+            assert!(requests.is_empty());
+            send(&mut phone, frame);
+            let until = Instant::now() + Duration::from_millis(300);
+            while requests.is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Ok(ask) = requests.try_recv() {
+                ask.answer
+                    .send(InventoryReply::Error(code, message.into()))
+                    .unwrap();
+            }
+            assert_eq!(
+                reply(&mut phone),
+                json!({"id":"r","error":{"code":code,"message":message}})
+            );
+        }
+    }
+
+    #[test]
+    fn session_history_uses_the_same_reply_channel_after_the_gpui_wait() {
+        let dir = folder("session-results");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        for (method, params, op, answer, expected) in [
+            (
+                "list_sessions",
+                json!({"workspaceId":"w1","cursor":"50"}),
+                InventoryOp::ListSessions {
+                    workspace_id: "w1".into(),
+                    cursor: Some("50".into()),
+                },
+                InventoryReply::Sessions(protocol::Sessions {
+                    sessions: vec![protocol::Session {
+                        id: "s1".into(),
+                        title: "History".into(),
+                        modified: "2024-02-29T23:59:59.456Z".into(),
+                        message_count: None,
+                        tab_id: Some("t1".into()),
+                    }],
+                    next_cursor: Some("100".into()),
+                }),
+                json!({"id":"r","result":{"sessions":[{"id":"s1","title":"History","modified":"2024-02-29T23:59:59.456Z","tabId":"t1"}],"nextCursor":"100"}}),
+            ),
+            (
+                "resume_session",
+                json!({"workspaceId":"w1","sessionId":"s1"}),
+                InventoryOp::ResumeSession {
+                    workspace_id: "w1".into(),
+                    session_id: "s1".into(),
+                },
+                InventoryReply::Resumed(protocol::Resumed {
+                    tab_id: "t1".into(),
+                    agent_ids: vec!["a1".into()],
+                }),
+                json!({"id":"r","result":{"tabId":"t1","agentIds":["a1"]}}),
+            ),
+        ] {
+            send(
+                &mut phone,
+                json!({"id":"r","method":method,"params":params}),
+            );
+            let until = Instant::now() + Duration::from_secs(1);
+            let ask = loop {
+                if let Ok(ask) = requests.try_recv() {
+                    break ask;
+                }
+                assert!(Instant::now() < until, "missing GPUI request for {method}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(ask.op, op);
+            assert!(ask.begin_scan());
+            if method == "list_sessions" {
+                std::thread::sleep(INVENTORY_WAIT + TICK);
+            } else {
+                ask.await_ui();
+            }
+            ask.answer.send(answer).unwrap();
+            assert_eq!(reply(&mut phone), expected);
         }
     }
 

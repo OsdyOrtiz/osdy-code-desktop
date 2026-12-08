@@ -11,17 +11,13 @@ use pi_rpc::desktop_rpc::{
     SessionsScope,
 };
 
-use super::discovery::{find_session, list_sessions};
+use super::discovery::{find_session, list_sessions, same_file};
 use super::{
     FILTER_PLACEHOLDER, OpenError, Pending, Scope, SessionsEvent, SessionsView, Source, t,
 };
 use crate::features::session::{
     READ_DECIDE_WAIT, ReadFailure, ReadOutcome, ReadRequest, ReadSupport, SessionView,
 };
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
-}
 
 /// The paths in `sessions` that are the file `current`, also when spelled
 /// differently (a symlinked folder, a `..`). Blocking (it resolves every

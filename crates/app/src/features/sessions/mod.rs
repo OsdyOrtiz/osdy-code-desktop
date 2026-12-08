@@ -29,7 +29,7 @@ use pi_rpc::desktop_rpc::{SessionEntry, SessionsScope};
 use crate::features::session::{ReadFailure, ReadTicket, SessionView};
 use crate::shared::i18n::t;
 
-mod discovery;
+pub(crate) mod discovery;
 mod render;
 mod summary;
 #[cfg(test)]

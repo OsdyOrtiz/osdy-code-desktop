@@ -366,6 +366,43 @@ fn write(key: &str, value: Value) {
 }
 
 #[cfg(test)]
+struct FixtureFolder(std::path::PathBuf);
+
+#[cfg(test)]
+impl FixtureFolder {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("osdy-remote-{name}-{}-{nanos}", std::process::id(),));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for FixtureFolder {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for FixtureFolder {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && !std::thread::panicking()
+        {
+            panic!("could not remove fixture {}: {error}", self.display());
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gentle_core::remote::protocol::Platform;
@@ -610,6 +647,51 @@ mod tests {
             assert!(transcript.items.is_empty());
             assert_eq!(transcript.running, agent.running);
             assert!(inventory::transcript("missing", cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn new_remote_resume_does_not_activate_the_destination_space(cx: &mut TestAppContext) {
+        use crate::features::workspace::{remote_test_selection, with_remote_test_workspace};
+        use gentle_core::remote::protocol::ErrorCode;
+
+        // Missing cwd exercises real startup without launching a backend.
+        let root = std::env::temp_dir().join(format!("osdy-remote-resume-missing-{}", now_ms()));
+        assert!(!root.exists());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        with_remote_test_workspace(cx, root.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let before = workspace.remote_workspaces(scope, cx);
+            let selection = remote_test_selection(workspace);
+            assert_eq!(selection, (0, None));
+            let path = root.join("new.jsonl");
+            assert_eq!(
+                workspace.resume_remote_tab("unknown", path.clone(), window, cx),
+                Err(ErrorCode::NotFound)
+            );
+            assert_eq!(workspace.remote_workspaces(scope, cx), before);
+            let resumed = workspace
+                .resume_remote_tab(&before[1].id, path.clone(), window, cx)
+                .unwrap();
+            let after = workspace.remote_workspaces(scope, cx);
+            assert_eq!(after[0], before[0]);
+            assert_eq!(after[1].tabs.len(), 1);
+            let tab = &after[1].tabs[0];
+            assert_eq!(tab.id, resumed.tab_id);
+            assert!(tab.started);
+            assert_eq!(resumed.agent_ids, [tab.agents[0].id.clone()]);
+            assert_eq!(
+                workspace.remote_open_files(scope, cx),
+                [(resumed.tab_id, path)]
+            );
+            assert_eq!(remote_test_selection(workspace), selection);
         });
     }
 

@@ -1,13 +1,16 @@
 //! GPUI side of inventory and live transcripts. Connection threads never
 //! hold GUI entities; tabs and agents are resolved by runtime id on GPUI.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
-use gentle_core::remote::protocol::{Agents, ErrorCode, Method};
-use gentle_core::remote::{subscription::Conversation, wire};
+use gentle_core::remote::protocol::{Agents, ErrorCode, Method, Resumed, Session, Sessions};
+use gentle_core::remote::{sessions, subscription::Conversation, wire};
+use gentle_core::sessions::SessionSummary;
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
 
+use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
 
 use super::server::{InventoryAsk, InventoryOp, InventoryReply, Shared, lock};
@@ -177,6 +180,185 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
     });
 }
 
+fn workspace_folder(id: &str, cx: &App) -> Option<(AnyWindowHandle, PathBuf)> {
+    windows(cx).into_iter().find_map(|handle| {
+        handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                let folder = workspace(root.read(cx))?
+                    .read(cx)
+                    .remote_workspace_root(id)?;
+                Some((handle, folder.to_owned()))
+            })
+            .ok()
+            .flatten()
+    })
+}
+
+fn open_session_files(cx: &App) -> Vec<(String, PathBuf)> {
+    windows(cx)
+        .into_iter()
+        .filter_map(|handle| {
+            handle
+                .read::<Root, _, _>(cx, |root, cx| {
+                    Some(
+                        workspace(root.read(cx))?
+                            .read(cx)
+                            .remote_open_files(handle.window_id().as_u64(), cx),
+                    )
+                })
+                .ok()
+                .flatten()
+        })
+        .flatten()
+        .collect()
+}
+
+fn project_sessions(agent_home: &Path, folder: &Path) -> Vec<SessionSummary> {
+    let mut rows = discovery::list_sessions(agent_home, folder, Scope::Project);
+    // Per-project directory names flatten punctuation and can collide. If a
+    // session records its folder, that folder must also agree with the request.
+    rows.retain(|row| row.cwd.as_os_str().is_empty() || discovery::same_file(folder, &row.cwd));
+    rows
+}
+
+fn session_page(
+    rows: &[SessionSummary],
+    cursor: Option<&str>,
+    open: &[(String, PathBuf)],
+) -> InventoryReply {
+    let Ok((range, next_cursor)) = sessions::session_page(cursor, rows.len()) else {
+        return InventoryReply::Error(ErrorCode::BadRequest, "Invalid session cursor".into());
+    };
+    InventoryReply::Sessions(Sessions {
+        sessions: rows[range]
+            .iter()
+            .map(|row| Session {
+                id: row.id.clone(),
+                title: row.title(),
+                modified: sessions::iso_modified(row.modified_ms),
+                message_count: (!row.truncated).then_some(row.message_count as u64),
+                tab_id: sessions::open_tab(&row.path, open, discovery::same_file)
+                    .map(str::to_owned),
+            })
+            .collect(),
+        next_cursor,
+    })
+}
+
+fn no_workspace(id: &str) -> InventoryReply {
+    InventoryReply::Error(ErrorCode::NotFound, format!("No workspace {id}"))
+}
+
+fn history(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
+    let (workspace_id, listing) = match &ask.op {
+        InventoryOp::ListSessions {
+            workspace_id,
+            cursor,
+        } => (workspace_id, Some(cursor)),
+        InventoryOp::ResumeSession { workspace_id, .. } => (workspace_id, None),
+        _ => unreachable!("only history requests are dispatched here"),
+    };
+    let Some((_, folder)) = workspace_folder(workspace_id, cx) else {
+        let _ = ask.answer.send(no_workspace(workspace_id));
+        return;
+    };
+    let executor = cx.background_executor().clone();
+    if let Some(cursor) = listing {
+        let cursor = cursor.clone();
+        let open = open_session_files(cx);
+        if !ask.is_current(&shared) || !ask.begin_scan() {
+            return;
+        }
+        executor
+            .spawn(async move {
+                let rows = project_sessions(&pi_rpc::resolve_homes().agent, &folder);
+                let reply = session_page(&rows, cursor.as_deref(), &open);
+                if ask.is_current(&shared) {
+                    let _ = ask.answer.send(reply);
+                }
+            })
+            .detach();
+    } else if ask.is_current(&shared) && ask.begin_scan() {
+        let scan = executor.spawn(async move {
+            let InventoryOp::ResumeSession { session_id, .. } = &ask.op else {
+                unreachable!()
+            };
+            let path = project_sessions(&pi_rpc::resolve_homes().agent, &folder)
+                .into_iter()
+                .find(|row| row.id == *session_id)
+                .map(|row| row.path);
+            ask.await_ui();
+            (ask, folder, path)
+        });
+        cx.spawn(async move |cx| {
+            let (ask, folder, path) = scan.await;
+            cx.update(|cx| finish_resume(ask, &shared, &folder, path, cx));
+        })
+        .detach();
+    }
+}
+
+fn finish_resume(
+    ask: InventoryAsk,
+    shared: &Shared,
+    folder: &Path,
+    path: Option<PathBuf>,
+    cx: &mut App,
+) {
+    if !ask.is_current(shared) {
+        return;
+    }
+    let InventoryOp::ResumeSession {
+        workspace_id,
+        session_id,
+    } = &ask.op
+    else {
+        unreachable!()
+    };
+    let Some((handle, _)) = workspace_folder(workspace_id, cx).filter(|(_, root)| root == folder)
+    else {
+        let _ = ask.answer.send(no_workspace(workspace_id));
+        return;
+    };
+    let Some(path) = path else {
+        let _ = ask.answer.send(InventoryReply::Error(
+            ErrorCode::NotFound,
+            format!("No session {session_id}"),
+        ));
+        return;
+    };
+    // Re-read the open tabs on GPUI: the desktop (or another phone) may have
+    // opened the file during the scan. Check and insert in a single update.
+    let open = open_session_files(cx);
+    let tab = sessions::open_tab(&path, &open, discovery::same_file);
+    if !ask.is_current(shared) {
+        return;
+    }
+    let reply = if let Some(tab_id) = tab {
+        match start_tab(tab_id, cx) {
+            InventoryReply::Started(started) => InventoryReply::Resumed(Resumed {
+                tab_id: tab_id.to_owned(),
+                agent_ids: started.agent_ids,
+            }),
+            error => error,
+        }
+    } else {
+        let resumed = handle
+            .update(cx, |root, window, cx| {
+                let workspace = workspace(root.downcast::<Root>().ok()?.read(cx))?;
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.resume_remote_tab(workspace_id, path, window, cx)
+                    })
+                    .ok()
+            })
+            .ok()
+            .flatten();
+        resumed.map_or_else(|| no_workspace(workspace_id), InventoryReply::Resumed)
+    };
+    let _ = ask.answer.send(reply);
+}
+
 pub(super) async fn answer(
     cx: &mut AsyncApp,
     shared: Arc<Shared>,
@@ -192,6 +374,9 @@ pub(super) async fn answer(
                 InventoryOp::List => InventoryReply::Agents(list(cx)),
                 InventoryOp::Start(id) => start_tab(&id, cx),
                 InventoryOp::Follow(id) => follow(id, cx, &shared),
+                InventoryOp::ListSessions { .. } | InventoryOp::ResumeSession { .. } => {
+                    return history(ask, shared.clone(), cx);
+                }
             };
             let _ = ask.answer.send(reply);
         });
@@ -233,5 +418,133 @@ fn publish(slot: &Mutex<Arc<Conversation>>, current: Conversation) {
     let latest = lock(slot).clone();
     if latest.as_ref() != &current {
         *lock(slot) = Arc::new(current);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::remote::FixtureFolder;
+    use gentle_core::sessions::session_dir_name;
+    use serde_json::json;
+
+    #[test]
+    fn history_scans_only_the_requested_folder_newest_first_and_projects_open_files() {
+        let dir = FixtureFolder::new("project-history");
+        let cwd = dir.join("a-b");
+        let collision = dir.join("a/b");
+        let other = dir.join("other");
+        for folder in [&cwd, &collision, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        assert_eq!(session_dir_name(&cwd), session_dir_name(&collision));
+        let write = |folder: &Path, id: &str, at: &str, name: Option<&str>| {
+            let directory = dir.join("sessions").join(session_dir_name(folder));
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join(format!("{id}.jsonl"));
+            let header = json!({"type":"session", "id":id, "cwd":folder, "timestamp":at});
+            let message =
+                json!({"type":"message", "message":{"role":"user", "content":"First message"}});
+            let mut lines = format!("{header}\n{message}\n");
+            if let Some(name) = name {
+                lines.push_str(&format!(
+                    "{}\n",
+                    json!({"type":"session_info", "name":name})
+                ));
+            }
+            std::fs::write(&path, lines).unwrap();
+            path
+        };
+        let newest = "2024-02-29T23:59:59.456Z";
+        let older = "2024-02-29T23:59:58.000Z";
+        write(&other, "other", newest, None);
+        write(&collision, "collision", newest, None);
+        write(&cwd, "old", older, None);
+        let open = write(&cwd, "recent", newest, Some("My conversation"));
+        let parent = open.parent().unwrap();
+        let alias = parent
+            .join("..")
+            .join(parent.file_name().unwrap())
+            .join(open.file_name().unwrap());
+        assert_ne!(open, alias);
+        let mut rows = project_sessions(&dir, &cwd);
+        rows[1].truncated = true;
+        let InventoryReply::Sessions(page) =
+            session_page(&rows, None, &[("open-tab".into(), alias)])
+        else {
+            panic!("expected the first session page");
+        };
+        assert_eq!(
+            serde_json::to_value(page).unwrap(),
+            json!({"sessions":[
+                {"id":"recent","title":"My conversation","modified":newest,"messageCount":1,"tabId":"open-tab"},
+                {"id":"old","title":"First message","modified":older}
+            ]})
+        );
+    }
+
+    #[gpui::test]
+    fn resume_reuses_a_restored_tab_across_windows_without_duplicating_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::features::remote::Bridge;
+        use crate::features::workspace::with_remote_test_workspace;
+        use crate::features::workspaces::{SavedPane, SavedTab};
+        use crate::shared::pane::{PaneKind, PaneTree};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = FixtureFolder::new("resume-restored");
+        let root = dir.join("missing-cwd"); // Keep the real start path from spawning a backend.
+        let file = dir.join("saved.jsonl");
+        std::fs::write(&file, "").unwrap();
+        let shared = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            Bridge::new(cx).shared.clone()
+        });
+        let saved = SavedTab {
+            layout: PaneTree::Leaf(SavedPane {
+                kind: PaneKind::Agent,
+                cwd: root.clone(),
+                path: None,
+                session: Some(file.clone()),
+                browser: None,
+            }),
+            pinned: false,
+            focused: 0,
+        };
+        with_remote_test_workspace(cx, root.clone(), vec![saved], |_, _, _| {});
+        with_remote_test_workspace(cx, root.clone(), vec![], |_, _, _| {});
+        cx.update(|cx| {
+            let before = list(cx).workspaces;
+            let original = &before[1].tabs[0];
+            assert!(!original.started);
+            assert_eq!(open_session_files(cx), [(original.id.clone(), file.clone())]);
+            let target = &before[3];
+            let run = |path, stopped, cx: &mut App| {
+                let op = InventoryOp::ResumeSession { workspace_id: target.id.clone(), session_id: "saved".into() };
+                let (ask, reply) = InventoryAsk::new(op, &Arc::new(AtomicBool::new(stopped)), "test-device");
+                finish_resume(ask, &shared, &root, path, cx);
+                reply.try_recv()
+            };
+            assert!(matches!(run(None, false, cx), Ok(InventoryReply::Error(ErrorCode::NotFound, message)) if message == "No session saved"));
+            assert!(run(Some(file.clone()), true, cx).is_err());
+            assert_eq!(list(cx).workspaces, before);
+            let Ok(InventoryReply::Resumed(resumed)) = run(Some(file.clone()), false, cx) else {
+                panic!("expected the restored tab");
+            };
+            assert_eq!(resumed.tab_id, original.id);
+            let after = list(cx).workspaces;
+            assert_eq!(&after[2..], &before[2..]);
+            let built = &after[1].tabs[0];
+            assert!(built.started);
+            assert_eq!(resumed.agent_ids, [built.agents[0].id.clone()]);
+            assert!(matches!(run(Some(file.clone()), false, cx), Ok(InventoryReply::Resumed(again)) if again == resumed));
+            assert_eq!(list(cx).workspaces, after);
+        });
     }
 }

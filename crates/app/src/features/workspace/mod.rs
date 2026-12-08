@@ -594,6 +594,11 @@ pub(crate) fn with_remote_test_workspace(
     });
 }
 
+#[cfg(test)]
+pub(crate) fn remote_test_selection(workspace: &Workspace) -> (usize, Option<usize>) {
+    (workspace.current, workspace.tab().map(|tab| tab.id))
+}
+
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
@@ -886,6 +891,42 @@ impl Workspace {
         }
     }
 
+    fn remote_workspace_id(space: &Space) -> String {
+        format!("w{}", space.remote_id)
+    }
+
+    fn remote_space_index(&self, id: &str) -> Option<usize> {
+        self.spaces
+            .iter()
+            .position(|space| Self::remote_workspace_id(space) == id)
+    }
+
+    pub(crate) fn remote_workspace_root(&self, id: &str) -> Option<&Path> {
+        Some(&self.spaces[self.remote_space_index(id)?].root)
+    }
+
+    pub(crate) fn remote_open_files(&self, window_id: u64, cx: &App) -> Vec<(String, PathBuf)> {
+        let mut open = Vec::new();
+        for tab in self.spaces.iter().flat_map(|space| &space.tabs) {
+            let id = tab_id(window_id, tab.id);
+            if let Some(saved) = tab.state.unbuilt() {
+                open.extend(
+                    saved
+                        .layout
+                        .leaves()
+                        .into_iter()
+                        .filter_map(|pane| Some((id.clone(), pane.session.clone()?))),
+                );
+            } else {
+                open.extend(
+                    self.tab_agents(tab)
+                        .filter_map(|session| Some((id.clone(), session.read(cx).session_file()?))),
+                );
+            }
+        }
+        open
+    }
+
     pub(crate) fn remote_workspaces(
         &self,
         window_id: u64,
@@ -894,7 +935,7 @@ impl Workspace {
         self.spaces
             .iter()
             .map(|space| remote_protocol::Workspace {
-                id: format!("w{}", space.remote_id),
+                id: Self::remote_workspace_id(space),
                 name: space.name.clone(),
                 root: space.root.to_string_lossy().into_owned(),
                 tabs: space
