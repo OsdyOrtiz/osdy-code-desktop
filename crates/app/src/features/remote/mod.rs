@@ -5,26 +5,30 @@
 
 mod devices;
 mod inventory;
+mod push;
 mod qr;
 mod server;
 mod tailscale;
 
 use std::collections::HashSet;
 use std::net::{SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gentle_core::remote::devices::Device;
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing, qr_url};
 use gentle_core::remote::protocol::{Desktop, DeviceInfo};
+use gentle_core::remote::push::Kind;
 use gentle_core::remote::tailscale::Node;
 use gpui_kit::{App, AsyncApp, BorrowAppContext as _, Global, RenderImage, Task};
 use serde_json::Value;
 
 use crate::features::browser::manual::new_grant;
+use crate::platform::keep_awake::Inhibitor;
 use crate::shared::{data_dir, themes};
 pub(crate) use server::InventoryReply;
-use server::{Ask, INVENTORY_QUEUE, Identity, Server, Shared, lock, now_ms};
+use server::{Ask, Change, INVENTORY_QUEUE, Identity, Server, Shared, lock, now_ms};
 pub use tailscale::Missing;
 
 pub(crate) fn agent_id(id: gpui_kit::EntityId) -> String {
@@ -36,6 +40,46 @@ pub(crate) fn publish_dialog(event: gentle_core::remote::protocol::Event, cx: &A
     if let Some(bridge) = cx.try_global::<Bridge>() {
         bridge.shared.publish_dialog(event);
     }
+}
+
+pub(crate) fn publish_push(agent_id: String, kind: Kind, cx: &mut App) {
+    let Some(bridge) = cx.try_global::<Bridge>() else {
+        return;
+    };
+    if !bridge.enabled || bridge.devices.is_none() {
+        return;
+    }
+    // The emitting SessionView may be borrowed until this update finishes.
+    cx.defer(move |cx| {
+        let Some(bridge) = cx.try_global::<Bridge>().filter(|bridge| bridge.enabled) else {
+            return;
+        };
+        let Some(path) = bridge.devices.clone() else {
+            return;
+        };
+        let Some(workspace) = inventory::list(cx)
+            .workspaces
+            .into_iter()
+            .find(|workspace| {
+                workspace
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.agents.iter().any(|agent| agent.id == agent_id))
+            })
+        else {
+            return;
+        };
+        let connected = bridge
+            .server
+            .as_ref()
+            .map_or_else(HashSet::new, Server::connected_devices);
+        let send = bridge.push_sender.clone();
+        cx.background_executor()
+            .spawn(async move {
+                push::deliver(&path, &workspace.name, kind, &connected, &send);
+            })
+            .detach();
+    });
 }
 
 const ENABLED_KEY: &str = "remoteAccess";
@@ -67,9 +111,37 @@ pub struct Bridge {
     pending: Option<Ask>,
     _watch: Task<()>,
     _asks: Task<()>,
-    _paired: Task<()>,
+    _changes: Task<()>,
+    devices: Option<PathBuf>,
+    push_sender: push::Sender,
+    awake: Option<Awake>,
+    #[cfg(test)]
+    awake_events: Option<std::rc::Rc<std::cell::Cell<(usize, usize)>>>,
     _inventory_requests: Task<()>,
     _inventory_poll: Task<()>,
+}
+
+// Remember the acquisition attempt for this group of connections, even when
+// the platform cannot inhibit sleep. Only the GPUI thread owns this guard.
+enum Awake {
+    System {
+        _guard: Option<Inhibitor>,
+    },
+    #[cfg(test)]
+    Test {
+        _guard: TestInhibitor,
+    },
+}
+
+#[cfg(test)]
+struct TestInhibitor(std::rc::Rc<std::cell::Cell<(usize, usize)>>);
+
+#[cfg(test)]
+impl Drop for TestInhibitor {
+    fn drop(&mut self) {
+        let (acquired, released) = self.0.get();
+        self.0.set((acquired, released + 1));
+    }
 }
 
 struct OpenQr {
@@ -90,8 +162,12 @@ pub fn init(cx: &mut App) {
 
 impl Bridge {
     fn new(cx: &mut App) -> Self {
+        Self::with_push_sender(cx, devices_path(), Arc::new(push::post))
+    }
+
+    fn with_push_sender(cx: &mut App, devices: Option<PathBuf>, push_sender: push::Sender) -> Self {
         let (asks, requests) = async_channel::unbounded();
-        let (paired, saved) = async_channel::unbounded();
+        let (changed, changes) = async_channel::unbounded();
         let (inventory, inventory_requests) = async_channel::bounded(INVENTORY_QUEUE);
         let shared = Arc::new(Shared {
             inventory,
@@ -100,7 +176,7 @@ impl Bridge {
             transcripts: Default::default(),
             pairing: Mutex::new(None),
             asks,
-            paired,
+            changed,
             revoked: Mutex::new(HashSet::new()),
         });
         let inventory_shared = shared.clone();
@@ -126,11 +202,20 @@ impl Bridge {
                     });
                 }
             }),
-            _paired: cx.spawn(async move |cx| {
-                while saved.recv().await.is_ok() {
-                    cx.update_global::<Bridge, _>(|_, _| {});
+            _changes: cx.spawn(async move |cx| {
+                while let Ok(change) = changes.recv().await {
+                    cx.update_global::<Bridge, _>(|bridge, _| {
+                        if change == Change::Connections {
+                            bridge.sync_awake();
+                        }
+                    });
                 }
             }),
+            devices,
+            push_sender,
+            awake: None,
+            #[cfg(test)]
+            awake_events: None,
             _inventory_requests: cx.spawn(async move |cx| {
                 inventory::answer(cx, inventory_shared, inventory_requests).await
             }),
@@ -147,6 +232,30 @@ impl Bridge {
     fn stop_listening(&mut self) {
         self.close_pairing();
         self.server = None;
+        self.awake = None;
+    }
+
+    fn sync_awake(&mut self) {
+        let connected = self
+            .server
+            .as_ref()
+            .is_some_and(Server::has_authenticated_connections);
+        if !connected {
+            self.awake = None;
+        } else if self.awake.is_none() {
+            #[cfg(test)]
+            if let Some(events) = &self.awake_events {
+                let (acquired, released) = events.get();
+                events.set((acquired + 1, released));
+                self.awake = Some(Awake::Test {
+                    _guard: TestInhibitor(events.clone()),
+                });
+                return;
+            }
+            self.awake = Some(Awake::System {
+                _guard: Inhibitor::acquire(),
+            });
+        }
     }
 }
 
@@ -290,13 +399,13 @@ async fn watch(cx: &mut AsyncApp) {
 
 /// Listen on `node`'s address, unless the bridge already does.
 async fn listen(node: Node, cx: &mut AsyncApp) {
-    let (listening, shared) = cx.update(|cx| {
+    let (listening, shared, devices) = cx.update(|cx| {
         let bridge = cx.global::<Bridge>();
         let listening = bridge
             .server
             .as_ref()
             .is_some_and(|server| server.address().ip() == node.address);
-        (listening, bridge.shared.clone())
+        (listening, bridge.shared.clone(), bridge.devices.clone())
     });
     if listening {
         return;
@@ -315,7 +424,7 @@ async fn listen(node: Node, cx: &mut AsyncApp) {
         node.name
     };
     let identity = Identity {
-        devices: devices_path(),
+        devices,
         desktop: Desktop {
             name: desktop_name.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -337,6 +446,7 @@ async fn listen(node: Node, cx: &mut AsyncApp) {
             bridge.status = Status::Listening(bound);
             bridge.desktop_name = desktop_name;
             bridge.server = Some(server);
+            bridge.sync_awake();
         }
         Err(error) => {
             bridge.status = Status::Failed {
@@ -854,7 +964,7 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::Cell::new(0));
         let (paired, _observer) = cx.update(|cx| {
             let bridge = Bridge::new(cx);
-            let paired = bridge.shared.paired.clone();
+            let paired = bridge.shared.changed.clone();
             cx.set_global(bridge);
             let seen = seen.clone();
             let observer = cx.observe_global::<Bridge>(move |_| seen.set(seen.get() + 1));
@@ -862,7 +972,7 @@ mod tests {
         });
         cx.run_until_parked();
         let before = seen.get();
-        paired.try_send(()).unwrap();
+        paired.try_send(server::Change::Paired).unwrap();
         cx.run_until_parked();
         assert_eq!(seen.get(), before + 1);
     }

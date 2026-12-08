@@ -1,6 +1,5 @@
 //! `remote-devices.json`, the phones paired with this computer: read at every
-//! `hello`, written when a phone pairs or is revoked. One lock keeps a pairing
-//! and a revoke from overwriting each other.
+//! `hello`. One lock serializes pairing, revocation and push token changes.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -30,6 +29,26 @@ pub fn add(path: &Path, device: Device) -> Result<(), String> {
 /// Forget a device; `false` when it wasn't paired.
 pub fn remove(path: &Path, id: &str) -> Result<bool, String> {
     change(path, |devices| devices.remove(id))
+}
+
+/// Update only an existing device's push token. When clearing after an Expo
+/// reply, require the token sent in that request to still be registered.
+pub(super) fn set_push_token(
+    path: &Path,
+    id: &str,
+    token: Option<String>,
+    if_current: Option<&str>,
+) -> Result<bool, String> {
+    change(path, |devices| {
+        let Some(device) = devices.devices.iter_mut().find(|device| device.id == id) else {
+            return false;
+        };
+        if if_current.is_some_and(|sent| device.expo_token.as_deref() != Some(sent)) {
+            return false;
+        }
+        device.expo_token = token;
+        true
+    })
 }
 
 fn change(path: &Path, edit: impl FnOnce(&mut Devices) -> bool) -> Result<bool, String> {
@@ -67,6 +86,7 @@ mod tests {
             token_sha256: format!("hash-{id}"),
             paired_at_ms: 1,
             last_seen_ms: None,
+            expo_token: None,
         }
     }
 

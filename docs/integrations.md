@@ -448,6 +448,9 @@ Osdy Code Go, the mobile app, follows and drives agents from a phone ([ADR-0005]
   - **Threads:** one accepts connections and one serves each phone. Each checks the stop flag every 200 ms, so turning the bridge off closes every connection (close code 1001).
 - **`hello`:** checks the token's SHA-256 against `remote-devices.json`, read at every `hello` so a revoked phone is refused at once. An unknown token closes with 4001, another protocol version with 4003, and no `hello` within 10 seconds with 4008. `pair` closes with 4002 while no pairing QR is open.
 
+- **Push notifications:** the app calls Expo's push API (`https://exp.host/--/api/v2/push/send`) for registered phones that aren't connected. It sends the phone's Expo token, workspace name, and event kind, never conversation or dialog content.
+- **Sleep:** the bridge holds the app's sleep inhibitor while any authenticated phone is connected, independently of the Keep Screen Awake preference.
+
 ## Devices: Android emulators and iOS simulators
 
 Configuration → Devices has two switches, saved in the app's `settings.json` under `devices` (`enabled`, `agents`):
@@ -722,7 +725,7 @@ App paths: `dirs::data_dir()/osdy-code-desktop/` (on macOS, `~/Library/Applicati
 | `<data>/osdy-code-desktop/settings.json` (`theme`, `transparency`, `blur`, `opacity`, `interfaceScale`, `interfaceFont`, `codeFont`, `terminalFont`, `codeFontSize`, `terminalFontSize`, `composerParticles`, `typingEffects`, `onboarding`, `osdyGentle`, `browserProfiles`, `changesGroupByFolder`, `lastTabClose`, `newWorkspaceAgent`, `gitGraphModes`, `keepScreenAwake`, `showGitBranch`, `autoChatTitles`, `pets`) | App | R/W | `shared/themes.rs` (`store_path`, `write_key`, `write_glass`, `write_fonts` through `apply_fonts`), `shared/kisses.rs` (`set_typing` for Typing paws & notes, `set_effects` for Typing effects), `features/setup/mod.rs` (`first_run`, `mark_done`), `features/osdy_gentle/` (`osdyGentle`), `features/browser/mod.rs` (`add_named_profile`), `features/files/changes.rs` (`write_group_by_folder`), `features/workspace/new_agent.rs` (`newWorkspaceAgent`), `features/git/mod.rs` (`gitGraphModes`), `shared/agent_chat.rs` (`keepScreenAwake`, `showGitBranch`, `autoChatTitles`), `features/pets/` (`pets`), `features/remote/` (`remoteAccess`, `remoteAccessPort`) |
 | `<data>/osdy-code-desktop/pets/<id>/` (`pet.json` and spritesheet) | App | R/W | `features/pets/` |
 | `<data>/osdy-code-desktop/workspaces.json` | App | R/W | `features/workspaces/store.rs` |
-| `<data>/osdy-code-desktop/remote-devices.json` (paired phones: id, name, platform, token SHA-256, dates) | App | R/W (pairing and revocation) | `features/remote/`, `gentle_core::remote::devices` |
+| `<data>/osdy-code-desktop/remote-devices.json` (paired phones: id, name, platform, token SHA-256, dates, optional `expoToken`) | App | R/W (pairing, revocation, and push registration) | `features/remote/`, `gentle_core::remote::devices` |
 | `<data>/osdy-code-desktop/app-update.json` | App | R/W | `features/app_update/cache.rs` |
 | `<data>/osdy-code-desktop/engram-update.json` (`checkedAt`, `latest`, `skipped`) | App | R/W | `features/updates/engram.rs` |
 | `<data>/osdy-code-desktop/instance.json` (port and token, 0600) | App | R/W | `platform/instance.rs` |

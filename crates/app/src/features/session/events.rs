@@ -188,6 +188,11 @@ impl SessionView {
             self.refresh_stats(cx);
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
+                remote::publish_push(
+                    remote::agent_id(cx.entity_id()),
+                    gentle_core::remote::push::Kind::Finished,
+                    cx,
+                );
                 let active = window.is_window_active();
                 crate::features::alerts::fire(
                     gentle_core::notifications::Alert::TurnEnded,
@@ -242,6 +247,11 @@ impl SessionView {
                 gentle_core::notifications::Alert::NeedsYou,
             ));
             let agent_id = remote::agent_id(cx.entity_id());
+            remote::publish_push(
+                agent_id.clone(),
+                gentle_core::remote::push::Kind::NeedsYou,
+                cx,
+            );
             let dialog = Dialog::new(request, &agent_id, expiry);
             let wire = dialog.wire.clone();
             self.extension.dialogs.push_back(dialog);

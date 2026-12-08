@@ -66,10 +66,16 @@ pub struct Shared {
     pub pairing: Mutex<Option<Pairing>>,
     /// Where `pair` asks the computer's user to allow a phone.
     pub asks: async_channel::Sender<Ask>,
-    /// Told after a phone is saved, so the screen lists it.
-    pub paired: async_channel::Sender<()>,
+    /// Server changes that the bridge handles on GPUI.
+    pub changed: async_channel::Sender<Change>,
     /// Devices revoked while the app runs: their connections close `4001`.
     pub revoked: Mutex<HashSet<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Paired,
+    Connections,
 }
 
 /// A phone with the QR's code waiting for the user to allow it. Dropping
@@ -251,18 +257,32 @@ struct Conn {
 
 struct Registration<'a> {
     connections: &'a Connections,
+    shared: &'a Shared,
     id: u64,
+}
+
+impl Registration<'_> {
+    fn authenticate(&self, device: &str) {
+        lock(self.connections).get_mut(&self.id).unwrap().device = Some(device.to_owned());
+        let _ = self.shared.changed.try_send(Change::Connections);
+    }
 }
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        lock(self.connections).remove(&self.id);
+        let was_authenticated = lock(self.connections)
+            .remove(&self.id)
+            .is_some_and(|conn| conn.device.is_some());
+        if was_authenticated {
+            let _ = self.shared.changed.try_send(Change::Connections);
+        }
     }
 }
 
 pub struct Server {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
+    connections: Connections,
 }
 
 impl Server {
@@ -273,15 +293,34 @@ impl Server {
         let address = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let connections = Connections::default();
+        let registry = connections.clone();
         std::thread::Builder::new()
             .name("remote-accept".into())
-            .spawn(move || accept(listener, &identity, &flag, Default::default()))?;
-        Ok(Self { address, stop })
+            .spawn(move || accept(listener, &identity, &flag, registry))?;
+        Ok(Self {
+            address,
+            stop,
+            connections,
+        })
     }
 
     /// Where it listens, with the port the system picked.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    pub(super) fn has_authenticated_connections(&self) -> bool {
+        lock(&self.connections)
+            .values()
+            .any(|conn| conn.device.is_some())
+    }
+
+    pub(super) fn connected_devices(&self) -> HashSet<String> {
+        lock(&self.connections)
+            .values()
+            .filter_map(|conn| conn.device.clone())
+            .collect()
     }
 }
 
@@ -390,7 +429,11 @@ fn serve(
             },
         );
     }
-    let _registration = Registration { connections, id };
+    let registration = Registration {
+        connections,
+        shared: &identity.shared,
+        id,
+    };
     // An accepted socket may inherit the listener's non-blocking mode;
     // reads wait at most a tick so the loop can look at the clock and `stop`.
     if stream
@@ -510,7 +553,6 @@ fn serve(
                     return;
                 };
                 if opening && let Some(device_id) = device.as_deref() {
-                    lock(connections).get_mut(&id).unwrap().device = device.clone();
                     seen_inventory = lock(&identity.shared.latest_inventory).clone();
                     // Pairing already seeded its listener before saving the device.
                     if dialogs.is_none() {
@@ -522,6 +564,9 @@ fn serve(
                             return;
                         };
                         dialogs = Some(listener);
+                    }
+                    if !is_revoked(Some(device_id), &identity.shared) {
+                        registration.authenticate(device_id);
                     }
                 }
                 if is_revoked(device.as_deref(), &identity.shared) {
@@ -649,6 +694,34 @@ fn answer(
             },
         ) => return pair(&request.id, &code, phone, device, dialogs, identity, stop),
         (false, _) => (unauthorized(id), None),
+        (true, Method::RegisterPush { expo_token }) => {
+            let saved =
+                identity.devices.as_deref().is_some_and(
+                    |path| match super::devices::set_push_token(
+                        path,
+                        device.as_deref().unwrap(),
+                        expo_token,
+                        None,
+                    ) {
+                        Ok(saved) => saved,
+                        Err(error) => {
+                            eprintln!("gentle-shell-gpui: could not save the push token: {error}");
+                            false
+                        }
+                    },
+                );
+            let frame = if saved {
+                protocol::result(&request.id, &json!({}))
+            } else {
+                protocol::error(
+                    id,
+                    ErrorCode::NotReady,
+                    "Could not save the push token",
+                    None,
+                )
+            };
+            (frame, None)
+        }
         (true, Method::Unsubscribe { agent_id }) => {
             follows.remove(&agent_id);
             (protocol::result(&request.id, &json!({})), None)
@@ -862,6 +935,7 @@ fn pair(
             token_sha256: token_hash(&token),
             paired_at_ms: now_ms(),
             last_seen_ms: None,
+            expo_token: None,
         },
     );
     if let Err(error) = saved {
@@ -878,7 +952,7 @@ fn pair(
         },
         desktop: identity.desktop.clone(),
     };
-    let _ = identity.shared.paired.try_send(());
+    let _ = identity.shared.changed.try_send(Change::Paired);
     *device = Some(device_id);
     *dialogs = Some(listener);
     Some((protocol::result(id, &paired), None))
@@ -974,7 +1048,7 @@ mod tests {
         Server,
         Arc<Shared>,
         async_channel::Receiver<Ask>,
-        async_channel::Receiver<()>,
+        async_channel::Receiver<Change>,
     ) {
         let (inventory, requests) = async_channel::bounded(INVENTORY_QUEUE);
         let parts = start_with_inventory(dir, inventory);
@@ -989,7 +1063,7 @@ mod tests {
         Server,
         Arc<Shared>,
         async_channel::Receiver<Ask>,
-        async_channel::Receiver<()>,
+        async_channel::Receiver<Change>,
     ) {
         start_with_pending_dialogs(dir, inventory, Arc::default())
     }
@@ -1002,10 +1076,10 @@ mod tests {
         Server,
         Arc<Shared>,
         async_channel::Receiver<Ask>,
-        async_channel::Receiver<()>,
+        async_channel::Receiver<Change>,
     ) {
+        let (changed, heard) = async_channel::unbounded();
         let (asks, asked) = async_channel::unbounded();
-        let (paired, heard) = async_channel::unbounded();
         let (requests, ui) = async_channel::bounded::<InventoryAsk>(INVENTORY_QUEUE);
         let shared = Arc::new(Shared {
             inventory: requests,
@@ -1014,7 +1088,7 @@ mod tests {
             transcripts: Default::default(),
             pairing: Mutex::new(None),
             asks,
-            paired,
+            changed,
             revoked: Mutex::new(HashSet::new()),
         });
         let weak = Arc::downgrade(&shared);
@@ -1107,6 +1181,275 @@ mod tests {
         send(&mut client, hello("secret"));
         assert_eq!(reply(&mut client)["result"]["device"]["id"], "d1");
         client
+    }
+
+    #[test]
+    fn push_registration_updates_only_the_authenticated_device_and_requires_a_field() {
+        let dir = folder("register-push");
+        let path = dir.join("remote-devices.json");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let mut store: Value = serde_json::from_str(&original).unwrap();
+        store["devices"].as_array_mut().unwrap().push(json!({
+            "id": "other", "name": "Other", "platform": "ios",
+            "tokenSha256": token_hash("other"), "pairedAtMs": 2, "expoToken": "other-token"
+        }));
+        std::fs::write(&path, store.to_string()).unwrap();
+        let request = |params: Value| json!({"id":"push","method":"register_push","params":params});
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, request(json!({"expoToken":"phone-token"})));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id":"push","error":{"code":"unauthorized",
+            "message":"Say hello with a paired device's token first"}})
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), store.to_string());
+
+        send(&mut client, hello("secret"));
+        assert_eq!(reply(&mut client)["result"]["device"]["id"], "d1");
+        send(&mut client, request(json!({"expoToken":"phone-token"})));
+        assert_eq!(reply(&mut client), json!({"id":"push","result":{}}));
+        store["devices"][0]["expoToken"] = json!("phone-token");
+        let registered = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&registered).unwrap(), store);
+        send(&mut client, request(json!({})));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id":"push","error":{"code":"bad_request",
+            "message":"Bad params: missing field `expoToken`"}})
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), registered);
+
+        send(&mut client, request(json!({"expoToken":null})));
+        assert_eq!(reply(&mut client), json!({"id":"push","result":{}}));
+        store["devices"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("expoToken");
+        assert_eq!(
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+            store
+        );
+    }
+
+    #[test]
+    fn push_registration_does_not_overwrite_a_damaged_store() {
+        let dir = folder("register-damaged");
+        let server = start(&dir);
+        let mut client = authenticate(&server);
+        let path = dir.join("remote-devices.json");
+        std::fs::write(&path, "{not json").unwrap();
+        send(
+            &mut client,
+            json!({"id":"push","method":"register_push","params":{"expoToken":"phone-token"}}),
+        );
+        assert_eq!(
+            reply(&mut client),
+            json!({"id":"push","error":{"code":"not_ready",
+            "message":"Could not save the push token"}})
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+    }
+
+    fn install_bridge(
+        dir: &Path,
+        bridge: &mut super::super::Bridge,
+    ) -> async_channel::Receiver<Change> {
+        let (server, _, _, changes) = start_sharing(dir);
+        bridge.server = Some(server);
+        bridge.enabled = true;
+        changes
+    }
+
+    #[gpui::test]
+    fn the_bridge_holds_one_inhibitor_until_the_last_phone_leaves_or_it_stops(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::{Bridge, apply};
+        use std::{cell::Cell, rc::Rc};
+
+        let dir = folder("phone-keep-awake");
+        let events = Rc::new(Cell::new((0, 0)));
+        let (unauthed, changes) = cx.update(|cx| {
+            let mut bridge = Bridge::new(cx);
+            bridge.awake_events = Some(events.clone());
+            let changes = install_bridge(&dir, &mut bridge);
+            let client = connect(bridge.server.as_ref().unwrap());
+            cx.set_global(bridge);
+            (client, changes)
+        });
+        let forward_change = |cx: &mut gpui::TestAppContext| {
+            // GPUI's deterministic test scheduler forbids waking it from the
+            // real socket worker. Relay the existing signal on the test thread.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let change = loop {
+                if let Ok(change) = changes.try_recv() {
+                    break change;
+                }
+                assert!(Instant::now() < deadline, "missing connection notification");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(change, Change::Connections);
+            cx.update(|cx| {
+                cx.global::<Bridge>()
+                    .shared
+                    .changed
+                    .try_send(change)
+                    .unwrap()
+            });
+            cx.run_until_parked();
+        };
+        assert!(changes.is_empty());
+        assert_eq!(events.get(), (0, 0));
+        let authenticate_phone = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| authenticate(cx.global::<Bridge>().server.as_ref().unwrap()))
+        };
+        let first = authenticate_phone(cx);
+        forward_change(cx);
+        assert_eq!(events.get(), (1, 0));
+        let second = authenticate_phone(cx);
+        forward_change(cx);
+        assert_eq!(events.get(), (1, 0));
+        drop(first);
+        forward_change(cx);
+        assert_eq!(events.get(), (1, 0));
+        drop(second);
+        forward_change(cx);
+        assert_eq!(events.get(), (1, 1));
+        let mut last = authenticate_phone(cx);
+        forward_change(cx);
+        assert_eq!(events.get(), (2, 1));
+        cx.update(|cx| apply(false, cx));
+        assert_eq!(events.get(), (2, 2));
+        assert_eq!(closed_with(&mut last), CloseCode::Away);
+        drop(unauthed);
+    }
+
+    #[gpui::test]
+    fn session_pushes_are_content_free_and_skip_connected_or_unregistered_phones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::Bridge;
+        use crate::features::workspace::with_remote_test_workspace;
+
+        let dir = folder("session-push");
+        let path = dir.join("remote-devices.json");
+        let mut initial: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        initial["devices"][0]["expoToken"] = json!("connected");
+        for (id, token) in [
+            ("expired", Some("expired-token")),
+            ("away", Some("away-token")),
+            ("no-token", None),
+        ] {
+            let mut device = json!({"id":id,"name":id,"platform":"ios","tokenSha256":token_hash(id),"pairedAtMs":1});
+            if let Some(token) = token {
+                device["expoToken"] = json!(token);
+            }
+            initial["devices"].as_array_mut().unwrap().push(device);
+        }
+        std::fs::write(&path, initial.to_string()).unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let _phone = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            let observed = sent.clone();
+            let mut bridge = Bridge::with_push_sender(
+                cx,
+                Some(path.clone()),
+                Arc::new(move |body| {
+                    let ticket = if body["to"] == "expired-token" {
+                        json!({"data":{"status":"error","details":{"error":"DeviceNotRegistered"}}})
+                    } else {
+                        json!({"data":{"status":"ok","id":"ticket"}})
+                    };
+                    lock(&observed).push(body);
+                    Ok(ticket)
+                }),
+            );
+            install_bridge(&dir, &mut bridge);
+            let phone = authenticate(bridge.server.as_ref().unwrap());
+            cx.set_global(bridge);
+            phone
+        });
+        let root = dir.join("missing-cwd");
+        let agent_window = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let selected = agent_window.clone();
+        with_remote_test_workspace(cx, root.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let owner = &workspace.remote_workspaces(scope, cx)[1];
+            let started = workspace
+                .resume_remote_tab(&owner.id, root.join("unused.jsonl"), window, cx)
+                .unwrap();
+            let agent = workspace
+                .remote_session(&started.agent_ids[0])
+                .unwrap()
+                .clone();
+            *selected.borrow_mut() = Some((agent.clone(), window.window_handle()));
+            agent.update(cx, |view, cx| {
+                view.receive_for_test(
+                    vec![pi_rpc::Incoming::Ui(pi_rpc::UiRequest {
+                        id: "desktop-only".into(),
+                        timeout: None,
+                        method: pi_rpc::UiMethod::Select {
+                            title: "private dialog".into(),
+                            options: ["a", "b"]
+                                .map(|suffix| format!("{}{suffix}", "x".repeat(16 * 1024)))
+                                .into(),
+                        },
+                    })],
+                    window,
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        let (agent, handle) = agent_window.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    agent.update(cx, |view, cx| {
+                        view.receive_for_test(
+                            vec![
+                                pi_rpc::Incoming::Event(
+                                    json!({"type":"agent_end","text":"private output"}),
+                                ),
+                                pi_rpc::Incoming::Event(
+                                    json!({"type":"agent_settled","aborted":true}),
+                                ),
+                                pi_rpc::Incoming::Event(
+                                    json!({"type":"agent_settled","output":"private output"}),
+                                ),
+                            ],
+                            window,
+                            cx,
+                        )
+                    });
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        let mut actual = lock(&sent).clone();
+        actual.sort_by_key(Value::to_string);
+        let mut expected = vec![
+            json!({"to":"away-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
+            json!({"to":"expired-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
+            json!({"to":"away-token","title":"Saved","body":"finished","data":{"kind":"finished"}}),
+        ];
+        expected.sort_by_key(Value::to_string);
+        assert_eq!(actual, expected);
+        initial["devices"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("expoToken");
+        assert_eq!(
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+            initial
+        );
     }
 
     fn workspaces(name: &str) -> Vec<protocol::Workspace> {
@@ -2093,7 +2436,7 @@ mod tests {
         send(&mut client, pair("qr-code"));
         let paired = reply(&mut client);
         // The screen hears that a phone was saved.
-        assert_eq!(heard.try_recv(), Ok(()));
+        assert_eq!(heard.try_recv(), Ok(Change::Paired));
         assert_eq!(
             screen.join().unwrap(),
             DeviceInfo {
@@ -2283,7 +2626,7 @@ mod tests {
                 transcripts: Default::default(),
                 pairing: Mutex::new(None),
                 asks: async_channel::unbounded().0,
-                paired: async_channel::unbounded().0,
+                changed: async_channel::unbounded().0,
                 revoked: Mutex::new(if revoke {
                     HashSet::from(["d1".into()])
                 } else {

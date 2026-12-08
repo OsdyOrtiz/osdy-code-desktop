@@ -349,6 +349,7 @@ struct ResumeParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PushParams {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     expo_token: Option<String>,
 }
 
@@ -875,6 +876,16 @@ mod tests {
                     mode,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn push_registration_requires_an_explicit_string_or_null() {
+        for params in [json!({}), json!({"expoToken": 7})] {
+            let error = parse(json!({"id": "push", "method": "register_push", "params": params}))
+                .unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("push"));
+            assert_eq!(error.code, ErrorCode::BadRequest);
         }
     }
 
