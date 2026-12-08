@@ -208,6 +208,13 @@ impl SettingsView {
         let setup_sub = cx.subscribe(&setup, |_, _, event, cx| {
             cx.emit(SettingsEvent::Setup(event.clone()));
         });
+        // Replacing the settings overlay also releases it, without a close action.
+        cx.on_release(|this, cx| {
+            if this.page == SettingsPage::RemoteAccess {
+                crate::features::remote::close_pairing(cx);
+            }
+        })
+        .detach();
         Self {
             cwd,
             tab_layout,
@@ -324,6 +331,9 @@ impl SettingsView {
     pub(crate) fn navigate_to(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.compact_categories_open = false;
         if self.page != page {
+            if self.page == SettingsPage::RemoteAccess {
+                crate::features::remote::close_pairing(cx);
+            }
             self.page = page;
             self.body_scroll.set_offset(Point::default());
             cx.emit(SettingsEvent::PageChanged);

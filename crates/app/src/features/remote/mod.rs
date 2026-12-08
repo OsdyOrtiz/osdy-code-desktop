@@ -152,8 +152,18 @@ pub fn open_pairing(cx: &mut App) {
     });
 }
 
+#[cfg(test)]
+pub(crate) fn open_test_qr(cx: &mut App) {
+    let mut bridge = Bridge::new(cx);
+    bridge.status = Status::Listening("100.64.0.1:47615".parse().unwrap());
+    cx.set_global(bridge);
+    open_pairing(cx);
+}
+
 pub fn close_pairing(cx: &mut App) {
-    cx.update_global::<Bridge, _>(|bridge, _| bridge.close_pairing());
+    if cx.try_global::<Bridge>().is_some() {
+        cx.update_global::<Bridge, _>(|bridge, _| bridge.close_pairing());
+    }
 }
 
 pub fn pairing_url(cx: &App) -> Option<&str> {

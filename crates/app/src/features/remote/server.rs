@@ -4,9 +4,9 @@
 //! it hasn't heard from in 40. Dropping the [`Server`] closes everything;
 //! a phone that stops reading is dropped once a write stalls 10 seconds.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -34,6 +34,8 @@ const SILENT_FOR: Duration = Duration::from_secs(40);
 const WRITE_WITHIN: Duration = Duration::from_secs(10);
 /// How long a thread waits before looking at the stop flag again.
 const TICK: Duration = Duration::from_millis(200);
+/// Give workers a chance to send a close frame before cutting off the TCP stream.
+const GRACE: Duration = Duration::from_secs(2);
 const MAX_FRAME: usize = 1 << 20;
 
 /// What a connection needs to recognize a phone.
@@ -81,6 +83,25 @@ pub fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
+type Connections = Arc<Mutex<HashMap<u64, Conn>>>;
+
+struct Conn {
+    stream: TcpStream,
+    device: Option<String>,
+    doomed_since: Option<Instant>,
+}
+
+struct Registration<'a> {
+    connections: &'a Connections,
+    id: u64,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        lock(self.connections).remove(&self.id);
+    }
+}
+
 pub struct Server {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -96,7 +117,7 @@ impl Server {
         let flag = stop.clone();
         std::thread::Builder::new()
             .name("remote-accept".into())
-            .spawn(move || accept(&listener, &identity, &flag))?;
+            .spawn(move || accept(listener, &identity, &flag, Default::default()))?;
         Ok(Self { address, stop })
     }
 
@@ -122,17 +143,46 @@ pub fn token_hash(token: &str) -> String {
         .collect()
 }
 
-fn accept(listener: &TcpListener, identity: &Identity, stop: &Arc<AtomicBool>) {
+fn accept(
+    listener: TcpListener,
+    identity: &Identity,
+    stop: &Arc<AtomicBool>,
+    connections: Connections,
+) {
+    let mut next_id = 0;
     while !stop.load(Ordering::Relaxed) {
+        {
+            let revoked = lock(&identity.shared.revoked);
+            if !revoked.is_empty() {
+                let now = Instant::now();
+                for conn in lock(&connections).values_mut() {
+                    if conn.device.as_ref().is_some_and(|id| revoked.contains(id))
+                        && now.duration_since(*conn.doomed_since.get_or_insert(now)) >= GRACE
+                    {
+                        let _ = conn.stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+        }
         match listener.accept() {
             Ok((stream, _)) => {
-                let (identity, stop) = (identity.clone(), stop.clone());
+                let id = next_id;
+                next_id += 1;
+                let (identity, stop, connections) =
+                    (identity.clone(), stop.clone(), connections.clone());
                 let _ = std::thread::Builder::new()
                     .name("remote-connection".into())
-                    .spawn(move || serve(stream, &identity, &stop));
+                    .spawn(move || serve(stream, &identity, &stop, &connections, id));
             }
             // `WouldBlock`: nobody is connecting; anything else is retried.
             Err(_) => std::thread::sleep(TICK),
+        }
+    }
+    drop(listener);
+    if !lock(&connections).is_empty() {
+        std::thread::sleep(GRACE);
+        for conn in lock(&connections).values() {
+            let _ = conn.stream.shutdown(Shutdown::Both);
         }
     }
 }
@@ -153,7 +203,36 @@ fn idle(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
 }
 
-fn serve(stream: TcpStream, identity: &Identity, stop: &AtomicBool) {
+fn is_revoked(device: Option<&str>, shared: &Shared) -> bool {
+    device.is_some_and(|id| lock(&shared.revoked).contains(id))
+}
+
+fn serve(
+    stream: TcpStream,
+    identity: &Identity,
+    stop: &AtomicBool,
+    connections: &Connections,
+    id: u64,
+) {
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    {
+        let mut connections = lock(connections);
+        // A worker scheduled after the final sweep must not register a late socket.
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        connections.insert(
+            id,
+            Conn {
+                stream: clone,
+                device: None,
+                doomed_since: None,
+            },
+        );
+    }
+    let _registration = Registration { connections, id };
     // An accepted socket may inherit the listener's non-blocking mode;
     // reads wait at most a tick so the loop can look at the clock and `stop`.
     if stream
@@ -186,9 +265,7 @@ fn serve(stream: TcpStream, identity: &Identity, stop: &AtomicBool) {
         if stop.load(Ordering::Relaxed) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
         }
-        if let Some(id) = &device
-            && lock(&identity.shared.revoked).contains(id)
-        {
+        if is_revoked(device.as_deref(), &identity.shared) {
             return close(
                 &mut socket,
                 CloseCode::from(close::UNAUTHORIZED),
@@ -200,8 +277,21 @@ fn serve(stream: TcpStream, identity: &Identity, stop: &AtomicBool) {
             Ok(Message::Text(_)) if device.is_none() && accepted.elapsed() >= HELLO_WITHIN => {}
             Ok(Message::Text(text)) => {
                 heard = Instant::now();
+                let opening = device.is_none();
                 let (frame, closing) = answer(text.as_str(), &mut device, identity, stop);
-                if !deliver(&mut socket, Message::text(frame), stop) {
+                if opening && device.is_some() {
+                    lock(connections).get_mut(&id).unwrap().device = device.clone();
+                }
+                if is_revoked(device.as_deref(), &identity.shared) {
+                    continue;
+                }
+                if !deliver(
+                    &mut socket,
+                    Message::text(frame),
+                    stop,
+                    device.as_deref(),
+                    &identity.shared,
+                ) {
                     return;
                 }
                 if let Some((code, reason)) = closing {
@@ -228,7 +318,13 @@ fn serve(stream: TcpStream, identity: &Identity, stop: &AtomicBool) {
         }
         if pinged.elapsed() >= PING_EVERY {
             pinged = Instant::now();
-            if !deliver(&mut socket, Message::Ping(Default::default()), stop) {
+            if !deliver(
+                &mut socket,
+                Message::Ping(Default::default()),
+                stop,
+                device.as_deref(),
+                &identity.shared,
+            ) {
                 return;
             }
         }
@@ -424,21 +520,25 @@ fn paired(store: Option<&Path>, token: &str) -> Option<String> {
         .map(|device| device.id.clone())
 }
 
-/// Send a close frame and give the phone a moment to answer it.
 /// Send `message`, a tick at a time so a phone that stops reading can't hold
-/// the thread: `false` (drop the connection) once the bridge is turned off
-/// or the frame has waited [`WRITE_WITHIN`].
-fn deliver(socket: &mut WebSocket<TcpStream>, message: Message, stop: &AtomicBool) -> bool {
+/// the thread: `false` (drop the connection) on stop, revoke, or write timeout.
+fn deliver(
+    socket: &mut WebSocket<TcpStream>,
+    message: Message,
+    stop: &AtomicBool,
+    device: Option<&str>,
+    shared: &Shared,
+) -> bool {
+    let cancelled = || stop.load(Ordering::Relaxed) || is_revoked(device, shared);
+    if cancelled() {
+        return false;
+    }
     let started = Instant::now();
     let mut sent = socket.send(message);
     loop {
         match sent {
             Ok(()) => return true,
-            Err(error)
-                if idle(&error)
-                    && !stop.load(Ordering::Relaxed)
-                    && started.elapsed() < WRITE_WITHIN =>
-            {
+            Err(error) if idle(&error) && !cancelled() && started.elapsed() < WRITE_WITHIN => {
                 // The rest of the frame waits in tungstenite's buffer.
                 sent = socket.flush();
             }
@@ -447,6 +547,7 @@ fn deliver(socket: &mut WebSocket<TcpStream>, message: Message, stop: &AtomicBoo
     }
 }
 
+/// Send a close frame and give the phone a moment to answer it.
 fn close(socket: &mut WebSocket<TcpStream>, code: CloseCode, reason: &str) {
     let _ = socket.close(Some(CloseFrame {
         code,
@@ -841,6 +942,65 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn stopping_shuts_down_every_registered_socket() {
+        assert_registered_socket_closes(false);
+    }
+
+    #[test]
+    fn revoking_shuts_down_the_registered_socket() {
+        assert_registered_socket_closes(true);
+    }
+
+    // Keep the worker's side open without running a protocol handler: this
+    // tests the accept thread's fallback independently of graceful close.
+    fn assert_registered_socket_closes(revoke: bool) {
+        use std::io::Read;
+
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let listener = TcpListener::bind(address).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (worker, _) = listener.accept().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let connections = Arc::new(Mutex::new(HashMap::from([(
+            0,
+            Conn {
+                stream: worker.try_clone().unwrap(),
+                device: Some("d1".into()),
+                doomed_since: None,
+            },
+        )])));
+        let identity = Identity {
+            devices: None,
+            desktop: Desktop {
+                name: String::new(),
+                version: String::new(),
+            },
+            shared: Arc::new(Shared {
+                pairing: Mutex::new(None),
+                asks: async_channel::unbounded().0,
+                paired: async_channel::unbounded().0,
+                revoked: Mutex::new(if revoke {
+                    HashSet::from(["d1".into()])
+                } else {
+                    HashSet::new()
+                }),
+            }),
+        };
+        let stop = Arc::new(AtomicBool::new(!revoke));
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| accept(listener, &identity, &stop, connections));
+            let result = client.read(&mut [0]);
+            stop.store(true, Ordering::Relaxed);
+            result
+        });
+        assert_eq!(result.unwrap(), 0);
+        drop(worker);
+    }
+
     /// A paired phone that sends until the desktop's replies back up.
     fn stalled(server: &Server) -> Client {
         let mut client = connect(server);
@@ -865,6 +1025,7 @@ mod tests {
             match client.read() {
                 Ok(Message::Close(frame)) => panic!("the stalled write finished: {frame:?}"),
                 Ok(_) => {}
+                Err(error) if idle(&error) => panic!("the phone is still connected"),
                 Err(_) => return,
             }
         }
@@ -878,6 +1039,66 @@ mod tests {
         drop(server);
         std::thread::sleep(Duration::from_secs(2));
         assert_dropped(&mut client);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revoking_drops_a_stalled_phone_within_grace() {
+        let dir = folder("stalled-revoked");
+        let (server, shared, _asked, _heard) = start_sharing(&dir);
+        let mut client = stalled(&server);
+        lock(&shared.revoked).insert("d1".into());
+        std::thread::sleep(GRACE + Duration::from_secs(1));
+        assert_dropped(&mut client);
+        drop(server);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A phone sending a frame a byte at a time keeps the desktop's read
+    /// busy; turning off still ends the connection after the grace.
+    #[test]
+    fn a_trickling_frame_cannot_outlive_turning_off() {
+        use std::io::{Read as _, Write as _};
+        let dir = folder("trickle");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, hello("secret"));
+        reply(&mut client);
+        let MaybeTlsStream::Plain(stream) = client.get_ref() else {
+            unreachable!()
+        };
+        let (mut writer, mut reader) = (stream.try_clone().unwrap(), stream.try_clone().unwrap());
+        // A masked text frame declaring 1000 bytes, then its payload slowly.
+        writer
+            .write_all(&[0x81, 0x80 | 126, 0x03, 0xE8, 1, 2, 3, 4])
+            .unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..600 {
+                if writer.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        drop(server);
+        reader
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let deadline = Instant::now() + GRACE + Duration::from_secs(3);
+        let mut buffer = [0; 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the trickling phone is still connected"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

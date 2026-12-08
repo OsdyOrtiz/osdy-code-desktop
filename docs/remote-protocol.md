@@ -9,6 +9,7 @@ The contract between Osdy Code Desktop's remote bridge and Osdy Code Go, the mob
 - **Address:** WebSocket at `ws://<tailscale-ipv4>:<port>/v1`, reachable only through the tailnet.
 - **Frames:** text frames, each holding one UTF-8 JSON object. At most 1 MiB per frame. A binary frame closes the connection with `1003`.
 - **Stalled phone:** a frame that can't reach the phone within 10 seconds drops the connection without a close frame.
+- **Turning off or revoking:** closing the affected connections starts immediately, and the server forcibly disconnects them after 2 seconds if the phone hasn't finished closing.
 - **First frame:** the phone must send `pair` or `hello` within 10 seconds of connecting, or the desktop closes the connection.
 - **Keepalive:** the desktop sends a WebSocket ping every 20 seconds and closes a connection that hasn't answered in 40.
 

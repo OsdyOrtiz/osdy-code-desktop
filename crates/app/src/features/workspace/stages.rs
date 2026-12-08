@@ -3782,6 +3782,67 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn leaving_remote_access_invalidates_the_qr(cx: &mut TestAppContext) {
+        use super::super::Overlay;
+        use crate::features::{
+            onboarding::OnboardingView,
+            remote,
+            settings::{SettingsPage, SettingsView},
+        };
+
+        with_manual_workspace(cx, |workspace, _, cx| {
+            for replace in [false, true] {
+                let released = workspace.update_in(cx, |ws, window, cx| {
+                    let view = cx
+                        .new(|cx| SettingsView::for_layout_test(workspace.clone(), ws, window, cx));
+                    let observer = cx.observe(&view, |_, _, _| {});
+                    ws.overlay = Some((Overlay::Settings(view.clone()), observer));
+                    let released = view.downgrade();
+                    let navigate = |page, cx: &mut gpui_kit::Context<Workspace>| {
+                        view.update(cx, |view, cx| view.navigate_to(page, cx))
+                    };
+
+                    navigate(SettingsPage::RemoteAccess, cx);
+                    remote::open_test_qr(cx);
+                    if !replace {
+                        let original = remote::pairing_url(cx).expect("open QR").to_owned();
+                        navigate(SettingsPage::RemoteAccess, cx);
+                        assert_eq!(remote::pairing_url(cx), Some(original.as_str()));
+                        navigate(SettingsPage::Appearance, cx);
+                        assert!(
+                            remote::pairing_url(cx).is_none(),
+                            "navigating away must close the QR"
+                        );
+                        navigate(SettingsPage::RemoteAccess, cx);
+                        remote::open_pairing(cx);
+                    }
+                    assert!(remote::pairing_url(cx).is_some());
+
+                    if replace {
+                        let next = cx.new(OnboardingView::embedded);
+                        let observer = cx.observe(&next, |_, _, _| {});
+                        ws.overlay = Some((Overlay::Onboarding(next), observer));
+                    } else {
+                        ws.close_overlay(window, cx);
+                        assert!(ws.overlay.is_none());
+                    }
+                    released
+                });
+                cx.update(|_, cx| {
+                    assert!(
+                        released.upgrade().is_none(),
+                        "SettingsView is still retained"
+                    );
+                    assert!(
+                        remote::pairing_url(cx).is_none(),
+                        "removing Configuration (replace={replace}) must close the QR"
+                    );
+                });
+            }
+        });
+    }
+
+    #[gpui::test]
     fn pets_studio_opens_settings_on_osdy_pal(cx: &mut TestAppContext) {
         use super::super::Overlay;
         use crate::features::{pets, settings::SettingsView};

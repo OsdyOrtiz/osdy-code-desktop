@@ -20,6 +20,7 @@ pub struct Device {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Devices {
     #[serde(default)]
     pub devices: Vec<Device>,
@@ -59,7 +60,7 @@ mod tests {
     use super::*;
 
     const STORE: &str = r#"{"devices": [
-        {"id": "d1", "name": "Pixel 8", "platform": "android", "tokenSha256": "aa11", "pairedAtMs": 1, "lastSeenMs": 5},
+        {"id": "d1", "name": "Pixel 8", "platform": "android", "tokenSha256": "aa11", "pairedAtMs": 1, "lastSeenMs": 5, "extraPhoneField": true},
         {"id": "d2", "name": "iPhone", "platform": "ios", "tokenSha256": "bb22", "pairedAtMs": 2}
     ]}"#;
 
@@ -112,6 +113,11 @@ mod tests {
     #[test]
     fn an_empty_store_has_no_devices() {
         assert_eq!(Devices::parse("{}").unwrap(), Devices::default());
+    }
+
+    #[test]
+    fn a_store_with_unknown_fields_is_an_error() {
+        assert!(Devices::parse(r#"{"devicse": []}"#).is_err());
     }
 
     #[test]
