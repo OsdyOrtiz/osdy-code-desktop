@@ -372,6 +372,38 @@ const BRAND: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/brand/wordmark-code.svg"),
     ),
     (
+        "brand/glyphs/osdy-o.svg",
+        include_bytes!("../../assets/brand/glyphs/osdy-o.svg"),
+    ),
+    (
+        "brand/glyphs/osdy-s.svg",
+        include_bytes!("../../assets/brand/glyphs/osdy-s.svg"),
+    ),
+    (
+        "brand/glyphs/osdy-d.svg",
+        include_bytes!("../../assets/brand/glyphs/osdy-d.svg"),
+    ),
+    (
+        "brand/glyphs/osdy-y.svg",
+        include_bytes!("../../assets/brand/glyphs/osdy-y.svg"),
+    ),
+    (
+        "brand/glyphs/code-c.svg",
+        include_bytes!("../../assets/brand/glyphs/code-c.svg"),
+    ),
+    (
+        "brand/glyphs/code-o.svg",
+        include_bytes!("../../assets/brand/glyphs/code-o.svg"),
+    ),
+    (
+        "brand/glyphs/code-d.svg",
+        include_bytes!("../../assets/brand/glyphs/code-d.svg"),
+    ),
+    (
+        "brand/glyphs/code-e.svg",
+        include_bytes!("../../assets/brand/glyphs/code-e.svg"),
+    ),
+    (
         "brand/cursor.svg",
         include_bytes!("../../assets/brand/cursor.svg"),
     ),
@@ -438,7 +470,7 @@ mod tests {
                 "{path} is empty"
             );
         }
-        // The two words share the cursor's canvas so their layers stack in place.
+        // Both source words and all glyphs share the cursor's full canvas.
         let osdy = tree("brand/wordmark-osdy.svg");
         let code = tree("brand/wordmark-code.svg");
         let cursor = tree("brand/cursor.svg");
@@ -449,6 +481,29 @@ mod tests {
         assert!(code_ink.width() > cursor_ink.width());
         assert!(code_ink.right() < cursor_ink.left());
         assert!(cursor_ink.right() <= cursor.size().width());
+
+        use resvg::tiny_skia::{Pixmap, Transform};
+        for (prefix, original) in [("brand/glyphs/osdy-", osdy), ("brand/glyphs/code-", code)] {
+            let mut expected = Pixmap::new(1130, 229).unwrap();
+            resvg::render(&original, Transform::identity(), &mut expected.as_mut());
+            let mut actual = Pixmap::new(1130, 229).unwrap();
+            let mut count = 0;
+            for (path, _) in BRAND.iter().filter(|(path, _)| path.starts_with(prefix)) {
+                let glyph = tree(path);
+                assert_eq!(glyph.size(), cursor.size(), "{path}");
+                assert!(
+                    glyph.root().abs_bounding_box().width() > 0.,
+                    "{path} is empty"
+                );
+                resvg::render(&glyph, Transform::identity(), &mut actual.as_mut());
+                count += 1;
+            }
+            assert_eq!(count, 4, "{prefix}");
+            assert!(
+                actual.data() == expected.data(),
+                "{prefix} layers must reproduce the original word"
+            );
+        }
     }
 
     /// Blinking covers both eyes; winking covers only the left one.

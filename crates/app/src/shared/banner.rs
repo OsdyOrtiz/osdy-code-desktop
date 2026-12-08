@@ -6,6 +6,7 @@ use std::time::Duration;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::shared::kisses::{noise, paint_particle};
 use crate::shared::{themes, ui};
 
 #[path = "brand/orbit.rs"]
@@ -137,28 +138,162 @@ pub mod night {
     }
 }
 
-/// Drive `reveal` linearly from 0 to 1 over this interval.
+/// Drive `reveal` linearly from 0 to 1 over this interval: the wordmark
+/// types itself in and its last key lands at 1.
 pub const WRITE: Duration = Duration::from_millis(2600);
 
 const BADGE: f32 = 48.;
 const BADGE_CANVAS: f32 = 384.;
 const GAP: f32 = 5.;
 const WORDMARK: f32 = 122.;
-const WORDMARK_ASPECT: f32 = 1130. / 229.;
-// The cursor SVG retains the wordmark viewBox (left edge 4) and the source's
-// glyph origin at x=1017.29. Move the entire layer left to meet the clip edge.
-const CURSOR_AT: f32 = (1017.29 - 4.) / 1130.;
+const WORDMARK_CANVAS_WIDTH: f32 = 1130.;
+const WORDMARK_CANVAS_HEIGHT: f32 = 229.;
+const WORDMARK_ASPECT: f32 = WORDMARK_CANVAS_WIDTH / WORDMARK_CANVAS_HEIGHT;
+// Shift the cursor's full-canvas layer so its ink starts at the current advance.
+const CURSOR_AT: f32 = (1017.29 - 4.) / WORDMARK_CANVAS_WIDTH;
+// Center of the cursor ink, relative to its left edge and the canvas midline.
+const CURSOR_CENTER_X: f32 = 49. / WORDMARK_CANVAS_WIDTH;
+const CURSOR_CENTER_Y: f32 = (233.42 - 45. - WORDMARK_CANVAS_HEIGHT / 2.) / WORDMARK_CANVAS_WIDTH;
 const CURSOR_PERIOD: Duration = Duration::from_secs(1);
 /// One idle cycle: a quick blink halfway through, then a slower wink (`_ >`).
 const EYE_PERIOD: Duration = Duration::from_secs(10);
+/// Where each typed glyph ends on the wordmark canvas: O s d y, the space, C o d e.
+/// The last one is where the cursor glyph starts.
+const GLYPH_ENDS: [f32; 9] = [
+    172.97, 260.01, 384.69, 489.76, 534.86, 662.66, 781.47, 906.14, 1017.29,
+];
+/// When each key lands, in seconds: "Osdy ", a pause, then "Code" ending at WRITE.
+const KEYSTROKES: [f32; 9] = [0.52, 0.71, 0.84, 0.98, 1.16, 2.06, 2.27, 2.43, 2.6];
+/// The space after "Osdy": the cursor blinks there until "Code" starts.
+const SPACE: usize = 4;
+/// After the last key the raccoon hops, winks and flashes, and the cursor
+/// holds still for this many seconds before it starts breathing.
+const HOLD: f32 = 1.5;
+const BREATH: Duration = Duration::from_millis(1400);
+/// How far the landing hop lifts the badge, in badge-canvas units.
+const HOP: f32 = 22.;
+/// Paws and notes: one per key from the cursor, then a burst from the mouth.
+const PARTICLE_LIFE: f32 = 1.4;
+const BURST: usize = 6;
+const BURST_AT: f32 = 0.05;
+const BURST_GAP: f32 = 0.06;
+/// Seconds after the last key until the last particle has faded.
+const AFTERGLOW: f32 = BURST_AT + (BURST - 1) as f32 * BURST_GAP + PARTICLE_LIFE;
 
-fn cursor_edge(reveal: f32) -> f32 {
-    let t = reveal.clamp(0., 1.);
-    CURSOR_AT * t * t * (3. - 2. * t)
+/// Keys typed by `now` seconds. `reveal * WRITE` can land a float step short
+/// of the last key, so a key counts a tenth of a millisecond early.
+fn keys_typed(now: f32) -> usize {
+    KEYSTROKES.iter().filter(|at| now + 1e-4 >= **at).count()
+}
+
+/// The end of glyph `k` as a fraction of the wordmark's width.
+fn glyph_edge(k: usize) -> f32 {
+    (GLYPH_ENDS[k] - 4.) / WORDMARK_CANVAS_WIDTH
+}
+
+/// The cursor's advance as a fraction of the wordmark's width.
+fn typed_edge(now: f32) -> f32 {
+    match keys_typed(now) {
+        0 => 0.,
+        k => glyph_edge(k - 1),
+    }
+}
+
+/// The cursor blinks before the first key and in the pause after "Osdy ",
+/// and holds on while keys land.
+fn typing_cursor_on(now: f32) -> bool {
+    match keys_typed(now) {
+        0 => cursor_on(now),
+        k if k == SPACE + 1 => cursor_on(now - KEYSTROKES[SPACE]),
+        _ => true,
+    }
 }
 
 fn cursor_on(seconds: f32) -> bool {
     seconds % CURSOR_PERIOD.as_secs_f32() < 0.5
+}
+
+/// The cursor's opacity `seconds` after the last key: held, then a slow fade
+/// in and out that starts bright and never switches off.
+fn cursor_breath(seconds: f32) -> f32 {
+    if seconds < HOLD {
+        return 1.;
+    }
+    let phase = (seconds - HOLD) / BREATH.as_secs_f32();
+    0.575 + 0.425 * (std::f32::consts::TAU * phase).cos()
+}
+
+/// The badge's reaction `seconds` after the last key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Landing {
+    /// 0..1 of the hop's height.
+    hop: f32,
+    wink: bool,
+    /// 0..1 of the comet's flash.
+    burst: f32,
+}
+
+impl Landing {
+    /// The hop's vertical lift in badge-canvas units.
+    fn lift(self) -> f32 {
+        HOP * self.hop
+    }
+}
+
+fn landing(seconds: f32) -> Landing {
+    Landing {
+        hop: if (0. ..0.45).contains(&seconds) {
+            (std::f32::consts::PI * seconds / 0.45).sin()
+        } else {
+            0.
+        },
+        wink: (0.1..0.75).contains(&seconds),
+        burst: if seconds >= 0. {
+            (1. - seconds / 0.9).max(0.)
+        } else {
+            0.
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// The cursor position after this key.
+    Glyph(usize),
+    /// The raccoon's mouth.
+    Mouth,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Particle {
+    /// Stable index: picks the sprite (paw or note) and the path.
+    i: usize,
+    from: Origin,
+    /// Seconds since typing started at the particle's birth.
+    born: f32,
+    /// 0..1 of its life.
+    age: f32,
+}
+
+/// The paws and notes alive `now` seconds into the typing.
+fn particles(now: f32) -> Vec<Particle> {
+    let write = WRITE.as_secs_f32();
+    let keys = KEYSTROKES
+        .iter()
+        .enumerate()
+        .map(|(k, at)| (k, Origin::Glyph(k), *at));
+    let burst = (0..BURST).map(|j| {
+        let born = write + BURST_AT + j as f32 * BURST_GAP;
+        (KEYSTROKES.len() + j, Origin::Mouth, born)
+    });
+    keys.chain(burst)
+        .filter_map(|(i, from, born)| {
+            let age = (now - born) / PARTICLE_LIFE;
+            (0. ..1.)
+                .contains(&age)
+                .then_some(Particle { i, from, born, age })
+        })
+        .collect()
 }
 
 fn eyes_closed(seconds: f32) -> bool {
@@ -221,6 +356,11 @@ fn layer(path: &'static str, color: Hsla) -> impl IntoElement {
 
 /// Circular badge in the theme's colors, static when the caller has reduced motion enabled.
 pub fn badge(side: f32, still: bool) -> AnyElement {
+    badge_with(side, still, false)
+}
+
+/// The badge; `landed` plays its reaction to the wordmark's last key once.
+fn badge_with(side: f32, still: bool, landed: bool) -> AnyElement {
     let side = px(side);
     let art = move || {
         div()
@@ -238,43 +378,57 @@ pub fn badge(side: f32, still: bool) -> AnyElement {
             Animation::new(EYE_PERIOD).repeat(),
             move |el, t| {
                 let seconds = t * EYE_PERIOD.as_secs_f32();
-                let bob = badge_bob(t);
-                // A mask covers the open chevron with the disc and draws the shut eye.
-                let mask = |eye: [&'static str; 2], visible: bool| {
+                let face = move |now: Landing| {
+                    let bob = badge_bob(t) - now.lift();
+                    // A mask covers the open chevron with the disc and draws the shut eye.
+                    let mask = |eye: [&'static str; 2], visible: bool| {
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(if visible { 1. } else { 0. })
+                            .child(layer(eye[0], ink(solid_well, 0x15162a)))
+                            .child(layer(eye[1], ink(ui::teal, 0x74cbfd)))
+                    };
+                    // Moving their parent keeps the image and eye masks in lockstep.
                     div()
                         .absolute()
                         .inset_0()
-                        .opacity(if visible { 1. } else { 0. })
-                        .child(layer(eye[0], ink(solid_well, 0x15162a)))
-                        .child(layer(eye[1], ink(ui::teal, 0x74cbfd)))
+                        .child(
+                            art()
+                                .top(side * (bob / BADGE_CANVAS))
+                                .child(mask(
+                                    [
+                                        "brand/badge/eyes-closed-cover.svg",
+                                        "brand/badge/eyes-closed-line.svg",
+                                    ],
+                                    eyes_closed(seconds) && !now.wink,
+                                ))
+                                .child(mask(
+                                    [
+                                        "brand/badge/eyes-wink-cover.svg",
+                                        "brand/badge/eyes-wink-line.svg",
+                                    ],
+                                    winking(seconds) || now.wink,
+                                )),
+                        )
+                        // The comet has a fixed path; only its occlusion follows the disc.
+                        .child(orbit_comet(4. * t + 0.18, bob, now.burst))
                 };
-                // Moving their parent keeps the image and eye masks in lockstep.
-                el.child(
-                    art()
-                        .top(side * (bob / BADGE_CANVAS))
-                        .child(mask(
-                            [
-                                "brand/badge/eyes-closed-cover.svg",
-                                "brand/badge/eyes-closed-line.svg",
-                            ],
-                            eyes_closed(seconds),
-                        ))
-                        .child(mask(
-                            [
-                                "brand/badge/eyes-wink-cover.svg",
-                                "brand/badge/eyes-wink-line.svg",
-                            ],
-                            winking(seconds),
-                        )),
-                )
-                // The comet has a fixed path; only its occlusion follows the disc.
-                .child(orbit_comet(4. * t + 0.18, bob))
+                if landed {
+                    el.child(div().absolute().inset_0().with_animation(
+                        "brand-badge-landing",
+                        Animation::new(Duration::from_secs_f32(HOLD)),
+                        move |el, t| el.child(face(landing(t * HOLD))),
+                    ))
+                } else {
+                    el.child(face(landing(HOLD)))
+                }
             },
         )
         .into_any_element()
 }
 
-fn orbit_comet(phase: f32, bob: f32) -> impl IntoElement {
+fn orbit_comet(phase: f32, bob: f32, burst: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -300,8 +454,9 @@ fn orbit_comet(phase: f32, bob: f32) -> impl IntoElement {
                     );
                 };
                 if i == 0 {
-                    disc(33., purple, 0.18);
-                    disc(23., cyan, 0.45);
+                    // The flash swells the halo for a moment after the last key.
+                    disc(33. * (1. + 1.6 * burst), purple, 0.18 + 0.25 * burst);
+                    disc(23. * (1. + 0.8 * burst), cyan, 0.45);
                     disc(14., cyan, 0.95);
                     disc(8., white(), 1.);
                 } else {
@@ -319,67 +474,167 @@ fn orbit_comet(phase: f32, bob: f32) -> impl IntoElement {
     .inset_0()
 }
 
-fn wordmark(scale: f32, reveal: f32, still: bool) -> impl IntoElement {
-    let width = px(WORDMARK * scale);
-    let height = width / WORDMARK_ASPECT;
-    // Each word is a one-color layer on the full wordmark canvas, tinted by the theme.
-    let word = |path: &'static str, color: Hsla| {
-        svg()
-            .path(path)
-            .absolute()
-            .top_0()
-            .left_0()
-            .w(width)
-            .h(height)
-            .text_color(color)
-    };
-    let reveal = if still { 1. } else { reveal };
-    let edge = cursor_edge(reveal);
-    let cursor = div()
-        .absolute()
-        .top_0()
-        .left(width * (edge - CURSOR_AT))
-        .w(width)
-        .h(height)
-        .child(
-            svg()
-                .path("brand/cursor.svg")
-                .size_full()
-                .text_color(ink(ui::warning, 0xe0af68)),
-        );
-    let cursor = if still || reveal < 1. {
-        cursor.into_any_element()
-    } else {
-        cursor
+fn cursor_glyph() -> impl IntoElement {
+    svg()
+        .path("brand/cursor.svg")
+        .size_full()
+        .text_color(ink(ui::warning, 0xe0af68))
+}
+
+/// The cursor `now` seconds into the typing; once `landed` it holds, then breathes.
+fn cursor(now: f32, still: bool, landed: bool) -> AnyElement {
+    if landed {
+        return div()
+            .size_full()
             .with_animation(
-                "banner-cursor",
-                Animation::new(CURSOR_PERIOD).repeat(),
+                "banner-cursor-hold",
+                Animation::new(Duration::from_secs_f32(HOLD)),
                 |el, t| {
-                    el.opacity(if cursor_on(t * CURSOR_PERIOD.as_secs_f32()) {
-                        1.
-                    } else {
-                        0.
-                    })
+                    if t < 1. {
+                        return el.child(cursor_glyph());
+                    }
+                    el.child(div().size_full().child(cursor_glyph()).with_animation(
+                        "banner-cursor",
+                        Animation::new(BREATH).repeat(),
+                        |el, t| el.opacity(cursor_breath(HOLD + t * BREATH.as_secs_f32())),
+                    ))
                 },
             )
-            .into_any_element()
-    };
+            .into_any_element();
+    }
+    div()
+        .size_full()
+        .when(!still && !typing_cursor_on(now), |el| el.opacity(0.))
+        .child(cursor_glyph())
+        .into_any_element()
+}
+
+const GLYPH_LAYERS: [Option<&str>; KEYSTROKES.len()] = [
+    Some("brand/glyphs/osdy-o.svg"),
+    Some("brand/glyphs/osdy-s.svg"),
+    Some("brand/glyphs/osdy-d.svg"),
+    Some("brand/glyphs/osdy-y.svg"),
+    None, // Space advances the cursor but has no ink.
+    Some("brand/glyphs/code-c.svg"),
+    Some("brand/glyphs/code-o.svg"),
+    Some("brand/glyphs/code-d.svg"),
+    Some("brand/glyphs/code-e.svg"),
+];
+
+fn visible_glyphs(now: f32) -> impl Iterator<Item = (usize, &'static str)> {
+    GLYPH_LAYERS[..keys_typed(now)]
+        .iter()
+        .enumerate()
+        .filter_map(|(k, path)| path.map(|path| (k, path)))
+}
+
+fn wordmark(scale: f32, now: f32, cursor: AnyElement) -> impl IntoElement {
+    let edge = typed_edge(now);
+    let width = px(WORDMARK * scale);
+    let height = width / WORDMARK_ASPECT;
     div()
         .relative()
         .flex_none()
         .w(width)
         .h(height)
-        .overflow_hidden()
+        // Italic glyphs can cross the advance; stack whole layers without clipping.
+        .children(visible_glyphs(now).map(|(k, path)| {
+            let color = if k < SPACE {
+                ink(ui::info, 0x7aa2f7)
+            } else {
+                ink(ui::purple, 0xbb9af7)
+            };
+            layer(path, color)
+        }))
         .child(
             div()
-                .relative()
-                .w(width * edge)
+                .absolute()
+                .top_0()
+                .left(width * (edge - CURSOR_AT))
+                .w(width)
                 .h(height)
-                .overflow_hidden()
-                .child(word("brand/wordmark-osdy.svg", ink(ui::info, 0x7aa2f7)))
-                .child(word("brand/wordmark-code.svg", ink(ui::purple, 0xbb9af7))),
+                .child(cursor),
         )
-        .child(cursor)
+}
+
+fn mouth_origin(config: BannerConfig, seconds_after_last_key: f32) -> Option<(f32, f32)> {
+    config.particle_anchor().map(|(x, y)| {
+        let lift = landing(seconds_after_last_key).lift() * BADGE / BADGE_CANVAS;
+        (x, y - lift)
+    })
+}
+
+/// Where a particle starts, relative to the banner's center, in unscaled units.
+fn particle_origin(config: BannerConfig, particle: Particle) -> Option<(f32, f32)> {
+    match particle.from {
+        Origin::Mouth => mouth_origin(config, particle.born - WRITE.as_secs_f32()),
+        Origin::Glyph(k) => config.show_text_logo.then(|| {
+            // The wordmark sits at the right end, centered vertically.
+            let left = config.width() / 2. - WORDMARK;
+            (
+                left + WORDMARK * (glyph_edge(k) + CURSOR_CENTER_X),
+                WORDMARK * CURSOR_CENTER_Y,
+            )
+        }),
+    }
+}
+
+/// Paws and notes rise from where they were born, sway, swell and fade,
+/// like the welcome finale's but smaller.
+fn paint_particles(
+    window: &mut Window,
+    center: Point<Pixels>,
+    config: BannerConfig,
+    scale: f32,
+    now: f32,
+) {
+    for p in particles(now) {
+        let Some((x, y)) = particle_origin(config, p) else {
+            continue;
+        };
+        let side = if p.i % 2 == 0 { 1. } else { -1. };
+        let (drift, rise) = match p.from {
+            Origin::Glyph(_) => ((noise(p.i, 1) - 0.5) * 14., 12. + 12. * noise(p.i, 2)),
+            Origin::Mouth => (side * (8. + 16. * noise(p.i, 1)), 14. + 12. * noise(p.i, 2)),
+        };
+        let sway = (p.age * 9. + p.i as f32).sin() * 1.8;
+        let travel = 1. - (1. - p.age).powi(3);
+        let grow = ui::spring((p.age * 3.).min(1.));
+        let dot = (0.65 + 0.47 * noise(p.i, 3)) * (0.4 + 0.6 * grow);
+        let alpha = if p.age > 0.7 { (1. - p.age) / 0.3 } else { 1. };
+        let at = point(
+            center.x + px((x + (drift + sway) * travel) * scale),
+            center.y + px((y - rise * travel) * scale),
+        );
+        paint_particle(window, p.i, at, dot * scale, alpha);
+    }
+}
+
+/// The particles `now` seconds into the typing; once `landed` they play on
+/// until the last one fades.
+fn particle_layer(config: BannerConfig, scale: f32, now: f32, landed: bool) -> AnyElement {
+    let paint = move |now: f32| {
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_particles(window, bounds.center(), config, scale, now)
+            },
+        )
+        .absolute()
+        .inset_0()
+    };
+    if !landed {
+        return paint(now).into_any_element();
+    }
+    div()
+        .absolute()
+        .inset_0()
+        .with_animation(
+            "banner-particles",
+            Animation::new(Duration::from_secs_f32(AFTERGLOW)),
+            move |el, t| el.child(paint(now + t * AFTERGLOW)),
+        )
+        .into_any_element()
 }
 
 /// The brand in the theme's colors, or its own in the default theme. Reduced motion shows the completed,
@@ -401,16 +656,34 @@ struct Banner {
 
 impl RenderOnce for Banner {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            config,
+            scale,
+            reveal,
+        } = self;
         let still = cx.reduce_motion();
+        let write = WRITE.as_secs_f32();
+        // The typing, its paws and notes, and the landing play only with the wordmark.
+        let typing = config.show_text_logo && !still;
+        let landed = typing && reveal >= 1.;
+        let now = if still {
+            write
+        } else {
+            reveal.clamp(0., 1.) * write
+        };
         div()
+            .relative()
             .flex()
             .items_center()
-            .gap(px(self.scale * GAP))
-            .when(self.config.show_rose, |el| {
-                el.child(badge(BADGE * self.scale, still))
+            .gap(px(scale * GAP))
+            .when(config.show_rose, |el| {
+                el.child(badge_with(BADGE * scale, still, landed))
             })
-            .when(self.config.show_text_logo, |el| {
-                el.child(wordmark(self.scale, self.reveal, still))
+            .when(config.show_text_logo, |el| {
+                el.child(wordmark(scale, now, cursor(now, still, landed)))
+            })
+            .when(typing, |el| {
+                el.child(particle_layer(config, scale, now, landed))
             })
     }
 }
@@ -420,13 +693,172 @@ mod tests {
     use super::{BannerConfig, read_config};
 
     #[test]
-    fn cursor_moves_with_the_clip_and_lands_on_the_svg_glyph() {
-        let edge = super::cursor_edge;
-        assert_eq!(edge(-0.1), 0.);
-        assert!(0. < edge(0.25) && edge(0.25) < edge(0.5));
-        assert!(edge(0.5) < edge(0.75) && edge(0.75) < edge(1.));
-        assert!((edge(1.) - (1017.29 - 4.) / 1130.).abs() < 0.0001);
-        assert_eq!(edge(1.1), edge(1.));
+    fn cursor_advances_per_key_and_reaches_its_final_position_at_write() {
+        use super::{GLYPH_ENDS, KEYSTROKES, WRITE, typed_edge};
+        let write = WRITE.as_secs_f32();
+        assert!((KEYSTROKES[KEYSTROKES.len() - 1] - write).abs() < 1e-6);
+        assert_eq!(typed_edge(0.), 0.);
+        assert_eq!(typed_edge(KEYSTROKES[0] - 0.01), 0.);
+        // Each keystroke advances the cursor, including the space.
+        for (k, at) in KEYSTROKES.iter().enumerate() {
+            let shown = (GLYPH_ENDS[k] - 4.) / 1130.;
+            assert_eq!(typed_edge(*at), shown);
+            assert_eq!(typed_edge(at + 0.001), shown);
+        }
+        assert!((typed_edge(write) - (1017.29 - 4.) / 1130.).abs() < 0.0001);
+        assert_eq!(typed_edge(write + 5.), typed_edge(write));
+    }
+
+    #[test]
+    fn typing_shows_exactly_the_glyph_layers_for_the_keys_typed() {
+        use super::{KEYSTROKES, visible_glyphs};
+        let expected = [
+            (0, "brand/glyphs/osdy-o.svg"),
+            (1, "brand/glyphs/osdy-s.svg"),
+            (2, "brand/glyphs/osdy-d.svg"),
+            (3, "brand/glyphs/osdy-y.svg"),
+            (5, "brand/glyphs/code-c.svg"),
+            (6, "brand/glyphs/code-o.svg"),
+            (7, "brand/glyphs/code-d.svg"),
+            (8, "brand/glyphs/code-e.svg"),
+        ];
+        assert!(visible_glyphs(0.).next().is_none());
+        for (k, &at) in KEYSTROKES.iter().enumerate() {
+            let before = expected.partition_point(|&(i, _)| i < k);
+            let after = expected.partition_point(|&(i, _)| i <= k);
+            assert!(visible_glyphs(at - 0.01).eq(expected[..before].iter().copied()));
+            assert_eq!(visible_glyphs(at).collect::<Vec<_>>(), expected[..after]);
+        }
+    }
+
+    #[test]
+    fn every_key_particle_is_born_at_the_underscore_center() {
+        use super::{GLYPH_ENDS, KEYSTROKES, Origin, SPACE, WORDMARK, particle_origin, particles};
+        let config = BannerConfig::default();
+        let canvas_y = |y: f32| (y - 45. - 229. / 2.) * WORDMARK / 1130.;
+        let origin = |k: usize| {
+            let born = particles(KEYSTROKES[k]);
+            let mut from_key = born.iter().filter(|p| p.from == Origin::Glyph(k));
+            let p = *from_key.next().expect("one particle for the key");
+            assert_eq!(p.age, 0.);
+            assert!(from_key.next().is_none());
+            particle_origin(config, p).unwrap()
+        };
+        let (_, space_y) = origin(SPACE);
+        assert!(
+            (canvas_y(224.699)..=canvas_y(242.145)).contains(&space_y),
+            "space particle y = {space_y}"
+        );
+        let left = config.width() / 2. - WORDMARK;
+        for (k, &edge) in GLYPH_ENDS.iter().enumerate() {
+            let (x, y) = origin(k);
+            assert!((x - (left + WORDMARK * (edge - 4. + 49.) / 1130.)).abs() < 1e-5);
+            assert!((y - canvas_y(233.42)).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn fourth_burst_particle_keeps_the_lifted_mouth_origin_at_birth() {
+        use super::{
+            BADGE, BADGE_CANVAS, BURST_AT, BURST_GAP, HOP, KEYSTROKES, Origin, WRITE, landing,
+            particle_origin, particles,
+        };
+        let config = BannerConfig::default();
+        let (anchor_x, anchor_y) = config.particle_anchor().unwrap();
+        let since_last_key = BURST_AT + 3. * BURST_GAP;
+        let y_at_birth = anchor_y - HOP * landing(since_last_key).hop * BADGE / BADGE_CANVAS;
+        let birth = WRITE.as_secs_f32() + BURST_AT + 3. * BURST_GAP;
+        for now in [birth, birth + 0.4] {
+            let p = particles(now)
+                .into_iter()
+                .find(|p| p.i == KEYSTROKES.len() + 3)
+                .expect("fourth burst particle is alive");
+            assert_eq!(p.from, Origin::Mouth);
+            let (x, y) = particle_origin(config, p).unwrap();
+            assert_eq!(x, anchor_x);
+            assert!(
+                (y - y_at_birth).abs() < 1e-5,
+                "expected y={y_at_birth}, got {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cursor_blinks_while_waiting_and_holds_while_typing() {
+        use super::{KEYSTROKES, typing_cursor_on};
+        // Before the first key it blinks.
+        assert!(typing_cursor_on(0.));
+        assert!(!typing_cursor_on(0.5));
+        // While typing "Osdy " it stays on.
+        for at in &KEYSTROKES[..5] {
+            assert!(typing_cursor_on(at + 0.01));
+        }
+        // The pause between the words blinks, counted from the space.
+        let space = KEYSTROKES[4];
+        assert!(typing_cursor_on(space + 0.1));
+        assert!(!typing_cursor_on(space + 0.6));
+        // Typing "Code" holds it on again.
+        for at in &KEYSTROKES[5..] {
+            assert!(typing_cursor_on(at + 0.01));
+        }
+    }
+
+    #[test]
+    fn the_landing_hops_winks_and_flashes_once_then_rests() {
+        use super::landing;
+        let rest = landing(super::HOLD);
+        assert_eq!((rest.hop, rest.wink, rest.burst), (0., false, 0.));
+        let start = landing(0.);
+        assert_eq!(start.burst, 1.);
+        assert!(!start.wink);
+        assert!(landing(0.2).hop > 0.9 && landing(0.2).hop <= 1.);
+        assert!(landing(0.3).wink);
+        assert!(!landing(0.8).wink);
+        assert!(landing(0.45).burst < start.burst && landing(0.45).burst > 0.);
+        assert_eq!(landing(0.9).burst, 0.);
+        assert_eq!(landing(0.45).hop, 0.);
+    }
+
+    #[test]
+    fn the_cursor_holds_after_landing_then_breathes_smoothly() {
+        use super::{HOLD, cursor_breath};
+        let hold = HOLD;
+        assert_eq!(cursor_breath(0.), 1.);
+        assert_eq!(cursor_breath(hold - 0.01), 1.);
+        // Breathing starts bright and never switches off completely.
+        assert!((cursor_breath(hold) - 1.).abs() < 0.0001);
+        for i in 0..=100 {
+            let alpha = cursor_breath(hold + i as f32 * 0.05);
+            assert!((0.14..=1.).contains(&alpha));
+        }
+        assert!(cursor_breath(hold + 0.7) < 0.2);
+    }
+
+    #[test]
+    fn keystrokes_and_landing_schedule_particles_with_unique_sprite_indices() {
+        use super::{KEYSTROKES, Origin, PARTICLE_LIFE, WRITE, particles};
+        let write = WRITE.as_secs_f32();
+        assert!(particles(0.).is_empty());
+        let first = particles(KEYSTROKES[0] + 0.1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].from, Origin::Glyph(0));
+        assert!((first[0].age - 0.1 / PARTICLE_LIFE).abs() < 0.0001);
+        // Right after the last key: all nine keys' particles are alive or done,
+        // and the last one has just left the cursor after the final glyph.
+        let at_end = particles(write + 0.001);
+        assert!(at_end.iter().any(|p| p.from == Origin::Glyph(8)));
+        // The burst leaves the mouth after the last key.
+        let burst = particles(write + 0.4);
+        assert!(burst.iter().filter(|p| p.from == Origin::Mouth).count() >= 3);
+        // Each particle index is unique so the sprite mix alternates.
+        let mut ids: Vec<_> = burst.iter().map(|p| p.i).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), burst.len());
+        // Everything has faded long after the landing.
+        assert!(particles(write + 5.).is_empty());
+        for p in particles(write + 0.4) {
+            assert!((0. ..1.).contains(&p.age));
+        }
     }
 
     #[test]
