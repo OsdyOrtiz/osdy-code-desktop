@@ -32,7 +32,7 @@ Phone → desktop, a request:
 {"id": "r7", "method": "prompt", "params": {"agentId": "a3", "text": "run the tests"}}
 ```
 
-Desktop → phone, its response (`id` echoed). Each response carries `result` or `error`, never both:
+Desktop → phone, its response (`id` echoed; `null` when the frame had no `id`). Each response carries `result` or `error`, never both:
 
 ```json
 {"id": "r7", "result": {}}
@@ -85,7 +85,7 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 | --- | --- | --- |
 | `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
 | `snapshot` | `{agentId, epoch, omitted, items: [Item]}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
-| `patch` | `{agentId, epoch, from, items: [Item], running}` | Replace the items from index `from` onward with `items`. Ignore a patch whose `epoch` isn't the current one. At most 10 per second per agent. |
+| `patch` | `{agentId, epoch, from, items: [Item], running}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. At most 10 per second per agent. |
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every connection. |
 | `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled. |
 
@@ -133,7 +133,7 @@ Only the fields of its `kind` appear: `message` for `confirm`, `options` for `se
 | `notice` | `severity: "info" \| "warning" \| "error"`, `text` |
 | `message` | `text`: a visible extension message or a command's output |
 
-A text over 16 KiB is cut and its item gets `truncated: true`.
+A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` and `shell`) keep their end, where errors and summaries are; every other text keeps its start. A finished assistant message that only announced tool calls isn't sent, as the window doesn't show it either.
 
 ## Errors
 

@@ -1,0 +1,6 @@
+//! Remote access from a phone (docs/adr/0005-remote-access-over-tailscale.md):
+//! the contract the desktop's remote bridge speaks with Osdy Code Go, the
+//! mobile app, and the conversation's wire form.
+
+pub mod protocol;
+pub mod wire;
