@@ -499,25 +499,30 @@ fn serve(
             Ok(Message::Text(text)) => {
                 heard = Instant::now();
                 let opening = device.is_none();
-                let (frame, closing) =
-                    answer(text.as_str(), &mut device, identity, stop, &mut follows);
+                let Some((frame, closing)) = answer(
+                    text.as_str(),
+                    &mut device,
+                    &mut dialogs,
+                    identity,
+                    stop,
+                    &mut follows,
+                ) else {
+                    return;
+                };
                 if opening && let Some(device_id) = device.as_deref() {
                     lock(connections).get_mut(&id).unwrap().device = device.clone();
                     seen_inventory = lock(&identity.shared.latest_inventory).clone();
-                    // Install the seeded listener before acknowledging authentication.
-                    let InventoryReply::Listening(listener) = ask_inventory(
-                        InventoryOp::ListenDialogs,
-                        device_id,
-                        &identity.shared,
-                        stop,
-                    ) else {
-                        if is_revoked(Some(device_id), &identity.shared) {
-                            continue;
-                        }
-                        // Don't acknowledge a connection that missed its initial dialogs.
-                        return;
-                    };
-                    dialogs = Some(listener);
+                    // Pairing already seeded its listener before saving the device.
+                    if dialogs.is_none() {
+                        let Some(listener) = seed_dialogs(device_id, &identity.shared, stop) else {
+                            if is_revoked(Some(device_id), &identity.shared) {
+                                continue;
+                            }
+                            // Don't acknowledge a connection that missed its initial dialogs.
+                            return;
+                        };
+                        dialogs = Some(listener);
+                    }
                 }
                 if is_revoked(device.as_deref(), &identity.shared) {
                     continue;
@@ -569,13 +574,17 @@ fn serve(
 }
 
 /// The reply to one text frame, and the close code that follows it, if any.
+type ReplyFrame = (String, Option<(u16, &'static str)>);
+
+/// `None` drops the connection without sending an authentication reply.
 fn answer(
     text: &str,
     device: &mut Option<String>,
+    dialogs: &mut Option<DialogListener>,
     identity: &Identity,
     stop: &Arc<AtomicBool>,
     follows: &mut HashMap<String, Follow>,
-) -> (String, Option<(u16, &'static str)>) {
+) -> Option<ReplyFrame> {
     let request = match Request::parse(text) {
         Ok(request) => request,
         Err(rejected)
@@ -585,7 +594,7 @@ fn answer(
                     .as_deref()
                     .is_some_and(|method| !matches!(method, "hello" | "pair")) =>
         {
-            return (unauthorized(rejected.id.as_deref()), None);
+            return Some((unauthorized(rejected.id.as_deref()), None));
         }
         Err(rejected) => {
             let frame = protocol::error(
@@ -594,11 +603,11 @@ fn answer(
                 &rejected.message,
                 None,
             );
-            return (frame, None);
+            return Some((frame, None));
         }
     };
     let id = Some(request.id.as_str());
-    match (device.is_some(), request.method) {
+    Some(match (device.is_some(), request.method) {
         (_, Method::Hello { protocol, .. } | Method::Pair { protocol, .. })
             if protocol != VERSION =>
         {
@@ -638,7 +647,7 @@ fn answer(
                 device: phone,
                 ..
             },
-        ) => pair(&request.id, &code, phone, device, identity, stop),
+        ) => return pair(&request.id, &code, phone, device, dialogs, identity, stop),
         (false, _) => (unauthorized(id), None),
         (true, Method::Unsubscribe { agent_id }) => {
             follows.remove(&agent_id);
@@ -730,6 +739,13 @@ fn answer(
             protocol::error(id, ErrorCode::Unsupported, "Not available yet", None),
             None,
         ),
+    })
+}
+
+fn seed_dialogs(device: &str, shared: &Shared, stop: &Arc<AtomicBool>) -> Option<DialogListener> {
+    match ask_inventory(InventoryOp::ListenDialogs, device, shared, stop) {
+        InventoryReply::Listening(listener) => Some(listener),
+        _ => None,
     }
 }
 
@@ -771,21 +787,22 @@ fn unauthorized(id: Option<&str>) -> String {
     )
 }
 
-/// `pair`: spend the open QR's code, ask the computer's user, and save the
-/// phone with a new token.
+/// `pair`: spend the QR code, ask the desktop user, and seed dialog replay
+/// before saving the phone with a new token.
 fn pair(
     id: &str,
     code: &str,
     phone: DeviceInfo,
     device: &mut Option<String>,
+    dialogs: &mut Option<DialogListener>,
     identity: &Identity,
-    stop: &AtomicBool,
-) -> (String, Option<(u16, &'static str)>) {
+    stop: &Arc<AtomicBool>,
+) -> Option<ReplyFrame> {
     let refuse = |code, message: &'static str| {
-        (
+        Some((
             protocol::error(Some(id), code, message, None),
             Some((close::PAIRING, message)),
-        )
+        ))
     };
     let redeemed = lock(&identity.shared.pairing)
         .as_mut()
@@ -835,6 +852,7 @@ fn pair(
         );
     };
     let device_id: String = grant.chars().take(12).collect();
+    let listener = seed_dialogs(&device_id, &identity.shared, stop)?;
     let saved = super::devices::add(
         store,
         Device {
@@ -862,7 +880,8 @@ fn pair(
     };
     let _ = identity.shared.paired.try_send(());
     *device = Some(device_id);
-    (protocol::result(id, &paired), None)
+    *dialogs = Some(listener);
+    Some((protocol::result(id, &paired), None))
 }
 
 /// The id of the paired device `token` belongs to.
@@ -1928,6 +1947,51 @@ mod tests {
             send(&mut client, follow_request("after", "unsubscribe", "a1"));
             assert_eq!(reply(&mut client), json!({"id":"after","result":{}}));
         }
+    }
+
+    #[test]
+    fn pair_seed_timeout_leaves_no_device() {
+        let dir = folder("pair-seed-timeout");
+        let store = dir.join("remote-devices.json");
+        let before = std::fs::read(&store).unwrap();
+        let (tx, _rx) = async_channel::bounded(INVENTORY_QUEUE);
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let pause_seed = lock(&pending); // Hold the mock UI at the replay snapshot.
+        let (server, shared, asked, saved) = start_with_pending_dialogs(&dir, tx, pending.clone());
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let approving = answer_next(asked, true);
+        let mut client = connect(&server);
+        send(&mut client, pair("qr-code"));
+        match client.read() {
+            Ok(Message::Close(_)) => {}
+            Err(error) if !idle(&error) => {}
+            other => panic!("expected disconnect before any auth reply, got {other:?}"),
+        }
+        drop(pause_seed);
+        approving.join().unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn a_save_failure_refuses_pairing_without_notifying() {
+        let dir = folder("pair-save-failure");
+        let store = dir.join("remote-devices.json");
+        let damaged = b"{";
+        std::fs::write(&store, damaged).unwrap();
+        let (server, shared, asked, saved) = start_sharing(&dir);
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let approving = answer_next(asked, true);
+        let mut client = connect(&server);
+        send(&mut client, pair("qr-code"));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id":"p","error":{"code":"pairing_refused","message":"This computer can't save devices"}})
+        );
+        assert_eq!(closed_with(&mut client), CloseCode::from(close::PAIRING));
+        approving.join().unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), damaged);
+        assert!(saved.is_empty());
     }
 
     #[test]
