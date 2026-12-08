@@ -167,6 +167,12 @@ impl SessionView {
                     cx.emit(SessionEvent::AgentWeb(url));
                 }
             }
+            Some("message_end") if event["message"]["role"] == "assistant" => {
+                let applied = self
+                    .desktop
+                    .subscription_refresh_automatically(Instant::now());
+                self.send_desktop(applied.sends, cx);
+            }
             Some("message_end") if event["message"]["role"] == "custom" => {
                 self.activity.custom_message_ended(event);
             }

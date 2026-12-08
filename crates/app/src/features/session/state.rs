@@ -338,6 +338,8 @@ pub(super) struct GitStatus {
 /// snapshot, and the recovery paths. It is pure state on purpose: the tab only
 /// sends what these calls return and feeds back what arrives.
 pub(in crate::features::session) mod desktop {
+    use std::time::Instant;
+
     use pi_rpc::UiMethod;
     use pi_rpc::UiRequest;
     use pi_rpc::desktop_rpc::{
@@ -890,7 +892,16 @@ pub(in crate::features::session) mod desktop {
         pub(in crate::features::session) fn subscription_refresh(
             &mut self,
         ) -> subscription::Applied {
-            self.subscription.refresh(&mut self.session)
+            self.subscription.refresh(&mut self.session, Instant::now())
+        }
+
+        /// Refresh after an assistant message if the subscription slice can do so.
+        pub(in crate::features::session) fn subscription_refresh_automatically(
+            &mut self,
+            now: Instant,
+        ) -> subscription::Applied {
+            self.subscription
+                .refresh_automatically(&mut self.session, now)
         }
 
         /// [`Self::subscription_apply_decoded`] for the raw request.
@@ -2650,6 +2661,8 @@ pub(in crate::features::session) mod desktop {
     /// When the peer does not offer the methods, the Usage screen keeps the
     /// legacy `auth.json` path; any other failure here never falls back to it.
     pub(in crate::features::session) mod subscription {
+        use std::time::{Duration, Instant};
+
         use pi_rpc::desktop_rpc::{
             Capabilities, DesktopEvent, DesktopMethod, DesktopRecord, DesktopResponse,
             DesktopRpcError, DesktopSession, ProviderUsage, UsageStatus,
@@ -2659,6 +2672,8 @@ pub(in crate::features::session) mod desktop {
 
         /// The wire name of the only event this slice applies.
         pub(in crate::features::session) const RATE_LIMIT: &str = "rate_limit";
+
+        const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
         /// What one decision produced: the requests to send, and a failure the
         /// tab shows through its report path.
@@ -2731,6 +2746,11 @@ pub(in crate::features::session) mod desktop {
             pub(crate) error: Option<String>,
         }
 
+        enum RequestOrigin {
+            Explicit,
+            AutomaticRefresh,
+        }
+
         pub(in crate::features::session) struct Subscription {
             capabilities: Option<Capabilities>,
             /// The last good providers, reconciled by provider id.
@@ -2738,7 +2758,9 @@ pub(in crate::features::session) mod desktop {
             /// A `get_subscription_usage` was issued for this backend.
             seeded: bool,
             /// A get/refresh request issued by this slice is in flight.
-            pending: bool,
+            pending: Option<RequestOrigin>,
+            last_refresh: Option<Instant>,
+            auto_refresh_unsupported: bool,
             /// The last failure, cleared by a successful answer.
             report: Option<Report>,
             /// Bumped per request, so an old timer cannot drop a newer one.
@@ -2757,7 +2779,9 @@ pub(in crate::features::session) mod desktop {
                     capabilities: None,
                     providers: Vec::new(),
                     seeded: false,
-                    pending: false,
+                    pending: None,
+                    last_refresh: None,
+                    auto_refresh_unsupported: false,
                     report: None,
                     generation: 0,
                 }
@@ -2783,7 +2807,7 @@ pub(in crate::features::session) mod desktop {
                     providers: self.providers.clone(),
                     legacy: self.legacy(),
                     not_ready: self.capabilities.is_none(),
-                    pending: self.pending,
+                    pending: self.pending.is_some(),
                     error: self
                         .report
                         .as_ref()
@@ -2844,8 +2868,38 @@ pub(in crate::features::session) mod desktop {
             pub(in crate::features::session) fn refresh(
                 &mut self,
                 session: &mut DesktopSession,
+                now: Instant,
             ) -> Applied {
-                self.issue(session, DesktopMethod::RefreshSubscriptionUsage)
+                let applied = self.issue(session, DesktopMethod::RefreshSubscriptionUsage);
+                if !applied.sends.is_empty() {
+                    self.last_refresh = Some(now);
+                }
+                applied
+            }
+
+            /// Refresh on consumption only when the shared channel is free.
+            pub(in crate::features::session) fn refresh_automatically(
+                &mut self,
+                session: &mut DesktopSession,
+                now: Instant,
+            ) -> Applied {
+                if session.pending().is_some()
+                    || self.legacy()
+                    || self.auto_refresh_unsupported
+                    || !self.capabilities.as_ref().is_some_and(|capabilities| {
+                        capabilities.supports(DesktopMethod::RefreshSubscriptionUsage)
+                    })
+                    || self
+                        .last_refresh
+                        .is_some_and(|last| now.duration_since(last) < AUTO_REFRESH_INTERVAL)
+                {
+                    return Applied::default();
+                }
+                let applied = self.refresh(session, now);
+                if !applied.sends.is_empty() {
+                    self.pending = Some(RequestOrigin::AutomaticRefresh);
+                }
+                applied
             }
 
             fn issue(&mut self, session: &mut DesktopSession, method: DesktopMethod) -> Applied {
@@ -2875,7 +2929,7 @@ pub(in crate::features::session) mod desktop {
                     Err(error) => return self.failure(error),
                 };
                 self.generation += 1;
-                self.pending = true;
+                self.pending = Some(RequestOrigin::Explicit);
                 Applied {
                     sends: vec![Send {
                         request,
@@ -2977,7 +3031,9 @@ pub(in crate::features::session) mod desktop {
                 self.capabilities = None;
                 self.providers.clear();
                 self.seeded = false;
-                self.pending = false;
+                self.pending = None;
+                self.last_refresh = None;
+                self.auto_refresh_unsupported = false;
                 self.report = None;
                 self.generation += 1;
             }
@@ -3001,13 +3057,13 @@ pub(in crate::features::session) mod desktop {
             /// timer or disposition for the abandoned request is stale.
             fn rollback(&mut self, session: &mut DesktopSession) {
                 session.abandon();
-                self.pending = false;
+                self.pending = None;
                 self.generation += 1;
             }
 
             fn apply_response(&mut self, response: DesktopResponse) -> Applied {
                 // The request is answered either way, so it is no longer pending.
-                self.pending = false;
+                let pending = self.pending.take();
                 match response.subscription_usage() {
                     Ok(usage) => {
                         self.providers = merge_full(&self.providers, usage.providers);
@@ -3017,6 +3073,12 @@ pub(in crate::features::session) mod desktop {
                     Err(DesktopRpcError::RemoteError(info))
                         if info.code == "unsupported_method" =>
                     {
+                        if matches!(pending, Some(RequestOrigin::AutomaticRefresh)) {
+                            // Don't let a background request send Usage down the
+                            // legacy credential/provider path.
+                            self.auto_refresh_unsupported = true;
+                            return Applied::default();
+                        }
                         self.report = Some(Report::UnsupportedMethod);
                         Applied {
                             report: Some(Report::UnsupportedMethod),
@@ -4113,6 +4175,8 @@ pub(in crate::features::session) mod desktop {
 }
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use pi_rpc::UiMethod;
     use pi_rpc::UiRequest;
     use pi_rpc::desktop_rpc::{
@@ -6046,7 +6110,7 @@ mod tests {
             &desktop_widget(usage_response_lines(&id, json!([]))),
         );
 
-        let refreshed = subscription.refresh(&mut session);
+        let refreshed = subscription.refresh(&mut session, Instant::now());
         assert_eq!(refreshed.sends.len(), 1);
         assert_eq!(
             refreshed.sends[0].request.method(),
@@ -6055,6 +6119,159 @@ mod tests {
         let payload: Value = serde_json::from_str(refreshed.sends[0].request.payload()).unwrap();
         assert_eq!(payload["method"], "refresh_subscription_usage");
         assert_eq!(payload["params"], json!({}));
+    }
+
+    #[test]
+    fn subscription_automatic_refresh_waits_for_the_channel_and_throttles_from_issue() {
+        let (mut subscription, mut session) = subscription_ready(&[]);
+        let start = Instant::now();
+        let probe = session.issue(DesktopMethod::GetSnapshot).unwrap();
+        let before = subscription.snapshot();
+        let skipped = subscription.refresh_automatically(&mut session, start);
+        assert!(skipped.sends.is_empty() && skipped.report.is_none());
+        assert_eq!(subscription.snapshot(), before);
+        assert_eq!(
+            session.pending(),
+            Some((probe.request_id(), DesktopMethod::GetSnapshot))
+        );
+        session
+            .accept(&desktop_widget(snapshot_lines(probe.request_id(), 4)))
+            .unwrap();
+
+        // The skipped attempt doesn't count. The first actual refresh updates
+        // the same snapshot the composer and Usage screen read.
+        let first = subscription.refresh_automatically(&mut session, start);
+        assert!(first.report.is_none());
+        assert_eq!(first.sends.len(), 1, "first available message completion");
+        let request = &first.sends[0].request;
+        assert_eq!(request.request_id(), "desktop-2");
+        let payload: Value = serde_json::from_str(request.payload()).unwrap();
+        assert_eq!(payload["method"], "refresh_subscription_usage");
+        assert_eq!(payload["params"], json!({}));
+        assert!(subscription.snapshot().pending);
+        let answer = subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(
+                request.request_id(),
+                json!([claude_provider("ok")]),
+            )),
+        );
+        assert!(answer.sends.is_empty() && answer.report.is_none());
+        let updated = subscription.snapshot();
+        assert!(!updated.pending);
+        assert_eq!(updated.providers[0].limits[0].windows[0].used_percent, 42.5);
+
+        let too_soon =
+            subscription.refresh_automatically(&mut session, start + Duration::from_secs(29));
+        assert!(too_soon.sends.is_empty() && too_soon.report.is_none());
+        assert!(session.pending().is_none());
+        assert_eq!(subscription.snapshot(), updated);
+        let due = subscription.refresh_automatically(&mut session, start + Duration::from_secs(30));
+        assert!(due.report.is_none());
+        assert_eq!(due.sends.len(), 1);
+        assert_eq!(due.sends[0].request.request_id(), "desktop-3");
+    }
+
+    #[test]
+    fn subscription_automatic_refresh_skips_unavailable_methods_without_enabling_legacy() {
+        let mut subscription = Subscription::new();
+        let mut session = DesktopSession::new();
+        let now = Instant::now();
+        for methods in [
+            None,
+            Some("get_subscription_usage"),
+            Some("refresh_subscription_usage"),
+        ] {
+            if let Some(method) = methods {
+                subscription.set_capabilities(supervision_capabilities(&[method], &[]));
+            }
+            let before = subscription.snapshot();
+            let skipped = subscription.refresh_automatically(&mut session, now);
+            assert!(skipped.sends.is_empty() && skipped.report.is_none());
+            assert!(session.pending().is_none());
+            assert_eq!(subscription.snapshot(), before);
+        }
+
+        let (mut subscription, mut session) = subscription_ready(&["rate_limit"]);
+        let attempt = subscription.refresh_automatically(&mut session, now);
+        assert!(attempt.report.is_none());
+        assert_eq!(attempt.sends.len(), 1);
+        let request = &attempt.sends[0].request;
+        let refused = subscription.apply(
+            &mut session,
+            &desktop_widget(error_lines(
+                request.request_id(),
+                "unsupported_method",
+                "nope",
+            )),
+        );
+        assert!(refused.sends.is_empty() && refused.report.is_none());
+        let snapshot = subscription.snapshot();
+        assert!(!snapshot.legacy && !snapshot.pending && snapshot.error.is_none());
+
+        // A later valid event still updates the data, but doesn't re-enable auto refresh.
+        subscription.apply(
+            &mut session,
+            &desktop_widget(rate_limit_lines(
+                1,
+                "response",
+                json!([claude_provider("ok")]),
+            )),
+        );
+        let before = subscription.snapshot();
+        assert_eq!(before.providers.len(), 1);
+        let skipped =
+            subscription.refresh_automatically(&mut session, now + Duration::from_secs(30));
+        assert!(skipped.sends.is_empty() && skipped.report.is_none());
+        assert!(session.pending().is_none());
+        assert_eq!(subscription.snapshot(), before);
+
+        // The manual button still sends immediately and retains its old fallback semantics.
+        let manual = subscription.refresh(&mut session, now + Duration::from_secs(30));
+        assert_eq!(manual.sends.len(), 1);
+        let refused = subscription.apply(
+            &mut session,
+            &desktop_widget(error_lines(
+                manual.sends[0].request.request_id(),
+                "unsupported_method",
+                "nope",
+            )),
+        );
+        assert_eq!(refused.report, Some(SubscriptionReport::UnsupportedMethod));
+        assert!(subscription.snapshot().legacy);
+    }
+
+    #[test]
+    fn subscription_automatic_refresh_counts_manual_requests_without_delaying_them() {
+        let (mut subscription, mut session) = subscription_ready(&[]);
+        let now = Instant::now();
+        for second in 0..=1 {
+            let manual = subscription.refresh(&mut session, now + Duration::from_secs(second));
+            assert!(manual.report.is_none());
+            assert_eq!(manual.sends.len(), 1);
+            assert_eq!(
+                manual.sends[0].request.method(),
+                DesktopMethod::RefreshSubscriptionUsage
+            );
+            let answer = subscription.apply(
+                &mut session,
+                &desktop_widget(usage_response_lines(
+                    manual.sends[0].request.request_id(),
+                    json!([]),
+                )),
+            );
+            assert!(answer.sends.is_empty() && answer.report.is_none());
+        }
+        let before = subscription.snapshot();
+        let skipped =
+            subscription.refresh_automatically(&mut session, now + Duration::from_secs(30));
+        assert!(skipped.sends.is_empty() && skipped.report.is_none());
+        assert_eq!(subscription.snapshot(), before);
+        assert!(session.pending().is_none());
+        let due = subscription.refresh_automatically(&mut session, now + Duration::from_secs(31));
+        assert!(due.report.is_none());
+        assert_eq!(due.sends.len(), 1);
+        assert_eq!(due.sends[0].request.request_id(), "desktop-3");
     }
 
     #[test]
@@ -6098,7 +6315,7 @@ mod tests {
         assert_eq!(subscription.snapshot().providers[0].limits.len(), 1);
 
         // A stale read with no limits keeps the last good window, marked stale.
-        let refreshed = subscription.refresh(&mut session);
+        let refreshed = subscription.refresh(&mut session, Instant::now());
         let id = refreshed.sends[0].request.request_id().to_string();
         subscription.apply(
             &mut session,
@@ -6112,7 +6329,7 @@ mod tests {
         assert_eq!(snapshot.providers[0].limits.len(), 1, "last good kept");
 
         // A pending read with no limits keeps it too.
-        let refreshed = subscription.refresh(&mut session);
+        let refreshed = subscription.refresh(&mut session, Instant::now());
         let id = refreshed.sends[0].request.request_id().to_string();
         subscription.apply(
             &mut session,
@@ -6128,7 +6345,7 @@ mod tests {
         assert_eq!(subscription.snapshot().providers[0].limits.len(), 1);
 
         // A failed read is shown honestly: no limits are invented.
-        let refreshed = subscription.refresh(&mut session);
+        let refreshed = subscription.refresh(&mut session, Instant::now());
         let id = refreshed.sends[0].request.request_id().to_string();
         subscription.apply(
             &mut session,
@@ -6297,7 +6514,7 @@ mod tests {
         assert!(!snapshot.legacy);
 
         // Refresh without capabilities is also NotReady.
-        let applied = subscription.refresh(&mut session);
+        let applied = subscription.refresh(&mut session, Instant::now());
         assert_eq!(applied.report, Some(SubscriptionReport::NotReady));
     }
 
@@ -6349,7 +6566,7 @@ mod tests {
         assert!(subscription.snapshot().error.is_some());
 
         // A rejected outer prompt rolls back and reports a transport failure.
-        let refreshed = subscription.refresh(&mut session);
+        let refreshed = subscription.refresh(&mut session, Instant::now());
         let generation = refreshed.sends[0].generation;
         let applied = subscription.outer(&mut session, generation, false);
         assert!(matches!(
@@ -6364,7 +6581,7 @@ mod tests {
         let seeded = subscription.seed(&mut session);
         assert_eq!(seeded.sends.len(), 1);
 
-        let second = subscription.refresh(&mut session);
+        let second = subscription.refresh(&mut session, Instant::now());
         assert!(second.sends.is_empty());
         assert!(matches!(
             second.report,

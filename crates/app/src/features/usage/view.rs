@@ -48,7 +48,12 @@ impl Render for UsageView {
         };
         let busy = match self.tab {
             Tab::Usage => {
-                matches!(self.usage, UsageState::Loading)
+                (self.mode == super::UsageMode::Rpc
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.read(cx).subscription_snapshot().pending))
+                    || matches!(self.usage, UsageState::Loading)
                     || matches!(&self.usage, UsageState::Loaded { cards, .. } if cards.iter().any(|c| c.state == CardState::Loading))
             }
             Tab::Stats => matches!(self.stats, StatsState::Loading),
