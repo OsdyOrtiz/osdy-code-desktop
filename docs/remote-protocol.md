@@ -59,6 +59,7 @@ The desktop keeps transcript frames within 1 MiB by omitting older items from a 
 | `hello` | `protocol: 1`, `token` | `device: {id}`, `desktop: {name, version}` |
 
 Once `pair` or `hello` succeeds, the connection is authenticated, and every other method needs that.
+After successful `hello` or `pair`, the desktop sends `dialog_opened` for each remotely visible pending dialog in queue order before sending later dialog transitions.
 
 | Close code | When |
 | --- | --- |
@@ -134,6 +135,9 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 Only the fields of its `kind` appear: `message` for `confirm`, `options` for `select`, `placeholder` for `input`, `prefill` for `editor`. `timeoutMs` appears only when the agent set one. The desktop keeps the first 16 KiB of the title, message, placeholder, prefill and each option, cutting only at a UTF-8 boundary. If any field was cut, the dialog includes `truncated: true`; otherwise that field is omitted. The phone must not send back an editor value built from a truncated prefill.
 
 If `dialog_opened` exceeds 1 MiB, the desktop halves the cap for every text field until the event fits, without dropping options. A dialog that still does not fit at a zero-byte text cap, or whose distinct options become identical after cutting, stays desktop-only: no open or close event and no inventory entry, but the agent still shows `needs_you`.
+
+Inventory dialogs in `list_agents` and `agents_changed` may be cut harder than in `dialog_opened`, even to empty text, without dropping dialog IDs or options; use `dialog_opened` for the full available text and select replies.
+If the inventory still cannot fit, `list_agents` returns `not_ready` and that `agents_changed` event is skipped.
 
 For a truncated select, the phone sends the option text exactly as received and the desktop restores the original option before forwarding the reply. Editor and input values are forwarded unchanged.
 

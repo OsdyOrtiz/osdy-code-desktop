@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
-use gentle_core::remote::protocol::{Agents, ErrorCode, Method, Resumed, Session, Sessions};
+use gentle_core::remote::protocol::{Agents, ErrorCode, Event, Method, Resumed, Session, Sessions};
 use gentle_core::remote::{sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
@@ -372,6 +372,11 @@ pub(super) async fn answer(
             let reply = match ask.op {
                 InventoryOp::Control(method) => return control(method, ask.answer, cx),
                 InventoryOp::List => InventoryReply::Agents(list(cx)),
+                InventoryOp::ListenDialogs => {
+                    // Dialog transitions also run on GPUI. There is no await between
+                    // reading the live queues and seeding and registering the listener.
+                    InventoryReply::Listening(shared.listen_dialogs(list(cx).workspaces))
+                }
                 InventoryOp::Start(id) => start_tab(&id, cx),
                 InventoryOp::Follow(id) => follow(id, cx, &shared),
                 InventoryOp::ListSessions { .. } | InventoryOp::ResumeSession { .. } => {
@@ -388,8 +393,8 @@ pub(super) async fn watch(cx: &mut AsyncApp, shared: Arc<Shared>) {
     loop {
         // Chrome events do not cover every backend or transcript change.
         cx.update(|cx| {
-            if let Some(event) = inventory.observe(list(cx)) {
-                *lock(&shared.latest_inventory) = Some(Arc::new(event.frame()));
+            if let Some(Event::AgentsChanged { workspaces }) = inventory.observe(list(cx)) {
+                shared.publish_inventory(workspaces);
             }
             refresh_transcripts(cx, &shared);
         });

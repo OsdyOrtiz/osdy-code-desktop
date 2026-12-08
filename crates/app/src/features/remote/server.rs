@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use gentle_core::remote::devices::Device;
-use gentle_core::remote::inventory::event_due;
+use gentle_core::remote::inventory::{change_frame, event_due, reply_frame};
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
 use gentle_core::remote::protocol::{
     self, Desktop, DeviceInfo, DeviceRef, ErrorCode, MAX_FRAME, Method, Paired, Request, VERSION,
@@ -97,6 +97,7 @@ pub enum InventoryOp {
     List,
     Start(String),
     Follow(String),
+    ListenDialogs,
     ListSessions {
         workspace_id: String,
         cursor: Option<String>,
@@ -111,6 +112,7 @@ pub enum InventoryReply {
     Done,
     ModeSet(protocol::ModeSet),
     Agents(protocol::Agents),
+    Listening(DialogListener),
     Started(protocol::Started),
     Sessions(protocol::Sessions),
     Resumed(protocol::Resumed),
@@ -169,7 +171,7 @@ impl InventoryAsk {
     }
 }
 
-pub(super) struct DialogListener {
+pub struct DialogListener {
     shared: Arc<Shared>,
     pub(super) receiver: async_channel::Receiver<Arc<String>>,
 }
@@ -183,9 +185,31 @@ impl Drop for DialogListener {
 }
 
 impl Shared {
-    pub(super) fn listen_dialogs(self: &Arc<Self>) -> DialogListener {
+    pub(super) fn publish_inventory(&self, workspaces: Vec<protocol::Workspace>) {
+        let frame = change_frame(workspaces);
+        *lock(&self.latest_inventory) = frame.map(Arc::new);
+    }
+
+    pub(super) fn listen_dialogs(
+        self: &Arc<Self>,
+        workspaces: Vec<protocol::Workspace>,
+    ) -> DialogListener {
         let (send, receiver) = async_channel::unbounded();
-        lock(&self.dialog_listeners).push(send);
+        let mut listeners = lock(&self.dialog_listeners);
+        for agent in workspaces
+            .into_iter()
+            .flat_map(|workspace| workspace.tabs)
+            .flat_map(|tab| tab.agents)
+        {
+            for dialog in agent.dialogs {
+                let event = protocol::Event::DialogOpened {
+                    agent_id: agent.id.clone(),
+                    dialog,
+                };
+                let _ = send.try_send(Arc::new(event.frame()));
+            }
+        }
+        listeners.push(send);
         DialogListener {
             shared: self.clone(),
             receiver,
@@ -477,10 +501,23 @@ fn serve(
                 let opening = device.is_none();
                 let (frame, closing) =
                     answer(text.as_str(), &mut device, identity, stop, &mut follows);
-                if opening && device.is_some() {
+                if opening && let Some(device_id) = device.as_deref() {
                     lock(connections).get_mut(&id).unwrap().device = device.clone();
                     seen_inventory = lock(&identity.shared.latest_inventory).clone();
-                    dialogs = Some(identity.shared.listen_dialogs());
+                    // Install the seeded listener before acknowledging authentication.
+                    let InventoryReply::Listening(listener) = ask_inventory(
+                        InventoryOp::ListenDialogs,
+                        device_id,
+                        &identity.shared,
+                        stop,
+                    ) else {
+                        if is_revoked(Some(device_id), &identity.shared) {
+                            continue;
+                        }
+                        // Don't acknowledge a connection that missed its initial dialogs.
+                        return;
+                    };
+                    dialogs = Some(listener);
                 }
                 if is_revoked(device.as_deref(), &identity.shared) {
                     continue;
@@ -643,7 +680,19 @@ fn answer(
             let frame = match reply {
                 InventoryReply::Done => protocol::result(&request.id, &json!({})),
                 InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
-                InventoryReply::Agents(agents) => protocol::result(&request.id, &agents),
+                InventoryReply::Agents(agents) => {
+                    reply_frame(&request.id, agents).unwrap_or_else(|| {
+                        protocol::error(
+                            id,
+                            ErrorCode::NotReady,
+                            "The agent inventory exceeds the frame limit",
+                            None,
+                        )
+                    })
+                }
+                InventoryReply::Listening(_) => {
+                    unreachable!("only authentication requests a dialog listener")
+                }
                 InventoryReply::Started(started) => protocol::result(&request.id, &started),
                 InventoryReply::Sessions(sessions) => {
                     let result = protocol::result(&request.id, &sessions);
@@ -923,10 +972,24 @@ mod tests {
         async_channel::Receiver<Ask>,
         async_channel::Receiver<()>,
     ) {
+        start_with_pending_dialogs(dir, inventory, Arc::default())
+    }
+
+    fn start_with_pending_dialogs(
+        dir: &Path,
+        inventory: async_channel::Sender<InventoryAsk>,
+        pending: Arc<Mutex<Vec<protocol::Workspace>>>,
+    ) -> (
+        Server,
+        Arc<Shared>,
+        async_channel::Receiver<Ask>,
+        async_channel::Receiver<()>,
+    ) {
         let (asks, asked) = async_channel::unbounded();
         let (paired, heard) = async_channel::unbounded();
+        let (requests, ui) = async_channel::bounded::<InventoryAsk>(INVENTORY_QUEUE);
         let shared = Arc::new(Shared {
-            inventory,
+            inventory: requests,
             dialog_listeners: Default::default(),
             latest_inventory: Mutex::new(None),
             transcripts: Default::default(),
@@ -934,6 +997,19 @@ mod tests {
             asks,
             paired,
             revoked: Mutex::new(HashSet::new()),
+        });
+        let weak = Arc::downgrade(&shared);
+        std::thread::spawn(move || {
+            while let Ok(ask) = ui.recv_blocking() {
+                if ask.op == InventoryOp::ListenDialogs {
+                    let Some(shared) = weak.upgrade() else { break };
+                    let pending = lock(&pending);
+                    let listener = shared.listen_dialogs(pending.clone());
+                    let _ = ask.answer.send(InventoryReply::Listening(listener));
+                } else {
+                    let _ = inventory.try_send(ask);
+                }
+            }
         });
         let server = Server::start(
             SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -1052,6 +1128,107 @@ mod tests {
                 json!({"id": "l", "result": {"workspaces": workspaces("Work")}})
             );
         });
+    }
+
+    fn oversized_inventory(irreducible: bool) -> protocol::Agents {
+        let mut workspaces = workspaces("Work");
+        let tab = &mut workspaces[0].tabs[0];
+        tab.started = true;
+        tab.agents.push(protocol::Agent {
+            id: "a1".into(),
+            title: "Agent".into(),
+            cwd: "/project".into(),
+            state: protocol::AgentState::Ready,
+            light: None,
+            running: false,
+            mode: None,
+            dialogs: ["first", "second"]
+                .into_iter()
+                .map(|id| {
+                    let (id, options) = if irreducible {
+                        (
+                            format!("{id}{}", "x".repeat(MAX_FRAME / 2)),
+                            vec!["OK".into()],
+                        )
+                    } else {
+                        (id.into(), vec!["x".repeat(16 * 1024); 36])
+                    };
+                    protocol::Dialog::fit(
+                        "a1",
+                        id,
+                        "Choose".into(),
+                        protocol::DialogKind::Select { options },
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        });
+        protocol::Agents { workspaces }
+    }
+
+    fn request_inventory(
+        client: &mut Client,
+        requests: &async_channel::Receiver<InventoryAsk>,
+        agents: protocol::Agents,
+    ) -> Value {
+        send(client, json!({"id":"l","method":"list_agents"}));
+        let ask = requests.recv_blocking().unwrap();
+        assert_eq!(ask.op, InventoryOp::List);
+        ask.answer.send(InventoryReply::Agents(agents)).unwrap();
+        reply(client)
+    }
+
+    #[test]
+    fn list_agents_fits_oversized_dialogs_and_rejects_an_irreducible_inventory() {
+        let dir = folder("bounded-inventory-reply");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut client = authenticate(&server);
+        client.set_config(|config| config.max_frame_size = Some(MAX_FRAME));
+        let fitted = request_inventory(&mut client, &requests, oversized_inventory(false));
+        assert_eq!(fitted["id"], "l");
+        assert_fitted_dialogs(&fitted["result"]);
+
+        let rejected = request_inventory(&mut client, &requests, oversized_inventory(true));
+        assert_eq!(
+            rejected,
+            json!({"id":"l","error":{"code":"not_ready","message":"The agent inventory exceeds the frame limit"}})
+        );
+    }
+
+    #[test]
+    fn agents_changed_fits_oversized_dialogs_and_skips_an_irreducible_inventory() {
+        let dir = folder("bounded-inventory-event");
+        let (server, shared, _, _) = start_sharing(&dir);
+        let mut client = authenticate(&server);
+
+        client.set_config(|config| config.max_frame_size = Some(MAX_FRAME));
+        shared.publish_inventory(oversized_inventory(true).workspaces);
+        // A first request can arrive while the server is between checking
+        // for updates and reading. The next one must not be preceded by an event.
+        for id in ["u1", "u2"] {
+            send(&mut client, follow_request(id, "unsubscribe", "a1"));
+            assert_eq!(reply(&mut client), json!({"id":id,"result":{}}));
+        }
+
+        shared.publish_inventory(oversized_inventory(false).workspaces);
+        let fitted = reply(&mut client);
+        assert_eq!(fitted["event"], "agents_changed");
+        assert_fitted_dialogs(&fitted["data"]);
+    }
+
+    fn assert_fitted_dialogs(inventory: &Value) {
+        let dialogs = inventory["workspaces"][0]["tabs"][0]["agents"][0]["dialogs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(dialogs.len(), 2);
+        for (dialog, id) in dialogs.iter().zip(["first", "second"]) {
+            assert_eq!(dialog["id"], id);
+            assert_eq!(dialog["kind"], "select");
+            assert_eq!(dialog["truncated"], true);
+            assert_eq!(dialog["options"].as_array().unwrap().len(), 36);
+        }
     }
 
     #[test]
@@ -1324,7 +1501,7 @@ mod tests {
         let event = |name| protocol::Event::AgentsChanged {
             workspaces: workspaces(name),
         };
-        let publish = |name| *lock(&shared.latest_inventory) = Some(Arc::new(event(name).frame()));
+        let publish = |name| shared.publish_inventory(workspaces(name));
         publish("First");
         for phone in [&mut first, &mut second] {
             assert_eq!(reply(phone), json!(event("First")));
@@ -1589,7 +1766,7 @@ mod tests {
     fn a_dialog_burst_preserves_all_transitions_in_order() {
         let dir = folder("dialog-burst");
         let (_server, shared, _, _) = start_sharing(&dir);
-        let listener = shared.listen_dialogs();
+        let listener = shared.listen_dialogs(vec![]);
         for index in 0..70 {
             shared.publish_dialog(protocol::Event::DialogClosed {
                 agent_id: "a1".into(),
@@ -1611,7 +1788,7 @@ mod tests {
     fn a_large_editor_dialog_stays_within_the_frame_limit() {
         let dir = folder("large-editor");
         let (_server, shared, _, _) = start_sharing(&dir);
-        let listener = shared.listen_dialogs();
+        let listener = shared.listen_dialogs(vec![]);
         for prefill in ["x".repeat(MAX_FRAME), "normal draft".into()] {
             let expected = if prefill.len() == MAX_FRAME {
                 json!({"id":"req","title":"Edit","kind":"editor",
@@ -1682,6 +1859,75 @@ mod tests {
             json!({"id":"after","method":"unsubscribe","params":{"agentId":"a1"}}),
         );
         assert_eq!(reply(&mut unpaired), json!({"id":"after","result":{}}));
+    }
+
+    #[test]
+    fn authentication_replays_only_pending_dialogs_before_live_transitions() {
+        for opening in [hello("secret"), pair("qr-code")] {
+            let dir = folder("pending-dialogs");
+            let (tx, _rx) = async_channel::bounded(INVENTORY_QUEUE);
+            let mut workspaces = oversized_inventory(false).workspaces;
+            let agent = &mut workspaces[0].tabs[0].agents[0];
+            agent.dialogs.reverse();
+            let confirm = |id: &str| {
+                protocol::Dialog::fit(
+                    &agent.id,
+                    id.into(),
+                    "Confirm".into(),
+                    protocol::DialogKind::Confirm {
+                        message: "Proceed?".into(),
+                    },
+                    None,
+                )
+                .unwrap()
+            };
+            let (gone, third) = (confirm("gone"), confirm("third"));
+            let opened = |dialog| protocol::Event::DialogOpened {
+                agent_id: "a1".into(),
+                dialog,
+            };
+            let first_two = agent.dialogs.clone();
+            agent.dialogs.insert(0, gone.clone());
+            let pending = Arc::new(Mutex::new(workspaces));
+            let (server, shared, asked, _) = start_with_pending_dialogs(&dir, tx, pending.clone());
+            shared.publish_dialog(opened(gone));
+            let mut client = connect(&server);
+            {
+                let mut pending = lock(&pending);
+                pending[0].tabs[0].agents[0].dialogs.remove(0);
+                shared.publish_dialog(protocol::Event::DialogClosed {
+                    agent_id: "a1".into(),
+                    request_id: "gone".into(),
+                });
+            }
+
+            let approving = (opening["method"] == "pair").then(|| {
+                *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+                answer_next(asked, true)
+            });
+            send(&mut client, opening.clone());
+            let auth = reply(&mut client);
+            assert_eq!(auth["id"], opening["id"]);
+            assert!(auth["result"]["device"]["id"].is_string());
+            if let Some(approving) = approving {
+                approving.join().unwrap();
+                assert!(auth["result"]["token"].is_string());
+            }
+
+            {
+                let mut pending = lock(&pending);
+                pending[0].tabs[0].agents[0].dialogs.push(third.clone());
+                shared.publish_dialog(opened(third.clone()));
+            }
+            for dialog in first_two.into_iter().chain([third]) {
+                let frame = reply(&mut client);
+                assert_eq!(frame["event"], "dialog_opened");
+                assert_eq!(frame["data"]["dialog"]["id"], dialog.id);
+                assert_eq!(frame, json!(opened(dialog)));
+            }
+            send(&mut client, follow_request("after", "unsubscribe", "a1"));
+            assert_eq!(reply(&mut client), json!({"id":"after","result":{}}));
+        }
     }
 
     #[test]

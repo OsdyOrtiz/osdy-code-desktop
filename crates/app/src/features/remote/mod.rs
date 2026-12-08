@@ -421,7 +421,7 @@ mod tests {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
             let bridge = Bridge::new(cx);
-            let events = bridge.shared.listen_dialogs();
+            let events = bridge.shared.listen_dialogs(vec![]);
             cx.set_global(bridge);
             events
         });

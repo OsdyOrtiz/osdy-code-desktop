@@ -1,6 +1,53 @@
 use std::time::Duration;
 
-use super::protocol::{Agents, Event};
+use super::protocol::{self, Agents, Event, MAX_FRAME, Workspace};
+use super::wire::TEXT_LIMIT;
+
+pub fn reply_frame(id: &str, agents: Agents) -> Option<String> {
+    fit(
+        agents,
+        |agents| &mut agents.workspaces,
+        |agents| protocol::result(id, agents),
+    )
+}
+
+pub fn change_frame(workspaces: Vec<Workspace>) -> Option<String> {
+    fit(
+        Event::AgentsChanged { workspaces },
+        |event| match event {
+            Event::AgentsChanged { workspaces } => workspaces,
+            _ => unreachable!("only inventory events use inventory fitting"),
+        },
+        Event::frame,
+    )
+}
+
+/// Check the full envelope on every pass. Never remove a dialog or option.
+fn fit<T>(
+    mut inventory: T,
+    workspaces: impl Fn(&mut T) -> &mut [Workspace],
+    frame: impl Fn(&T) -> String,
+) -> Option<String> {
+    let original = frame(&inventory);
+    if original.len() <= MAX_FRAME {
+        return Some(original);
+    }
+    for limit in [TEXT_LIMIT / 2, 0] {
+        for dialog in workspaces(&mut inventory)
+            .iter_mut()
+            .flat_map(|workspace| &mut workspace.tabs)
+            .flat_map(|tab| &mut tab.agents)
+            .flat_map(|agent| &mut agent.dialogs)
+        {
+            dialog.cut(limit);
+        }
+        let fitted = frame(&inventory);
+        if fitted.len() <= MAX_FRAME {
+            return Some(fitted);
+        }
+    }
+    None
+}
 
 pub const INVENTORY_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -35,7 +82,122 @@ pub fn tab_id(window: u64, tab: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::protocol::Workspace;
+    use crate::remote::protocol::{Agent, AgentState, Dialog, DialogKind, Tab};
+    use serde_json::Value;
+
+    fn with_dialogs(options: Vec<String>) -> Agents {
+        let mut agents = inventory("Work");
+        agents.workspaces[0].tabs.push(Tab {
+            id: "t1".into(),
+            title: "Work".into(),
+            started: true,
+            agents: vec![Agent {
+                id: "a1".into(),
+                title: "Agent".into(),
+                cwd: "/project".into(),
+                state: AgentState::Ready,
+                light: None,
+                running: false,
+                mode: None,
+                dialogs: ["d1", "d2"]
+                    .into_iter()
+                    .map(|id| {
+                        Dialog::fit(
+                            "a1",
+                            id.into(),
+                            "Pick".into(),
+                            DialogKind::Select {
+                                options: options.clone(),
+                            },
+                            Some(3000),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            }],
+        });
+        agents
+    }
+
+    fn frames(agents: Agents, id: &str) -> [Option<String>; 2] {
+        [
+            reply_frame(id, agents.clone()),
+            change_frame(agents.workspaces),
+        ]
+    }
+
+    fn assert_fitted(agents: Agents, count: usize, empty: bool) {
+        // The reply must account for JSON escaping in the actual echoed id.
+        let id = "\0".repeat(256);
+        for (key, frame) in ["result", "data"].into_iter().zip(frames(agents, &id)) {
+            let frame = frame.unwrap();
+            assert!(frame.len() <= MAX_FRAME, "{key}: {} bytes", frame.len());
+            let json: Value = serde_json::from_str(&frame).unwrap();
+            let dialogs = json[key]["workspaces"][0]["tabs"][0]["agents"][0]["dialogs"]
+                .as_array()
+                .unwrap();
+            assert_eq!(dialogs.len(), 2);
+            for (dialog, id) in dialogs.iter().zip(["d1", "d2"]) {
+                assert_eq!(dialog["id"], id);
+                assert_eq!(dialog["kind"], "select");
+                assert_eq!(dialog["timeoutMs"], 3000);
+                assert_eq!(dialog["truncated"], true);
+                let options = dialog["options"].as_array().unwrap();
+                assert_eq!(options.len(), count);
+                assert!(
+                    options
+                        .iter()
+                        .all(|text| text.as_str().unwrap().is_empty() == empty)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aggregate_of_two_individually_fitted_dialogs_is_fitted_for_both_envelopes() {
+        let text = "é".repeat(8 * 1024);
+        let agents = with_dialogs(vec![text; 36]);
+        assert!(protocol::result("r", &agents).len() > MAX_FRAME);
+        assert_fitted(agents, 36, false);
+    }
+
+    #[test]
+    fn inventory_can_reduce_options_to_empty_strings_without_dropping_any() {
+        let options = ["x", "y"]
+            .into_iter()
+            .cycle()
+            .take(150_000)
+            .map(str::to_owned)
+            .collect();
+        assert_fitted(with_dialogs(options), 150_000, true);
+    }
+
+    #[test]
+    fn inventories_that_cannot_fit_at_the_minimum_have_no_frame() {
+        let mut agents = with_dialogs(vec!["Yes".into(), "No".into()]);
+        for dialog in &mut agents.workspaces[0].tabs[0].agents[0].dialogs {
+            dialog.id = "x".repeat(MAX_FRAME / 2);
+        }
+        assert_eq!(
+            frames(agents, "r").map(|frame| frame.map(|s| s.len())),
+            [None, None]
+        );
+    }
+
+    #[test]
+    fn an_inventory_that_fits_is_sent_unchanged() {
+        let agents = with_dialogs(vec!["Yes".into(), "No".into()]);
+        let expected = [
+            Some(protocol::result("r", &agents)),
+            Some(
+                Event::AgentsChanged {
+                    workspaces: agents.workspaces.clone(),
+                }
+                .frame(),
+            ),
+        ];
+        assert_eq!(frames(agents, "r"), expected);
+    }
 
     fn inventory(name: &str) -> Agents {
         Agents {

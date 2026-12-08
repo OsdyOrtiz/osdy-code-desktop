@@ -581,7 +581,10 @@ impl Dialog {
             let Event::DialogOpened { dialog, .. } = &mut event else {
                 unreachable!();
             };
-            dialog.cut(limit)?;
+            if dialog.select_options_collide(limit) {
+                return None;
+            }
+            dialog.cut(limit);
             if event.frame().len() <= MAX_FRAME {
                 let Event::DialogOpened { dialog, .. } = event else {
                     unreachable!();
@@ -595,7 +598,26 @@ impl Dialog {
         }
     }
 
-    fn cut(&mut self, limit: usize) -> Option<()> {
+    fn select_options_collide(&self, limit: usize) -> bool {
+        let DialogKind::Select { options } = &self.kind else {
+            return false;
+        };
+        if options.iter().all(|option| option.len() <= limit) {
+            return false;
+        }
+        let mut originals = HashMap::new();
+        options.iter().any(|option| {
+            let head = head_slice(option, limit);
+            // Shortening further cannot undo a prefix collision.
+            originals
+                .insert(head, option)
+                .is_some_and(|previous| previous != option)
+        })
+    }
+
+    /// Cut display text only. Inventory can use this even when the cut
+    /// options collide, since replies use the options from `dialog_opened`.
+    pub(super) fn cut(&mut self, limit: usize) {
         let mut cut = |text: &mut String| {
             let len = head_slice(text, limit).len();
             self.truncated |= len < text.len();
@@ -604,20 +626,8 @@ impl Dialog {
         cut(&mut self.title);
         match &mut self.kind {
             DialogKind::Select { options } => {
-                if options.iter().any(|option| option.len() > limit) {
-                    let mut originals = HashMap::new();
-                    for option in options.iter() {
-                        let head = head_slice(option, limit);
-                        if let Some(previous) = originals.insert(head, option)
-                            && previous != option
-                        {
-                            // Shortening further cannot undo a prefix collision.
-                            return None;
-                        }
-                    }
-                    for option in options {
-                        cut(option);
-                    }
+                for option in options {
+                    cut(option);
                 }
             }
             DialogKind::Confirm { message } => cut(message),
@@ -629,7 +639,6 @@ impl Dialog {
             } => cut(text),
             _ => {}
         }
-        Some(())
     }
 
     /// Translate the displayed text using the original options in the same
