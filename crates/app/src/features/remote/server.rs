@@ -1,7 +1,8 @@
 //! The bridge's WebSocket server: one thread accepts, one thread per phone.
 //! A connection must say `hello` with a paired device's token (or `pair`)
 //! within 10 seconds; the desktop pings every 20 seconds and drops a phone
-//! it hasn't heard from in 40. Dropping the [`Server`] closes everything.
+//! it hasn't heard from in 40. Dropping the [`Server`] closes everything;
+//! a phone that stops reading is dropped once a write stalls 10 seconds.
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -25,6 +26,8 @@ const PATH: &str = "/v1";
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(20);
 const SILENT_FOR: Duration = Duration::from_secs(40);
+/// How long a frame may take to reach a phone before it is dropped.
+const WRITE_WITHIN: Duration = Duration::from_secs(10);
 /// How long a thread waits before looking at the stop flag again.
 const TICK: Duration = Duration::from_millis(200);
 const MAX_FRAME: usize = 1 << 20;
@@ -116,6 +119,7 @@ fn serve(stream: TcpStream, identity: &Identity, stop: &AtomicBool) {
     if stream
         .set_nonblocking(false)
         .and_then(|()| stream.set_read_timeout(Some(TICK)))
+        .and_then(|()| stream.set_write_timeout(Some(TICK)))
         .is_err()
     {
         return;
@@ -143,17 +147,22 @@ fn serve(stream: TcpStream, identity: &Identity, stop: &AtomicBool) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
         }
         match socket.read() {
+            // A frame after the deadline doesn't get to say hello.
+            Ok(Message::Text(_)) if device.is_none() && accepted.elapsed() >= HELLO_WITHIN => {}
             Ok(Message::Text(text)) => {
                 heard = Instant::now();
                 let (frame, closing) = answer(text.as_str(), &mut device, identity);
-                if socket.send(Message::text(frame)).is_err() {
+                if !deliver(&mut socket, Message::text(frame), stop) {
                     return;
                 }
                 if let Some((code, reason)) = closing {
                     return close(&mut socket, CloseCode::from(code), reason);
                 }
             }
-            // Pings, pongs, binary frames, and a close the next read finishes.
+            Ok(Message::Binary(_)) => {
+                return close(&mut socket, CloseCode::Unsupported, "Only text frames");
+            }
+            // Pings, pongs, and a close the next read finishes.
             Ok(_) => heard = Instant::now(),
             Err(error) if idle(&error) => {}
             Err(_) => return,
@@ -170,7 +179,7 @@ fn serve(stream: TcpStream, identity: &Identity, stop: &AtomicBool) {
         }
         if pinged.elapsed() >= PING_EVERY {
             pinged = Instant::now();
-            if socket.send(Message::Ping(Default::default())).is_err() {
+            if !deliver(&mut socket, Message::Ping(Default::default()), stop) {
                 return;
             }
         }
@@ -185,6 +194,15 @@ fn answer(
 ) -> (String, Option<(u16, &'static str)>) {
     let request = match Request::parse(text) {
         Ok(request) => request,
+        Err(rejected)
+            if device.is_none()
+                && rejected
+                    .method
+                    .as_deref()
+                    .is_some_and(|method| !matches!(method, "hello" | "pair")) =>
+        {
+            return (unauthorized(rejected.id.as_deref()), None);
+        }
         Err(rejected) => {
             let frame = protocol::error(
                 rejected.id.as_deref(),
@@ -238,20 +256,21 @@ fn answer(
             ),
             Some((close::PAIRING, "No pairing QR is open")),
         ),
-        (false, _) => (
-            protocol::error(
-                id,
-                ErrorCode::Unauthorized,
-                "Say hello with a paired device's token first",
-                None,
-            ),
-            None,
-        ),
+        (false, _) => (unauthorized(id), None),
         (true, _) => (
             protocol::error(id, ErrorCode::Unsupported, "Not available yet", None),
             None,
         ),
     }
+}
+
+fn unauthorized(id: Option<&str>) -> String {
+    protocol::error(
+        id,
+        ErrorCode::Unauthorized,
+        "Say hello with a paired device's token first",
+        None,
+    )
 }
 
 /// The id of the paired device `token` belongs to.
@@ -263,6 +282,28 @@ fn paired(store: Option<&Path>, token: &str) -> Option<String> {
 }
 
 /// Send a close frame and give the phone a moment to answer it.
+/// Send `message`, a tick at a time so a phone that stops reading can't hold
+/// the thread: `false` (drop the connection) once the bridge is turned off
+/// or the frame has waited [`WRITE_WITHIN`].
+fn deliver(socket: &mut WebSocket<TcpStream>, message: Message, stop: &AtomicBool) -> bool {
+    let started = Instant::now();
+    let mut sent = socket.send(message);
+    loop {
+        match sent {
+            Ok(()) => return true,
+            Err(error)
+                if idle(&error)
+                    && !stop.load(Ordering::Relaxed)
+                    && started.elapsed() < WRITE_WITHIN =>
+            {
+                // The rest of the frame waits in tungstenite's buffer.
+                sent = socket.flush();
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 fn close(socket: &mut WebSocket<TcpStream>, code: CloseCode, reason: &str) {
     let _ = socket.close(Some(CloseFrame {
         code,
@@ -466,6 +507,102 @@ mod tests {
             panic!("expected an HTTP refusal, got {refused:?}");
         };
         assert_eq!(response.status(), 404);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn requests_before_hello_are_unauthorized_even_with_bad_params() {
+        let dir = folder("auth-before-params");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        let store = dir.join("remote-devices.json");
+        let before = std::fs::read(&store).unwrap();
+        send(
+            &mut client,
+            json!({"id": "p", "method": "prompt", "params": {}}),
+        );
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "p", "error": {"code": "unauthorized", "message": "Say hello with a paired device's token first"}})
+        );
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_connection_without_hello_closes_with_4008() {
+        let dir = folder("hello-deadline");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        if let MaybeTlsStream::Plain(stream) = client.get_ref() {
+            stream
+                .set_read_timeout(Some(HELLO_WITHIN + Duration::from_secs(2)))
+                .unwrap();
+        }
+        assert_eq!(closed_with(&mut client), CloseCode::from(4008));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_binary_frame_is_refused() {
+        let dir = folder("binary");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, hello("secret"));
+        reply(&mut client);
+        client.send(Message::binary(vec![1, 2, 3])).unwrap();
+        assert_eq!(closed_with(&mut client), CloseCode::Unsupported);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A paired phone that sends until the desktop's replies back up.
+    fn stalled(server: &Server) -> Client {
+        let mut client = connect(server);
+        send(&mut client, hello("secret"));
+        reply(&mut client);
+        if let MaybeTlsStream::Plain(stream) = client.get_ref() {
+            stream
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+        }
+        // Each answer echoes the id, so the replies fill both buffers.
+        let id = "x".repeat(512 * 1024);
+        let frame = json!({"id": id, "method": "list_agents"}).to_string();
+        while client.send(Message::text(frame.clone())).is_ok() {}
+        client
+    }
+
+    /// Reading what was left: the desktop dropped the connection mid-write
+    /// instead of finishing it and closing politely.
+    fn assert_dropped(client: &mut Client) {
+        loop {
+            match client.read() {
+                Ok(Message::Close(frame)) => panic!("the stalled write finished: {frame:?}"),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    #[test]
+    fn turning_off_drops_a_phone_that_stopped_reading() {
+        let dir = folder("stalled-off");
+        let server = start(&dir);
+        let mut client = stalled(&server);
+        drop(server);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_dropped(&mut client);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_stalled_10_seconds_drops_the_phone() {
+        let dir = folder("stalled-on");
+        let server = start(&dir);
+        let mut client = stalled(&server);
+        std::thread::sleep(WRITE_WITHIN + Duration::from_secs(3));
+        assert_dropped(&mut client);
+        drop(server);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

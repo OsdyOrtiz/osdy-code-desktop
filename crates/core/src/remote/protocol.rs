@@ -113,6 +113,9 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected {
     pub id: Option<String>,
+    /// The method the frame named, when it named one: a request before
+    /// `hello` is unauthorized whatever its params.
+    pub method: Option<String>,
     pub code: ErrorCode,
     pub message: String,
 }
@@ -121,19 +124,22 @@ impl Request {
     pub fn parse(frame: &str) -> Result<Self, Rejected> {
         let frame: Value = serde_json::from_str(frame).map_err(|e| Rejected {
             id: None,
+            method: None,
             code: ErrorCode::BadRequest,
             message: format!("Not JSON: {e}"),
         })?;
         let id = frame.get("id").and_then(Value::as_str).map(str::to_owned);
+        let named = frame.get("method").and_then(Value::as_str);
         let reject = |(code, message)| Rejected {
             id: id.clone(),
+            method: named.map(str::to_owned),
             code,
             message,
         };
         let Some(request_id) = id.clone() else {
             return Err(reject(bad("A request needs a string \"id\"")));
         };
-        let Some(name) = frame.get("method").and_then(Value::as_str) else {
+        let Some(name) = named else {
             return Err(reject(bad("A request needs a string \"method\"")));
         };
         let params = frame.get("params").cloned().unwrap_or(Value::Null);
