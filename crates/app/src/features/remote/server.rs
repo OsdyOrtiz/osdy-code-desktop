@@ -1992,6 +1992,7 @@ mod tests {
         approving.join().unwrap();
         assert_eq!(std::fs::read(&store).unwrap(), damaged);
         assert!(saved.is_empty());
+        assert!(lock(&shared.dialog_listeners).is_empty());
     }
 
     #[test]
