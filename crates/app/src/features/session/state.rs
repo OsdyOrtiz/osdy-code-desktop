@@ -185,6 +185,9 @@ pub(super) struct Usage {
     pub(super) context_test_ready: bool,
     pub(super) context_details_open: bool,
     pub(super) context_ring_hovered: bool,
+    /// The ring's fill before a compaction freed context, and when it
+    /// started falling to the new one.
+    pub(super) context_ring_from: Option<(f32, Instant)>,
     pub(super) cost: f64,
     /// A compaction (manual or automatic) is running.
     pub(super) compacting: bool,
@@ -194,8 +197,38 @@ pub(super) struct Usage {
     pub(super) context_latch: crate::features::alerts::ContextLatch,
 }
 
+/// How long the context ring takes to fall to what a compaction left.
+const RING_FALL: Duration = Duration::from_millis(450);
+
 impl Usage {
+    /// The ring's fill `now` while it falls toward `context_percent`, eased
+    /// out over [`RING_FALL`]; `None` once it landed or with nothing to fall to.
+    pub(super) fn ring_falling(&self, now: Instant) -> Option<f32> {
+        let (start, at) = self.context_ring_from?;
+        let target = self.context_percent? as f32;
+        let t = now.saturating_duration_since(at).as_secs_f32() / RING_FALL.as_secs_f32();
+        (t < 1.).then(|| start + (target - start) * (1. - (1. - t).powi(5)))
+    }
+
+    /// A compaction left `percent`: the ring falls there from what it shows.
+    pub(super) fn fall_to(&mut self, percent: Option<f64>, now: Instant) {
+        let start = self
+            .ring_falling(now)
+            .or(self.context_percent.map(|p| p as f32));
+        self.context_percent = percent;
+        self.context_ring_from = start.filter(|_| percent.is_some()).map(|s| (s, now));
+    }
+
+    /// A newer reading replaces the percent: a fall in progress goes on from
+    /// where it shows toward it instead of jumping.
+    pub(super) fn retarget(&mut self, percent: Option<f64>, now: Instant) {
+        let shown = self.ring_falling(now);
+        self.context_percent = percent;
+        self.context_ring_from = shown.filter(|_| percent.is_some()).map(|s| (s, now));
+    }
+
     pub(super) fn reset_context(&mut self) {
+        self.context_ring_from = None;
         self.context_stats_received = false;
         self.context_revision = self.context_revision.wrapping_add(1);
         self.context_estimated = false;
@@ -4176,6 +4209,51 @@ pub(in crate::features::session) mod desktop {
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_ring_falls_from_the_old_fill_and_lands_on_the_new_one() {
+        let start = Instant::now();
+        let mut usage = super::Usage {
+            context_percent: Some(80.),
+            ..Default::default()
+        };
+        usage.fall_to(Some(30.), start);
+        assert_eq!(usage.context_percent, Some(30.));
+        assert_eq!(usage.ring_falling(start), Some(80.));
+        let mid = usage
+            .ring_falling(start + Duration::from_millis(225))
+            .unwrap();
+        assert!(30. < mid && mid < 80., "{mid}");
+        assert_eq!(usage.ring_falling(start + super::RING_FALL), None);
+    }
+
+    #[test]
+    fn the_ring_does_not_fall_without_a_known_start_or_target() {
+        let now = Instant::now();
+        let mut usage = super::Usage::default();
+        usage.fall_to(Some(30.), now);
+        assert_eq!(usage.ring_falling(now), None);
+        usage.context_percent = Some(80.);
+        usage.fall_to(None, now);
+        assert_eq!(usage.context_ring_from, None);
+    }
+
+    #[test]
+    fn a_newer_reading_mid_fall_continues_from_the_shown_fill() {
+        let start = Instant::now();
+        let mut usage = super::Usage {
+            context_percent: Some(80.),
+            ..Default::default()
+        };
+        usage.fall_to(Some(30.), start);
+        let half = start + Duration::from_millis(225);
+        let shown = usage.ring_falling(half).unwrap();
+        usage.retarget(Some(50.), half);
+        assert_eq!(usage.ring_falling(half), Some(shown));
+        assert_eq!(usage.ring_falling(half + super::RING_FALL), None);
+        usage.retarget(None, half);
+        assert_eq!(usage.context_ring_from, None);
+    }
 
     use pi_rpc::UiMethod;
     use pi_rpc::UiRequest;

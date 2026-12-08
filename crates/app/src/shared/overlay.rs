@@ -29,6 +29,8 @@ struct Slot {
     /// The content mask its placeholder was drawn under (a scrolled list's
     /// edge, say): the indicator is clipped to it too.
     clip: Bounds<Pixels>,
+    /// Clipped short of the covers over it rather than left out.
+    trim: bool,
     build: Build,
 }
 
@@ -67,7 +69,19 @@ impl LiveSlots {
         build: impl Fn() -> AnyElement + 'static,
     ) -> Div {
         let held = ui::still(&build);
-        self.slot_with_placeholder(key, held, build)
+        self.place(key, held, build, false)
+    }
+
+    /// [`Self::slot`] for an indicator as big as the content (a sweep over
+    /// the whole conversation): a cover clips it short instead of leaving
+    /// it out.
+    pub(crate) fn slot_trimmed(
+        &self,
+        key: impl Into<ElementId>,
+        build: impl Fn() -> AnyElement + 'static,
+    ) -> Div {
+        let held = ui::still(&build);
+        self.place(key, held, build, true)
     }
 
     /// Use an explicitly non-animated placeholder for elements that cannot
@@ -78,6 +92,16 @@ impl LiveSlots {
         placeholder: impl IntoElement,
         build: impl Fn() -> AnyElement + 'static,
     ) -> Div {
+        self.place(key, placeholder, build, false)
+    }
+
+    fn place(
+        &self,
+        key: impl Into<ElementId>,
+        placeholder: impl IntoElement,
+        build: impl Fn() -> AnyElement + 'static,
+        trim: bool,
+    ) -> Div {
         let key = key.into();
         let build: Build = Rc::new(build);
         let slots = self.clone();
@@ -87,6 +111,7 @@ impl LiveSlots {
                     let slot = Slot {
                         bounds,
                         clip: window.content_mask().bounds,
+                        trim,
                         build,
                     };
                     let owner = window.current_view();
@@ -113,6 +138,36 @@ impl LiveSlots {
         .absolute()
         .inset_0()
     }
+}
+
+/// `clip` cut short of each cover over it: above a cover in its lower half,
+/// below one in its upper half. `None` once nothing is left. The cut lands
+/// half a device pixel (`scale` per point) past the furthest row the cover
+/// can reach: GPUI rounds a mask outward and a quad to a nearest pixel
+/// (ties toward zero), so a cut on the edge itself, on a tie, or on a whole
+/// pixel that drifts back in `f32` would paint one row over the cover.
+fn trim_clip(
+    clip: Bounds<Pixels>,
+    covers: impl IntoIterator<Item = Bounds<Pixels>>,
+    scale: f32,
+) -> Option<Bounds<Pixels>> {
+    let (mut top, mut bottom) = (clip.top(), clip.bottom());
+    let middle = clip.center().y;
+    for cover in covers {
+        if cover.center().y > middle {
+            bottom = bottom.min(px(((f32::from(cover.top()) * scale).floor() - 0.5) / scale));
+        } else {
+            top = top.max(px(
+                ((f32::from(cover.bottom()) * scale).ceil() + 0.5) / scale
+            ));
+        }
+    }
+    (bottom > top).then(|| {
+        Bounds::new(
+            point(clip.origin.x, top),
+            size(clip.size.width, bottom - top),
+        )
+    })
 }
 
 /// Draws the indicators in [`LiveSlots`] where their placeholders are. The
@@ -187,12 +242,21 @@ impl Element for Indicators {
             registry
                 .slots
                 .values()
-                .filter(|slot| {
-                    let covered =
-                        |(_, cover): &(EntityId, Bounds<Pixels>)| cover.intersects(&slot.bounds);
-                    !registry.covers.iter().any(covered)
+                .filter_map(|slot| {
+                    let mut covers = registry
+                        .covers
+                        .iter()
+                        .map(|(_, cover)| *cover)
+                        .filter(|cover| cover.intersects(&slot.bounds));
+                    let clip = if slot.trim {
+                        trim_clip(slot.clip, covers, window.scale_factor())?
+                    } else if covers.next().is_some() {
+                        return None;
+                    } else {
+                        slot.clip
+                    };
+                    Some((slot.bounds, clip, slot.build.clone()))
                 })
-                .map(|slot| (slot.bounds, slot.clip, slot.build.clone()))
                 .collect()
         };
         shown
@@ -223,5 +287,83 @@ impl Element for Indicators {
                 element.paint(window, cx)
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_clip;
+    use gpui_kit::{Bounds, Pixels, point, px, size};
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn a_trimmed_slot_stops_short_of_the_covers_over_it() {
+        let clip = rect(0., 0., 400., 600.);
+        assert_eq!(trim_clip(clip, [], 2.), Some(clip));
+        // An island near the bottom, another at the top.
+        let covers = [rect(100., 500., 200., 80.), rect(0., 0., 400., 40.)];
+        // Half a device pixel (at 2x) clear of each.
+        assert_eq!(
+            trim_clip(clip, covers, 2.),
+            Some(rect(0., 40.25, 400., 459.5))
+        );
+        // Something over all of it leaves nothing.
+        assert_eq!(trim_clip(clip, [clip], 2.), None);
+    }
+
+    #[test]
+    fn a_trim_on_a_fractional_edge_lands_clear_of_the_cover() {
+        let clip = rect(0., 0., 400., 1000.);
+        for scale in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
+            for step in 0..400 {
+                let edge = 1. + step as f32 * 0.37;
+                let covers = [rect(0., 0., 400., edge), rect(0., 600. + edge, 400., 40.)];
+                let trimmed = trim_clip(clip, covers, scale).unwrap();
+                // The mask rounds outward; a cover reaches at most its
+                // edge's outer whole pixel, whichever way GPUI breaks a tie.
+                let mask_top = (f32::from(trimmed.top()) * scale).floor();
+                let mask_bottom = (f32::from(trimmed.bottom()) * scale).ceil();
+                assert!(mask_top >= (edge * scale).ceil(), "{scale} {edge}");
+                assert!(
+                    mask_bottom <= ((600. + edge) * scale).floor(),
+                    "{scale} {edge}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trim_does_not_round_back_into_an_upper_cover_at_175_percent() {
+        let clip = rect(0., 0., 400., 600.);
+        let cover = rect(0., 0., 400., 17.5625);
+        let scale = 1.75;
+        let mask = trim_clip(clip, [cover], scale).unwrap().intersect(&clip);
+        // GPUI floors the mask's top; the cover quad ends at device row 31.
+        assert!((f32::from(mask.top()) * scale).floor() >= 31.);
+    }
+
+    #[test]
+    fn trim_does_not_round_back_into_a_lower_cover_at_175_percent() {
+        let clip = rect(0., 0., 400., 600.);
+        let cover = rect(0., 513.25, 400., 40.);
+        let scale = 1.75;
+        let mask = trim_clip(clip, [cover], scale).unwrap().intersect(&clip);
+        // GPUI ceils the mask's bottom; the cover quad starts at device row 898.
+        assert!((f32::from(mask.bottom()) * scale).ceil() <= 898.);
+    }
+
+    #[test]
+    fn trim_stays_clear_of_a_cover_on_a_half_pixel_tie() {
+        let clip = rect(0., 0., 400., 600.);
+        // 513.25 at 2x is device 1026.5; GPUI rounds the tie toward zero,
+        // so the cover starts at row 1026.
+        let lower = trim_clip(clip, [rect(0., 513.25, 400., 40.)], 2.).unwrap();
+        assert!((f32::from(lower.bottom()) * 2.).ceil() <= 1026.);
+        // 8.25 at 2x is 16.5; the cover may end at row 17 either way.
+        let upper = trim_clip(clip, [rect(0., 0., 400., 8.25)], 2.).unwrap();
+        assert!((f32::from(upper.top()) * 2.).floor() >= 17.);
     }
 }

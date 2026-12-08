@@ -89,6 +89,7 @@ impl SessionView {
             Some("queue_update") => self.activity.queued = queued_count(event),
             Some("compaction_start") => {
                 self.usage.compacting = true;
+                self.usage.context_ring_from = None;
                 self.usage.context_details_open = false;
                 self.usage.context_ring_hovered = false;
             }
@@ -106,11 +107,12 @@ impl SessionView {
                             (method == DesktopMethod::GetSnapshot).then(|| id.to_string())
                         });
                     self.usage.context_tokens = Some(tokens);
-                    self.usage.context_percent = self
+                    let percent = self
                         .usage
                         .context_window
                         .filter(|window| *window > 0)
                         .map(|window| tokens as f64 * 100.0 / window as f64);
+                    self.usage.fall_to(percent, std::time::Instant::now());
                     self.usage.context_estimated = true;
                 }
                 self.refresh_stats(cx);

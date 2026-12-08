@@ -2638,6 +2638,20 @@ impl Render for SessionView {
                             .size_full(),
                         )
                         .children(self.render_rail(&scroll, cx))
+                        // Compaction sweeps the whole conversation, on the
+                        // live layer so its frames leave the rows cached;
+                        // an island over it trims it rather than hiding it.
+                        .when(self.usage.compacting, |d| {
+                            d.child(
+                                self.live_slots
+                                    .slot_trimmed("transcript-compaction-sweep", || {
+                                        ui::compaction_sweep(ui::info()).into_any_element()
+                                    })
+                                    .debug_selector(|| "transcript-compaction-sweep".into())
+                                    .absolute()
+                                    .inset_0(),
+                            )
+                        })
                         // Text fades out as it reaches the composer, after
                         // Tern's, instead of cutting off on a hard edge. As
                         // tall as the column's bottom padding, so the last

@@ -1352,6 +1352,7 @@ fn compaction_without_estimate_restores_interaction_without_inventing_usage(
     });
     assert!(!drawn(cx, "context-compact-control"));
     assert!(drawn(cx, "context-compaction-orbit"));
+    assert!(drawn(cx, "transcript-compaction-sweep"));
     click(cx, "context-ring");
     assert!(!drawn(cx, "context-compact-control"));
     view.update_in(cx, |view, window, cx| {
@@ -1364,6 +1365,7 @@ fn compaction_without_estimate_restores_interaction_without_inventing_usage(
         );
     });
     assert!(!drawn(cx, "context-compaction-orbit"));
+    assert!(!drawn(cx, "transcript-compaction-sweep"));
     view.read_with(cx, |view, _| {
         assert_eq!(view.usage.context_tokens, None);
         assert_eq!(view.usage.context_percent, None);
@@ -6352,5 +6354,66 @@ fn a_saved_chat_switched_to_waits_for_its_state_before_a_title(cx: &mut TestAppC
         view.name_chat_from("Fix the login bug", cx);
         view.state_seen = Some((view.title_key(), 0));
         assert!(view.name_chat_when_ready(cx));
+    });
+}
+
+#[gpui::test]
+fn compaction_does_not_tween_from_a_known_percent_to_an_unknown_target(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.usage.context_percent = Some(80.);
+        view.usage.context_window = None;
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(json!({
+                "type": "compaction_end",
+                "result": {"tokensBefore": 160000, "estimatedTokensAfter": 40000}
+            }))],
+            window,
+            cx,
+        );
+
+        assert_eq!(view.usage.context_percent, None);
+        assert!(view.usage.context_ring_from.is_none());
+    });
+}
+
+#[gpui::test]
+fn compaction_core_paints_with_a_todo_island(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        Pane(cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.todo.apply(vec![gentle_core::tools::TodoTask {
+                title: "Finish the change".into(),
+                status: "in_progress".into(),
+                note: None,
+            }]);
+            view
+        }))
+    });
+    let view = pane.read_with(cx, |pane, _| pane.0.clone());
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(json!({"type": "compaction_start"}))],
+            window,
+            cx,
+        );
+    });
+
+    assert!(drawn(cx, "todo-island-checklist"));
+    assert!(drawn(cx, "transcript-compaction-sweep"));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let color: gpui_kit::Background = crate::shared::ui::info().into();
+        let diameter = px(10.).scale(window.scale_factor());
+        assert!(window.painted_quads().iter().any(|quad| {
+            quad.background == color
+                && quad.bounds.size.width == diameter
+                && quad.bounds.size.height == diameter
+        }));
     });
 }

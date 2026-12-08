@@ -1537,6 +1537,68 @@ pub(crate) fn paused_orbit(color: Hsla, radius: Rems) -> Div {
         .child(frames_every(SLOW_FRAME))
 }
 
+/// Compaction over the whole conversation: a soft band of `color` sweeping
+/// up every 1.6 s and a core breathing at the center. Reduced motion keeps
+/// the core still and leaves the band out.
+#[track_caller]
+pub(crate) fn compaction_sweep(color: Hsla) -> Div {
+    let band = live_phase(1.6);
+    let breath = live_phase(1.2);
+    div()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    use gpui_kit::{
+                        Bounds, ContentMask, fill, linear_color_stop, linear_gradient, size,
+                    };
+                    let still = cx.reduce_motion();
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        if !still {
+                            let tall = px(140.);
+                            let half = tall / 2.;
+                            let eased = band * band * (3. - 2. * band);
+                            let top = bounds.origin.y + bounds.size.height
+                                - (bounds.size.height + tall) * eased;
+                            for (y, from, to) in [(top, 0., 0.3), (top + half, 0.3, 0.)] {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(bounds.origin.x, y),
+                                        size(bounds.size.width, half),
+                                    ),
+                                    linear_gradient(
+                                        180.,
+                                        linear_color_stop(color.opacity(from), 0.),
+                                        linear_color_stop(color.opacity(to), 1.),
+                                    ),
+                                ));
+                            }
+                        }
+                        let swell = if still {
+                            1.
+                        } else {
+                            1. + 0.35 * (std::f32::consts::PI * breath).sin().powi(2)
+                        };
+                        let center = bounds.center();
+                        for (scale, alpha) in [(3., 0.08), (2., 0.18), (1., 1.)] {
+                            let r = px(5. * swell * scale);
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(center - point(r, r), size(r * 2., r * 2.)),
+                                    color.opacity(alpha),
+                                )
+                                .corner_radii(r),
+                            );
+                        }
+                    });
+                },
+            )
+            .size_full(),
+        )
+        .child(frames_every(SLOW_FRAME))
+}
+
 /// [`orbit`]'s streak: its head `phase` of the way round the border, the
 /// tail drawn as pieces of rising opacity.
 fn paint_orbit(

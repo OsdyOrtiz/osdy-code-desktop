@@ -683,6 +683,10 @@ pub(super) type ChipHeaderAction =
 /// The slots of a chip card's header, shared by every chip popover: the
 /// trigger's id, icon and color, its label, the card's title, and either a
 /// count in `ui::mono()` or a header action where the count would sit.
+/// The ring's fill as shown, and whether it is still falling after a
+/// compaction (see [`context_ring`]).
+type RingFill = (f32, bool);
+
 pub(super) struct ChipPopoverOptions {
     id: SharedString,
     icon: IconName,
@@ -694,7 +698,7 @@ pub(super) struct ChipPopoverOptions {
     title_action: Option<ChipHeaderAction>,
     mono: bool,
     ring: Option<(
-        f32,
+        RingFill,
         ButtonCustomVariant,
         Entity<SessionView>,
         bool,
@@ -744,7 +748,7 @@ impl ChipPopoverOptions {
 
     pub(super) fn ring(
         mut self,
-        percent: f32,
+        percent: RingFill,
         session: Entity<SessionView>,
         open: bool,
         hovered: bool,
@@ -832,7 +836,12 @@ pub(super) fn chip_popover(
                             .build(window, cx)
                         })
                     })
-                    .child(context_ring(percent, color, hovered && !compacting)),
+                    .child(context_ring(
+                        percent.0,
+                        percent.1,
+                        color,
+                        hovered && !compacting,
+                    )),
             )
     } else {
         Button::new(SharedString::from(format!("{id}-chip")))
@@ -914,14 +923,20 @@ pub(super) fn chip_popover(
         })
 }
 
-fn context_ring(percent: f32, color: Hsla, hovered: bool) -> impl IntoElement {
+/// `falling`: the fill is easing toward a compaction's result, so the ring
+/// redraws next frame.
+fn context_ring(percent: f32, falling: bool, color: Hsla, hovered: bool) -> impl IntoElement {
     let fraction = if percent.is_finite() {
         percent.clamp(0., 100.) / 100.
     } else {
         0.
     };
     canvas(
-        |_, _, _| {},
+        move |_, window, _| {
+            if falling {
+                ui::request_animation_frame(window);
+            }
+        },
         move |bounds, _, window, _| {
             let center = bounds.center();
             let radius = bounds.size.width.min(bounds.size.height) * (17. / 25.) / 2. - px(1.5);

@@ -213,7 +213,14 @@ impl SessionView {
         let options = ChipPopoverOptions::new("context-ring", IconName::Gauge, color, label)
             .title(t("Context"))
             .ring(
-                percent as f32,
+                match self
+                    .usage
+                    .ring_falling(Instant::now())
+                    .filter(|_| !cx.reduce_motion())
+                {
+                    Some(shown) => (shown, true),
+                    None => (percent as f32, false),
+                },
                 cx.entity(),
                 self.usage.context_details_open,
                 self.usage.context_ring_hovered,

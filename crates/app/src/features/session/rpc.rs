@@ -987,7 +987,7 @@ impl SessionView {
     /// The context meter's number, and the alert when it crosses the
     /// threshold.
     fn set_context_percent(&mut self, percent: Option<f64>, cx: &mut Context<Self>) {
-        self.usage.context_percent = percent;
+        self.usage.retarget(percent, Instant::now());
         let threshold = crate::features::alerts::context_threshold(cx);
         if self.usage.context_latch.observe(percent, threshold) {
             let active = self.window_active(cx);
