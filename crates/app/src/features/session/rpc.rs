@@ -114,6 +114,11 @@ impl SessionView {
         self.extension.codex_usage_registered && self.process().is_some()
     }
 
+    pub(crate) fn remote_ready(&self) -> bool {
+        self.process()
+            .is_some_and(|process| process.transport_ready())
+    }
+
     pub(super) fn process(&self) -> Option<Arc<PiProcess>> {
         match &self.backend.status {
             BackendStatus::Ready(process) => Some(process.clone()),
@@ -134,11 +139,20 @@ impl SessionView {
         let Some(process) = self.process() else {
             return;
         };
-        // The task holds the response and a weak handle, not the process:
-        // closing the tab still stops the backend with a quiet request (`!`
-        // command, compaction) in flight.
         let response = process.request(command);
-        let sent_to = Arc::downgrade(&process);
+        self.await_request(&process, response, cx, then);
+    }
+
+    // The task holds the response and a weak handle, not the process:
+    // closing the tab still stops the backend with a quiet request in flight.
+    fn await_request(
+        &self,
+        process: &Arc<PiProcess>,
+        response: impl Future<Output = Result<pi_rpc::Response>> + 'static,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Result<Value>, &mut Context<Self>) + 'static,
+    ) {
+        let sent_to = Arc::downgrade(process);
         cx.spawn(async move |this, cx| {
             let result = response.await.map(|r| r.data);
             let _ = this.update(cx, |this, cx| {
@@ -528,6 +542,7 @@ impl SessionView {
     /// reset with the channel; the design canvas re-seeds once behind the new
     /// probe.
     pub(super) fn reset_desktop_channel(&mut self) {
+        self.remote_mode_reply = None;
         self.desktop.reset();
     }
 
@@ -537,6 +552,23 @@ impl SessionView {
     pub(super) fn cancel_running_job(&mut self, id: String, cx: &mut Context<Self>) {
         let applied = self.desktop.cancel_job(id);
         self.apply_supervision(applied, cx);
+    }
+
+    pub(super) fn remote_mode_rejected(
+        report: Option<&desktop::permission::Report>,
+    ) -> crate::features::remote::InventoryReply {
+        use gentle_core::remote::protocol::ErrorCode;
+        if matches!(report, Some(desktop::permission::Report::UnsupportedMethod)) {
+            crate::features::remote::InventoryReply::Error(
+                ErrorCode::Unsupported,
+                "The agent rejected the permission change".into(),
+            )
+        } else {
+            crate::features::remote::InventoryReply::Error(
+                ErrorCode::NotReady,
+                "The agent didn't complete the permission change".into(),
+            )
+        }
     }
 
     /// Act on a permission decision: say what failed or warn about a default
@@ -633,7 +665,13 @@ impl SessionView {
             }
             DesktopMethod::GetPermissionMode | DesktopMethod::SetPermissionMode => {
                 let applied = self.permission.expire(self.desktop.session(), generation);
+                let timed_out =
+                    method == DesktopMethod::SetPermissionMode && applied.report.is_some();
                 self.apply_permission(applied, cx);
+                if timed_out {
+                    // Dropping the sender yields the bridge's not_ready reply.
+                    self.remote_mode_reply = None;
+                }
             }
             DesktopMethod::ListSubagents
             | DesktopMethod::ListJobs
@@ -710,7 +748,12 @@ impl SessionView {
                 let applied = self
                     .permission
                     .outer(self.desktop.session(), generation, handled);
+                let rejected =
+                    method == DesktopMethod::SetPermissionMode && applied.report.is_some();
                 self.apply_permission(applied, cx);
+                if rejected && let Some(reply) = self.remote_mode_reply.take() {
+                    let _ = reply.send(Self::remote_mode_rejected(None));
+                }
             }
             DesktopMethod::ListSubagents
             | DesktopMethod::ListJobs
@@ -1061,7 +1104,7 @@ impl SessionView {
     /// Stop what is running: a `!command` with `abort_bash` (its `bash`
     /// response then settles the card), the turn with `abort` (the activity
     /// line reads "stopping…" until it ends).
-    pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         if self.transcript.shells_running() {
             self.request(json!({"type": "abort_bash"}), cx, |this, result, _| {
                 this.report(result);
@@ -1287,8 +1330,22 @@ impl SessionView {
         );
     }
 
-    pub(super) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
         self.send_prompt_with(text, Vec::new(), cx);
+    }
+
+    /// A phone's success means the command was written, not that the agent
+    /// has replied. Track the turn only after the write succeeds.
+    pub(crate) fn remote_prompt(&mut self, text: String, cx: &mut Context<Self>) -> Result<()> {
+        let process = self.process().context("No running backend")?;
+        let steer = self.transcript.running;
+        let command = attachments::prompt_command(&text, &[], steer);
+        let response = process.try_request(command)?;
+        let capture = self.track_prompt(&text, &[], steer, cx);
+        self.await_request(&process, response, cx, move |this, result, cx| {
+            this.prompt_replied(capture, result, cx);
+        });
+        Ok(())
     }
 
     /// RPC `prompt`, or `steer` mid-turn, with `images`.
@@ -1299,11 +1356,24 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let steer = self.transcript.running;
-        if !steer {
-            self.name_chat_from(&text, cx);
-        }
         let command = attachments::prompt_command(&text, &images, steer);
-        for image in &images {
+        let capture = self.track_prompt(&text, &images, steer, cx);
+        self.request(command, cx, move |this, result, cx| {
+            this.prompt_replied(capture, result, cx);
+        });
+    }
+
+    fn track_prompt(
+        &mut self,
+        text: &str,
+        images: &[attachments::Attachment],
+        steer: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        if !steer {
+            self.name_chat_from(text, cx);
+        }
+        for image in images {
             self.image_cache.insert(image);
         }
         // A steered prompt is no reply to wait for. Whether anything else was
@@ -1314,29 +1384,35 @@ impl SessionView {
             let shown = images.iter().map(|a| a.image.clone()).collect();
             let idle = !self.busy();
             self.live
-                .expect_reply(&text, shown, self.transcript.items.len(), idle);
+                .expect_reply(text, shown, self.transcript.items.len(), idle);
         }
         // An extension command may answer with notices: gather them.
-        let capture = text.trim_start().starts_with('/').then(|| {
+        text.trim_start().starts_with('/').then(|| {
             if let Some(open) = self.capture.as_ref().map(|c| c.id) {
                 self.finish_capture(open);
             }
             self.capture_seq += 1;
-            self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
+            self.capture = Some(builtins::Capture::new(self.capture_seq, text));
             self.capture_seq
-        });
-        self.request(command, cx, move |this, result, cx| {
-            let reply = this.report(result);
-            if reply.is_some() {
-                this.live.reply_acknowledged();
-            } else {
-                this.live.reply_failed();
-            }
-            if let Some(id) = capture {
-                let handled = reply.is_some_and(|data| data["disposition"] == "handled");
-                this.command_replied(id, handled, cx);
-            }
-        });
+        })
+    }
+
+    fn prompt_replied(
+        &mut self,
+        capture: Option<u64>,
+        result: Result<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let reply = self.report(result);
+        if reply.is_some() {
+            self.live.reply_acknowledged();
+        } else {
+            self.live.reply_failed();
+        }
+        if let Some(id) = capture {
+            let handled = reply.is_some_and(|data| data["disposition"] == "handled");
+            self.command_replied(id, handled, cx);
+        }
     }
 
     /// Pi answered extension command `id`: a handled command's output is

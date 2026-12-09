@@ -130,6 +130,7 @@ pub struct SessionView {
     /// Gentle Desktop's permission-mode state on this backend (see
     /// [`state::desktop::permission`]); it borrows `desktop`'s session.
     permission: state::desktop::permission::Permission,
+    remote_mode_reply: Option<std::sync::mpsc::Sender<crate::features::remote::InventoryReply>>,
     /// A `reload_credentials` sent after a sign-in, until it answers: a
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
@@ -343,6 +344,7 @@ impl SessionView {
             crate::features::pets::forget(id, cx);
             // GPUI keeps decoded images until told to drop them.
             this.image_cache.release_all(cx);
+            this.close_dialogs(id, cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
             }
@@ -411,6 +413,7 @@ impl SessionView {
             backend: state::Backend::new(prompt),
             desktop: state::desktop::Desktop::default(),
             permission: state::desktop::permission::Permission::default(),
+            remote_mode_reply: None,
             transcript: Transcript::default(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
@@ -522,6 +525,45 @@ impl SessionView {
 
     pub fn cwd(&self) -> &PathBuf {
         &self.cwd
+    }
+
+    /// Read the remote transcript without consuming the view's dirty marker.
+    pub(crate) fn remote_transcript(&self) -> (&[gentle_core::transcript::Item], bool, u64) {
+        (
+            &self.transcript.items,
+            self.is_running(),
+            self.conversation(),
+        )
+    }
+
+    pub(crate) fn remote_agent(&self, id: String) -> gentle_core::remote::protocol::Agent {
+        use gentle_core::background::Light;
+        use gentle_core::remote::protocol::{Agent, AgentState};
+
+        let state = match self.backend.status {
+            state::BackendStatus::Starting => AgentState::Starting,
+            state::BackendStatus::Ready(_) => AgentState::Ready,
+            state::BackendStatus::Failed(_)
+            | state::BackendStatus::FolderMissing
+            | state::BackendStatus::Exited(_) => AgentState::Failed,
+        };
+        let running = self.is_running();
+        let dialogs = self
+            .extension
+            .dialogs
+            .iter()
+            .filter_map(|dialog| dialog.wire.clone())
+            .collect();
+        Agent {
+            id,
+            title: self.title(),
+            cwd: self.cwd().to_string_lossy().into_owned(),
+            state,
+            light: Light::of(self.needs_you(), running, self.background()),
+            running,
+            mode: self.mode,
+            dialogs,
+        }
     }
 
     /// Read the folder's Git state again (after a branch switch made outside

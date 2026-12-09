@@ -7,7 +7,7 @@
 //! an emulator window outside the app.
 //!
 //! [`Hub`] is app-wide: one hub process, started on first use while
-//! Configuration → Devices has "Use devices" on, and the device list, polled
+//! Configuration → Emulators has "Use devices" on, and the device list, polled
 //! only while a panel shows or a device is booting. Devices the app booted
 //! are shut down when it quits.
 
@@ -46,7 +46,7 @@ pub enum HubStatus {
 }
 
 pub struct Hub {
-    /// Configuration → Devices' switches, kept here so renders don't read
+    /// Configuration → Emulators' switches, kept here so renders don't read
     /// the settings file.
     prefs: setup::Prefs,
     status: HubStatus,

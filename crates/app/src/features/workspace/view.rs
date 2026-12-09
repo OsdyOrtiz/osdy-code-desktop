@@ -562,41 +562,50 @@ impl Workspace {
                     )
                     .dropdown_menu(move |menu, window, _| {
                         type Open = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
-                        let entry = |icon: IconName,
+                        let entry = |icon: Icon,
                                      label: &'static str,
                                      detail: &'static str,
                                      keys: &'static str,
                                      open: Open| {
                             let weak = weak.clone();
-                            PopupMenuItem::element(move |_, _| menu_row(icon, label, detail, keys))
-                                .on_click(move |_, window, cx| {
-                                    let _ = weak.update(cx, |this, cx| open(this, window, cx));
-                                })
+                            PopupMenuItem::element(move |_, _| {
+                                menu_row(icon.clone(), label, detail, keys)
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = weak.update(cx, |this, cx| open(this, window, cx));
+                            })
                         };
                         menu.min_w(rems(280. / 16.).to_pixels(window.rem_size()))
                             .item(entry(
-                                IconName::Settings,
+                                Icon::new(IconName::Settings),
                                 crate::shared::i18n::t("Configuration"),
                                 crate::shared::i18n::t("Theme, models, integrations, updates"),
                                 ui::platform_shortcut("⌘,", "Ctrl+,"),
                                 |this, window, cx| this.open_settings(window, cx),
                             ))
                             .item(entry(
-                                IconName::Route,
+                                Icon::new(IconName::Route),
                                 crate::shared::i18n::t("Profiles"),
                                 crate::shared::i18n::t("Model and effort per agent"),
                                 "",
                                 |this, window, cx| this.open_profiles(window, cx),
                             ))
                             .item(entry(
-                                IconName::KeyRound,
+                                Icon::new(IconName::KeyRound),
                                 crate::shared::i18n::t("Providers"),
                                 crate::shared::i18n::t("Sign-in and API keys"),
                                 "",
                                 |this, window, cx| this.open_providers(window, cx),
                             ))
                             .item(entry(
-                                IconName::RefreshCw,
+                                Icon::empty().path(crate::shared::assets::DEVICES_ICON),
+                                crate::shared::i18n::t("Devices"),
+                                crate::shared::i18n::t("Osdy Code Go and paired phones"),
+                                "",
+                                |this, window, cx| this.open_remote_devices(window, cx),
+                            ))
+                            .item(entry(
+                                Icon::new(IconName::RefreshCw),
                                 crate::shared::i18n::t("Check for updates"),
                                 crate::shared::i18n::t("App, Gentle Shell and Engram"),
                                 "",
@@ -1072,7 +1081,7 @@ pub(super) fn new_tab_menu(
 /// A two-line menu entry: icon, label, muted description, shortcut (none
 /// when `keys` is empty).
 pub(super) fn menu_row(
-    icon: IconName,
+    icon: impl Into<Icon>,
     label: &'static str,
     detail: &'static str,
     keys: &'static str,
@@ -1093,7 +1102,7 @@ pub(super) fn menu_row(
                 .border_color(ui::border_strong())
                 .bg(ui::well())
                 .text_color(ui::petal())
-                .child(Icon::new(icon).small()),
+                .child(icon.into().small()),
         )
         .child(
             v_flex()

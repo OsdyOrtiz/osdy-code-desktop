@@ -12,6 +12,7 @@ Osdy Code Desktop is a desktop app in Rust ([GPUI](https://www.gpui.rs) + gpui-k
 | Build, test without touching your real app, open a PR or publish a release | [`development.md`](development.md) |
 | Review a pull request, add a dependency, or change CI | [`security.md`](security.md) |
 | Know why something was decided | [`adr/`](adr/) |
+| Build the mobile app or change what the remote bridge speaks | [`remote-protocol.md`](remote-protocol.md) |
 | Install or use the app | [`../README.md`](../README.md) |
 
 ## Quick map
@@ -36,5 +37,6 @@ crates/
 | [0002](adr/0002-incremental-pure-core.md) | Pure logic lives in `gentle-core` and grows one complete behavior at a time. |
 | [0003](adr/0003-behavior-preserving-refactors.md) | Refactors don't change behavior; fixes go in separate commits. |
 | [0004](adr/0004-native-mermaid-rendering.md) | Mermaid diagrams are drawn with merman's CLI, downloaded only when someone asks for it. |
+| [0005](adr/0005-remote-access-over-tailscale.md) | Phones follow and drive agents through a bridge that listens only on Tailscale, paired by a one-time QR. |
 
 For an AI agent or someone new, the short entry point is [`../AGENTS.md`](../AGENTS.md).

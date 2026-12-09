@@ -172,7 +172,7 @@ impl SettingsView {
     }
 
     pub(super) fn devices_section(&self, cx: &mut Context<Self>) -> Div {
-        let section = section(IconName::Smartphone, t("Devices")).child(
+        let section = section(IconName::Smartphone, t("Emulators")).child(
             div().pb_1().text_xs().text_color(ui::muted()).child(t(
                 "iOS simulators and Android emulators inside the app: live, touchable, docked \
                  at the right or floating. Agents open them here too, never in a separate \

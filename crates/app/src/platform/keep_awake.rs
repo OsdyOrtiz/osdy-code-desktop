@@ -51,31 +51,50 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
+    use std::cell::Cell;
     use windows::Win32::System::Power::{
         ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
     };
+
+    // The bridge and chat activity own independent guards, but Windows
+    // keeps only one execution state per thread.
+    thread_local! {
+        static HELD: Cell<usize> = const { Cell::new(0) };
+    }
 
     // Keep acquisition and release on the same thread, even if used elsewhere.
     pub struct Inhibitor(std::marker::PhantomData<std::rc::Rc<()>>);
 
     impl Inhibitor {
         pub fn acquire() -> Option<Self> {
-            // SAFETY: documented flags; no pointers or borrowed data.
-            let previous = unsafe {
-                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
-            };
-            if previous.0 != 0 {
+            HELD.with(|held| {
+                if held.get() == 0 {
+                    // SAFETY: documented flags; no pointers or borrowed data.
+                    let previous = unsafe {
+                        SetThreadExecutionState(
+                            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
+                        )
+                    };
+                    if previous.0 == 0 {
+                        return None;
+                    }
+                }
+                held.set(held.get() + 1);
                 Some(Self(std::marker::PhantomData))
-            } else {
-                None
-            }
+            })
         }
     }
 
     impl Drop for Inhibitor {
         fn drop(&mut self) {
-            // SAFETY: documented reset flag, on the same thread as acquire.
-            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            HELD.with(|held| {
+                let remaining = held.get() - 1;
+                held.set(remaining);
+                if remaining == 0 {
+                    // SAFETY: documented reset flag, on the same thread as acquire.
+                    unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+                }
+            });
         }
     }
 }

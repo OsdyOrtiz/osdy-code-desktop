@@ -54,6 +54,7 @@ pub fn run(
         crate::features::genui::mode::init(cx);
         crate::features::session::input_style::init(cx);
         crate::features::backend::init(cx);
+        crate::features::remote::init(cx);
         workspace::last_tab::init(cx);
         workspace::new_agent::init(cx);
         crate::features::diagnostics::start(cx);

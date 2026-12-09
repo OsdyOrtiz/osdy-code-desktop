@@ -6,6 +6,7 @@ mod agent_session;
 mod files_git;
 mod genui;
 mod profiles_usage;
+mod remote;
 mod settings_a;
 mod settings_b;
 mod setup_signin;
@@ -23,6 +24,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         .or_else(|| files_git::lookup(en))
         .or_else(|| profiles_usage::lookup(en))
         .or_else(|| setup_signin::lookup(en))
+        .or_else(|| remote::lookup(en))
 }
 
 fn common(en: &str) -> Option<&'static str> {

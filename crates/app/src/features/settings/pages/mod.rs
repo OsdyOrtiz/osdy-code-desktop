@@ -14,6 +14,7 @@ mod integrations;
 mod models;
 mod notifications;
 mod osdy_pal;
+pub(super) mod remote;
 mod updates;
 
 use super::{SettingsView, navigation::SettingsPage};
@@ -35,6 +36,8 @@ impl SettingsView {
             // The studio uses the workspace companion and app settings, not
             // the asynchronously loaded Gentle Shell snapshot.
             (SettingsPage::OsdyPal, _) => osdy_pal::render(self, window, cx),
+            // The bridge is the app's own, not Gentle Shell's.
+            (SettingsPage::RemoteAccess, _) => remote::render(cx),
             (_, None) => {
                 return h_flex()
                     .p_6()

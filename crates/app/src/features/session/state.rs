@@ -251,6 +251,67 @@ impl Usage {
 pub(super) struct Dialog {
     pub(super) id: String,
     pub(super) method: UiMethod,
+    pub(super) wire: Option<gentle_core::remote::protocol::Dialog>,
+    // Dropping the dialog cancels its timer, even if another backend
+    // subsequently opens a dialog with the same id.
+    pub(super) _expiry: Option<gpui_kit::Task<()>>,
+}
+
+impl Dialog {
+    pub(super) fn new(
+        request: pi_rpc::UiRequest,
+        agent_id: &str,
+        expiry: Option<gpui_kit::Task<()>>,
+    ) -> Self {
+        let wire = Self::fit(&request, agent_id);
+        Self {
+            id: request.id,
+            method: request.method,
+            wire,
+            _expiry: expiry,
+        }
+    }
+
+    fn fit(
+        request: &pi_rpc::UiRequest,
+        agent_id: &str,
+    ) -> Option<gentle_core::remote::protocol::Dialog> {
+        use gentle_core::remote::protocol::{Dialog, DialogKind};
+        let (title, kind) = match &request.method {
+            UiMethod::Select { title, options } => (
+                title,
+                DialogKind::Select {
+                    options: options.clone(),
+                },
+            ),
+            UiMethod::Confirm { title, message } => (
+                title,
+                DialogKind::Confirm {
+                    message: message.clone(),
+                },
+            ),
+            UiMethod::Input { title, placeholder } => (
+                title,
+                DialogKind::Input {
+                    placeholder: placeholder.clone(),
+                },
+            ),
+            UiMethod::Editor { title, prefill } => (
+                title,
+                DialogKind::Editor {
+                    prefill: prefill.clone(),
+                },
+            ),
+            _ => return None,
+        };
+        Dialog::fit(
+            agent_id,
+            request.id.clone(),
+            title.clone(),
+            kind,
+            request.timeout,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1539,6 +1600,7 @@ pub(in crate::features::session) mod desktop {
         use pi_rpc::desktop_rpc::{
             Capabilities, DesktopErrorInfo, DesktopEvent, DesktopMethod, DesktopRecord,
             DesktopResponse, DesktopRpcError, DesktopSession, PermissionMode,
+            SetPermissionModeResult,
         };
 
         use super::Send;
@@ -1572,6 +1634,7 @@ pub(in crate::features::session) mod desktop {
         pub(in crate::features::session) struct Applied {
             pub(in crate::features::session) sends: Vec<Send>,
             pub(in crate::features::session) report: Option<Report>,
+            pub(in crate::features::session) mode_set: Option<SetPermissionModeResult>,
         }
 
         /// Why a permission request stopped or what it surfaced. The first two
@@ -1733,6 +1796,7 @@ pub(in crate::features::session) mod desktop {
                         generation: self.generation,
                     }],
                     report: None,
+                    mode_set: None,
                 }
             }
 
@@ -1787,6 +1851,7 @@ pub(in crate::features::session) mod desktop {
                         generation: self.generation,
                     }],
                     report: None,
+                    mode_set: None,
                 }
             }
 
@@ -1808,6 +1873,7 @@ pub(in crate::features::session) mod desktop {
                     report: Some(Report::Failure(DesktopRpcError::UnexpectedDisposition {
                         disposition: None,
                     })),
+                    mode_set: None,
                 }
             }
 
@@ -1870,6 +1936,7 @@ pub(in crate::features::session) mod desktop {
                 Applied {
                     sends: Vec::new(),
                     report: Some(Report::Timeout),
+                    mode_set: None,
                 }
             }
 
@@ -1913,6 +1980,7 @@ pub(in crate::features::session) mod desktop {
                 Applied {
                     sends: Vec::new(),
                     report: Some(Report::Failure(error)),
+                    mode_set: None,
                 }
             }
 
@@ -1958,20 +2026,20 @@ pub(in crate::features::session) mod desktop {
                 self.requested = None;
                 match response.set_permission_mode() {
                     Ok(result) => {
-                        if !result.changed {
-                            return Applied::default();
-                        }
-                        self.confirmed = Confirmed {
-                            mode: Some(result.mode),
-                            default_mode: Some(result.default_mode),
-                            persisted: Some(result.persisted),
+                        let report = if result.changed {
+                            self.confirmed = Confirmed {
+                                mode: Some(result.mode),
+                                default_mode: Some(result.default_mode),
+                                persisted: Some(result.persisted),
+                            };
+                            result.persist_error.clone().map(Report::PersistError)
+                        } else {
+                            None
                         };
-                        match result.persist_error {
-                            Some(error) => Applied {
-                                report: Some(Report::PersistError(error)),
-                                ..Applied::default()
-                            },
-                            None => Applied::default(),
+                        Applied {
+                            report,
+                            mode_set: Some(result),
+                            ..Applied::default()
                         }
                     }
                     Err(DesktopRpcError::RemoteError(info))

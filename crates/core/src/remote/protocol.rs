@@ -1,0 +1,1464 @@
+//! The remote bridge's contract, v1 (docs/remote-protocol.md): the requests
+//! a phone sends, the results, errors and events the desktop answers with,
+//! and the types they carry. The field names here are the contract; the
+//! tests pin them.
+
+use std::collections::HashMap;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Value, json};
+
+use super::wire::{Item, TEXT_LIMIT, head_slice};
+use crate::background::Light;
+use crate::gentle_state::PermissionMode;
+
+/// The protocol version this desktop speaks.
+pub const VERSION: u32 = 1;
+
+/// Maximum size in bytes of a WebSocket text frame.
+pub const MAX_FRAME: usize = 1 << 20;
+
+const MAX_REQUEST_ID_BYTES: usize = 256;
+
+/// WebSocket close codes the desktop ends a connection with.
+pub mod close {
+    /// Unknown or revoked token, or the device was revoked while connected.
+    pub const UNAUTHORIZED: u16 = 4001;
+    /// Pairing refused on the desktop, or its code expired or was used.
+    pub const PAIRING: u16 = 4002;
+    /// The phone speaks a protocol version this desktop doesn't.
+    pub const UNSUPPORTED_PROTOCOL: u16 = 4003;
+    /// No `pair` or `hello` within 10 seconds of connecting.
+    pub const HANDSHAKE_TIMEOUT: u16 = 4008;
+}
+
+// ── Requests ────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Android,
+    Ios,
+}
+
+/// The phone, as it introduces itself when pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub platform: Platform,
+}
+
+/// How the phone answers a dialog: exactly one of these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    Value(String),
+    Confirmed(bool),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Method {
+    Pair {
+        protocol: u32,
+        code: String,
+        device: DeviceInfo,
+    },
+    Hello {
+        protocol: u32,
+        token: String,
+    },
+    ListAgents,
+    StartTab {
+        tab_id: String,
+    },
+    Subscribe {
+        agent_id: String,
+    },
+    Unsubscribe {
+        agent_id: String,
+    },
+    Prompt {
+        agent_id: String,
+        text: String,
+    },
+    Stop {
+        agent_id: String,
+    },
+    Answer {
+        agent_id: String,
+        request_id: String,
+        reply: Reply,
+    },
+    SetPermissionMode {
+        agent_id: String,
+        mode: PermissionMode,
+    },
+    ListSessions {
+        workspace_id: String,
+        cursor: Option<String>,
+    },
+    ResumeSession {
+        workspace_id: String,
+        session_id: String,
+    },
+    /// `None` stops pushes to this device.
+    RegisterPush {
+        expo_token: Option<String>,
+    },
+}
+
+/// A request from the phone: `{"id", "method", "params"}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub id: String,
+    pub method: Method,
+}
+
+/// A frame that isn't a request the desktop can run. Answer it with
+/// [`error`] and this `id`: `None` when no usable id was supplied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejected {
+    pub id: Option<String>,
+    /// The method the frame named, when it named one: a request before
+    /// `hello` is unauthorized whatever its params.
+    pub method: Option<String>,
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl Request {
+    pub fn parse(frame: &str) -> Result<Self, Rejected> {
+        let frame: Value = serde_json::from_str(frame).map_err(|e| Rejected {
+            id: None,
+            method: None,
+            code: ErrorCode::BadRequest,
+            message: format!("Not JSON: {e}"),
+        })?;
+        let id = frame.get("id").and_then(Value::as_str);
+        if id.is_some_and(|id| id.len() > MAX_REQUEST_ID_BYTES) {
+            // Reject the envelope before classifying the method for auth.
+            return Err(Rejected {
+                id: None,
+                method: None,
+                code: ErrorCode::BadRequest,
+                message: format!("A request id must be at most {MAX_REQUEST_ID_BYTES} bytes"),
+            });
+        }
+        let named = frame.get("method").and_then(Value::as_str);
+        let reject = |(code, message)| Rejected {
+            id: id.map(str::to_owned),
+            method: named.map(str::to_owned),
+            code,
+            message,
+        };
+        let Some(request_id) = id else {
+            return Err(reject(bad("A request needs a string \"id\"")));
+        };
+        let Some(name) = named else {
+            return Err(reject(bad("A request needs a string \"method\"")));
+        };
+        let params = frame.get("params").cloned().unwrap_or(Value::Null);
+        let method = Method::parse(name, params).map_err(reject)?;
+        Ok(Self {
+            id: request_id.to_owned(),
+            method,
+        })
+    }
+}
+
+impl Method {
+    fn parse(name: &str, params: Value) -> Result<Self, (ErrorCode, String)> {
+        Ok(match name {
+            "pair" => {
+                let PairParams {
+                    protocol,
+                    code,
+                    device,
+                } = parse_params(params)?;
+                Self::Pair {
+                    protocol,
+                    code,
+                    device,
+                }
+            }
+            "hello" => {
+                let HelloParams { protocol, token } = parse_params(params)?;
+                Self::Hello { protocol, token }
+            }
+            "list_agents" => Self::ListAgents,
+            "start_tab" => {
+                let TabParams { tab_id } = parse_params(params)?;
+                Self::StartTab { tab_id }
+            }
+            "subscribe" => Self::Subscribe {
+                agent_id: parse_params::<AgentParams>(params)?.agent_id,
+            },
+            "unsubscribe" => Self::Unsubscribe {
+                agent_id: parse_params::<AgentParams>(params)?.agent_id,
+            },
+            "prompt" => {
+                let PromptParams { agent_id, text } = parse_params(params)?;
+                Self::Prompt { agent_id, text }
+            }
+            "stop" => Self::Stop {
+                agent_id: parse_params::<AgentParams>(params)?.agent_id,
+            },
+            "answer" => {
+                let AnswerParams {
+                    agent_id,
+                    request_id,
+                    value,
+                    confirmed,
+                    cancelled,
+                } = parse_params(params)?;
+                let reply = match (value, confirmed, cancelled) {
+                    (Some(value), None, None) => Reply::Value(value),
+                    (None, Some(confirmed), None) => Reply::Confirmed(confirmed),
+                    (None, None, Some(true)) => Reply::Cancelled,
+                    _ => {
+                        return Err(bad(
+                            "An answer carries exactly one of value, confirmed or cancelled: true",
+                        ));
+                    }
+                };
+                Self::Answer {
+                    agent_id,
+                    request_id,
+                    reply,
+                }
+            }
+            "set_permission_mode" => {
+                let ModeParams { agent_id, mode } = parse_params(params)?;
+                let Some(mode) = PermissionMode::ALL.into_iter().find(|m| m.id() == mode) else {
+                    return Err(bad(&format!("Unknown permission mode \"{mode}\"")));
+                };
+                Self::SetPermissionMode { agent_id, mode }
+            }
+            "list_sessions" => {
+                let SessionsParams {
+                    workspace_id,
+                    cursor,
+                } = parse_params(params)?;
+                Self::ListSessions {
+                    workspace_id,
+                    cursor,
+                }
+            }
+            "resume_session" => {
+                let ResumeParams {
+                    workspace_id,
+                    session_id,
+                } = parse_params(params)?;
+                Self::ResumeSession {
+                    workspace_id,
+                    session_id,
+                }
+            }
+            "register_push" => Self::RegisterPush {
+                expo_token: parse_params::<PushParams>(params)?.expo_token,
+            },
+            _ => {
+                return Err((
+                    ErrorCode::UnknownMethod,
+                    format!("Unknown method \"{name}\""),
+                ));
+            }
+        })
+    }
+}
+
+fn bad(message: &str) -> (ErrorCode, String) {
+    (ErrorCode::BadRequest, message.to_owned())
+}
+
+fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, (ErrorCode, String)> {
+    serde_json::from_value(params).map_err(|e| bad(&format!("Bad params: {e}")))
+}
+
+#[derive(Deserialize)]
+struct PairParams {
+    protocol: u32,
+    code: String,
+    device: DeviceInfo,
+}
+
+#[derive(Deserialize)]
+struct HelloParams {
+    protocol: u32,
+    token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TabParams {
+    tab_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentParams {
+    agent_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptParams {
+    agent_id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerParams {
+    agent_id: String,
+    request_id: String,
+    value: Option<String>,
+    confirmed: Option<bool>,
+    cancelled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModeParams {
+    agent_id: String,
+    mode: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionsParams {
+    workspace_id: String,
+    #[serde(default, deserialize_with = "present_session_cursor")]
+    cursor: Option<String>,
+}
+
+fn present_session_cursor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeParams {
+    workspace_id: String,
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushParams {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    expo_token: Option<String>,
+}
+
+// ── Answers ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    UnknownMethod,
+    NotFound,
+    NotReady,
+    StaleRequest,
+    Unsupported,
+    Unauthorized,
+    PairingRefused,
+    PairingExpired,
+    UnsupportedProtocol,
+}
+
+/// A successful response: `{"id", "result"}`.
+pub fn result(id: &str, result: &impl Serialize) -> String {
+    json!({"id": id, "result": result}).to_string()
+}
+
+/// A failed response: `{"id", "error": {"code", "message", "data"?}}`.
+pub fn error(id: Option<&str>, code: ErrorCode, message: &str, data: Option<Value>) -> String {
+    let mut error = json!({"code": code, "message": message});
+    if let Some(data) = data {
+        error["data"] = data;
+    }
+    let frame = json!({"id": id, "error": error}).to_string();
+    if frame.len() <= MAX_FRAME {
+        frame
+    } else {
+        // A bounded request id alone doesn't bound the details: parse
+        // errors can also quote a method name that fills the input frame.
+        json!({"id": id, "error": {"code": code, "message": "Error details exceed the frame limit"}})
+            .to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Desktop {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceRef {
+    pub id: String,
+}
+
+/// `pair`'s result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Paired {
+    pub token: String,
+    pub device: DeviceRef,
+    pub desktop: Desktop,
+}
+
+/// `hello`'s result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Welcome {
+    pub device: DeviceRef,
+    pub desktop: Desktop,
+}
+
+/// `list_agents`' result.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Agents {
+    pub workspaces: Vec<Workspace>,
+}
+
+/// `start_tab`'s result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Started {
+    pub agent_ids: Vec<String>,
+}
+
+/// `set_permission_mode`'s result: the mode the agent confirmed, and
+/// whether it was also saved as the default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModeSet {
+    #[serde(serialize_with = "mode")]
+    pub mode: PermissionMode,
+    pub persisted: bool,
+}
+
+/// `list_sessions`' result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sessions {
+    pub sessions: Vec<Session>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `resume_session`'s result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resumed {
+    pub tab_id: String,
+    pub agent_ids: Vec<String>,
+}
+
+// ── Events ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(
+    tag = "event",
+    content = "data",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum Event {
+    AgentsChanged {
+        workspaces: Vec<Workspace>,
+    },
+    Snapshot {
+        agent_id: String,
+        epoch: u64,
+        omitted: usize,
+        items: Vec<Item>,
+    },
+    Patch {
+        agent_id: String,
+        epoch: u64,
+        from: usize,
+        items: Vec<Item>,
+        running: bool,
+    },
+    DialogOpened {
+        agent_id: String,
+        dialog: Dialog,
+    },
+    DialogClosed {
+        agent_id: String,
+        request_id: String,
+    },
+}
+
+impl Event {
+    /// The event as a text frame: `{"event", "data"}`.
+    pub fn frame(&self) -> String {
+        json!(self).to_string()
+    }
+}
+
+// ── Types ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    pub root: String,
+    pub tabs: Vec<Tab>,
+}
+
+/// A tab restored but not opened yet has `started: false` and no agents.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Tab {
+    pub id: String,
+    pub title: String,
+    pub started: bool,
+    pub agents: Vec<Agent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Agent {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub state: AgentState,
+    /// `None`, nothing going on, goes out as `"idle"`.
+    #[serde(serialize_with = "light")]
+    pub light: Option<Light>,
+    pub running: bool,
+    /// `None` when the agent's Gentle Shell doesn't report it.
+    #[serde(serialize_with = "optional_mode")]
+    pub mode: Option<PermissionMode>,
+    pub dialogs: Vec<Dialog>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Starting,
+    Ready,
+    Failed,
+}
+
+/// A dialog or approval waiting on the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dialog {
+    pub id: String,
+    pub title: String,
+    #[serde(flatten)]
+    pub kind: DialogKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+}
+
+impl Dialog {
+    /// Fit the event with its actual envelope. `None` means the dialog must
+    /// stay on the desktop: it is either too large or ambiguous to answer.
+    pub fn fit(
+        agent_id: &str,
+        id: String,
+        title: String,
+        kind: DialogKind,
+        timeout_ms: Option<u64>,
+    ) -> Option<Self> {
+        let mut limit = TEXT_LIMIT;
+        let mut event = Event::DialogOpened {
+            agent_id: agent_id.into(),
+            dialog: Self {
+                id,
+                title,
+                kind,
+                timeout_ms,
+                truncated: false,
+            },
+        };
+        loop {
+            let Event::DialogOpened { dialog, .. } = &mut event else {
+                unreachable!();
+            };
+            if dialog.select_options_collide(limit) {
+                return None;
+            }
+            dialog.cut(limit);
+            if event.frame().len() <= MAX_FRAME {
+                let Event::DialogOpened { dialog, .. } = event else {
+                    unreachable!();
+                };
+                return Some(dialog);
+            }
+            if limit == 0 {
+                return None;
+            }
+            limit /= 2;
+        }
+    }
+
+    fn select_options_collide(&self, limit: usize) -> bool {
+        let DialogKind::Select { options } = &self.kind else {
+            return false;
+        };
+        if options.iter().all(|option| option.len() <= limit) {
+            return false;
+        }
+        let mut originals = HashMap::new();
+        options.iter().any(|option| {
+            let head = head_slice(option, limit);
+            // Shortening further cannot undo a prefix collision.
+            originals
+                .insert(head, option)
+                .is_some_and(|previous| previous != option)
+        })
+    }
+
+    /// Cut display text only. Inventory can use this even when the cut
+    /// options collide, since replies use the options from `dialog_opened`.
+    pub(super) fn cut(&mut self, limit: usize) {
+        let mut cut = |text: &mut String| {
+            let len = head_slice(text, limit).len();
+            self.truncated |= len < text.len();
+            text.truncate(len);
+        };
+        cut(&mut self.title);
+        match &mut self.kind {
+            DialogKind::Select { options } => {
+                for option in options {
+                    cut(option);
+                }
+            }
+            DialogKind::Confirm { message } => cut(message),
+            DialogKind::Input {
+                placeholder: Some(text),
+            }
+            | DialogKind::Editor {
+                prefill: Some(text),
+            } => cut(text),
+            _ => {}
+        }
+    }
+
+    /// Translate the displayed text using the original options in the same
+    /// order. A phone cannot submit an unlisted value for a truncated select.
+    pub fn select_reply(&self, originals: &[String], value: String) -> Option<String> {
+        let DialogKind::Select { options } = &self.kind else {
+            return None;
+        };
+        if !self.truncated {
+            return Some(value);
+        }
+        let index = options.iter().position(|option| option == &value)?;
+        originals.get(index).cloned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DialogKind {
+    Select {
+        options: Vec<String>,
+    },
+    Confirm {
+        message: String,
+    },
+    Input {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+    },
+    Editor {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prefill: Option<String>,
+    },
+}
+
+/// A saved conversation of a workspace's folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub id: String,
+    /// Its name, or its first message when it has none.
+    pub title: String,
+    /// ISO 8601.
+    pub modified: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_count: Option<u64>,
+    /// The tab that already has it open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+}
+
+fn light<S: Serializer>(light: &Option<Light>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(match light {
+        Some(Light::NeedsYou) => "needs_you",
+        Some(Light::Working) => "working",
+        Some(Light::Subagents) => "subagents",
+        Some(Light::Jobs) => "jobs",
+        None => "idle",
+    })
+}
+
+fn mode<S: Serializer>(mode: &PermissionMode, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(mode.id())
+}
+
+fn optional_mode<S: Serializer>(
+    mode: &Option<PermissionMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.id()),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::wire;
+
+    fn parse(frame: Value) -> Result<Request, Rejected> {
+        Request::parse(&frame.to_string())
+    }
+
+    fn method(frame: Value) -> Method {
+        parse(frame).expect("a valid request").method
+    }
+
+    fn rejected(frame: &str) -> (Option<String>, ErrorCode) {
+        let rejected = Request::parse(frame).expect_err("a rejected frame");
+        assert!(!rejected.message.is_empty());
+        (rejected.id, rejected.code)
+    }
+
+    fn frame_value(frame: String) -> Value {
+        serde_json::from_str(&frame).expect("frames are JSON")
+    }
+
+    #[test]
+    fn parses_every_method_with_its_params() {
+        let cases = [
+            (
+                json!({"id": "1", "method": "pair", "params": {"protocol": 1, "code": "abc", "device": {"name": "Pixel 8", "platform": "android"}}}),
+                Method::Pair {
+                    protocol: 1,
+                    code: "abc".into(),
+                    device: DeviceInfo {
+                        name: "Pixel 8".into(),
+                        platform: Platform::Android,
+                    },
+                },
+            ),
+            (
+                json!({"id": "1", "method": "hello", "params": {"protocol": 1, "token": "t"}}),
+                Method::Hello {
+                    protocol: 1,
+                    token: "t".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "list_agents"}),
+                Method::ListAgents,
+            ),
+            (
+                json!({"id": "1", "method": "list_agents", "params": {}}),
+                Method::ListAgents,
+            ),
+            (
+                json!({"id": "1", "method": "start_tab", "params": {"tabId": "t1"}}),
+                Method::StartTab {
+                    tab_id: "t1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "subscribe", "params": {"agentId": "a1"}}),
+                Method::Subscribe {
+                    agent_id: "a1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "unsubscribe", "params": {"agentId": "a1"}}),
+                Method::Unsubscribe {
+                    agent_id: "a1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "prompt", "params": {"agentId": "a1", "text": "run the tests"}}),
+                Method::Prompt {
+                    agent_id: "a1".into(),
+                    text: "run the tests".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "stop", "params": {"agentId": "a1"}}),
+                Method::Stop {
+                    agent_id: "a1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "answer", "params": {"agentId": "a1", "requestId": "r1", "value": "Yes"}}),
+                Method::Answer {
+                    agent_id: "a1".into(),
+                    request_id: "r1".into(),
+                    reply: Reply::Value("Yes".into()),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "answer", "params": {"agentId": "a1", "requestId": "r1", "confirmed": false}}),
+                Method::Answer {
+                    agent_id: "a1".into(),
+                    request_id: "r1".into(),
+                    reply: Reply::Confirmed(false),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "answer", "params": {"agentId": "a1", "requestId": "r1", "cancelled": true}}),
+                Method::Answer {
+                    agent_id: "a1".into(),
+                    request_id: "r1".into(),
+                    reply: Reply::Cancelled,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "list_sessions", "params": {"workspaceId": "w1"}}),
+                Method::ListSessions {
+                    workspace_id: "w1".into(),
+                    cursor: None,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "list_sessions", "params": {"workspaceId": "w1", "cursor": "c2"}}),
+                Method::ListSessions {
+                    workspace_id: "w1".into(),
+                    cursor: Some("c2".into()),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "resume_session", "params": {"workspaceId": "w1", "sessionId": "s1"}}),
+                Method::ResumeSession {
+                    workspace_id: "w1".into(),
+                    session_id: "s1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "register_push", "params": {"expoToken": "ExponentPushToken[x]"}}),
+                Method::RegisterPush {
+                    expo_token: Some("ExponentPushToken[x]".into()),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "register_push", "params": {"expoToken": null}}),
+                Method::RegisterPush { expo_token: None },
+            ),
+        ];
+        for (frame, expected) in cases {
+            assert_eq!(method(frame.clone()), expected, "{frame}");
+        }
+        assert_eq!(
+            parse(json!({"id": "r7", "method": "list_agents"}))
+                .unwrap()
+                .id,
+            "r7"
+        );
+    }
+
+    #[test]
+    fn parses_every_permission_mode_by_its_id() {
+        for mode in PermissionMode::ALL {
+            let frame = json!({"id": "1", "method": "set_permission_mode", "params": {"agentId": "a1", "mode": mode.id()}});
+            assert_eq!(
+                method(frame),
+                Method::SetPermissionMode {
+                    agent_id: "a1".into(),
+                    mode,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn push_registration_requires_an_explicit_string_or_null() {
+        for params in [json!({}), json!({"expoToken": 7})] {
+            let error = parse(json!({"id": "push", "method": "register_push", "params": params}))
+                .unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("push"));
+            assert_eq!(error.code, ErrorCode::BadRequest);
+        }
+    }
+
+    #[test]
+    fn an_unknown_method_is_rejected_with_its_id() {
+        assert_eq!(
+            rejected(r#"{"id": "9", "method": "format_disk", "params": {}}"#),
+            (Some("9".into()), ErrorCode::UnknownMethod)
+        );
+    }
+
+    #[test]
+    fn an_explicit_null_session_cursor_is_not_omission() {
+        let parse = |params| {
+            Request::parse(&json!({"id":"r","method":"list_sessions","params":params}).to_string())
+        };
+        assert_eq!(
+            parse(json!({"workspaceId":"w"})).unwrap().method,
+            Method::ListSessions {
+                workspace_id: "w".into(),
+                cursor: None
+            }
+        );
+        assert_eq!(
+            parse(json!({"workspaceId":"w","cursor":"50"}))
+                .unwrap()
+                .method,
+            Method::ListSessions {
+                workspace_id: "w".into(),
+                cursor: Some("50".into())
+            }
+        );
+        let rejected = parse(json!({"workspaceId":"w","cursor":null})).unwrap_err();
+        assert_eq!(rejected.id.as_deref(), Some("r"));
+        assert_eq!(rejected.code, ErrorCode::BadRequest);
+        assert_eq!(
+            rejected.message,
+            "Bad params: invalid type: null, expected a string"
+        );
+    }
+
+    #[test]
+    fn a_request_id_longer_than_256_bytes_is_not_echoed() {
+        let id = "é".repeat(128);
+        let parse = |id: &str, method: &str| {
+            Request::parse(
+                &json!({"id":id,"method":method,"params":{"protocol":1,"token":"test"}})
+                    .to_string(),
+            )
+        };
+        assert_eq!(parse(&id, "list_agents").unwrap().id, id);
+        let too_long = format!("{id}x");
+        for method in ["hello", "list_agents", "list_sessions", "future_method"] {
+            let rejected = parse(&too_long, method).unwrap_err();
+            assert_eq!(rejected.id, None);
+            assert_eq!(rejected.code, ErrorCode::BadRequest);
+            assert_eq!(rejected.message, "A request id must be at most 256 bytes");
+        }
+    }
+
+    #[test]
+    fn a_frame_sized_unknown_method_gets_a_bounded_error() {
+        let envelope = json!({"id":"r","method":""}).to_string();
+        let frame = json!({"id":"r","method":"a".repeat(MAX_FRAME - envelope.len())}).to_string();
+        assert_eq!(frame.len(), MAX_FRAME);
+        let rejected = Request::parse(&frame).unwrap_err();
+        let reply = error(
+            rejected.id.as_deref(),
+            rejected.code,
+            &rejected.message,
+            None,
+        );
+        assert!(reply.len() <= MAX_FRAME);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"id":"r","error":{"code":"unknown_method","message":"Error details exceed the frame limit"}})
+        );
+    }
+
+    #[test]
+    fn malformed_frames_are_bad_requests() {
+        let bad = |frame: &str| rejected(frame);
+        // Without an id to echo, the error goes out with `id: null`.
+        assert_eq!(bad("not json"), (None, ErrorCode::BadRequest));
+        assert_eq!(bad(r#"["prompt"]"#), (None, ErrorCode::BadRequest));
+        assert_eq!(
+            bad(r#"{"method": "list_agents"}"#),
+            (None, ErrorCode::BadRequest)
+        );
+        let with_id = |frame: &str| {
+            assert_eq!(
+                bad(frame),
+                (Some("1".into()), ErrorCode::BadRequest),
+                "{frame}"
+            )
+        };
+        with_id(r#"{"id": "1"}"#);
+        with_id(r#"{"id": "1", "method": "prompt", "params": {"agentId": "a1"}}"#);
+        with_id(r#"{"id": "1", "method": "prompt", "params": {"agentId": 3, "text": "x"}}"#);
+        with_id(
+            r#"{"id": "1", "method": "pair", "params": {"protocol": 1, "code": "c", "device": {"name": "n", "platform": "symbian"}}}"#,
+        );
+        with_id(
+            r#"{"id": "1", "method": "set_permission_mode", "params": {"agentId": "a1", "mode": "SUPER-YOLO"}}"#,
+        );
+        with_id(
+            r#"{"id": "1", "method": "set_permission_mode", "params": {"agentId": "a1", "mode": "turbo"}}"#,
+        );
+    }
+
+    #[test]
+    fn an_answer_carries_exactly_one_reply() {
+        let answer = |reply: Value| {
+            let mut params = json!({"agentId": "a1", "requestId": "r1"});
+            for (key, value) in reply.as_object().unwrap() {
+                params[key] = value.clone();
+            }
+            rejected(&json!({"id": "1", "method": "answer", "params": params}).to_string())
+        };
+        let bad = (Some("1".to_string()), ErrorCode::BadRequest);
+        assert_eq!(answer(json!({})), bad);
+        assert_eq!(answer(json!({"value": "a", "confirmed": true})), bad);
+        assert_eq!(answer(json!({"confirmed": true, "cancelled": true})), bad);
+        assert_eq!(answer(json!({"cancelled": false})), bad);
+    }
+
+    #[test]
+    fn results_and_errors_echo_the_request_id() {
+        assert_eq!(
+            frame_value(result("r7", &json!({}))),
+            json!({"id": "r7", "result": {}})
+        );
+        assert_eq!(
+            frame_value(result(
+                "r1",
+                &Paired {
+                    token: "tok".into(),
+                    device: DeviceRef { id: "d1".into() },
+                    desktop: Desktop {
+                        name: "MacBook".into(),
+                        version: "2.9.0".into(),
+                    },
+                }
+            )),
+            json!({"id": "r1", "result": {"token": "tok", "device": {"id": "d1"}, "desktop": {"name": "MacBook", "version": "2.9.0"}}})
+        );
+        assert_eq!(
+            frame_value(error(Some("r7"), ErrorCode::NotFound, "No agent a3", None)),
+            json!({"id": "r7", "error": {"code": "not_found", "message": "No agent a3"}})
+        );
+        assert_eq!(
+            frame_value(error(
+                None,
+                ErrorCode::UnsupportedProtocol,
+                "Update Osdy Code Go",
+                Some(json!({"supported": [VERSION]}))
+            )),
+            json!({"id": null, "error": {"code": "unsupported_protocol", "message": "Update Osdy Code Go", "data": {"supported": [1]}}})
+        );
+    }
+
+    fn value(result: impl Serialize) -> Value {
+        serde_json::to_value(result).unwrap()
+    }
+
+    #[test]
+    fn results_name_their_fields_as_the_contract_does() {
+        assert_eq!(
+            value(&Welcome {
+                device: DeviceRef { id: "d1".into() },
+                desktop: Desktop {
+                    name: "PC".into(),
+                    version: "2.9.0".into()
+                },
+            }),
+            json!({"device": {"id": "d1"}, "desktop": {"name": "PC", "version": "2.9.0"}})
+        );
+        assert_eq!(
+            value(&Started {
+                agent_ids: vec!["a1".into()]
+            }),
+            json!({"agentIds": ["a1"]})
+        );
+        assert_eq!(
+            value(&ModeSet {
+                mode: PermissionMode::SuperYolo,
+                persisted: true
+            }),
+            json!({"mode": "super-yolo", "persisted": true})
+        );
+        assert_eq!(
+            value(&Sessions {
+                sessions: vec![
+                    Session {
+                        id: "s1".into(),
+                        title: "Fix login".into(),
+                        modified: "2026-12-07T10:00:00Z".into(),
+                        message_count: Some(12),
+                        tab_id: Some("t1".into()),
+                    },
+                    Session {
+                        id: "s2".into(),
+                        title: "Old".into(),
+                        modified: "2026-12-01T09:00:00Z".into(),
+                        message_count: None,
+                        tab_id: None,
+                    },
+                ],
+                next_cursor: Some("c2".into()),
+            }),
+            json!({"sessions": [
+                {"id": "s1", "title": "Fix login", "modified": "2026-12-07T10:00:00Z", "messageCount": 12, "tabId": "t1"},
+                {"id": "s2", "title": "Old", "modified": "2026-12-01T09:00:00Z"}
+            ], "nextCursor": "c2"})
+        );
+        assert_eq!(
+            value(&Sessions {
+                sessions: vec![],
+                next_cursor: None
+            }),
+            json!({"sessions": []})
+        );
+        assert_eq!(
+            value(&Resumed {
+                tab_id: "t1".into(),
+                agent_ids: vec!["a1".into()]
+            }),
+            json!({"tabId": "t1", "agentIds": ["a1"]})
+        );
+    }
+
+    fn agent(light: Option<Light>, mode: Option<PermissionMode>, dialogs: Vec<Dialog>) -> Agent {
+        Agent {
+            id: "a1".into(),
+            title: "Fix the login flow".into(),
+            cwd: "/Users/osdy/project".into(),
+            state: AgentState::Ready,
+            light,
+            running: true,
+            mode,
+            dialogs,
+        }
+    }
+
+    #[test]
+    fn a_large_select_fits_the_frame_with_every_option() {
+        let options = (0..200)
+            .map(|index| format!("{index:03}{}", "x".repeat(16 * 1024 - 3)))
+            .collect::<Vec<_>>();
+        let frame = Event::DialogOpened {
+            agent_id: "a1".into(),
+            dialog: Dialog::fit(
+                "a1",
+                "req".into(),
+                "t".repeat(16 * 1024),
+                DialogKind::Select { options },
+                None,
+            )
+            .unwrap(),
+        }
+        .frame();
+        assert!(frame.len() <= MAX_FRAME, "frame was {} bytes", frame.len());
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        let dialog = &frame["data"]["dialog"];
+        assert_eq!(dialog["truncated"], true);
+        assert_eq!(dialog["title"], "t".repeat(4096));
+        let options = dialog["options"].as_array().unwrap();
+        assert_eq!(options.len(), 200);
+        for (index, option) in options.iter().enumerate() {
+            assert_eq!(option, &format!("{index:03}{}", "x".repeat(4096 - 3)));
+        }
+    }
+
+    #[test]
+    fn cut_select_options_that_collide_stay_on_the_desktop() {
+        let options = (0..200)
+            .map(|index| {
+                let prefix = if index < 2 { 0 } else { index };
+                format!(
+                    "{prefix:03}{}{index:03}{}",
+                    "x".repeat(5000),
+                    "x".repeat(16 * 1024 - 5006)
+                )
+            })
+            .collect();
+        assert!(
+            Dialog::fit(
+                "a1",
+                "req".into(),
+                "Choose".into(),
+                DialogKind::Select { options },
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn an_oversized_dialog_with_no_text_left_to_cut_stays_on_the_desktop() {
+        assert!(
+            Dialog::fit(
+                "a1",
+                "r".repeat(MAX_FRAME),
+                String::new(),
+                DialogKind::Input { placeholder: None },
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_truncated_select_reply_maps_to_the_original_option() {
+        let choice = "a".repeat(16 * 1024 - 1);
+        let originals = vec![format!("{choice}é"), "Other".into()];
+        let dialog = Dialog::fit(
+            "a1",
+            "req".into(),
+            "Choose".into(),
+            DialogKind::Select {
+                options: originals.clone(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            dialog.select_reply(&originals, choice),
+            Some(originals[0].clone())
+        );
+        assert_eq!(
+            dialog.select_reply(&originals, "Other".into()),
+            Some("Other".into())
+        );
+        assert_eq!(dialog.select_reply(&originals, originals[0].clone()), None);
+    }
+
+    #[test]
+    fn dialog_text_keeps_the_head_on_a_utf8_boundary() {
+        let head = "a".repeat(16 * 1024 - 1);
+        let long = format!("{head}é");
+        let exact = "b".repeat(16 * 1024);
+        for (kind, field, expected) in [
+            (
+                DialogKind::Confirm {
+                    message: long.clone(),
+                },
+                "message",
+                json!(head),
+            ),
+            (
+                DialogKind::Select {
+                    options: vec![exact.clone(), long.clone()],
+                },
+                "options",
+                json!([exact, head]),
+            ),
+            (
+                DialogKind::Input {
+                    placeholder: Some(long.clone()),
+                },
+                "placeholder",
+                json!(head),
+            ),
+            (
+                DialogKind::Editor {
+                    prefill: Some(long.clone()),
+                },
+                "prefill",
+                json!(head),
+            ),
+        ] {
+            let dialog = Dialog::fit("a1", "req".into(), long.clone(), kind, Some(25)).unwrap();
+            let frame = serde_json::to_value(dialog).unwrap();
+            assert_eq!(frame["title"], head);
+            assert_eq!(frame[field], expected);
+            assert_eq!(frame["truncated"], true);
+            assert_eq!(frame["id"], "req");
+            assert_eq!(frame["timeoutMs"], 25);
+        }
+        let dialog = Dialog::fit(
+            "a1",
+            "req".into(),
+            exact.clone(),
+            DialogKind::Select {
+                options: vec![exact.clone()],
+            },
+            None,
+        )
+        .unwrap();
+        let frame = serde_json::to_value(dialog).unwrap();
+        assert_eq!(
+            frame,
+            json!({"id":"req","kind":"select","title":exact,"options":[exact]})
+        );
+    }
+
+    #[test]
+    fn workspaces_tabs_and_agents_serialize_as_the_contract_shows() {
+        let confirm = Dialog {
+            id: "req-12".into(),
+            title: "Run rm -rf build?".into(),
+            kind: DialogKind::Confirm {
+                message: "The agent wants to run a command".into(),
+            },
+            timeout_ms: Some(30_000),
+            truncated: false,
+        };
+        let event = Event::AgentsChanged {
+            workspaces: vec![Workspace {
+                id: "w1".into(),
+                name: "osdy".into(),
+                root: "/Users/osdy/project".into(),
+                tabs: vec![
+                    Tab {
+                        id: "t1".into(),
+                        title: "Login".into(),
+                        started: true,
+                        agents: vec![agent(
+                            Some(Light::NeedsYou),
+                            Some(PermissionMode::Yolo),
+                            vec![confirm],
+                        )],
+                    },
+                    Tab {
+                        id: "t2".into(),
+                        title: "Docs".into(),
+                        started: false,
+                        agents: vec![],
+                    },
+                ],
+            }],
+        };
+        assert_eq!(
+            frame_value(event.frame()),
+            json!({"event": "agents_changed", "data": {"workspaces": [{
+                "id": "w1", "name": "osdy", "root": "/Users/osdy/project",
+                "tabs": [
+                    {"id": "t1", "title": "Login", "started": true, "agents": [{
+                        "id": "a1", "title": "Fix the login flow", "cwd": "/Users/osdy/project",
+                        "state": "ready", "light": "needs_you", "running": true, "mode": "yolo",
+                        "dialogs": [{"id": "req-12", "title": "Run rm -rf build?", "kind": "confirm",
+                                     "message": "The agent wants to run a command", "timeoutMs": 30000}]
+                    }]},
+                    {"id": "t2", "title": "Docs", "started": false, "agents": []}
+                ]
+            }]}})
+        );
+    }
+
+    #[test]
+    fn every_light_state_and_missing_mode_has_its_wire_name() {
+        let lights = [
+            (Some(Light::NeedsYou), "needs_you"),
+            (Some(Light::Working), "working"),
+            (Some(Light::Subagents), "subagents"),
+            (Some(Light::Jobs), "jobs"),
+            (None, "idle"),
+        ];
+        for (light, name) in lights {
+            let value = serde_json::to_value(agent(light, None, vec![])).unwrap();
+            assert_eq!(value["light"], name);
+            assert_eq!(value["mode"], Value::Null);
+        }
+        for (state, name) in [
+            (AgentState::Starting, "starting"),
+            (AgentState::Ready, "ready"),
+            (AgentState::Failed, "failed"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn each_dialog_kind_carries_only_its_own_fields() {
+        let dialog = |kind, timeout_ms| {
+            serde_json::to_value(Dialog {
+                id: "r".into(),
+                title: "T".into(),
+                kind,
+                timeout_ms,
+                truncated: false,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            dialog(
+                DialogKind::Select {
+                    options: vec!["Yes".into(), "No".into()]
+                },
+                None
+            ),
+            json!({"id": "r", "title": "T", "kind": "select", "options": ["Yes", "No"]})
+        );
+        assert_eq!(
+            dialog(DialogKind::Input { placeholder: None }, None),
+            json!({"id": "r", "title": "T", "kind": "input"})
+        );
+        assert_eq!(
+            dialog(
+                DialogKind::Input {
+                    placeholder: Some("Name".into())
+                },
+                None
+            ),
+            json!({"id": "r", "title": "T", "kind": "input", "placeholder": "Name"})
+        );
+        assert_eq!(
+            dialog(
+                DialogKind::Editor {
+                    prefill: Some("draft".into())
+                },
+                Some(5)
+            ),
+            json!({"id": "r", "title": "T", "kind": "editor", "prefill": "draft", "timeoutMs": 5})
+        );
+    }
+
+    #[test]
+    fn conversation_and_dialog_events_name_their_fields_in_camel_case() {
+        let items = vec![wire::Item::Message {
+            text: "hi".into(),
+            truncated: false,
+        }];
+        assert_eq!(
+            frame_value(
+                Event::Snapshot {
+                    agent_id: "a1".into(),
+                    epoch: 2,
+                    omitted: 5,
+                    items: items.clone(),
+                }
+                .frame()
+            ),
+            json!({"event": "snapshot", "data": {"agentId": "a1", "epoch": 2, "omitted": 5, "items": [{"kind": "message", "text": "hi"}]}})
+        );
+        assert_eq!(
+            frame_value(
+                Event::Patch {
+                    agent_id: "a1".into(),
+                    epoch: 2,
+                    from: 41,
+                    items,
+                    running: true,
+                }
+                .frame()
+            ),
+            json!({"event": "patch", "data": {"agentId": "a1", "epoch": 2, "from": 41, "items": [{"kind": "message", "text": "hi"}], "running": true}})
+        );
+        assert_eq!(
+            frame_value(
+                Event::DialogClosed {
+                    agent_id: "a1".into(),
+                    request_id: "req-12".into(),
+                }
+                .frame()
+            ),
+            json!({"event": "dialog_closed", "data": {"agentId": "a1", "requestId": "req-12"}})
+        );
+        let opened = Event::DialogOpened {
+            agent_id: "a1".into(),
+            dialog: Dialog {
+                id: "req-13".into(),
+                title: "Continue?".into(),
+                kind: DialogKind::Confirm {
+                    message: "Sure?".into(),
+                },
+                timeout_ms: None,
+                truncated: false,
+            },
+        };
+        assert_eq!(
+            frame_value(opened.frame()),
+            json!({"event": "dialog_opened", "data": {"agentId": "a1", "dialog": {"id": "req-13", "title": "Continue?", "kind": "confirm", "message": "Sure?"}}})
+        );
+    }
+}

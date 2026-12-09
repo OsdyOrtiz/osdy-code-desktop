@@ -1,0 +1,180 @@
+# Remote protocol (v1)
+
+The contract between Osdy Code Desktop's remote bridge and Osdy Code Go, the mobile app. Why it looks like this: [ADR-0005](adr/0005-remote-access-over-tailscale.md).
+
+> **Draft until the mobile app's first release.** `core::remote`'s tests pin the field lists. Until that release, changes update this document without a new version number.
+
+## Transport
+
+- **Address:** WebSocket at `ws://<tailscale-ipv4>:<port>/v1`, reachable only through the tailnet.
+- **Frames:** text frames, each holding one UTF-8 JSON object. At most 1 MiB per frame. A binary frame closes the connection with `1003`.
+- **Stalled phone:** a frame that can't reach the phone within 10 seconds drops the connection without a close frame.
+- **Turning off or revoking:** closing the affected connections starts immediately, and the server forcibly disconnects them after 2 seconds if the phone hasn't finished closing.
+- **First frame:** the phone must send `pair` or `hello` within 10 seconds of connecting, or the desktop closes the connection.
+- **Keepalive:** the desktop sends a WebSocket ping every 20 seconds and closes a connection that hasn't answered in 40.
+
+## Pairing QR
+
+```text
+osdy-remote://pair?v=1&host=100.101.102.103&port=47615&name=Osdy%E2%80%99s%20MacBook&code=<base64url, 32 bytes>
+```
+
+| Field | Meaning |
+| --- | --- |
+| `v` | Protocol version. |
+| `host`, `port` | Where the bridge listens. |
+| `name` | The computer's name, shown on the phone. |
+| `code` | One-time pairing code: valid for 2 minutes, works once, dies when the QR closes. |
+
+## Envelope
+
+Phone → desktop, a request:
+
+```json
+{"id": "r7", "method": "prompt", "params": {"agentId": "a3", "text": "run the tests"}}
+```
+
+Request IDs are strings of at most 256 UTF-8 bytes. A longer ID returns `bad_request` with `id: null`, even before authentication.
+
+Desktop → phone, its response (`id` echoed; `null` when the frame had no usable `id`). Each response carries `result` or `error`, never both:
+
+```json
+{"id": "r7", "result": {}}
+{"id": "r7", "error": {"code": "not_found", "message": "No agent a3"}}
+```
+
+Desktop → phone, an event (no `id`):
+
+```json
+{"event": "patch", "data": {"agentId": "a3", "epoch": 2, "from": 41, "items": [], "running": true}}
+```
+
+The desktop keeps transcript frames within 1 MiB by omitting older items from a snapshot and replacing an oversized patch with a fitted snapshot in the same epoch.
+
+## Opening a connection
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `pair` | `protocol: 1`, `code`, `device: {name, platform: "android" \| "ios"}` | `token`, `device: {id}`, `desktop: {name, version}`. The desktop first asks the user on screen. |
+| `hello` | `protocol: 1`, `token` | `device: {id}`, `desktop: {name, version}` |
+
+Once `pair` or `hello` succeeds, the connection is authenticated, and every other method needs that.
+After successful `hello` or `pair`, the desktop sends `dialog_opened` for each remotely visible pending dialog in queue order before sending later dialog transitions.
+
+| Close code | When |
+| --- | --- |
+| `4001` | Unknown or revoked token, or the device was revoked while connected. |
+| `4002` | Pairing refused on the desktop, or code expired or already used. |
+| `4003` | Unsupported protocol version; the error's `data.supported` lists the versions the desktop speaks. |
+| `4008` | No `pair` or `hello` within 10 seconds; a frame arriving later gets no answer. |
+| `1003` | The phone sent a binary frame. |
+
+## Requests
+
+| Method | Params | Result | Errors |
+| --- | --- | --- | --- |
+| `list_agents` | — | `{workspaces: [Workspace]}` | `not_ready` |
+| `start_tab` | `tabId` | `{agentIds: [string]}`. Builds an existing restored tab, so its agents start; does not create tabs. | `not_found`, `not_ready` |
+| `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found`, `not_ready` |
+| `unsubscribe` | `agentId` | `{}` | — |
+| `prompt` | `agentId`, `text` | `{}` once written to the backend, without waiting for its reply. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
+| `stop` | `agentId` | `{}` | `not_found`, `not_ready` |
+| `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` once written to the backend. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. If writing fails, the dialog stays pending. A desktop-only dialog returns `not_found`. | `not_found`, `stale_request`, `bad_request`, `not_ready` |
+| `set_permission_mode` | `agentId`, `mode: "normal" \| "auto" \| "yolo" \| "super-yolo"` | `{mode, persisted}` | `not_found`, `not_ready`, `unsupported` |
+| `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
+| `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
+| `register_push` | Required `expoToken: string \| null` (`null` stops pushes) | `{}` | `bad_request`, `not_ready` |
+
+An omitted `expoToken` is a `bad_request`. If the desktop can't save the token, it returns `not_ready`. The request changes only the authenticated device's registration.
+
+Omit `cursor` for the first page of `list_sessions`. Pass `nextCursor` back unchanged for the next page; it is absent on the last page. A cursor is an opaque offset, not a snapshot: the listing can change between requests. A cursor must be a string if present; `null`, an invalid string, or an out-of-range cursor returns `bad_request`. A page that cannot fit the frame limit returns `not_ready`.
+
+Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript events for that agent. Reconnecting requires subscribing again.
+
+The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
+
+## Push notifications
+
+With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body is “needs you” or “finished”, and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. Browser and canvas floating agents can trigger pushes without appearing in `list_agents`. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
+
+## Events
+
+| Event | Data | When |
+| --- | --- | --- |
+| `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
+| `snapshot` | `{agentId, epoch, omitted, items: [Item]}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
+| `patch` | `{agentId, epoch, from, items: [Item], running}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
+| `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
+| `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled, including when the agent exits or restarts. |
+
+## Types
+
+**Workspace:** `{id, name, root, tabs: [Tab]}`
+
+**Tab:** `{id, title, started: bool, agents: [Agent]}`. A tab split into several agent panes has several agents. A tab restored but not opened has `started: false` and no agents.
+
+**Agent:**
+
+```json
+{
+  "id": "a3",
+  "title": "Fix the login flow",
+  "cwd": "/Users/osdy/project",
+  "state": "starting | ready | failed",
+  "light": "needs_you | working | subagents | jobs | idle",
+  "running": true,
+  "mode": "normal | auto | yolo | super-yolo | null",
+  "dialogs": []
+}
+```
+
+`mode` is `null` when that agent's Gentle Shell doesn't report it. The ids (`Workspace.id`, `Tab.id`, `Agent.id`) are opaque and last while the desktop app runs; after reconnecting, the phone calls `list_agents` again.
+
+**Session:** `{id, title, modified, messageCount?, tabId?}`. `title` is the conversation's name, or its first message when it has none. `modified` is ISO 8601 in UTC. `messageCount` is included when known. `tabId` is set when a tab already has it open, including a restored tab that has not started.
+
+**Dialog:**
+
+```json
+{"id": "req-12", "kind": "select | confirm | input | editor", "title": "…", "message": "…", "options": ["…"], "placeholder": "…", "prefill": "…", "timeoutMs": 30000}
+```
+
+Only the fields of its `kind` appear: `message` for `confirm`, `options` for `select`, `placeholder` for `input`, `prefill` for `editor`. `timeoutMs` appears only when the agent set one. The desktop keeps the first 16 KiB of the title, message, placeholder, prefill and each option, cutting only at a UTF-8 boundary. If any field was cut, the dialog includes `truncated: true`; otherwise that field is omitted. The phone must not send back an editor value built from a truncated prefill.
+
+If `dialog_opened` exceeds 1 MiB, the desktop halves the cap for every text field until the event fits, without dropping options. A dialog that still does not fit at a zero-byte text cap, or whose distinct options become identical after cutting, stays desktop-only: no open or close event and no inventory entry, but the agent still shows `needs_you`.
+
+Inventory dialogs in `list_agents` and `agents_changed` may be cut harder than in `dialog_opened`, even to empty text, without dropping dialog IDs or options; use `dialog_opened` for the full available text and select replies.
+If the inventory still cannot fit, `list_agents` returns `not_ready` and that `agents_changed` event is skipped.
+
+For a truncated select, the phone sends the option text exactly as received and the desktop restores the original option before forwarding the reply. Editor and input values are forwarded unchanged.
+
+**Item**, one conversation row (the wire form of `gentle_core::transcript`'s items):
+
+| `kind` | Fields |
+| --- | --- |
+| `user` | `text` |
+| `assistant` | `blocks: [{type: "text" \| "thinking", text}]`, `streaming`, `error?` |
+| `tool` | `callId`, `name`, `args` (pretty JSON as text), `status: "running" \| "done" \| "failed"`, `output`, `durationMs?` |
+| `shell` | `command`, `output`, `status: "running" \| "done" \| "failed"` |
+| `notice` | `severity: "info" \| "warning" \| "error"`, `text` |
+| `message` | `text`: a visible extension message or a command's output |
+
+A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` and `shell`) keep their end, where errors and summaries are; every other text keeps its start. A finished assistant message that only announced tool calls isn't sent, as the window doesn't show it either.
+
+## Errors
+
+| Code | Meaning |
+| --- | --- |
+| `bad_request` | Missing or malformed params. |
+| `unknown_method` | The desktop doesn't know the method. |
+| `not_found` | The workspace, tab, agent, session or request doesn't exist. |
+| `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; or the tab must first be opened on the desktop to repair its saved layout. |
+| `stale_request` | No dialog with that request id is pending for the agent. |
+| `unsupported` | That agent's Gentle Shell doesn't support the action. |
+| `unauthorized` | Any request before `pair` or `hello` succeeds. |
+| `pairing_refused`, `pairing_expired` | See close code `4002`. |
+| `unsupported_protocol` | See close code `4003`. |
+
+## Compatibility
+
+- **Within v1**, the desktop may add methods, events, fields and item kinds. The phone ignores events and fields it doesn't know, and shows an unknown item kind as a placeholder.
+- **Removing something or changing its meaning** is a new version: the desktop answers older phones with `unsupported_protocol`, and the phone asks the user to update.

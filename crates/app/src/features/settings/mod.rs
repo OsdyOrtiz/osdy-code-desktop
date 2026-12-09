@@ -93,6 +93,11 @@ pub struct SettingsView {
     shell_update: upgrade::ShellUpdateUiState,
     /// Re-render as this app's own update moves along.
     _app_update: Subscription,
+    _remote: Subscription,
+    overlay_focus: FocusHandle,
+    pair_modal_focus: FocusHandle,
+    pair_deny_focus: FocusHandle,
+    before_pair_modal: Option<FocusHandle>,
     /// Notification configuration write feedback.
     notifications: notifications::NotificationUiState,
     /// Setup & requirements: the onboarding checklist, embedded.
@@ -207,6 +212,13 @@ impl SettingsView {
         let setup_sub = cx.subscribe(&setup, |_, _, event, cx| {
             cx.emit(SettingsEvent::Setup(event.clone()));
         });
+        // Replacing the settings overlay also releases it, without a close action.
+        cx.on_release(|this, cx| {
+            if this.page == SettingsPage::RemoteAccess {
+                crate::features::remote::close_pairing(cx);
+            }
+        })
+        .detach();
         Self {
             cwd,
             tab_layout,
@@ -233,6 +245,11 @@ impl SettingsView {
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),
+            _remote: cx.observe_global::<crate::features::remote::Bridge>(|_, cx| cx.notify()),
+            overlay_focus: cx.focus_handle(),
+            pair_modal_focus: cx.focus_handle(),
+            pair_deny_focus: cx.focus_handle(),
+            before_pair_modal: None,
             notifications: notifications::NotificationUiState::default(),
             setup,
             _setup: setup_sub,
@@ -322,6 +339,9 @@ impl SettingsView {
     pub(crate) fn navigate_to(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.compact_categories_open = false;
         if self.page != page {
+            if self.page == SettingsPage::RemoteAccess {
+                crate::features::remote::close_pairing(cx);
+            }
             self.page = page;
             self.body_scroll.set_offset(Point::default());
             cx.emit(SettingsEvent::PageChanged);

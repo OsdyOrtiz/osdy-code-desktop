@@ -37,6 +37,7 @@ fn fork_reads_only_its_workspace_file_and_preserves_both_on_rejection() {
             .env("HOME", &home)
             .env("XDG_DATA_HOME", &home)
             .env_remove("GENTLE_SHELL_GPUI_DATA_DIR")
+            .env_remove("OSDY_CODE_DESKTOP_INSTANCE")
             .args(args)
             .output()
             .unwrap()

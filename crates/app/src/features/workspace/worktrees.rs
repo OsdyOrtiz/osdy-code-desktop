@@ -15,6 +15,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| WorktreeView::create(cwd, prefill, window, cx));
         let subscription =
             cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
@@ -66,6 +67,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| WorktreeView::remove(&path, cx));
         let subscription = cx.subscribe_in(&view, window, {
             let (root, path) = (root.clone(), path.clone());

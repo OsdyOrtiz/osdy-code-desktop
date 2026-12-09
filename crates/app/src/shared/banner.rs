@@ -140,7 +140,7 @@ pub mod night {
 
 /// Drive `reveal` linearly from 0 to 1 over this interval: the wordmark
 /// types itself in and its last key lands at 1.
-pub const WRITE: Duration = Duration::from_millis(2600);
+pub const WRITE: Duration = Duration::from_millis(1300);
 
 const BADGE: f32 = 48.;
 const BADGE_CANVAS: f32 = 384.;
@@ -163,7 +163,7 @@ const GLYPH_ENDS: [f32; 9] = [
     172.97, 260.01, 384.69, 489.76, 534.86, 662.66, 781.47, 906.14, 1017.29,
 ];
 /// When each key lands, in seconds: "Osdy ", a pause, then "Code" ending at WRITE.
-const KEYSTROKES: [f32; 9] = [0.52, 0.71, 0.84, 0.98, 1.16, 2.06, 2.27, 2.43, 2.6];
+const KEYSTROKES: [f32; 9] = [0.26, 0.355, 0.42, 0.49, 0.58, 1.03, 1.135, 1.215, 1.3];
 /// The space after "Osdy": the cursor blinks there until "Code" starts.
 const SPACE: usize = 4;
 /// After the last key the raccoon hops, winks and flashes, and the cursor
@@ -786,17 +786,21 @@ mod tests {
     #[test]
     fn the_cursor_blinks_while_waiting_and_holds_while_typing() {
         use super::{KEYSTROKES, typing_cursor_on};
-        // Before the first key it blinks.
+        // Before the first key it blinks: on for the first half second.
         assert!(typing_cursor_on(0.));
-        assert!(!typing_cursor_on(0.5));
+        assert!(
+            typing_cursor_on(KEYSTROKES[0] - 0.01),
+            "the first key lands while it is on"
+        );
         // While typing "Osdy " it stays on.
         for at in &KEYSTROKES[..5] {
             assert!(typing_cursor_on(at + 0.01));
         }
-        // The pause between the words blinks, counted from the space.
+        // The pause between the words blinks, counted from the space; it is
+        // shorter than half a blink, so the underscore never goes dark.
         let space = KEYSTROKES[4];
         assert!(typing_cursor_on(space + 0.1));
-        assert!(!typing_cursor_on(space + 0.6));
+        assert!(typing_cursor_on(KEYSTROKES[5] - 0.01));
         // Typing "Code" holds it on again.
         for at in &KEYSTROKES[5..] {
             assert!(typing_cursor_on(at + 0.01));
@@ -839,10 +843,10 @@ mod tests {
         use super::{KEYSTROKES, Origin, PARTICLE_LIFE, WRITE, particles};
         let write = WRITE.as_secs_f32();
         assert!(particles(0.).is_empty());
-        let first = particles(KEYSTROKES[0] + 0.1);
+        let first = particles(KEYSTROKES[0] + 0.05);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].from, Origin::Glyph(0));
-        assert!((first[0].age - 0.1 / PARTICLE_LIFE).abs() < 0.0001);
+        assert!((first[0].age - 0.05 / PARTICLE_LIFE).abs() < 0.0001);
         // Right after the last key: all nine keys' particles are alive or done,
         // and the last one has just left the cursor after the final glyph.
         let at_end = particles(write + 0.001);

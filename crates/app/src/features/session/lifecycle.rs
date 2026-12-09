@@ -214,14 +214,50 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let wire_mode = super::to_desktop_mode(mode);
-        let applied =
-            self.permission
-                .set_permission_mode(self.desktop.session(), wire_mode, Some(true));
+        let applied = self.request_permission_mode(mode);
         match mode_action(applied.report.as_ref()) {
             ModeAction::Legacy => self.legacy_choose_mode(mode, window, cx),
             ModeAction::Request | ModeAction::Report => self.apply_permission(applied, cx),
         }
+    }
+
+    fn request_permission_mode(
+        &mut self,
+        mode: gentle_core::gentle_state::PermissionMode,
+    ) -> super::state::desktop::permission::Applied {
+        self.permission.set_permission_mode(
+            self.desktop.session(),
+            super::to_desktop_mode(mode),
+            Some(true),
+        )
+    }
+
+    pub(crate) fn remote_set_permission_mode(
+        &mut self,
+        mode: gentle_core::gentle_state::PermissionMode,
+        reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::ErrorCode;
+        if !self.remote_ready() {
+            let _ = reply.send(InventoryReply::Error(
+                ErrorCode::NotReady,
+                "The agent isn't ready".into(),
+            ));
+            return;
+        }
+        let applied = self.request_permission_mode(mode);
+        if let Some(report) = &applied.report {
+            let code = match report {
+                Report::Unsupported | Report::UnsupportedMethod => ErrorCode::Unsupported,
+                _ => ErrorCode::NotReady,
+            };
+            let _ = reply.send(InventoryReply::Error(code, report.message()));
+            return;
+        }
+        self.remote_mode_reply = Some(reply);
+        self.apply_permission(applied, cx);
     }
 
     /// The legacy mode switch: save `mode` as the default and restart the
@@ -398,7 +434,8 @@ impl SessionView {
             self.session_name = None;
         }
         self.live = view::Live::default();
-        self.extension.dialogs.clear();
+        self.close_dialogs(cx.entity_id(), cx);
+        self.remote_mode_reply = None;
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.extension.codex_usage_registered = false;

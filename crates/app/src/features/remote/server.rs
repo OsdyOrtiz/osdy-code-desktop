@@ -1,0 +1,3035 @@
+//! The bridge's WebSocket server: one thread accepts, one thread per phone.
+//! A connection must say `hello` with a paired device's token (or `pair`)
+//! within 10 seconds; the desktop pings every 20 seconds and drops a phone
+//! it hasn't heard from in 40. Dropping the [`Server`] closes everything;
+//! a phone that stops reading is dropped once a write stalls 10 seconds.
+
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
+
+use gentle_core::remote::devices::Device;
+use gentle_core::remote::inventory::{change_frame, event_due, reply_frame};
+use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
+use gentle_core::remote::protocol::{
+    self, Desktop, DeviceInfo, DeviceRef, ErrorCode, MAX_FRAME, Method, Paired, Request, VERSION,
+    Welcome, close,
+};
+use gentle_core::remote::subscription::{Conversation, Subscription};
+use serde_json::json;
+use tungstenite::handshake::server::{ErrorResponse, Request as Upgrade, Response};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::protocol::frame::CloseFrame;
+use tungstenite::protocol::frame::coding::CloseCode;
+use tungstenite::{HandshakeError, Message, WebSocket};
+
+const PATH: &str = "/v1";
+const HELLO_WITHIN: Duration = Duration::from_secs(10);
+const PING_EVERY: Duration = Duration::from_secs(20);
+const SILENT_FOR: Duration = Duration::from_secs(40);
+/// How long a frame may take to reach a phone before it is dropped.
+const WRITE_WITHIN: Duration = Duration::from_secs(10);
+/// How long a thread waits before looking at the stop flag again.
+const TICK: Duration = Duration::from_millis(200);
+/// Give workers a chance to send a close frame before cutting off the TCP stream.
+const GRACE: Duration = Duration::from_secs(2);
+const INVENTORY_WAIT: Duration = Duration::from_secs(2);
+pub const INVENTORY_QUEUE: usize = 16;
+const DIALOG_BATCH: usize = 64;
+
+/// What a connection needs to recognize a phone.
+#[derive(Clone)]
+pub struct Identity {
+    /// `remote-devices.json`, read at every `hello` so a revoked device is
+    /// refused at once; `None` (no data folder): no device is paired.
+    pub devices: Option<PathBuf>,
+    pub desktop: Desktop,
+    pub shared: Arc<Shared>,
+}
+
+/// What the bridge's screen and its connections share.
+pub struct Shared {
+    pub inventory: async_channel::Sender<InventoryAsk>,
+    /// Ordered transitions, separate from the coalesced inventory.
+    pub(super) dialog_listeners: Mutex<Vec<async_channel::Sender<Arc<String>>>>,
+    /// A broadcast slot, not a queue: slow phones pick up only the latest
+    /// inventory, independently, and never make GPUI wait on a socket.
+    pub latest_inventory: Mutex<Option<Arc<String>>>,
+    /// The UI updates only agents with a live connection holding their slot.
+    pub transcripts: Mutex<HashMap<String, Weak<Transcript>>>,
+    /// The open pairing QR's code; `None` while no QR is open.
+    pub pairing: Mutex<Option<Pairing>>,
+    /// Where `pair` asks the computer's user to allow a phone.
+    pub asks: async_channel::Sender<Ask>,
+    /// Server changes that the bridge handles on GPUI.
+    pub changed: async_channel::Sender<Change>,
+    /// Devices revoked while the app runs: their connections close `4001`.
+    pub revoked: Mutex<HashSet<String>>,
+    /// The listener's live registry, including any listener still closing its sockets.
+    pub(super) connections: Mutex<Vec<Weak<ConnectionRegistry>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Paired,
+    Connections,
+}
+
+/// A phone with the QR's code waiting for the user to allow it. Dropping
+/// it unanswered refuses the phone.
+pub struct Ask {
+    /// The code of the QR the phone scanned: an ask from a QR that has
+    /// since closed is refused.
+    pub code: String,
+    pub device: DeviceInfo,
+    pub answer: mpsc::Sender<bool>,
+}
+
+type Transcript = Mutex<Arc<Conversation>>;
+type TranscriptSlot = Arc<Transcript>;
+
+struct Follow {
+    transcript: TranscriptSlot,
+    subscription: Subscription,
+    snapshot: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InventoryOp {
+    Control(Method),
+    List,
+    Start(String),
+    Follow(String),
+    ListenDialogs,
+    ListSessions {
+        workspace_id: String,
+        cursor: Option<String>,
+    },
+    ResumeSession {
+        workspace_id: String,
+        session_id: String,
+    },
+}
+
+pub enum InventoryReply {
+    Done,
+    ModeSet(protocol::ModeSet),
+    Agents(protocol::Agents),
+    Listening(DialogListener),
+    Started(protocol::Started),
+    Sessions(protocol::Sessions),
+    Resumed(protocol::Resumed),
+    Following {
+        agent_id: String,
+        transcript: TranscriptSlot,
+    },
+    Error(ErrorCode, String),
+}
+
+pub struct InventoryAsk {
+    pub op: InventoryOp,
+    pub answer: mpsc::Sender<InventoryReply>,
+    // None only while processing on the background executor.
+    deadline: Arc<Mutex<Option<Instant>>>,
+    stop: Arc<AtomicBool>,
+    device: String,
+}
+
+impl InventoryAsk {
+    pub(super) fn new(
+        op: InventoryOp,
+        stop: &Arc<AtomicBool>,
+        device: &str,
+    ) -> (Self, mpsc::Receiver<InventoryReply>) {
+        let (answer, reply) = mpsc::channel();
+        let ask = Self {
+            op,
+            answer,
+            deadline: Arc::new(Mutex::new(Some(Instant::now() + INVENTORY_WAIT))),
+            stop: stop.clone(),
+            device: device.to_owned(),
+        };
+        (ask, reply)
+    }
+
+    /// Don't start a tab for a request that expired in the GPUI queue, or
+    /// for a connection whose server stopped or whose device was revoked.
+    pub fn is_current(&self, shared: &Shared) -> bool {
+        lock(&self.deadline).is_none_or(|deadline| Instant::now() < deadline)
+            && !self.stop.load(Ordering::Relaxed)
+            && !is_revoked(Some(&self.device), shared)
+    }
+
+    pub fn begin_scan(&self) -> bool {
+        let mut deadline = lock(&self.deadline);
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        *deadline = None;
+        true
+    }
+
+    pub fn await_ui(&self) {
+        *lock(&self.deadline) = Some(Instant::now() + INVENTORY_WAIT);
+    }
+}
+
+pub struct DialogListener {
+    shared: Arc<Shared>,
+    pub(super) receiver: async_channel::Receiver<Arc<String>>,
+}
+
+impl Drop for DialogListener {
+    fn drop(&mut self) {
+        let mut listeners = lock(&self.shared.dialog_listeners);
+        self.receiver.close();
+        listeners.retain(|listener| !listener.is_closed());
+    }
+}
+
+impl Shared {
+    fn track_connections(&self, connections: &Connections) {
+        let mut registries = lock(&self.connections);
+        registries.retain(|registry| registry.strong_count() != 0);
+        registries.push(Arc::downgrade(connections));
+    }
+
+    pub(super) fn connected_devices(&self) -> HashSet<String> {
+        let mut devices = HashSet::new();
+        for connections in lock(&self.connections).iter().filter_map(Weak::upgrade) {
+            devices.extend(
+                lock(&connections)
+                    .values()
+                    .filter_map(|conn| conn.device.clone()),
+            );
+        }
+        devices
+    }
+
+    pub(super) fn is_connected(&self, device: &str) -> bool {
+        lock(&self.connections)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|connections| {
+                lock(&connections)
+                    .values()
+                    .any(|conn| conn.device.as_deref() == Some(device))
+            })
+    }
+
+    pub(super) fn publish_inventory(&self, workspaces: Vec<protocol::Workspace>) {
+        let frame = change_frame(workspaces);
+        *lock(&self.latest_inventory) = frame.map(Arc::new);
+    }
+
+    pub(super) fn listen_dialogs(
+        self: &Arc<Self>,
+        workspaces: Vec<protocol::Workspace>,
+    ) -> DialogListener {
+        let (send, receiver) = async_channel::unbounded();
+        let mut listeners = lock(&self.dialog_listeners);
+        for agent in workspaces
+            .into_iter()
+            .flat_map(|workspace| workspace.tabs)
+            .flat_map(|tab| tab.agents)
+        {
+            for dialog in agent.dialogs {
+                let event = protocol::Event::DialogOpened {
+                    agent_id: agent.id.clone(),
+                    dialog,
+                };
+                let _ = send.try_send(Arc::new(event.frame()));
+            }
+        }
+        listeners.push(send);
+        DialogListener {
+            shared: self.clone(),
+            receiver,
+        }
+    }
+
+    pub(super) fn publish_dialog(&self, event: protocol::Event) {
+        let listeners = lock(&self.dialog_listeners);
+        if listeners.is_empty() {
+            return;
+        }
+        let frame = Arc::new(event.frame());
+        for listener in &*listeners {
+            let _ = listener.try_send(frame.clone());
+        }
+    }
+}
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Milliseconds since the Unix epoch, the clock pairing codes use.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+pub(super) type ConnectionRegistry = Mutex<HashMap<u64, Conn>>;
+type Connections = Arc<ConnectionRegistry>;
+
+pub(super) struct Conn {
+    stream: TcpStream,
+    device: Option<String>,
+    doomed_since: Option<Instant>,
+}
+
+struct Registration<'a> {
+    connections: &'a Connections,
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl Registration<'_> {
+    fn authenticate(&self, device: &str) {
+        lock(self.connections).get_mut(&self.id).unwrap().device = Some(device.to_owned());
+        let _ = self.shared.changed.try_send(Change::Connections);
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let was_authenticated = lock(self.connections)
+            .remove(&self.id)
+            .is_some_and(|conn| conn.device.is_some());
+        if was_authenticated {
+            let _ = self.shared.changed.try_send(Change::Connections);
+        }
+    }
+}
+
+pub struct Server {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    connections: Connections,
+}
+
+impl Server {
+    /// Listen on `address` (port 0: one the system picks).
+    pub fn start(address: SocketAddr, identity: Identity) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let connections = Connections::default();
+        identity.shared.track_connections(&connections);
+        let registry = connections.clone();
+        std::thread::Builder::new()
+            .name("remote-accept".into())
+            .spawn(move || accept(listener, &identity, &flag, registry))?;
+        Ok(Self {
+            address,
+            stop,
+            connections,
+        })
+    }
+
+    /// Where it listens, with the port the system picked.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub(super) fn has_authenticated_connections(&self) -> bool {
+        lock(&self.connections)
+            .values()
+            .any(|conn| conn.device.is_some())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The SHA-256 of a device token, lowercase hex: what `remote-devices.json`
+/// keeps instead of the token.
+pub fn token_hash(token: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn accept(
+    listener: TcpListener,
+    identity: &Identity,
+    stop: &Arc<AtomicBool>,
+    connections: Connections,
+) {
+    let mut next_id = 0;
+    while !stop.load(Ordering::Relaxed) {
+        {
+            let revoked = lock(&identity.shared.revoked);
+            if !revoked.is_empty() {
+                let now = Instant::now();
+                for conn in lock(&connections).values_mut() {
+                    if conn.device.as_ref().is_some_and(|id| revoked.contains(id))
+                        && now.duration_since(*conn.doomed_since.get_or_insert(now)) >= GRACE
+                    {
+                        let _ = conn.stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let id = next_id;
+                next_id += 1;
+                let (identity, stop, connections) =
+                    (identity.clone(), stop.clone(), connections.clone());
+                let _ = std::thread::Builder::new()
+                    .name("remote-connection".into())
+                    .spawn(move || serve(stream, &identity, &stop, &connections, id));
+            }
+            // `WouldBlock`: nobody is connecting; anything else is retried.
+            Err(_) => std::thread::sleep(TICK),
+        }
+    }
+    drop(listener);
+    if !lock(&connections).is_empty() {
+        std::thread::sleep(GRACE);
+        for conn in lock(&connections).values() {
+            let _ = conn.stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// The WebSocket upgrade, only on [`PATH`].
+// The signature is tungstenite's `Callback`, error response included.
+#[allow(clippy::result_large_err)]
+fn only_v1(request: &Upgrade, response: Response) -> Result<Response, ErrorResponse> {
+    if request.uri().path() == PATH {
+        return Ok(response);
+    }
+    let mut refusal = ErrorResponse::new(Some("Not found".into()));
+    *refusal.status_mut() = tungstenite::http::StatusCode::NOT_FOUND;
+    Err(refusal)
+}
+
+fn idle(error: &tungstenite::Error) -> bool {
+    matches!(error, tungstenite::Error::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+}
+
+pub(super) fn is_revoked(device: Option<&str>, shared: &Shared) -> bool {
+    device.is_some_and(|id| lock(&shared.revoked).contains(id))
+}
+
+fn serve(
+    stream: TcpStream,
+    identity: &Identity,
+    stop: &Arc<AtomicBool>,
+    connections: &Connections,
+    id: u64,
+) {
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    {
+        let mut connections = lock(connections);
+        // A worker scheduled after the final sweep must not register a late socket.
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        connections.insert(
+            id,
+            Conn {
+                stream: clone,
+                device: None,
+                doomed_since: None,
+            },
+        );
+    }
+    let registration = Registration {
+        connections,
+        shared: &identity.shared,
+        id,
+    };
+    // An accepted socket may inherit the listener's non-blocking mode;
+    // reads wait at most a tick so the loop can look at the clock and `stop`.
+    if stream
+        .set_nonblocking(false)
+        .and_then(|()| stream.set_read_timeout(Some(TICK)))
+        .and_then(|()| stream.set_write_timeout(Some(TICK)))
+        .is_err()
+    {
+        return;
+    }
+    let accepted = Instant::now();
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
+    let mut handshake = tungstenite::accept_hdr_with_config(stream, only_v1, Some(config));
+    let mut socket = loop {
+        match handshake {
+            Ok(socket) => break socket,
+            Err(HandshakeError::Interrupted(mid))
+                if accepted.elapsed() < HELLO_WITHIN && !stop.load(Ordering::Relaxed) =>
+            {
+                handshake = mid.handshake();
+            }
+            Err(_) => return,
+        }
+    };
+    let mut device: Option<String> = None;
+    let (mut heard, mut pinged) = (Instant::now(), Instant::now());
+    let mut seen_inventory: Option<Arc<String>> = None;
+    let mut last_event: Option<Instant> = None;
+    let mut follows = HashMap::<String, Follow>::new();
+    let mut dialogs = None::<DialogListener>;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return close(&mut socket, CloseCode::Away, "Remote access was turned off");
+        }
+        if is_revoked(device.as_deref(), &identity.shared) {
+            return close(
+                &mut socket,
+                CloseCode::from(close::UNAUTHORIZED),
+                "This device was revoked",
+            );
+        }
+        if let Some(dialogs) = &dialogs {
+            // Read requests too, even during sustained extension activity.
+            for _ in 0..DIALOG_BATCH {
+                let Ok(frame) = dialogs.receiver.try_recv() else {
+                    break;
+                };
+                if !deliver(
+                    &mut socket,
+                    Message::text(frame.as_ref().clone()),
+                    stop,
+                    device.as_deref(),
+                    &identity.shared,
+                ) {
+                    return;
+                }
+            }
+        }
+        for (agent, follow) in &mut follows {
+            let current = lock(&follow.transcript).clone();
+            if let Some(frame) = follow.subscription.observe(
+                agent,
+                current,
+                Instant::now(),
+                std::mem::take(&mut follow.snapshot),
+            ) {
+                if !deliver(
+                    &mut socket,
+                    Message::text(frame.text),
+                    stop,
+                    device.as_deref(),
+                    &identity.shared,
+                ) {
+                    return;
+                }
+                if frame.is_patch {
+                    follow.subscription.patch_delivered(Instant::now());
+                }
+            }
+        }
+        if device.is_some() && last_event.is_none_or(|time| event_due(time.elapsed())) {
+            let latest = lock(&identity.shared.latest_inventory).clone();
+            if let Some(frame) = latest
+                && !seen_inventory
+                    .as_ref()
+                    .is_some_and(|seen| Arc::ptr_eq(seen, &frame))
+            {
+                if !deliver(
+                    &mut socket,
+                    Message::text(frame.as_ref().clone()),
+                    stop,
+                    device.as_deref(),
+                    &identity.shared,
+                ) {
+                    return;
+                }
+                seen_inventory = Some(frame);
+                last_event = Some(Instant::now());
+            }
+        }
+        match socket.read() {
+            // A frame after the deadline doesn't get to say hello.
+            Ok(Message::Text(_)) if device.is_none() && accepted.elapsed() >= HELLO_WITHIN => {}
+            Ok(Message::Text(text)) => {
+                heard = Instant::now();
+                let opening = device.is_none();
+                let Some((frame, closing)) = answer(
+                    text.as_str(),
+                    &mut device,
+                    &mut dialogs,
+                    identity,
+                    stop,
+                    &mut follows,
+                ) else {
+                    return;
+                };
+                if opening && let Some(device_id) = device.as_deref() {
+                    seen_inventory = lock(&identity.shared.latest_inventory).clone();
+                    // Pairing already seeded its listener before saving the device.
+                    if dialogs.is_none() {
+                        let Some(listener) = seed_dialogs(device_id, &identity.shared, stop) else {
+                            if is_revoked(Some(device_id), &identity.shared) {
+                                continue;
+                            }
+                            // Don't acknowledge a connection that missed its initial dialogs.
+                            return;
+                        };
+                        dialogs = Some(listener);
+                    }
+                    if !is_revoked(Some(device_id), &identity.shared) {
+                        registration.authenticate(device_id);
+                    }
+                }
+                if is_revoked(device.as_deref(), &identity.shared) {
+                    continue;
+                }
+                if !deliver(
+                    &mut socket,
+                    Message::text(frame),
+                    stop,
+                    device.as_deref(),
+                    &identity.shared,
+                ) {
+                    return;
+                }
+                if let Some((code, reason)) = closing {
+                    return close(&mut socket, CloseCode::from(code), reason);
+                }
+            }
+            Ok(Message::Binary(_)) => {
+                return close(&mut socket, CloseCode::Unsupported, "Only text frames");
+            }
+            // Pings, pongs, and a close the next read finishes.
+            Ok(_) => heard = Instant::now(),
+            Err(error) if idle(&error) => {}
+            Err(_) => return,
+        }
+        if device.is_none() && accepted.elapsed() >= HELLO_WITHIN {
+            return close(
+                &mut socket,
+                CloseCode::from(close::HANDSHAKE_TIMEOUT),
+                "Say hello within 10 seconds",
+            );
+        }
+        if heard.elapsed() >= SILENT_FOR {
+            return;
+        }
+        if pinged.elapsed() >= PING_EVERY {
+            pinged = Instant::now();
+            if !deliver(
+                &mut socket,
+                Message::Ping(Default::default()),
+                stop,
+                device.as_deref(),
+                &identity.shared,
+            ) {
+                return;
+            }
+        }
+    }
+}
+
+/// The reply to one text frame, and the close code that follows it, if any.
+type ReplyFrame = (String, Option<(u16, &'static str)>);
+
+/// `None` drops the connection without sending an authentication reply.
+fn answer(
+    text: &str,
+    device: &mut Option<String>,
+    dialogs: &mut Option<DialogListener>,
+    identity: &Identity,
+    stop: &Arc<AtomicBool>,
+    follows: &mut HashMap<String, Follow>,
+) -> Option<ReplyFrame> {
+    let request = match Request::parse(text) {
+        Ok(request) => request,
+        Err(rejected)
+            if device.is_none()
+                && rejected
+                    .method
+                    .as_deref()
+                    .is_some_and(|method| !matches!(method, "hello" | "pair")) =>
+        {
+            return Some((unauthorized(rejected.id.as_deref()), None));
+        }
+        Err(rejected) => {
+            let frame = protocol::error(
+                rejected.id.as_deref(),
+                rejected.code,
+                &rejected.message,
+                None,
+            );
+            return Some((frame, None));
+        }
+    };
+    let id = Some(request.id.as_str());
+    Some(match (device.is_some(), request.method) {
+        (_, Method::Hello { protocol, .. } | Method::Pair { protocol, .. })
+            if protocol != VERSION =>
+        {
+            (
+                protocol::error(
+                    id,
+                    ErrorCode::UnsupportedProtocol,
+                    "This computer speaks another version of the protocol",
+                    Some(json!({"supported": [VERSION]})),
+                ),
+                Some((close::UNSUPPORTED_PROTOCOL, "Unsupported protocol")),
+            )
+        }
+        (false, Method::Hello { token, .. }) => match paired(identity.devices.as_deref(), &token) {
+            Some(found) => {
+                let welcome = Welcome {
+                    device: DeviceRef { id: found.clone() },
+                    desktop: identity.desktop.clone(),
+                };
+                *device = Some(found);
+                (protocol::result(&request.id, &welcome), None)
+            }
+            None => (
+                protocol::error(
+                    id,
+                    ErrorCode::Unauthorized,
+                    "Unknown or revoked device",
+                    None,
+                ),
+                Some((close::UNAUTHORIZED, "Unknown or revoked device")),
+            ),
+        },
+        (
+            false,
+            Method::Pair {
+                code,
+                device: phone,
+                ..
+            },
+        ) => return pair(&request.id, &code, phone, device, dialogs, identity, stop),
+        (false, _) => (unauthorized(id), None),
+        (true, Method::RegisterPush { expo_token }) => {
+            let saved =
+                identity.devices.as_deref().is_some_and(
+                    |path| match super::devices::set_push_token(
+                        path,
+                        device.as_deref().unwrap(),
+                        expo_token,
+                        None,
+                    ) {
+                        Ok(saved) => saved,
+                        Err(error) => {
+                            eprintln!("gentle-shell-gpui: could not save the push token: {error}");
+                            false
+                        }
+                    },
+                );
+            let frame = if saved {
+                protocol::result(&request.id, &json!({}))
+            } else {
+                protocol::error(
+                    id,
+                    ErrorCode::NotReady,
+                    "Could not save the push token",
+                    None,
+                )
+            };
+            (frame, None)
+        }
+        (true, Method::Unsubscribe { agent_id }) => {
+            follows.remove(&agent_id);
+            (protocol::result(&request.id, &json!({})), None)
+        }
+        (
+            true,
+            method @ (Method::ListAgents
+            | Method::StartTab { .. }
+            | Method::Subscribe { .. }
+            | Method::Prompt { .. }
+            | Method::Stop { .. }
+            | Method::Answer { .. }
+            | Method::SetPermissionMode { .. }
+            | Method::ListSessions { .. }
+            | Method::ResumeSession { .. }),
+        ) => {
+            let op = match method {
+                Method::StartTab { tab_id } => InventoryOp::Start(tab_id),
+                Method::Subscribe { agent_id } => InventoryOp::Follow(agent_id),
+                Method::ListAgents => InventoryOp::List,
+                Method::ListSessions {
+                    workspace_id,
+                    cursor,
+                } => InventoryOp::ListSessions {
+                    workspace_id,
+                    cursor,
+                },
+                Method::ResumeSession {
+                    workspace_id,
+                    session_id,
+                } => InventoryOp::ResumeSession {
+                    workspace_id,
+                    session_id,
+                },
+                method => InventoryOp::Control(method),
+            };
+            let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
+            let frame = match reply {
+                InventoryReply::Done => protocol::result(&request.id, &json!({})),
+                InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
+                InventoryReply::Agents(agents) => {
+                    reply_frame(&request.id, agents).unwrap_or_else(|| {
+                        protocol::error(
+                            id,
+                            ErrorCode::NotReady,
+                            "The agent inventory exceeds the frame limit",
+                            None,
+                        )
+                    })
+                }
+                InventoryReply::Listening(_) => {
+                    unreachable!("only authentication requests a dialog listener")
+                }
+                InventoryReply::Started(started) => protocol::result(&request.id, &started),
+                InventoryReply::Sessions(sessions) => {
+                    let result = protocol::result(&request.id, &sessions);
+                    if result.len() > MAX_FRAME {
+                        protocol::error(
+                            id,
+                            ErrorCode::NotReady,
+                            "The session page exceeds the frame limit",
+                            None,
+                        )
+                    } else {
+                        result
+                    }
+                }
+                InventoryReply::Resumed(resumed) => protocol::result(&request.id, &resumed),
+                InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
+                InventoryReply::Following {
+                    agent_id,
+                    transcript,
+                } => {
+                    // The loop delivers this reply before sending the snapshot.
+                    let follow = follows.entry(agent_id).or_insert_with(|| Follow {
+                        transcript: transcript.clone(),
+                        subscription: Subscription::default(),
+                        snapshot: true,
+                    });
+                    follow.transcript = transcript;
+                    follow.snapshot = true;
+                    protocol::result(&request.id, &json!({}))
+                }
+            };
+            (frame, None)
+        }
+        (true, _) => (
+            protocol::error(id, ErrorCode::Unsupported, "Not available yet", None),
+            None,
+        ),
+    })
+}
+
+fn seed_dialogs(device: &str, shared: &Shared, stop: &Arc<AtomicBool>) -> Option<DialogListener> {
+    match ask_inventory(InventoryOp::ListenDialogs, device, shared, stop) {
+        InventoryReply::Listening(listener) => Some(listener),
+        _ => None,
+    }
+}
+
+fn ask_inventory(
+    op: InventoryOp,
+    device: &str,
+    shared: &Shared,
+    stop: &Arc<AtomicBool>,
+) -> InventoryReply {
+    let (ask, reply) = InventoryAsk::new(op, stop, device);
+    let deadline = ask.deadline.clone();
+    if ask.is_current(shared) && shared.inventory.try_send(ask).is_ok() {
+        while !stop.load(Ordering::Relaxed) && !is_revoked(Some(device), shared) {
+            let wait = lock(&deadline).map_or(TICK, |deadline| {
+                deadline.saturating_duration_since(Instant::now()).min(TICK)
+            });
+            if wait.is_zero() {
+                break;
+            }
+            match reply.recv_timeout(wait) {
+                Ok(reply) => return reply,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+    InventoryReply::Error(
+        ErrorCode::NotReady,
+        "The desktop did not answer in time".into(),
+    )
+}
+
+fn unauthorized(id: Option<&str>) -> String {
+    protocol::error(
+        id,
+        ErrorCode::Unauthorized,
+        "Say hello with a paired device's token first",
+        None,
+    )
+}
+
+/// `pair`: spend the QR code, ask the desktop user, and seed dialog replay
+/// before saving the phone with a new token.
+fn pair(
+    id: &str,
+    code: &str,
+    phone: DeviceInfo,
+    device: &mut Option<String>,
+    dialogs: &mut Option<DialogListener>,
+    identity: &Identity,
+    stop: &Arc<AtomicBool>,
+) -> Option<ReplyFrame> {
+    let refuse = |code, message: &'static str| {
+        Some((
+            protocol::error(Some(id), code, message, None),
+            Some((close::PAIRING, message)),
+        ))
+    };
+    let redeemed = lock(&identity.shared.pairing)
+        .as_mut()
+        .is_some_and(|pairing| pairing.redeem(code, now_ms()).is_ok());
+    if !redeemed {
+        return refuse(
+            ErrorCode::PairingExpired,
+            "No pairing QR is open, or its code expired or was used",
+        );
+    }
+    let (answer, answered) = mpsc::channel();
+    let ask = Ask {
+        code: code.to_owned(),
+        device: phone.clone(),
+        answer,
+    };
+    if identity.shared.asks.try_send(ask).is_err() {
+        return refuse(
+            ErrorCode::PairingRefused,
+            "Pairing was refused on the computer",
+        );
+    }
+    let asked = Instant::now();
+    let allowed = loop {
+        match answered.recv_timeout(TICK) {
+            Ok(allowed) => break allowed,
+            Err(RecvTimeoutError::Timeout)
+                if !stop.load(Ordering::Relaxed)
+                    && asked.elapsed() < Duration::from_millis(CODE_LIFETIME_MS) => {}
+            Err(_) => break false,
+        }
+    };
+    if !allowed {
+        return refuse(
+            ErrorCode::PairingRefused,
+            "Pairing was refused on the computer",
+        );
+    }
+    let (Some(store), Some(token), Some(grant)) = (
+        identity.devices.as_deref(),
+        crate::features::browser::manual::new_grant(),
+        crate::features::browser::manual::new_grant(),
+    ) else {
+        return refuse(
+            ErrorCode::PairingRefused,
+            "This computer can't save devices",
+        );
+    };
+    let device_id: String = grant.chars().take(12).collect();
+    let listener = seed_dialogs(&device_id, &identity.shared, stop)?;
+    let saved = super::devices::add(
+        store,
+        Device {
+            id: device_id.clone(),
+            name: phone.name,
+            platform: phone.platform,
+            token_sha256: token_hash(&token),
+            paired_at_ms: now_ms(),
+            last_seen_ms: None,
+            expo_token: None,
+        },
+    );
+    if let Err(error) = saved {
+        eprintln!("gentle-shell-gpui: could not save the paired device: {error}");
+        return refuse(
+            ErrorCode::PairingRefused,
+            "This computer can't save devices",
+        );
+    }
+    let paired = Paired {
+        token,
+        device: DeviceRef {
+            id: device_id.clone(),
+        },
+        desktop: identity.desktop.clone(),
+    };
+    let _ = identity.shared.changed.try_send(Change::Paired);
+    *device = Some(device_id);
+    *dialogs = Some(listener);
+    Some((protocol::result(id, &paired), None))
+}
+
+/// The id of the paired device `token` belongs to.
+fn paired(store: Option<&Path>, token: &str) -> Option<String> {
+    super::devices::read(store?)
+        .ok()?
+        .find(&token_hash(token))
+        .map(|device| device.id.clone())
+}
+
+/// Send `message`, a tick at a time so a phone that stops reading can't hold
+/// the thread: `false` (drop the connection) on stop, revoke, or write timeout.
+fn deliver(
+    socket: &mut WebSocket<impl std::io::Read + std::io::Write>,
+    message: Message,
+    stop: &AtomicBool,
+    device: Option<&str>,
+    shared: &Shared,
+) -> bool {
+    let cancelled = || stop.load(Ordering::Relaxed) || is_revoked(device, shared);
+    if cancelled() {
+        return false;
+    }
+    let started = Instant::now();
+    let mut sent = socket.send(message);
+    loop {
+        match sent {
+            Ok(()) => return true,
+            Err(error) if idle(&error) && !cancelled() && started.elapsed() < WRITE_WITHIN => {
+                // The rest of the frame waits in tungstenite's buffer.
+                sent = socket.flush();
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Send a close frame and give the phone a moment to answer it.
+fn close(socket: &mut WebSocket<TcpStream>, code: CloseCode, reason: &str) {
+    let _ = socket.close(Some(CloseFrame {
+        code,
+        reason: reason.to_owned().into(),
+    }));
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until {
+        match socket.read() {
+            Err(error) if idle(&error) => {}
+            Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::net::TcpStream;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use tungstenite::protocol::frame::coding::CloseCode;
+    use tungstenite::stream::MaybeTlsStream;
+    use tungstenite::{Message, WebSocket};
+
+    use super::super::{FixtureFolder, devices};
+    use super::*;
+
+    type Client = WebSocket<MaybeTlsStream<TcpStream>>;
+
+    /// A data folder with one paired phone whose token is `secret`.
+    fn folder(name: &str) -> FixtureFolder {
+        let dir = FixtureFolder::new(name);
+        let store = json!({"devices": [{
+            "id": "d1", "name": "Pixel 8", "platform": "android",
+            "tokenSha256": token_hash("secret"), "pairedAtMs": 1
+        }]});
+        std::fs::write(dir.join("remote-devices.json"), store.to_string()).unwrap();
+        dir
+    }
+
+    fn start(dir: &Path) -> Server {
+        start_sharing(dir).0
+    }
+
+    /// A server, what it shares with the screen, and the screen's ends of
+    /// the pairing questions and of "a phone was saved".
+    fn start_sharing(
+        dir: &Path,
+    ) -> (
+        Server,
+        Arc<Shared>,
+        async_channel::Receiver<Ask>,
+        async_channel::Receiver<Change>,
+    ) {
+        let (inventory, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let parts = start_with_inventory(dir, inventory);
+        drop(requests);
+        parts
+    }
+
+    fn start_with_inventory(
+        dir: &Path,
+        inventory: async_channel::Sender<InventoryAsk>,
+    ) -> (
+        Server,
+        Arc<Shared>,
+        async_channel::Receiver<Ask>,
+        async_channel::Receiver<Change>,
+    ) {
+        start_with_pending_dialogs(dir, inventory, Arc::default())
+    }
+
+    fn sharing_state(
+        inventory: async_channel::Sender<InventoryAsk>,
+        asks: async_channel::Sender<Ask>,
+        changed: async_channel::Sender<Change>,
+    ) -> Shared {
+        Shared {
+            inventory,
+            dialog_listeners: Default::default(),
+            latest_inventory: Mutex::new(None),
+            transcripts: Default::default(),
+            pairing: Mutex::new(None),
+            asks,
+            changed,
+            revoked: Mutex::new(HashSet::new()),
+            connections: Default::default(),
+        }
+    }
+
+    fn start_with_pending_dialogs(
+        dir: &Path,
+        inventory: async_channel::Sender<InventoryAsk>,
+        pending: Arc<Mutex<Vec<protocol::Workspace>>>,
+    ) -> (
+        Server,
+        Arc<Shared>,
+        async_channel::Receiver<Ask>,
+        async_channel::Receiver<Change>,
+    ) {
+        let (changed, heard) = async_channel::unbounded();
+        let (asks, asked) = async_channel::unbounded();
+        let (requests, ui) = async_channel::bounded(INVENTORY_QUEUE);
+        let shared = Arc::new(sharing_state(requests, asks, changed));
+        let weak = Arc::downgrade(&shared);
+        std::thread::spawn(move || {
+            while let Ok(ask) = ui.recv_blocking() {
+                if ask.op == InventoryOp::ListenDialogs {
+                    let Some(shared) = weak.upgrade() else { break };
+                    let pending = lock(&pending);
+                    let listener = shared.listen_dialogs(pending.clone());
+                    let _ = ask.answer.send(InventoryReply::Listening(listener));
+                } else {
+                    let _ = inventory.try_send(ask);
+                }
+            }
+        });
+        let server = Server::start(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Identity {
+                devices: Some(dir.join("remote-devices.json")),
+                desktop: Desktop {
+                    name: "Osdy's Mac".into(),
+                    version: "9.9.9".into(),
+                },
+                shared: shared.clone(),
+            },
+        )
+        .unwrap();
+        (server, shared, asked, heard)
+    }
+
+    /// The screen: answer the next phone that asks, `allow`ing it or not.
+    fn answer_next(
+        asked: async_channel::Receiver<Ask>,
+        allow: bool,
+    ) -> std::thread::JoinHandle<DeviceInfo> {
+        std::thread::spawn(move || {
+            let ask = asked.recv_blocking().unwrap();
+            assert_eq!(ask.code, "qr-code");
+            ask.answer.send(allow).unwrap();
+            ask.device
+        })
+    }
+
+    fn pair(code: &str) -> Value {
+        json!({"id": "p", "method": "pair", "params": {"protocol": 1, "code": code, "device": {"name": "Galaxy", "platform": "android"}}})
+    }
+
+    fn connect(server: &Server) -> Client {
+        let (client, _) = tungstenite::connect(format!("ws://{}/v1", server.address())).unwrap();
+        if let MaybeTlsStream::Plain(stream) = client.get_ref() {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        client
+    }
+
+    fn send(client: &mut Client, frame: Value) {
+        client.send(Message::text(frame.to_string())).unwrap();
+    }
+
+    /// The next text frame, as JSON.
+    fn reply(client: &mut Client) -> Value {
+        loop {
+            match client.read().unwrap() {
+                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("expected a text frame, got {other:?}"),
+            }
+        }
+    }
+
+    /// The close code the desktop ends the connection with.
+    fn closed_with(client: &mut Client) -> CloseCode {
+        loop {
+            match client.read().unwrap() {
+                Message::Close(Some(frame)) => return frame.code,
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
+    }
+
+    fn hello(token: &str) -> Value {
+        json!({"id": "h", "method": "hello", "params": {"protocol": 1, "token": token}})
+    }
+
+    fn authenticate(server: &Server) -> Client {
+        let mut client = connect(server);
+        send(&mut client, hello("secret"));
+        assert_eq!(reply(&mut client)["result"]["device"]["id"], "d1");
+        client
+    }
+
+    #[test]
+    fn push_registration_updates_only_the_authenticated_device_and_requires_a_field() {
+        let dir = folder("register-push");
+        let path = dir.join("remote-devices.json");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let mut store: Value = serde_json::from_str(&original).unwrap();
+        store["devices"].as_array_mut().unwrap().push(json!({
+            "id": "other", "name": "Other", "platform": "ios",
+            "tokenSha256": token_hash("other"), "pairedAtMs": 2, "expoToken": "other-token"
+        }));
+        std::fs::write(&path, store.to_string()).unwrap();
+        let request = |params: Value| json!({"id":"push","method":"register_push","params":params});
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, request(json!({"expoToken":"phone-token"})));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id":"push","error":{"code":"unauthorized",
+            "message":"Say hello with a paired device's token first"}})
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), store.to_string());
+
+        send(&mut client, hello("secret"));
+        assert_eq!(reply(&mut client)["result"]["device"]["id"], "d1");
+        send(&mut client, request(json!({"expoToken":"phone-token"})));
+        assert_eq!(reply(&mut client), json!({"id":"push","result":{}}));
+        store["devices"][0]["expoToken"] = json!("phone-token");
+        let registered = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&registered).unwrap(), store);
+        send(&mut client, request(json!({})));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id":"push","error":{"code":"bad_request",
+            "message":"Bad params: missing field `expoToken`"}})
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), registered);
+
+        send(&mut client, request(json!({"expoToken":null})));
+        assert_eq!(reply(&mut client), json!({"id":"push","result":{}}));
+        store["devices"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("expoToken");
+        assert_eq!(
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+            store
+        );
+    }
+
+    #[test]
+    fn push_registration_does_not_overwrite_a_damaged_store() {
+        let dir = folder("register-damaged");
+        let server = start(&dir);
+        let mut client = authenticate(&server);
+        let path = dir.join("remote-devices.json");
+        std::fs::write(&path, "{not json").unwrap();
+        send(
+            &mut client,
+            json!({"id":"push","method":"register_push","params":{"expoToken":"phone-token"}}),
+        );
+        assert_eq!(
+            reply(&mut client),
+            json!({"id":"push","error":{"code":"not_ready",
+            "message":"Could not save the push token"}})
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+    }
+
+    fn install_bridge(
+        dir: &Path,
+        bridge: &mut super::super::Bridge,
+    ) -> async_channel::Receiver<Change> {
+        let (server, _, _, changes) = start_sharing(dir);
+        // Socket workers use a separate Shared so they don't wake GPUI's test scheduler.
+        bridge.shared.track_connections(&server.connections);
+        bridge.server = Some(server);
+        bridge.enabled = Some(Arc::new(()));
+        changes
+    }
+
+    #[gpui::test]
+    fn the_bridge_holds_one_inhibitor_until_the_last_phone_leaves_or_it_stops(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::{Bridge, apply};
+        use std::{cell::Cell, rc::Rc};
+
+        let dir = folder("phone-keep-awake");
+        let events = Rc::new(Cell::new((0, 0)));
+        let (unauthed, changes) = cx.update(|cx| {
+            let mut bridge = Bridge::new(cx);
+            bridge.awake_events = Some(events.clone());
+            let changes = install_bridge(&dir, &mut bridge);
+            let client = connect(bridge.server.as_ref().unwrap());
+            cx.set_global(bridge);
+            (client, changes)
+        });
+        let forward_change = |cx: &mut gpui::TestAppContext| {
+            // GPUI's deterministic test scheduler forbids waking it from the
+            // real socket worker. Relay the existing signal on the test thread.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let change = loop {
+                if let Ok(change) = changes.try_recv() {
+                    break change;
+                }
+                assert!(Instant::now() < deadline, "missing connection notification");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(change, Change::Connections);
+            cx.update(|cx| {
+                cx.global::<Bridge>()
+                    .shared
+                    .changed
+                    .try_send(change)
+                    .unwrap()
+            });
+            cx.run_until_parked();
+        };
+        assert!(changes.is_empty());
+        assert_eq!(events.get(), (0, 0));
+        let authenticate_phone = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| authenticate(cx.global::<Bridge>().server.as_ref().unwrap()))
+        };
+        let first = authenticate_phone(cx);
+        forward_change(cx);
+        assert_eq!(events.get(), (1, 0));
+        let second = authenticate_phone(cx);
+        forward_change(cx);
+        assert_eq!(events.get(), (1, 0));
+        drop(first);
+        forward_change(cx);
+        assert_eq!(events.get(), (1, 0));
+        drop(second);
+        forward_change(cx);
+        assert_eq!(events.get(), (1, 1));
+        let mut last = authenticate_phone(cx);
+        forward_change(cx);
+        assert_eq!(events.get(), (2, 1));
+        cx.update(|cx| apply(false, cx));
+        assert_eq!(events.get(), (2, 2));
+        assert_eq!(closed_with(&mut last), CloseCode::Away);
+        drop(unauthed);
+    }
+
+    #[gpui::test]
+    fn session_pushes_are_content_free_and_skip_connected_or_unregistered_phones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::Bridge;
+        use crate::features::workspace::with_remote_test_workspace;
+
+        let dir = folder("session-push");
+        let path = dir.join("remote-devices.json");
+        let mut initial: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        initial["devices"][0]["expoToken"] = json!("connected");
+        for (id, token) in [
+            ("expired", Some("expired-token")),
+            ("away", Some("away-token")),
+            ("no-token", None),
+        ] {
+            let mut device = json!({"id":id,"name":id,"platform":"ios","tokenSha256":token_hash(id),"pairedAtMs":1});
+            if let Some(token) = token {
+                device["expoToken"] = json!(token);
+            }
+            initial["devices"].as_array_mut().unwrap().push(device);
+        }
+        std::fs::write(&path, initial.to_string()).unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let _phone = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            let observed = sent.clone();
+            let mut bridge = Bridge::with_push_sender(
+                cx,
+                Some(path.clone()),
+                Arc::new(move |body| {
+                    let ticket = if body["to"] == "expired-token" {
+                        json!({"data":{"status":"error","details":{"error":"DeviceNotRegistered"}}})
+                    } else {
+                        json!({"data":{"status":"ok","id":"ticket"}})
+                    };
+                    lock(&observed).push(body);
+                    Ok(ticket)
+                }),
+            );
+            install_bridge(&dir, &mut bridge);
+            let phone = authenticate(bridge.server.as_ref().unwrap());
+            cx.set_global(bridge);
+            phone
+        });
+        let root = dir.join("missing-cwd");
+        let agent_window = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let selected = agent_window.clone();
+        with_remote_test_workspace(cx, root.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let owner = &workspace.remote_workspaces(scope, cx)[1];
+            let started = workspace
+                .resume_remote_tab(&owner.id, root.join("unused.jsonl"), window, cx)
+                .unwrap();
+            let agent = workspace
+                .remote_session(&started.agent_ids[0])
+                .unwrap()
+                .clone();
+            *selected.borrow_mut() = Some((agent.clone(), window.window_handle()));
+            agent.update(cx, |view, cx| {
+                view.receive_for_test(
+                    vec![pi_rpc::Incoming::Ui(pi_rpc::UiRequest {
+                        id: "desktop-only".into(),
+                        timeout: None,
+                        method: pi_rpc::UiMethod::Select {
+                            title: "private dialog".into(),
+                            options: ["a", "b"]
+                                .map(|suffix| format!("{}{suffix}", "x".repeat(16 * 1024)))
+                                .into(),
+                        },
+                    })],
+                    window,
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        let (agent, handle) = agent_window.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    agent.update(cx, |view, cx| {
+                        view.receive_for_test(
+                            vec![
+                                pi_rpc::Incoming::Event(
+                                    json!({"type":"agent_end","text":"private output"}),
+                                ),
+                                pi_rpc::Incoming::Event(
+                                    json!({"type":"agent_settled","aborted":true}),
+                                ),
+                                pi_rpc::Incoming::Event(
+                                    json!({"type":"agent_settled","output":"private output"}),
+                                ),
+                            ],
+                            window,
+                            cx,
+                        )
+                    });
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        let mut actual = lock(&sent).clone();
+        actual.sort_by_key(Value::to_string);
+        let mut expected = vec![
+            json!({"to":"away-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
+            json!({"to":"expired-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
+            json!({"to":"away-token","title":"Saved","body":"finished","data":{"kind":"finished"}}),
+        ];
+        expected.sort_by_key(Value::to_string);
+        assert_eq!(actual, expected);
+        initial["devices"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("expoToken");
+        assert_eq!(
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+            initial
+        );
+    }
+
+    fn push_batch_store(dir: &Path) -> PathBuf {
+        let path = dir.join("remote-devices.json");
+        for (id, name, token) in [("d1", "First", "first"), ("d2", "Next", "next")] {
+            devices::add(
+                &path,
+                Device {
+                    id: id.into(),
+                    name: name.into(),
+                    platform: protocol::Platform::Ios,
+                    token_sha256: token_hash(token),
+                    paired_at_ms: 1,
+                    last_seen_ms: None,
+                    expo_token: Some(format!("{token}-token")),
+                },
+            )
+            .unwrap();
+        }
+        path
+    }
+
+    fn assert_next_phone_skipped(
+        name: &str,
+        during_first_post: impl Fn(&Path, &Server, &Shared) + Send + Sync + 'static,
+    ) {
+        use super::super::push;
+        use gentle_core::remote::push::Kind;
+
+        let dir = FixtureFolder::new(name);
+        let path = push_batch_store(&dir);
+        let (server, shared, _, _) = start_sharing(&dir);
+        let permit = Arc::new(());
+        let active = Arc::downgrade(&permit);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let send: push::Sender = {
+            let (sent, shared, path) = (sent.clone(), shared.clone(), path.clone());
+            Arc::new(move |body| {
+                let token = body["to"].as_str().unwrap().to_owned();
+                if token == "first-token" {
+                    during_first_post(&path, &server, &shared);
+                }
+                lock(&sent).push(token);
+                Ok(json!({"data":{"status":"ok","id":"ticket"}}))
+            })
+        };
+        push::deliver(&path, "Work", Kind::Finished, &shared, &active, &send);
+        assert_eq!(*lock(&sent), ["first-token"]);
+    }
+
+    #[test]
+    fn revocation_during_an_earlier_post_skips_the_next_phone() {
+        assert_next_phone_skipped("revoked-during-push", |_, _, shared| {
+            lock(&shared.revoked).insert("d2".into());
+        });
+    }
+
+    #[test]
+    fn removal_during_an_earlier_post_skips_the_next_phone() {
+        assert_next_phone_skipped("removed-during-push", |path, _, _| {
+            assert_eq!(devices::remove(path, "d2"), Ok(true));
+        });
+    }
+
+    #[test]
+    fn registration_changed_during_an_earlier_post_skips_the_next_phone() {
+        assert_next_phone_skipped("token-changed-during-push", |path, _, _| {
+            assert_eq!(
+                devices::set_push_token(path, "d2", Some("new-token".into()), None),
+                Ok(true)
+            );
+        });
+    }
+
+    #[test]
+    fn authentication_during_an_earlier_post_skips_the_next_phone() {
+        let connected = Mutex::new(None);
+        assert_next_phone_skipped("connected-during-push", move |_, server, _| {
+            let mut phone = connect(server);
+            send(&mut phone, hello("next"));
+            assert_eq!(reply(&mut phone)["result"]["device"]["id"], "d2");
+            *lock(&connected) = Some(phone);
+        });
+    }
+
+    #[gpui::test]
+    fn turning_off_during_an_earlier_post_skips_the_next_phone(cx: &mut gpui::TestAppContext) {
+        use super::super::{Bridge, apply, push};
+        use gentle_core::remote::push::Kind;
+
+        let dir = FixtureFolder::new("off-during-push");
+        let path = push_batch_store(&dir);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let (started, posting) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let resumed = Mutex::new(resumed);
+        let (shared, active, sender) = cx.update(|cx| {
+            let observed = sent.clone();
+            let mut bridge = Bridge::with_push_sender(
+                cx,
+                Some(path.clone()),
+                Arc::new(move |body| {
+                    let token = body["to"].as_str().unwrap().to_owned();
+                    if token == "first-token" {
+                        started.send(()).unwrap();
+                        lock(&resumed).recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    lock(&observed).push(token);
+                    Ok(json!({"data":{"status":"ok","id":"ticket"}}))
+                }),
+            );
+            install_bridge(&dir, &mut bridge);
+            let delivery = (
+                bridge.shared.clone(),
+                Arc::downgrade(bridge.enabled.as_ref().unwrap()),
+                bridge.push_sender.clone(),
+            );
+            cx.set_global(bridge);
+            delivery
+        });
+        std::thread::scope(|scope| {
+            scope.spawn(|| push::deliver(&path, "Work", Kind::Finished, &shared, &active, &sender));
+            posting.recv_timeout(Duration::from_secs(5)).unwrap();
+            cx.update(|cx| apply(false, cx));
+            resume.send(()).unwrap();
+        });
+        assert_eq!(*lock(&sent), ["first-token"]);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_floating_agent_sends_a_content_free_push_for_its_owning_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::Bridge;
+        use crate::features::workspace::with_remote_test_workspace;
+
+        let dir = folder("floating-push");
+        let path = dir.join("remote-devices.json");
+        assert_eq!(
+            super::super::devices::set_push_token(&path, "d1", Some("away-token".into()), None),
+            Ok(true)
+        );
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            let observed = sent.clone();
+            let mut bridge = Bridge::with_push_sender(
+                cx,
+                Some(path),
+                Arc::new(move |body| {
+                    lock(&observed).push(body);
+                    Ok(json!({"data":{"status":"ok","id":"ticket"}}))
+                }),
+            );
+            install_bridge(&dir, &mut bridge);
+            cx.set_global(bridge);
+        });
+        with_remote_test_workspace(cx, dir.to_path_buf(), vec![], |workspace, window, cx| {
+            let agent = workspace.remote_test_floating_agent(1, window, cx);
+            let scope = window.window_handle().window_id().as_u64();
+            let saved = &workspace.remote_workspaces(scope, cx)[1];
+            assert_eq!(saved.name, "Saved");
+            assert_eq!(saved.tabs.len(), 1);
+            assert!(saved.tabs[0].agents.is_empty());
+            agent.update(cx, |agent, cx| {
+                agent.receive_for_test(
+                    vec![pi_rpc::Incoming::Event(
+                        json!({"type":"agent_settled","output":"private output"}),
+                    )],
+                    window,
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *lock(&sent),
+            [
+                json!({"to":"away-token","title":"Saved","body":"finished","data":{"kind":"finished"}})
+            ]
+        );
+    }
+
+    fn workspaces(name: &str) -> Vec<protocol::Workspace> {
+        vec![protocol::Workspace {
+            id: "w1".into(),
+            name: name.into(),
+            root: "/project".into(),
+            tabs: vec![protocol::Tab {
+                id: "tab1".into(),
+                title: "Saved".into(),
+                started: false,
+                agents: vec![],
+            }],
+        }]
+    }
+
+    #[test]
+    fn authenticated_list_agents_returns_the_ui_inventory() {
+        let dir = folder("inventory");
+        let (tx, rx) = async_channel::bounded::<InventoryAsk>(1);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut client = authenticate(&server);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let ask = rx.recv_blocking().unwrap();
+                assert_eq!(ask.op, InventoryOp::List);
+                ask.answer
+                    .send(InventoryReply::Agents(protocol::Agents {
+                        workspaces: workspaces("Work"),
+                    }))
+                    .unwrap();
+            });
+            send(&mut client, json!({"id": "l", "method": "list_agents"}));
+            let result = reply(&mut client);
+            rx.close();
+            assert_eq!(
+                result,
+                json!({"id": "l", "result": {"workspaces": workspaces("Work")}})
+            );
+        });
+    }
+
+    fn oversized_inventory(irreducible: bool) -> protocol::Agents {
+        let mut workspaces = workspaces("Work");
+        let tab = &mut workspaces[0].tabs[0];
+        tab.started = true;
+        tab.agents.push(protocol::Agent {
+            id: "a1".into(),
+            title: "Agent".into(),
+            cwd: "/project".into(),
+            state: protocol::AgentState::Ready,
+            light: None,
+            running: false,
+            mode: None,
+            dialogs: ["first", "second"]
+                .into_iter()
+                .map(|id| {
+                    let (id, options) = if irreducible {
+                        (
+                            format!("{id}{}", "x".repeat(MAX_FRAME / 2)),
+                            vec!["OK".into()],
+                        )
+                    } else {
+                        (id.into(), vec!["x".repeat(16 * 1024); 36])
+                    };
+                    protocol::Dialog::fit(
+                        "a1",
+                        id,
+                        "Choose".into(),
+                        protocol::DialogKind::Select { options },
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        });
+        protocol::Agents { workspaces }
+    }
+
+    fn request_inventory(
+        client: &mut Client,
+        requests: &async_channel::Receiver<InventoryAsk>,
+        agents: protocol::Agents,
+    ) -> Value {
+        send(client, json!({"id":"l","method":"list_agents"}));
+        let ask = requests.recv_blocking().unwrap();
+        assert_eq!(ask.op, InventoryOp::List);
+        ask.answer.send(InventoryReply::Agents(agents)).unwrap();
+        reply(client)
+    }
+
+    #[test]
+    fn list_agents_fits_oversized_dialogs_and_rejects_an_irreducible_inventory() {
+        let dir = folder("bounded-inventory-reply");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut client = authenticate(&server);
+        client.set_config(|config| config.max_frame_size = Some(MAX_FRAME));
+        let fitted = request_inventory(&mut client, &requests, oversized_inventory(false));
+        assert_eq!(fitted["id"], "l");
+        assert_fitted_dialogs(&fitted["result"]);
+
+        let rejected = request_inventory(&mut client, &requests, oversized_inventory(true));
+        assert_eq!(
+            rejected,
+            json!({"id":"l","error":{"code":"not_ready","message":"The agent inventory exceeds the frame limit"}})
+        );
+    }
+
+    #[test]
+    fn agents_changed_fits_oversized_dialogs_and_skips_an_irreducible_inventory() {
+        let dir = folder("bounded-inventory-event");
+        let (server, shared, _, _) = start_sharing(&dir);
+        let mut client = authenticate(&server);
+
+        client.set_config(|config| config.max_frame_size = Some(MAX_FRAME));
+        shared.publish_inventory(oversized_inventory(true).workspaces);
+        // A first request can arrive while the server is between checking
+        // for updates and reading. The next one must not be preceded by an event.
+        for id in ["u1", "u2"] {
+            send(&mut client, follow_request(id, "unsubscribe", "a1"));
+            assert_eq!(reply(&mut client), json!({"id":id,"result":{}}));
+        }
+
+        shared.publish_inventory(oversized_inventory(false).workspaces);
+        let fitted = reply(&mut client);
+        assert_eq!(fitted["event"], "agents_changed");
+        assert_fitted_dialogs(&fitted["data"]);
+    }
+
+    fn assert_fitted_dialogs(inventory: &Value) {
+        let dialogs = inventory["workspaces"][0]["tabs"][0]["agents"][0]["dialogs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(dialogs.len(), 2);
+        for (dialog, id) in dialogs.iter().zip(["first", "second"]) {
+            assert_eq!(dialog["id"], id);
+            assert_eq!(dialog["kind"], "select");
+            assert_eq!(dialog["truncated"], true);
+            assert_eq!(dialog["options"].as_array().unwrap().len(), 36);
+        }
+    }
+
+    #[test]
+    fn start_tab_returns_agent_ids_or_not_found() {
+        let dir = folder("start-tab");
+        let (tx, rx) = async_channel::bounded::<InventoryAsk>(1);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut client = authenticate(&server);
+        for (tab, expected) in [
+            (
+                "tab1",
+                json!({"id": "s", "result": {"agentIds": ["a1", "a2"]}}),
+            ),
+            (
+                "tab1",
+                json!({"id": "s", "result": {"agentIds": ["a1", "a2"]}}),
+            ),
+            (
+                "missing",
+                json!({"id": "s", "error": {"code": "not_found", "message": "No tab missing"}}),
+            ),
+        ] {
+            send(
+                &mut client,
+                json!({"id": "s", "method": "start_tab", "params": {"tabId": tab}}),
+            );
+            // The phone cannot receive the reply until the fake GPUI side answers.
+            let until = Instant::now() + Duration::from_secs(1);
+            while rx.is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Ok(ask) = rx.try_recv() {
+                assert_eq!(ask.op, InventoryOp::Start(tab.into()));
+                let answer = if tab == "missing" {
+                    InventoryReply::Error(ErrorCode::NotFound, "No tab missing".into())
+                } else {
+                    InventoryReply::Started(protocol::Started {
+                        agent_ids: vec!["a1".into(), "a2".into()],
+                    })
+                };
+                ask.answer.send(answer).unwrap();
+            }
+            assert_eq!(reply(&mut client), expected);
+        }
+    }
+
+    #[test]
+    fn remote_session_requests_require_authentication_and_report_errors() {
+        let dir = folder("session-errors");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        let mut phone = authenticate(&server);
+        for (method, params, code, message) in [
+            (
+                "list_sessions",
+                json!({"workspaceId":"missing"}),
+                ErrorCode::NotFound,
+                "No workspace missing",
+            ),
+            (
+                "list_sessions",
+                json!({"workspaceId":"w1","cursor":"invalid"}),
+                ErrorCode::BadRequest,
+                "Invalid session cursor",
+            ),
+            (
+                "resume_session",
+                json!({"workspaceId":"missing","sessionId":"s1"}),
+                ErrorCode::NotFound,
+                "No workspace missing",
+            ),
+            (
+                "resume_session",
+                json!({"workspaceId":"w1","sessionId":"missing"}),
+                ErrorCode::NotFound,
+                "No session missing",
+            ),
+        ] {
+            let frame = json!({"id":"r","method":method,"params":params});
+            send(&mut guest, frame.clone());
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"r","error":{"code":"unauthorized","message":"Say hello with a paired device's token first"}})
+            );
+            assert!(requests.is_empty());
+            send(&mut phone, frame);
+            let until = Instant::now() + Duration::from_millis(300);
+            while requests.is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Ok(ask) = requests.try_recv() {
+                ask.answer
+                    .send(InventoryReply::Error(code, message.into()))
+                    .unwrap();
+            }
+            assert_eq!(
+                reply(&mut phone),
+                json!({"id":"r","error":{"code":code,"message":message}})
+            );
+        }
+    }
+
+    #[test]
+    fn session_history_uses_the_same_reply_channel_after_the_gpui_wait() {
+        let dir = folder("session-results");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        for (method, params, op, answer, expected) in [
+            (
+                "list_sessions",
+                json!({"workspaceId":"w1","cursor":"50"}),
+                InventoryOp::ListSessions {
+                    workspace_id: "w1".into(),
+                    cursor: Some("50".into()),
+                },
+                InventoryReply::Sessions(protocol::Sessions {
+                    sessions: vec![protocol::Session {
+                        id: "s1".into(),
+                        title: "History".into(),
+                        modified: "2024-02-29T23:59:59.456Z".into(),
+                        message_count: None,
+                        tab_id: Some("t1".into()),
+                    }],
+                    next_cursor: Some("100".into()),
+                }),
+                json!({"id":"r","result":{"sessions":[{"id":"s1","title":"History","modified":"2024-02-29T23:59:59.456Z","tabId":"t1"}],"nextCursor":"100"}}),
+            ),
+            (
+                "resume_session",
+                json!({"workspaceId":"w1","sessionId":"s1"}),
+                InventoryOp::ResumeSession {
+                    workspace_id: "w1".into(),
+                    session_id: "s1".into(),
+                },
+                InventoryReply::Resumed(protocol::Resumed {
+                    tab_id: "t1".into(),
+                    agent_ids: vec!["a1".into()],
+                }),
+                json!({"id":"r","result":{"tabId":"t1","agentIds":["a1"]}}),
+            ),
+        ] {
+            send(
+                &mut phone,
+                json!({"id":"r","method":method,"params":params}),
+            );
+            let until = Instant::now() + Duration::from_secs(1);
+            let ask = loop {
+                if let Ok(ask) = requests.try_recv() {
+                    break ask;
+                }
+                assert!(Instant::now() < until, "missing GPUI request for {method}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(ask.op, op);
+            assert!(ask.begin_scan());
+            if method == "list_sessions" {
+                std::thread::sleep(INVENTORY_WAIT + TICK);
+            } else {
+                ask.await_ui();
+            }
+            ask.answer.send(answer).unwrap();
+            assert_eq!(reply(&mut phone), expected);
+        }
+    }
+
+    #[test]
+    fn oversized_history_page_has_a_bounded_reply() {
+        let dir = folder("oversized-history");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        let request = |id| json!({"id":id,"method":"list_sessions","params":{"workspaceId":"w"}});
+        let id = "\0".repeat(256); // Six JSON bytes for each decoded byte.
+        let too_long = "x".repeat(MAX_FRAME - request("").to_string().len());
+        let bad = request(too_long.as_str());
+        assert_eq!(bad.to_string().len(), MAX_FRAME);
+        send(&mut phone, bad);
+        let rejected = phone.read().unwrap().into_text().unwrap();
+        assert!(rejected.len() <= MAX_FRAME, "{} bytes", rejected.len());
+        assert_eq!(
+            serde_json::from_str::<Value>(&rejected).unwrap(),
+            json!({"id":null,"error":{"code":"bad_request","message":"A request id must be at most 256 bytes"}})
+        );
+        assert!(requests.is_empty());
+
+        send(&mut phone, request(id.as_str()));
+        let until = Instant::now() + Duration::from_secs(1);
+        let ask = loop {
+            if let Ok(ask) = requests.try_recv() {
+                break ask;
+            }
+            assert!(Instant::now() < until, "missing GPUI request");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            ask.op,
+            InventoryOp::ListSessions {
+                workspace_id: "w".into(),
+                cursor: None
+            }
+        );
+        ask.answer
+            .send(InventoryReply::Sessions(protocol::Sessions {
+                sessions: vec![protocol::Session {
+                    id: "s".into(),
+                    title: "x".repeat(MAX_FRAME),
+                    modified: "2024-01-01T00:00:00.000Z".into(),
+                    message_count: Some(1),
+                    tab_id: None,
+                }],
+                next_cursor: None,
+            }))
+            .unwrap();
+        let fallback = phone.read().unwrap().into_text().unwrap();
+        assert!(fallback.len() <= MAX_FRAME, "{} bytes", fallback.len());
+        assert_eq!(
+            serde_json::from_str::<Value>(&fallback).unwrap(),
+            json!({"id":id,"error":{"code":"not_ready","message":"The session page exceeds the frame limit"}})
+        );
+    }
+
+    #[test]
+    fn oversized_request_ids_are_rejected_before_and_after_authentication() {
+        let dir = folder("request-id-limit");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        let mut phone = authenticate(&server);
+        let id = "x".repeat(257);
+        let denied = json!({"id":null,"error":{"code":"bad_request","message":"A request id must be at most 256 bytes"}});
+        send(
+            &mut guest,
+            json!({"id":id,"method":"hello","params":{"protocol":1,"token":"secret"}}),
+        );
+        assert_eq!(reply(&mut guest), denied);
+        send(&mut guest, json!({"id":"valid","method":"list_agents"}));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id":"valid","error":{"code":"unauthorized","message":"Say hello with a paired device's token first"}})
+        );
+        for client in [&mut guest, &mut phone] {
+            send(client, json!({"id":id,"method":"list_agents"}));
+            assert_eq!(reply(client), denied);
+        }
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn an_unresponsive_ui_returns_not_ready() {
+        let dir = folder("unresponsive-ui");
+        let (tx, _rx) = async_channel::bounded::<InventoryAsk>(1);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut client = authenticate(&server);
+        send(&mut client, json!({"id": "l", "method": "list_agents"}));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "l", "error": {"code": "not_ready", "message": "The desktop did not answer in time"}})
+        );
+    }
+
+    #[test]
+    fn inventory_events_reach_all_authenticated_phones_and_coalesce() {
+        let dir = folder("inventory-events");
+        let (server, shared, _, _) = start_sharing(&dir);
+        let mut first = authenticate(&server);
+        let mut second = authenticate(&server);
+        let mut guest = connect(&server);
+        let event = |name| protocol::Event::AgentsChanged {
+            workspaces: workspaces(name),
+        };
+        let publish = |name| shared.publish_inventory(workspaces(name));
+        publish("First");
+        for phone in [&mut first, &mut second] {
+            assert_eq!(reply(phone), json!(event("First")));
+        }
+        let earliest = Instant::now() + Duration::from_millis(500);
+        publish("Intermediate");
+        publish("Latest");
+        for phone in [&mut first, &mut second] {
+            assert_eq!(reply(phone), json!(event("Latest")));
+        }
+        // Allow for the time it took the client to read the prior event.
+        assert!(Instant::now() + Duration::from_millis(50) >= earliest);
+        send(&mut guest, json!({"id": "g", "method": "list_agents"}));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id": "g", "error": {"code": "unauthorized", "message": "Say hello with a paired device's token first"}})
+        );
+    }
+
+    fn follow_request(id: &str, method: &str, agent: &str) -> Value {
+        json!({"id": id, "method": method, "params": {"agentId": agent}})
+    }
+
+    fn conversation(id: u64, text: &str, running: bool) -> Arc<Conversation> {
+        Arc::new(Conversation {
+            id,
+            items: vec![gentle_core::remote::wire::Item::User {
+                text: text.into(),
+                truncated: false,
+            }],
+            running,
+        })
+    }
+
+    fn following_phone() -> (FixtureFolder, Server, Client, TranscriptSlot) {
+        let dir = folder("following");
+        let (tx, rx) = async_channel::bounded::<InventoryAsk>(1);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let slot = Arc::new(Mutex::new(conversation(42, "initial", false)));
+        let fake = slot.clone();
+        std::thread::spawn(move || {
+            while let Ok(ask) = rx.recv_blocking() {
+                let answer = match ask.op {
+                    InventoryOp::Follow(agent_id) if agent_id == "a1" => {
+                        InventoryReply::Following {
+                            agent_id,
+                            transcript: fake.clone(),
+                        }
+                    }
+                    InventoryOp::Follow(agent) => {
+                        InventoryReply::Error(ErrorCode::NotFound, format!("No agent {agent}"))
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                let _ = ask.answer.send(answer);
+            }
+        });
+        let client = authenticate(&server);
+        (dir, server, client, slot)
+    }
+
+    fn snapshot(epoch: u64, text: &str) -> Value {
+        json!({"event": "snapshot", "data": {"agentId": "a1", "epoch": epoch, "omitted": 0,
+            "items": [{"kind": "user", "text": text}]}})
+    }
+
+    fn patch(epoch: u64, text: &str, running: bool) -> Value {
+        json!({"event": "patch", "data": {"agentId": "a1", "epoch": epoch, "from": 0,
+            "items": [{"kind": "user", "text": text}], "running": running}})
+    }
+
+    fn subscribe(client: &mut Client) {
+        send(client, follow_request("s", "subscribe", "a1"));
+        assert_eq!(reply(client), json!({"id": "s", "result": {}}));
+        assert_eq!(reply(client), snapshot(1, "initial"));
+    }
+
+    #[test]
+    fn subscribe_needs_authentication_and_a_known_agent() {
+        let (_dir, server, mut phone, _) = following_phone();
+        let mut guest = connect(&server);
+        send(&mut guest, follow_request("s", "subscribe", "a1"));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id": "s", "error": {"code": "unauthorized",
+            "message":"Say hello with a paired device's token first"}})
+        );
+        send(&mut phone, follow_request("m", "subscribe", "missing"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id": "m", "error":{"code":"not_found","message":"No agent missing"}})
+        );
+        subscribe(&mut phone);
+    }
+
+    #[test]
+    fn subscribed_phone_gets_snapshot_then_patch_and_a_new_epoch() {
+        let (_dir, _server, mut phone, state) = following_phone();
+        subscribe(&mut phone);
+        *lock(&state) = conversation(42, "updated", true);
+        assert_eq!(reply(&mut phone), patch(1, "updated", true));
+        *lock(&state) = conversation(43, "updated", true);
+        assert_eq!(reply(&mut phone), snapshot(2, "updated"));
+        *lock(&state) = conversation(43, "updated", false);
+        assert_eq!(
+            reply(&mut phone),
+            json!({"event":"patch","data":{
+                "agentId":"a1", "epoch":2, "from":1, "items":[], "running":false,
+            }})
+        );
+    }
+
+    fn assert_no_transcript(client: &mut Client) {
+        let MaybeTlsStream::Plain(stream) = client.get_ref() else {
+            panic!("expected loopback TCP");
+        };
+        stream.set_read_timeout(Some(TICK * 2)).unwrap();
+        assert!(matches!(client.read(), Err(error) if idle(&error)));
+        let MaybeTlsStream::Plain(stream) = client.get_ref() else {
+            unreachable!()
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+    }
+
+    #[test]
+    fn unsubscribe_and_disconnect_are_local_to_each_phone() {
+        let (_dir, server, mut first, state) = following_phone();
+        let mut second = authenticate(&server);
+        subscribe(&mut first);
+        subscribe(&mut second);
+        send(&mut first, follow_request("u", "unsubscribe", "a1"));
+        assert_eq!(reply(&mut first), json!({"id":"u","result":{}}));
+        send(&mut first, follow_request("u", "unsubscribe", "missing"));
+        assert_eq!(reply(&mut first), json!({"id":"u","result":{}}));
+        *lock(&state) = conversation(42, "live", true);
+        assert_eq!(reply(&mut second), patch(1, "live", true));
+        assert_no_transcript(&mut first);
+        drop(second);
+        let mut reconnected = authenticate(&server);
+        assert_no_transcript(&mut reconnected);
+    }
+
+    #[test]
+    fn a_busy_subscribed_phone_gets_the_final_state_within_the_rate_cap() {
+        let (_dir, _server, mut phone, state) = following_phone();
+        subscribe(&mut phone);
+        let started = Instant::now();
+        *lock(&state) = conversation(42, "first", true);
+        // Wake the connection instead of relying on its 200 ms read tick.
+        phone.send(Message::Pong(Default::default())).unwrap();
+        assert_eq!(reply(&mut phone), patch(1, "first", true));
+        *lock(&state) = conversation(42, "intermediate", true);
+        *lock(&state) = conversation(42, "final", false);
+        phone.send(Message::Pong(Default::default())).unwrap();
+        assert_eq!(reply(&mut phone), patch(1, "final", false));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_no_transcript(&mut phone);
+    }
+
+    #[test]
+    fn remote_prompt() {
+        control_cases(
+            "prompt",
+            json!({"text":"!plain text"}),
+            &[None, Some(ErrorCode::NotFound), Some(ErrorCode::NotReady)],
+        );
+        control_cases("prompt", json!({"text":"/plain text"}), &[None]);
+    }
+
+    #[test]
+    fn remote_stop() {
+        control_cases(
+            "stop",
+            json!({}),
+            &[None, Some(ErrorCode::NotFound), Some(ErrorCode::NotReady)],
+        );
+    }
+
+    #[test]
+    fn remote_answer() {
+        control_cases(
+            "answer",
+            json!({"requestId":"req","value":"text"}),
+            &[
+                None,
+                Some(ErrorCode::NotFound),
+                Some(ErrorCode::StaleRequest),
+                Some(ErrorCode::BadRequest),
+            ],
+        );
+        control_cases(
+            "answer",
+            json!({"requestId":"req","confirmed":false}),
+            &[None],
+        );
+        control_cases(
+            "answer",
+            json!({"requestId":"req","cancelled":true}),
+            &[None],
+        );
+    }
+
+    #[test]
+    fn remote_permission_mode() {
+        for mode in ["normal", "auto", "yolo", "super-yolo"] {
+            control_cases("set_permission_mode", json!({"mode":mode}), &[None]);
+        }
+        control_cases(
+            "set_permission_mode",
+            json!({"mode":"normal"}),
+            &[
+                Some(ErrorCode::NotFound),
+                Some(ErrorCode::NotReady),
+                Some(ErrorCode::Unsupported),
+            ],
+        );
+    }
+
+    fn control_cases(method: &str, mut params: Value, errors: &[Option<ErrorCode>]) {
+        let dir = folder(method);
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        params["agentId"] = json!("a1");
+        for error in errors {
+            let (outcome, expected) = if let Some(code) = error {
+                (
+                    InventoryReply::Error(*code, "failed".into()),
+                    json!({"id":"r","error":{"code":code,"message":"failed"}}),
+                )
+            } else if method == "set_permission_mode" {
+                // Deliberately not an echo of the requested mode.
+                (
+                    InventoryReply::ModeSet(protocol::ModeSet {
+                        mode: gentle_core::gentle_state::PermissionMode::Yolo,
+                        persisted: false,
+                    }),
+                    json!({"id":"r","result":{"mode":"yolo","persisted":false}}),
+                )
+            } else {
+                (InventoryReply::Done, json!({"id":"r","result":{}}))
+            };
+            let frame = json!({"id":"r","method":method,"params":params});
+            let parsed = Request::parse(&frame.to_string()).unwrap();
+            send(&mut phone, frame);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if let Ok(ask) = requests.try_recv() {
+                    assert_eq!(ask.op, InventoryOp::Control(parsed.method));
+                    ask.answer.send(outcome).unwrap();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(reply(&mut phone), expected);
+        }
+    }
+
+    #[test]
+    fn a_dialog_burst_preserves_all_transitions_in_order() {
+        let dir = folder("dialog-burst");
+        let (_server, shared, _, _) = start_sharing(&dir);
+        let listener = shared.listen_dialogs(vec![]);
+        for index in 0..70 {
+            shared.publish_dialog(protocol::Event::DialogClosed {
+                agent_id: "a1".into(),
+                request_id: format!("req-{index}"),
+            });
+        }
+        assert!(!listener.receiver.is_closed());
+        for index in 0..70 {
+            let frame = listener.receiver.try_recv().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&frame).unwrap(),
+                json!({"event":"dialog_closed","data":{"agentId":"a1","requestId":format!("req-{index}")}})
+            );
+        }
+        assert!(listener.receiver.is_empty());
+    }
+
+    #[test]
+    fn a_large_editor_dialog_stays_within_the_frame_limit() {
+        let dir = folder("large-editor");
+        let (_server, shared, _, _) = start_sharing(&dir);
+        let listener = shared.listen_dialogs(vec![]);
+        for prefill in ["x".repeat(MAX_FRAME), "normal draft".into()] {
+            let expected = if prefill.len() == MAX_FRAME {
+                json!({"id":"req","title":"Edit","kind":"editor",
+                    "prefill":"x".repeat(16 * 1024),"truncated":true})
+            } else {
+                json!({"id":"req","title":"Edit","kind":"editor","prefill":prefill})
+            };
+            shared.publish_dialog(protocol::Event::DialogOpened {
+                agent_id: "a1".into(),
+                dialog: protocol::Dialog::fit(
+                    "a1",
+                    "req".into(),
+                    "Edit".into(),
+                    protocol::DialogKind::Editor {
+                        prefill: Some(prefill),
+                    },
+                    None,
+                )
+                .unwrap(),
+            });
+            let frame = listener.receiver.try_recv().unwrap();
+            assert!(frame.len() <= MAX_FRAME, "frame was {} bytes", frame.len());
+            assert_eq!(
+                serde_json::from_str::<Value>(&frame).unwrap(),
+                json!({"event":"dialog_opened","data":{"agentId":"a1","dialog":expected}})
+            );
+        }
+    }
+
+    #[test]
+    fn remote_dialog_events() {
+        let dir = folder("dialogs");
+        let (server, shared, _, _) = start_sharing(&dir);
+        let mut first = authenticate(&server);
+        let mut second = authenticate(&server);
+        let mut unpaired = connect(&server);
+        shared.publish_dialog(protocol::Event::DialogOpened {
+            agent_id: "a1".into(),
+            dialog: protocol::Dialog::fit(
+                "a1",
+                "req".into(),
+                "Confirm".into(),
+                protocol::DialogKind::Confirm {
+                    message: "Proceed?".into(),
+                },
+                Some(25),
+            )
+            .unwrap(),
+        });
+        shared.publish_dialog(protocol::Event::DialogClosed {
+            agent_id: "a1".into(),
+            request_id: "req".into(),
+        });
+        for phone in [&mut first, &mut second] {
+            assert_eq!(
+                reply(phone),
+                json!({"event":"dialog_opened","data":{"agentId":"a1","dialog":{"id":"req","kind":"confirm","title":"Confirm","message":"Proceed?","timeoutMs":25}}})
+            );
+            assert_eq!(
+                reply(phone),
+                json!({"event":"dialog_closed","data":{"agentId":"a1","requestId":"req"}})
+            );
+        }
+        send(&mut unpaired, hello("secret"));
+        assert_eq!(reply(&mut unpaired)["result"]["device"]["id"], "d1");
+        send(
+            &mut unpaired,
+            json!({"id":"after","method":"unsubscribe","params":{"agentId":"a1"}}),
+        );
+        assert_eq!(reply(&mut unpaired), json!({"id":"after","result":{}}));
+    }
+
+    #[test]
+    fn authentication_replays_only_pending_dialogs_before_live_transitions() {
+        for opening in [hello("secret"), pair("qr-code")] {
+            let dir = folder("pending-dialogs");
+            let (tx, _rx) = async_channel::bounded(INVENTORY_QUEUE);
+            let mut workspaces = oversized_inventory(false).workspaces;
+            let agent = &mut workspaces[0].tabs[0].agents[0];
+            agent.dialogs.reverse();
+            let confirm = |id: &str| {
+                protocol::Dialog::fit(
+                    &agent.id,
+                    id.into(),
+                    "Confirm".into(),
+                    protocol::DialogKind::Confirm {
+                        message: "Proceed?".into(),
+                    },
+                    None,
+                )
+                .unwrap()
+            };
+            let (gone, third) = (confirm("gone"), confirm("third"));
+            let opened = |dialog| protocol::Event::DialogOpened {
+                agent_id: "a1".into(),
+                dialog,
+            };
+            let first_two = agent.dialogs.clone();
+            agent.dialogs.insert(0, gone.clone());
+            let pending = Arc::new(Mutex::new(workspaces));
+            let (server, shared, asked, _) = start_with_pending_dialogs(&dir, tx, pending.clone());
+            shared.publish_dialog(opened(gone));
+            let mut client = connect(&server);
+            {
+                let mut pending = lock(&pending);
+                pending[0].tabs[0].agents[0].dialogs.remove(0);
+                shared.publish_dialog(protocol::Event::DialogClosed {
+                    agent_id: "a1".into(),
+                    request_id: "gone".into(),
+                });
+            }
+
+            let approving = (opening["method"] == "pair").then(|| {
+                *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+                answer_next(asked, true)
+            });
+            send(&mut client, opening.clone());
+            let auth = reply(&mut client);
+            assert_eq!(auth["id"], opening["id"]);
+            assert!(auth["result"]["device"]["id"].is_string());
+            if let Some(approving) = approving {
+                approving.join().unwrap();
+                assert!(auth["result"]["token"].is_string());
+            }
+
+            {
+                let mut pending = lock(&pending);
+                pending[0].tabs[0].agents[0].dialogs.push(third.clone());
+                shared.publish_dialog(opened(third.clone()));
+            }
+            for dialog in first_two.into_iter().chain([third]) {
+                let frame = reply(&mut client);
+                assert_eq!(frame["event"], "dialog_opened");
+                assert_eq!(frame["data"]["dialog"]["id"], dialog.id);
+                assert_eq!(frame, json!(opened(dialog)));
+            }
+            send(&mut client, follow_request("after", "unsubscribe", "a1"));
+            assert_eq!(reply(&mut client), json!({"id":"after","result":{}}));
+        }
+    }
+
+    #[test]
+    fn pair_seed_timeout_leaves_no_device() {
+        let dir = folder("pair-seed-timeout");
+        let store = dir.join("remote-devices.json");
+        let before = std::fs::read(&store).unwrap();
+        let (tx, _rx) = async_channel::bounded(INVENTORY_QUEUE);
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let pause_seed = lock(&pending); // Hold the mock UI at the replay snapshot.
+        let (server, shared, asked, saved) = start_with_pending_dialogs(&dir, tx, pending.clone());
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let approving = answer_next(asked, true);
+        let mut client = connect(&server);
+        send(&mut client, pair("qr-code"));
+        match client.read() {
+            Ok(Message::Close(_)) => {}
+            Err(error) if !idle(&error) => {}
+            other => panic!("expected disconnect before any auth reply, got {other:?}"),
+        }
+        drop(pause_seed);
+        approving.join().unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+        assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn a_save_failure_refuses_pairing_without_notifying() {
+        let dir = folder("pair-save-failure");
+        let store = dir.join("remote-devices.json");
+        let damaged = b"{";
+        std::fs::write(&store, damaged).unwrap();
+        let (server, shared, asked, saved) = start_sharing(&dir);
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let approving = answer_next(asked, true);
+        let mut client = connect(&server);
+        send(&mut client, pair("qr-code"));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id":"p","error":{"code":"pairing_refused","message":"This computer can't save devices"}})
+        );
+        assert_eq!(closed_with(&mut client), CloseCode::from(close::PAIRING));
+        approving.join().unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), damaged);
+        assert!(saved.is_empty());
+        assert!(lock(&shared.dialog_listeners).is_empty());
+    }
+
+    #[test]
+    fn a_paired_token_is_welcomed() {
+        let dir = folder("welcome");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, hello("secret"));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "h", "result": {"device": {"id": "d1"}, "desktop": {"name": "Osdy's Mac", "version": "9.9.9"}}})
+        );
+    }
+
+    #[test]
+    fn an_unknown_token_is_refused_and_closed() {
+        let dir = folder("unknown");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, hello("guess"));
+        let error = reply(&mut client);
+        assert_eq!(
+            (&error["id"], &error["error"]["code"]),
+            (&json!("h"), &json!("unauthorized"))
+        );
+        assert_eq!(closed_with(&mut client), CloseCode::from(4001));
+        // Without a device store, no token is valid.
+        std::fs::remove_file(dir.join("remote-devices.json")).unwrap();
+        let mut client = connect(&server);
+        send(&mut client, hello("secret"));
+        assert_eq!(reply(&mut client)["error"]["code"], "unauthorized");
+        assert_eq!(closed_with(&mut client), CloseCode::from(4001));
+    }
+
+    #[test]
+    fn another_protocol_version_is_refused_with_the_supported_ones() {
+        let dir = folder("version");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(
+            &mut client,
+            json!({"id": "h", "method": "hello", "params": {"protocol": 2, "token": "secret"}}),
+        );
+        let error = reply(&mut client);
+        assert_eq!(error["error"]["code"], "unsupported_protocol");
+        assert_eq!(error["error"]["data"], json!({"supported": [1]}));
+        assert_eq!(closed_with(&mut client), CloseCode::from(4003));
+    }
+
+    #[test]
+    fn requests_before_hello_are_unauthorized() {
+        let dir = folder("before");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, json!({"id": "1", "method": "list_agents"}));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "1", "error": {"code": "unauthorized", "message": "Say hello with a paired device's token first"}})
+        );
+        // The connection stays open for the hello.
+        send(&mut client, hello("secret"));
+        assert_eq!(reply(&mut client)["result"]["device"]["id"], "d1");
+    }
+
+    #[test]
+    fn a_malformed_frame_is_a_bad_request() {
+        let dir = folder("malformed");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        client.send(Message::text("hello?")).unwrap();
+        let error = reply(&mut client);
+        assert_eq!(
+            (&error["id"], &error["error"]["code"]),
+            (&Value::Null, &json!("bad_request"))
+        );
+    }
+
+    #[test]
+    fn pairing_without_an_open_qr_is_refused() {
+        let dir = folder("pair");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(
+            &mut client,
+            json!({"id": "p", "method": "pair", "params": {"protocol": 1, "code": "c", "device": {"name": "Pixel", "platform": "android"}}}),
+        );
+        assert_eq!(reply(&mut client)["error"]["code"], "pairing_expired");
+        assert_eq!(closed_with(&mut client), CloseCode::from(4002));
+    }
+
+    #[test]
+    fn an_allowed_phone_is_saved_and_can_say_hello() {
+        let dir = folder("pair-allowed");
+        let (server, shared, asked, heard) = start_sharing(&dir);
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let screen = answer_next(asked, true);
+        let mut client = connect(&server);
+        send(&mut client, pair("qr-code"));
+        let paired = reply(&mut client);
+        // The screen hears that a phone was saved.
+        assert_eq!(heard.try_recv(), Ok(Change::Paired));
+        assert_eq!(
+            screen.join().unwrap(),
+            DeviceInfo {
+                name: "Galaxy".into(),
+                platform: gentle_core::remote::protocol::Platform::Android
+            }
+        );
+        let token = paired["result"]["token"].as_str().unwrap().to_owned();
+        let id = paired["result"]["device"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(token.len(), 43);
+        assert_eq!(
+            paired["result"]["desktop"],
+            json!({"name": "Osdy's Mac", "version": "9.9.9"})
+        );
+        // The connection is authenticated: subscribe reaches the desktop
+        // request path, but this fixture has no UI to answer it.
+        send(&mut client, follow_request("2", "subscribe", "a1"));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "2", "error": {"code": "not_ready", "message": "The desktop did not answer in time"}})
+        );
+        // The store keeps the token's hash, never the token.
+        let store = std::fs::read_to_string(dir.join("remote-devices.json")).unwrap();
+        assert!(!store.contains(&token));
+        let saved = super::super::devices::read(&dir.join("remote-devices.json")).unwrap();
+        let device = saved.find(&token_hash(&token)).unwrap();
+        assert_eq!(
+            (device.id.as_str(), device.name.as_str()),
+            (id.as_str(), "Galaxy")
+        );
+        assert_eq!(saved.devices.len(), 2);
+        // A new connection says hello with the token.
+        let mut again = connect(&server);
+        send(&mut again, hello(&token));
+        assert_eq!(reply(&mut again)["result"]["device"]["id"], json!(id));
+    }
+
+    #[test]
+    fn a_refused_phone_is_closed_and_not_saved() {
+        let dir = folder("pair-refused");
+        let (server, shared, asked, heard) = start_sharing(&dir);
+        let store = dir.join("remote-devices.json");
+        let before = std::fs::read(&store).unwrap();
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let screen = answer_next(asked, false);
+        let mut client = connect(&server);
+        send(&mut client, pair("qr-code"));
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "p", "error": {"code": "pairing_refused", "message": "Pairing was refused on the computer"}})
+        );
+        assert_eq!(closed_with(&mut client), CloseCode::from(4002));
+        screen.join().unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+        assert!(heard.is_empty());
+    }
+
+    #[test]
+    fn a_qr_code_pairs_once_and_a_wrong_code_is_not_asked() {
+        let dir = folder("pair-once");
+        let (server, shared, asked, _heard) = start_sharing(&dir);
+        *lock(&shared.pairing) = Some(Pairing::open("qr-code".into(), now_ms()));
+        let mut wrong = connect(&server);
+        send(&mut wrong, pair("guess"));
+        assert_eq!(reply(&mut wrong)["error"]["code"], "pairing_expired");
+        assert_eq!(closed_with(&mut wrong), CloseCode::from(4002));
+        assert!(asked.is_empty());
+        let screen = answer_next(asked, true);
+        let mut first = connect(&server);
+        send(&mut first, pair("qr-code"));
+        assert!(reply(&mut first)["result"]["token"].is_string());
+        screen.join().unwrap();
+        let mut second = connect(&server);
+        send(&mut second, pair("qr-code"));
+        assert_eq!(reply(&mut second)["error"]["code"], "pairing_expired");
+        assert_eq!(closed_with(&mut second), CloseCode::from(4002));
+    }
+
+    #[test]
+    fn a_revoked_device_is_disconnected() {
+        let dir = folder("revoked");
+        let (server, shared, _asked, _heard) = start_sharing(&dir);
+        let mut client = connect(&server);
+        send(&mut client, hello("secret"));
+        reply(&mut client);
+        lock(&shared.revoked).insert("d1".into());
+        assert_eq!(closed_with(&mut client), CloseCode::from(4001));
+    }
+
+    #[test]
+    fn only_the_v1_path_is_served() {
+        let dir = folder("path");
+        let server = start(&dir);
+        let refused = tungstenite::connect(format!("ws://{}/v2", server.address()));
+        let Err(tungstenite::Error::Http(response)) = refused else {
+            panic!("expected an HTTP refusal, got {refused:?}");
+        };
+        assert_eq!(response.status(), 404);
+    }
+
+    #[test]
+    fn requests_before_hello_are_unauthorized_even_with_bad_params() {
+        let dir = folder("auth-before-params");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        let store = dir.join("remote-devices.json");
+        let before = std::fs::read(&store).unwrap();
+        send(
+            &mut client,
+            json!({"id": "p", "method": "prompt", "params": {}}),
+        );
+        assert_eq!(
+            reply(&mut client),
+            json!({"id": "p", "error": {"code": "unauthorized", "message": "Say hello with a paired device's token first"}})
+        );
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+    }
+
+    #[test]
+    fn a_connection_without_hello_closes_with_4008() {
+        let dir = folder("hello-deadline");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        if let MaybeTlsStream::Plain(stream) = client.get_ref() {
+            stream
+                .set_read_timeout(Some(HELLO_WITHIN + Duration::from_secs(2)))
+                .unwrap();
+        }
+        assert_eq!(closed_with(&mut client), CloseCode::from(4008));
+    }
+
+    #[test]
+    fn a_binary_frame_is_refused() {
+        let dir = folder("binary");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, hello("secret"));
+        reply(&mut client);
+        client.send(Message::binary(vec![1, 2, 3])).unwrap();
+        assert_eq!(closed_with(&mut client), CloseCode::Unsupported);
+    }
+
+    #[test]
+    fn stopping_shuts_down_every_registered_socket() {
+        assert_registered_socket_closes(false);
+    }
+
+    #[test]
+    fn revoking_shuts_down_the_registered_socket() {
+        assert_registered_socket_closes(true);
+    }
+
+    // Keep the worker's side open without running a protocol handler: this
+    // tests the accept thread's fallback independently of graceful close.
+    fn assert_registered_socket_closes(revoke: bool) {
+        use std::io::Read;
+
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let listener = TcpListener::bind(address).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (worker, _) = listener.accept().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let connections = Arc::new(Mutex::new(HashMap::from([(
+            0,
+            Conn {
+                stream: worker.try_clone().unwrap(),
+                device: Some("d1".into()),
+                doomed_since: None,
+            },
+        )])));
+        let identity = Identity {
+            devices: None,
+            desktop: Desktop {
+                name: String::new(),
+                version: String::new(),
+            },
+            shared: Arc::new(Shared {
+                inventory: async_channel::bounded(INVENTORY_QUEUE).0,
+                dialog_listeners: Default::default(),
+                latest_inventory: Mutex::new(None),
+                transcripts: Default::default(),
+                pairing: Mutex::new(None),
+                asks: async_channel::unbounded().0,
+                changed: async_channel::unbounded().0,
+                connections: Default::default(),
+                revoked: Mutex::new(if revoke {
+                    HashSet::from(["d1".into()])
+                } else {
+                    HashSet::new()
+                }),
+            }),
+        };
+        let stop = Arc::new(AtomicBool::new(!revoke));
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| accept(listener, &identity, &stop, connections));
+            let result = client.read(&mut [0]);
+            stop.store(true, Ordering::Relaxed);
+            result
+        });
+        assert_eq!(result.unwrap(), 0);
+        drop(worker);
+    }
+
+    struct StalledWrite<F> {
+        writes: usize,
+        on_retry: F,
+    }
+
+    impl<F> io::Read for StalledWrite<F> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("delivery unexpectedly read from the phone");
+        }
+    }
+
+    impl<F: FnMut()> io::Write for StalledWrite<F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes == 1 {
+                assert_eq!(bytes, b"\x81\x05reply");
+                return Ok(1);
+            }
+            // The first timeout interrupts send; subsequent writes are flush retries.
+            assert_eq!(bytes, b"\x05reply");
+            if self.writes > 2 {
+                (self.on_retry)();
+            }
+            Err(ErrorKind::TimedOut.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("the stalled write finished");
+        }
+    }
+
+    fn assert_stalled_write_drops(mut on_retry: impl FnMut(&AtomicBool, &Shared)) -> Duration {
+        let stop = AtomicBool::new(false);
+        let shared = sharing_state(
+            async_channel::bounded(INVENTORY_QUEUE).0,
+            async_channel::unbounded().0,
+            async_channel::unbounded().0,
+        );
+        let mut socket = WebSocket::from_raw_socket(
+            StalledWrite {
+                writes: 0,
+                on_retry: || on_retry(&stop, &shared),
+            },
+            tungstenite::protocol::Role::Server,
+            None,
+        );
+        let started = Instant::now();
+        assert!(
+            !deliver(
+                &mut socket,
+                Message::text("reply"),
+                &stop,
+                Some("d1"),
+                &shared,
+            ),
+            "delivery did not drop the stalled phone"
+        );
+        assert!(
+            socket.get_ref().writes >= 3,
+            "the partial write was not retried"
+        );
+        started.elapsed()
+    }
+
+    #[test]
+    fn turning_off_drops_a_phone_that_stopped_reading() {
+        let elapsed = assert_stalled_write_drops(|stop, _| {
+            assert!(!stop.swap(true, Ordering::Relaxed), "retried after stop");
+        });
+        assert!(elapsed < GRACE);
+    }
+
+    #[test]
+    fn revoking_drops_a_stalled_phone_within_grace() {
+        let elapsed = assert_stalled_write_drops(|_, shared| {
+            assert!(
+                lock(&shared.revoked).insert("d1".into()),
+                "retried after revoke"
+            );
+        });
+        assert!(elapsed < GRACE);
+    }
+
+    /// A phone sending a frame a byte at a time keeps the desktop's read
+    /// busy; turning off still ends the connection after the grace.
+    #[test]
+    fn a_trickling_frame_cannot_outlive_turning_off() {
+        use std::io::{Read as _, Write as _};
+        let dir = folder("trickle");
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, hello("secret"));
+        reply(&mut client);
+        let MaybeTlsStream::Plain(stream) = client.get_ref() else {
+            unreachable!()
+        };
+        let (mut writer, mut reader) = (stream.try_clone().unwrap(), stream.try_clone().unwrap());
+        // A masked text frame declaring 1000 bytes, then its payload slowly.
+        writer
+            .write_all(&[0x81, 0x80 | 126, 0x03, 0xE8, 1, 2, 3, 4])
+            .unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..600 {
+                if writer.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        drop(server);
+        reader
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let deadline = Instant::now() + GRACE + Duration::from_secs(3);
+        let mut buffer = [0; 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the trickling phone is still connected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_stalled_10_seconds_drops_the_phone() {
+        let started = Instant::now();
+        let timeout = Duration::from_secs(10);
+        let elapsed = assert_stalled_write_drops(|_, _| {
+            assert!(
+                started.elapsed() < timeout + GRACE,
+                "delivery did not time out"
+            );
+            std::thread::sleep(TICK);
+        });
+        assert!(elapsed >= timeout, "delivery timed out too early");
+    }
+
+    #[test]
+    fn dropping_the_server_closes_its_connections() {
+        let dir = folder("drop");
+        let server = start(&dir);
+        let address = server.address();
+        let mut client = connect(&server);
+        send(&mut client, hello("secret"));
+        reply(&mut client);
+        drop(server);
+        assert_eq!(closed_with(&mut client), CloseCode::Away);
+        // Nothing listens there any more.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(address).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "still listening");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}

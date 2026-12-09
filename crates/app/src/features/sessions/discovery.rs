@@ -61,8 +61,12 @@ fn candidate_files(agent_home: &Path, cwd: &Path, scope: Scope) -> (Vec<PathBuf>
     }
 }
 
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
 /// Sessions for `scope`, newest first. Blocking: call off the UI thread.
-pub(super) fn list_sessions(agent_home: &Path, cwd: &Path, scope: Scope) -> Vec<SessionSummary> {
+pub(crate) fn list_sessions(agent_home: &Path, cwd: &Path, scope: Scope) -> Vec<SessionSummary> {
     let (files, filter_cwd) = candidate_files(agent_home, cwd, scope);
     let mut sessions: Vec<SessionSummary> = read_summaries(&files)
         .into_iter()

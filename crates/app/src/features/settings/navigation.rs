@@ -20,6 +20,7 @@ pub(crate) enum SettingsPage {
     Agents,
     Models,
     Devices,
+    RemoteAccess,
     Integrations,
     Notifications,
     OsdyPal,
@@ -29,12 +30,13 @@ pub(crate) enum SettingsPage {
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
         Self::Appearance,
         Self::Agents,
         Self::Models,
         Self::Devices,
+        Self::RemoteAccess,
         Self::Integrations,
         Self::Notifications,
         Self::OsdyPal,
@@ -50,6 +52,7 @@ impl SettingsPage {
             Self::Agents => "settings-nav-agents",
             Self::Models => "settings-nav-models",
             Self::Devices => "settings-nav-devices",
+            Self::RemoteAccess => "settings-nav-remote-access",
             Self::Integrations => "settings-nav-integrations",
             Self::Notifications => "settings-nav-notifications",
             Self::OsdyPal => "settings-nav-osdy-pal",
@@ -69,7 +72,8 @@ impl SettingsPage {
             Self::Appearance => "Appearance",
             Self::Agents => "Agents",
             Self::Models => "Models",
-            Self::Devices => "Devices",
+            Self::Devices => "Emulators",
+            Self::RemoteAccess => "Devices",
             Self::Integrations => "Integrations",
             Self::Notifications => "Notifications",
             Self::OsdyPal => "Osdy Pal",
@@ -89,7 +93,8 @@ impl SettingsPage {
             Self::Appearance => "Theme and window appearance",
             Self::Agents => "Agent behavior and background work",
             Self::Models => "Model and profile defaults",
-            Self::Devices => "Development devices and the browser",
+            Self::Devices => "Emulators, simulators and the browser",
+            Self::RemoteAccess => "Follow your agents from Osdy Code Go",
             Self::Integrations => "Companions and external tools",
             Self::Notifications => "Alerts and notification preferences",
             Self::OsdyPal => "A companion for the visible tab's agent.",
@@ -99,20 +104,23 @@ impl SettingsPage {
         }
     }
 
-    pub fn icon(self) -> IconName {
-        match self {
+    pub fn icon(self) -> Icon {
+        Icon::new(match self {
             Self::General => IconName::Settings,
             Self::Appearance => IconName::Sparkles,
             Self::Agents => IconName::ShieldCheck,
             Self::Models => IconName::Cpu,
             Self::Devices => IconName::Smartphone,
+            Self::RemoteAccess => {
+                return Icon::empty().path(crate::shared::assets::DEVICES_ICON);
+            }
             Self::Integrations => IconName::Bot,
             Self::Notifications => IconName::Bell,
             Self::OsdyPal => IconName::PawPrint,
             Self::Updates => IconName::RefreshCw,
             Self::Extensions => IconName::Layers,
             Self::About => IconName::Info,
-        }
+        })
     }
 
     /// Search covers the visible category and commonly used setting names.
@@ -132,7 +140,10 @@ impl SettingsPage {
                 "model models provider providers thinking effort profile profiles routing default scoped sign-ins authentication claude bridge pro max code manage"
             }
             Self::Devices => {
-                "devices device discovery phone android emulator ios simulator switches node ffmpeg sdk agent access browser browsers web page pages link links url open external default system safari chrome chromium canary arc dia firefox zen librewolf brave edge opera vivaldi orion inside app"
+                "emulators emuladores simulators simuladores device discovery android emulator ios simulator switches node ffmpeg sdk agent access browser browsers web page pages link links url open external default system safari chrome chromium canary arc dia firefox zen librewolf brave edge opera vivaldi orion inside app"
+            }
+            Self::RemoteAccess => {
+                "devices device dispositivos remote access phone phones paired mobile osdy code go tailscale bridge qr pair pairing acceso remoto celular móvil vincular"
             }
             Self::Integrations => {
                 "mcp servers maestro ui testing codegraph useful extras útiles music gentle stream player instruments soundfont external tools integrations"
@@ -242,7 +253,7 @@ fn navigation_items(selected: SettingsPage, query: &str, cx: &mut Context<Settin
                                     gpui_kit::transparent_black()
                                 }),
                         )
-                        .child(Icon::new(page.icon()).small().text_color(if active {
+                        .child(page.icon().small().text_color(if active {
                             ui::accent()
                         } else {
                             ui::muted()
@@ -350,11 +361,12 @@ mod tests {
                 "settings page without description"
             );
         }
-        assert_eq!(ids.len(), 11);
-        assert_eq!(SettingsPage::ALL[7], SettingsPage::OsdyPal);
-        assert_eq!(SettingsPage::ALL[8], SettingsPage::Extensions);
-        assert_eq!(SettingsPage::ALL[9], SettingsPage::Updates);
-        assert_eq!(SettingsPage::ALL[10], SettingsPage::About);
+        assert_eq!(ids.len(), 12);
+        assert_eq!(SettingsPage::ALL[5], SettingsPage::RemoteAccess);
+        assert_eq!(SettingsPage::ALL[8], SettingsPage::OsdyPal);
+        assert_eq!(SettingsPage::ALL[9], SettingsPage::Extensions);
+        assert_eq!(SettingsPage::ALL[10], SettingsPage::Updates);
+        assert_eq!(SettingsPage::ALL[11], SettingsPage::About);
     }
 
     #[test]
