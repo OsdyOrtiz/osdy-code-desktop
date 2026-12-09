@@ -995,7 +995,7 @@ fn paired(store: Option<&Path>, token: &str) -> Option<String> {
 /// Send `message`, a tick at a time so a phone that stops reading can't hold
 /// the thread: `false` (drop the connection) on stop, revoke, or write timeout.
 fn deliver(
-    socket: &mut WebSocket<TcpStream>,
+    socket: &mut WebSocket<impl std::io::Read + std::io::Write>,
     message: Message,
     stop: &AtomicBool,
     device: Option<&str>,
@@ -1037,6 +1037,7 @@ fn close(socket: &mut WebSocket<TcpStream>, code: CloseCode, reason: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::TcpStream;
     use std::path::Path;
     use std::time::Duration;
@@ -1094,6 +1095,24 @@ mod tests {
         start_with_pending_dialogs(dir, inventory, Arc::default())
     }
 
+    fn sharing_state(
+        inventory: async_channel::Sender<InventoryAsk>,
+        asks: async_channel::Sender<Ask>,
+        changed: async_channel::Sender<Change>,
+    ) -> Shared {
+        Shared {
+            inventory,
+            dialog_listeners: Default::default(),
+            latest_inventory: Mutex::new(None),
+            transcripts: Default::default(),
+            pairing: Mutex::new(None),
+            asks,
+            changed,
+            revoked: Mutex::new(HashSet::new()),
+            connections: Default::default(),
+        }
+    }
+
     fn start_with_pending_dialogs(
         dir: &Path,
         inventory: async_channel::Sender<InventoryAsk>,
@@ -1106,18 +1125,8 @@ mod tests {
     ) {
         let (changed, heard) = async_channel::unbounded();
         let (asks, asked) = async_channel::unbounded();
-        let (requests, ui) = async_channel::bounded::<InventoryAsk>(INVENTORY_QUEUE);
-        let shared = Arc::new(Shared {
-            inventory: requests,
-            dialog_listeners: Default::default(),
-            latest_inventory: Mutex::new(None),
-            transcripts: Default::default(),
-            pairing: Mutex::new(None),
-            asks,
-            changed,
-            revoked: Mutex::new(HashSet::new()),
-            connections: Default::default(),
-        });
+        let (requests, ui) = async_channel::bounded(INVENTORY_QUEUE);
+        let shared = Arc::new(sharing_state(requests, asks, changed));
         let weak = Arc::downgrade(&shared);
         std::thread::spawn(move || {
             while let Ok(ask) = ui.recv_blocking() {
@@ -2862,55 +2871,87 @@ mod tests {
         drop(worker);
     }
 
-    /// A paired phone that sends until the desktop's replies back up.
-    fn stalled(server: &Server) -> Client {
-        let mut client = connect(server);
-        send(&mut client, hello("secret"));
-        reply(&mut client);
-        if let MaybeTlsStream::Plain(stream) = client.get_ref() {
-            stream
-                .set_write_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-        }
-        // Each answer echoes the id, so the replies fill both buffers.
-        let id = "x".repeat(512 * 1024);
-        let frame = json!({"id": id, "method": "list_agents"}).to_string();
-        while client.send(Message::text(frame.clone())).is_ok() {}
-        client
+    struct StalledWrite<F> {
+        writes: usize,
+        on_retry: F,
     }
 
-    /// Reading what was left: the desktop dropped the connection mid-write
-    /// instead of finishing it and closing politely.
-    fn assert_dropped(client: &mut Client) {
-        loop {
-            match client.read() {
-                Ok(Message::Close(frame)) => panic!("the stalled write finished: {frame:?}"),
-                Ok(_) => {}
-                Err(error) if idle(&error) => panic!("the phone is still connected"),
-                Err(_) => return,
-            }
+    impl<F> io::Read for StalledWrite<F> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("delivery unexpectedly read from the phone");
         }
+    }
+
+    impl<F: FnMut()> io::Write for StalledWrite<F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes == 1 {
+                assert_eq!(bytes, b"\x81\x05reply");
+                return Ok(1);
+            }
+            // The first timeout interrupts send; subsequent writes are flush retries.
+            assert_eq!(bytes, b"\x05reply");
+            if self.writes > 2 {
+                (self.on_retry)();
+            }
+            Err(ErrorKind::TimedOut.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("the stalled write finished");
+        }
+    }
+
+    fn assert_stalled_write_drops(mut on_retry: impl FnMut(&AtomicBool, &Shared)) -> Duration {
+        let stop = AtomicBool::new(false);
+        let shared = sharing_state(
+            async_channel::bounded(INVENTORY_QUEUE).0,
+            async_channel::unbounded().0,
+            async_channel::unbounded().0,
+        );
+        let mut socket = WebSocket::from_raw_socket(
+            StalledWrite {
+                writes: 0,
+                on_retry: || on_retry(&stop, &shared),
+            },
+            tungstenite::protocol::Role::Server,
+            None,
+        );
+        let started = Instant::now();
+        assert!(
+            !deliver(
+                &mut socket,
+                Message::text("reply"),
+                &stop,
+                Some("d1"),
+                &shared,
+            ),
+            "delivery did not drop the stalled phone"
+        );
+        assert!(
+            socket.get_ref().writes >= 3,
+            "the partial write was not retried"
+        );
+        started.elapsed()
     }
 
     #[test]
     fn turning_off_drops_a_phone_that_stopped_reading() {
-        let dir = folder("stalled-off");
-        let server = start(&dir);
-        let mut client = stalled(&server);
-        drop(server);
-        std::thread::sleep(Duration::from_secs(2));
-        assert_dropped(&mut client);
+        let elapsed = assert_stalled_write_drops(|stop, _| {
+            assert!(!stop.swap(true, Ordering::Relaxed), "retried after stop");
+        });
+        assert!(elapsed < GRACE);
     }
 
     #[test]
     fn revoking_drops_a_stalled_phone_within_grace() {
-        let dir = folder("stalled-revoked");
-        let (server, shared, _asked, _heard) = start_sharing(&dir);
-        let mut client = stalled(&server);
-        lock(&shared.revoked).insert("d1".into());
-        std::thread::sleep(GRACE + Duration::from_secs(1));
-        assert_dropped(&mut client);
-        drop(server);
+        let elapsed = assert_stalled_write_drops(|_, shared| {
+            assert!(
+                lock(&shared.revoked).insert("d1".into()),
+                "retried after revoke"
+            );
+        });
+        assert!(elapsed < GRACE);
     }
 
     /// A phone sending a frame a byte at a time keeps the desktop's read
@@ -2962,12 +3003,16 @@ mod tests {
 
     #[test]
     fn a_write_stalled_10_seconds_drops_the_phone() {
-        let dir = folder("stalled-on");
-        let server = start(&dir);
-        let mut client = stalled(&server);
-        std::thread::sleep(WRITE_WITHIN + Duration::from_secs(3));
-        assert_dropped(&mut client);
-        drop(server);
+        let started = Instant::now();
+        let timeout = Duration::from_secs(10);
+        let elapsed = assert_stalled_write_drops(|_, _| {
+            assert!(
+                started.elapsed() < timeout + GRACE,
+                "delivery did not time out"
+            );
+            std::thread::sleep(TICK);
+        });
+        assert!(elapsed >= timeout, "delivery timed out too early");
     }
 
     #[test]

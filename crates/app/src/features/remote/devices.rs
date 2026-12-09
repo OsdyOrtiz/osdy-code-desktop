@@ -77,6 +77,7 @@ mod tests {
     use gentle_core::remote::protocol::Platform;
 
     use super::*;
+    use crate::features::remote::FixtureFolder;
 
     fn device(id: &str) -> Device {
         Device {
@@ -90,19 +91,9 @@ mod tests {
         }
     }
 
-    fn folder(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "osdy-remote-devices-{name}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn pairing_and_revoking_are_saved() {
-        let dir = folder("save");
+        let dir = FixtureFolder::new("devices-save");
         let path = dir.join("data").join("remote-devices.json");
         assert_eq!(read(&path).unwrap(), Devices::default());
         add(&path, device("a")).unwrap();
@@ -111,18 +102,16 @@ mod tests {
         assert_eq!(remove(&path, "a"), Ok(false));
         let saved = read(&path).unwrap();
         assert_eq!(saved.devices, vec![device("b")]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_misspelled_device_list_is_not_overwritten() {
-        let dir = folder("misspelled");
+        let dir = FixtureFolder::new("devices-misspelled");
         let path = dir.join("remote-devices.json");
         let original = serde_json::json!({"devicse": [device("old")]}).to_string();
         std::fs::write(&path, &original).unwrap();
         let result = add(&path, device("new"));
         let after = std::fs::read(&path).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
 
         assert_eq!(
             (result.is_err(), after.as_slice()),
@@ -132,12 +121,11 @@ mod tests {
 
     #[test]
     fn a_damaged_store_is_left_as_it_is() {
-        let dir = folder("damaged");
+        let dir = FixtureFolder::new("devices-damaged");
         let path = dir.join("remote-devices.json");
         std::fs::write(&path, "{not json").unwrap();
         assert!(add(&path, device("a")).is_err());
         assert!(remove(&path, "a").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
