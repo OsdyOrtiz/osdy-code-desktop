@@ -3973,6 +3973,140 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn settings_blur_does_not_focus_the_covered_terminal(cx: &mut TestAppContext) {
+        use super::super::{Overlay, PaneFactories, PaneItem, PaneKind};
+        use crate::features::settings::SettingsView;
+        use gpui_kit::{FocusHandle, InteractiveElement as _, Render, div};
+        use std::rc::Rc;
+
+        struct FakeTerminal(FocusHandle);
+
+        impl Render for FakeTerminal {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                div().track_focus(&self.0)
+            }
+        }
+
+        with_manual_workspace(cx, |workspace, path, cx| {
+            cx.update(|_, cx| {
+                cx.set_global(PaneFactories {
+                    terminal: Some(Rc::new(|_, _, cx| {
+                        let focus = cx.focus_handle();
+                        PaneItem {
+                            kind: PaneKind::Terminal,
+                            view: cx.new(|_| FakeTerminal(focus.clone())).into(),
+                            focus,
+                            title: Rc::new(|_| "Fake terminal".into()),
+                            unsaved: None,
+                        }
+                    })),
+                    ..PaneFactories::get(cx)
+                });
+            });
+            let terminal_focus = workspace.update_in(cx, |ws, window, cx| {
+                ws.open_tab(
+                    PaneKind::Terminal,
+                    path.to_path_buf(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                let focus = ws.panes[&ws.focused_pane().expect("terminal pane")]
+                    .item
+                    .focus
+                    .clone();
+                assert!(focus.is_focused(window));
+                let view =
+                    cx.new(|cx| SettingsView::for_layout_test(workspace.clone(), ws, window, cx));
+                let observer = cx.observe(&view, |_, _, _| {});
+                ws.overlay = Some((Overlay::Settings(view), observer));
+                cx.notify();
+                focus
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.blur(cx);
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(matches!(
+                    workspace.read(cx).overlay,
+                    Some((Overlay::Settings(_), _))
+                ));
+                assert!(
+                    !terminal_focus.is_focused(window),
+                    "deliberate Settings blur must not focus the covered terminal"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn replacing_pairing_with_sessions_preserves_escape(cx: &mut TestAppContext) {
+        use super::super::{CloseOverlay, OpenSessions, Overlay};
+        use crate::features::{
+            remote,
+            settings::{SettingsPage, SettingsView},
+        };
+        with_manual_workspace(cx, |workspace, _, cx| {
+            let sessions_key = if cfg!(target_os = "macos") {
+                "cmd-shift-o"
+            } else {
+                "ctrl-shift-o"
+            };
+            workspace.update_in(cx, |ws, window, cx| {
+                let view =
+                    cx.new(|cx| SettingsView::for_layout_test(workspace.clone(), ws, window, cx));
+                view.update(cx, |view, cx| {
+                    view.navigate_to(SettingsPage::RemoteAccess, cx)
+                });
+                remote::open_test_qr(cx);
+                let observer = cx.observe(&view, |_, _, _| {});
+                ws.overlay = Some((Overlay::Settings(view), observer));
+                ws.focus.focus(window, cx);
+                cx.bind_keys([
+                    gpui_kit::KeyBinding::new(sessions_key, OpenSessions, Some("GentleWorkspace")),
+                    gpui_kit::KeyBinding::new("escape", CloseOverlay, Some("GentleWorkspace")),
+                ]);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let response = cx.update(|_, cx| remote::queue_test_pair_ask(cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(window.focused(cx).is_some());
+                assert!(!workspace.read(cx).focus.is_focused(window));
+            });
+
+            cx.simulate_keystrokes(sessions_key);
+            cx.run_until_parked();
+            let focus_after_replacement = cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(matches!(
+                    workspace.read(cx).overlay,
+                    Some((Overlay::Sessions(_), _))
+                ));
+                assert!(remote::pairing_url(cx).is_none());
+                window.focused(cx)
+            });
+            assert_eq!(
+                response.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            cx.update(|_, cx| assert!(workspace.read(cx).overlay.is_none(), "Escape must close Sessions; focus after replacement: {focus_after_replacement:?}"));
+        });
+    }
+
+    #[gpui::test]
     fn leaving_remote_access_invalidates_the_qr(cx: &mut TestAppContext) {
         use super::super::Overlay;
         use crate::features::{

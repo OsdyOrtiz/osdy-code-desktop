@@ -7,6 +7,13 @@ use super::*;
 impl Workspace {
     // ── Screens ─────────────────────────────────────────────────────────────
 
+    /// Drop the old screen before a replacement takes focus. Start from the
+    /// same focus as a fresh open so the old screen cannot strand the keyboard.
+    pub(super) fn prepare_overlay_replacement(&mut self, window: &mut Window, cx: &mut App) {
+        if self.overlay.take().is_some() {
+            self.focus_active(window, cx);
+        }
+    }
 
     /// Open the switcher on `category`; the same shortcut again closes it, the
     /// other one changes category.
@@ -43,6 +50,7 @@ impl Workspace {
             tab_layout: self.tab_layout,
             browser_card,
         };
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| PaletteView::new(input, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -210,6 +218,7 @@ impl Workspace {
             }
             return;
         };
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| ExplorerView::new(dir, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -375,6 +384,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| ReviewView::new(cwd, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -405,6 +415,7 @@ impl Workspace {
         };
         let session = self.active_session();
         let current = session.as_ref().and_then(|t| t.read(cx).session_file());
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| SessionsView::new(cwd, current, session, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -448,6 +459,7 @@ impl Workspace {
         if browser.read(cx).has_embedded_manual_editor() {
             return;
         }
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| ManualEditor::new(&browser, window, cx));
         window.focus(&view.read(cx).focus_handle(cx), cx);
         self.show_manual_editor(view, window, cx);
@@ -468,6 +480,7 @@ impl Workspace {
         let Some(storyboard) = browser.read(cx).embedded_manual_editor() else {
             return;
         };
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| {
             let mut view = ManualEditor::new(&browser, window, cx).returning_to(storyboard);
             view.begin_step(step, window, cx);
@@ -500,6 +513,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let owner = session.downgrade();
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| AccountsView::new(feed, session, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -541,6 +555,7 @@ impl Workspace {
             .map(|t| ProfilesView::session_models(&t, cx))
             .unwrap_or_default();
         let session = self.active_session();
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
         let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
             let tab = this.active_session();
@@ -662,6 +677,7 @@ impl Workspace {
         let cwd = self.setup_cwd(cx);
         let session = self.active_session();
         let workspace = cx.entity();
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| SettingsView::new(cwd, workspace, self, session, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -749,6 +765,7 @@ impl Workspace {
             return;
         };
         let skill = self.docs_skill_dir(cx);
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| DocsView::new(root.clone(), skill, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -785,6 +802,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| MemoryView::new(cwd, target, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -894,6 +912,7 @@ impl Workspace {
         {
             return;
         }
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| WhatsNewView::new(window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -911,6 +930,7 @@ impl Workspace {
         // its backend must be started (probe included) before it is opened.
         self.start_active_session(window, cx);
         let session = self.active_session();
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| UsageView::new(window, cx, session));
         let subscription = cx.subscribe_in(
             &view,
@@ -925,6 +945,7 @@ impl Workspace {
 
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.setup_cwd(cx);
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| ProvidersView::new(cwd, window, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -959,6 +980,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| OnboardingView::new(probe, cx));
         let subscription = cx.subscribe_in(
             &view,
@@ -1009,6 +1031,7 @@ impl Workspace {
                 }
             },
         );
+        self.prepare_overlay_replacement(window, cx);
         view.read(cx).focus_handle().clone().focus(window, cx);
         self.overlay = Some((Overlay::Welcome(view), subscription));
         cx.notify();

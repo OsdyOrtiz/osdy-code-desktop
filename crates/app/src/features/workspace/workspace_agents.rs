@@ -142,6 +142,7 @@ impl Workspace {
                     this.open_workspace_transcript(target, window, cx)
                 }
             });
+        self.prepare_overlay_replacement(window, cx);
         self.overlay = Some((Overlay::WorkspaceAgents(view), subscription));
         focus.focus(window, cx);
         cx.notify();
