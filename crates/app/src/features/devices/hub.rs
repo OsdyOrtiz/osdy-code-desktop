@@ -119,8 +119,9 @@ pub struct HubProcess {
 impl HubProcess {
     /// Start the hub on a free loopback port and wait until it answers.
     pub fn start() -> Result<Self, Message> {
-        let (node, entry) = setup::hub_command()
-            .ok_or_else(|| Message::new("Turn on Use devices in Configuration → Devices first."))?;
+        let (node, entry) = setup::hub_command().ok_or_else(|| {
+            Message::new("Turn on Use devices in Configuration → Emulators first.")
+        })?;
         stop_orphan();
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
             .and_then(|listener| listener.local_addr())

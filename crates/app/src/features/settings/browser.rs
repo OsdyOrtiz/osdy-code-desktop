@@ -1,4 +1,4 @@
-//! Browser for Configuration → Devices: where the pages agents open go
+//! Browser for Configuration → Emulators: where the pages agents open go
 //! (inside the app or in the user's browser) and which browser that is. The
 //! choices live in `browser::external`; the browsers found here come from
 //! `platform::browsers`.

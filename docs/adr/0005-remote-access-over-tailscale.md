@@ -39,7 +39,7 @@ The port is picked by the system the first time the bridge starts and saved, so 
 
 ### Pairing: one-time QR, one token per device
 
-- **QR:** Configuration → Remote access → *Pair a phone* shows a QR containing an `osdy-remote://pair` URL. The URL carries the protocol version, the Tailscale address and port, the computer's name, and a one-time code (32 random bytes, base64url). The code is valid for 2 minutes, works once, and dies when the QR closes.
+- **QR:** Configuration → Devices → *Pair a phone* shows a QR containing an `osdy-remote://pair` URL. The URL carries the protocol version, the Tailscale address and port, the computer's name, and a one-time code (32 random bytes, base64url). The code is valid for 2 minutes, works once, and dies when the QR closes.
 - **Confirmation:** the phone connects and sends `pair` with the code and its name. The desktop asks *Pair "<device>"?* on screen.
 - **Token:** on yes, the desktop returns a device token (32 random bytes).
   - The phone keeps it in its secure storage (`expo-secure-store`: Android Keystore, iOS Keychain).

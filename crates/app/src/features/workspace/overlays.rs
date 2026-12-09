@@ -7,6 +7,7 @@ use super::*;
 impl Workspace {
     // ── Screens ─────────────────────────────────────────────────────────────
 
+
     /// Open the switcher on `category`; the same shortcut again closes it, the
     /// other one changes category.
     pub(super) fn open_palette(
@@ -619,10 +620,25 @@ impl Workspace {
     }
 
     pub(super) fn open_osdy_pal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_page(SettingsPage::OsdyPal, window, cx);
+    }
+
+    /// Configuration › Devices (Osdy Code Go), from the title bar's menu.
+    pub(super) fn open_remote_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_page(SettingsPage::RemoteAccess, window, cx);
+    }
+
+    /// Shows `page`, in the Configuration already open or a new one.
+    fn open_settings_page(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((Overlay::Settings(view), _)) = &self.overlay {
-            view.update(cx, |view, cx| view.navigate_to(SettingsPage::OsdyPal, cx));
+            view.update(cx, |view, cx| view.navigate_to(page, cx));
         } else {
-            self.open_settings_at(SettingsPage::OsdyPal, window, cx);
+            self.open_settings_at(page, window, cx);
         }
     }
 

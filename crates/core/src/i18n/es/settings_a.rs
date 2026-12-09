@@ -25,7 +25,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Comportamiento de los agentes y tareas en segundo plano"
         }
         "Model and profile defaults" => "Modelos y perfiles predeterminados",
-        "Development devices and the browser" => "Dispositivos de desarrollo y navegador",
+        "Emulators" => "Emuladores",
+        "Emulators, simulators and the browser" => "Emuladores, simuladores y navegador",
         "Companions and external tools" => "Complementos y herramientas externas",
         "Alerts and notification preferences" => "Alertas y preferencias de notificación",
         "Application and tool updates" => "Actualizaciones de la app y las herramientas",

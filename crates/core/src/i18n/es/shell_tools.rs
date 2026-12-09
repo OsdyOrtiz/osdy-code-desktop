@@ -240,7 +240,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Turn on Use devices to see simulators and emulators here, live and touchable." => {
             "Activa Usar dispositivos para ver y manejar simuladores y emuladores en vivo aquí."
         }
-        "Configuration → Devices" => "Configuración → Dispositivos",
+        "Configuration → Emulators" => "Configuración → Emuladores",
         "now" => "ahora",
         "session no longer open" => "sesión ya no disponible",
         "The session that sent this is no longer open: its pane shows another one now." => {
@@ -343,8 +343,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Engram answered {status} without JSON" => "Engram respondió con {status} sin JSON",
         "Engram answered {status}" => "Engram respondió con {status}",
-        "Turn on Use devices in Configuration → Devices first." => {
-            "Primero activa Usar dispositivos en Configuración → Dispositivos."
+        "Turn on Use devices in Configuration → Emulators first." => {
+            "Primero activa Usar dispositivos en Configuración → Emuladores."
         }
         "No free port for the device hub: {error}" => {
             "No hay un puerto libre para el centro de dispositivos: {error}"

@@ -3,7 +3,7 @@
 //! type and check them), the versions T3 Code pins, installed with npm into
 //! the app's own toolchain. Plus what they need from the machine (Node 22.12,
 //! Xcode, the Android SDK, ffmpeg for emulator video) and the two switches
-//! in Configuration → Devices. The hub process itself is `features::devices`.
+//! in Configuration → Emulators. The hub process itself is `features::devices`.
 
 use std::path::PathBuf;
 
@@ -76,7 +76,7 @@ pub fn node_version() -> Option<(PathBuf, (u64, u64, u64))> {
     Some((node, version))
 }
 
-/// The two switches in Configuration → Devices, in the app's settings file.
+/// The two switches in Configuration → Emulators, in the app's settings file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Prefs {
     /// Show simulators and emulators in the device panel (runs the hub).
@@ -111,7 +111,7 @@ pub fn save_prefs(prefs: Prefs) -> Result<(), String> {
     .map_err(|e| t("Couldn't save the device settings: {error}").replace("{error}", &e.to_string()))
 }
 
-/// What Configuration → Devices shows.
+/// What Configuration → Emulators shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DevicesStatus {
     pub node: Option<(PathBuf, (u64, u64, u64))>,

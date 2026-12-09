@@ -34,7 +34,7 @@ pub enum SettingsEvent {
     BackendUpdated,
     /// gentle-stream was installed or removed: the title bar's ♪ follows.
     MusicChanged,
-    /// Configuration → Devices' switches changed.
+    /// Configuration → Emulators' switches changed.
     DevicesChanged(crate::features::setup::devices::Prefs),
     /// An action from the Setup & requirements checklist (sign in, a
     /// terminal command, an install that finished) for the window to carry out.

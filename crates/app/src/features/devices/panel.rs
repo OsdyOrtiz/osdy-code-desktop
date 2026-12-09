@@ -40,7 +40,7 @@ pub enum DevicePanelEvent {
     /// Shown, hidden or moved between docked and floating: the window lays
     /// itself out again.
     Layout,
-    /// "Use devices" is off: open Configuration → Devices.
+    /// "Use devices" is off: open Configuration → Emulators.
     OpenSettings,
 }
 
@@ -884,7 +884,7 @@ impl HubNote {
                     Button::new("device-settings")
                         .small()
                         .primary()
-                        .label(t("Configuration → Devices"))
+                        .label(t("Configuration → Emulators"))
                         .on_click(
                             cx.listener(|_, _, _, cx| cx.emit(DevicePanelEvent::OpenSettings)),
                         ),

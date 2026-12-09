@@ -407,7 +407,16 @@ const BRAND: &[(&str, &[u8])] = &[
         "brand/cursor.svg",
         include_bytes!("../../assets/brand/cursor.svg"),
     ),
+    // Lucide's monitor-smartphone (ISC), which gpui-kit doesn't ship:
+    // Configuration › Devices, where phones pair with this computer.
+    (
+        DEVICES_ICON,
+        include_bytes!("../../assets/icons/monitor-smartphone.svg"),
+    ),
 ];
+
+/// The icon of Configuration › Devices (Osdy Code Go and paired phones).
+pub const DEVICES_ICON: &str = "icons/monitor-smartphone.svg";
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {

@@ -122,7 +122,7 @@ impl Workspace {
 
     /// A page an agent opened (`gentle-open`, a dev server's URL in a tool's
     /// output): in the tray, or in the browser outside the app when
-    /// Configuration › Devices › Browser says so. `once`: a URL picked out
+    /// Configuration › Emulators › Browser says so. `once`: a URL picked out
     /// of a tool's output or a notice, which only opens outside the first
     /// time this window sees it.
     pub(super) fn open_agent_page(

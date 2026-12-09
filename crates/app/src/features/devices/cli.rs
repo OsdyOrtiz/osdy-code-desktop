@@ -88,7 +88,7 @@ fn wait_for_hub() -> Result<u16, String> {
         }
         if Instant::now() > deadline {
             return Err(
-                "The device hub didn't start. In the app: Configuration → Devices → Use devices."
+                "The device hub didn't start. In the app: Configuration → Emulators → Use devices."
                     .into(),
             );
         }
@@ -199,7 +199,7 @@ fn quick_start(device: &Device, agent_device: bool) -> String {
     );
     if !agent_device {
         out.push_str(
-            "agent-device isn't installed: in the app, Configuration → Devices → Agents can use devices.\n",
+            "agent-device isn't installed: in the app, Configuration → Emulators → Agents can use devices.\n",
         );
         return out;
     }

@@ -1,5 +1,5 @@
 //! Where the pages agents open go, and which web browser opens a page
-//! outside the app: the two choices in Configuration › Devices › Browser,
+//! outside the app: the two choices in Configuration › Emulators › Browser,
 //! saved in the app's `settings.json` ([`PAGES_KEY`], [`BROWSER_KEY`]), and
 //! the catalog of browsers the app looks for, where each one installs per
 //! OS and the command that opens a URL in it. Looking on disk and starting
