@@ -3782,6 +3782,197 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn remote_pairing_modal_traps_keyboard_focus(cx: &mut TestAppContext) {
+        use super::super::{CloseOverlay, Overlay};
+        use crate::features::{
+            remote,
+            settings::{SettingsPage, SettingsView},
+        };
+
+        with_manual_workspace(cx, |workspace, _, cx| {
+            workspace.update_in(cx, |ws, window, cx| {
+                let view =
+                    cx.new(|cx| SettingsView::for_layout_test(workspace.clone(), ws, window, cx));
+                view.update(cx, |view, cx| {
+                    view.navigate_to(SettingsPage::RemoteAccess, cx)
+                });
+                let observer = cx.observe(&view, |_, _, _| {});
+                ws.overlay = Some((Overlay::Settings(view), observer));
+                ws.focus.focus(window, cx);
+                cx.bind_keys([gpui_kit::KeyBinding::new(
+                    "escape",
+                    CloseOverlay,
+                    Some("GentleWorkspace"),
+                )]);
+                remote::open_test_qr(cx);
+                cx.notify();
+            });
+            let focused = |cx: &mut gpui_kit::VisualTestContext| {
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.focused(cx).expect("a focused control")
+                })
+            };
+            let background = focused(cx);
+            let response = cx.update(|_, cx| remote::queue_test_pair_ask(cx));
+            cx.run_until_parked();
+            let initial = focused(cx);
+            let mut step = |key| {
+                cx.simulate_keystrokes(key);
+                focused(cx)
+            };
+
+            let first = step("tab");
+            let second = step("tab");
+            let third = step("tab");
+            assert_ne!(first, second);
+            assert_eq!(third, first, "Tab must wrap within the pairing modal");
+            assert_ne!(initial, background, "opening the modal must move focus");
+            assert_eq!(initial, second, "modal must start on its first button");
+            assert_eq!(step("shift-tab"), second);
+            assert_eq!(step("shift-tab"), first);
+            assert_eq!(step("shift-tab"), second);
+            let enter = |cx: &mut gpui_kit::VisualTestContext| {
+                let keystroke = cx.update(|_, cx| {
+                    gpui_kit::Keystroke::parse_with_os("enter", cx.platform_info().os).unwrap()
+                });
+                cx.simulate_event(gpui_kit::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                });
+                cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+            };
+            let assert_restored = |cx: &mut gpui_kit::VisualTestContext| {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(
+                        window.is_action_available(&CloseOverlay, cx),
+                        "Settings must still receive Escape after pairing ends"
+                    );
+                    assert_eq!(window.focused(cx).as_ref(), Some(&background));
+                });
+            };
+            enter(cx);
+            assert_eq!(response.try_recv(), Ok(false), "initial focus must be Deny");
+            assert_restored(cx);
+
+            let reopen = |cx: &mut gpui_kit::VisualTestContext| {
+                let response = cx.update(|_, cx| {
+                    remote::open_pairing(cx);
+                    remote::queue_test_pair_ask(cx)
+                });
+                cx.run_until_parked();
+                assert_eq!(focused(cx), second, "reopening must focus Deny again");
+                response
+            };
+            let response = reopen(cx);
+            cx.simulate_keystrokes("tab");
+            focused(cx);
+            enter(cx);
+            assert_eq!(response.try_recv(), Ok(true), "other stop must be Allow");
+            assert_restored(cx);
+
+            let response = reopen(cx);
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(
+                    gentle_core::remote::pairing::CODE_LIFETIME_MS,
+                ));
+            assert_restored(cx);
+            assert_eq!(
+                response.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+
+            let response = reopen(cx);
+            cx.update(|_, cx| remote::close_pairing(cx));
+            assert_restored(cx);
+            assert_eq!(
+                response.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+
+            cx.update(|window, cx| window.blur(cx));
+            let response = reopen(cx);
+            cx.update(|_, cx| remote::close_pairing(cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(
+                    window.is_action_available(&CloseOverlay, cx),
+                    "Settings needs a fallback when there was no prior focus"
+                );
+            });
+            assert_eq!(
+                response.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+
+            let response = reopen(cx);
+            cx.simulate_keystrokes("escape");
+            cx.update(|_, cx| {
+                assert!(workspace.read(cx).overlay.is_none());
+                assert!(remote::pairing_url(cx).is_none());
+            });
+            assert_eq!(
+                response.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn remote_pairing_does_not_take_focus_from_a_window_dialog(cx: &mut TestAppContext) {
+        use super::super::Overlay;
+        use crate::features::{
+            remote,
+            settings::{SettingsPage, SettingsView},
+        };
+        use gpui_kit::component::WindowExt as _;
+
+        with_manual_workspace(cx, |workspace, _, cx| {
+            workspace.update_in(cx, |ws, window, cx| {
+                let view =
+                    cx.new(|cx| SettingsView::for_layout_test(workspace.clone(), ws, window, cx));
+                view.update(cx, |view, cx| {
+                    view.navigate_to(SettingsPage::RemoteAccess, cx)
+                });
+                let observer = cx.observe(&view, |_, _, _| {});
+                ws.overlay = Some((Overlay::Settings(view), observer));
+                remote::open_test_qr(cx);
+                cx.notify();
+                window.open_alert_dialog(cx, |alert, _, _| alert.title("Quit confirmation"));
+            });
+            let focused = |cx: &mut gpui_kit::VisualTestContext| {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(window.has_active_dialog(cx));
+                    window.focused(cx).expect("the alert has focus")
+                })
+            };
+            let alert_focus = focused(cx);
+            let response = cx.update(|_, cx| remote::queue_test_pair_ask(cx));
+            assert_eq!(
+                focused(cx),
+                alert_focus,
+                "pairing stole focus from the alert"
+            );
+            for key in ["tab", "shift-tab"] {
+                cx.simulate_keystrokes(key);
+                let target = focused(cx);
+                cx.update(|window, _| assert!(alert_focus.contains(&target, window)));
+            }
+            assert_eq!(
+                response.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            );
+            cx.update(|window, cx| window.close_dialog(cx));
+        });
+    }
+
+    #[gpui::test]
     fn leaving_remote_access_invalidates_the_qr(cx: &mut TestAppContext) {
         use super::super::Overlay;
         use crate::features::{

@@ -14,7 +14,7 @@ mod integrations;
 mod models;
 mod notifications;
 mod osdy_pal;
-mod remote;
+pub(super) mod remote;
 mod updates;
 
 use super::{SettingsView, navigation::SettingsPage};

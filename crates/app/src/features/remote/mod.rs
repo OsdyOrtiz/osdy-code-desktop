@@ -289,6 +289,30 @@ pub(crate) fn open_test_qr(cx: &mut App) {
     open_pairing(cx);
 }
 
+#[cfg(test)]
+pub(crate) fn queue_test_pair_ask(cx: &App) -> std::sync::mpsc::Receiver<bool> {
+    let bridge = cx.global::<Bridge>();
+    let code = lock(&bridge.shared.pairing)
+        .as_ref()
+        .expect("open test QR")
+        .code()
+        .to_owned();
+    let (answer, response) = std::sync::mpsc::channel();
+    bridge
+        .shared
+        .asks
+        .try_send(Ask {
+            code,
+            device: DeviceInfo {
+                name: "Galaxy".to_owned(),
+                platform: gentle_core::remote::protocol::Platform::Android,
+            },
+            answer,
+        })
+        .expect("queue test pairing ask");
+    response
+}
+
 pub fn close_pairing(cx: &mut App) {
     if cx.try_global::<Bridge>().is_some() {
         cx.update_global::<Bridge, _>(|bridge, _| bridge.close_pairing());

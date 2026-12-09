@@ -94,6 +94,10 @@ pub struct SettingsView {
     /// Re-render as this app's own update moves along.
     _app_update: Subscription,
     _remote: Subscription,
+    overlay_focus: FocusHandle,
+    pair_modal_focus: FocusHandle,
+    pair_deny_focus: FocusHandle,
+    before_pair_modal: Option<FocusHandle>,
     /// Notification configuration write feedback.
     notifications: notifications::NotificationUiState,
     /// Setup & requirements: the onboarding checklist, embedded.
@@ -242,6 +246,10 @@ impl SettingsView {
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),
             _remote: cx.observe_global::<crate::features::remote::Bridge>(|_, cx| cx.notify()),
+            overlay_focus: cx.focus_handle(),
+            pair_modal_focus: cx.focus_handle(),
+            pair_deny_focus: cx.focus_handle(),
+            before_pair_modal: None,
             notifications: notifications::NotificationUiState::default(),
             setup,
             _setup: setup_sub,
