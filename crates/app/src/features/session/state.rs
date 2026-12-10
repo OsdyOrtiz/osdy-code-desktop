@@ -2867,6 +2867,11 @@ pub(in crate::features::session) mod desktop {
             pub(crate) not_ready: bool,
             pub(crate) pending: bool,
             pub(crate) error: Option<String>,
+            /// When this backend last issued a refresh (the screen's or an
+            /// automatic one); a refresh the slice couldn't send leaves it.
+            pub(crate) last_refresh: Option<Instant>,
+            /// The Shell takes `refresh_subscription_usage`.
+            pub(crate) refreshable: bool,
         }
 
         enum RequestOrigin {
@@ -2936,6 +2941,10 @@ pub(in crate::features::session) mod desktop {
                         .as_ref()
                         .filter(|report| !report.is_legacy() && !matches!(report, Report::NotReady))
                         .map(Report::message),
+                    last_refresh: self.last_refresh,
+                    refreshable: self.capabilities.as_ref().is_some_and(|capabilities| {
+                        capabilities.supports(DesktopMethod::RefreshSubscriptionUsage)
+                    }),
                 }
             }
 
@@ -6266,6 +6275,45 @@ mod tests {
         assert!(!subscription.snapshot().pending);
         assert_eq!(subscription.snapshot().providers.len(), 1);
         assert!(subscription.seed(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn subscription_snapshot_says_when_a_refresh_was_issued() {
+        let mut subscription = Subscription::new();
+        let mut session = DesktopSession::new();
+        // Capabilities still unknown: nothing is issued, nothing is claimed.
+        assert!(
+            subscription
+                .refresh(&mut session, Instant::now())
+                .sends
+                .is_empty()
+        );
+        assert_eq!(subscription.snapshot().last_refresh, None);
+        assert!(!subscription.snapshot().refreshable);
+        subscription.set_capabilities(supervision_capabilities(
+            &["get_subscription_usage", "refresh_subscription_usage"],
+            &[],
+        ));
+        assert!(subscription.snapshot().refreshable);
+        // The channel is busy: still nothing issued.
+        let probe = session.issue(DesktopMethod::GetSnapshot).unwrap();
+        assert!(
+            subscription
+                .refresh(&mut session, Instant::now())
+                .sends
+                .is_empty()
+        );
+        assert_eq!(subscription.snapshot().last_refresh, None);
+        session
+            .accept(&desktop_widget(snapshot_lines(probe.request_id(), 4)))
+            .unwrap();
+        let at = Instant::now();
+        assert_eq!(subscription.refresh(&mut session, at).sends.len(), 1);
+        assert_eq!(subscription.snapshot().last_refresh, Some(at));
+
+        let mut plain = Subscription::new();
+        plain.set_capabilities(supervision_capabilities(&["get_subscription_usage"], &[]));
+        assert!(!plain.snapshot().refreshable);
     }
 
     #[test]

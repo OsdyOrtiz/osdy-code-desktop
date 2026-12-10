@@ -385,7 +385,7 @@ impl Method {
             "usage_stats" => {
                 // Every param is optional, so the phone may omit them all.
                 let params = if params.is_null() { json!({}) } else { params };
-                let UsageStatsParams { range, refresh } = parse_params(params)?;
+                let UsageStatsParams { range, refresh } = parse_object_params(params)?;
                 let range = match range {
                     None => StatsRange::All,
                     Some(range) => usage::parse_range(&range)
@@ -433,7 +433,7 @@ impl Method {
                 }
             }
             "new_session" => Self::NewSession {
-                workspace_id: parse_params::<NewSessionParams>(params)?.workspace_id,
+                workspace_id: parse_object_params::<NewSessionParams>(params)?.workspace_id,
             },
             "register_push" => {
                 let PushParams {
@@ -534,6 +534,15 @@ fn bad(message: &str) -> (ErrorCode, String) {
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, (ErrorCode, String)> {
     serde_json::from_value(params).map_err(|e| bad(&format!("Bad params: {e}")))
+}
+
+/// [`parse_params`] that refuses positional (array) params, which serde
+/// would otherwise read field by field.
+fn parse_object_params<T: DeserializeOwned>(params: Value) -> Result<T, (ErrorCode, String)> {
+    if !params.is_object() {
+        return Err(bad("params must be an object"));
+    }
+    parse_params(params)
 }
 
 #[derive(Deserialize)]
@@ -1469,6 +1478,32 @@ mod tests {
         let error = parse(json!({"id": "u", "method": "usage_stats", "params": {"range": "90d"}}))
             .unwrap_err();
         assert_eq!(error.message, r#"range must be "all", "30d" or "7d""#);
+    }
+
+    #[test]
+    fn new_remote_methods_reject_positional_params() {
+        for (method, params) in [
+            ("usage_stats", json!([])),
+            ("usage_stats", json!(["7d", true])),
+            ("new_session", json!(["w1"])),
+        ] {
+            let error = parse(json!({"id": "p", "method": method, "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("p"), "{method} {params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{method} {params}");
+            assert_eq!(
+                error.message, "params must be an object",
+                "{method} {params}"
+            );
+        }
+        // Unknown object fields are still ignored.
+        assert_eq!(
+            parse(json!({"id": "p", "method": "new_session", "params": {"workspaceId": "w1", "extra": 1}}))
+                .unwrap()
+                .method,
+            Method::NewSession {
+                workspace_id: "w1".into()
+            }
+        );
     }
 
     #[test]

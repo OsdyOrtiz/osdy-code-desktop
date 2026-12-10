@@ -1636,7 +1636,7 @@ impl SessionView {
     }
 
     pub(crate) fn run_codex_account_command(&mut self, text: String, cx: &mut Context<Self>) {
-        self.run_gated_codex_command(text, None, None, cx);
+        self.run_gated_codex_command(text, None, None, false, cx);
     }
 
     pub(super) fn run_codex_all_usage_command(
@@ -1646,16 +1646,19 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let text = format!("/{USAGE_COMMAND} --all --run {run}");
-        self.run_gated_codex_command(text, Some(run), remote, cx);
+        self.run_gated_codex_command(text, Some(run), remote, false, cx);
     }
 
     /// `remote` hears `Done` once Pi ran the command, or why it didn't; a
-    /// phone's failure is the phone's to show, not a desktop toast.
+    /// phone's failure is the phone's to show, not a desktop toast. With
+    /// `on_send`, `remote` hears `Done` once the command is written instead:
+    /// a command waiting on its own dialog then doesn't hold the phone.
     pub(super) fn run_gated_codex_command(
         &mut self,
         text: String,
         run: Option<String>,
         remote: Option<RemoteReply>,
+        on_send: bool,
         cx: &mut Context<Self>,
     ) {
         use gentle_core::remote::protocol::ErrorCode;
@@ -1717,6 +1720,14 @@ impl SessionView {
                     }
                     return;
                 }
+                if on_send {
+                    let written = this.send_extension_command(text, cx);
+                    answer(
+                        &remote,
+                        written.map_err(|message| (ErrorCode::NotReady, message)),
+                    );
+                    return;
+                }
                 let owner = cx.entity().downgrade();
                 let desktop = remote.is_none();
                 this.run_extension_command(text, cx, move |result, cx| {
@@ -1734,6 +1745,26 @@ impl SessionView {
                 });
             },
         );
+    }
+
+    /// [`Self::run_extension_command`] that answers once the command is
+    /// written; how it ends is only logged, so nothing answers twice.
+    fn send_extension_command(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let not_ready = || "The agent isn't ready".to_owned();
+        let process = self.process().ok_or_else(not_ready)?;
+        let response = process
+            .try_request(json!({"type": "prompt", "message": text}))
+            .map_err(|_| not_ready())?;
+        self.await_request(&process, response, cx, move |_, result, _| {
+            if !result.is_ok_and(|data| data["disposition"] == "handled") {
+                eprintln!("gentle-shell-gpui: Gentle Shell did not run {text}");
+            }
+        });
+        Ok(())
     }
 
     /// Give the backend the app's Agent UI mode when it differs from the

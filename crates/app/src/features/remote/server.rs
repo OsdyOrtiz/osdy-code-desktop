@@ -531,6 +531,7 @@ fn serve(
     let mut follows = HashMap::<String, Follow>::new();
     let mut dialogs = None::<DialogListener>;
     let mut uploads = Uploads::new(uploads_folder(identity), format!("{}-{id}", now_ms()));
+    let mut waiting = Vec::<Waiting>::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
@@ -601,13 +602,31 @@ fn serve(
                 last_event = Some(Instant::now());
             }
         }
+        let mut index = 0;
+        while index < waiting.len() {
+            let Some(reply) = waiting[index].reply() else {
+                index += 1;
+                continue;
+            };
+            let request = waiting.remove(index);
+            let frame = inventory_frame(&request.id, reply, &mut follows);
+            if !deliver(
+                &mut socket,
+                Message::text(frame),
+                stop,
+                device.as_deref(),
+                &identity.shared,
+            ) {
+                return;
+            }
+        }
         match socket.read() {
             // A frame after the deadline doesn't get to say hello.
             Ok(Message::Text(_)) if device.is_none() && accepted.elapsed() >= HELLO_WITHIN => {}
             Ok(Message::Text(text)) => {
                 heard = Instant::now();
                 let opening = device.is_none();
-                let Some((frame, closing)) = answer(
+                let Some(answered) = answer(
                     text.as_str(),
                     &mut device,
                     &mut dialogs,
@@ -615,6 +634,7 @@ fn serve(
                     stop,
                     &mut follows,
                     &mut uploads,
+                    &mut waiting,
                 ) else {
                     return;
                 };
@@ -638,17 +658,20 @@ fn serve(
                 if is_revoked(device.as_deref(), &identity.shared) {
                     continue;
                 }
-                if !deliver(
-                    &mut socket,
-                    Message::text(frame),
-                    stop,
-                    device.as_deref(),
-                    &identity.shared,
-                ) {
-                    return;
-                }
-                if let Some((code, reason)) = closing {
-                    return close(&mut socket, CloseCode::from(code), reason);
+                // A deferred reply goes out once the desktop answers it.
+                if let Answered::Now((frame, closing)) = answered {
+                    if !deliver(
+                        &mut socket,
+                        Message::text(frame),
+                        stop,
+                        device.as_deref(),
+                        &identity.shared,
+                    ) {
+                        return;
+                    }
+                    if let Some((code, reason)) = closing {
+                        return close(&mut socket, CloseCode::from(code), reason);
+                    }
                 }
             }
             Ok(Message::Binary(_)) => {
@@ -687,7 +710,41 @@ fn serve(
 /// The reply to one text frame, and the close code that follows it, if any.
 type ReplyFrame = (String, Option<(u16, &'static str)>);
 
+enum Answered {
+    Now(ReplyFrame),
+    /// The request waits in [`Waiting`]; the connection keeps reading.
+    Later,
+}
+
+/// A request the desktop answers while the connection goes on: its reply
+/// is sent, under its id, once it comes.
+struct Waiting {
+    id: String,
+    reply: mpsc::Receiver<InventoryReply>,
+    deadline: Deadline,
+}
+
+/// When an [`InventoryAsk`]'s reply stops being awaited; `None` while the
+/// desktop reads without one.
+type Deadline = Arc<Mutex<Option<Instant>>>;
+
+impl Waiting {
+    /// The desktop's reply, or `not_ready` once none can come in time.
+    fn reply(&self) -> Option<InventoryReply> {
+        match self.reply.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(mpsc::TryRecvError::Empty)
+                if lock(&self.deadline).is_none_or(|deadline| Instant::now() < deadline) =>
+            {
+                None
+            }
+            Err(_) => Some(late()),
+        }
+    }
+}
+
 /// `None` drops the connection without sending an authentication reply.
+#[allow(clippy::too_many_arguments)]
 fn answer(
     text: &str,
     device: &mut Option<String>,
@@ -696,7 +753,8 @@ fn answer(
     stop: &Arc<AtomicBool>,
     follows: &mut HashMap<String, Follow>,
     uploads: &mut Uploads,
-) -> Option<ReplyFrame> {
+    waiting: &mut Vec<Waiting>,
+) -> Option<Answered> {
     let request = match Request::parse(text) {
         Ok(request) => request,
         Err(rejected)
@@ -706,7 +764,7 @@ fn answer(
                     .as_deref()
                     .is_some_and(|method| !matches!(method, "hello" | "pair")) =>
         {
-            return Some((unauthorized(rejected.id.as_deref()), None));
+            return Some(Answered::Now((unauthorized(rejected.id.as_deref()), None)));
         }
         Err(rejected) => {
             let frame = protocol::error(
@@ -715,11 +773,11 @@ fn answer(
                 &rejected.message,
                 None,
             );
-            return Some((frame, None));
+            return Some(Answered::Now((frame, None)));
         }
     };
     let id = Some(request.id.as_str());
-    Some(match (device.is_some(), request.method) {
+    Some(Answered::Now(match (device.is_some(), request.method) {
         (_, Method::Hello { protocol, .. } | Method::Pair { protocol, .. })
             if protocol != VERSION =>
         {
@@ -759,7 +817,10 @@ fn answer(
                 device: phone,
                 ..
             },
-        ) => return pair(&request.id, &code, phone, device, dialogs, identity, stop),
+        ) => {
+            return pair(&request.id, &code, phone, device, dialogs, identity, stop)
+                .map(Answered::Now);
+        }
         (false, _) => (unauthorized(id), None),
         (
             true,
@@ -862,7 +923,10 @@ fn answer(
                     let (images, files) = match uploads.resolve(&agent_id, &attachments) {
                         Ok(found) => found,
                         Err((code, message)) => {
-                            return Some((protocol::error(id, code, &message, None), None));
+                            return Some(Answered::Now((
+                                protocol::error(id, code, &message, None),
+                                None,
+                            )));
                         }
                     };
                     referenced = attachments;
@@ -891,7 +955,25 @@ fn answer(
                     session_id,
                 },
                 Method::NewSession { workspace_id } => InventoryOp::NewSession { workspace_id },
-                Method::UsageStats { range, refresh } => InventoryOp::Usage { range, refresh },
+                Method::UsageStats { range, refresh } => {
+                    // Reading usage can take a while: don't hold the socket.
+                    let op = InventoryOp::Usage { range, refresh };
+                    let device = device.as_deref().unwrap();
+                    let Some((reply, deadline)) =
+                        queue_inventory(op, device, &identity.shared, stop)
+                    else {
+                        return Some(Answered::Now((
+                            inventory_frame(&request.id, late(), follows),
+                            None,
+                        )));
+                    };
+                    waiting.push(Waiting {
+                        id: request.id,
+                        reply,
+                        deadline,
+                    });
+                    return Some(Answered::Later);
+                }
                 Method::ListDir { agent_id, path } => InventoryOp::ListDir { agent_id, path },
                 method => InventoryOp::Control(method),
             };
@@ -899,91 +981,98 @@ fn answer(
             if matches!(reply, InventoryReply::Done) {
                 uploads.sent(&referenced);
             }
-            let frame = match reply {
-                InventoryReply::Done => protocol::result(&request.id, &json!({})),
-                InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
-                InventoryReply::ModelSet(model) => protocol::result(&request.id, &model),
-                InventoryReply::LevelSet(level) => protocol::result(&request.id, &level),
-                InventoryReply::ReviewConfirm(confirm) => protocol::result(&request.id, &confirm),
-                InventoryReply::ReviewSet(set) => protocol::result(&request.id, &set),
-                InventoryReply::JobOutput(output) => protocol::result(&request.id, &output),
-                InventoryReply::Folder(folder) => {
-                    let result = protocol::result(&request.id, &folder);
-                    if result.len() > MAX_FRAME {
-                        protocol::error(
-                            id,
-                            ErrorCode::NotReady,
-                            "The folder listing exceeds the frame limit",
-                            None,
-                        )
-                    } else {
-                        result
-                    }
-                }
-                InventoryReply::Agents(agents) => {
-                    reply_frame(&request.id, agents).unwrap_or_else(|| {
-                        protocol::error(
-                            id,
-                            ErrorCode::NotReady,
-                            "The agent inventory exceeds the frame limit",
-                            None,
-                        )
-                    })
-                }
-                InventoryReply::Listening(_) => {
-                    unreachable!("only authentication requests a dialog listener")
-                }
-                InventoryReply::Started(started) => protocol::result(&request.id, &started),
-                InventoryReply::Sessions(sessions) => {
-                    let result = protocol::result(&request.id, &sessions);
-                    if result.len() > MAX_FRAME {
-                        protocol::error(
-                            id,
-                            ErrorCode::NotReady,
-                            "The session page exceeds the frame limit",
-                            None,
-                        )
-                    } else {
-                        result
-                    }
-                }
-                InventoryReply::Resumed(resumed) => protocol::result(&request.id, &resumed),
-                InventoryReply::Usage(report) => {
-                    let result = protocol::result(&request.id, &report);
-                    if result.len() > MAX_FRAME {
-                        protocol::error(
-                            id,
-                            ErrorCode::NotReady,
-                            "The usage report exceeds the frame limit",
-                            None,
-                        )
-                    } else {
-                        result
-                    }
-                }
-                InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
-                InventoryReply::Following {
-                    agent_id,
-                    transcript,
-                } => {
-                    // The loop delivers this reply before sending the snapshot.
-                    let follow = follows.entry(agent_id).or_insert_with(|| Follow {
-                        transcript: transcript.clone(),
-                        subscription: Subscription::default(),
-                        snapshot: true,
-                    });
-                    follow.transcript = transcript;
-                    follow.snapshot = true;
-                    protocol::result(&request.id, &json!({}))
-                }
-            };
-            (frame, None)
+            (inventory_frame(&request.id, reply, follows), None)
         }
         (true, _) => (
             protocol::error(id, ErrorCode::Unsupported, "Not available yet", None),
             None,
         ),
-    })
+    }))
+}
+
+/// The response frame for the desktop's `reply` to request `request_id`.
+fn inventory_frame(
+    request_id: &str,
+    reply: InventoryReply,
+    follows: &mut HashMap<String, Follow>,
+) -> String {
+    let id = Some(request_id);
+    match reply {
+        InventoryReply::Done => protocol::result(request_id, &json!({})),
+        InventoryReply::ModeSet(mode) => protocol::result(request_id, &mode),
+        InventoryReply::ModelSet(model) => protocol::result(request_id, &model),
+        InventoryReply::LevelSet(level) => protocol::result(request_id, &level),
+        InventoryReply::ReviewConfirm(confirm) => protocol::result(request_id, &confirm),
+        InventoryReply::ReviewSet(set) => protocol::result(request_id, &set),
+        InventoryReply::JobOutput(output) => protocol::result(request_id, &output),
+        InventoryReply::Folder(folder) => {
+            let result = protocol::result(request_id, &folder);
+            if result.len() > MAX_FRAME {
+                protocol::error(
+                    id,
+                    ErrorCode::NotReady,
+                    "The folder listing exceeds the frame limit",
+                    None,
+                )
+            } else {
+                result
+            }
+        }
+        InventoryReply::Agents(agents) => reply_frame(request_id, agents).unwrap_or_else(|| {
+            protocol::error(
+                id,
+                ErrorCode::NotReady,
+                "The agent inventory exceeds the frame limit",
+                None,
+            )
+        }),
+        InventoryReply::Listening(_) => {
+            unreachable!("only authentication requests a dialog listener")
+        }
+        InventoryReply::Started(started) => protocol::result(request_id, &started),
+        InventoryReply::Sessions(sessions) => {
+            let result = protocol::result(request_id, &sessions);
+            if result.len() > MAX_FRAME {
+                protocol::error(
+                    id,
+                    ErrorCode::NotReady,
+                    "The session page exceeds the frame limit",
+                    None,
+                )
+            } else {
+                result
+            }
+        }
+        InventoryReply::Resumed(resumed) => protocol::result(request_id, &resumed),
+        InventoryReply::Usage(report) => {
+            let result = protocol::result(request_id, &report);
+            if result.len() > MAX_FRAME {
+                protocol::error(
+                    id,
+                    ErrorCode::NotReady,
+                    "The usage report exceeds the frame limit",
+                    None,
+                )
+            } else {
+                result
+            }
+        }
+        InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
+        InventoryReply::Following {
+            agent_id,
+            transcript,
+        } => {
+            // The loop delivers this reply before sending the snapshot.
+            let follow = follows.entry(agent_id).or_insert_with(|| Follow {
+                transcript: transcript.clone(),
+                subscription: Subscription::default(),
+                snapshot: true,
+            });
+            follow.transcript = transcript;
+            follow.snapshot = true;
+            protocol::result(request_id, &json!({}))
+        }
+    }
 }
 
 fn seed_dialogs(device: &str, shared: &Shared, stop: &Arc<AtomicBool>) -> Option<DialogListener> {
@@ -999,9 +1088,7 @@ fn ask_inventory(
     shared: &Shared,
     stop: &Arc<AtomicBool>,
 ) -> InventoryReply {
-    let (ask, reply) = InventoryAsk::new(op, stop, device);
-    let deadline = ask.deadline.clone();
-    if ask.is_current(shared) && shared.inventory.try_send(ask).is_ok() {
+    if let Some((reply, deadline)) = queue_inventory(op, device, shared, stop) {
         while !stop.load(Ordering::Relaxed) && !is_revoked(Some(device), shared) {
             let wait = lock(&deadline).map_or(TICK, |deadline| {
                 deadline.saturating_duration_since(Instant::now()).min(TICK)
@@ -1016,6 +1103,23 @@ fn ask_inventory(
             }
         }
     }
+    late()
+}
+
+/// Hand `op` to the desktop: its reply's receiver and deadline, `None` when
+/// it can't take it now.
+fn queue_inventory(
+    op: InventoryOp,
+    device: &str,
+    shared: &Shared,
+    stop: &Arc<AtomicBool>,
+) -> Option<(mpsc::Receiver<InventoryReply>, Deadline)> {
+    let (ask, reply) = InventoryAsk::new(op, stop, device);
+    let deadline = ask.deadline.clone();
+    (ask.is_current(shared) && shared.inventory.try_send(ask).is_ok()).then_some((reply, deadline))
+}
+
+fn late() -> InventoryReply {
     InventoryReply::Error(
         ErrorCode::NotReady,
         "The desktop did not answer in time".into(),
@@ -2220,6 +2324,43 @@ mod tests {
             subscription: Subscription::bounded(subscription),
             stats: Stats::bounded(&summary, StatsRange::Week, true, vec![]),
         }
+    }
+
+    #[test]
+    fn pending_usage_does_not_block_pong_on_the_same_socket() {
+        let dir = folder("pending-usage");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        send(
+            &mut phone,
+            json!({"id":"u","method":"usage_stats","params":{}}),
+        );
+        let ask = next_ask(&requests);
+        // The desktop reads as its screen does, with no deadline meanwhile.
+        assert!(ask.begin_scan());
+        phone.send(Message::Ping(Default::default())).unwrap();
+        loop {
+            match phone.read().unwrap() {
+                Message::Pong(_) => break,
+                Message::Ping(_) => {}
+                other => panic!("expected the pong before the usage reply, got {other:?}"),
+            }
+        }
+        // Other requests on the socket are answered meanwhile too.
+        send(
+            &mut phone,
+            json!({"id":"x","method":"unsubscribe","params":{"agentId":"a1"}}),
+        );
+        assert_eq!(reply(&mut phone), json!({"id":"x","result":{}}));
+        ask.answer
+            .send(InventoryReply::Usage(Box::new(usage_report(
+                SubscriptionState::Loading,
+            ))))
+            .unwrap();
+        let answered = reply(&mut phone);
+        assert_eq!(answered["id"], "u");
+        assert_eq!(answered["result"]["subscription"]["loading"], true);
     }
 
     #[test]

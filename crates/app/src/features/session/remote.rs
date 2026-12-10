@@ -104,7 +104,9 @@ impl SessionView {
             );
         };
         let command = format!("/osdy-profile {name}");
-        self.run_gated_codex_command(command, None, Some(reply), cx);
+        // `{}` once sent: the extension's confirmation reaches the phone
+        // as a dialog, so the phone mustn't wait for the answer to it.
+        self.run_gated_codex_command(command, None, Some(reply), true, cx);
     }
 
     /// `account_usage`: one account's `/osdy-usage <name>`, as the picker's
@@ -140,7 +142,7 @@ impl SessionView {
                 "This account name cannot be selected here",
             );
         };
-        self.run_gated_codex_command(request.command(), None, Some(reply), cx);
+        self.run_gated_codex_command(request.command(), None, Some(reply), false, cx);
     }
 
     /// `set_review_mode`, as a row of the review chip: Gentle Shell answers
