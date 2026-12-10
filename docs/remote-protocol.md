@@ -83,9 +83,9 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `set_permission_mode` | `agentId`, `mode: "normal" \| "auto" \| "yolo" \| "super-yolo"` | `{mode, persisted}` | `not_found`, `not_ready`, `unsupported` |
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
-| `register_push` | Required `expoToken: string \| null` (`null` stops pushes) | `{}` | `bad_request`, `not_ready` |
+| `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
 
-An omitted `expoToken` is a `bad_request`. If the desktop can't save the token, it returns `not_ready`. The request changes only the authenticated device's registration.
+An omitted `expoToken` is a `bad_request`. An omitted or unrecognized `language` defaults to English, so older phones that omit it still get English. The phone re-sends `register_push` with its Expo token and selected `language` when the user changes language. If the desktop can't save the registration, it returns `not_ready`. The request changes only the authenticated device's registration.
 
 Omit `cursor` for the first page of `list_sessions`. Pass `nextCursor` back unchanged for the next page; it is absent on the last page. A cursor is an opaque offset, not a snapshot: the listing can change between requests. A cursor must be a string if present; `null`, an invalid string, or an out-of-range cursor returns `bad_request`. A page that cannot fit the frame limit returns `not_ready`.
 
@@ -95,7 +95,7 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 
 ## Push notifications
 
-With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body is “needs you” or “finished”, and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. Browser and canvas floating agents can trigger pushes without appearing in `list_agents`. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
+With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body uses the recipient's registered language (“needs you” or “finished” in English, “te necesita” or “terminó” in Spanish), and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. Browser and canvas floating agents can trigger pushes without appearing in `list_agents`. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
 
 ## Events
 

@@ -720,13 +720,20 @@ fn answer(
             },
         ) => return pair(&request.id, &code, phone, device, dialogs, identity, stop),
         (false, _) => (unauthorized(id), None),
-        (true, Method::RegisterPush { expo_token }) => {
+        (
+            true,
+            Method::RegisterPush {
+                expo_token,
+                language,
+            },
+        ) => {
             let saved =
                 identity.devices.as_deref().is_some_and(
                     |path| match super::devices::set_push_token(
                         path,
                         device.as_deref().unwrap(),
                         expo_token,
+                        language,
                         None,
                     ) {
                         Ok(saved) => saved,
@@ -962,6 +969,7 @@ fn pair(
             paired_at_ms: now_ms(),
             last_seen_ms: None,
             expo_token: None,
+            push_language: None,
         },
     );
     if let Err(error) = saved {
@@ -1248,7 +1256,40 @@ mod tests {
         store["devices"][0]["expoToken"] = json!("phone-token");
         let registered = std::fs::read_to_string(&path).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&registered).unwrap(), store);
-        send(&mut client, request(json!({})));
+        for (language, expected) in [
+            (Some(json!("es")), Some("es")),
+            (Some(json!("en")), Some("en")),
+            (Some(json!("es")), Some("es")),
+            (Some(json!("es-AR")), None),
+            (Some(json!("es")), Some("es")),
+            (Some(json!(7)), None),
+            (Some(json!("es")), Some("es")),
+            (Some(json!({"es":null})), None),
+            (Some(json!("es")), Some("es")),
+            (None, None),
+        ] {
+            let mut params = json!({"expoToken":"phone-token"});
+            if let Some(language) = language {
+                params["language"] = language;
+            }
+            send(&mut client, request(params));
+            assert_eq!(reply(&mut client), json!({"id":"push","result":{}}));
+            if let Some(expected) = expected {
+                store["devices"][0]["pushLanguage"] = json!(expected);
+            } else {
+                store["devices"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("pushLanguage");
+            }
+            assert_eq!(
+                serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+                store
+            );
+        }
+
+        let registered = std::fs::read_to_string(&path).unwrap();
+        send(&mut client, request(json!({"language":"es"})));
         assert_eq!(
             reply(&mut client),
             json!({"id":"push","error":{"code":"bad_request",
@@ -1375,14 +1416,18 @@ mod tests {
         let mut initial: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         initial["devices"][0]["expoToken"] = json!("connected");
-        for (id, token) in [
-            ("expired", Some("expired-token")),
-            ("away", Some("away-token")),
-            ("no-token", None),
+        for (id, token, language) in [
+            ("expired", Some("expired-token"), None),
+            ("away", Some("away-token"), Some("es")),
+            ("english", Some("english-token"), Some("en")),
+            ("no-token", None, None),
         ] {
             let mut device = json!({"id":id,"name":id,"platform":"ios","tokenSha256":token_hash(id),"pairedAtMs":1});
             if let Some(token) = token {
                 device["expoToken"] = json!(token);
+            }
+            if let Some(language) = language {
+                device["pushLanguage"] = json!(language);
             }
             initial["devices"].as_array_mut().unwrap().push(device);
         }
@@ -1474,9 +1519,11 @@ mod tests {
         let mut actual = lock(&sent).clone();
         actual.sort_by_key(Value::to_string);
         let mut expected = vec![
-            json!({"to":"away-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
+            json!({"to":"away-token","title":"Saved","body":"te necesita","data":{"kind":"needs_you"}}),
             json!({"to":"expired-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
-            json!({"to":"away-token","title":"Saved","body":"finished","data":{"kind":"finished"}}),
+            json!({"to":"english-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
+            json!({"to":"away-token","title":"Saved","body":"terminó","data":{"kind":"finished"}}),
+            json!({"to":"english-token","title":"Saved","body":"finished","data":{"kind":"finished"}}),
         ];
         expected.sort_by_key(Value::to_string);
         assert_eq!(actual, expected);
@@ -1503,6 +1550,7 @@ mod tests {
                     paired_at_ms: 1,
                     last_seen_ms: None,
                     expo_token: Some(format!("{token}-token")),
+                    push_language: None,
                 },
             )
             .unwrap();
@@ -1556,7 +1604,7 @@ mod tests {
     fn registration_changed_during_an_earlier_post_skips_the_next_phone() {
         assert_next_phone_skipped("token-changed-during-push", |path, _, _| {
             assert_eq!(
-                devices::set_push_token(path, "d2", Some("new-token".into()), None),
+                devices::set_push_token(path, "d2", Some("new-token".into()), None, None),
                 Ok(true)
             );
         });
@@ -1628,7 +1676,7 @@ mod tests {
         let dir = folder("floating-push");
         let path = dir.join("remote-devices.json");
         assert_eq!(
-            super::super::devices::set_push_token(&path, "d1", Some("away-token".into()), None),
+            devices::set_push_token(&path, "d1", Some("away-token".into()), None, None),
             Ok(true)
         );
         let sent = Arc::new(Mutex::new(Vec::new()));

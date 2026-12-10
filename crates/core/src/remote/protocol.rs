@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::wire::{Item, TEXT_LIMIT, head_slice};
 use crate::background::Light;
 use crate::gentle_state::PermissionMode;
+use crate::i18n::Language;
 
 /// The protocol version this desktop speaks.
 pub const VERSION: u32 = 1;
@@ -105,6 +106,7 @@ pub enum Method {
     /// `None` stops pushes to this device.
     RegisterPush {
         expo_token: Option<String>,
+        language: Option<Language>,
     },
 }
 
@@ -255,9 +257,17 @@ impl Method {
                     session_id,
                 }
             }
-            "register_push" => Self::RegisterPush {
-                expo_token: parse_params::<PushParams>(params)?.expo_token,
-            },
+            "register_push" => {
+                let PushParams { expo_token, language } = parse_params(params)?;
+                Self::RegisterPush {
+                    expo_token,
+                    language: language.as_str().and_then(|id| {
+                        Language::ALL
+                            .into_iter()
+                            .find(|language| language.id() == id)
+                    }),
+                }
+            }
             _ => {
                 return Err((
                     ErrorCode::UnknownMethod,
@@ -351,6 +361,9 @@ struct ResumeParams {
 struct PushParams {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     expo_token: Option<String>,
+    // The optional hint must never make an otherwise valid registration fail.
+    #[serde(default)]
+    language: Value,
 }
 
 // ── Answers ─────────────────────────────────────────────────────────────
@@ -847,11 +860,15 @@ mod tests {
                 json!({"id": "1", "method": "register_push", "params": {"expoToken": "ExponentPushToken[x]"}}),
                 Method::RegisterPush {
                     expo_token: Some("ExponentPushToken[x]".into()),
+                    language: None,
                 },
             ),
             (
                 json!({"id": "1", "method": "register_push", "params": {"expoToken": null}}),
-                Method::RegisterPush { expo_token: None },
+                Method::RegisterPush {
+                    expo_token: None,
+                    language: None,
+                },
             ),
         ];
         for (frame, expected) in cases {

@@ -1,9 +1,10 @@
 //! `remote-devices.json`, the phones paired with this computer: read at every
-//! `hello`. One lock serializes pairing, revocation and push token changes.
+//! `hello`. One lock serializes pairing, revocation and push registration changes.
 
 use std::path::Path;
 use std::sync::Mutex;
 
+use gentle_core::i18n::Language;
 use gentle_core::remote::devices::{Device, Devices};
 
 static WRITING: Mutex<()> = Mutex::new(());
@@ -31,12 +32,13 @@ pub fn remove(path: &Path, id: &str) -> Result<bool, String> {
     change(path, |devices| devices.remove(id))
 }
 
-/// Update only an existing device's push token. When clearing after an Expo
-/// reply, require the token sent in that request to still be registered.
+/// Update an existing device's push registration. When clearing after an Expo
+/// reply, require the sent token to still be registered and leave the language alone.
 pub(super) fn set_push_token(
     path: &Path,
     id: &str,
     token: Option<String>,
+    language: Option<Language>,
     if_current: Option<&str>,
 ) -> Result<bool, String> {
     change(path, |devices| {
@@ -47,6 +49,9 @@ pub(super) fn set_push_token(
             return false;
         }
         device.expo_token = token;
+        if if_current.is_none() {
+            device.push_language = language;
+        }
         true
     })
 }
@@ -88,6 +93,7 @@ mod tests {
             paired_at_ms: 1,
             last_seen_ms: None,
             expo_token: None,
+            push_language: None,
         }
     }
 

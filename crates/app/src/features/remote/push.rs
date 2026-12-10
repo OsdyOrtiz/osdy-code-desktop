@@ -66,24 +66,25 @@ pub(super) fn deliver(
         let Some(current) = read_devices(path) else {
             break;
         };
-        if !current
+        let Some(device) = current
             .devices
             .iter()
-            .any(|device| device.id == id && device.expo_token.as_deref() == Some(token))
-            || is_revoked(Some(id), shared)
-            || shared.is_connected(id)
-        {
+            .find(|device| device.id == id && device.expo_token.as_deref() == Some(token))
+        else {
+            continue;
+        };
+        if is_revoked(Some(id), shared) || shared.is_connected(id) {
             continue;
         }
         if active.strong_count() == 0 {
             break;
         }
-        match send(push::body(token, workspace, kind)) {
+        match send(push::body(token, workspace, kind, device.push_language)) {
             Ok(reply) => match push::ticket(&reply) {
                 Ticket::Accepted => {}
                 Ticket::DeviceNotRegistered => {
                     eprintln!("gentle-shell-gpui: Expo device is no longer registered");
-                    if let Err(error) = devices::set_push_token(path, id, None, Some(token)) {
+                    if let Err(error) = devices::set_push_token(path, id, None, None, Some(token)) {
                         eprintln!(
                             "gentle-shell-gpui: could not clear the Expo push token: {error}"
                         );

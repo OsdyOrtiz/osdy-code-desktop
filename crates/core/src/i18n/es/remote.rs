@@ -1,7 +1,8 @@
-//! Spanish text of Configuration › Devices (Osdy Code Go).
+//! Spanish text of Configuration › Devices and push notifications (Osdy Code Go).
 
 pub(super) fn lookup(en: &str) -> Option<&'static str> {
     Some(match en {
+        "finished" => "terminó",
         "Remote access" => "Acceso remoto",
         "Follow your agents from Osdy Code Go" => "Seguí a tus agentes desde Osdy Code Go",
         "Listen for Osdy Code Go" => "Escuchar a Osdy Code Go",
