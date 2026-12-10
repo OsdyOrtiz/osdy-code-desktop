@@ -800,6 +800,27 @@ mod tests {
 
     /// Decode one provider through the adapter's own parser, so the mapping
     /// tests stay on the real wire shape.
+
+    #[test]
+    fn untimestamped_ready_card_uses_snapshot_conversion_time() {
+        let snapshot = provider(
+            UsageStatus::Ok,
+            serde_json::json!([{
+                "name": "prompts",
+                "limitReached": false,
+                "windows": [{
+                    "label": "5h", "usedPercent": 42.5,
+                    "windowSeconds": 18000, "resetAt": null
+                }]
+            }]),
+        );
+        for now in [NOW, NOW + 60_000] {
+            let CardState::Ready(usage) = rpc_provider_card(&snapshot, now).state else {
+                panic!("expected a ready card");
+            };
+            assert_eq!(usage.fetched_at, now);
+        }
+    }
     fn provider(
         status: UsageStatus,
         limits: serde_json::Value,
