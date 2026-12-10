@@ -16,10 +16,12 @@ use super::folders;
 use super::git::Git;
 use super::review::{self, Review};
 use super::uploads;
+use super::usage;
 use super::wire::{Item, TEXT_LIMIT, head_slice};
 use crate::background::Light;
 use crate::gentle_state::PermissionMode;
 use crate::i18n::Language;
+use crate::usage::stats::StatsRange;
 
 /// The protocol version this desktop speaks.
 pub const VERSION: u32 = 1;
@@ -132,6 +134,12 @@ pub enum Method {
         agent_id: String,
         name: Option<String>,
     },
+    /// The desktop's Usage & stats screen for `range`; `refresh` asks for
+    /// fresh subscription usage, as its Refresh button does.
+    UsageStats {
+        range: StatsRange,
+        refresh: bool,
+    },
     SetReviewMode {
         agent_id: String,
         enabled: bool,
@@ -148,6 +156,9 @@ pub enum Method {
     ResumeSession {
         workspace_id: String,
         session_id: String,
+    },
+    NewSession {
+        workspace_id: String,
     },
     /// `None` stops pushes to this device.
     RegisterPush {
@@ -229,8 +240,7 @@ impl Request {
         let Some(name) = named else {
             return Err(reject(bad("A request needs a string \"method\"")));
         };
-        let params = frame.get("params").cloned().unwrap_or(Value::Null);
-        let method = Method::parse(name, params).map_err(reject)?;
+        let method = Method::parse(name, frame.get("params").cloned()).map_err(reject)?;
         Ok(Self {
             id: request_id.to_owned(),
             method,
@@ -239,7 +249,10 @@ impl Request {
 }
 
 impl Method {
-    fn parse(name: &str, params: Value) -> Result<Self, (ErrorCode, String)> {
+    /// `params` is `None` when the frame omits it.
+    fn parse(name: &str, params: Option<Value>) -> Result<Self, (ErrorCode, String)> {
+        let omitted = params.is_none();
+        let params = params.unwrap_or(Value::Null);
         Ok(match name {
             "pair" => {
                 let PairParams {
@@ -371,6 +384,18 @@ impl Method {
                 }
                 Self::AccountUsage { agent_id, name }
             }
+            "usage_stats" => {
+                // Every param is optional, so the phone may omit them all;
+                // a present `params` (`null` included) must be an object.
+                let params = if omitted { json!({}) } else { params };
+                let UsageStatsParams { range, refresh } = parse_object_params(params)?;
+                let range = match range {
+                    None => StatsRange::All,
+                    Some(range) => usage::parse_range(&range)
+                        .ok_or_else(|| bad("range must be \"all\", \"30d\" or \"7d\""))?,
+                };
+                Self::UsageStats { range, refresh }
+            }
             "set_review_mode" => {
                 let ReviewParams {
                     agent_id,
@@ -410,6 +435,9 @@ impl Method {
                     session_id,
                 }
             }
+            "new_session" => Self::NewSession {
+                workspace_id: parse_object_params::<NewSessionParams>(params)?.workspace_id,
+            },
             "register_push" => {
                 let PushParams {
                     expo_token,
@@ -509,6 +537,15 @@ fn bad(message: &str) -> (ErrorCode, String) {
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, (ErrorCode, String)> {
     serde_json::from_value(params).map_err(|e| bad(&format!("Bad params: {e}")))
+}
+
+/// [`parse_params`] that refuses positional (array) params, which serde
+/// would otherwise read field by field.
+fn parse_object_params<T: DeserializeOwned>(params: Value) -> Result<T, (ErrorCode, String)> {
+    if !params.is_object() {
+        return Err(bad("params must be an object"));
+    }
+    parse_params(params)
 }
 
 #[derive(Deserialize)]
@@ -663,6 +700,21 @@ fn present_session_cursor<'de, D: serde::Deserializer<'de>>(
 struct ResumeParams {
     workspace_id: String,
     session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewSessionParams {
+    workspace_id: String,
+}
+
+#[derive(Deserialize)]
+struct UsageStatsParams {
+    // Present means a string: `null` is not omission.
+    #[serde(default, deserialize_with = "present_session_cursor")]
+    range: Option<String>,
+    #[serde(default)]
+    refresh: bool,
 }
 
 #[derive(Deserialize)]
@@ -824,7 +876,7 @@ pub struct Sessions {
     pub next_cursor: Option<String>,
 }
 
-/// `resume_session`'s result.
+/// `resume_session`'s and `new_session`'s result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resumed {
@@ -1285,6 +1337,40 @@ mod tests {
                 },
             ),
             (
+                json!({"id": "1", "method": "new_session", "params": {"workspaceId": "w1"}}),
+                Method::NewSession {
+                    workspace_id: "w1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "usage_stats"}),
+                Method::UsageStats {
+                    range: StatsRange::All,
+                    refresh: false,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "usage_stats", "params": {}}),
+                Method::UsageStats {
+                    range: StatsRange::All,
+                    refresh: false,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "usage_stats", "params": {"range": "30d", "refresh": true}}),
+                Method::UsageStats {
+                    range: StatsRange::Month,
+                    refresh: true,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "usage_stats", "params": {"range": "7d"}}),
+                Method::UsageStats {
+                    range: StatsRange::Week,
+                    refresh: false,
+                },
+            ),
+            (
                 json!({"id": "1", "method": "register_push", "params": {"expoToken": "ExponentPushToken[x]"}}),
                 Method::RegisterPush {
                     expo_token: Some("ExponentPushToken[x]".into()),
@@ -1374,6 +1460,72 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.id.as_deref(), Some("push"));
             assert_eq!(error.code, ErrorCode::BadRequest);
+        }
+    }
+
+    #[test]
+    fn usage_stats_rejects_a_bad_range_or_refresh() {
+        for params in [
+            json!({"range": "90d"}),
+            json!({"range": ""}),
+            json!({"range": null}),
+            json!({"range": 7}),
+            json!({"refresh": "yes"}),
+            json!({"refresh": null}),
+        ] {
+            let error =
+                parse(json!({"id": "u", "method": "usage_stats", "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("u"), "{params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
+        }
+        let error = parse(json!({"id": "u", "method": "usage_stats", "params": {"range": "90d"}}))
+            .unwrap_err();
+        assert_eq!(error.message, r#"range must be "all", "30d" or "7d""#);
+    }
+
+    #[test]
+    fn usage_stats_rejects_explicit_null_params() {
+        let error =
+            Request::parse(r#"{"id":"u","method":"usage_stats","params":null}"#).unwrap_err();
+        assert_eq!(error.id.as_deref(), Some("u"));
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert_eq!(error.message, "params must be an object");
+    }
+
+    #[test]
+    fn new_remote_methods_reject_positional_params() {
+        for (method, params) in [
+            ("usage_stats", json!([])),
+            ("usage_stats", json!(["7d", true])),
+            ("usage_stats", json!(null)),
+            ("new_session", json!(["w1"])),
+            ("new_session", json!(null)),
+        ] {
+            let error = parse(json!({"id": "p", "method": method, "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("p"), "{method} {params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{method} {params}");
+            assert_eq!(
+                error.message, "params must be an object",
+                "{method} {params}"
+            );
+        }
+        // Unknown object fields are still ignored.
+        assert_eq!(
+            parse(json!({"id": "p", "method": "new_session", "params": {"workspaceId": "w1", "extra": 1}}))
+                .unwrap()
+                .method,
+            Method::NewSession {
+                workspace_id: "w1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn new_session_requires_a_workspace_id() {
+        for params in [json!({}), json!({"workspaceId": 1}), json!(null)] {
+            let error =
+                parse(json!({"id": "n", "method": "new_session", "params": params})).unwrap_err();
+            assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
         }
     }
 

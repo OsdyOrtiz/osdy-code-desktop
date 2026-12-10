@@ -856,6 +856,48 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn new_remote_session_opens_an_agent_tab_without_changing_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::workspace::{remote_test_selection, with_remote_test_workspace};
+        use gentle_core::remote::protocol::ErrorCode;
+
+        // Missing cwd exercises real startup without launching a backend.
+        let root = std::env::temp_dir().join(format!("osdy-remote-new-missing-{}", now_ms()));
+        assert!(!root.exists());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        with_remote_test_workspace(cx, root.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let before = workspace.remote_workspaces(scope, cx);
+            let selection = remote_test_selection(workspace);
+            assert_eq!(
+                workspace.new_remote_tab("unknown", window, cx),
+                Err(ErrorCode::NotFound)
+            );
+            assert_eq!(workspace.remote_workspaces(scope, cx), before);
+
+            let opened = workspace.new_remote_tab(&before[1].id, window, cx).unwrap();
+            let after = workspace.remote_workspaces(scope, cx);
+            assert_eq!(after[0], before[0]);
+            assert_eq!(after[1].tabs.len(), 1);
+            let tab = &after[1].tabs[0];
+            assert_eq!(tab.id, opened.tab_id);
+            assert!(tab.started);
+            assert_eq!(opened.agent_ids, [tab.agents[0].id.clone()]);
+            assert_eq!(remote_test_selection(workspace), selection);
+            // A new conversation, not a saved one.
+            assert!(workspace.remote_open_files(scope, cx).is_empty());
+        });
+    }
+
     fn listening(cx: &mut App) {
         cx.update_global::<Bridge, _>(|bridge, _| {
             bridge.status = Status::Listening("100.64.0.1:47615".parse().unwrap());

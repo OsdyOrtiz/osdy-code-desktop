@@ -469,6 +469,57 @@ fn finish_resume(
     let _ = ask.answer.send(reply);
 }
 
+/// A new agent tab in the workspace, as the desktop's New Tab opens one.
+fn new_session(workspace_id: &str, cx: &mut App) -> InventoryReply {
+    for handle in windows(cx) {
+        let opened = handle.update(cx, |root, window, cx| {
+            let workspace = workspace(root.downcast::<Root>().ok()?.read(cx))?;
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.new_remote_tab(workspace_id, window, cx)
+                })
+                .ok()
+        });
+        if let Ok(Some(opened)) = opened {
+            return InventoryReply::Resumed(opened);
+        }
+    }
+    no_workspace(workspace_id)
+}
+
+/// The Usage screen's data, read through the agent that screen would use in
+/// the desktop's active window (else its first one).
+fn usage(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
+    let InventoryOp::Usage { range, refresh } = ask.op else {
+        unreachable!("only usage requests are dispatched here")
+    };
+    let handle = cx
+        .active_window()
+        .filter(|active| windows(cx).contains(active))
+        .or_else(|| windows(cx).into_iter().next());
+    let session = handle.and_then(|handle| {
+        handle
+            .update(cx, |root, window, cx| {
+                let workspace = workspace(root.downcast::<Root>().ok()?.read(cx))?;
+                workspace.update(cx, |workspace, cx| {
+                    workspace.remote_usage_session(window, cx)
+                })
+            })
+            .ok()
+            .flatten()
+    });
+    if !ask.begin_scan() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let report = crate::features::usage::remote_report(session, range, refresh, cx).await;
+        if ask.is_current(&shared) {
+            let _ = ask.answer.send(InventoryReply::Usage(Box::new(report)));
+        }
+    })
+    .detach();
+}
+
 pub(super) async fn answer(
     cx: &mut AsyncApp,
     shared: Arc<Shared>,
@@ -493,6 +544,8 @@ pub(super) async fn answer(
                     return history(ask, shared.clone(), cx);
                 }
                 InventoryOp::ListDir { .. } => return list_dir(ask, shared.clone(), cx),
+                InventoryOp::NewSession { ref workspace_id } => new_session(workspace_id, cx),
+                InventoryOp::Usage { .. } => return usage(ask, shared.clone(), cx),
                 InventoryOp::Prompt {
                     agent_id,
                     text,

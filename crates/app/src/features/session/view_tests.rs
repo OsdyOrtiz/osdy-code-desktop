@@ -4593,6 +4593,7 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
         data='{}'
       fi ;;
     *'"message":"/osdy-profile Refused'*) data='{"disposition":"unhandled"}' ;;
+    *'"message":"/osdy-profile Waits'*) continue ;;
     *'"message":"/osdy-'*|*review_mode*) data='{"disposition":"handled"}' ;;
     *) data='{}' ;;
   esac
@@ -5654,6 +5655,7 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
                     {"name": "Work", "active": true, "binding": "Daily", "quota": "5h 68% left"},
                     {"name": "Home", "active": false, "binding": null, "quota": null},
                     {"name": "Refused", "active": false, "binding": null, "quota": null},
+                    {"name": "Waits", "active": false, "binding": null, "quota": null},
                     {"name": cut, "active": false, "binding": null, "quota": null},
                 ]})
                 .to_string(),
@@ -5665,6 +5667,7 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
                 {"name": "Work", "active": true, "binding": "Daily", "usage": "5h 68% left"},
                 {"name": "Home", "active": false},
                 {"name": "Refused", "active": false},
+                {"name": "Waits", "active": false},
                 {"name": "x".repeat(64), "active": false},
             ], "truncated": true})
         );
@@ -5714,21 +5717,23 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
         view.remote_switch_account("Refused", reply.clone(), cx)
     });
     backend.settle(&view, cx, prompts(2));
-    assert_eq!(
-        remote_answer(&replies),
-        not_ready(
-            "Gentle Shell did not run /osdy-profile Refused (disposition \"unhandled\"). Is gentle-pi up to date?"
-        )
-    );
+    // Answered once sent: how the command ends is not the phone's reply.
+    assert_eq!(remote_answer(&replies), json!({}));
+    // The extension waits for its own confirmation: the phone doesn't.
     view.update(cx, |view, cx| {
-        view.remote_account_usage(Some("Home"), reply.clone(), cx)
+        view.remote_switch_account("Waits", reply.clone(), cx)
     });
     backend.settle(&view, cx, prompts(3));
     assert_eq!(remote_answer(&replies), json!({}));
     view.update(cx, |view, cx| {
-        view.remote_account_usage(None, reply.clone(), cx)
+        view.remote_account_usage(Some("Home"), reply.clone(), cx)
     });
     backend.settle(&view, cx, prompts(4));
+    assert_eq!(remote_answer(&replies), json!({}));
+    view.update(cx, |view, cx| {
+        view.remote_account_usage(None, reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(5));
     assert_eq!(remote_answer(&replies), json!({}));
     // A refresh of every account is running: answered, nothing new sent.
     view.update(cx, |view, cx| {
@@ -5739,7 +5744,7 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.run_codex_account_command("/osdy-profile Work".into(), cx)
     });
-    backend.settle(&view, cx, prompts(5));
+    backend.settle(&view, cx, prompts(6));
     assert!(replies.try_recv().is_err());
     let sent: Vec<String> = commands(&backend, "prompt")
         .iter()
@@ -5747,15 +5752,16 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
         .collect();
     backend.stop(&view, cx);
     assert_eq!(
-        sent[..3],
+        sent[..4],
         [
             "/osdy-profile Home",
             "/osdy-profile Refused",
+            "/osdy-profile Waits",
             "/osdy-usage Home"
         ]
     );
-    assert!(sent[3].starts_with("/osdy-usage --all --run "), "{sent:?}");
-    assert_eq!(sent[4..], ["/osdy-profile Work"]);
+    assert!(sent[4].starts_with("/osdy-usage --all --run "), "{sent:?}");
+    assert_eq!(sent[5..], ["/osdy-profile Work"]);
 }
 
 /// The phone's RDD switch: the chip's state, and the desktop's own

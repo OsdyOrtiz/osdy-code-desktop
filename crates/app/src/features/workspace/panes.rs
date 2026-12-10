@@ -1000,11 +1000,32 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<remote_protocol::Resumed, remote_protocol::ErrorCode> {
+        self.add_remote_agent_tab(workspace_id, Some(path), window, cx)
+    }
+
+    /// A new agent tab with a new conversation in the workspace's folder, as
+    /// New Tab opens one, without changing the selected space or tab.
+    pub(crate) fn new_remote_tab(
+        &mut self,
+        workspace_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<remote_protocol::Resumed, remote_protocol::ErrorCode> {
+        self.add_remote_agent_tab(workspace_id, None, window, cx)
+    }
+
+    fn add_remote_agent_tab(
+        &mut self,
+        workspace_id: &str,
+        resume: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<remote_protocol::Resumed, remote_protocol::ErrorCode> {
         let space = self
             .remote_space_index(workspace_id)
             .ok_or(remote_protocol::ErrorCode::NotFound)?;
         let cwd = self.spaces[space].root.clone();
-        let pane = self.new_agent_pane(cwd, None, Some(path), false, window, cx);
+        let pane = self.new_agent_pane(cwd, None, resume, false, window, cx);
         let index = self.append_pane_tab(space, pane);
         let tab = &self.spaces[space].tabs[index];
         self.start_tab_agents(tab, window, cx);

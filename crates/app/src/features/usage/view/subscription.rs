@@ -1,6 +1,6 @@
 //! Subscription tab: one card per signed-in provider, a meter per window.
 
-use gentle_core::usage::subscription::{UsageLimit, format_reset_in};
+use gentle_core::usage::subscription::{UsageLimit, UsageWindow, format_reset_in};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -27,6 +27,35 @@ fn bar_color(percent: f64) -> Hsla {
         // The calm band splits at 50: a half-spent window takes the accent.
         LimitTone::Calm if percent >= 50.0 => ui::accent(),
         LimitTone::Calm => ui::success(),
+    }
+}
+
+/// A card's title as the screen shows it (shared with the phone's copy).
+pub(in crate::features::usage) fn card_title(card: &ProviderCard, mode: UsageMode) -> SharedString {
+    if mode == UsageMode::Rpc && card.id == "claude-bridge" {
+        t("Claude Code · bridge").into()
+    } else {
+        card.title.clone()
+    }
+}
+
+/// A limit's name as the screen shows it.
+pub(in crate::features::usage) fn limit_name(limit: &UsageLimit, mode: UsageMode) -> String {
+    if mode == UsageMode::Legacy && limit.name == "limit" {
+        t("limit").into()
+    } else {
+        limit.name.clone()
+    }
+}
+
+/// A meter's label as the screen shows it.
+pub(in crate::features::usage) fn window_label(window: &UsageWindow) -> String {
+    if window.label.is_empty() {
+        t("period").to_string()
+    } else if window.label == "week" {
+        t("week").to_string()
+    } else {
+        window.label.clone()
     }
 }
 
@@ -170,11 +199,7 @@ impl UsageView {
                 )
                 .into_any_element(),
         };
-        let title = if self.mode == UsageMode::Rpc && card.id == "claude-bridge" {
-            t("Claude Code · bridge").into()
-        } else {
-            card.title.clone()
-        };
+        let title = card_title(card, self.mode);
         ui::card()
             .gap_3()
             .p_4()
@@ -234,11 +259,7 @@ impl UsageView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ui::muted())
-                            .child(if self.mode == UsageMode::Legacy && limit.name == "limit" {
-                                t("limit").into()
-                            } else {
-                                limit.name.clone()
-                            }),
+                            .child(limit_name(limit, self.mode)),
                     )
                     .when(limit.limit_reached, |d| {
                         d.child(ui::chip(t("limit reached"), ui::danger()).flex_shrink_0())
@@ -247,13 +268,7 @@ impl UsageView {
             .children(limit.windows.iter().map(|window| {
                 let percent = window.used_percent.max(0.0);
                 let color = bar_color(percent);
-                let label = if window.label.is_empty() {
-                    t("period").to_string()
-                } else if window.label == "week" {
-                    t("week").to_string()
-                } else {
-                    window.label.clone()
-                };
+                let label = window_label(window);
                 h_flex()
                     .gap_3()
                     .min_w_0()

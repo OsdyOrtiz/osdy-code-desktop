@@ -85,12 +85,14 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `set_model` | `agentId`, `model` (a `Model.id`), `provider?` (a `Model.provider`; required when several providers offer that id) | `{model: Model}` once the agent switched | `bad_request`, `not_found`, `not_ready` |
 | `set_thinking_level` | `agentId`, `level` (one of `Composer.thinkingLevels`) | `{level}` once the agent accepted it | `bad_request`, `not_found`, `not_ready` |
 | `compact` | `agentId` | `{}` once the compaction was requested, without waiting for it to end | `not_found`, `not_ready` |
-| `switch_account` | `agentId`, `name` (an `Accounts.accounts[].name`) | `{}` once the extension ran `/osdy-profile <name>`; its confirmation arrives as a `dialog_opened`, the new active account in a `patch` | `bad_request`, `not_found`, `not_ready` |
+| `switch_account` | `agentId`, `name` (an `Accounts.accounts[].name`) | `{}` once `/osdy-profile <name>` was sent to the agent, without waiting for it to finish; its confirmation arrives as a `dialog_opened`, the new active account in a `patch` | `bad_request`, `not_found`, `not_ready` |
 | `account_usage` | `agentId`, `name?` (an `Accounts.accounts[].name`; omitted for every account) | `{}` once the extension ran `/osdy-usage`; the usage arrives in a `patch` | `bad_request`, `not_found`, `not_ready` |
+| `usage_stats` | `range?: "all" \| "30d" \| "7d"` (omitted: `"all"`), `refresh?: bool`; omitted `params` mean both defaults | `{subscription: Subscription, stats: Stats}`: what the desktop's Usage & stats screen shows, read from the same sources (see Usage). Answered when ready, without holding up the connection's other traffic. | `bad_request`, `not_ready` |
 | `set_review_mode` | `agentId`, `enabled: bool`, `scope: "repository" \| "global"` | `{confirm: {text, token}}` when Gentle Shell asks to confirm first (nothing changed yet), or `{state}` once applied | `bad_request`, `not_found`, `not_ready` |
 | `confirm_review_mode` | `agentId`, `token` (from `set_review_mode`'s `confirm`) | `{state}` once applied | `bad_request`, `not_found`, `not_ready` |
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
+| `new_session` | `workspaceId` | `{tabId, agentIds: [string]}`. Opens a new agent tab in the workspace's folder, as the desktop's New Tab does, and starts its agent with a new conversation. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the new tab becomes its only tab. | `bad_request`, `not_found`, `not_ready` |
 | `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
 | `list_dir` | `agentId`, `path` (relative to the agent's `cwd`; `""` is the `cwd` itself) | `{entries: [Entry], truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
 | `upload_begin` | `agentId`, `name` (the file's name on the phone), `size` (bytes, at most 104857600) | `{uploadId, chunkSize}` (`chunkSize`: most decoded bytes per chunk, 524288) | `bad_request`, `not_ready` |
@@ -133,7 +135,7 @@ Subscriptions belong to the authenticated connection. After `unsubscribe`, the c
 {"id":"c1","result":{}}
 ```
 
-`switch_account` and `account_usage` work like the desktop's Codex accounts picker and plan-limits popover, through the osdy-gentle extension's own commands, and need authentication but not a subscription. `name` is a non-empty string of at most 512 UTF-8 bytes and must be exactly the `name` of a row in the agent's current `accounts`; an unknown name, or a row whose name the feed cut or that holds a line break, returns `bad_request` and nothing is sent. `switch_account` on the account already active returns `{}` without running anything, as the picker just closes. Otherwise the desktop checks that the agent's Gentle Shell lists the extension's command before sending it (a missing command is never sent as a chat message), then runs `/osdy-profile <name>`; the extension asks to confirm in its own dialog, which reaches the phone as an ordinary `dialog_opened`. `account_usage` with a `name` runs `/osdy-usage <name>`; without one it refreshes every account (`/osdy-usage --all`, as the popover's Refresh button), returning `{}` without starting another while such a refresh runs. The usage text arrives as `Account.usage` in a later `patch`. Without the accounts feed, or when the extension's command is missing, the response is `not_ready` with `The Osdy Gentle extension is not available`; a backend that is not running or doesn't run the command returns `not_ready` too.
+`switch_account` and `account_usage` work like the desktop's Codex accounts picker and plan-limits popover, through the osdy-gentle extension's own commands, and need authentication but not a subscription. `name` is a non-empty string of at most 512 UTF-8 bytes and must be exactly the `name` of a row in the agent's current `accounts`; an unknown name, or a row whose name the feed cut or that holds a line break, returns `bad_request` and nothing is sent. `switch_account` on the account already active returns `{}` without running anything, as the picker just closes. Otherwise the desktop checks that the agent's Gentle Shell lists the extension's command before sending it (a missing command is never sent as a chat message), then sends `/osdy-profile <name>` and answers `{}` once it is written, without waiting for the command to end: the extension asks to confirm in its own dialog, which reaches the phone as an ordinary `dialog_opened`. How the command ends (confirmed, cancelled or failed) is not part of the response. `account_usage` with a `name` runs `/osdy-usage <name>`; without one it refreshes every account (`/osdy-usage --all`, as the popover's Refresh button), returning `{}` without starting another while such a refresh runs. The usage text arrives as `Account.usage` in a later `patch`. Without the accounts feed, or when the extension's command is missing, the response is `not_ready` with `The Osdy Gentle extension is not available`; a backend that is not running, can't be written to, or (for `account_usage`) doesn't run the command returns `not_ready` too.
 
 ```json
 {"id":"a1","method":"switch_account","params":{"agentId":"a3","name":"Personal"}}
@@ -153,6 +155,35 @@ Subscriptions belong to the authenticated connection. After `unsubscribe`, the c
 {"id":"v2","result":{"state":"disabled"}}
 {"id":"v3","method":"confirm_review_mode","params":{"agentId":"a3","token":"r1"}}
 {"id":"v3","error":{"code":"bad_request","message":"Unknown or stale confirmation token; ask again with set_review_mode"}}
+```
+
+### Usage
+
+`usage_stats` needs authentication but not a subscription. It answers with the two tabs of the desktop's Usage & stats screen, read the way that screen reads them:
+
+- **Subscription** comes through the Gentle Shell of the desktop's active agent tab when it offers subscription usage (that agent is built and started first, as opening the screen does). Otherwise the desktop asks each provider it is signed in to directly, as the screen does. While the Shell is still reading, the desktop waits up to 10 seconds; if nothing arrived by then, `loading` is `true` and the phone asks again. `refresh: true` asks the Shell for fresh usage, as the screen's Refresh button does: within the same 10 seconds the desktop waits until the Shell can take the refresh (its capabilities known and its channel free), then for its answer. A refresh the Shell couldn't take by then is not dropped silently: `loading` is `true` and the phone asks again. A Shell that doesn't refresh on request just answers what it has. The direct path always asks the providers afresh.
+- **Stats** come from Gentle Shell's own aggregation when the active agent tab's Shell offers it, otherwise from the desktop's scan of the session files. A Shell that refuses, or doesn't answer within 10 seconds, falls back to the scan. `range` picks what the totals and tables count. `daily` is the screen's chart: the last 30 local days whatever the range for the scan, or the range's days (at most 30) for the Shell's answer.
+
+`params`, when present, must be an object; unknown fields are ignored. `range` must be one of the three strings and `refresh` a boolean; anything else, including positional `params` such as `["7d", true]`, returns `bad_request`. Numbers are the screen's own; a number the source doesn't report is omitted, never estimated. The one exception is `fetchedAt`: when the Gentle Shell doesn't say when it read a ready card, the desktop uses the time it turns the Shell's snapshot into cards for this response, so two reads of the same card can report different times.
+
+The desktop reads usage without holding up the connection: responses to later requests, events and keepalive pongs can arrive before the `usage_stats` response, which keeps its request's `id`.
+
+**Privacy.** Provider tokens, API keys, account ids and emails never leave the desktop: the result carries only what the screen displays. Texts are the desktop's own messages, in its language: an error that Gentle Shell, a provider or the network reports in its own words stays on the desktop, and the phone gets `Could not read subscription usage` as `Subscription.error` or `Usage could not be read for this provider.` as a card's `message` instead. Projects are named as the screen lists them: the folder path for the scan, Gentle Shell's project name otherwise (the same folders `Workspace.root` and `Agent.cwd` already show).
+
+**Limits.** Display text keeps its first 512 UTF-8 bytes. At most 16 providers, 16 limits per provider and 16 windows per limit; at most 50 rows each in `models`, `providers` and `projects`, in the screen's order (largest first); at most 16 notes and 16 `others`. `truncated` appears where a list or a text was cut. A result that still cannot fit the frame limit returns `not_ready`.
+
+```json
+{"id":"u1","method":"usage_stats","params":{"range":"7d"}}
+{"id":"u1","result":{"subscription":{"providers":[{"id":"openai-codex","title":"ChatGPT · Codex","status":"ok","plan":"plus","fetchedAt":1730000000000,"limits":[{"name":"codex","windows":[{"label":"5h","percent":42,"resetsAt":1730003600000},{"label":"week","percent":9}]}]}]},"stats":{"range":"7d","totals":{"tokens":2665,"cost":1.76,"sessions":3,"messages":4,"activeDays":2,"input":1310,"output":155,"cacheRead":1000,"cacheWrite":200},"daily":[{"date":"2026-10-03","tokens":0,"cost":0.0},{"date":"2026-10-04","tokens":0,"cost":0.0},{"date":"2026-10-05","tokens":0,"cost":0.0},{"date":"2026-10-06","tokens":0,"cost":0.0},{"date":"2026-10-07","tokens":0,"cost":0.0},{"date":"2026-10-08","tokens":300,"cost":0.25},{"date":"2026-10-09","tokens":2365,"cost":1.51}],"models":[{"name":"gpt-5.5","messages":4,"tokens":2665,"cost":1.76,"share":1.0}],"providers":[{"name":"openai-codex","messages":4,"tokens":2665,"cost":1.76,"share":1.0}],"projects":[{"name":"project","sessions":3,"messages":4,"tokens":2665,"cost":1.76}]}}}
+{"id":"u2","method":"usage_stats","params":{"range":"90d"}}
+{"id":"u2","error":{"code":"bad_request","message":"range must be \"all\", \"30d\" or \"7d\""}}
+```
+
+`new_session` works like `resume_session` without a saved conversation: the tab opens in the workspace's folder, and its agent starts a new conversation, as the desktop's New Tab (`Cmd/Ctrl+T`) does in that workspace. `params` must be an object with a string `workspaceId` (unknown fields are ignored); anything else, including positional `params` such as `["w1"]`, returns `bad_request`. An unknown `workspaceId` returns `not_found`.
+
+```json
+{"id":"n1","method":"new_session","params":{"workspaceId":"w1"}}
+{"id":"n1","result":{"tabId":"t9","agentIds":["a12"]}}
 ```
 
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
@@ -268,6 +299,24 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 
 **Review:** `{state: "enabled" | "disabled" | "unknown", scope?: "default" | "global" | "repository", changing?: true}`, the review mode as the desktop's review chip shows it. `state` is whether reviews run for the agent's folder; `unknown` means Gentle Shell could not read it (it fails closed). `scope` is what decided it: nothing (`default`, on), the machine-wide setting (`global`, which wins over the repository's), or this repository's setting (`repository`); omitted when unknown. `changing` appears while a change is on its way to Gentle Shell.
 
+**Subscription:** `{providers: [UsageProvider], others?: [string], loading?: true, error?: string, truncated?: true}`, the screen's Subscription tab. `providers` keeps the screen's order. `others` names signed-in providers without a usage endpoint (direct path only). `loading` appears while the Shell is still reading (or a requested refresh couldn't be sent yet), and `error` when subscription usage couldn't be read at all (`Could not read subscription usage`, in the desktop's language; see Privacy); both come only with an empty `providers`. An empty `providers` without them means no provider reported usage.
+
+| Type | Fields |
+| --- | --- |
+| `UsageProvider` | `id` (the provider, such as `openai-codex`), `title` (the card's title, such as `ChatGPT · Codex`), `status: "ok" \| "loading" \| "pending" \| "stale" \| "signed_out" \| "failed" \| "unavailable"`, `plan?`, `message?` (the card's note, sign-in hint or error, in the desktop's language; an error reported in a provider's or the network's own words comes as `Usage could not be read for this provider.`), `fetchedAt?` (Unix milliseconds; only for `ok`), `refresh?: "unsupported" \| "out_of_scope"` (the Shell can't refresh this provider on request), `limits: [UsageLimit]`. `pending` and `stale` keep the last good limits when there are any; other statuses without data have empty `limits`. |
+| `UsageLimit` | `name`, `limitReached?: true`, `windows: [UsageWindow]` |
+| `UsageWindow` | `label` (as the meter shows it, in the desktop's language), `percent` (integer percent used, as the meter shows it; can exceed 100), `resetsAt?` (Unix milliseconds), `used?`, `budget?` (amounts, when the provider reports them) |
+
+**Stats:** `{range: "all" | "30d" | "7d", totals: StatsTotals, daily: [StatsDay], models: [StatsModel], providers?: [StatsProvider], projects: [StatsProject], notes?: [string], truncated?: true}`, the screen's Local stats tab for `range`. `providers` appears only when Gentle Shell's aggregation reports it (Gentle Shell 5.0.0 on), as the screen shows that table only then. `notes` are what the screen says about rows the Shell left out or session files the scan skipped, in the desktop's language.
+
+| Type | Fields |
+| --- | --- |
+| `StatsTotals` | `tokens`, `cost` (US dollars), `sessions`, `messages`, `activeDays`, `input`, `output`, `cacheRead`, `cacheWrite` (token counts) |
+| `StatsDay` | `date` (`YYYY-MM-DD`, a local day on the desktop), `tokens`, `cost?` (omitted when the Shell's answer has no cost per day), oldest first |
+| `StatsModel` | `name` (`unknown` when unreported), `provider?` (omitted when unknown), `messages`, `tokens`, `cost`, `share` (0–1 of the range's tokens) |
+| `StatsProvider` | `name`, `messages`, `tokens`, `cost`, `share` |
+| `StatsProject` | `name` (as the screen lists it; see Usage), `sessions`, `messages`, `tokens`, `cost` |
+
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 
 **Tab:** `{id, title, started: bool, agents: [Agent]}`. A tab split into several agent panes has several agents. A tab restored but not opened has `started: false` and no agents.
@@ -336,4 +385,5 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 ## Compatibility
 
 - **Within v1**, the desktop may add methods, events, fields and item kinds. The phone ignores events and fields it doesn't know, and shows an unknown item kind as a placeholder.
+- **Newer methods on an older desktop:** a desktop without `usage_stats` or `new_session` answers them with `unknown_method`; the phone then keeps the usage button and the new-session action and, when used, says to update the desktop.
 - **Removing something or changing its meaning** is a new version: the desktop answers older phones with `unsupported_protocol`, and the phone asks the user to update.

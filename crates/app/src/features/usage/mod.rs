@@ -28,6 +28,7 @@ use crate::features::session::{
 
 mod credentials;
 mod fetch;
+mod remote;
 mod shell_stats;
 mod stats;
 mod view;
@@ -36,6 +37,7 @@ use credentials::{CardState, ProviderCard, discover, read_auth};
 use fetch::run_fetch;
 use stats::{MAX_SESSION_BYTES, StatsData, forget_sessions, load_sessions};
 
+pub(crate) use remote::report as remote_report;
 /// The local UTC offset in seconds, for views outside this feature that
 /// render local times (the session's plan-limits chip).
 pub(crate) use stats::local_offset_secs;
@@ -93,6 +95,8 @@ enum UsageState {
 enum UsageText {
     Key(&'static str),
     Detail(&'static str, String),
+    /// An HTTP status the app itself read, in place of `{detail}`.
+    HttpStatus(&'static str, u16),
     PathError(String, String),
     External(String),
 }
@@ -109,6 +113,7 @@ impl UsageText {
         match self {
             Self::Key(key) => t(key).to_string(),
             Self::Detail(key, detail) => t(key).replace("{detail}", detail),
+            Self::HttpStatus(key, status) => t(key).replace("{detail}", &status.to_string()),
             Self::PathError(path, error) => gentle_core::i18n::fill(
                 t("Could not read {path}: {error}"),
                 &[("path", path), ("error", error)],
@@ -795,6 +800,27 @@ mod tests {
 
     /// Decode one provider through the adapter's own parser, so the mapping
     /// tests stay on the real wire shape.
+
+    #[test]
+    fn untimestamped_ready_card_uses_snapshot_conversion_time() {
+        let snapshot = provider(
+            UsageStatus::Ok,
+            serde_json::json!([{
+                "name": "prompts",
+                "limitReached": false,
+                "windows": [{
+                    "label": "5h", "usedPercent": 42.5,
+                    "windowSeconds": 18000, "resetAt": null
+                }]
+            }]),
+        );
+        for now in [NOW, NOW + 60_000] {
+            let CardState::Ready(usage) = rpc_provider_card(&snapshot, now).state else {
+                panic!("expected a ready card");
+            };
+            assert_eq!(usage.fetched_at, now);
+        }
+    }
     fn provider(
         status: UsageStatus,
         limits: serde_json::Value,
