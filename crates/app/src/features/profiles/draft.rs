@@ -161,14 +161,19 @@ impl ProfilesView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         if answer.is_empty() {
             self.say("No custom model set.", Tone::Info);
-        } else if let Some(model) = normalize_model_id(&answer) {
-            self.set_model(&key, Some(model), cx);
         } else {
-            self.say(
-                "Custom model id must be one provider/model line using letters, numbers, '.', '-', '_', '~', ':', '@', '/', '+', '%' only.",
-                Tone::Bad,
-            );
+            match custom_model(&answer) {
+                Ok(model) => self.set_model(&key, Some(model), cx),
+                Err(error) => self.say(error, Tone::Bad),
+            }
         }
         cx.notify();
     }
+}
+
+/// A custom model id as the screen takes it, or why it does not.
+pub(super) fn custom_model(answer: &str) -> Result<String, ProfileText> {
+    normalize_model_id(answer).ok_or_else(|| {
+        "Custom model id must be one provider/model line using letters, numbers, '.', '-', '_', '~', ':', '@', '/', '+', '%' only.".into()
+    })
 }

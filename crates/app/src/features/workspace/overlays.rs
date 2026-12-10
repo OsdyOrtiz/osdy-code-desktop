@@ -557,46 +557,18 @@ impl Workspace {
         let session = self.active_session();
         self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
-        let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
-            let tab = this.active_session();
-            match event {
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &ProfilesEvent, window, cx| match event {
                 ProfilesEvent::Close => this.close_overlay(window, cx),
-                ProfilesEvent::Changed => {}
-                ProfilesEvent::RunCommand(text) => {
-                    if let Some(tab) = tab {
-                        let text = text.clone();
-                        tab.update(cx, |s, cx| s.run_prompt(text, cx));
+                event => {
+                    if let Some(tab) = this.active_session() {
+                        forward_to_session(&tab, event, cx);
                     }
                 }
-                ProfilesEvent::SwitchOrchestrator { model, thinking } => {
-                    if let Some(tab) = tab {
-                        let ((provider, id), thinking) = (model.clone(), thinking.clone());
-                        tab.update(cx, |s, cx| {
-                            s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
-                            if let Some(level) = thinking {
-                                s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
-                            }
-                        });
-                    }
-                }
-                ProfilesEvent::UseInSession { profile, model, thinking } => {
-                    if let Some(tab) = tab {
-                        let (profile, model, thinking) = (profile.clone(), model.clone(), thinking.clone());
-                        let note = crate::shared::i18n::t("Profile “{profile}” applied to this session's orchestrator; helpers keep the routing this session started with.").replace("{profile}", &profile);
-                        tab.update(cx, |s, cx| {
-                            s.note(note, cx);
-                            s.set_session_profile(Some(profile), cx);
-                            if let Some((provider, id)) = model {
-                                s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
-                            }
-                            if let Some(level) = thinking {
-                                s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
-                            }
-                        });
-                    }
-                }
-            }
-        });
+            },
+        );
         self.overlay = Some((Overlay::Profiles(view), subscription));
         cx.notify();
     }

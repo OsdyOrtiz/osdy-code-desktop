@@ -10,49 +10,16 @@ use crate::features::profiles::{Confirm, ProfilesView, profile_msg};
 use crate::shared::{i18n::t, ui};
 
 impl ProfilesView {
-    pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let confirm = self.confirm.as_ref()?;
-        let (title, lines, buttons): (String, Vec<String>, Vec<AnyElement>) = match confirm {
-            Confirm::Unsaved(leave) => {
-                let name = self.selected.clone().unwrap_or_default();
-                let save_leave = leave.clone();
-                let discard_leave = leave.clone();
-                (
-                    t("\"{name}\" has {count} unsaved edit(s)")
-                        .replace("{count}", &self.change_count().to_string())
-                        .replace("{name}", &name),
-                    vec![t("Save them before leaving this profile, or discard them.").into()],
-                    vec![
-                        Button::new("unsaved-discard")
-                            .small()
-                            .danger()
-                            .icon(Icon::new(IconName::Trash))
-                            .label(t("Discard"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.draft = this.stored.clone();
-                                this.draft_mode = this.stored_mode;
-                                this.draft_controlled = this.stored_controlled;
-                                this.proceed(discard_leave.clone(), window, cx);
-                            }))
-                            .into_any_element(),
-                        Button::new("unsaved-save")
-                            .small()
-                            .primary()
-                            .icon(Icon::new(IconName::Check))
-                            .label(t("Save and continue"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let leave = save_leave.clone();
-                                this.confirm = None;
-                                this.save_then(cx, move |this, _, cx| {
-                                    this.proceed_without_window(leave, cx)
-                                });
-                            }))
-                            .into_any_element(),
-                    ],
-                )
-            }
+    /// The open confirmation's title and lines, as the card shows them.
+    pub(in crate::features::profiles) fn confirm_copy(&self) -> Option<(String, Vec<String>)> {
+        Some(match self.confirm.as_ref()? {
+            Confirm::Unsaved(_) => (
+                t("\"{name}\" has {count} unsaved edit(s)")
+                    .replace("{count}", &self.change_count().to_string())
+                    .replace("{name}", self.selected.as_deref().unwrap_or_default()),
+                vec![t("Save them before leaving this profile, or discard them.").into()],
+            ),
             Confirm::Delete(name) => {
-                let target = name.clone();
                 let models = self
                     .env
                     .as_ref()
@@ -61,89 +28,115 @@ impl ProfilesView {
                 (
                     t("Delete profile?").into(),
                     vec![profile_msg!("Delete profile \"{name}\" from profiles.json? The routing in {models} is not changed.", models = models, name = name.clone()).render()],
-                    vec![
-                        Button::new("delete-ok")
-                            .small()
-                            .danger()
-                            .icon(Icon::new(IconName::Trash))
-                            .label(t("Delete"))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.delete(target.clone(), cx)),
-                            )
-                            .into_any_element(),
-                    ],
                 )
             }
-            Confirm::MakeDefault(plan) => {
-                let target = plan.name.clone();
-                (
-                    plan.title.render(),
-                    plan.lines.iter().map(|line| line.render()).collect(),
-                    vec![
-                        Button::new("default-ok")
-                            .small()
-                            .primary()
-                            .icon(Icon::new(if plan.pinned {
-                                IconName::GitBranch
-                            } else {
-                                IconName::Star
-                            }))
-                            .label(t(if plan.pinned {
-                                "Pin this clone"
-                            } else {
-                                "Apply"
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm = None;
-                                this.make_default(target.clone(), cx);
-                            }))
-                            .into_any_element(),
-                    ],
-                )
-            }
-            Confirm::ReplaceImport(export) => {
-                let import = export.clone();
-                (
-                    t("Replace profile?").into(),
-                    vec![t("Profile \"{name}\" already exists. Replace its routing with the import?").replace("{name}", &export.name)],
-                    vec![
-                        Button::new("import-replace")
-                            .small()
-                            .danger()
-                            .icon(Icon::new(IconName::Download))
-                            .label(t("Replace"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.add_import(import.clone(), cx)
-                            }))
-                            .into_any_element(),
-                    ],
-                )
-            }
+            Confirm::MakeDefault(plan) => (
+                plan.title.render(),
+                plan.lines.iter().map(|line| line.render()).collect(),
+            ),
+            Confirm::ReplaceImport(export) => (
+                t("Replace profile?").into(),
+                vec![
+                    t("Profile \"{name}\" already exists. Replace its routing with the import?")
+                        .replace("{name}", &export.name),
+                ],
+            ),
             // Gentle Shell's title and message, exactly as it sent them: the
             // token it resends is bound to this text.
-            Confirm::ApplyProfile {
-                title,
-                message,
-                retry,
-            } => {
-                let retry = retry.clone();
-                (
-                    title.clone(),
-                    message.lines().map(str::to_string).collect(),
-                    vec![
-                        Button::new("apply-ok")
-                            .small()
-                            .primary()
-                            .icon(Icon::new(IconName::Star))
-                            .label(t("Apply"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm = None;
-                                this.shell_apply(retry.clone(), cx);
-                            }))
-                            .into_any_element(),
-                    ],
-                )
+            Confirm::ApplyProfile { title, message, .. } => {
+                (title.clone(), message.lines().map(str::to_string).collect())
             }
+        })
+    }
+
+    /// The open confirmation's own button: Delete, Apply, Pin this clone or
+    /// Replace. Unsaved edits ask Save or Discard instead, so they stay.
+    pub(in crate::features::profiles) fn accept_confirm(&mut self, cx: &mut Context<Self>) {
+        match self.confirm.take() {
+            Some(Confirm::Delete(name)) => self.delete(name, cx),
+            Some(Confirm::MakeDefault(plan)) => self.make_default(plan.name, cx),
+            Some(Confirm::ReplaceImport(export)) => self.add_import(export, cx),
+            Some(Confirm::ApplyProfile { retry, .. }) => self.shell_apply(retry, cx),
+            unsaved @ (Some(Confirm::Unsaved(_)) | None) => self.confirm = unsaved,
+        }
+    }
+
+    pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let confirm = self.confirm.as_ref()?;
+        let (title, lines) = self.confirm_copy()?;
+        let accept = |id: &'static str| {
+            Button::new(id)
+                .small()
+                .on_click(cx.listener(|this, _, _, cx| this.accept_confirm(cx)))
+        };
+        let buttons: Vec<AnyElement> = match confirm {
+            Confirm::Unsaved(leave) => {
+                let save_leave = leave.clone();
+                let discard_leave = leave.clone();
+                vec![
+                    Button::new("unsaved-discard")
+                        .small()
+                        .danger()
+                        .icon(Icon::new(IconName::Trash))
+                        .label(t("Discard"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.draft = this.stored.clone();
+                            this.draft_mode = this.stored_mode;
+                            this.draft_controlled = this.stored_controlled;
+                            this.proceed(discard_leave.clone(), window, cx);
+                        }))
+                        .into_any_element(),
+                    Button::new("unsaved-save")
+                        .small()
+                        .primary()
+                        .icon(Icon::new(IconName::Check))
+                        .label(t("Save and continue"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let leave = save_leave.clone();
+                            this.confirm = None;
+                            this.save_then(cx, move |this, _, cx| {
+                                this.proceed_without_window(leave, cx)
+                            });
+                        }))
+                        .into_any_element(),
+                ]
+            }
+            Confirm::Delete(_) => vec![
+                accept("delete-ok")
+                    .danger()
+                    .icon(Icon::new(IconName::Trash))
+                    .label(t("Delete"))
+                    .into_any_element(),
+            ],
+            Confirm::MakeDefault(plan) => vec![
+                accept("default-ok")
+                    .primary()
+                    .icon(Icon::new(if plan.pinned {
+                        IconName::GitBranch
+                    } else {
+                        IconName::Star
+                    }))
+                    .label(t(if plan.pinned {
+                        "Pin this clone"
+                    } else {
+                        "Apply"
+                    }))
+                    .into_any_element(),
+            ],
+            Confirm::ReplaceImport(_) => vec![
+                accept("import-replace")
+                    .danger()
+                    .icon(Icon::new(IconName::Download))
+                    .label(t("Replace"))
+                    .into_any_element(),
+            ],
+            Confirm::ApplyProfile { .. } => vec![
+                accept("apply-ok")
+                    .primary()
+                    .icon(Icon::new(IconName::Star))
+                    .label(t("Apply"))
+                    .into_any_element(),
+            ],
         };
         let icon = match confirm {
             Confirm::MakeDefault(_) | Confirm::ApplyProfile { .. } => {
