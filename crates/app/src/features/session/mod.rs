@@ -536,6 +536,11 @@ impl SessionView {
         )
     }
 
+    /// The branch and changes the branch label and change list last read.
+    pub(crate) fn remote_git(&self) -> gentle_core::remote::git::Git {
+        gentle_core::remote::git::Git::bounded(self.git.snapshot.as_ref())
+    }
+
     pub(crate) fn remote_agent(&self, id: String) -> gentle_core::remote::protocol::Agent {
         use gentle_core::background::Light;
         use gentle_core::remote::protocol::{Agent, AgentState};

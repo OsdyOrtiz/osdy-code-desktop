@@ -216,44 +216,63 @@ mod tests {
             [agent("a", None), agent("b", Some(42))],
             [
                 job("j1", JobStatus::Running, None, None),
-                job("j2", JobStatus::Exited, Some(2345), Some(JobExitCode::Code(0))),
-                job("j3", JobStatus::Exited, Some(2346), Some(JobExitCode::NoCode)),
+                job(
+                    "j2",
+                    JobStatus::Exited,
+                    Some(2345),
+                    Some(JobExitCode::Code(0)),
+                ),
+                job(
+                    "j3",
+                    JobStatus::Exited,
+                    Some(2346),
+                    Some(JobExitCode::NoCode),
+                ),
             ],
-            &rows, false,
+            &rows,
+            false,
         );
-        assert_eq!(to_value(activity).unwrap(), json!({
-            "subagents": [
-                {"id":"a","name":"reviewer","status":"running","lastStep":"running"},
-                {"id":"b","name":"reviewer","status":"running","model":"model","lastStep":"running","elapsedMs":42},
-            ],
-            "jobs": [
-                {"id":"j1","label":"cargo test","status":"running","startedAt":1234},
-                {"id":"j2","label":"cargo test","status":"exited","startedAt":1234,"endedAt":2345,"exitCode":0},
-                {"id":"j3","label":"cargo test","status":"exited","startedAt":1234,"endedAt":2346,"exitCode":null},
-            ],
-            "todos":[
-                {"id":1,"title":"Task","status":"pending"},
-                {"id":2,"title":"Task","status":"in_progress"},
-                {"id":3,"title":"Task","status":"done"},
-                {"id":4,"title":"Task","status":"blocked","note":"Review"},
-                {"id":5,"title":"Task","status":"dropped"},
-            ],
-        }));
+        assert_eq!(
+            to_value(activity).unwrap(),
+            json!({
+                "subagents": [
+                    {"id":"a","name":"reviewer","status":"running","lastStep":"running"},
+                    {"id":"b","name":"reviewer","status":"running","model":"model","lastStep":"running","elapsedMs":42},
+                ],
+                "jobs": [
+                    {"id":"j1","label":"cargo test","status":"running","startedAt":1234},
+                    {"id":"j2","label":"cargo test","status":"exited","startedAt":1234,"endedAt":2345,"exitCode":0},
+                    {"id":"j3","label":"cargo test","status":"exited","startedAt":1234,"endedAt":2346,"exitCode":null},
+                ],
+                "todos":[
+                    {"id":1,"title":"Task","status":"pending"},
+                    {"id":2,"title":"Task","status":"in_progress"},
+                    {"id":3,"title":"Task","status":"done"},
+                    {"id":4,"title":"Task","status":"blocked","note":"Review"},
+                    {"id":5,"title":"Task","status":"dropped"},
+                ],
+            })
+        );
     }
 
     #[test]
     fn activity_marks_utf8_cuts_list_cuts_skipped_ids_and_upstream_truncation() {
-        let tasks: Vec<_> = (0..33).map(|id| TodoTask {
-            id: Some(id),
-            title: "a".repeat(511) + "é",
-            status: "pending".into(),
-            note: None,
-        }).collect();
+        let tasks: Vec<_> = (0..33)
+            .map(|id| TodoTask {
+                id: Some(id),
+                title: "a".repeat(511) + "é",
+                status: "pending".into(),
+                note: None,
+            })
+            .collect();
         let activity = to_value(Activity::bounded([], [], &tasks, false)).unwrap();
         assert_eq!(activity["truncated"], true);
         let todos = activity["todos"].as_array().unwrap();
         assert_eq!(todos.len(), 32);
-        assert_eq!(todos[0], json!({"id":0,"title":"a".repeat(511),"status":"pending"}));
+        assert_eq!(
+            todos[0],
+            json!({"id":0,"title":"a".repeat(511),"status":"pending"})
+        );
         assert_eq!(todos[31]["id"], 31);
 
         let invalid = Job {
@@ -267,21 +286,36 @@ mod tests {
         let empty = json!({"subagents":[],"jobs":[],"todos":[]});
         let cut = json!({"subagents":[],"jobs":[],"todos":[],"truncated":true});
         assert_eq!(to_value(Activity::default()).unwrap(), empty);
-        assert_eq!(to_value(Activity::bounded([], [invalid], &[], false)).unwrap(), cut);
+        assert_eq!(
+            to_value(Activity::bounded([], [invalid], &[], false)).unwrap(),
+            cut
+        );
         assert_eq!(to_value(Activity::bounded([], [], &[], true)).unwrap(), cut);
     }
 
     #[test]
     fn the_output_cap_keeps_trailing_newlines_and_never_splits_utf8() {
-        assert_eq!(to_value(JobOutput::bounded("", false)).unwrap(), json!({"output":""}));
+        assert_eq!(
+            to_value(JobOutput::bounded("", false)).unwrap(),
+            json!({"output":""})
+        );
         let text = format!("first\n{}", "last\n".repeat(20));
-        assert_eq!(to_value(JobOutput::bounded(&text, false)).unwrap(), json!({
-            "output": "last\n".repeat(20), "truncated":true,
-        }));
+        assert_eq!(
+            to_value(JobOutput::bounded(&text, false)).unwrap(),
+            json!({
+                "output": "last\n".repeat(20), "truncated":true,
+            })
+        );
         let text = "é".repeat(8193) + "!";
-        assert_eq!(to_value(JobOutput::bounded(&text, false)).unwrap(), json!({
-            "output": "é".repeat(8191) + "!", "truncated":true,
-        }));
-        assert_eq!(to_value(JobOutput::bounded("last", true)).unwrap(), json!({"output":"last","truncated":true}));
+        assert_eq!(
+            to_value(JobOutput::bounded(&text, false)).unwrap(),
+            json!({
+                "output": "é".repeat(8191) + "!", "truncated":true,
+            })
+        );
+        assert_eq!(
+            to_value(JobOutput::bounded("last", true)).unwrap(),
+            json!({"output":"last","truncated":true})
+        );
     }
 }

@@ -4,6 +4,7 @@
 //! which it looks for again every 30 seconds.
 
 mod devices;
+mod folders;
 mod inventory;
 mod push;
 mod qr;

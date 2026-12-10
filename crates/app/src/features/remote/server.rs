@@ -114,12 +114,17 @@ pub enum InventoryOp {
         workspace_id: String,
         session_id: String,
     },
+    ListDir {
+        agent_id: String,
+        path: String,
+    },
 }
 
 pub enum InventoryReply {
     Done,
     ModeSet(protocol::ModeSet),
     JobOutput(gentle_core::remote::activity::JobOutput),
+    Folder(gentle_core::remote::folders::Folder),
     Agents(protocol::Agents),
     Listening(DialogListener),
     Started(protocol::Started),
@@ -771,7 +776,8 @@ fn answer(
             | Method::Answer { .. }
             | Method::SetPermissionMode { .. }
             | Method::ListSessions { .. }
-            | Method::ResumeSession { .. }),
+            | Method::ResumeSession { .. }
+            | Method::ListDir { .. }),
         ) => {
             let op = match method {
                 Method::StartTab { tab_id } => InventoryOp::Start(tab_id),
@@ -791,6 +797,7 @@ fn answer(
                     workspace_id,
                     session_id,
                 },
+                Method::ListDir { agent_id, path } => InventoryOp::ListDir { agent_id, path },
                 method => InventoryOp::Control(method),
             };
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
@@ -798,6 +805,19 @@ fn answer(
                 InventoryReply::Done => protocol::result(&request.id, &json!({})),
                 InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
                 InventoryReply::JobOutput(output) => protocol::result(&request.id, &output),
+                InventoryReply::Folder(folder) => {
+                    let result = protocol::result(&request.id, &folder);
+                    if result.len() > MAX_FRAME {
+                        protocol::error(
+                            id,
+                            ErrorCode::NotReady,
+                            "The folder listing exceeds the frame limit",
+                            None,
+                        )
+                    } else {
+                        result
+                    }
+                }
                 InventoryReply::Agents(agents) => {
                     reply_frame(&request.id, agents).unwrap_or_else(|| {
                         protocol::error(
@@ -2172,6 +2192,7 @@ mod tests {
             }],
             running,
             activity: Default::default(),
+            git: Default::default(),
         })
     }
 
@@ -2193,11 +2214,31 @@ mod tests {
                     InventoryOp::Follow(agent) => {
                         InventoryReply::Error(ErrorCode::NotFound, format!("No agent {agent}"))
                     }
+                    InventoryOp::ListDir { agent_id, path } => {
+                        assert_eq!(agent_id, "a1");
+                        if path == "src" {
+                            use gentle_core::remote::folders::{Entry, Folder, Kind};
+                            InventoryReply::Folder(Folder::bounded([Entry {
+                                name: "main.rs".into(),
+                                kind: Kind::File,
+                            }]))
+                        } else {
+                            InventoryReply::Error(
+                                ErrorCode::NotFound,
+                                format!("No folder \"{path}\""),
+                            )
+                        }
+                    }
                     InventoryOp::Control(Method::GetJobOutput { agent_id, job_id }) => {
                         assert_eq!(agent_id, "a1");
                         if job_id == "job-1" {
-                            let output = (1..=21).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
-                            InventoryReply::JobOutput(gentle_core::remote::activity::JobOutput::bounded(&output, false))
+                            let output = (1..=21)
+                                .map(|n| n.to_string())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            InventoryReply::JobOutput(
+                                gentle_core::remote::activity::JobOutput::bounded(&output, false),
+                            )
                         } else {
                             InventoryReply::Error(ErrorCode::NotFound, format!("No job {job_id}"))
                         }
@@ -2214,7 +2255,8 @@ mod tests {
     fn snapshot(epoch: u64, text: &str) -> Value {
         json!({"event": "snapshot", "data": {"agentId": "a1", "epoch": epoch, "omitted": 0,
             "items": [{"kind": "user", "text": text}],
-            "activity": {"subagents": [], "jobs": [], "todos": []}}})
+            "activity": {"subagents": [], "jobs": [], "todos": []},
+            "git": {"branch": null, "changes": []}}})
     }
 
     fn patch(epoch: u64, text: &str, running: bool) -> Value {
@@ -2271,15 +2313,28 @@ mod tests {
         let (_dir, _server, mut phone, state) = following_phone();
         subscribe(&mut phone);
         let mut updated = conversation(42, "initial", false);
-        Arc::get_mut(&mut updated).unwrap().activity = Activity::bounded([], [], &[TodoTask {
-            id: Some(1), title: "Ship".into(), status: "blocked".into(), note: Some("Review".into()),
-        }], false);
+        Arc::get_mut(&mut updated).unwrap().activity = Activity::bounded(
+            [],
+            [],
+            &[TodoTask {
+                id: Some(1),
+                title: "Ship".into(),
+                status: "blocked".into(),
+                note: Some("Review".into()),
+            }],
+            false,
+        );
         *lock(&state) = updated;
-        let event = |todos| json!({"event":"patch","data":{
-            "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
-            "activity":{"subagents":[], "jobs":[], "todos":todos},
-        }});
-        assert_eq!(reply(&mut phone), event(json!([{"id":1,"title":"Ship","status":"blocked","note":"Review"}])));
+        let event = |todos| {
+            json!({"event":"patch","data":{
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
+                "activity":{"subagents":[], "jobs":[], "todos":todos},
+            }})
+        };
+        assert_eq!(
+            reply(&mut phone),
+            event(json!([{"id":1,"title":"Ship","status":"blocked","note":"Review"}]))
+        );
         *lock(&state) = conversation(42, "initial", false);
         assert_eq!(reply(&mut phone), event(json!([])));
         assert_no_transcript(&mut phone);
@@ -2289,19 +2344,62 @@ mod tests {
     fn job_output_requests_return_a_bounded_tail_or_not_found_without_subscribing() {
         let (_dir, server, mut phone, _) = following_phone();
         let mut guest = connect(&server);
-        let request = |job_id| json!({"id":"j","method":"get_job_output","params":{
-            "agentId":"a1","jobId":job_id,
-        }});
+        let request = |job_id| {
+            json!({"id":"j","method":"get_job_output","params":{
+                "agentId":"a1","jobId":job_id,
+            }})
+        };
         send(&mut guest, request("job-1"));
-        assert_eq!(reply(&mut guest), json!({"id":"j","error":{
-            "code":"unauthorized","message":"Say hello with a paired device's token first",
-        }}));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id":"j","error":{
+                "code":"unauthorized","message":"Say hello with a paired device's token first",
+            }})
+        );
         send(&mut phone, request("job-1"));
-        assert_eq!(reply(&mut phone), json!({"id":"j","result":{
-            "output":(2..=21).map(|n| n.to_string()).collect::<Vec<_>>().join("\n"), "truncated":true,
-        }}));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"j","result":{
+                "output":(2..=21).map(|n| n.to_string()).collect::<Vec<_>>().join("\n"), "truncated":true,
+            }})
+        );
         send(&mut phone, request("missing"));
-        assert_eq!(reply(&mut phone), json!({"id":"j","error":{"code":"not_found","message":"No job missing"}}));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"j","error":{"code":"not_found","message":"No job missing"}})
+        );
+        assert_no_transcript(&mut phone);
+    }
+
+    #[test]
+    fn list_dir_needs_authentication_and_answers_without_subscribing() {
+        let (_dir, server, mut phone, _) = following_phone();
+        let mut guest = connect(&server);
+        let request = |path: &str| json!({"id":"d","method":"list_dir","params":{"agentId":"a1","path":path}});
+        send(&mut guest, request("src"));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id":"d","error":{
+                "code":"unauthorized","message":"Say hello with a paired device's token first",
+            }})
+        );
+        send(&mut phone, request("src"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"d","result":{"entries":[{"name":"main.rs","kind":"file"}]}})
+        );
+        send(&mut phone, request("missing"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"d","error":{"code":"not_found","message":"No folder \"missing\""}})
+        );
+        // Escapes never reach the desktop's UI thread.
+        send(&mut phone, request("../etc"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"d","error":{"code":"bad_request",
+                "message":"path must be relative to the agent's folder, without empty, . or .. names"}})
+        );
         assert_no_transcript(&mut phone);
     }
 

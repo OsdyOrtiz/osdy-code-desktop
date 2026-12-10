@@ -83,6 +83,34 @@ fn branch_chat_label_follows_the_cached_snapshot(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_phone_sees_the_cached_branch_and_changes(cx: &mut TestAppContext) {
+    use gentle_core::git::status::{FileChange, GitSnapshot};
+
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        assert_eq!(
+            serde_json::to_value(view.remote_git()).unwrap(),
+            serde_json::json!({"branch": null, "changes": []})
+        );
+        view.git.snapshot = Some(GitSnapshot {
+            branch: Some("main".into()),
+            files: vec![FileChange {
+                path: "src/a.rs".into(),
+                status: 'M',
+                added: Some(3),
+                removed: Some(1),
+            }],
+        });
+        assert_eq!(
+            serde_json::to_value(view.remote_git()).unwrap(),
+            serde_json::json!({"branch": "main", "changes": [
+                {"path": "src/a.rs", "status": "modified", "added": 3, "removed": 1}
+            ]})
+        );
+    });
+}
+
+#[gpui::test]
 fn worktree_chat_label_is_drawn_with_or_without_a_branch(cx: &mut TestAppContext) {
     use gentle_core::git::status::GitSnapshot;
 

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     activity::Activity,
+    git::Git,
     protocol::{Event, MAX_FRAME},
     wire::{self, Item, Update},
 };
@@ -17,6 +18,7 @@ pub struct Conversation {
     pub items: Vec<Item>,
     pub running: bool,
     pub activity: Activity,
+    pub git: Git,
 }
 
 pub struct Frame {
@@ -46,6 +48,10 @@ impl Subscription {
             .sent
             .as_ref()
             .is_some_and(|sent| sent.activity != current.activity);
+        let git_changed = self
+            .sent
+            .as_ref()
+            .is_some_and(|sent| sent.git != current.git);
         let from = match self.sent.as_ref().filter(|sent| sent.id == current.id) {
             None => {
                 self.epoch += 1;
@@ -56,7 +62,9 @@ impl Subscription {
             Some(sent) => match wire::update(&sent.items, self.omitted, &current.items) {
                 Update::Snapshot => None,
                 Update::Patch { from } => Some(from),
-                Update::Unchanged if sent.running != current.running || activity_changed => {
+                Update::Unchanged
+                    if sent.running != current.running || activity_changed || git_changed =>
+                {
                     Some(current.items.len())
                 }
                 Update::Unchanged => return None,
@@ -76,6 +84,7 @@ impl Subscription {
                 items: current.items[from..].to_vec(),
                 running: current.running,
                 activity: activity_changed.then(|| current.activity.clone()),
+                git: git_changed.then(|| current.git.clone()),
             }
             .frame();
             if text.len() <= MAX_FRAME {
@@ -111,6 +120,7 @@ fn fit_snapshot(agent_id: &str, epoch: u64, current: &Conversation) -> (usize, S
             omitted,
             items: items[omitted..].to_vec(),
             activity: Some(current.activity.clone()),
+            git: Some(current.git.clone()),
         }
         .frame()
     };
@@ -154,6 +164,7 @@ mod tests {
                 .collect(),
             running,
             activity: Activity::default(),
+            git: Git::default(),
         })
     }
 
@@ -177,6 +188,7 @@ mod tests {
             "agentId":"a1", "epoch":1, "omitted":1,
             "items":vec![json!({"kind":"message", "text":"shown"}); 200],
             "activity":{"subagents":[],"jobs":[],"todos":[]},
+            "git":{"branch":null,"changes":[]},
         }});
         assert_eq!(follow(&mut sub, state(3, &rows, false), now), expected);
         assert_eq!(follow(&mut sub, state(3, &rows, false), now), Value::Null);
@@ -204,6 +216,7 @@ mod tests {
             json!({"event":"snapshot", "data":{
                 "agentId":"a1", "epoch":2, "omitted":0, "items":[],
                 "activity":{"subagents":[],"jobs":[],"todos":[]},
+                "git":{"branch":null,"changes":[]},
             }})
         );
     }
@@ -256,6 +269,41 @@ mod tests {
             follow(&mut sub, changed, now),
             json!({"event":"patch", "data":{
                 "agentId":"a1", "epoch":1, "from":69, "items":[{"kind":"message", "text":"small patch"}], "running":false,
+            }})
+        );
+    }
+
+    #[test]
+    fn a_git_change_alone_sends_a_patch_with_only_the_new_git() {
+        use crate::git::status::{FileChange, GitSnapshot};
+
+        let mut sub = Subscription::default();
+        let now = Instant::now();
+        follow(&mut sub, state(3, &["start"], false), now);
+        let with_git = |running| {
+            let mut changed = state(3, &["start"], running);
+            Arc::get_mut(&mut changed).unwrap().git = Git::bounded(Some(&GitSnapshot {
+                branch: Some("main".into()),
+                files: vec![FileChange {
+                    path: "a.rs".into(),
+                    status: '?',
+                    added: Some(4),
+                    removed: Some(0),
+                }],
+            }));
+            changed
+        };
+        assert_eq!(
+            follow(&mut sub, with_git(false), now),
+            json!({"event":"patch", "data":{
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
+                "git":{"branch":"main","changes":[{"path":"a.rs","status":"untracked","added":4,"removed":0}]},
+            }})
+        );
+        assert_eq!(
+            follow(&mut sub, with_git(true), now + PATCH_INTERVAL),
+            json!({"event":"patch", "data":{
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":true,
             }})
         );
     }

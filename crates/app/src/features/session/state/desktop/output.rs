@@ -264,7 +264,8 @@ impl Output {
                             RemoteJobOutput::bounded(&read.output, read.truncated),
                         ),
                         Err(error)
-                            if failure(&error, DesktopErrorCode::JobsUnavailable) == Failure::Gone =>
+                            if failure(&error, DesktopErrorCode::JobsUnavailable)
+                                == Failure::Gone =>
                         {
                             InventoryReply::Error(ErrorCode::NotFound, format!("No job {id}"))
                         }
@@ -511,22 +512,40 @@ mod tests {
         let (mut output, mut session) = ready(&["get_job_output"]);
         output.watch_job("job-on-desktop");
         let (answer, replies) = mpsc::channel();
-        let applied = output.read_remote_job(&mut session, "job-1".into(), answer.clone()).unwrap();
+        let applied = output
+            .read_remote_job(&mut session, "job-1".into(), answer.clone())
+            .unwrap();
         assert_eq!(params(&applied.sends[0]), json!({"id": "job-1"}));
-        assert!(matches!(output.read_remote_job(&mut session, "other".into(), answer.clone()), Err(ErrorCode::NotReady)));
+        assert!(matches!(
+            output.read_remote_job(&mut session, "other".into(), answer.clone()),
+            Err(ErrorCode::NotReady)
+        ));
         let id = applied.sends[0].request.request_id();
         let long = format!("{}last", "a".repeat(16 * 1024));
         output.apply(&mut session, &ok(id, job_output("exited", &long, false)));
         let InventoryReply::JobOutput(tail) = replies.try_recv().unwrap() else {
             panic!("expected job output");
         };
-        assert_eq!(serde_json::to_value(tail).unwrap(), json!({"output":format!("{}last", "a".repeat(16 * 1024 - 4)),"truncated":true}));
+        assert_eq!(
+            serde_json::to_value(tail).unwrap(),
+            json!({"output":format!("{}last", "a".repeat(16 * 1024 - 4)),"truncated":true})
+        );
         assert!(output.job().unwrap().output.is_none());
 
-        let applied = output.read_remote_job(&mut session, "missing".into(), answer).unwrap();
-        output.apply(&mut session, &error(applied.sends[0].request.request_id(), "not_found"));
-        assert!(matches!(replies.try_recv(), Ok(InventoryReply::Error(ErrorCode::NotFound, message)) if message == "No job missing"));
-        assert_eq!(params(&output.pump(&mut session).sends[0]), json!({"id":"job-on-desktop"}));
+        let applied = output
+            .read_remote_job(&mut session, "missing".into(), answer)
+            .unwrap();
+        output.apply(
+            &mut session,
+            &error(applied.sends[0].request.request_id(), "not_found"),
+        );
+        assert!(
+            matches!(replies.try_recv(), Ok(InventoryReply::Error(ErrorCode::NotFound, message)) if message == "No job missing")
+        );
+        assert_eq!(
+            params(&output.pump(&mut session).sends[0]),
+            json!({"id":"job-on-desktop"})
+        );
     }
 
     #[test]

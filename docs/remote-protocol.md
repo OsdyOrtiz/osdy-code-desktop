@@ -85,6 +85,7 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
 | `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
+| `list_dir` | `agentId`, `path` (relative to the agent's `cwd`; `""` is the `cwd` itself) | `{entries: [Entry], truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
 
 An omitted `expoToken` is a `bad_request`. An omitted or unrecognized `language` defaults to English, so older phones that omit it still get English. The phone re-sends `register_push` with its Expo token and selected `language` when the user changes language. If the desktop can't save the registration, it returns `not_ready`. The request changes only the authenticated device's registration.
 
@@ -99,6 +100,15 @@ Subscriptions belong to the authenticated connection. After `unsubscribe`, the c
 {"id":"r8","result":{"output":"Compiling…\nFinished","truncated":true}}
 ```
 
+`list_dir` is read-only, requires authentication but not a subscription, and lists one folder level like the desktop's file tree: folders first, then files, each case-insensitively by name. Hidden files are listed; entries ignored by `.gitignore` (including those of parent folders), `.git/info/exclude`, the global git excludes or `.ignore` are not, and neither is `.git`. A symlink to a folder lists as a `dir`. At most the first 500 entries are sent; `truncated` is present when more were left out. `path` uses `/` between folder names, with no leading or trailing `/`, no empty, `.` or `..` names, and no absolute or drive path; any of those returns `bad_request`. A path that doesn't name a listed folder inside the agent's `cwd` (missing, a file, ignored, `.git`, or a symlink resolving outside the `cwd`) returns `not_found`, as does an unknown agent or a `cwd` that no longer exists. A listing that cannot fit the frame limit returns `not_ready`.
+
+```json
+{"id":"r9","method":"list_dir","params":{"agentId":"a3","path":"crates/core"}}
+{"id":"r9","result":{"entries":[{"name":"src","kind":"dir"},{"name":"Cargo.toml","kind":"file"}]}}
+{"id":"r10","method":"list_dir","params":{"agentId":"a3","path":"../secrets"}}
+{"id":"r10","error":{"code":"bad_request","message":"path must be relative to the agent's folder, without empty, . or .. names"}}
+```
+
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
 
 ## Push notifications
@@ -110,8 +120,8 @@ With remote access enabled, each paired phone with an Expo token and no open aut
 | Event | Data | When |
 | --- | --- | --- |
 | `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
-| `snapshot` | `{agentId, epoch, omitted, items: [Item], activity?: Activity}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
-| `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running` or `activity` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
+| `snapshot` | `{agentId, epoch, omitted, items: [Item], activity?: Activity, git?: Git}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
+| `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity, git?: Git}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running`, `activity` or `git` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
 | `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled, including when the agent exits or restarts. |
 
@@ -120,6 +130,13 @@ Phase 1 adds `activity` to the subscription's existing frames so it shares the c
 ```json
 {"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"activity":{"subagents":[{"id":"task-2","name":"reviewer","status":"running","model":"example-model","lastStep":"writing","elapsedMs":4500}],"jobs":[{"id":"job-7","label":"cargo test","status":"running","startedAt":1730000000000}],"todos":[{"id":1,"title":"Run tests","status":"in_progress","note":"Check the core crate first"}]}}}
 {"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"activity":{"subagents":[],"jobs":[],"todos":[]}}}
+```
+
+Phase 2 adds `git` the same way: the branch and working-tree changes of the agent's `cwd`, as the desktop's branch label and change list last read them (at the agent's start, after a turn or a file edit, and when the desktop window is activated). A supporting desktop includes it in every `snapshot`; a `patch` includes it only if it changed since the last delivered frame, and its absence leaves the phone's copy unchanged. On a snapshot, absence means the desktop does not provide Git state. Old phones ignore the unknown field.
+
+```json
+{"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"activity":{"subagents":[],"jobs":[],"todos":[]},"git":{"branch":"main","changes":[{"path":"src/main.rs","status":"modified","added":3,"removed":1},{"path":"logo.png","status":"added"},{"path":"notes.md","status":"untracked","added":12,"removed":0}]}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"git":{"branch":null,"changes":[]}}}
 ```
 
 ## Types
@@ -131,6 +148,13 @@ Phase 1 adds `activity` to the subscription's existing frames so it shares the c
 | `Subagent` | `id`, `name` (the helper's role), `status` (as reported by Gentle Shell), `model?`, `lastStep?`, `elapsedMs?`. Elapsed is real run time as of the sample (final duration once the end time is known); omitted unless the desktop has a recorded start time. No limit is inferred. |
 | `Job` | `id`, `label` (the command or display label), `status: "running" \| "exited"`, `startedAt?`, `endedAt?` (Unix milliseconds), `exitCode?` (integer or `null` if a code-less exit was explicitly recorded). Timestamps and exit code are omitted if unreported. Gentle Shell's job projection does not report cwd; the agent's cwd is not a substitute. |
 | `Todo` | `id` (the backend's numeric task id), `title`, `status: "pending" \| "in_progress" \| "done" \| "blocked" \| "dropped"`, `note?`. Rows without an id or a supported status are omitted. |
+
+**Git:** `{branch: string | null, changes: [Change], truncated?: true}`. `branch` is `null` on a detached HEAD, outside a Git repository, or before the desktop's first read; outside a repository `changes` is empty. `changes` keeps the desktop's order and at most its first 100 entries. A branch name over 512 UTF-8 bytes keeps its start; a change whose path is over 512 bytes is omitted. `truncated` appears if the list or the branch was cut or a change was omitted.
+
+| Type | Fields |
+| --- | --- |
+| `Change` | `path` (relative to the repository's top level, `/`-separated), `status: "modified" \| "added" \| "deleted" \| "renamed" \| "untracked"`, `added?`, `removed?` (line counts against `HEAD`; an untracked file counts its lines as added and `0` removed). Counts are omitted for binary files and when unknown. A rename lists its new path; a copy lists its new path as `added`. As in the desktop's change list, a merge conflict shows as the side's change (usually `modified`). |
+| `Entry` | `name`, `kind: "dir" \| "file"` |
 
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 

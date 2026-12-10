@@ -832,7 +832,9 @@ impl SessionView {
     /// Project the same live sources as the helpers and jobs chips; only
     /// the session that owns them is sampled by the remote subscription.
     pub(crate) fn remote_activity(&self) -> gentle_core::remote::activity::Activity {
-        use gentle_core::remote::activity::{Activity, Job, JobExitCode as Exit, JobStatus, Subagent};
+        use gentle_core::remote::activity::{
+            Activity, Job, JobExitCode as Exit, JobStatus, Subagent,
+        };
 
         let now = now_ms();
         let helpers = self.helpers().into_iter().map(|helper| Subagent {

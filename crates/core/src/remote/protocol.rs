@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use super::activity::{Activity, valid_id};
+use super::folders;
+use super::git::Git;
 use super::wire::{Item, TEXT_LIMIT, head_slice};
 use crate::background::Light;
 use crate::gentle_state::PermissionMode;
@@ -113,6 +115,11 @@ pub enum Method {
         expo_token: Option<String>,
         language: Option<Language>,
     },
+    /// `path` is checked by [`folders::components`].
+    ListDir {
+        agent_id: String,
+        path: String,
+    },
 }
 
 /// A request from the phone: `{"id", "method", "params"}`.
@@ -207,7 +214,9 @@ impl Method {
             "get_job_output" => {
                 let JobOutputParams { agent_id, job_id } = parse_params(params)?;
                 if !valid_id(&agent_id) || !valid_id(&job_id) {
-                    return Err(bad("agentId and jobId must be non-empty and at most 512 bytes"));
+                    return Err(bad(
+                        "agentId and jobId must be non-empty and at most 512 bytes",
+                    ));
                 }
                 Self::GetJobOutput { agent_id, job_id }
             }
@@ -283,6 +292,15 @@ impl Method {
                     }),
                 }
             }
+            "list_dir" => {
+                let ListDirParams { agent_id, path } = parse_params(params)?;
+                if folders::components(&path).is_none() {
+                    return Err(bad(
+                        "path must be relative to the agent's folder, without empty, . or .. names",
+                    ));
+                }
+                Self::ListDir { agent_id, path }
+            }
             _ => {
                 return Err((
                     ErrorCode::UnknownMethod,
@@ -331,6 +349,13 @@ struct AgentParams {
 struct JobOutputParams {
     agent_id: String,
     job_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListDirParams {
+    agent_id: String,
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -512,6 +537,8 @@ pub enum Event {
         items: Vec<Item>,
         #[serde(skip_serializing_if = "Option::is_none")]
         activity: Option<Activity>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        git: Option<Git>,
     },
     Patch {
         agent_id: String,
@@ -521,6 +548,8 @@ pub enum Event {
         running: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         activity: Option<Activity>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        git: Option<Git>,
     },
     DialogOpened {
         agent_id: String,
@@ -894,6 +923,20 @@ mod tests {
                 Method::RegisterPush {
                     expo_token: None,
                     language: None,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "list_dir", "params": {"agentId": "a1", "path": ""}}),
+                Method::ListDir {
+                    agent_id: "a1".into(),
+                    path: String::new(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "list_dir", "params": {"agentId": "a1", "path": "crates/core"}}),
+                Method::ListDir {
+                    agent_id: "a1".into(),
+                    path: "crates/core".into(),
                 },
             ),
         ];
@@ -1465,6 +1508,68 @@ mod tests {
     }
 
     #[test]
+    fn list_dir_rejects_paths_that_escape_the_agent_folder() {
+        for params in [
+            json!({"agentId":"a1"}),
+            json!({"agentId":"a1","path":null}),
+            json!({"agentId":"a1","path":".."}),
+            json!({"agentId":"a1","path":"src/../../x"}),
+            json!({"agentId":"a1","path":"/etc"}),
+            json!({"agentId":"a1","path":"src/"}),
+            json!({"agentId":"a1","path":"./src"}),
+        ] {
+            let request = json!({"id":"d","method":"list_dir","params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("d"), "{params}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{params}");
+        }
+        let rejected = Request::parse(
+            &json!({"id":"d","method":"list_dir","params":{"agentId":"a1","path":"../secrets"}})
+                .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            rejected.message,
+            "path must be relative to the agent's folder, without empty, . or .. names"
+        );
+    }
+
+    #[test]
+    fn snapshots_and_patches_carry_git_when_present() {
+        use crate::git::status::{FileChange, GitSnapshot};
+
+        let git = Git::bounded(Some(&GitSnapshot {
+            branch: None,
+            files: vec![FileChange {
+                path: "a.rs".into(),
+                status: 'M',
+                added: Some(1),
+                removed: Some(2),
+            }],
+        }));
+        let wire = json!({"branch": null, "changes": [{"path": "a.rs", "status": "modified", "added": 1, "removed": 2}]});
+        let snapshot = Event::Snapshot {
+            agent_id: "a1".into(),
+            epoch: 1,
+            omitted: 0,
+            items: vec![],
+            activity: None,
+            git: Some(git.clone()),
+        };
+        assert_eq!(frame_value(snapshot.frame())["data"]["git"], wire);
+        let patch = Event::Patch {
+            agent_id: "a1".into(),
+            epoch: 1,
+            from: 0,
+            items: vec![],
+            running: false,
+            activity: None,
+            git: Some(git),
+        };
+        assert_eq!(frame_value(patch.frame())["data"]["git"], wire);
+    }
+
+    #[test]
     fn conversation_and_dialog_events_name_their_fields_in_camel_case() {
         let items = vec![wire::Item::Message {
             text: "hi".into(),
@@ -1478,6 +1583,7 @@ mod tests {
                     omitted: 5,
                     items: items.clone(),
                     activity: None,
+                    git: None,
                 }
                 .frame()
             ),
@@ -1492,6 +1598,7 @@ mod tests {
                     items,
                     running: true,
                     activity: None,
+                    git: None,
                 }
                 .frame()
             ),

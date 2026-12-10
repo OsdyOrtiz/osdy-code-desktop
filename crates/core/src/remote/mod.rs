@@ -4,6 +4,8 @@
 
 pub mod activity;
 pub mod devices;
+pub mod folders;
+pub mod git;
 pub mod inventory;
 pub mod pairing;
 pub mod protocol;

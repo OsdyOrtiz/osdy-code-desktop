@@ -71,6 +71,7 @@ pub(super) fn transcript(agent_id: &str, cx: &App) -> Option<Conversation> {
                     items: wire::items(items),
                     running,
                     activity: session.remote_activity(),
+                    git: session.remote_git(),
                 })
             })
             .ok()
@@ -96,6 +97,46 @@ fn follow(agent_id: String, cx: &App, shared: &Shared) -> InventoryReply {
         agent_id,
         transcript,
     }
+}
+
+fn agent_cwd(agent_id: &str, cx: &App) -> Option<PathBuf> {
+    windows(cx).into_iter().find_map(|handle| {
+        handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                let workspace = workspace(root.read(cx))?;
+                let session = workspace.read(cx).remote_session(agent_id)?.read(cx);
+                Some(session.cwd().clone())
+            })
+            .ok()
+            .flatten()
+    })
+}
+
+fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
+    let InventoryOp::ListDir { agent_id, .. } = &ask.op else {
+        unreachable!("only folder listings are dispatched here")
+    };
+    let Some(cwd) = agent_cwd(agent_id, cx) else {
+        let _ = ask.answer.send(InventoryReply::Error(
+            ErrorCode::NotFound,
+            format!("No agent {agent_id}"),
+        ));
+        return;
+    };
+    if !ask.begin_scan() {
+        return;
+    }
+    cx.background_executor()
+        .spawn(async move {
+            let InventoryOp::ListDir { path, .. } = &ask.op else {
+                unreachable!()
+            };
+            let reply = super::folders::list(&cwd, path);
+            if ask.is_current(&shared) {
+                let _ = ask.answer.send(reply);
+            }
+        })
+        .detach();
 }
 
 fn start_tab(id: &str, cx: &mut App) -> InventoryReply {
@@ -401,6 +442,7 @@ pub(super) async fn answer(
                 InventoryOp::ListSessions { .. } | InventoryOp::ResumeSession { .. } => {
                     return history(ask, shared.clone(), cx);
                 }
+                InventoryOp::ListDir { .. } => return list_dir(ask, shared.clone(), cx),
             };
             let _ = ask.answer.send(reply);
         });
@@ -543,7 +585,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_followed_session_projects_its_actual_helper_job_and_todo_feeds(cx: &mut gpui::TestAppContext) {
+    fn a_followed_session_projects_its_actual_helper_job_and_todo_feeds(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use crate::features::remote::Bridge;
         use crate::features::workspace::with_remote_test_workspace;
         use gentle_core::remote::subscription::Subscription;
@@ -583,7 +627,10 @@ mod tests {
                 let frame = phone.observe(&id, lock(&transcript).clone(), Instant::now(), false).unwrap();
                 serde_json::from_str::<serde_json::Value>(&frame.text).unwrap()
             };
-            assert_eq!(read(&mut phone)["data"]["activity"], json!({"subagents":[],"jobs":[],"todos":[]}));
+            let first = read(&mut phone);
+            assert_eq!(first["data"]["activity"], json!({"subagents":[],"jobs":[],"todos":[]}));
+            // The tab's folder is missing, so not a repository.
+            assert_eq!(first["data"]["git"], json!({"branch":null,"changes":[]}));
             handle.update(cx, |_, window, cx| {
                 agent.update(cx, |view, cx| view.receive_for_test(vec![
                     Incoming::Ui(UiRequest {
