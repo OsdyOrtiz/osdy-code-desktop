@@ -370,7 +370,7 @@ impl SessionView {
                 if *open {
                     let _ = weak_open.update(cx, |this, cx| {
                         this.subscription_seed(cx);
-                        this.refresh_codex_usage(false, cx);
+                        this.refresh_codex_usage(false, None, cx);
                     });
                 }
             }),

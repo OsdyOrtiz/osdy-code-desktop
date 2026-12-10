@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
+    accounts::Accounts,
     activity::Activity,
     composer::Composer,
     git::Git,
     protocol::{Event, MAX_FRAME},
+    review::Review,
     wire::{self, Item, Update},
 };
 
@@ -21,6 +23,10 @@ pub struct Conversation {
     pub activity: Activity,
     pub git: Git,
     pub composer: Composer,
+    /// `None` while the agent has no accounts feed.
+    pub accounts: Option<Accounts>,
+    /// `None` while the agent offers no review switch.
+    pub review: Option<Review>,
 }
 
 pub struct Frame {
@@ -58,6 +64,14 @@ impl Subscription {
             .sent
             .as_ref()
             .is_some_and(|sent| sent.composer != current.composer);
+        let accounts_changed = self
+            .sent
+            .as_ref()
+            .is_some_and(|sent| sent.accounts != current.accounts);
+        let review_changed = self
+            .sent
+            .as_ref()
+            .is_some_and(|sent| sent.review != current.review);
         let from = match self.sent.as_ref().filter(|sent| sent.id == current.id) {
             None => {
                 self.epoch += 1;
@@ -72,7 +86,9 @@ impl Subscription {
                     if sent.running != current.running
                         || activity_changed
                         || git_changed
-                        || composer_changed =>
+                        || composer_changed
+                        || accounts_changed
+                        || review_changed =>
                 {
                     Some(current.items.len())
                 }
@@ -95,6 +111,8 @@ impl Subscription {
                 activity: activity_changed.then(|| current.activity.clone()),
                 git: git_changed.then(|| current.git.clone()),
                 composer: composer_changed.then(|| current.composer.clone()),
+                accounts: accounts_changed.then(|| current.accounts.clone()),
+                review: review_changed.then(|| current.review.clone()),
             }
             .frame();
             if text.len() <= MAX_FRAME {
@@ -132,6 +150,8 @@ fn fit_snapshot(agent_id: &str, epoch: u64, current: &Conversation) -> (usize, S
             activity: Some(current.activity.clone()),
             git: Some(current.git.clone()),
             composer: Some(current.composer.clone()),
+            accounts: current.accounts.clone(),
+            review: current.review.clone(),
         }
         .frame()
     };
@@ -177,6 +197,8 @@ mod tests {
             activity: Activity::default(),
             git: Git::default(),
             composer: Composer::default(),
+            accounts: None,
+            review: None,
         })
     }
 
@@ -367,6 +389,106 @@ mod tests {
                 "agentId":"a1", "epoch":1, "from":1, "items":[], "running":true,
             }})
         );
+    }
+
+    #[test]
+    fn accounts_and_review_go_on_the_snapshot_and_on_a_patch_only_when_changed() {
+        use super::super::review::{Source, State};
+
+        let feed = |active: &str| {
+            crate::codex_accounts::parse(
+                &json!({"v":1,"active":active,"accounts":[
+                    {"name":"Work","active":active == "Work","binding":null,"quota":null},
+                    {"name":"Home","active":active == "Home","binding":null,"quota":"5h 68% left"},
+                ]})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let with = |accounts: Option<&str>, review: Option<(State, bool)>| {
+            let mut changed = state(3, &["start"], false);
+            let conversation = Arc::get_mut(&mut changed).unwrap();
+            conversation.accounts = accounts.map(|active| Accounts::from_feed(&feed(active)));
+            conversation.review = review.map(|(state, changing)| Review {
+                state,
+                scope: Some(Source::Repository),
+                changing,
+            });
+            changed
+        };
+        let mut sub = Subscription::default();
+        let now = Instant::now();
+        let at = |step: u32| now + PATCH_INTERVAL * step;
+        let first = follow(&mut sub, with(None, None), now);
+        assert!(first["data"].get("accounts").is_none() && first["data"].get("review").is_none());
+
+        let mut fresh = Subscription::default();
+        let snapshot = follow(
+            &mut fresh,
+            with(Some("Work"), Some((State::Enabled, false))),
+            now,
+        );
+        assert_eq!(
+            snapshot["data"]["accounts"],
+            json!({"active":"Work","accounts":[
+                {"name":"Work","active":true},
+                {"name":"Home","active":false,"usage":"5h 68% left"},
+            ]})
+        );
+        assert_eq!(
+            snapshot["data"]["review"],
+            json!({"state":"enabled","scope":"repository"})
+        );
+
+        // Appearing, changing and disappearing each send only that field.
+        assert_eq!(
+            follow(&mut sub, with(Some("Work"), None), at(1)),
+            json!({"event":"patch", "data":{
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
+                "accounts":{"active":"Work","accounts":[
+                    {"name":"Work","active":true},
+                    {"name":"Home","active":false,"usage":"5h 68% left"},
+                ]},
+            }})
+        );
+        assert_eq!(
+            follow(&mut sub, with(Some("Work"), None), at(2)),
+            Value::Null
+        );
+        assert_eq!(
+            follow(
+                &mut sub,
+                with(Some("Home"), Some((State::Enabled, true))),
+                at(3)
+            )["data"],
+            json!({
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
+                "accounts":{"active":"Home","accounts":[
+                    {"name":"Work","active":false},
+                    {"name":"Home","active":true,"usage":"5h 68% left"},
+                ]},
+                "review":{"state":"enabled","scope":"repository","changing":true},
+            })
+        );
+        assert_eq!(
+            follow(
+                &mut sub,
+                with(Some("Home"), Some((State::Disabled, false))),
+                at(4)
+            )["data"],
+            json!({
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
+                "review":{"state":"disabled","scope":"repository"},
+            })
+        );
+        assert_eq!(
+            follow(&mut sub, with(None, None), at(5))["data"],
+            json!({
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
+                "accounts":null, "review":null,
+            })
+        );
+        assert_eq!(follow(&mut sub, with(None, None), at(6)), Value::Null);
     }
 
     #[test]

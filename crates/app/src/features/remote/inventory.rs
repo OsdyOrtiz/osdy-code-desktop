@@ -74,6 +74,8 @@ pub(super) fn transcript(agent_id: &str, cx: &App) -> Option<Conversation> {
                     activity: session.remote_activity(),
                     git: session.remote_git(),
                     composer: session.remote_composer(),
+                    accounts: session.remote_accounts(),
+                    review: session.remote_review(),
                 })
             })
             .ok()
@@ -202,6 +204,10 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
         | Method::SetModel { agent_id, .. }
         | Method::SetThinkingLevel { agent_id, .. }
         | Method::Compact { agent_id }
+        | Method::SwitchAccount { agent_id, .. }
+        | Method::AccountUsage { agent_id, .. }
+        | Method::SetReviewMode { agent_id, .. }
+        | Method::ConfirmReviewMode { agent_id, .. }
         | Method::GetJobOutput { agent_id, .. } => agent_id,
         _ => unreachable!("only agent control methods are dispatched here"),
     };
@@ -231,6 +237,22 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
                     return;
                 }
                 Method::Compact { .. } => session.remote_compact(cx),
+                Method::SwitchAccount { name, .. } => {
+                    session.remote_switch_account(&name, answer, cx);
+                    return;
+                }
+                Method::AccountUsage { name, .. } => {
+                    session.remote_account_usage(name.as_deref(), answer, cx);
+                    return;
+                }
+                Method::SetReviewMode { enabled, scope, .. } => {
+                    session.remote_set_review_mode(enabled, scope, answer, cx);
+                    return;
+                }
+                Method::ConfirmReviewMode { token, .. } => {
+                    session.remote_confirm_review_mode(&token, answer, cx);
+                    return;
+                }
                 Method::Answer {
                     request_id, reply, ..
                 } => match session.answer_dialog_by_id(&request_id, reply, window, cx) {
@@ -679,6 +701,8 @@ mod tests {
             assert_eq!(first["data"]["git"], json!({"branch":null,"changes":[]}));
             // No backend yet: no model, no context ring, no plan windows.
             assert_eq!(first["data"]["composer"], json!({"models":[],"model":null,"compacting":false}));
+            // No accounts feed and no review switch: both absent.
+            assert!(first["data"].get("accounts").is_none() && first["data"].get("review").is_none());
             handle.update(cx, |_, window, cx| {
                 agent.update(cx, |view, cx| view.receive_for_test(vec![
                     Incoming::Ui(UiRequest {
@@ -690,6 +714,15 @@ mod tests {
                                 "tasks":[{"summary":{"id":"helper-1","agent":"reviewer","status":"completed",
                                     "startedAt":100,"endedAt":142,"lastStep":"completed"}}],
                             }).to_string()]),
+                        },
+                    }),
+                    Incoming::Ui(UiRequest {
+                        id:"accounts".into(), timeout:None,
+                        method: UiMethod::SetWidget {
+                            key: gentle_core::codex_accounts::WIDGET_KEY.into(), placement:None,
+                            lines:Some(vec![json!({"v":1,"active":"Work","accounts":[
+                                {"name":"Work","active":true,"binding":null,"quota":"5h 68% left"},
+                            ]}).to_string()]),
                         },
                     }),
                     Incoming::Event(json!({"type":"tool_execution_end","toolName":"bash_background","toolCallId":"job-call",
@@ -706,6 +739,10 @@ mod tests {
                 "jobs":[{"id":"job-1","label":"cargo test","status":"running"}],
                 "todos":[{"id":7,"title":"Run tests","status":"pending"}],
             }));
+            assert_eq!(refreshed["data"]["accounts"], json!({"active":"Work","accounts":[
+                {"name":"Work","active":true,"usage":"5h 68% left"},
+            ]}));
+            assert!(refreshed["data"].get("review").is_none());
         });
     }
 

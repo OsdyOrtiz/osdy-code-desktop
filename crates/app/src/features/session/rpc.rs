@@ -292,6 +292,7 @@ impl SessionView {
     /// Act on a review-mode decision: say what failed, send what the slice
     /// asked for, and redraw the chip and its confirmation.
     pub(super) fn apply_review(&mut self, applied: ReviewApplied, cx: &mut Context<Self>) {
+        let failure = applied.report.as_ref().map(|report| report.message());
         if let Some(report) = applied.report {
             self.localized_notice(NoticeLevel::Warning, move || report.message());
         }
@@ -300,6 +301,7 @@ impl SessionView {
         // it settled or rolled back.
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
+        self.settle_remote_review(failure);
         cx.notify();
     }
 
@@ -570,6 +572,7 @@ impl SessionView {
     /// probe.
     pub(super) fn reset_desktop_channel(&mut self) {
         self.remote_mode_reply = None;
+        self.remote_review.wait = None;
         self.desktop.reset();
     }
 
@@ -1633,20 +1636,39 @@ impl SessionView {
     }
 
     pub(crate) fn run_codex_account_command(&mut self, text: String, cx: &mut Context<Self>) {
-        self.run_gated_codex_command(text, None, cx);
+        self.run_gated_codex_command(text, None, None, cx);
     }
 
-    pub(super) fn run_codex_all_usage_command(&mut self, run: String, cx: &mut Context<Self>) {
+    pub(super) fn run_codex_all_usage_command(
+        &mut self,
+        run: String,
+        remote: Option<RemoteReply>,
+        cx: &mut Context<Self>,
+    ) {
         let text = format!("/{USAGE_COMMAND} --all --run {run}");
-        self.run_gated_codex_command(text, Some(run), cx);
+        self.run_gated_codex_command(text, Some(run), remote, cx);
     }
 
-    fn run_gated_codex_command(
+    /// `remote` hears `Done` once Pi ran the command, or why it didn't; a
+    /// phone's failure is the phone's to show, not a desktop toast.
+    pub(super) fn run_gated_codex_command(
         &mut self,
         text: String,
         run: Option<String>,
+        remote: Option<RemoteReply>,
         cx: &mut Context<Self>,
     ) {
+        use gentle_core::remote::protocol::ErrorCode;
+        let answer = |remote: &Option<RemoteReply>, outcome: Result<(), (ErrorCode, String)>| {
+            if let Some(reply) = remote {
+                let _ = reply.send(match outcome {
+                    Ok(()) => crate::features::remote::InventoryReply::Done,
+                    Err((code, message)) => {
+                        crate::features::remote::InventoryReply::Error(code, message)
+                    }
+                });
+            }
+        };
         let is_current = move |this: &Self| {
             run.as_deref()
                 .is_none_or(|id| this.extension.codex_all_usage.run_id() == Some(id))
@@ -1680,15 +1702,31 @@ impl SessionView {
             cx,
             move |this, result, cx| {
                 if !is_current(this) {
+                    // The batch already ended; its results are in the feed.
+                    answer(&remote, Ok(()));
                     return;
                 }
                 if !result.is_ok_and(|data| lists_extension_command(&data, &name)) {
-                    error(this, cx);
+                    if remote.is_some() {
+                        answer(
+                            &remote,
+                            Err((ErrorCode::NotReady, super::remote::EXTENSION_MISSING.into())),
+                        );
+                    } else {
+                        error(this, cx);
+                    }
                     return;
                 }
                 let owner = cx.entity().downgrade();
+                let desktop = remote.is_none();
                 this.run_extension_command(text, cx, move |result, cx| {
-                    if result.is_err() {
+                    answer(
+                        &remote,
+                        result
+                            .clone()
+                            .map_err(|message| (ErrorCode::NotReady, message)),
+                    );
+                    if desktop && result.is_err() {
                         cx.defer(move |cx| {
                             let _ = owner.update(cx, error);
                         });
@@ -1714,6 +1752,9 @@ impl SessionView {
         });
     }
 }
+
+/// Where a phone's request hears its answer.
+pub(super) type RemoteReply = std::sync::mpsc::Sender<crate::features::remote::InventoryReply>;
 
 fn write_markdown(path: &Path, items: &[Item]) -> Result<()> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();

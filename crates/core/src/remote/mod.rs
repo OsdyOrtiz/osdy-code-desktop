@@ -2,6 +2,7 @@
 //! the contract the desktop's remote bridge speaks with Osdy Code Go, the
 //! mobile app, and the conversation's wire form.
 
+pub mod accounts;
 pub mod activity;
 pub mod composer;
 pub mod devices;
@@ -11,6 +12,7 @@ pub mod inventory;
 pub mod pairing;
 pub mod protocol;
 pub mod push;
+pub mod review;
 pub mod sessions;
 pub mod subscription;
 pub mod tailscale;

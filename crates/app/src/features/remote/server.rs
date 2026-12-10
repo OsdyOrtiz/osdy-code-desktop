@@ -136,6 +136,8 @@ pub enum InventoryReply {
     ModeSet(protocol::ModeSet),
     ModelSet(protocol::ModelSet),
     LevelSet(protocol::LevelSet),
+    ReviewConfirm(protocol::ReviewConfirm),
+    ReviewSet(protocol::ReviewSet),
     JobOutput(gentle_core::remote::activity::JobOutput),
     Folder(gentle_core::remote::folders::Folder),
     Agents(protocol::Agents),
@@ -832,6 +834,10 @@ fn answer(
             | Method::SetModel { .. }
             | Method::SetThinkingLevel { .. }
             | Method::Compact { .. }
+            | Method::SwitchAccount { .. }
+            | Method::AccountUsage { .. }
+            | Method::SetReviewMode { .. }
+            | Method::ConfirmReviewMode { .. }
             | Method::ListSessions { .. }
             | Method::ResumeSession { .. }
             | Method::ListDir { .. }),
@@ -886,6 +892,8 @@ fn answer(
                 InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
                 InventoryReply::ModelSet(model) => protocol::result(&request.id, &model),
                 InventoryReply::LevelSet(level) => protocol::result(&request.id, &level),
+                InventoryReply::ReviewConfirm(confirm) => protocol::result(&request.id, &confirm),
+                InventoryReply::ReviewSet(set) => protocol::result(&request.id, &set),
                 InventoryReply::JobOutput(output) => protocol::result(&request.id, &output),
                 InventoryReply::Folder(folder) => {
                     let result = protocol::result(&request.id, &folder);
@@ -2276,6 +2284,8 @@ mod tests {
             activity: Default::default(),
             git: Default::default(),
             composer: Default::default(),
+            accounts: None,
+            review: None,
         })
     }
 
@@ -2596,6 +2606,79 @@ mod tests {
     }
 
     #[test]
+    fn remote_account_and_review_commands() {
+        let errors = [
+            None,
+            Some(ErrorCode::NotFound),
+            Some(ErrorCode::NotReady),
+            Some(ErrorCode::BadRequest),
+        ];
+        control_cases("switch_account", json!({"name":"Work"}), &errors);
+        control_cases("account_usage", json!({"name":"Work"}), &errors);
+        control_cases("account_usage", json!({}), &[None]);
+        control_cases(
+            "set_review_mode",
+            json!({"enabled":false,"scope":"repository"}),
+            &errors,
+        );
+        control_cases(
+            "set_review_mode",
+            json!({"enabled":true,"scope":"global"}),
+            &[None],
+        );
+        control_cases("confirm_review_mode", json!({"token":"r1"}), &errors);
+    }
+
+    #[test]
+    fn account_and_review_commands_need_authentication_and_valid_params() {
+        let dir = folder("account-review-auth");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        for method in [
+            "switch_account",
+            "account_usage",
+            "set_review_mode",
+            "confirm_review_mode",
+        ] {
+            send(
+                &mut guest,
+                json!({"id":"g","method":method,"params":{"agentId":"a1","name":"Work",
+                    "enabled":true,"scope":"global","token":"r1"}}),
+            );
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"g","error":{"code":"unauthorized",
+                    "message":"Say hello with a paired device's token first"}})
+            );
+        }
+        let mut phone = authenticate(&server);
+        for (params, method, message) in [
+            (
+                json!({"agentId":"a1","name":""}),
+                "switch_account",
+                "name must be non-empty and at most 512 bytes",
+            ),
+            (
+                json!({"agentId":"a1","token":""}),
+                "confirm_review_mode",
+                "token must be non-empty and at most 512 bytes",
+            ),
+        ] {
+            send(
+                &mut phone,
+                json!({"id":"b","method":method,"params":params}),
+            );
+            assert_eq!(
+                reply(&mut phone),
+                json!({"id":"b","error":{"code":"bad_request","message":message}})
+            );
+        }
+        // Malformed params never reach the desktop's UI thread.
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
     fn remote_composer_commands() {
         let errors = [
             None,
@@ -2863,6 +2946,24 @@ mod tests {
                         level: "high".into(),
                     }),
                     json!({"id":"r","result":{"level":"high"}}),
+                )
+            } else if method == "set_review_mode" {
+                (
+                    InventoryReply::ReviewConfirm(protocol::ReviewConfirm {
+                        confirm: gentle_core::remote::review::Confirm::new(
+                            "Turn it off?",
+                            "Sure.",
+                            "r1".into(),
+                        ),
+                    }),
+                    json!({"id":"r","result":{"confirm":{"text":"Turn it off?\n\nSure.","token":"r1"}}}),
+                )
+            } else if method == "confirm_review_mode" {
+                (
+                    InventoryReply::ReviewSet(protocol::ReviewSet {
+                        state: gentle_core::remote::review::State::Disabled,
+                    }),
+                    json!({"id":"r","result":{"state":"disabled"}}),
                 )
             } else {
                 (InventoryReply::Done, json!({"id":"r","result":{}}))

@@ -30,6 +30,8 @@ pub struct Feed {
     pub active: Option<String>,
     pub accounts: Vec<Account>,
     pub usage_run: Option<String>,
+    /// A row past the display cap was dropped or a text was cut.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,10 +192,14 @@ fn capped(text: &str) -> (String, bool) {
     }
 }
 
-fn nullable(value: &Value) -> Option<Option<String>> {
+fn nullable(value: &Value, truncated: &mut bool) -> Option<Option<String>> {
     match value {
         Value::Null => Some(None),
-        Value::String(text) => Some(Some(capped(text).0)),
+        Value::String(text) => {
+            let (text, cut) = capped(text);
+            *truncated |= cut;
+            Some(Some(text))
+        }
         _ => None,
     }
 }
@@ -208,17 +214,23 @@ pub fn parse(line: &str) -> Option<Feed> {
     if object.get("v")?.as_u64()? != 1 {
         return None;
     }
-    let active = nullable(object.get("active")?)?;
+    let mut truncated = false;
+    let active = nullable(object.get("active")?, &mut truncated)?;
     let rows = object.get("accounts")?.as_array()?;
+    truncated |= rows.len() > ACCOUNT_LIMIT;
     let mut accounts = Vec::with_capacity(rows.len().min(ACCOUNT_LIMIT));
     for (index, row) in rows.iter().enumerate() {
         let row = row.as_object()?;
         let name = row.get("name")?.as_str()?;
         let active = row.get("active")?.as_bool()?;
-        let binding = nullable(row.get("binding")?)?;
-        let quota = nullable(row.get("quota")?)?;
+        // Rows past the cap are validated, not shown: their texts don't
+        // make the shown feed truncated.
+        let mut row_truncated = false;
+        let binding = nullable(row.get("binding")?, &mut row_truncated)?;
+        let quota = nullable(row.get("quota")?, &mut row_truncated)?;
         if index < ACCOUNT_LIMIT {
             let (name, truncated_name) = capped(name);
+            truncated |= row_truncated || truncated_name;
             accounts.push(Account {
                 name,
                 active,
@@ -237,6 +249,7 @@ pub fn parse(line: &str) -> Option<Feed> {
         active,
         accounts,
         usage_run,
+        truncated,
     })
 }
 
@@ -361,6 +374,7 @@ mod tests {
             .collect();
         accounts[0] = json!({"name":long,"active":true,"binding":long,"quota":exact});
         let feed = parse(&json!({"v":1,"active":long,"accounts":accounts}).to_string()).unwrap();
+        assert!(feed.truncated);
         assert_eq!(feed.accounts.len(), 50);
         assert_eq!(feed.accounts[49].name, "49");
         assert_eq!(feed.active.as_deref(), Some(exact.as_str()));
@@ -464,6 +478,26 @@ mod tests {
         assert!(usage.observe(Some(&batch_feed(None, Some(&run))), now));
         assert!(usage.start(&feed, false, now).is_none());
         assert!(usage.start(&feed, true, now).is_some());
+    }
+
+    #[test]
+    fn truncated_reports_any_dropped_row_or_cut_text() {
+        let row = |name: &str, binding: Option<&str>, quota: Option<&str>| json!({"name":name,"active":false,"binding":binding,"quota":quota});
+        let feed = |active: Option<&str>, rows: Vec<serde_json::Value>| {
+            parse(&json!({"v":1,"active":active,"accounts":rows}).to_string()).unwrap()
+        };
+        let exact = "é".repeat(64);
+        let long = format!("{exact}x");
+        let full: Vec<_> = (0..50).map(|i| row(&i.to_string(), None, None)).collect();
+        assert!(!feed(Some(&exact), full.clone()).truncated);
+        assert!(!feed(None, vec![row(&exact, Some(&exact), Some(&exact))]).truncated);
+        let mut over = full;
+        over.push(row("50", None, None));
+        assert!(feed(None, over).truncated);
+        assert!(feed(Some(&long), vec![]).truncated);
+        assert!(feed(None, vec![row(&long, None, None)]).truncated);
+        assert!(feed(None, vec![row("A", Some(&long), None)]).truncated);
+        assert!(feed(None, vec![row("A", None, Some(&long))]).truncated);
     }
 
     #[test]

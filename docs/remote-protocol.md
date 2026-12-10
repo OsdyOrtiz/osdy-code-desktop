@@ -85,6 +85,10 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `set_model` | `agentId`, `model` (a `Model.id`), `provider?` (a `Model.provider`; required when several providers offer that id) | `{model: Model}` once the agent switched | `bad_request`, `not_found`, `not_ready` |
 | `set_thinking_level` | `agentId`, `level` (one of `Composer.thinkingLevels`) | `{level}` once the agent accepted it | `bad_request`, `not_found`, `not_ready` |
 | `compact` | `agentId` | `{}` once the compaction was requested, without waiting for it to end | `not_found`, `not_ready` |
+| `switch_account` | `agentId`, `name` (an `Accounts.accounts[].name`) | `{}` once the extension ran `/osdy-profile <name>`; its confirmation arrives as a `dialog_opened`, the new active account in a `patch` | `bad_request`, `not_found`, `not_ready` |
+| `account_usage` | `agentId`, `name?` (an `Accounts.accounts[].name`; omitted for every account) | `{}` once the extension ran `/osdy-usage`; the usage arrives in a `patch` | `bad_request`, `not_found`, `not_ready` |
+| `set_review_mode` | `agentId`, `enabled: bool`, `scope: "repository" \| "global"` | `{confirm: {text, token}}` when Gentle Shell asks to confirm first (nothing changed yet), or `{state}` once applied | `bad_request`, `not_found`, `not_ready` |
+| `confirm_review_mode` | `agentId`, `token` (from `set_review_mode`'s `confirm`) | `{state}` once applied | `bad_request`, `not_found`, `not_ready` |
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
 | `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
@@ -129,6 +133,28 @@ Subscriptions belong to the authenticated connection. After `unsubscribe`, the c
 {"id":"c1","result":{}}
 ```
 
+`switch_account` and `account_usage` work like the desktop's Codex accounts picker and plan-limits popover, through the osdy-gentle extension's own commands, and need authentication but not a subscription. `name` is a non-empty string of at most 512 UTF-8 bytes and must be exactly the `name` of a row in the agent's current `accounts`; an unknown name, or a row whose name the feed cut or that holds a line break, returns `bad_request` and nothing is sent. `switch_account` on the account already active returns `{}` without running anything, as the picker just closes. Otherwise the desktop checks that the agent's Gentle Shell lists the extension's command before sending it (a missing command is never sent as a chat message), then runs `/osdy-profile <name>`; the extension asks to confirm in its own dialog, which reaches the phone as an ordinary `dialog_opened`. `account_usage` with a `name` runs `/osdy-usage <name>`; without one it refreshes every account (`/osdy-usage --all`, as the popover's Refresh button), returning `{}` without starting another while such a refresh runs. The usage text arrives as `Account.usage` in a later `patch`. Without the accounts feed, or when the extension's command is missing, the response is `not_ready` with `The Osdy Gentle extension is not available`; a backend that is not running or doesn't run the command returns `not_ready` too.
+
+```json
+{"id":"a1","method":"switch_account","params":{"agentId":"a3","name":"Personal"}}
+{"id":"a1","result":{}}
+{"id":"a2","method":"account_usage","params":{"agentId":"a3","name":"Personal"}}
+{"id":"a2","result":{}}
+{"id":"a3","method":"switch_account","params":{"agentId":"a3","name":"Nobody"}}
+{"id":"a3","error":{"code":"bad_request","message":"Unknown account \"Nobody\""}}
+```
+
+`set_review_mode` and `confirm_review_mode` change the review mode (receipt-driven development) as the desktop's review chip does, and need authentication but not a subscription. A change takes two steps: `set_review_mode` returns `confirm` with Gentle Shell's confirmation `text` (its title, then a blank line and its message when it has one; at most 16 KiB, keeping the start) and an opaque `token`, and nothing is written yet; the desktop shows the same confirmation. The phone shows `text` and sends `confirm_review_mode` with the `token` only when the user approves; declining sends nothing. `token` is a non-empty string of at most 512 UTF-8 bytes and is valid only for the latest confirmation: once the desktop user answers it, a newer `set_review_mode` replaces it, or the switch moved meanwhile (Gentle Shell then asks again and nothing is written), the response is `bad_request` and the phone starts over with `set_review_mode`. A machine-wide off wins over a repository's on, which Gentle Shell's confirmation says. Without `review` (the agent's Gentle Shell doesn't offer the switch or has no `gentle-ai`), while another change is running, or when Gentle Shell fails or doesn't answer, the response is `not_ready`.
+
+```json
+{"id":"v1","method":"set_review_mode","params":{"agentId":"a3","enabled":false,"scope":"repository"}}
+{"id":"v1","result":{"confirm":{"text":"Turn review mode off for this repository?\n\nReviews stop here; other repositories keep theirs.","token":"r1"}}}
+{"id":"v2","method":"confirm_review_mode","params":{"agentId":"a3","token":"r1"}}
+{"id":"v2","result":{"state":"disabled"}}
+{"id":"v3","method":"confirm_review_mode","params":{"agentId":"a3","token":"r1"}}
+{"id":"v3","error":{"code":"bad_request","message":"Unknown or stale confirmation token; ask again with set_review_mode"}}
+```
+
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
 
 ### Uploads
@@ -168,8 +194,8 @@ With remote access enabled, each paired phone with an Expo token and no open aut
 | Event | Data | When |
 | --- | --- | --- |
 | `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
-| `snapshot` | `{agentId, epoch, omitted, items: [Item], activity?: Activity, git?: Git, composer?: Composer}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
-| `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity, git?: Git, composer?: Composer}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running`, `activity`, `git` or `composer` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
+| `snapshot` | `{agentId, epoch, omitted, items: [Item], activity?: Activity, git?: Git, composer?: Composer, accounts?: Accounts, review?: Review}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
+| `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity, git?: Git, composer?: Composer, accounts?: Accounts \| null, review?: Review \| null}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running`, `activity`, `git`, `composer`, `accounts` or `review` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
 | `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled, including when the agent exits or restarts. |
 
@@ -192,6 +218,14 @@ Phase 3 adds `composer` the same way: the model, thinking level, context use, co
 ```json
 {"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"composer":{"models":[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"},{"id":"gpt-5","name":"GPT-5","provider":"openai-codex"}],"model":{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"},"thinkingLevels":["off","minimal","low","medium","high"],"thinkingLevel":"medium","context":{"tokens":51234,"window":200000,"percent":26},"compacting":false,"plan":{"name":"plus","windows":[{"label":"5-hour limit","percent":42,"resetsAt":1730003600000},{"label":"Weekly · all models","percent":9}]}}}}
 {"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"composer":{"models":[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"}],"model":{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"},"thinkingLevels":["off","minimal","low","medium","high"],"thinkingLevel":"high","context":{"tokens":51234,"window":200000,"percent":26},"compacting":true}}}
+```
+
+Phase 4 adds `accounts` and `review` the same way, but each only while the desktop has it: `accounts` while the agent's osdy-gentle extension publishes its Codex accounts feed, `review` while the agent's Gentle Shell offers the review switch and the desktop has read it. A `snapshot` without them means the phone hides that feature (or shows it as not available). A `patch` includes one, whole, only if it changed since the last delivered frame; `null` means it is no longer available, and absence leaves the phone's copy unchanged. Old phones ignore the unknown fields.
+
+```json
+{"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"accounts":{"active":"Work account","accounts":[{"name":"Work account","active":true,"binding":"Daily","usage":"5h 68% left · weekly 91% left"},{"name":"Personal","active":false}]},"review":{"state":"enabled","scope":"default"}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"review":{"state":"enabled","scope":"default","changing":true}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"accounts":null}}
 ```
 
 ## Types
@@ -225,6 +259,14 @@ Phase 3 adds `composer` the same way: the model, thinking level, context use, co
 | `Context` | `tokens?` (tokens in use), `window?` (the context window's size in tokens), `percent?` (integer percent used, as the ring shows it), `estimated?: true` (the numbers are compaction's estimate; the desktop prefixes them with `~`). Unknown numbers are omitted. |
 | `Plan` | `name?` (the plan, such as `plus`), `windows: [PlanWindow]` shortest first, at most 16. |
 | `PlanWindow` | `label` (in the desktop's language, such as `5-hour limit`), `percent` (integer 0–100 used), `resetsAt?` (Unix milliseconds; omitted when unknown). |
+
+**Accounts:** `{active: string | null, accounts: [Account], truncated?: true}`, the osdy-gentle extension's Codex accounts feed as the desktop's account picker shows it. `active` is the active account's name, `null` when none is. The list keeps the feed's order and at most its first 50 rows; `active` and each text keep their first 64 characters. `truncated` appears if a row or a text was cut. There are no ids, emails, plans or percentages: `usage` is the extension's own display text.
+
+| Type | Fields |
+| --- | --- |
+| `Account` | `name`, `active: bool`, `binding?` (the model profile bound to the account), `usage?` (the extension's usage text, such as `5h 68% left`; omitted until it has one). Send `name` back in `switch_account` and `account_usage`. |
+
+**Review:** `{state: "enabled" | "disabled" | "unknown", scope?: "default" | "global" | "repository", changing?: true}`, the review mode as the desktop's review chip shows it. `state` is whether reviews run for the agent's folder; `unknown` means Gentle Shell could not read it (it fails closed). `scope` is what decided it: nothing (`default`, on), the machine-wide setting (`global`, which wins over the repository's), or this repository's setting (`repository`); omitted when unknown. `changing` appears while a change is on its way to Gentle Shell.
 
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 

@@ -9,10 +9,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
+use super::accounts::Accounts;
 use super::activity::{Activity, valid_id};
 use super::composer::{Composer, Model};
 use super::folders;
 use super::git::Git;
+use super::review::{self, Review};
 use super::uploads;
 use super::wire::{Item, TEXT_LIMIT, head_slice};
 use crate::background::Light;
@@ -119,6 +121,25 @@ pub enum Method {
     },
     Compact {
         agent_id: String,
+    },
+    /// `name` is an account row's name, checked against the feed by the app.
+    SwitchAccount {
+        agent_id: String,
+        name: String,
+    },
+    /// `None` refreshes every account.
+    AccountUsage {
+        agent_id: String,
+        name: Option<String>,
+    },
+    SetReviewMode {
+        agent_id: String,
+        enabled: bool,
+        scope: review::Scope,
+    },
+    ConfirmReviewMode {
+        agent_id: String,
+        token: String,
     },
     ListSessions {
         workspace_id: String,
@@ -338,6 +359,37 @@ impl Method {
             "compact" => Self::Compact {
                 agent_id: parse_params::<AgentParams>(params)?.agent_id,
             },
+            "switch_account" => {
+                let AccountParams { agent_id, name } = parse_params(params)?;
+                account_name_checked(&name)?;
+                Self::SwitchAccount { agent_id, name }
+            }
+            "account_usage" => {
+                let UsageParams { agent_id, name } = parse_params(params)?;
+                if let Some(name) = &name {
+                    account_name_checked(name)?;
+                }
+                Self::AccountUsage { agent_id, name }
+            }
+            "set_review_mode" => {
+                let ReviewParams {
+                    agent_id,
+                    enabled,
+                    scope,
+                } = parse_params(params)?;
+                Self::SetReviewMode {
+                    agent_id,
+                    enabled,
+                    scope,
+                }
+            }
+            "confirm_review_mode" => {
+                let ConfirmParams { agent_id, token } = parse_params(params)?;
+                if !valid_id(&token) {
+                    return Err(bad("token must be non-empty and at most 512 bytes"));
+                }
+                Self::ConfirmReviewMode { agent_id, token }
+            }
             "list_sessions" => {
                 let SessionsParams {
                     workspace_id,
@@ -440,6 +492,14 @@ fn upload_id_checked(id: &str) -> Result<(), (ErrorCode, String)> {
         Ok(())
     } else {
         Err(bad("uploadId must be non-empty and at most 512 bytes"))
+    }
+}
+
+fn account_name_checked(name: &str) -> Result<(), (ErrorCode, String)> {
+    if valid_id(name) {
+        Ok(())
+    } else {
+        Err(bad("name must be non-empty and at most 512 bytes"))
     }
 }
 
@@ -552,6 +612,36 @@ struct ModelParams {
 struct LevelParams {
     agent_id: String,
     level: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountParams {
+    agent_id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageParams {
+    agent_id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewParams {
+    agent_id: String,
+    enabled: bool,
+    scope: review::Scope,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmParams {
+    agent_id: String,
+    token: String,
 }
 
 #[derive(Deserialize)]
@@ -684,6 +774,18 @@ pub struct LevelSet {
     pub level: String,
 }
 
+/// `set_review_mode`'s result when Gentle Shell asks to confirm first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewConfirm {
+    pub confirm: review::Confirm,
+}
+
+/// The review mode once a change was applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewSet {
+    pub state: review::State,
+}
+
 /// `upload_begin`'s result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -754,6 +856,10 @@ pub enum Event {
         git: Option<Git>,
         #[serde(skip_serializing_if = "Option::is_none")]
         composer: Option<Composer>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        accounts: Option<Accounts>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review: Option<Review>,
     },
     Patch {
         agent_id: String,
@@ -767,6 +873,11 @@ pub enum Event {
         git: Option<Git>,
         #[serde(skip_serializing_if = "Option::is_none")]
         composer: Option<Composer>,
+        /// `Some(None)`, sent as `null`: no longer available.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        accounts: Option<Option<Accounts>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review: Option<Option<Review>>,
     },
     DialogOpened {
         agent_id: String,
@@ -1994,6 +2105,8 @@ mod tests {
             activity: None,
             git: None,
             composer: Some(Composer::default()),
+            accounts: None,
+            review: None,
         };
         assert_eq!(frame_value(snapshot.frame())["data"]["composer"], wire);
         let patch = Event::Patch {
@@ -2005,6 +2118,8 @@ mod tests {
             activity: None,
             git: None,
             composer: Some(Composer::default()),
+            accounts: None,
+            review: None,
         };
         assert_eq!(frame_value(patch.frame())["data"]["composer"], wire);
     }
@@ -2031,6 +2146,8 @@ mod tests {
             activity: None,
             git: Some(git.clone()),
             composer: None,
+            accounts: None,
+            review: None,
         };
         assert_eq!(frame_value(snapshot.frame())["data"]["git"], wire);
         let patch = Event::Patch {
@@ -2042,8 +2159,192 @@ mod tests {
             activity: None,
             git: Some(git),
             composer: None,
+            accounts: None,
+            review: None,
         };
         assert_eq!(frame_value(patch.frame())["data"]["git"], wire);
+    }
+
+    #[test]
+    fn account_and_review_commands_parse_with_their_params() {
+        let cases = [
+            (
+                json!({"id":"1","method":"switch_account","params":{"agentId":"a1","name":"Work account"}}),
+                Method::SwitchAccount {
+                    agent_id: "a1".into(),
+                    name: "Work account".into(),
+                },
+            ),
+            (
+                json!({"id":"1","method":"account_usage","params":{"agentId":"a1","name":"Personal"}}),
+                Method::AccountUsage {
+                    agent_id: "a1".into(),
+                    name: Some("Personal".into()),
+                },
+            ),
+            (
+                json!({"id":"1","method":"account_usage","params":{"agentId":"a1"}}),
+                Method::AccountUsage {
+                    agent_id: "a1".into(),
+                    name: None,
+                },
+            ),
+            (
+                json!({"id":"1","method":"set_review_mode","params":{"agentId":"a1","enabled":false,"scope":"repository"}}),
+                Method::SetReviewMode {
+                    agent_id: "a1".into(),
+                    enabled: false,
+                    scope: review::Scope::Repository,
+                },
+            ),
+            (
+                json!({"id":"1","method":"set_review_mode","params":{"agentId":"a1","enabled":true,"scope":"global"}}),
+                Method::SetReviewMode {
+                    agent_id: "a1".into(),
+                    enabled: true,
+                    scope: review::Scope::Global,
+                },
+            ),
+            (
+                json!({"id":"1","method":"confirm_review_mode","params":{"agentId":"a1","token":"r1"}}),
+                Method::ConfirmReviewMode {
+                    agent_id: "a1".into(),
+                    token: "r1".into(),
+                },
+            ),
+        ];
+        for (frame, expected) in cases {
+            assert_eq!(method(frame.clone()), expected, "{frame}");
+        }
+        let exact = json!({"id":"c","method":"switch_account","params":{
+            "agentId":"a1","name":"n".repeat(512),
+        }});
+        assert!(Request::parse(&exact.to_string()).is_ok());
+    }
+
+    #[test]
+    fn account_and_review_commands_reject_bad_params() {
+        for (method, params) in [
+            ("switch_account", json!({"agentId":"a1"})),
+            ("switch_account", json!({"agentId":"a1","name":""})),
+            ("switch_account", json!({"agentId":"a1","name":7})),
+            (
+                "switch_account",
+                json!({"agentId":"a1","name":"n".repeat(513)}),
+            ),
+            ("switch_account", json!({"name":"A"})),
+            ("account_usage", json!({"agentId":"a1","name":""})),
+            ("account_usage", json!({"agentId":"a1","name":3})),
+            (
+                "account_usage",
+                json!({"agentId":"a1","name":"n".repeat(513)}),
+            ),
+            ("account_usage", json!({})),
+            ("set_review_mode", json!({"agentId":"a1","enabled":false})),
+            ("set_review_mode", json!({"agentId":"a1","scope":"global"})),
+            (
+                "set_review_mode",
+                json!({"agentId":"a1","enabled":"no","scope":"global"}),
+            ),
+            (
+                "set_review_mode",
+                json!({"agentId":"a1","enabled":true,"scope":"clone"}),
+            ),
+            (
+                "set_review_mode",
+                json!({"agentId":"a1","enabled":true,"scope":"default"}),
+            ),
+            ("confirm_review_mode", json!({"agentId":"a1"})),
+            ("confirm_review_mode", json!({"agentId":"a1","token":""})),
+            ("confirm_review_mode", json!({"agentId":"a1","token":1})),
+            (
+                "confirm_review_mode",
+                json!({"agentId":"a1","token":"t".repeat(513)}),
+            ),
+        ] {
+            let request = json!({"id":"c","method":method,"params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("c"), "{request}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{request}");
+        }
+    }
+
+    #[test]
+    fn review_results_name_their_fields_as_the_contract_does() {
+        assert_eq!(
+            value(&ReviewConfirm {
+                confirm: review::Confirm::new("Turn it off?", "Sure.", "r1".into()),
+            }),
+            json!({"confirm": {"text": "Turn it off?\n\nSure.", "token": "r1"}})
+        );
+        assert_eq!(
+            value(&ReviewSet {
+                state: review::State::Disabled,
+            }),
+            json!({"state": "disabled"})
+        );
+    }
+
+    #[test]
+    fn snapshots_carry_accounts_and_review_and_patches_can_clear_them() {
+        let feed = crate::codex_accounts::parse(
+            r#"{"v":1,"active":null,"accounts":[{"name":"A","active":false,"binding":null,"quota":null}]}"#,
+        )
+        .unwrap();
+        let accounts = Accounts::from_feed(&feed);
+        let review = Review {
+            state: review::State::Enabled,
+            scope: Some(review::Source::Default),
+            changing: false,
+        };
+        let snapshot = Event::Snapshot {
+            agent_id: "a1".into(),
+            epoch: 1,
+            omitted: 0,
+            items: vec![],
+            activity: None,
+            git: None,
+            composer: None,
+            accounts: Some(accounts.clone()),
+            review: Some(review.clone()),
+        };
+        let data = &frame_value(snapshot.frame())["data"];
+        assert_eq!(
+            data["accounts"],
+            json!({"active": null, "accounts": [{"name": "A", "active": false}]})
+        );
+        assert_eq!(
+            data["review"],
+            json!({"state": "enabled", "scope": "default"})
+        );
+        let patch = |accounts, review| {
+            frame_value(
+                Event::Patch {
+                    agent_id: "a1".into(),
+                    epoch: 1,
+                    from: 0,
+                    items: vec![],
+                    running: false,
+                    activity: None,
+                    git: None,
+                    composer: None,
+                    accounts,
+                    review,
+                }
+                .frame(),
+            )["data"]
+                .clone()
+        };
+        let cleared = patch(Some(None), Some(None));
+        assert_eq!(cleared["accounts"], Value::Null);
+        assert_eq!(cleared["review"], Value::Null);
+        assert!(cleared.get("accounts").is_some() && cleared.get("review").is_some());
+        let unchanged = patch(None, None);
+        assert!(unchanged.get("accounts").is_none() && unchanged.get("review").is_none());
+        assert_eq!(
+            patch(Some(Some(accounts)), None)["accounts"]["accounts"][0]["name"],
+            "A"
+        );
     }
 
     #[test]
@@ -2062,6 +2363,8 @@ mod tests {
                     activity: None,
                     git: None,
                     composer: None,
+                    accounts: None,
+                    review: None,
                 }
                 .frame()
             ),
@@ -2078,6 +2381,8 @@ mod tests {
                     activity: None,
                     git: None,
                     composer: None,
+                    accounts: None,
+                    review: None,
                 }
                 .frame()
             ),

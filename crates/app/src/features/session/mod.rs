@@ -27,6 +27,7 @@ pub mod input_style;
 mod known_models;
 mod lifecycle;
 mod reads;
+mod remote;
 mod rpc;
 mod state;
 mod submit;
@@ -132,6 +133,8 @@ pub struct SessionView {
     /// [`state::desktop::permission`]); it borrows `desktop`'s session.
     permission: state::desktop::permission::Permission,
     remote_mode_reply: Option<std::sync::mpsc::Sender<crate::features::remote::InventoryReply>>,
+    /// A phone's review-mode change and the confirmation it holds a token for.
+    remote_review: remote::RemoteReview,
     /// A `reload_credentials` sent after a sign-in, until it answers: a
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
@@ -415,6 +418,7 @@ impl SessionView {
             desktop: state::desktop::Desktop::default(),
             permission: state::desktop::permission::Permission::default(),
             remote_mode_reply: None,
+            remote_review: Default::default(),
             transcript: Transcript::default(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
