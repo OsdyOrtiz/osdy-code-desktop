@@ -8,13 +8,17 @@
 //! races the probe or another slice. A Shell that does not advertise a
 //! method (4.8.0) is never asked: the views keep what they showed before.
 
+use std::sync::mpsc;
+
 use gentle_core::activity::{Thread, ThreadItem};
+use gentle_core::remote::{activity::JobOutput as RemoteJobOutput, protocol::ErrorCode};
 use pi_rpc::desktop_rpc::{
     Capabilities, DesktopErrorCode, DesktopJob, DesktopMethod, DesktopRecord, DesktopResponse,
     DesktopRpcError, DesktopSession, JobOutput, SubagentThread, ThreadItem as RpcThreadItem,
 };
 
 use super::Send;
+use crate::features::remote::InventoryReply;
 
 /// The requests one decision produced. Failures are shown where the data
 /// would be, never as conversation warnings: a poll must not spam them.
@@ -65,10 +69,16 @@ pub(in crate::features::session) struct ThreadWatch {
 }
 
 /// What the request in flight asked, to match its answer to the watch.
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum InFlight {
     Job(String),
-    Thread { id: String, since: Option<u64> },
+    RemoteJob {
+        id: String,
+        reply: mpsc::Sender<InventoryReply>,
+    },
+    Thread {
+        id: String,
+        since: Option<u64>,
+    },
 }
 
 #[derive(Default)]
@@ -169,6 +179,24 @@ impl Output {
         }
     }
 
+    /// One-shot phone read. It uses the same RPC slot, decoder and timeout as
+    /// the UI reads, without opening or changing the desktop's job watch.
+    pub(in crate::features::session) fn read_remote_job(
+        &mut self,
+        session: &mut DesktopSession,
+        id: String,
+        reply: mpsc::Sender<InventoryReply>,
+    ) -> Result<Applied, ErrorCode> {
+        if !self.job_supported() {
+            return Err(ErrorCode::Unsupported);
+        }
+        let request = session
+            .issue_get_job_output(&id)
+            .map_err(|_| ErrorCode::NotReady)?;
+        self.in_flight = Some(InFlight::RemoteJob { id, reply });
+        Ok(self.send(request))
+    }
+
     /// Send the owed read, if the shared slot is free. The job's poll goes
     /// first: it is the one on a clock.
     pub(in crate::features::session) fn pump(&mut self, session: &mut DesktopSession) -> Applied {
@@ -229,6 +257,23 @@ impl Output {
             match (awaiting, asked) {
                 (Some(DesktopMethod::GetJobOutput), Some(InFlight::Job(id))) => {
                     self.apply_job(&id, &response)
+                }
+                (Some(DesktopMethod::GetJobOutput), Some(InFlight::RemoteJob { id, reply })) => {
+                    let result = match response.job_output() {
+                        Ok(read) if read.job.id == id => InventoryReply::JobOutput(
+                            RemoteJobOutput::bounded(&read.output, read.truncated),
+                        ),
+                        Err(error)
+                            if failure(&error, DesktopErrorCode::JobsUnavailable) == Failure::Gone =>
+                        {
+                            InventoryReply::Error(ErrorCode::NotFound, format!("No job {id}"))
+                        }
+                        _ => InventoryReply::Error(
+                            ErrorCode::NotReady,
+                            "Job output is not ready".into(),
+                        ),
+                    };
+                    let _ = reply.send(result);
                 }
                 (Some(DesktopMethod::GetSubagentThread), Some(InFlight::Thread { id, since })) => {
                     self.apply_thread(&id, since, response)
@@ -457,6 +502,31 @@ mod tests {
             "output": output,
             "truncated": truncated,
         })
+    }
+
+    #[test]
+    fn remote_job_output_uses_the_backend_answer_without_changing_the_job_watch() {
+        use super::{ErrorCode, InventoryReply, mpsc};
+
+        let (mut output, mut session) = ready(&["get_job_output"]);
+        output.watch_job("job-on-desktop");
+        let (answer, replies) = mpsc::channel();
+        let applied = output.read_remote_job(&mut session, "job-1".into(), answer.clone()).unwrap();
+        assert_eq!(params(&applied.sends[0]), json!({"id": "job-1"}));
+        assert!(matches!(output.read_remote_job(&mut session, "other".into(), answer.clone()), Err(ErrorCode::NotReady)));
+        let id = applied.sends[0].request.request_id();
+        let long = format!("{}last", "a".repeat(16 * 1024));
+        output.apply(&mut session, &ok(id, job_output("exited", &long, false)));
+        let InventoryReply::JobOutput(tail) = replies.try_recv().unwrap() else {
+            panic!("expected job output");
+        };
+        assert_eq!(serde_json::to_value(tail).unwrap(), json!({"output":format!("{}last", "a".repeat(16 * 1024 - 4)),"truncated":true}));
+        assert!(output.job().unwrap().output.is_none());
+
+        let applied = output.read_remote_job(&mut session, "missing".into(), answer).unwrap();
+        output.apply(&mut session, &error(applied.sends[0].request.request_id(), "not_found"));
+        assert!(matches!(replies.try_recv(), Ok(InventoryReply::Error(ErrorCode::NotFound, message)) if message == "No job missing"));
+        assert_eq!(params(&output.pump(&mut session).sends[0]), json!({"id":"job-on-desktop"}));
     }
 
     #[test]

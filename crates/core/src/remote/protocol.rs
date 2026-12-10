@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
+use super::activity::{Activity, valid_id};
 use super::wire::{Item, TEXT_LIMIT, head_slice};
 use crate::background::Light;
 use crate::gentle_state::PermissionMode;
@@ -78,6 +79,10 @@ pub enum Method {
     },
     Unsubscribe {
         agent_id: String,
+    },
+    GetJobOutput {
+        agent_id: String,
+        job_id: String,
     },
     Prompt {
         agent_id: String,
@@ -199,6 +204,13 @@ impl Method {
             "unsubscribe" => Self::Unsubscribe {
                 agent_id: parse_params::<AgentParams>(params)?.agent_id,
             },
+            "get_job_output" => {
+                let JobOutputParams { agent_id, job_id } = parse_params(params)?;
+                if !valid_id(&agent_id) || !valid_id(&job_id) {
+                    return Err(bad("agentId and jobId must be non-empty and at most 512 bytes"));
+                }
+                Self::GetJobOutput { agent_id, job_id }
+            }
             "prompt" => {
                 let PromptParams { agent_id, text } = parse_params(params)?;
                 Self::Prompt { agent_id, text }
@@ -258,7 +270,10 @@ impl Method {
                 }
             }
             "register_push" => {
-                let PushParams { expo_token, language } = parse_params(params)?;
+                let PushParams {
+                    expo_token,
+                    language,
+                } = parse_params(params)?;
                 Self::RegisterPush {
                     expo_token,
                     language: language.as_str().and_then(|id| {
@@ -309,6 +324,13 @@ struct TabParams {
 #[serde(rename_all = "camelCase")]
 struct AgentParams {
     agent_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobOutputParams {
+    agent_id: String,
+    job_id: String,
 }
 
 #[derive(Deserialize)]
@@ -488,6 +510,8 @@ pub enum Event {
         epoch: u64,
         omitted: usize,
         items: Vec<Item>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        activity: Option<Activity>,
     },
     Patch {
         agent_id: String,
@@ -495,6 +519,8 @@ pub enum Event {
         from: usize,
         items: Vec<Item>,
         running: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        activity: Option<Activity>,
     },
     DialogOpened {
         agent_id: String,
@@ -1421,6 +1447,24 @@ mod tests {
     }
 
     #[test]
+    fn job_output_requires_nonempty_bounded_string_ids() {
+        for params in [
+            json!({"jobId":"job-1"}),
+            json!({"agentId":"a1","jobId":1}),
+            json!({"agentId":"","jobId":"job-1"}),
+            json!({"agentId":"a1","jobId":""}),
+            json!({"agentId":"a1","jobId":"é".repeat(257)}),
+        ] {
+            let request = json!({"id":"j","method":"get_job_output","params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("j"));
+            assert_eq!(rejected.code, ErrorCode::BadRequest);
+        }
+        let request = json!({"id":"j","method":"get_job_output","params":{"agentId":"a1","jobId":"é".repeat(256)}});
+        assert!(Request::parse(&request.to_string()).is_ok());
+    }
+
+    #[test]
     fn conversation_and_dialog_events_name_their_fields_in_camel_case() {
         let items = vec![wire::Item::Message {
             text: "hi".into(),
@@ -1433,6 +1477,7 @@ mod tests {
                     epoch: 2,
                     omitted: 5,
                     items: items.clone(),
+                    activity: None,
                 }
                 .frame()
             ),
@@ -1446,6 +1491,7 @@ mod tests {
                     from: 41,
                     items,
                     running: true,
+                    activity: None,
                 }
                 .frame()
             ),

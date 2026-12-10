@@ -77,6 +77,7 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `start_tab` | `tabId` | `{agentIds: [string]}`. Builds an existing restored tab, so its agents start; does not create tabs. | `not_found`, `not_ready` |
 | `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found`, `not_ready` |
 | `unsubscribe` | `agentId` | `{}` | — |
+| `get_job_output` | `agentId`, `jobId` (non-empty strings, up to 512 UTF-8 bytes each) | `{output: string, truncated?: true}` | `bad_request`, `not_found`, `not_ready`, `unsupported` |
 | `prompt` | `agentId`, `text` | `{}` once written to the backend, without waiting for its reply. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
 | `stop` | `agentId` | `{}` | `not_found`, `not_ready` |
 | `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` once written to the backend. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. If writing fails, the dialog stays pending. A desktop-only dialog returns `not_found`. | `not_found`, `stale_request`, `bad_request`, `not_ready` |
@@ -89,7 +90,14 @@ An omitted `expoToken` is a `bad_request`. An omitted or unrecognized `language`
 
 Omit `cursor` for the first page of `list_sessions`. Pass `nextCursor` back unchanged for the next page; it is absent on the last page. A cursor is an opaque offset, not a snapshot: the listing can change between requests. A cursor must be a string if present; `null`, an invalid string, or an out-of-range cursor returns `bad_request`. A page that cannot fit the frame limit returns `not_ready`.
 
-Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript events for that agent. Reconnecting requires subscribing again.
+Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript and activity updates for that agent. Reconnecting requires subscribing again.
+
+`get_job_output` requires authentication but not a subscription. It reads that agent's own job through Gentle Shell's bounded `get_job_output` call, not from a path supplied by the phone. The response is plain text (terminal control sequences already stripped by Gentle Shell), with at most the last 20 lines and 16 KiB kept from the end at a UTF-8 boundary. `truncated` is present when Gentle Shell or the bridge cut the output. A known job with no output returns an empty string; an unknown agent or a job the backend can't find returns `not_found`. An unavailable or busy backend returns `not_ready`; a backend that doesn't offer job output returns `unsupported`. Phase 1 does not expose subagent threads: they are a separate structured feed, not a plain output tail.
+
+```json
+{"id":"r8","method":"get_job_output","params":{"agentId":"a3","jobId":"job-7"}}
+{"id":"r8","result":{"output":"Compiling…\nFinished","truncated":true}}
+```
 
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
 
@@ -102,12 +110,27 @@ With remote access enabled, each paired phone with an Expo token and no open aut
 | Event | Data | When |
 | --- | --- | --- |
 | `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
-| `snapshot` | `{agentId, epoch, omitted, items: [Item]}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
-| `patch` | `{agentId, epoch, from, items: [Item], running}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
+| `snapshot` | `{agentId, epoch, omitted, items: [Item], activity?: Activity}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
+| `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running` or `activity` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
 | `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled, including when the agent exits or restarts. |
 
+Phase 1 adds `activity` to the subscription's existing frames so it shares the conversation epoch, coalescing and frame fitting without a second stream. A supporting desktop includes it in every `snapshot`; a `patch` includes it only if the view changed since the last delivered frame. Replace all three lists when it appears; absence on a patch leaves them unchanged. On a snapshot, absence means the desktop does not provide live activity. An object with three empty arrays is a real empty view. The desktop samples the live state at subscribe and about every 500 ms thereafter. Old phones ignore the unknown field.
+
+```json
+{"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"activity":{"subagents":[{"id":"task-2","name":"reviewer","status":"running","model":"example-model","lastStep":"writing","elapsedMs":4500}],"jobs":[{"id":"job-7","label":"cargo test","status":"running","startedAt":1730000000000}],"todos":[{"id":1,"title":"Run tests","status":"in_progress","note":"Check the core crate first"}]}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"activity":{"subagents":[],"jobs":[],"todos":[]}}}
+```
+
 ## Types
+
+**Activity:** `{subagents: [Subagent], jobs: [Job], todos: [Todo], truncated?: true}`. Each list keeps at most its first 32 desktop entries. Text is capped at 512 UTF-8 bytes, keeping the start. Subagent and job ids are opaque strings and are never cut; an entry with an empty or oversized id is omitted. `truncated` appears if a list or field was cut, an entry was skipped, or the upstream todo feed reported truncation. Activity is kept even when older transcript items must be omitted to fit the frame.
+
+| Type | Fields |
+| --- | --- |
+| `Subagent` | `id`, `name` (the helper's role), `status` (as reported by Gentle Shell), `model?`, `lastStep?`, `elapsedMs?`. Elapsed is real run time as of the sample (final duration once the end time is known); omitted unless the desktop has a recorded start time. No limit is inferred. |
+| `Job` | `id`, `label` (the command or display label), `status: "running" \| "exited"`, `startedAt?`, `endedAt?` (Unix milliseconds), `exitCode?` (integer or `null` if a code-less exit was explicitly recorded). Timestamps and exit code are omitted if unreported. Gentle Shell's job projection does not report cwd; the agent's cwd is not a substitute. |
+| `Todo` | `id` (the backend's numeric task id), `title`, `status: "pending" \| "in_progress" \| "done" \| "blocked" \| "dropped"`, `note?`. Rows without an id or a supported status are omitted. |
 
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 
@@ -166,7 +189,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | --- | --- |
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
-| `not_found` | The workspace, tab, agent, session or request doesn't exist. |
+| `not_found` | The workspace, tab, agent, session, job or request doesn't exist. |
 | `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |

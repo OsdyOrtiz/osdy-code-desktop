@@ -303,6 +303,33 @@ impl SessionView {
         cx.notify();
     }
 
+    pub(crate) fn remote_job_output(
+        &mut self,
+        id: String,
+        reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::ErrorCode;
+
+        let read = if self.remote_ready() {
+            self.desktop.remote_job_output(id, reply.clone())
+        } else {
+            Err(ErrorCode::NotReady)
+        };
+        match read {
+            Ok(applied) => self.apply_output(applied, cx),
+            Err(code) => {
+                let message = if code == ErrorCode::Unsupported {
+                    "This agent does not offer job output"
+                } else {
+                    "Job output is not ready"
+                };
+                let _ = reply.send(InventoryReply::Error(code, message.into()));
+            }
+        }
+    }
+
     /// Send an owed job output or thread read once the channel is free.
     pub(super) fn sync_output(&mut self, cx: &mut Context<Self>) {
         let applied = self.desktop.output_pump();

@@ -6497,6 +6497,7 @@ fn compaction_core_paints_with_a_todo_island(cx: &mut TestAppContext) {
             let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
             view.backend.started = true;
             view.todo.apply(vec![gentle_core::tools::TodoTask {
+                id: None,
                 title: "Finish the change".into(),
                 status: "in_progress".into(),
                 note: None,

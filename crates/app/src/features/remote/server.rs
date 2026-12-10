@@ -119,6 +119,7 @@ pub enum InventoryOp {
 pub enum InventoryReply {
     Done,
     ModeSet(protocol::ModeSet),
+    JobOutput(gentle_core::remote::activity::JobOutput),
     Agents(protocol::Agents),
     Listening(DialogListener),
     Started(protocol::Started),
@@ -764,6 +765,7 @@ fn answer(
             method @ (Method::ListAgents
             | Method::StartTab { .. }
             | Method::Subscribe { .. }
+            | Method::GetJobOutput { .. }
             | Method::Prompt { .. }
             | Method::Stop { .. }
             | Method::Answer { .. }
@@ -795,6 +797,7 @@ fn answer(
             let frame = match reply {
                 InventoryReply::Done => protocol::result(&request.id, &json!({})),
                 InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
+                InventoryReply::JobOutput(output) => protocol::result(&request.id, &output),
                 InventoryReply::Agents(agents) => {
                     reply_frame(&request.id, agents).unwrap_or_else(|| {
                         protocol::error(
@@ -2168,6 +2171,7 @@ mod tests {
                 truncated: false,
             }],
             running,
+            activity: Default::default(),
         })
     }
 
@@ -2189,6 +2193,15 @@ mod tests {
                     InventoryOp::Follow(agent) => {
                         InventoryReply::Error(ErrorCode::NotFound, format!("No agent {agent}"))
                     }
+                    InventoryOp::Control(Method::GetJobOutput { agent_id, job_id }) => {
+                        assert_eq!(agent_id, "a1");
+                        if job_id == "job-1" {
+                            let output = (1..=21).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
+                            InventoryReply::JobOutput(gentle_core::remote::activity::JobOutput::bounded(&output, false))
+                        } else {
+                            InventoryReply::Error(ErrorCode::NotFound, format!("No job {job_id}"))
+                        }
+                    }
                     other => panic!("unexpected request: {other:?}"),
                 };
                 let _ = ask.answer.send(answer);
@@ -2200,7 +2213,8 @@ mod tests {
 
     fn snapshot(epoch: u64, text: &str) -> Value {
         json!({"event": "snapshot", "data": {"agentId": "a1", "epoch": epoch, "omitted": 0,
-            "items": [{"kind": "user", "text": text}]}})
+            "items": [{"kind": "user", "text": text}],
+            "activity": {"subagents": [], "jobs": [], "todos": []}}})
     }
 
     fn patch(epoch: u64, text: &str, running: bool) -> Value {
@@ -2247,6 +2261,48 @@ mod tests {
                 "agentId":"a1", "epoch":2, "from":1, "items":[], "running":false,
             }})
         );
+    }
+
+    #[test]
+    fn activity_changes_are_sent_without_a_transcript_change_and_can_clear_the_lists() {
+        use gentle_core::remote::activity::Activity;
+        use gentle_core::tools::TodoTask;
+
+        let (_dir, _server, mut phone, state) = following_phone();
+        subscribe(&mut phone);
+        let mut updated = conversation(42, "initial", false);
+        Arc::get_mut(&mut updated).unwrap().activity = Activity::bounded([], [], &[TodoTask {
+            id: Some(1), title: "Ship".into(), status: "blocked".into(), note: Some("Review".into()),
+        }], false);
+        *lock(&state) = updated;
+        let event = |todos| json!({"event":"patch","data":{
+            "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
+            "activity":{"subagents":[], "jobs":[], "todos":todos},
+        }});
+        assert_eq!(reply(&mut phone), event(json!([{"id":1,"title":"Ship","status":"blocked","note":"Review"}])));
+        *lock(&state) = conversation(42, "initial", false);
+        assert_eq!(reply(&mut phone), event(json!([])));
+        assert_no_transcript(&mut phone);
+    }
+
+    #[test]
+    fn job_output_requests_return_a_bounded_tail_or_not_found_without_subscribing() {
+        let (_dir, server, mut phone, _) = following_phone();
+        let mut guest = connect(&server);
+        let request = |job_id| json!({"id":"j","method":"get_job_output","params":{
+            "agentId":"a1","jobId":job_id,
+        }});
+        send(&mut guest, request("job-1"));
+        assert_eq!(reply(&mut guest), json!({"id":"j","error":{
+            "code":"unauthorized","message":"Say hello with a paired device's token first",
+        }}));
+        send(&mut phone, request("job-1"));
+        assert_eq!(reply(&mut phone), json!({"id":"j","result":{
+            "output":(2..=21).map(|n| n.to_string()).collect::<Vec<_>>().join("\n"), "truncated":true,
+        }}));
+        send(&mut phone, request("missing"));
+        assert_eq!(reply(&mut phone), json!({"id":"j","error":{"code":"not_found","message":"No job missing"}}));
+        assert_no_transcript(&mut phone);
     }
 
     fn assert_no_transcript(client: &mut Client) {

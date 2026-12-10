@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
+    activity::Activity,
     protocol::{Event, MAX_FRAME},
     wire::{self, Item, Update},
 };
@@ -15,6 +16,7 @@ pub struct Conversation {
     pub id: u64,
     pub items: Vec<Item>,
     pub running: bool,
+    pub activity: Activity,
 }
 
 pub struct Frame {
@@ -40,6 +42,10 @@ impl Subscription {
         now: Instant,
         snapshot: bool,
     ) -> Option<Frame> {
+        let activity_changed = self
+            .sent
+            .as_ref()
+            .is_some_and(|sent| sent.activity != current.activity);
         let from = match self.sent.as_ref().filter(|sent| sent.id == current.id) {
             None => {
                 self.epoch += 1;
@@ -50,7 +56,9 @@ impl Subscription {
             Some(sent) => match wire::update(&sent.items, self.omitted, &current.items) {
                 Update::Snapshot => None,
                 Update::Patch { from } => Some(from),
-                Update::Unchanged if sent.running != current.running => Some(current.items.len()),
+                Update::Unchanged if sent.running != current.running || activity_changed => {
+                    Some(current.items.len())
+                }
                 Update::Unchanged => return None,
             },
         };
@@ -67,6 +75,7 @@ impl Subscription {
                 from,
                 items: current.items[from..].to_vec(),
                 running: current.running,
+                activity: activity_changed.then(|| current.activity.clone()),
             }
             .frame();
             if text.len() <= MAX_FRAME {
@@ -77,7 +86,7 @@ impl Subscription {
                 });
             }
         }
-        let (omitted, text) = fit_snapshot(agent_id, self.epoch, &current.items);
+        let (omitted, text) = fit_snapshot(agent_id, self.epoch, &current);
         self.omitted = omitted;
         self.sent = Some(current);
         Some(Frame {
@@ -93,13 +102,15 @@ impl Subscription {
     }
 }
 
-fn fit_snapshot(agent_id: &str, epoch: u64, items: &[Item]) -> (usize, String) {
+fn fit_snapshot(agent_id: &str, epoch: u64, current: &Conversation) -> (usize, String) {
+    let items = &current.items;
     let encode = |omitted| {
         Event::Snapshot {
             agent_id: agent_id.to_owned(),
             epoch,
             omitted,
             items: items[omitted..].to_vec(),
+            activity: Some(current.activity.clone()),
         }
         .frame()
     };
@@ -142,6 +153,7 @@ mod tests {
                 })
                 .collect(),
             running,
+            activity: Activity::default(),
         })
     }
 
@@ -164,6 +176,7 @@ mod tests {
         let expected = json!({"event":"snapshot", "data":{
             "agentId":"a1", "epoch":1, "omitted":1,
             "items":vec![json!({"kind":"message", "text":"shown"}); 200],
+            "activity":{"subagents":[],"jobs":[],"todos":[]},
         }});
         assert_eq!(follow(&mut sub, state(3, &rows, false), now), expected);
         assert_eq!(follow(&mut sub, state(3, &rows, false), now), Value::Null);
@@ -190,6 +203,7 @@ mod tests {
             follow(&mut sub, state(9, &[], false), now),
             json!({"event":"snapshot", "data":{
                 "agentId":"a1", "epoch":2, "omitted":0, "items":[],
+                "activity":{"subagents":[],"jobs":[],"todos":[]},
             }})
         );
     }

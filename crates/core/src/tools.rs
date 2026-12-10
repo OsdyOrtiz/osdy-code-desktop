@@ -129,6 +129,7 @@ pub fn diff_counts(diff: &str) -> (usize, usize) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TodoTask {
+    pub id: Option<u64>,
     pub title: String,
     pub status: String,
     pub note: Option<String>,
@@ -142,6 +143,7 @@ pub fn todo_tasks(details: &Value) -> Option<Vec<TodoTask>> {
         tasks
             .iter()
             .map(|t| TodoTask {
+                id: t["id"].as_u64(),
                 title: t["title"].as_str().unwrap_or_default().to_string(),
                 status: t["status"].as_str().unwrap_or("pending").to_string(),
                 note: t["note"].as_str().map(str::to_string),
@@ -219,6 +221,7 @@ mod tests {
         assert_eq!(
             tasks[0],
             TodoTask {
+                id: Some(1),
                 title: "Write".into(),
                 status: "in_progress".into(),
                 note: None

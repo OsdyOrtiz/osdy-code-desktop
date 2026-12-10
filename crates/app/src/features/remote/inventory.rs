@@ -70,6 +70,7 @@ pub(super) fn transcript(agent_id: &str, cx: &App) -> Option<Conversation> {
                     id,
                     items: wire::items(items),
                     running,
+                    activity: session.remote_activity(),
                 })
             })
             .ok()
@@ -125,7 +126,8 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
         Method::Prompt { agent_id, .. }
         | Method::Stop { agent_id }
         | Method::Answer { agent_id, .. }
-        | Method::SetPermissionMode { agent_id, .. } => agent_id,
+        | Method::SetPermissionMode { agent_id, .. }
+        | Method::GetJobOutput { agent_id, .. } => agent_id,
         _ => unreachable!("only agent control methods are dispatched here"),
     };
     let Some((handle, session)) = windows(cx).into_iter().find_map(|handle| {
@@ -149,6 +151,10 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
     let _ = handle.update(cx, |_, window, cx| {
         session.update(cx, |session, cx| {
             let reply = match method {
+                Method::GetJobOutput { job_id, .. } => {
+                    session.remote_job_output(job_id, answer, cx);
+                    return;
+                }
                 Method::SetPermissionMode { mode, .. } => {
                     session.remote_set_permission_mode(mode, answer, cx);
                     return;
@@ -534,6 +540,78 @@ mod tests {
         for (path, bytes) in files {
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
+    }
+
+    #[gpui::test]
+    fn a_followed_session_projects_its_actual_helper_job_and_todo_feeds(cx: &mut gpui::TestAppContext) {
+        use crate::features::remote::Bridge;
+        use crate::features::workspace::with_remote_test_workspace;
+        use gentle_core::remote::subscription::Subscription;
+        use pi_rpc::{Incoming, UiMethod, UiRequest};
+        use std::time::Instant;
+
+        let dir = FixtureFolder::new("remote-activity");
+        let root = dir.join("missing-cwd");
+        let shared = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            Bridge::new(cx).shared.clone()
+        });
+        let session = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let selected = session.clone();
+        with_remote_test_workspace(cx, root.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let owner = &workspace.remote_workspaces(scope, cx)[1];
+            let started = workspace
+                .resume_remote_tab(&owner.id, root.join("unused.jsonl"), window, cx)
+                .unwrap();
+            let id = &started.agent_ids[0];
+            let agent = workspace.remote_session(id).unwrap().clone();
+            *selected.borrow_mut() = Some((id.clone(), agent, window.window_handle()));
+        });
+        let (id, agent, handle) = session.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            let InventoryReply::Following { transcript, .. } = follow(id.clone(), cx, &shared) else {
+                panic!("expected a followed session");
+            };
+            let mut phone = Subscription::default();
+            let read = |phone: &mut Subscription| {
+                let frame = phone.observe(&id, lock(&transcript).clone(), Instant::now(), false).unwrap();
+                serde_json::from_str::<serde_json::Value>(&frame.text).unwrap()
+            };
+            assert_eq!(read(&mut phone)["data"]["activity"], json!({"subagents":[],"jobs":[],"todos":[]}));
+            handle.update(cx, |_, window, cx| {
+                agent.update(cx, |view, cx| view.receive_for_test(vec![
+                    Incoming::Ui(UiRequest {
+                        id:"widget".into(), timeout:None,
+                        method: UiMethod::SetWidget {
+                            key:"gentle-agents".into(), placement:None,
+                            lines:Some(vec![json!({
+                                "schema":"gentle-agents.activity/v1",
+                                "tasks":[{"summary":{"id":"helper-1","agent":"reviewer","status":"completed",
+                                    "startedAt":100,"endedAt":142,"lastStep":"completed"}}],
+                            }).to_string()]),
+                        },
+                    }),
+                    Incoming::Event(json!({"type":"tool_execution_end","toolName":"bash_background","toolCallId":"job-call",
+                        "result":{"details":{"gentleJobs":{"jobId":"job-1","label":"cargo test","status":"running"}}}})),
+                    Incoming::Event(json!({"type":"tool_execution_end","toolName":"todo","toolCallId":"todo-call",
+                        "result":{"details":{"gentleTodo":{"tasks":[{"id":7,"title":"Run tests","status":"pending"}]}}}})),
+                ], window, cx));
+            }).unwrap();
+            refresh_transcripts(cx, &shared);
+            let refreshed = read(&mut phone);
+            assert_eq!(refreshed["event"], "patch");
+            assert_eq!(refreshed["data"]["activity"], json!({
+                "subagents":[{"id":"helper-1","name":"reviewer","status":"completed","lastStep":"completed","elapsedMs":42}],
+                "jobs":[{"id":"job-1","label":"cargo test","status":"running"}],
+                "todos":[{"id":7,"title":"Run tests","status":"pending"}],
+            }));
+        });
     }
 
     #[gpui::test]

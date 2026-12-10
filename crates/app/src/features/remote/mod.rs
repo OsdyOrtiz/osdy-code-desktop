@@ -323,6 +323,11 @@ pub fn pairing_url(cx: &App) -> Option<&str> {
     Some(&cx.try_global::<Bridge>()?.qr.as_ref()?.url)
 }
 
+/// A QR image of any URL, drawn like the pairing code.
+pub fn qr_image(url: &str) -> Option<Arc<RenderImage>> {
+    qr::render_image(url)
+}
+
 pub fn pairing_image(cx: &App) -> Option<Arc<RenderImage>> {
     Some(cx.try_global::<Bridge>()?.qr.as_ref()?.image.clone())
 }

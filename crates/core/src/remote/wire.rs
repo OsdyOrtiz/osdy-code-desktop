@@ -230,7 +230,7 @@ pub(super) fn head_slice(text: &str, limit: usize) -> &str {
 
 /// `text` cut to [`TEXT_LIMIT`] bytes keeping its end (a command's errors
 /// and summary come last), and whether it was.
-fn tail(text: &str) -> (String, bool) {
+pub(super) fn tail(text: &str) -> (String, bool) {
     if text.len() <= TEXT_LIMIT {
         return (text.to_owned(), false);
     }

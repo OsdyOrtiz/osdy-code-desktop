@@ -829,6 +829,65 @@ impl SessionView {
         }
     }
 
+    /// Project the same live sources as the helpers and jobs chips; only
+    /// the session that owns them is sampled by the remote subscription.
+    pub(crate) fn remote_activity(&self) -> gentle_core::remote::activity::Activity {
+        use gentle_core::remote::activity::{Activity, Job, JobExitCode as Exit, JobStatus, Subagent};
+
+        let now = now_ms();
+        let helpers = self.helpers().into_iter().map(|helper| Subagent {
+            id: helper.id().to_owned(),
+            name: helper.agent().to_owned(),
+            status: helper.status().to_owned(),
+            model: helper.model().map(str::to_owned),
+            last_step: helper.last_step(),
+            elapsed_ms: helper.elapsed_ms(now),
+        });
+        let status = |running| {
+            if running {
+                JobStatus::Running
+            } else {
+                JobStatus::Exited
+            }
+        };
+        let mut seen = HashSet::new();
+        let jobs = self
+            .desktop
+            .jobs()
+            .iter()
+            .filter(|job| self.desktop.jobs_ready() && seen.insert(job.id.as_str()))
+            .map(|job| Job {
+                id: job.id.clone(),
+                label: job.label.clone(),
+                status: status(desktop::output::is_running(job)),
+                started_at: Some(job.started_at),
+                ended_at: job.ended_at,
+                exit_code: job.exit_code.map(|code| match code {
+                    JobExitCode::Code(code) => Exit::Code(code.into()),
+                    JobExitCode::Null => Exit::NoCode,
+                }),
+            });
+        let legacy_jobs = self
+            .activity
+            .jobs
+            .iter()
+            .filter(|job| !self.desktop.job_was_reported(&job.id))
+            .map(|job| Job {
+                id: job.id.clone(),
+                label: job.label.clone(),
+                status: status(job.is_running()),
+                started_at: None,
+                ended_at: None,
+                exit_code: job.exit_code.map(Exit::Code),
+            });
+        Activity::bounded(
+            helpers,
+            jobs.chain(legacy_jobs),
+            &self.todo.tasks,
+            self.desktop.sections().todo_truncated(),
+        )
+    }
+
     /// Read cached helpers only: opening the workspace view neither starts a
     /// backend nor changes what its per-session output watcher is reading.
     pub(crate) fn workspace_helpers(&self) -> Result<Vec<Helper<'_>>, &'static str> {

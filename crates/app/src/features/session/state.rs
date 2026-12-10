@@ -1379,6 +1379,19 @@ pub(in crate::features::session) mod desktop {
             self.output.pump(&mut self.session)
         }
 
+        pub(in crate::features::session) fn remote_job_output(
+            &mut self,
+            id: String,
+            reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        ) -> Result<output::Applied, gentle_core::remote::protocol::ErrorCode> {
+            use gentle_core::remote::protocol::ErrorCode;
+
+            if self.step != Step::Ready || self.pending_resync {
+                return Err(ErrorCode::NotReady);
+            }
+            self.output.read_remote_job(&mut self.session, id, reply)
+        }
+
         /// [`Self::output_apply_decoded`] for the raw request.
         #[cfg(test)]
         pub(in crate::features::session) fn output_apply(
@@ -4367,6 +4380,7 @@ mod tests {
             ..TodoIsland::default()
         };
         todo.apply(vec![TodoTask {
+            id: None,
             title: "Ship".into(),
             status: "pending".into(),
             note: None,
