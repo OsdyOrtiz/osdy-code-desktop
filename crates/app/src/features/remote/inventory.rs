@@ -10,6 +10,7 @@ use gentle_core::remote::{sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
 
+use crate::features::profiles::RemoteReply;
 use crate::features::session::SessionView;
 use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
@@ -520,6 +521,48 @@ fn usage(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
     .detach();
 }
 
+/// `get_profiles` and `profile_action`: the agent's Profiles screen, run
+/// on its window without being shown.
+fn profiles(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
+    let InventoryOp::Profiles { agent_id, action } = &ask.op else {
+        unreachable!("only profile requests are dispatched here")
+    };
+    let Some((handle, session)) = agent_session(agent_id, cx) else {
+        let _ = ask.answer.send(no_agent(agent_id));
+        return;
+    };
+    let action = action.clone();
+    let task = handle.update(cx, |root, window, cx| {
+        let overlay = root
+            .downcast::<Root>()
+            .ok()
+            .and_then(|root| workspace(root.read(cx)))
+            .and_then(|workspace| workspace.read(cx).profiles_overlay());
+        crate::features::profiles::remote_request(session, overlay, action, window, cx)
+    });
+    let Ok(task) = task else {
+        let _ = ask.answer.send(InventoryReply::Error(
+            ErrorCode::NotReady,
+            "The agent isn't ready".into(),
+        ));
+        return;
+    };
+    if !ask.begin_scan() {
+        return;
+    }
+    cx.spawn(async move |_| {
+        let reply = match task.await {
+            Ok(RemoteReply::State(state)) => InventoryReply::Profiles(state),
+            Ok(RemoteReply::Done(done)) => InventoryReply::ProfileDone(done),
+            Err((code, message)) => InventoryReply::Error(code, message),
+        };
+        if ask.is_current(&shared) {
+            let _ = ask.answer.send(reply);
+        }
+    })
+    .detach();
+}
+
 pub(super) async fn answer(
     cx: &mut AsyncApp,
     shared: Arc<Shared>,
@@ -546,6 +589,7 @@ pub(super) async fn answer(
                 InventoryOp::ListDir { .. } => return list_dir(ask, shared.clone(), cx),
                 InventoryOp::NewSession { ref workspace_id } => new_session(workspace_id, cx),
                 InventoryOp::Usage { .. } => return usage(ask, shared.clone(), cx),
+                InventoryOp::Profiles { .. } => return profiles(ask, shared.clone(), cx),
                 InventoryOp::Prompt {
                     agent_id,
                     text,

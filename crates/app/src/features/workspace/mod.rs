@@ -28,7 +28,7 @@ use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
 use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
 };
-use crate::features::profiles::{ProfilesEvent, ProfilesView};
+use crate::features::profiles::{ProfilesEvent, ProfilesView, forward_to_session};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, SessionEvent, SessionView};
@@ -903,6 +903,14 @@ impl Workspace {
 
     pub(crate) fn remote_workspace_root(&self, id: &str) -> Option<&Path> {
         Some(&self.spaces[self.remote_space_index(id)?].root)
+    }
+
+    /// The Profiles screen open on the desktop, if any.
+    pub(crate) fn profiles_overlay(&self) -> Option<Entity<ProfilesView>> {
+        match &self.overlay {
+            Some((Overlay::Profiles(view), _)) => Some(view.clone()),
+            _ => None,
+        }
     }
 
     /// The agent the Usage screen would read through, built and started as

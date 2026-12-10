@@ -50,6 +50,7 @@ mod draft;
 mod env;
 mod files;
 mod pins;
+mod remote;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -61,6 +62,7 @@ pub(crate) use env::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
 };
 pub use gentle_core::profiles::ModelChoice;
+pub(crate) use remote::{RemoteReply, remote_request};
 
 use apply::DefaultPlan;
 use env::{ConfigPort, Env, Landed, Remote, SCREEN_STORES, discover_agents};
@@ -141,6 +143,56 @@ pub enum ProfilesEvent {
     RunCommand(String),
     /// `profiles.json`, routing, pins or Pi settings were written.
     Changed,
+}
+
+/// Carry out what the screen asks of `session` (its tab): a slash command,
+/// or a model switch the screen made without `apply_profile`. Closing and
+/// store changes are the caller's.
+pub(crate) fn forward_to_session(
+    session: &Entity<SessionView>,
+    event: &ProfilesEvent,
+    cx: &mut App,
+) {
+    match event {
+        ProfilesEvent::Close | ProfilesEvent::Changed => {}
+        ProfilesEvent::RunCommand(text) => {
+            let text = text.clone();
+            session.update(cx, |s, cx| s.run_prompt(text, cx));
+        }
+        ProfilesEvent::SwitchOrchestrator { model, thinking } => {
+            let ((provider, id), thinking) = (model.clone(), thinking.clone());
+            session.update(cx, |s, cx| {
+                s.send_command(
+                    serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}),
+                    cx,
+                );
+                if let Some(level) = thinking {
+                    s.send_command(
+                        serde_json::json!({"type": "set_thinking_level", "level": level}),
+                        cx,
+                    );
+                }
+            });
+        }
+        ProfilesEvent::UseInSession {
+            profile,
+            model,
+            thinking,
+        } => {
+            let (profile, model, thinking) = (profile.clone(), model.clone(), thinking.clone());
+            let note = t("Profile “{profile}” applied to this session's orchestrator; helpers keep the routing this session started with.").replace("{profile}", &profile);
+            session.update(cx, |s, cx| {
+                s.note(note, cx);
+                s.set_session_profile(Some(profile), cx);
+                if let Some((provider, id)) = model {
+                    s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
+                }
+                if let Some(level) = thinking {
+                    s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
+                }
+            });
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -259,6 +311,28 @@ impl ProfilesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(cwd, None, models, session, window, cx)
+    }
+
+    /// [`Self::new`] on homes already resolved, instead of this machine's.
+    #[cfg(test)]
+    pub(super) fn with_env(
+        env: Env,
+        models: Vec<ModelChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(env.cwd.clone(), Some(env), models, None, window, cx)
+    }
+
+    fn build(
+        cwd: PathBuf,
+        env: Option<Env>,
+        models: Vec<ModelChoice>,
+        session: Option<Entity<SessionView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("profile-name")));
         let custom_input = cx.new(|cx| InputState::new(window, cx).placeholder("provider/model"));
         let model_search =
@@ -310,7 +384,7 @@ impl ProfilesView {
             .as_ref()
             .and_then(|s| s.read(cx).session_profile().map(str::to_string));
         let mut this = Self {
-            env: None,
+            env,
             cwd,
             session,
             backend: Backend::Undecided,
@@ -439,6 +513,11 @@ impl ProfilesView {
             }
         }
         cx.notify();
+    }
+
+    /// Whether this screen edits `session`'s profiles.
+    pub(crate) fn serves(&self, session: &Entity<SessionView>) -> bool {
+        self.session.as_ref() == Some(session)
     }
 
     /// The models `session` offers now, in the order its picker shows them.

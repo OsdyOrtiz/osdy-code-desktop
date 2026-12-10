@@ -125,6 +125,11 @@ pub enum InventoryOp {
         range: gentle_core::usage::stats::StatsRange,
         refresh: bool,
     },
+    /// `get_profiles` (no action) or `profile_action`.
+    Profiles {
+        agent_id: String,
+        action: Option<gentle_core::remote::profiles::Action>,
+    },
     ListDir {
         agent_id: String,
         path: String,
@@ -153,6 +158,8 @@ pub enum InventoryReply {
     Sessions(protocol::Sessions),
     Resumed(protocol::Resumed),
     Usage(Box<gentle_core::remote::usage::UsageReport>),
+    Profiles(Box<gentle_core::remote::profiles::Profiles>),
+    ProfileDone(Box<gentle_core::remote::profiles::ActionDone>),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -911,6 +918,8 @@ fn answer(
             | Method::ResumeSession { .. }
             | Method::NewSession { .. }
             | Method::UsageStats { .. }
+            | Method::GetProfiles { .. }
+            | Method::ProfileAction { .. }
             | Method::ListDir { .. }),
         ) => {
             let mut referenced = Vec::new();
@@ -955,9 +964,25 @@ fn answer(
                     session_id,
                 },
                 Method::NewSession { workspace_id } => InventoryOp::NewSession { workspace_id },
-                Method::UsageStats { range, refresh } => {
-                    // Reading usage can take a while: don't hold the socket.
-                    let op = InventoryOp::Usage { range, refresh };
+                method @ (Method::UsageStats { .. }
+                | Method::GetProfiles { .. }
+                | Method::ProfileAction { .. }) => {
+                    // Reading usage or running a profile operation can take
+                    // a while: don't hold the socket.
+                    let op = match method {
+                        Method::UsageStats { range, refresh } => {
+                            InventoryOp::Usage { range, refresh }
+                        }
+                        Method::GetProfiles { agent_id } => InventoryOp::Profiles {
+                            agent_id,
+                            action: None,
+                        },
+                        Method::ProfileAction { agent_id, action } => InventoryOp::Profiles {
+                            agent_id,
+                            action: Some(action),
+                        },
+                        _ => unreachable!("matched above"),
+                    };
                     let device = device.as_deref().unwrap();
                     let Some((reply, deadline)) =
                         queue_inventory(op, device, &identity.shared, stop)
@@ -1057,6 +1082,8 @@ fn inventory_frame(
                 result
             }
         }
+        InventoryReply::Profiles(profiles) => bounded(request_id, &profiles, "profiles"),
+        InventoryReply::ProfileDone(done) => bounded(request_id, &done, "profiles"),
         InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
         InventoryReply::Following {
             agent_id,
@@ -1072,6 +1099,21 @@ fn inventory_frame(
             follow.snapshot = true;
             protocol::result(request_id, &json!({}))
         }
+    }
+}
+
+/// `result` as a response, or `not_ready` when it cannot fit a frame.
+fn bounded(request_id: &str, result: &impl serde::Serialize, what: &str) -> String {
+    let frame = protocol::result(request_id, result);
+    if frame.len() > MAX_FRAME {
+        protocol::error(
+            Some(request_id),
+            ErrorCode::NotReady,
+            &format!("The {what} exceed the frame limit"),
+            None,
+        )
+    } else {
+        frame
     }
 }
 
@@ -1297,6 +1339,9 @@ mod tests {
     use tungstenite::stream::MaybeTlsStream;
     use tungstenite::{Message, WebSocket};
 
+    use gentle_core::remote::profiles::{
+        Action as ProfileAction, ActionDone, Export, Profiles, ScreenState,
+    };
     use gentle_core::remote::usage::{
         Limit, Provider, ProviderStatus, Stats, Subscription, SubscriptionState, UsageReport,
         Window,
@@ -2202,6 +2247,18 @@ mod tests {
                 ErrorCode::BadRequest,
                 r#"range must be "all", "30d" or "7d""#,
             ),
+            (
+                "get_profiles",
+                json!({"agentId":"missing"}),
+                ErrorCode::NotFound,
+                "No agent missing",
+            ),
+            (
+                "profile_action",
+                json!({"agentId":"a1","op":"delete","profile":"fast"}),
+                ErrorCode::BadRequest,
+                "Profile fast is active. Apply another profile before deleting it.",
+            ),
         ] {
             let frame = json!({"id":"r","method":method,"params":params});
             send(&mut guest, frame.clone());
@@ -2292,6 +2349,37 @@ mod tests {
                         "input":0,"output":0,"cacheRead":0,"cacheWrite":0},"daily":[],"models":[],"projects":[]},
                 }}),
             ),
+            (
+                "get_profiles",
+                json!({"agentId":"a1"}),
+                InventoryOp::Profiles {
+                    agent_id: "a1".into(),
+                    action: None,
+                },
+                InventoryReply::Profiles(Box::new(empty_profiles())),
+                json!({"id":"r","result":empty_profiles_json()}),
+            ),
+            (
+                "profile_action",
+                json!({"agentId":"a1","op":"export","profile":"fast"}),
+                InventoryOp::Profiles {
+                    agent_id: "a1".into(),
+                    action: Some(ProfileAction::Export {
+                        profile: "fast".into(),
+                    }),
+                },
+                InventoryReply::ProfileDone(Box::new(ActionDone {
+                    state: empty_profiles(),
+                    message: None,
+                    confirm: None,
+                    export: Some(Export {
+                        file_name: "profiles.export.json".into(),
+                        text: "{}\n".into(),
+                    }),
+                })),
+                json!({"id":"r","result":{"state":empty_profiles_json(),
+                    "export":{"fileName":"profiles.export.json","text":"{}\n"}}}),
+            ),
         ] {
             send(
                 &mut phone,
@@ -2315,6 +2403,26 @@ mod tests {
             ask.answer.send(answer).unwrap();
             assert_eq!(reply(&mut phone), expected);
         }
+    }
+
+    fn empty_profiles() -> Profiles {
+        Profiles::snapshot(ScreenState {
+            file: &Default::default(),
+            agents: &[],
+            models: &[],
+            session: None,
+            pin: None,
+            shown: None,
+            pi_default: None,
+            notices: vec![],
+            language: gentle_core::i18n::Language::English,
+        })
+    }
+
+    fn empty_profiles_json() -> Value {
+        json!({"profiles":[],"agents":[],"models":[],
+            "thinkingLevels":["off","minimal","low","medium","high","xhigh","max"],
+            "default":null,"session":null,"pin":null,"shown":null,"notices":[]})
     }
 
     fn usage_report(subscription: SubscriptionState) -> UsageReport {
