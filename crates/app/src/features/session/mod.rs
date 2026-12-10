@@ -27,6 +27,7 @@ pub mod input_style;
 mod known_models;
 mod lifecycle;
 mod reads;
+mod remote;
 mod rpc;
 mod state;
 mod submit;
@@ -38,6 +39,7 @@ mod window_move;
 pub(in crate::features) use view_tests::Backend as TestBackend;
 
 pub use agents::{AgentsPanel, AgentsTab};
+pub(crate) use attachments::{Attachment, MAX_IMAGE_BYTES};
 pub(crate) use reads::READ_DECIDE_WAIT;
 pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
@@ -131,6 +133,8 @@ pub struct SessionView {
     /// [`state::desktop::permission`]); it borrows `desktop`'s session.
     permission: state::desktop::permission::Permission,
     remote_mode_reply: Option<std::sync::mpsc::Sender<crate::features::remote::InventoryReply>>,
+    /// A phone's review-mode change and the confirmation it holds a token for.
+    remote_review: remote::RemoteReview,
     /// A `reload_credentials` sent after a sign-in, until it answers: a
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
@@ -414,6 +418,7 @@ impl SessionView {
             desktop: state::desktop::Desktop::default(),
             permission: state::desktop::permission::Permission::default(),
             remote_mode_reply: None,
+            remote_review: Default::default(),
             transcript: Transcript::default(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
@@ -534,6 +539,11 @@ impl SessionView {
             self.is_running(),
             self.conversation(),
         )
+    }
+
+    /// The branch and changes the branch label and change list last read.
+    pub(crate) fn remote_git(&self) -> gentle_core::remote::git::Git {
+        gentle_core::remote::git::Git::bounded(self.git.snapshot.as_ref())
     }
 
     pub(crate) fn remote_agent(&self, id: String) -> gentle_core::remote::protocol::Agent {

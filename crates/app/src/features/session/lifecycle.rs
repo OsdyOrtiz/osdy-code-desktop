@@ -436,6 +436,7 @@ impl SessionView {
         self.live = view::Live::default();
         self.close_dialogs(cx.entity_id(), cx);
         self.remote_mode_reply = None;
+        self.remote_review.wait = None;
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.extension.codex_usage_registered = false;

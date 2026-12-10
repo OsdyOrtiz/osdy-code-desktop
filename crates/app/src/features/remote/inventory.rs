@@ -10,6 +10,7 @@ use gentle_core::remote::{sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
 
+use crate::features::session::SessionView;
 use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
 
@@ -70,6 +71,11 @@ pub(super) fn transcript(agent_id: &str, cx: &App) -> Option<Conversation> {
                     id,
                     items: wire::items(items),
                     running,
+                    activity: session.remote_activity(),
+                    git: session.remote_git(),
+                    composer: session.remote_composer(),
+                    accounts: session.remote_accounts(),
+                    review: session.remote_review(),
                 })
             })
             .ok()
@@ -97,6 +103,46 @@ fn follow(agent_id: String, cx: &App, shared: &Shared) -> InventoryReply {
     }
 }
 
+fn agent_cwd(agent_id: &str, cx: &App) -> Option<PathBuf> {
+    windows(cx).into_iter().find_map(|handle| {
+        handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                let workspace = workspace(root.read(cx))?;
+                let session = workspace.read(cx).remote_session(agent_id)?.read(cx);
+                Some(session.cwd().clone())
+            })
+            .ok()
+            .flatten()
+    })
+}
+
+fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
+    let InventoryOp::ListDir { agent_id, .. } = &ask.op else {
+        unreachable!("only folder listings are dispatched here")
+    };
+    let Some(cwd) = agent_cwd(agent_id, cx) else {
+        let _ = ask.answer.send(InventoryReply::Error(
+            ErrorCode::NotFound,
+            format!("No agent {agent_id}"),
+        ));
+        return;
+    };
+    if !ask.begin_scan() {
+        return;
+    }
+    cx.background_executor()
+        .spawn(async move {
+            let InventoryOp::ListDir { path, .. } = &ask.op else {
+                unreachable!()
+            };
+            let reply = super::folders::list(&cwd, path);
+            if ask.is_current(&shared) {
+                let _ = ask.answer.send(reply);
+            }
+        })
+        .detach();
+}
+
 fn start_tab(id: &str, cx: &mut App) -> InventoryReply {
     for handle in windows(cx) {
         let result = handle.update(cx, |root, window, cx| {
@@ -120,15 +166,11 @@ fn start_tab(id: &str, cx: &mut App) -> InventoryReply {
     InventoryReply::Error(ErrorCode::NotFound, format!("No tab {id}"))
 }
 
-fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: &mut App) {
-    let agent_id = match &method {
-        Method::Prompt { agent_id, .. }
-        | Method::Stop { agent_id }
-        | Method::Answer { agent_id, .. }
-        | Method::SetPermissionMode { agent_id, .. } => agent_id,
-        _ => unreachable!("only agent control methods are dispatched here"),
-    };
-    let Some((handle, session)) = windows(cx).into_iter().find_map(|handle| {
+fn agent_session(
+    agent_id: &str,
+    cx: &App,
+) -> Option<(AnyWindowHandle, gpui_kit::Entity<SessionView>)> {
+    windows(cx).into_iter().find_map(|handle| {
         let session = handle
             .read::<Root, _, _>(cx, |root, cx| {
                 workspace(root.read(cx))?
@@ -139,18 +181,76 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
             .ok()
             .flatten()?;
         Some((handle, session))
-    }) else {
-        let _ = answer.send(InventoryReply::Error(
-            ErrorCode::NotFound,
-            format!("No agent {agent_id}"),
-        ));
+    })
+}
+
+fn no_agent(agent_id: &str) -> InventoryReply {
+    InventoryReply::Error(ErrorCode::NotFound, format!("No agent {agent_id}"))
+}
+
+fn prompted(sent: Result<(), (ErrorCode, String)>) -> InventoryReply {
+    match sent {
+        Ok(()) => InventoryReply::Done,
+        Err((code, message)) => InventoryReply::Error(code, message),
+    }
+}
+
+fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: &mut App) {
+    let agent_id = match &method {
+        Method::Prompt { agent_id, .. }
+        | Method::Stop { agent_id }
+        | Method::Answer { agent_id, .. }
+        | Method::SetPermissionMode { agent_id, .. }
+        | Method::SetModel { agent_id, .. }
+        | Method::SetThinkingLevel { agent_id, .. }
+        | Method::Compact { agent_id }
+        | Method::SwitchAccount { agent_id, .. }
+        | Method::AccountUsage { agent_id, .. }
+        | Method::SetReviewMode { agent_id, .. }
+        | Method::ConfirmReviewMode { agent_id, .. }
+        | Method::GetJobOutput { agent_id, .. } => agent_id,
+        _ => unreachable!("only agent control methods are dispatched here"),
+    };
+    let Some((handle, session)) = agent_session(agent_id, cx) else {
+        let _ = answer.send(no_agent(agent_id));
         return;
     };
     let _ = handle.update(cx, |_, window, cx| {
         session.update(cx, |session, cx| {
             let reply = match method {
+                Method::GetJobOutput { job_id, .. } => {
+                    session.remote_job_output(job_id, answer, cx);
+                    return;
+                }
                 Method::SetPermissionMode { mode, .. } => {
                     session.remote_set_permission_mode(mode, answer, cx);
+                    return;
+                }
+                Method::SetModel {
+                    model, provider, ..
+                } => {
+                    session.remote_set_model(&model, provider.as_deref(), answer, cx);
+                    return;
+                }
+                Method::SetThinkingLevel { level, .. } => {
+                    session.remote_set_thinking_level(level, answer, cx);
+                    return;
+                }
+                Method::Compact { .. } => session.remote_compact(cx),
+                Method::SwitchAccount { name, .. } => {
+                    session.remote_switch_account(&name, answer, cx);
+                    return;
+                }
+                Method::AccountUsage { name, .. } => {
+                    session.remote_account_usage(name.as_deref(), answer, cx);
+                    return;
+                }
+                Method::SetReviewMode { enabled, scope, .. } => {
+                    session.remote_set_review_mode(enabled, scope, answer, cx);
+                    return;
+                }
+                Method::ConfirmReviewMode { token, .. } => {
+                    session.remote_confirm_review_mode(&token, answer, cx);
                     return;
                 }
                 Method::Answer {
@@ -173,12 +273,9 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
                         "The reply does not match the dialog kind".into(),
                     ),
                 },
-                Method::Prompt { text, .. } => match session.remote_prompt(text, cx) {
-                    Ok(()) => InventoryReply::Done,
-                    Err(_) => {
-                        InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into())
-                    }
-                },
+                Method::Prompt { text, .. } => {
+                    prompted(session.remote_prompt(text, Vec::new(), &[], cx))
+                }
                 _ if !session.remote_ready() => {
                     InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into())
                 }
@@ -395,6 +492,25 @@ pub(super) async fn answer(
                 InventoryOp::ListSessions { .. } | InventoryOp::ResumeSession { .. } => {
                     return history(ask, shared.clone(), cx);
                 }
+                InventoryOp::ListDir { .. } => return list_dir(ask, shared.clone(), cx),
+                InventoryOp::Prompt {
+                    agent_id,
+                    text,
+                    images,
+                    files,
+                } => {
+                    let Some((handle, session)) = agent_session(&agent_id, cx) else {
+                        let _ = ask.answer.send(no_agent(&agent_id));
+                        return;
+                    };
+                    let _ = handle.update(cx, |_, _, cx| {
+                        session.update(cx, |session, cx| {
+                            let sent = session.remote_prompt(text, images, &files, cx);
+                            let _ = ask.answer.send(prompted(sent));
+                        })
+                    });
+                    return;
+                }
             };
             let _ = ask.answer.send(reply);
         });
@@ -534,6 +650,100 @@ mod tests {
         for (path, bytes) in files {
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
+    }
+
+    #[gpui::test]
+    fn a_followed_session_projects_its_actual_helper_job_and_todo_feeds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::features::remote::Bridge;
+        use crate::features::workspace::with_remote_test_workspace;
+        use gentle_core::remote::subscription::Subscription;
+        use pi_rpc::{Incoming, UiMethod, UiRequest};
+        use std::time::Instant;
+
+        let dir = FixtureFolder::new("remote-activity");
+        let root = dir.join("missing-cwd");
+        let shared = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            Bridge::new(cx).shared.clone()
+        });
+        let session = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let selected = session.clone();
+        with_remote_test_workspace(cx, root.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let owner = &workspace.remote_workspaces(scope, cx)[1];
+            let started = workspace
+                .resume_remote_tab(&owner.id, root.join("unused.jsonl"), window, cx)
+                .unwrap();
+            let id = &started.agent_ids[0];
+            let agent = workspace.remote_session(id).unwrap().clone();
+            *selected.borrow_mut() = Some((id.clone(), agent, window.window_handle()));
+        });
+        let (id, agent, handle) = session.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            let InventoryReply::Following { transcript, .. } = follow(id.clone(), cx, &shared) else {
+                panic!("expected a followed session");
+            };
+            let mut phone = Subscription::default();
+            let read = |phone: &mut Subscription| {
+                let frame = phone.observe(&id, lock(&transcript).clone(), Instant::now(), false).unwrap();
+                serde_json::from_str::<serde_json::Value>(&frame.text).unwrap()
+            };
+            let first = read(&mut phone);
+            assert_eq!(first["data"]["activity"], json!({"subagents":[],"jobs":[],"todos":[]}));
+            // The tab's folder is missing, so not a repository.
+            assert_eq!(first["data"]["git"], json!({"branch":null,"changes":[]}));
+            // No backend yet: no model, no context ring, no plan windows.
+            assert_eq!(first["data"]["composer"], json!({"models":[],"model":null,"compacting":false}));
+            // No accounts feed and no review switch: both absent.
+            assert!(first["data"].get("accounts").is_none() && first["data"].get("review").is_none());
+            handle.update(cx, |_, window, cx| {
+                agent.update(cx, |view, cx| view.receive_for_test(vec![
+                    Incoming::Ui(UiRequest {
+                        id:"widget".into(), timeout:None,
+                        method: UiMethod::SetWidget {
+                            key:"gentle-agents".into(), placement:None,
+                            lines:Some(vec![json!({
+                                "schema":"gentle-agents.activity/v1",
+                                "tasks":[{"summary":{"id":"helper-1","agent":"reviewer","status":"completed",
+                                    "startedAt":100,"endedAt":142,"lastStep":"completed"}}],
+                            }).to_string()]),
+                        },
+                    }),
+                    Incoming::Ui(UiRequest {
+                        id:"accounts".into(), timeout:None,
+                        method: UiMethod::SetWidget {
+                            key: gentle_core::codex_accounts::WIDGET_KEY.into(), placement:None,
+                            lines:Some(vec![json!({"v":1,"active":"Work","accounts":[
+                                {"name":"Work","active":true,"binding":null,"quota":"5h 68% left"},
+                            ]}).to_string()]),
+                        },
+                    }),
+                    Incoming::Event(json!({"type":"tool_execution_end","toolName":"bash_background","toolCallId":"job-call",
+                        "result":{"details":{"gentleJobs":{"jobId":"job-1","label":"cargo test","status":"running"}}}})),
+                    Incoming::Event(json!({"type":"tool_execution_end","toolName":"todo","toolCallId":"todo-call",
+                        "result":{"details":{"gentleTodo":{"tasks":[{"id":7,"title":"Run tests","status":"pending"}]}}}})),
+                ], window, cx));
+            }).unwrap();
+            refresh_transcripts(cx, &shared);
+            let refreshed = read(&mut phone);
+            assert_eq!(refreshed["event"], "patch");
+            assert_eq!(refreshed["data"]["activity"], json!({
+                "subagents":[{"id":"helper-1","name":"reviewer","status":"completed","lastStep":"completed","elapsedMs":42}],
+                "jobs":[{"id":"job-1","label":"cargo test","status":"running"}],
+                "todos":[{"id":7,"title":"Run tests","status":"pending"}],
+            }));
+            assert_eq!(refreshed["data"]["accounts"], json!({"active":"Work","accounts":[
+                {"name":"Work","active":true,"usage":"5h 68% left"},
+            ]}));
+            assert!(refreshed["data"].get("review").is_none());
+        });
     }
 
     #[gpui::test]

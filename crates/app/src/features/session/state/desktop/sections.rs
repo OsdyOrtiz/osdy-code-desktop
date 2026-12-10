@@ -109,12 +109,20 @@ impl Sections {
             todo.items
                 .iter()
                 .map(|item| TodoTask {
+                    id: Some(item.id),
                     title: item.title.clone(),
                     status: item.state.clone(),
                     note: item.note.clone(),
                 })
                 .collect(),
         )
+    }
+
+    pub(in crate::features::session) fn todo_truncated(&self) -> bool {
+        self.current
+            .as_ref()
+            .and_then(|sections| sections.todo.as_ref())
+            .is_some_and(|todo| todo.truncated)
     }
 
     /// The context use: `None` until the feed reported it, `Some(None)` when

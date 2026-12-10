@@ -4,11 +4,13 @@
 //! which it looks for again every 30 seconds.
 
 mod devices;
+mod folders;
 mod inventory;
 mod push;
 mod qr;
 mod server;
 mod tailscale;
+mod uploads;
 
 use std::collections::HashSet;
 use std::net::{SocketAddr, SocketAddrV4};
@@ -321,6 +323,11 @@ pub fn close_pairing(cx: &mut App) {
 
 pub fn pairing_url(cx: &App) -> Option<&str> {
     Some(&cx.try_global::<Bridge>()?.qr.as_ref()?.url)
+}
+
+/// A QR image of any URL, drawn like the pairing code.
+pub fn qr_image(url: &str) -> Option<Arc<RenderImage>> {
+    qr::render_image(url)
 }
 
 pub fn pairing_image(cx: &App) -> Option<Arc<RenderImage>> {

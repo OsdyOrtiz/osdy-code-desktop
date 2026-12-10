@@ -1,6 +1,8 @@
 //! Configuration › Devices: the bridge Osdy Code Go connects to, pairing a
 //! phone (its confirmation is a modal) and the phones already paired.
 
+use std::sync::Arc;
+
 use gentle_core::remote::protocol::Platform;
 use gentle_core::remote::tailscale::Unavailable;
 use gentle_core::usage::time::{DAY, civil_from_days};
@@ -20,14 +22,14 @@ use crate::shared::ui;
 /// The latest Osdy Code Go release; its APK is attached there.
 const OSDY_CODE_GO_APK: &str = "https://github.com/OsdyOrtiz/osdy-code-go/releases/latest";
 
-pub(super) fn render(cx: &mut Context<SettingsView>) -> Div {
+pub(super) fn render(apk_qr: Option<Arc<RenderImage>>, cx: &mut Context<SettingsView>) -> Div {
     let enabled = remote::enabled(cx);
     let status = remote::status(cx);
     let listening = matches!(status, Status::Listening(_));
     v_flex()
         .gap_3()
         .child(hero(enabled, &status, cx))
-        .child(pairing(listening, cx))
+        .child(pairing(listening, apk_qr, cx))
         .child(paired_phones(cx))
 }
 
@@ -117,7 +119,11 @@ fn hero(enabled: bool, status: &Status, cx: &mut Context<SettingsView>) -> Div {
         )
 }
 
-fn pairing(listening: bool, cx: &mut Context<SettingsView>) -> Div {
+fn pairing(
+    listening: bool,
+    apk_qr: Option<Arc<RenderImage>>,
+    cx: &mut Context<SettingsView>,
+) -> Div {
     let section = section(IconName::Scan, t("Pair a phone"));
     let Some(url) = remote::pairing_url(cx).map(str::to_owned) else {
         let steps = [
@@ -151,9 +157,19 @@ fn pairing(listening: bool, cx: &mut Context<SettingsView>) -> Div {
                             .small()
                             .ghost()
                             .icon(Icon::new(IconName::Download))
-                            .label(t("Download the APK"))
+                            .label(if apk_qr.is_some() {
+                                t("Hide the APK code")
+                            } else {
+                                t("Get the APK on your phone")
+                            })
                             .tooltip(t("Osdy Code Go for Android, latest release"))
-                            .on_click(|_, _, cx| cx.open_url(OSDY_CODE_GO_APK)),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apk_qr = match this.apk_qr {
+                                    Some(_) => None,
+                                    None => remote::qr_image(OSDY_CODE_GO_APK),
+                                };
+                                cx.notify();
+                            })),
                     )
                     .when(!listening, |row| {
                         row.child(
@@ -163,7 +179,8 @@ fn pairing(listening: bool, cx: &mut Context<SettingsView>) -> Div {
                                 .child(t("Turn on Osdy Code Go first.")),
                         )
                     }),
-            );
+            )
+            .children(apk_qr.map(apk_qr_panel));
     };
     let waiting = remote::pending_ask(cx).is_some();
     let (color, note) = if waiting {
@@ -226,6 +243,46 @@ fn pairing(listening: bool, cx: &mut Context<SettingsView>) -> Div {
                     ),
             ),
     )
+}
+
+/// The QR to the latest Osdy Code Go release, to download the APK from the phone.
+fn apk_qr_panel(image: Arc<RenderImage>) -> Div {
+    h_flex()
+        .items_start()
+        .gap_4()
+        .pt_2()
+        .child(
+            div()
+                .flex_none()
+                .p_2()
+                .rounded_xl()
+                .bg(white())
+                .border_1()
+                .border_color(ui::border())
+                .child(img(ImageSource::Render(image)).size(rems(176. / 16.))),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::fg())
+                        .child(t("Scan with your phone's camera")),
+                )
+                .child(div().text_xs().text_color(ui::muted()).child(t(
+                    "It opens the latest Osdy Code Go release on GitHub: download the APK there.",
+                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::faint())
+                        .child(OSDY_CODE_GO_APK),
+                ),
+        )
 }
 
 fn step(number: usize, text: &'static str) -> Div {

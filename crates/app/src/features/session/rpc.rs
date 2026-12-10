@@ -292,6 +292,7 @@ impl SessionView {
     /// Act on a review-mode decision: say what failed, send what the slice
     /// asked for, and redraw the chip and its confirmation.
     pub(super) fn apply_review(&mut self, applied: ReviewApplied, cx: &mut Context<Self>) {
+        let failure = applied.report.as_ref().map(|report| report.message());
         if let Some(report) = applied.report {
             self.localized_notice(NoticeLevel::Warning, move || report.message());
         }
@@ -300,7 +301,35 @@ impl SessionView {
         // it settled or rolled back.
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
+        self.settle_remote_review(failure);
         cx.notify();
+    }
+
+    pub(crate) fn remote_job_output(
+        &mut self,
+        id: String,
+        reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::ErrorCode;
+
+        let read = if self.remote_ready() {
+            self.desktop.remote_job_output(id, reply.clone())
+        } else {
+            Err(ErrorCode::NotReady)
+        };
+        match read {
+            Ok(applied) => self.apply_output(applied, cx),
+            Err(code) => {
+                let message = if code == ErrorCode::Unsupported {
+                    "This agent does not offer job output"
+                } else {
+                    "Job output is not ready"
+                };
+                let _ = reply.send(InventoryReply::Error(code, message.into()));
+            }
+        }
     }
 
     /// Send an owed job output or thread read once the channel is free.
@@ -543,6 +572,7 @@ impl SessionView {
     /// probe.
     pub(super) fn reset_desktop_channel(&mut self) {
         self.remote_mode_reply = None;
+        self.remote_review.wait = None;
         self.desktop.reset();
     }
 
@@ -1084,10 +1114,31 @@ impl SessionView {
         }
     }
 
-    pub(super) fn set_model(&mut self, model: ModelInfo, cx: &mut Context<Self>) {
+    /// Switch to `model`. `remote` hears the model once the agent switched,
+    /// or `not_ready` if it refused.
+    pub(super) fn set_model(
+        &mut self,
+        model: ModelInfo,
+        remote: Option<std::sync::mpsc::Sender<crate::features::remote::InventoryReply>>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
         let command = json!({"type": "set_model", "provider": model.provider, "modelId": model.id});
         self.request(command, cx, move |this, result, cx| {
+            if let (Some(reply), Err(error)) = (&remote, &result) {
+                let _ = reply.send(InventoryReply::Error(
+                    gentle_core::remote::protocol::ErrorCode::NotReady,
+                    format!("{error:#}"),
+                ));
+            }
             if this.report(result).is_some() {
+                if let Some(reply) = remote {
+                    let _ = reply.send(InventoryReply::ModelSet(
+                        gentle_core::remote::protocol::ModelSet {
+                            model: model.wire(),
+                        },
+                    ));
+                }
                 this.models.current = Some(model);
                 this.refresh_stats(cx);
                 this.refresh_thinking_levels(cx);
@@ -1099,6 +1150,77 @@ impl SessionView {
                 });
             }
         });
+    }
+
+    /// `set_model` from the phone: only a model the picker offers; `provider`
+    /// picks among several providers offering `id`.
+    pub(crate) fn remote_set_model(
+        &mut self,
+        id: &str,
+        provider: Option<&str>,
+        reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::{ErrorCode, ModelSet};
+        if !self.remote_ready() {
+            let _ = reply.send(InventoryReply::Error(
+                ErrorCode::NotReady,
+                "The agent isn't ready".into(),
+            ));
+            return;
+        }
+        let matches: Vec<&ModelInfo> = self
+            .models
+            .available
+            .iter()
+            .filter(|m| m.id == id && provider.is_none_or(|p| m.provider == p))
+            .collect();
+        let model = match matches.as_slice() {
+            [model] => (*model).clone(),
+            [] => {
+                let _ = reply.send(InventoryReply::Error(
+                    ErrorCode::BadRequest,
+                    format!("Unknown model \"{id}\""),
+                ));
+                return;
+            }
+            _ => {
+                let _ = reply.send(InventoryReply::Error(
+                    ErrorCode::BadRequest,
+                    format!("Several providers offer \"{id}\": pass provider"),
+                ));
+                return;
+            }
+        };
+        if self.models.current.as_ref() == Some(&model) {
+            let _ = reply.send(InventoryReply::ModelSet(ModelSet {
+                model: model.wire(),
+            }));
+            return;
+        }
+        self.set_model(model, Some(reply), cx);
+    }
+
+    /// `compact` from the phone, like the context ring's button: answered
+    /// once requested; the compaction's progress flows in the composer state.
+    pub(crate) fn remote_compact(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> crate::features::remote::InventoryReply {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::ErrorCode;
+        if !self.remote_ready() {
+            return InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into());
+        }
+        if self.usage.compacting {
+            return InventoryReply::Error(
+                ErrorCode::NotReady,
+                "A compaction is already running".into(),
+            );
+        }
+        self.compact(None, cx);
+        InventoryReply::Done
     }
 
     /// Stop what is running: a `!command` with `abort_bash` (its `bash`
@@ -1334,14 +1456,32 @@ impl SessionView {
         self.send_prompt_with(text, Vec::new(), cx);
     }
 
-    /// A phone's success means the command was written, not that the agent
-    /// has replied. Track the turn only after the write succeeds.
-    pub(crate) fn remote_prompt(&mut self, text: String, cx: &mut Context<Self>) -> Result<()> {
-        let process = self.process().context("No running backend")?;
+    /// A phone's prompt, with the images and files it uploaded, sent as the
+    /// composer sends its own ([`SessionView::submit`]): images refused by a
+    /// model without image input, files named in the message. A phone's
+    /// success means the command was written, not that the agent has
+    /// replied. Track the turn only after the write succeeds.
+    pub(crate) fn remote_prompt(
+        &mut self,
+        text: String,
+        images: Vec<attachments::Attachment>,
+        files: &[attachments::AttachedFile],
+        cx: &mut Context<Self>,
+    ) -> Result<(), (gentle_core::remote::protocol::ErrorCode, String)> {
+        use gentle_core::remote::protocol::ErrorCode;
+
+        if !images.is_empty()
+            && let Some(model) = self.no_image_model()
+        {
+            return Err((ErrorCode::BadRequest, super::submit::image_warning(model)));
+        }
+        let not_ready = || (ErrorCode::NotReady, "The agent isn't ready".to_owned());
+        let process = self.process().ok_or_else(not_ready)?;
         let steer = self.transcript.running;
-        let command = attachments::prompt_command(&text, &[], steer);
-        let response = process.try_request(command)?;
-        let capture = self.track_prompt(&text, &[], steer, cx);
+        let message = self.prompt_message(&text, files);
+        let command = attachments::prompt_command(&message, &images, steer);
+        let response = process.try_request(command).map_err(|_| not_ready())?;
+        let capture = self.track_prompt(&message, &images, steer, cx);
         self.await_request(&process, response, cx, move |this, result, cx| {
             this.prompt_replied(capture, result, cx);
         });
@@ -1496,20 +1636,39 @@ impl SessionView {
     }
 
     pub(crate) fn run_codex_account_command(&mut self, text: String, cx: &mut Context<Self>) {
-        self.run_gated_codex_command(text, None, cx);
+        self.run_gated_codex_command(text, None, None, cx);
     }
 
-    pub(super) fn run_codex_all_usage_command(&mut self, run: String, cx: &mut Context<Self>) {
+    pub(super) fn run_codex_all_usage_command(
+        &mut self,
+        run: String,
+        remote: Option<RemoteReply>,
+        cx: &mut Context<Self>,
+    ) {
         let text = format!("/{USAGE_COMMAND} --all --run {run}");
-        self.run_gated_codex_command(text, Some(run), cx);
+        self.run_gated_codex_command(text, Some(run), remote, cx);
     }
 
-    fn run_gated_codex_command(
+    /// `remote` hears `Done` once Pi ran the command, or why it didn't; a
+    /// phone's failure is the phone's to show, not a desktop toast.
+    pub(super) fn run_gated_codex_command(
         &mut self,
         text: String,
         run: Option<String>,
+        remote: Option<RemoteReply>,
         cx: &mut Context<Self>,
     ) {
+        use gentle_core::remote::protocol::ErrorCode;
+        let answer = |remote: &Option<RemoteReply>, outcome: Result<(), (ErrorCode, String)>| {
+            if let Some(reply) = remote {
+                let _ = reply.send(match outcome {
+                    Ok(()) => crate::features::remote::InventoryReply::Done,
+                    Err((code, message)) => {
+                        crate::features::remote::InventoryReply::Error(code, message)
+                    }
+                });
+            }
+        };
         let is_current = move |this: &Self| {
             run.as_deref()
                 .is_none_or(|id| this.extension.codex_all_usage.run_id() == Some(id))
@@ -1543,15 +1702,31 @@ impl SessionView {
             cx,
             move |this, result, cx| {
                 if !is_current(this) {
+                    // The batch already ended; its results are in the feed.
+                    answer(&remote, Ok(()));
                     return;
                 }
                 if !result.is_ok_and(|data| lists_extension_command(&data, &name)) {
-                    error(this, cx);
+                    if remote.is_some() {
+                        answer(
+                            &remote,
+                            Err((ErrorCode::NotReady, super::remote::EXTENSION_MISSING.into())),
+                        );
+                    } else {
+                        error(this, cx);
+                    }
                     return;
                 }
                 let owner = cx.entity().downgrade();
+                let desktop = remote.is_none();
                 this.run_extension_command(text, cx, move |result, cx| {
-                    if result.is_err() {
+                    answer(
+                        &remote,
+                        result
+                            .clone()
+                            .map_err(|message| (ErrorCode::NotReady, message)),
+                    );
+                    if desktop && result.is_err() {
                         cx.defer(move |cx| {
                             let _ = owner.update(cx, error);
                         });
@@ -1577,6 +1752,9 @@ impl SessionView {
         });
     }
 }
+
+/// Where a phone's request hears its answer.
+pub(super) type RemoteReply = std::sync::mpsc::Sender<crate::features::remote::InventoryReply>;
 
 fn write_markdown(path: &Path, items: &[Item]) -> Result<()> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();

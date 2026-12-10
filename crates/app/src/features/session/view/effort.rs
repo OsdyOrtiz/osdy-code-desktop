@@ -126,14 +126,53 @@ impl SessionView {
         let Some(next) = next_effort(&self.models.thinking_levels, &self.models.thinking) else {
             return false;
         };
-        self.set_thinking(next, cx);
+        self.set_thinking(next, None, cx);
         true
     }
 
+    /// `set_thinking_level` from the phone: only a level the effort control
+    /// offers for the current model.
+    pub(crate) fn remote_set_thinking_level(
+        &mut self,
+        level: String,
+        reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::ErrorCode;
+        if !self.remote_ready() {
+            let _ = reply.send(InventoryReply::Error(
+                ErrorCode::NotReady,
+                "The agent isn't ready".into(),
+            ));
+            return;
+        }
+        let reasoning = self.models.current.as_ref().is_some_and(|m| m.reasoning);
+        if !reasoning || !self.models.thinking_levels.contains(&level) {
+            let _ = reply.send(InventoryReply::Error(
+                ErrorCode::BadRequest,
+                format!("The model does not support the thinking level \"{level}\""),
+            ));
+            return;
+        }
+        self.set_thinking(level, Some(reply), cx);
+    }
+
     /// Set the thinking level from the effort card; the knob springs from
-    /// where it was. Goes back if the backend refuses the level.
-    fn set_thinking(&mut self, level: String, cx: &mut Context<Self>) {
+    /// where it was. Goes back if the backend refuses the level. `remote`
+    /// hears the level once accepted, or `not_ready` if refused.
+    fn set_thinking(
+        &mut self,
+        level: String,
+        remote: Option<std::sync::mpsc::Sender<crate::features::remote::InventoryReply>>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::{ErrorCode, LevelSet};
         if self.models.thinking == level {
+            if let Some(reply) = remote {
+                let _ = reply.send(InventoryReply::LevelSet(LevelSet { level }));
+            }
             return;
         }
         self.live.effort_from =
@@ -146,6 +185,14 @@ impl SessionView {
             serde_json::json!({"type": "set_thinking_level", "level": level}),
             cx,
             move |this, result, cx| {
+                if let Some(reply) = remote {
+                    let _ = reply.send(match &result {
+                        Ok(_) => InventoryReply::LevelSet(LevelSet { level }),
+                        Err(error) => {
+                            InventoryReply::Error(ErrorCode::NotReady, format!("{error:#}"))
+                        }
+                    });
+                }
                 if this.report(result).is_none() {
                     this.models.thinking = previous;
                     cx.notify();
@@ -403,11 +450,11 @@ fn effort_slider(
             .w(rems((right - left) / 16.))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let _ = down.update(cx, |this, cx| this.set_thinking(pick.clone(), cx));
+                let _ = down.update(cx, |this, cx| this.set_thinking(pick.clone(), None, cx));
             })
             .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
-                    let _ = drag.update(cx, |this, cx| this.set_thinking(over.clone(), cx));
+                    let _ = drag.update(cx, |this, cx| this.set_thinking(over.clone(), None, cx));
                 }
             })
     });
@@ -446,7 +493,7 @@ fn effort_labels(levels: &[String], index: usize, weak: &WeakEntity<SessionView>
                 .text_color(if i == index { ui::petal() } else { ui::faint() })
                 .hover(|s| s.text_color(ui::fg()))
                 .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| this.set_thinking(pick.clone(), cx));
+                    let _ = weak.update(cx, |this, cx| this.set_thinking(pick.clone(), None, cx));
                 })
                 .child(effort_short(level).to_string())
         }))

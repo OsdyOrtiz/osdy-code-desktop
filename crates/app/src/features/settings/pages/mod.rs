@@ -37,7 +37,7 @@ impl SettingsView {
             // the asynchronously loaded Gentle Shell snapshot.
             (SettingsPage::OsdyPal, _) => osdy_pal::render(self, window, cx),
             // The bridge is the app's own, not Gentle Shell's.
-            (SettingsPage::RemoteAccess, _) => remote::render(cx),
+            (SettingsPage::RemoteAccess, _) => remote::render(self.apk_qr.clone(), cx),
             (_, None) => {
                 return h_flex()
                     .p_6()

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 
 use super::devices::Devices;
+use crate::i18n::{Language, tr};
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -24,12 +25,12 @@ pub fn recipients<'a>(
     })
 }
 
-pub fn body(token: &str, workspace: &str, kind: Kind) -> Value {
+pub fn body(token: &str, workspace: &str, kind: Kind, language: Option<Language>) -> Value {
     let (kind, label) = match kind {
         Kind::NeedsYou => ("needs_you", "needs you"),
         Kind::Finished => ("finished", "finished"),
     };
-    json!({"to": token, "title": workspace, "body": label, "data": {"kind": kind}})
+    json!({"to": token, "title": workspace, "body": tr(language.unwrap_or_default(), label), "data": {"kind": kind}})
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,14 +71,20 @@ mod tests {
 
     #[test]
     fn both_notifications_contain_only_the_workspace_and_kind() {
-        assert_eq!(
-            body("token-one", "Working copy", Kind::NeedsYou),
-            json!({"to":"token-one","title":"Working copy","body":"needs you","data":{"kind":"needs_you"}})
-        );
-        assert_eq!(
-            body("token-one", "Working copy", Kind::Finished),
-            json!({"to":"token-one","title":"Working copy","body":"finished","data":{"kind":"finished"}})
-        );
+        for (language, needs_you, finished) in [
+            (None, "needs you", "finished"),
+            (Some(Language::English), "needs you", "finished"),
+            (Some(Language::Spanish), "te necesita", "terminó"),
+        ] {
+            assert_eq!(
+                body("token-one", "Working copy", Kind::NeedsYou, language),
+                json!({"to":"token-one","title":"Working copy","body":needs_you,"data":{"kind":"needs_you"}})
+            );
+            assert_eq!(
+                body("token-one", "Working copy", Kind::Finished, language),
+                json!({"to":"token-one","title":"Working copy","body":finished,"data":{"kind":"finished"}})
+            );
+        }
     }
 
     #[test]

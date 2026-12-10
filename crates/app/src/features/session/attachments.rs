@@ -40,6 +40,15 @@ pub struct Attachment {
     pub key: u64,
 }
 
+/// Two attachments are the same image when they carry the same bytes.
+impl PartialEq for Attachment {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+
+impl Eq for Attachment {}
+
 impl Attachment {
     /// Accept PNG, JPEG, GIF or WebP bytes (sniffed, not trusted from a
     /// name) up to [`MAX_IMAGE_BYTES`]; BMP and TIFF are converted to PNG

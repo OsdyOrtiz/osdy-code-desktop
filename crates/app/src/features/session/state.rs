@@ -116,6 +116,15 @@ pub(super) struct ModelInfo {
 }
 
 impl ModelInfo {
+    /// The model as the phone's composer lists it.
+    pub(super) fn wire(&self) -> gentle_core::remote::composer::Model {
+        gentle_core::remote::composer::Model {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            provider: self.provider.clone(),
+        }
+    }
+
     pub(super) fn parse(value: &Value) -> Option<Self> {
         let id = value["id"].as_str()?;
         if id == "unknown" {
@@ -1377,6 +1386,19 @@ pub(in crate::features::session) mod desktop {
                 return output::Applied::default();
             }
             self.output.pump(&mut self.session)
+        }
+
+        pub(in crate::features::session) fn remote_job_output(
+            &mut self,
+            id: String,
+            reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        ) -> Result<output::Applied, gentle_core::remote::protocol::ErrorCode> {
+            use gentle_core::remote::protocol::ErrorCode;
+
+            if self.step != Step::Ready || self.pending_resync {
+                return Err(ErrorCode::NotReady);
+            }
+            self.output.read_remote_job(&mut self.session, id, reply)
         }
 
         /// [`Self::output_apply_decoded`] for the raw request.
@@ -4367,6 +4389,7 @@ mod tests {
             ..TodoIsland::default()
         };
         todo.apply(vec![TodoTask {
+            id: None,
             title: "Ship".into(),
             status: "pending".into(),
             note: None,

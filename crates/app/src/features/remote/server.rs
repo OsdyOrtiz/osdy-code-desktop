@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use gentle_core::attachments::AttachedFile;
 use gentle_core::remote::devices::Device;
 use gentle_core::remote::inventory::{change_frame, event_due, reply_frame};
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
@@ -27,6 +28,9 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::protocol::frame::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{HandshakeError, Message, WebSocket};
+
+use super::uploads::{self, Uploads};
+use crate::features::session::Attachment;
 
 const PATH: &str = "/v1";
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
@@ -114,11 +118,28 @@ pub enum InventoryOp {
         workspace_id: String,
         session_id: String,
     },
+    ListDir {
+        agent_id: String,
+        path: String,
+    },
+    /// A `prompt` with the uploads it references.
+    Prompt {
+        agent_id: String,
+        text: String,
+        images: Vec<Attachment>,
+        files: Vec<AttachedFile>,
+    },
 }
 
 pub enum InventoryReply {
     Done,
     ModeSet(protocol::ModeSet),
+    ModelSet(protocol::ModelSet),
+    LevelSet(protocol::LevelSet),
+    ReviewConfirm(protocol::ReviewConfirm),
+    ReviewSet(protocol::ReviewSet),
+    JobOutput(gentle_core::remote::activity::JobOutput),
+    Folder(gentle_core::remote::folders::Folder),
     Agents(protocol::Agents),
     Listening(DialogListener),
     Started(protocol::Started),
@@ -325,6 +346,9 @@ impl Server {
         let address = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        if let Some(folder) = uploads_folder(&identity) {
+            uploads::sweep(&folder, std::time::SystemTime::now());
+        }
         let connections = Connections::default();
         identity.shared.track_connections(&connections);
         let registry = connections.clone();
@@ -426,6 +450,12 @@ fn idle(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
 }
 
+/// `<data dir>/remote-uploads`, beside `remote-devices.json`.
+fn uploads_folder(identity: &Identity) -> Option<PathBuf> {
+    let data = identity.devices.as_deref()?.parent()?;
+    Some(data.join(uploads::FOLDER))
+}
+
 pub(super) fn is_revoked(device: Option<&str>, shared: &Shared) -> bool {
     device.is_some_and(|id| lock(&shared.revoked).contains(id))
 }
@@ -492,6 +522,7 @@ fn serve(
     let mut last_event: Option<Instant> = None;
     let mut follows = HashMap::<String, Follow>::new();
     let mut dialogs = None::<DialogListener>;
+    let mut uploads = Uploads::new(uploads_folder(identity), format!("{}-{id}", now_ms()));
     loop {
         if stop.load(Ordering::Relaxed) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
@@ -575,6 +606,7 @@ fn serve(
                     identity,
                     stop,
                     &mut follows,
+                    &mut uploads,
                 ) else {
                     return;
                 };
@@ -655,6 +687,7 @@ fn answer(
     identity: &Identity,
     stop: &Arc<AtomicBool>,
     follows: &mut HashMap<String, Follow>,
+    uploads: &mut Uploads,
 ) -> Option<ReplyFrame> {
     let request = match Request::parse(text) {
         Ok(request) => request,
@@ -720,13 +753,20 @@ fn answer(
             },
         ) => return pair(&request.id, &code, phone, device, dialogs, identity, stop),
         (false, _) => (unauthorized(id), None),
-        (true, Method::RegisterPush { expo_token }) => {
+        (
+            true,
+            Method::RegisterPush {
+                expo_token,
+                language,
+            },
+        ) => {
             let saved =
                 identity.devices.as_deref().is_some_and(
                     |path| match super::devices::set_push_token(
                         path,
                         device.as_deref().unwrap(),
                         expo_token,
+                        language,
                         None,
                     ) {
                         Ok(saved) => saved,
@@ -754,17 +794,75 @@ fn answer(
         }
         (
             true,
+            Method::UploadBegin {
+                agent_id,
+                name,
+                size,
+            },
+        ) => (
+            uploads::frame(&request.id, uploads.begin(agent_id, &name, size)),
+            None,
+        ),
+        (
+            true,
+            Method::UploadChunk {
+                upload_id,
+                offset,
+                data,
+            },
+        ) => (
+            uploads::frame(&request.id, uploads.chunk(&upload_id, offset, &data)),
+            None,
+        ),
+        (true, Method::UploadEnd { upload_id }) => {
+            (uploads::frame(&request.id, uploads.end(&upload_id)), None)
+        }
+        (true, Method::UploadCancel { upload_id }) => (
+            uploads::frame(&request.id, uploads.cancel(&upload_id).map(|()| json!({}))),
+            None,
+        ),
+        (
+            true,
             method @ (Method::ListAgents
             | Method::StartTab { .. }
             | Method::Subscribe { .. }
+            | Method::GetJobOutput { .. }
             | Method::Prompt { .. }
             | Method::Stop { .. }
             | Method::Answer { .. }
             | Method::SetPermissionMode { .. }
+            | Method::SetModel { .. }
+            | Method::SetThinkingLevel { .. }
+            | Method::Compact { .. }
+            | Method::SwitchAccount { .. }
+            | Method::AccountUsage { .. }
+            | Method::SetReviewMode { .. }
+            | Method::ConfirmReviewMode { .. }
             | Method::ListSessions { .. }
-            | Method::ResumeSession { .. }),
+            | Method::ResumeSession { .. }
+            | Method::ListDir { .. }),
         ) => {
+            let mut referenced = Vec::new();
             let op = match method {
+                Method::Prompt {
+                    agent_id,
+                    text,
+                    attachments,
+                } if !attachments.is_empty() => {
+                    let (images, files) = match uploads.resolve(&agent_id, &attachments) {
+                        Ok(found) => found,
+                        Err((code, message)) => {
+                            return Some((protocol::error(id, code, &message, None), None));
+                        }
+                    };
+                    referenced = attachments;
+                    InventoryOp::Prompt {
+                        agent_id,
+                        text,
+                        images,
+                        files,
+                    }
+                }
                 Method::StartTab { tab_id } => InventoryOp::Start(tab_id),
                 Method::Subscribe { agent_id } => InventoryOp::Follow(agent_id),
                 Method::ListAgents => InventoryOp::List,
@@ -782,12 +880,34 @@ fn answer(
                     workspace_id,
                     session_id,
                 },
+                Method::ListDir { agent_id, path } => InventoryOp::ListDir { agent_id, path },
                 method => InventoryOp::Control(method),
             };
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
+            if matches!(reply, InventoryReply::Done) {
+                uploads.sent(&referenced);
+            }
             let frame = match reply {
                 InventoryReply::Done => protocol::result(&request.id, &json!({})),
                 InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
+                InventoryReply::ModelSet(model) => protocol::result(&request.id, &model),
+                InventoryReply::LevelSet(level) => protocol::result(&request.id, &level),
+                InventoryReply::ReviewConfirm(confirm) => protocol::result(&request.id, &confirm),
+                InventoryReply::ReviewSet(set) => protocol::result(&request.id, &set),
+                InventoryReply::JobOutput(output) => protocol::result(&request.id, &output),
+                InventoryReply::Folder(folder) => {
+                    let result = protocol::result(&request.id, &folder);
+                    if result.len() > MAX_FRAME {
+                        protocol::error(
+                            id,
+                            ErrorCode::NotReady,
+                            "The folder listing exceeds the frame limit",
+                            None,
+                        )
+                    } else {
+                        result
+                    }
+                }
                 InventoryReply::Agents(agents) => {
                     reply_frame(&request.id, agents).unwrap_or_else(|| {
                         protocol::error(
@@ -962,6 +1082,7 @@ fn pair(
             paired_at_ms: now_ms(),
             last_seen_ms: None,
             expo_token: None,
+            push_language: None,
         },
     );
     if let Err(error) = saved {
@@ -1248,7 +1369,40 @@ mod tests {
         store["devices"][0]["expoToken"] = json!("phone-token");
         let registered = std::fs::read_to_string(&path).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&registered).unwrap(), store);
-        send(&mut client, request(json!({})));
+        for (language, expected) in [
+            (Some(json!("es")), Some("es")),
+            (Some(json!("en")), Some("en")),
+            (Some(json!("es")), Some("es")),
+            (Some(json!("es-AR")), None),
+            (Some(json!("es")), Some("es")),
+            (Some(json!(7)), None),
+            (Some(json!("es")), Some("es")),
+            (Some(json!({"es":null})), None),
+            (Some(json!("es")), Some("es")),
+            (None, None),
+        ] {
+            let mut params = json!({"expoToken":"phone-token"});
+            if let Some(language) = language {
+                params["language"] = language;
+            }
+            send(&mut client, request(params));
+            assert_eq!(reply(&mut client), json!({"id":"push","result":{}}));
+            if let Some(expected) = expected {
+                store["devices"][0]["pushLanguage"] = json!(expected);
+            } else {
+                store["devices"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("pushLanguage");
+            }
+            assert_eq!(
+                serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+                store
+            );
+        }
+
+        let registered = std::fs::read_to_string(&path).unwrap();
+        send(&mut client, request(json!({"language":"es"})));
         assert_eq!(
             reply(&mut client),
             json!({"id":"push","error":{"code":"bad_request",
@@ -1375,14 +1529,18 @@ mod tests {
         let mut initial: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         initial["devices"][0]["expoToken"] = json!("connected");
-        for (id, token) in [
-            ("expired", Some("expired-token")),
-            ("away", Some("away-token")),
-            ("no-token", None),
+        for (id, token, language) in [
+            ("expired", Some("expired-token"), None),
+            ("away", Some("away-token"), Some("es")),
+            ("english", Some("english-token"), Some("en")),
+            ("no-token", None, None),
         ] {
             let mut device = json!({"id":id,"name":id,"platform":"ios","tokenSha256":token_hash(id),"pairedAtMs":1});
             if let Some(token) = token {
                 device["expoToken"] = json!(token);
+            }
+            if let Some(language) = language {
+                device["pushLanguage"] = json!(language);
             }
             initial["devices"].as_array_mut().unwrap().push(device);
         }
@@ -1474,9 +1632,11 @@ mod tests {
         let mut actual = lock(&sent).clone();
         actual.sort_by_key(Value::to_string);
         let mut expected = vec![
-            json!({"to":"away-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
+            json!({"to":"away-token","title":"Saved","body":"te necesita","data":{"kind":"needs_you"}}),
             json!({"to":"expired-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
-            json!({"to":"away-token","title":"Saved","body":"finished","data":{"kind":"finished"}}),
+            json!({"to":"english-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
+            json!({"to":"away-token","title":"Saved","body":"terminó","data":{"kind":"finished"}}),
+            json!({"to":"english-token","title":"Saved","body":"finished","data":{"kind":"finished"}}),
         ];
         expected.sort_by_key(Value::to_string);
         assert_eq!(actual, expected);
@@ -1503,6 +1663,7 @@ mod tests {
                     paired_at_ms: 1,
                     last_seen_ms: None,
                     expo_token: Some(format!("{token}-token")),
+                    push_language: None,
                 },
             )
             .unwrap();
@@ -1556,7 +1717,7 @@ mod tests {
     fn registration_changed_during_an_earlier_post_skips_the_next_phone() {
         assert_next_phone_skipped("token-changed-during-push", |path, _, _| {
             assert_eq!(
-                devices::set_push_token(path, "d2", Some("new-token".into()), None),
+                devices::set_push_token(path, "d2", Some("new-token".into()), None, None),
                 Ok(true)
             );
         });
@@ -1628,7 +1789,7 @@ mod tests {
         let dir = folder("floating-push");
         let path = dir.join("remote-devices.json");
         assert_eq!(
-            super::super::devices::set_push_token(&path, "d1", Some("away-token".into()), None),
+            devices::set_push_token(&path, "d1", Some("away-token".into()), None, None),
             Ok(true)
         );
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -2120,6 +2281,11 @@ mod tests {
                 truncated: false,
             }],
             running,
+            activity: Default::default(),
+            git: Default::default(),
+            composer: Default::default(),
+            accounts: None,
+            review: None,
         })
     }
 
@@ -2141,6 +2307,35 @@ mod tests {
                     InventoryOp::Follow(agent) => {
                         InventoryReply::Error(ErrorCode::NotFound, format!("No agent {agent}"))
                     }
+                    InventoryOp::ListDir { agent_id, path } => {
+                        assert_eq!(agent_id, "a1");
+                        if path == "src" {
+                            use gentle_core::remote::folders::{Entry, Folder, Kind};
+                            InventoryReply::Folder(Folder::bounded([Entry {
+                                name: "main.rs".into(),
+                                kind: Kind::File,
+                            }]))
+                        } else {
+                            InventoryReply::Error(
+                                ErrorCode::NotFound,
+                                format!("No folder \"{path}\""),
+                            )
+                        }
+                    }
+                    InventoryOp::Control(Method::GetJobOutput { agent_id, job_id }) => {
+                        assert_eq!(agent_id, "a1");
+                        if job_id == "job-1" {
+                            let output = (1..=21)
+                                .map(|n| n.to_string())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            InventoryReply::JobOutput(
+                                gentle_core::remote::activity::JobOutput::bounded(&output, false),
+                            )
+                        } else {
+                            InventoryReply::Error(ErrorCode::NotFound, format!("No job {job_id}"))
+                        }
+                    }
                     other => panic!("unexpected request: {other:?}"),
                 };
                 let _ = ask.answer.send(answer);
@@ -2152,7 +2347,10 @@ mod tests {
 
     fn snapshot(epoch: u64, text: &str) -> Value {
         json!({"event": "snapshot", "data": {"agentId": "a1", "epoch": epoch, "omitted": 0,
-            "items": [{"kind": "user", "text": text}]}})
+            "items": [{"kind": "user", "text": text}],
+            "activity": {"subagents": [], "jobs": [], "todos": []},
+            "git": {"branch": null, "changes": []},
+            "composer": {"models": [], "model": null, "compacting": false}}})
     }
 
     fn patch(epoch: u64, text: &str, running: bool) -> Value {
@@ -2199,6 +2397,104 @@ mod tests {
                 "agentId":"a1", "epoch":2, "from":1, "items":[], "running":false,
             }})
         );
+    }
+
+    #[test]
+    fn activity_changes_are_sent_without_a_transcript_change_and_can_clear_the_lists() {
+        use gentle_core::remote::activity::Activity;
+        use gentle_core::tools::TodoTask;
+
+        let (_dir, _server, mut phone, state) = following_phone();
+        subscribe(&mut phone);
+        let mut updated = conversation(42, "initial", false);
+        Arc::get_mut(&mut updated).unwrap().activity = Activity::bounded(
+            [],
+            [],
+            &[TodoTask {
+                id: Some(1),
+                title: "Ship".into(),
+                status: "blocked".into(),
+                note: Some("Review".into()),
+            }],
+            false,
+        );
+        *lock(&state) = updated;
+        let event = |todos| {
+            json!({"event":"patch","data":{
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
+                "activity":{"subagents":[], "jobs":[], "todos":todos},
+            }})
+        };
+        assert_eq!(
+            reply(&mut phone),
+            event(json!([{"id":1,"title":"Ship","status":"blocked","note":"Review"}]))
+        );
+        *lock(&state) = conversation(42, "initial", false);
+        assert_eq!(reply(&mut phone), event(json!([])));
+        assert_no_transcript(&mut phone);
+    }
+
+    #[test]
+    fn job_output_requests_return_a_bounded_tail_or_not_found_without_subscribing() {
+        let (_dir, server, mut phone, _) = following_phone();
+        let mut guest = connect(&server);
+        let request = |job_id| {
+            json!({"id":"j","method":"get_job_output","params":{
+                "agentId":"a1","jobId":job_id,
+            }})
+        };
+        send(&mut guest, request("job-1"));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id":"j","error":{
+                "code":"unauthorized","message":"Say hello with a paired device's token first",
+            }})
+        );
+        send(&mut phone, request("job-1"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"j","result":{
+                "output":(2..=21).map(|n| n.to_string()).collect::<Vec<_>>().join("\n"), "truncated":true,
+            }})
+        );
+        send(&mut phone, request("missing"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"j","error":{"code":"not_found","message":"No job missing"}})
+        );
+        assert_no_transcript(&mut phone);
+    }
+
+    #[test]
+    fn list_dir_needs_authentication_and_answers_without_subscribing() {
+        let (_dir, server, mut phone, _) = following_phone();
+        let mut guest = connect(&server);
+        let request = |path: &str| json!({"id":"d","method":"list_dir","params":{"agentId":"a1","path":path}});
+        send(&mut guest, request("src"));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id":"d","error":{
+                "code":"unauthorized","message":"Say hello with a paired device's token first",
+            }})
+        );
+        send(&mut phone, request("src"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"d","result":{"entries":[{"name":"main.rs","kind":"file"}]}})
+        );
+        send(&mut phone, request("missing"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"d","error":{"code":"not_found","message":"No folder \"missing\""}})
+        );
+        // Escapes never reach the desktop's UI thread.
+        send(&mut phone, request("../etc"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"d","error":{"code":"bad_request",
+                "message":"path must be relative to the agent's folder, without empty, . or .. names"}})
+        );
+        assert_no_transcript(&mut phone);
     }
 
     fn assert_no_transcript(client: &mut Client) {
@@ -2309,6 +2605,309 @@ mod tests {
         );
     }
 
+    #[test]
+    fn remote_account_and_review_commands() {
+        let errors = [
+            None,
+            Some(ErrorCode::NotFound),
+            Some(ErrorCode::NotReady),
+            Some(ErrorCode::BadRequest),
+        ];
+        control_cases("switch_account", json!({"name":"Work"}), &errors);
+        control_cases("account_usage", json!({"name":"Work"}), &errors);
+        control_cases("account_usage", json!({}), &[None]);
+        control_cases(
+            "set_review_mode",
+            json!({"enabled":false,"scope":"repository"}),
+            &errors,
+        );
+        control_cases(
+            "set_review_mode",
+            json!({"enabled":true,"scope":"global"}),
+            &[None],
+        );
+        control_cases("confirm_review_mode", json!({"token":"r1"}), &errors);
+    }
+
+    #[test]
+    fn account_and_review_commands_need_authentication_and_valid_params() {
+        let dir = folder("account-review-auth");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        for method in [
+            "switch_account",
+            "account_usage",
+            "set_review_mode",
+            "confirm_review_mode",
+        ] {
+            send(
+                &mut guest,
+                json!({"id":"g","method":method,"params":{"agentId":"a1","name":"Work",
+                    "enabled":true,"scope":"global","token":"r1"}}),
+            );
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"g","error":{"code":"unauthorized",
+                    "message":"Say hello with a paired device's token first"}})
+            );
+        }
+        let mut phone = authenticate(&server);
+        for (params, method, message) in [
+            (
+                json!({"agentId":"a1","name":""}),
+                "switch_account",
+                "name must be non-empty and at most 512 bytes",
+            ),
+            (
+                json!({"agentId":"a1","token":""}),
+                "confirm_review_mode",
+                "token must be non-empty and at most 512 bytes",
+            ),
+        ] {
+            send(
+                &mut phone,
+                json!({"id":"b","method":method,"params":params}),
+            );
+            assert_eq!(
+                reply(&mut phone),
+                json!({"id":"b","error":{"code":"bad_request","message":message}})
+            );
+        }
+        // Malformed params never reach the desktop's UI thread.
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn remote_composer_commands() {
+        let errors = [
+            None,
+            Some(ErrorCode::NotFound),
+            Some(ErrorCode::NotReady),
+            Some(ErrorCode::BadRequest),
+        ];
+        control_cases("set_model", json!({"model":"gpt-5"}), &errors);
+        control_cases(
+            "set_model",
+            json!({"model":"gpt-5","provider":"openai"}),
+            &[None],
+        );
+        control_cases("set_thinking_level", json!({"level":"high"}), &errors);
+        control_cases(
+            "compact",
+            json!({}),
+            &[None, Some(ErrorCode::NotFound), Some(ErrorCode::NotReady)],
+        );
+    }
+
+    #[test]
+    fn uploads_need_authentication() {
+        let dir = folder("upload-auth");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        for (method, params) in [
+            (
+                "upload_begin",
+                json!({"agentId":"a1","name":"a.txt","size":1}),
+            ),
+            (
+                "upload_chunk",
+                json!({"uploadId":"u1","offset":0,"data":"YQ=="}),
+            ),
+            ("upload_end", json!({"uploadId":"u1"})),
+            ("upload_cancel", json!({"uploadId":"u1"})),
+        ] {
+            send(
+                &mut guest,
+                json!({"id":"g","method":method,"params":params}),
+            );
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"g","error":{"code":"unauthorized",
+                    "message":"Say hello with a paired device's token first"}})
+            );
+        }
+        assert!(!dir.join(super::super::uploads::FOLDER).exists());
+        assert!(requests.try_recv().is_err());
+    }
+
+    /// Upload `bytes` in one chunk and finish it; the upload's id.
+    fn upload(phone: &mut Client, name: &str, bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        send(
+            phone,
+            json!({"id":"b","method":"upload_begin","params":{"agentId":"a1","name":name,"size":bytes.len()}}),
+        );
+        let begun = reply(phone);
+        assert_eq!(begun["result"]["chunkSize"], 524_288, "{begun}");
+        let id = begun["result"]["uploadId"].as_str().unwrap().to_owned();
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        send(
+            phone,
+            json!({"id":"c","method":"upload_chunk","params":{"uploadId":id,"offset":0,"data":data}}),
+        );
+        assert_eq!(
+            reply(phone),
+            json!({"id":"c","result":{"received":bytes.len()}})
+        );
+        send(
+            phone,
+            json!({"id":"e","method":"upload_end","params":{"uploadId":id}}),
+        );
+        assert_eq!(reply(phone)["result"]["name"], name);
+        id
+    }
+
+    fn next_ask(requests: &async_channel::Receiver<InventoryAsk>) -> InventoryAsk {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(ask) = requests.try_recv() {
+                return ask;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the prompt never reached the desktop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_prompt_with_an_unknown_upload_never_reaches_the_desktop() {
+        let dir = folder("upload-unknown");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        send(
+            &mut phone,
+            json!({"id":"p","method":"prompt","params":{"agentId":"a1","text":"look","attachments":["u1"]}}),
+        );
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"p","error":{"code":"bad_request","message":"No upload u1 waiting for a prompt"}})
+        );
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn uploads_go_with_one_prompt_and_its_files_outlive_the_connection() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let dir = folder("upload-prompt");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        let file = upload(&mut phone, "notes.txt", b"hello");
+        let image = upload(&mut phone, "photo.png", PNG);
+        upload(&mut phone, "draft.txt", b"draft");
+        let prompt = json!({"id":"p","method":"prompt","params":{
+            "agentId":"a1","text":"look","attachments":[file, image],
+        }});
+        let mut sent_file = None;
+        // A refused prompt keeps its uploads for another try.
+        for outcome in [
+            InventoryReply::Error(ErrorCode::NotReady, "failed".into()),
+            InventoryReply::Done,
+        ] {
+            send(&mut phone, prompt.clone());
+            let ask = next_ask(&requests);
+            let InventoryOp::Prompt {
+                agent_id,
+                text,
+                images,
+                files,
+            } = &ask.op
+            else {
+                panic!("expected a prompt, got {:?}", ask.op);
+            };
+            assert_eq!((agent_id.as_str(), text.as_str()), ("a1", "look"));
+            assert_eq!(
+                images,
+                &[
+                    crate::features::session::Attachment::from_bytes("photo.png", PNG.to_vec())
+                        .unwrap()
+                ]
+            );
+            assert_eq!(files.len(), 1);
+            assert_eq!((files[0].name.as_str(), files[0].bytes), ("notes.txt", 5));
+            assert!(
+                files[0]
+                    .path
+                    .starts_with(dir.join(super::super::uploads::FOLDER))
+            );
+            sent_file = Some(files[0].path.clone());
+            let done = matches!(outcome, InventoryReply::Done);
+            ask.answer.send(outcome).unwrap();
+            assert_eq!(
+                reply(&mut phone),
+                if done {
+                    json!({"id":"p","result":{}})
+                } else {
+                    json!({"id":"p","error":{"code":"not_ready","message":"failed"}})
+                }
+            );
+        }
+        // Sent uploads leave the connection.
+        send(&mut phone, prompt);
+        assert_eq!(reply(&mut phone)["error"]["code"], "bad_request");
+        assert!(requests.try_recv().is_err());
+        send(
+            &mut phone,
+            json!({"id":"x","method":"upload_cancel","params":{"uploadId":file}}),
+        );
+        assert_eq!(reply(&mut phone)["error"]["code"], "not_found");
+        let unsent_path = dir
+            .join(super::super::uploads::FOLDER)
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path().join("draft.txt"))
+            .find(|path| path.exists())
+            .expect("the unsent upload is stored");
+        drop(phone);
+        let sent_file = sent_file.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsent_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the unsent upload outlived its connection"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(&sent_file).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn composer_commands_need_authentication_and_valid_params() {
+        let dir = folder("composer-auth");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        for method in ["set_model", "set_thinking_level", "compact"] {
+            send(
+                &mut guest,
+                json!({"id":"g","method":method,"params":{"agentId":"a1","model":"m","level":"high"}}),
+            );
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"g","error":{"code":"unauthorized",
+                    "message":"Say hello with a paired device's token first"}})
+            );
+        }
+        let mut phone = authenticate(&server);
+        send(
+            &mut phone,
+            json!({"id":"b","method":"set_thinking_level","params":{"agentId":"a1","level":""}}),
+        );
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"b","error":{"code":"bad_request",
+                "message":"level must be non-empty and at most 512 bytes"}})
+        );
+        // Malformed params never reach the desktop's UI thread.
+        assert!(requests.try_recv().is_err());
+    }
+
     fn control_cases(method: &str, mut params: Value, errors: &[Option<ErrorCode>]) {
         let dir = folder(method);
         let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
@@ -2329,6 +2928,42 @@ mod tests {
                         persisted: false,
                     }),
                     json!({"id":"r","result":{"mode":"yolo","persisted":false}}),
+                )
+            } else if method == "set_model" {
+                (
+                    InventoryReply::ModelSet(protocol::ModelSet {
+                        model: gentle_core::remote::composer::Model {
+                            id: "gpt-5".into(),
+                            name: "GPT-5".into(),
+                            provider: "openai".into(),
+                        },
+                    }),
+                    json!({"id":"r","result":{"model":{"id":"gpt-5","name":"GPT-5","provider":"openai"}}}),
+                )
+            } else if method == "set_thinking_level" {
+                (
+                    InventoryReply::LevelSet(protocol::LevelSet {
+                        level: "high".into(),
+                    }),
+                    json!({"id":"r","result":{"level":"high"}}),
+                )
+            } else if method == "set_review_mode" {
+                (
+                    InventoryReply::ReviewConfirm(protocol::ReviewConfirm {
+                        confirm: gentle_core::remote::review::Confirm::new(
+                            "Turn it off?",
+                            "Sure.",
+                            "r1".into(),
+                        ),
+                    }),
+                    json!({"id":"r","result":{"confirm":{"text":"Turn it off?\n\nSure.","token":"r1"}}}),
+                )
+            } else if method == "confirm_review_mode" {
+                (
+                    InventoryReply::ReviewSet(protocol::ReviewSet {
+                        state: gentle_core::remote::review::State::Disabled,
+                    }),
+                    json!({"id":"r","result":{"state":"disabled"}}),
                 )
             } else {
                 (InventoryReply::Done, json!({"id":"r","result":{}}))

@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::protocol::Platform;
+use crate::i18n::Language;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +20,8 @@ pub struct Device {
     pub last_seen_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expo_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_language: Option<Language>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -91,6 +94,7 @@ mod tests {
             paired_at_ms: 3,
             last_seen_ms: None,
             expo_token: None,
+            push_language: None,
         });
         let json = devices.to_json();
         assert_eq!(Devices::parse(&json).unwrap(), devices);
@@ -104,13 +108,17 @@ mod tests {
     }
 
     #[test]
-    fn push_tokens_round_trip_without_adding_fields_to_old_records() {
+    fn push_registrations_round_trip_without_adding_fields_to_old_records() {
         let mut store: serde_json::Value = serde_json::from_str(STORE).unwrap();
         store["devices"][0]["expoToken"] = serde_json::json!("ExponentPushToken[one]");
+        store["devices"][0]["pushLanguage"] = serde_json::json!("es");
         let devices = Devices::parse(&store.to_string()).unwrap();
         let saved: serde_json::Value = serde_json::from_str(&devices.to_json()).unwrap();
+        assert_eq!(Devices::parse(&saved.to_string()).unwrap(), devices);
         assert_eq!(saved["devices"][0]["expoToken"], "ExponentPushToken[one]");
+        assert_eq!(saved["devices"][0]["pushLanguage"], "es");
         assert!(saved["devices"][1].get("expoToken").is_none());
+        assert!(saved["devices"][1].get("pushLanguage").is_none());
     }
 
     #[test]

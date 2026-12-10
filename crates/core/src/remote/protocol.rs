@@ -9,9 +9,17 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
+use super::accounts::Accounts;
+use super::activity::{Activity, valid_id};
+use super::composer::{Composer, Model};
+use super::folders;
+use super::git::Git;
+use super::review::{self, Review};
+use super::uploads;
 use super::wire::{Item, TEXT_LIMIT, head_slice};
 use crate::background::Light;
 use crate::gentle_state::PermissionMode;
+use crate::i18n::Language;
 
 /// The protocol version this desktop speaks.
 pub const VERSION: u32 = 1;
@@ -78,9 +86,16 @@ pub enum Method {
     Unsubscribe {
         agent_id: String,
     },
+    GetJobOutput {
+        agent_id: String,
+        job_id: String,
+    },
+    /// `attachments`: finished upload ids, distinct, at most
+    /// [`uploads::MAX_PENDING`]; empty when the phone sent none.
     Prompt {
         agent_id: String,
         text: String,
+        attachments: Vec<String>,
     },
     Stop {
         agent_id: String,
@@ -94,6 +109,38 @@ pub enum Method {
         agent_id: String,
         mode: PermissionMode,
     },
+    /// `provider` picks among several providers offering `model`.
+    SetModel {
+        agent_id: String,
+        model: String,
+        provider: Option<String>,
+    },
+    SetThinkingLevel {
+        agent_id: String,
+        level: String,
+    },
+    Compact {
+        agent_id: String,
+    },
+    /// `name` is an account row's name, checked against the feed by the app.
+    SwitchAccount {
+        agent_id: String,
+        name: String,
+    },
+    /// `None` refreshes every account.
+    AccountUsage {
+        agent_id: String,
+        name: Option<String>,
+    },
+    SetReviewMode {
+        agent_id: String,
+        enabled: bool,
+        scope: review::Scope,
+    },
+    ConfirmReviewMode {
+        agent_id: String,
+        token: String,
+    },
     ListSessions {
         workspace_id: String,
         cursor: Option<String>,
@@ -105,6 +152,30 @@ pub enum Method {
     /// `None` stops pushes to this device.
     RegisterPush {
         expo_token: Option<String>,
+        language: Option<Language>,
+    },
+    /// `path` is checked by [`folders::components`].
+    ListDir {
+        agent_id: String,
+        path: String,
+    },
+    /// `size` is at most [`uploads::MAX_UPLOAD_BYTES`].
+    UploadBegin {
+        agent_id: String,
+        name: String,
+        size: u64,
+    },
+    /// `data` is base64, decoded by the app.
+    UploadChunk {
+        upload_id: String,
+        offset: u64,
+        data: String,
+    },
+    UploadEnd {
+        upload_id: String,
+    },
+    UploadCancel {
+        upload_id: String,
     },
 }
 
@@ -197,9 +268,35 @@ impl Method {
             "unsubscribe" => Self::Unsubscribe {
                 agent_id: parse_params::<AgentParams>(params)?.agent_id,
             },
+            "get_job_output" => {
+                let JobOutputParams { agent_id, job_id } = parse_params(params)?;
+                if !valid_id(&agent_id) || !valid_id(&job_id) {
+                    return Err(bad(
+                        "agentId and jobId must be non-empty and at most 512 bytes",
+                    ));
+                }
+                Self::GetJobOutput { agent_id, job_id }
+            }
             "prompt" => {
-                let PromptParams { agent_id, text } = parse_params(params)?;
-                Self::Prompt { agent_id, text }
+                let PromptParams {
+                    agent_id,
+                    text,
+                    attachments,
+                } = parse_params(params)?;
+                if attachments.len() > uploads::MAX_PENDING
+                    || attachments.iter().any(|id| !valid_id(id))
+                    || (1..attachments.len()).any(|i| attachments[..i].contains(&attachments[i]))
+                {
+                    return Err(bad(&format!(
+                        "attachments must be at most {} distinct upload ids",
+                        uploads::MAX_PENDING
+                    )));
+                }
+                Self::Prompt {
+                    agent_id,
+                    text,
+                    attachments,
+                }
             }
             "stop" => Self::Stop {
                 agent_id: parse_params::<AgentParams>(params)?.agent_id,
@@ -235,6 +332,64 @@ impl Method {
                 };
                 Self::SetPermissionMode { agent_id, mode }
             }
+            "set_model" => {
+                let ModelParams {
+                    agent_id,
+                    model,
+                    provider,
+                } = parse_params(params)?;
+                if !valid_id(&model) || provider.as_deref().is_some_and(|p| !valid_id(p)) {
+                    return Err(bad(
+                        "model and provider must be non-empty and at most 512 bytes",
+                    ));
+                }
+                Self::SetModel {
+                    agent_id,
+                    model,
+                    provider,
+                }
+            }
+            "set_thinking_level" => {
+                let LevelParams { agent_id, level } = parse_params(params)?;
+                if !valid_id(&level) {
+                    return Err(bad("level must be non-empty and at most 512 bytes"));
+                }
+                Self::SetThinkingLevel { agent_id, level }
+            }
+            "compact" => Self::Compact {
+                agent_id: parse_params::<AgentParams>(params)?.agent_id,
+            },
+            "switch_account" => {
+                let AccountParams { agent_id, name } = parse_params(params)?;
+                account_name_checked(&name)?;
+                Self::SwitchAccount { agent_id, name }
+            }
+            "account_usage" => {
+                let UsageParams { agent_id, name } = parse_params(params)?;
+                if let Some(name) = &name {
+                    account_name_checked(name)?;
+                }
+                Self::AccountUsage { agent_id, name }
+            }
+            "set_review_mode" => {
+                let ReviewParams {
+                    agent_id,
+                    enabled,
+                    scope,
+                } = parse_params(params)?;
+                Self::SetReviewMode {
+                    agent_id,
+                    enabled,
+                    scope,
+                }
+            }
+            "confirm_review_mode" => {
+                let ConfirmParams { agent_id, token } = parse_params(params)?;
+                if !valid_id(&token) {
+                    return Err(bad("token must be non-empty and at most 512 bytes"));
+                }
+                Self::ConfirmReviewMode { agent_id, token }
+            }
             "list_sessions" => {
                 let SessionsParams {
                     workspace_id,
@@ -255,9 +410,73 @@ impl Method {
                     session_id,
                 }
             }
-            "register_push" => Self::RegisterPush {
-                expo_token: parse_params::<PushParams>(params)?.expo_token,
-            },
+            "register_push" => {
+                let PushParams {
+                    expo_token,
+                    language,
+                } = parse_params(params)?;
+                Self::RegisterPush {
+                    expo_token,
+                    language: language.as_str().and_then(|id| {
+                        Language::ALL
+                            .into_iter()
+                            .find(|language| language.id() == id)
+                    }),
+                }
+            }
+            "list_dir" => {
+                let ListDirParams { agent_id, path } = parse_params(params)?;
+                if folders::components(&path).is_none() {
+                    return Err(bad(
+                        "path must be relative to the agent's folder, without empty, . or .. names",
+                    ));
+                }
+                Self::ListDir { agent_id, path }
+            }
+            "upload_begin" => {
+                let UploadBeginParams {
+                    agent_id,
+                    name,
+                    size,
+                } = parse_params(params)?;
+                if !valid_id(&agent_id) {
+                    return Err(bad("agentId must be non-empty and at most 512 bytes"));
+                }
+                if size > uploads::MAX_UPLOAD_BYTES {
+                    return Err(bad(&format!(
+                        "size must be at most {} bytes",
+                        uploads::MAX_UPLOAD_BYTES
+                    )));
+                }
+                Self::UploadBegin {
+                    agent_id,
+                    name,
+                    size,
+                }
+            }
+            "upload_chunk" => {
+                let UploadChunkParams {
+                    upload_id,
+                    offset,
+                    data,
+                } = parse_params(params)?;
+                upload_id_checked(&upload_id)?;
+                Self::UploadChunk {
+                    upload_id,
+                    offset,
+                    data,
+                }
+            }
+            "upload_end" => {
+                let UploadParams { upload_id } = parse_params(params)?;
+                upload_id_checked(&upload_id)?;
+                Self::UploadEnd { upload_id }
+            }
+            "upload_cancel" => {
+                let UploadParams { upload_id } = parse_params(params)?;
+                upload_id_checked(&upload_id)?;
+                Self::UploadCancel { upload_id }
+            }
             _ => {
                 return Err((
                     ErrorCode::UnknownMethod,
@@ -265,6 +484,22 @@ impl Method {
                 ));
             }
         })
+    }
+}
+
+fn upload_id_checked(id: &str) -> Result<(), (ErrorCode, String)> {
+    if valid_id(id) {
+        Ok(())
+    } else {
+        Err(bad("uploadId must be non-empty and at most 512 bytes"))
+    }
+}
+
+fn account_name_checked(name: &str) -> Result<(), (ErrorCode, String)> {
+    if valid_id(name) {
+        Ok(())
+    } else {
+        Err(bad("name must be non-empty and at most 512 bytes"))
     }
 }
 
@@ -303,9 +538,47 @@ struct AgentParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct JobOutputParams {
+    agent_id: String,
+    job_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListDirParams {
+    agent_id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PromptParams {
     agent_id: String,
     text: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadBeginParams {
+    agent_id: String,
+    name: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadChunkParams {
+    upload_id: String,
+    offset: u64,
+    data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadParams {
+    upload_id: String,
 }
 
 #[derive(Deserialize)]
@@ -323,6 +596,52 @@ struct AnswerParams {
 struct ModeParams {
     agent_id: String,
     mode: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelParams {
+    agent_id: String,
+    model: String,
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LevelParams {
+    agent_id: String,
+    level: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountParams {
+    agent_id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageParams {
+    agent_id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewParams {
+    agent_id: String,
+    enabled: bool,
+    scope: review::Scope,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmParams {
+    agent_id: String,
+    token: String,
 }
 
 #[derive(Deserialize)]
@@ -351,6 +670,9 @@ struct ResumeParams {
 struct PushParams {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     expo_token: Option<String>,
+    // The optional hint must never make an otherwise valid registration fail.
+    #[serde(default)]
+    language: Value,
 }
 
 // ── Answers ─────────────────────────────────────────────────────────────
@@ -440,6 +762,59 @@ pub struct ModeSet {
     pub persisted: bool,
 }
 
+/// `set_model`'s result: the model the agent switched to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelSet {
+    pub model: Model,
+}
+
+/// `set_thinking_level`'s result: the level the agent accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LevelSet {
+    pub level: String,
+}
+
+/// `set_review_mode`'s result when Gentle Shell asks to confirm first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewConfirm {
+    pub confirm: review::Confirm,
+}
+
+/// The review mode once a change was applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewSet {
+    pub state: review::State,
+}
+
+/// `upload_begin`'s result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadStarted {
+    pub upload_id: String,
+    pub chunk_size: u64,
+}
+
+/// `upload_chunk`'s result: the bytes received so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChunkReceived {
+    pub received: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UploadKind {
+    Image,
+    File,
+}
+
+/// `upload_end`'s result: how the desktop will send the upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Uploaded {
+    pub kind: UploadKind,
+    pub name: String,
+    pub size: u64,
+}
+
 /// `list_sessions`' result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -475,6 +850,16 @@ pub enum Event {
         epoch: u64,
         omitted: usize,
         items: Vec<Item>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        activity: Option<Activity>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        git: Option<Git>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        composer: Option<Composer>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        accounts: Option<Accounts>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review: Option<Review>,
     },
     Patch {
         agent_id: String,
@@ -482,6 +867,17 @@ pub enum Event {
         from: usize,
         items: Vec<Item>,
         running: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        activity: Option<Activity>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        git: Option<Git>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        composer: Option<Composer>,
+        /// `Some(None)`, sent as `null`: no longer available.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        accounts: Option<Option<Accounts>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review: Option<Option<Review>>,
     },
     DialogOpened {
         agent_id: String,
@@ -790,6 +1186,51 @@ mod tests {
                 Method::Prompt {
                     agent_id: "a1".into(),
                     text: "run the tests".into(),
+                    attachments: vec![],
+                },
+            ),
+            (
+                json!({"id": "1", "method": "prompt", "params": {"agentId": "a1", "text": "look", "attachments": []}}),
+                Method::Prompt {
+                    agent_id: "a1".into(),
+                    text: "look".into(),
+                    attachments: vec![],
+                },
+            ),
+            (
+                json!({"id": "1", "method": "prompt", "params": {"agentId": "a1", "text": "", "attachments": ["u1", "u2"]}}),
+                Method::Prompt {
+                    agent_id: "a1".into(),
+                    text: String::new(),
+                    attachments: vec!["u1".into(), "u2".into()],
+                },
+            ),
+            (
+                json!({"id": "1", "method": "upload_begin", "params": {"agentId": "a1", "name": "report.pdf", "size": 1234}}),
+                Method::UploadBegin {
+                    agent_id: "a1".into(),
+                    name: "report.pdf".into(),
+                    size: 1234,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "upload_chunk", "params": {"uploadId": "u1", "offset": 0, "data": "aGk="}}),
+                Method::UploadChunk {
+                    upload_id: "u1".into(),
+                    offset: 0,
+                    data: "aGk=".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "upload_end", "params": {"uploadId": "u1"}}),
+                Method::UploadEnd {
+                    upload_id: "u1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "upload_cancel", "params": {"uploadId": "u1"}}),
+                Method::UploadCancel {
+                    upload_id: "u1".into(),
                 },
             ),
             (
@@ -847,11 +1288,58 @@ mod tests {
                 json!({"id": "1", "method": "register_push", "params": {"expoToken": "ExponentPushToken[x]"}}),
                 Method::RegisterPush {
                     expo_token: Some("ExponentPushToken[x]".into()),
+                    language: None,
                 },
             ),
             (
                 json!({"id": "1", "method": "register_push", "params": {"expoToken": null}}),
-                Method::RegisterPush { expo_token: None },
+                Method::RegisterPush {
+                    expo_token: None,
+                    language: None,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "list_dir", "params": {"agentId": "a1", "path": ""}}),
+                Method::ListDir {
+                    agent_id: "a1".into(),
+                    path: String::new(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "list_dir", "params": {"agentId": "a1", "path": "crates/core"}}),
+                Method::ListDir {
+                    agent_id: "a1".into(),
+                    path: "crates/core".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "set_model", "params": {"agentId": "a1", "model": "gpt-5"}}),
+                Method::SetModel {
+                    agent_id: "a1".into(),
+                    model: "gpt-5".into(),
+                    provider: None,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "set_model", "params": {"agentId": "a1", "model": "gpt-5", "provider": "openai"}}),
+                Method::SetModel {
+                    agent_id: "a1".into(),
+                    model: "gpt-5".into(),
+                    provider: Some("openai".into()),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "set_thinking_level", "params": {"agentId": "a1", "level": "high"}}),
+                Method::SetThinkingLevel {
+                    agent_id: "a1".into(),
+                    level: "high".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "compact", "params": {"agentId": "a1"}}),
+                Method::Compact {
+                    agent_id: "a1".into(),
+                },
             ),
         ];
         for (frame, expected) in cases {
@@ -1404,6 +1892,462 @@ mod tests {
     }
 
     #[test]
+    fn job_output_requires_nonempty_bounded_string_ids() {
+        for params in [
+            json!({"jobId":"job-1"}),
+            json!({"agentId":"a1","jobId":1}),
+            json!({"agentId":"","jobId":"job-1"}),
+            json!({"agentId":"a1","jobId":""}),
+            json!({"agentId":"a1","jobId":"é".repeat(257)}),
+        ] {
+            let request = json!({"id":"j","method":"get_job_output","params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("j"));
+            assert_eq!(rejected.code, ErrorCode::BadRequest);
+        }
+        let request = json!({"id":"j","method":"get_job_output","params":{"agentId":"a1","jobId":"é".repeat(256)}});
+        assert!(Request::parse(&request.to_string()).is_ok());
+    }
+
+    #[test]
+    fn list_dir_rejects_paths_that_escape_the_agent_folder() {
+        for params in [
+            json!({"agentId":"a1"}),
+            json!({"agentId":"a1","path":null}),
+            json!({"agentId":"a1","path":".."}),
+            json!({"agentId":"a1","path":"src/../../x"}),
+            json!({"agentId":"a1","path":"/etc"}),
+            json!({"agentId":"a1","path":"src/"}),
+            json!({"agentId":"a1","path":"./src"}),
+        ] {
+            let request = json!({"id":"d","method":"list_dir","params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("d"), "{params}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{params}");
+        }
+        let rejected = Request::parse(
+            &json!({"id":"d","method":"list_dir","params":{"agentId":"a1","path":"../secrets"}})
+                .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            rejected.message,
+            "path must be relative to the agent's folder, without empty, . or .. names"
+        );
+    }
+
+    #[test]
+    fn composer_commands_require_bounded_nonempty_string_values() {
+        for (method, params) in [
+            ("set_model", json!({"agentId":"a1"})),
+            ("set_model", json!({"agentId":"a1","model":""})),
+            ("set_model", json!({"agentId":"a1","model":7})),
+            ("set_model", json!({"agentId":"a1","model":"m".repeat(513)})),
+            (
+                "set_model",
+                json!({"agentId":"a1","model":"m","provider":""}),
+            ),
+            (
+                "set_model",
+                json!({"agentId":"a1","model":"m","provider":3}),
+            ),
+            ("set_model", json!({"model":"m"})),
+            ("set_thinking_level", json!({"agentId":"a1"})),
+            ("set_thinking_level", json!({"agentId":"a1","level":""})),
+            ("set_thinking_level", json!({"agentId":"a1","level":null})),
+            (
+                "set_thinking_level",
+                json!({"agentId":"a1","level":"l".repeat(513)}),
+            ),
+            ("compact", json!({})),
+            ("compact", json!({"agentId":1})),
+        ] {
+            let request = json!({"id":"c","method":method,"params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("c"), "{request}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{request}");
+        }
+        let exact = json!({"id":"c","method":"set_model","params":{
+            "agentId":"a1","model":"m".repeat(512),"provider":"p".repeat(512),
+        }});
+        assert!(Request::parse(&exact.to_string()).is_ok());
+    }
+
+    #[test]
+    fn prompt_attachments_are_bounded_distinct_upload_ids() {
+        for attachments in [
+            json!(null),
+            json!("u1"),
+            json!([1]),
+            json!([""]),
+            json!(["u".repeat(513)]),
+            json!(["u1", "u1"]),
+            json!(["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9"]),
+        ] {
+            let request = json!({"id":"p","method":"prompt","params":{
+                "agentId":"a1","text":"look","attachments":attachments,
+            }});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("p"), "{request}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{request}");
+        }
+        let eight = json!({"id":"p","method":"prompt","params":{
+            "agentId":"a1","text":"","attachments":["1","2","3","4","5","6","7","8"],
+        }});
+        assert!(Request::parse(&eight.to_string()).is_ok());
+        let rejected = Request::parse(
+            &json!({"id":"p","method":"prompt","params":{"agentId":"a1","text":"x","attachments":["u1","u1"]}})
+                .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            rejected.message,
+            "attachments must be at most 8 distinct upload ids"
+        );
+    }
+
+    #[test]
+    fn uploads_require_their_params_and_a_bounded_size() {
+        for (method, params) in [
+            ("upload_begin", json!({"agentId":"a1","name":"a.txt"})),
+            ("upload_begin", json!({"agentId":"a1","size":1})),
+            ("upload_begin", json!({"name":"a.txt","size":1})),
+            (
+                "upload_begin",
+                json!({"agentId":"a1","name":"a.txt","size":-1}),
+            ),
+            (
+                "upload_begin",
+                json!({"agentId":"a1","name":"a.txt","size":104_857_601u64}),
+            ),
+            ("upload_chunk", json!({"uploadId":"u1","offset":0})),
+            ("upload_chunk", json!({"uploadId":"u1","data":""})),
+            ("upload_chunk", json!({"offset":0,"data":""})),
+            ("upload_end", json!({})),
+            ("upload_end", json!({"uploadId":""})),
+            (
+                "upload_chunk",
+                json!({"uploadId":"u".repeat(513),"offset":0,"data":""}),
+            ),
+            ("upload_begin", json!({"agentId":"","name":"a","size":1})),
+            ("upload_cancel", json!({"uploadId":3})),
+        ] {
+            let request = json!({"id":"u","method":method,"params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("u"), "{request}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{request}");
+        }
+        let largest = json!({"id":"u","method":"upload_begin","params":{
+            "agentId":"a1","name":"a.bin","size":104_857_600u64,
+        }});
+        assert!(Request::parse(&largest.to_string()).is_ok());
+    }
+
+    #[test]
+    fn upload_results_name_their_fields_as_the_contract_does() {
+        assert_eq!(
+            value(&UploadStarted {
+                upload_id: "u1".into(),
+                chunk_size: 524_288,
+            }),
+            json!({"uploadId": "u1", "chunkSize": 524_288})
+        );
+        assert_eq!(
+            value(&ChunkReceived { received: 10 }),
+            json!({"received": 10})
+        );
+        assert_eq!(
+            value(&Uploaded {
+                kind: UploadKind::Image,
+                name: "a.png".into(),
+                size: 3,
+            }),
+            json!({"kind": "image", "name": "a.png", "size": 3})
+        );
+        assert_eq!(
+            value(&Uploaded {
+                kind: UploadKind::File,
+                name: "a.pdf".into(),
+                size: 4,
+            }),
+            json!({"kind": "file", "name": "a.pdf", "size": 4})
+        );
+    }
+
+    #[test]
+    fn composer_results_name_their_fields_as_the_contract_does() {
+        assert_eq!(
+            value(&ModelSet {
+                model: Model {
+                    id: "gpt-5".into(),
+                    name: "GPT-5".into(),
+                    provider: "openai".into(),
+                },
+            }),
+            json!({"model": {"id": "gpt-5", "name": "GPT-5", "provider": "openai"}})
+        );
+        assert_eq!(
+            value(&LevelSet {
+                level: "high".into()
+            }),
+            json!({"level": "high"})
+        );
+    }
+
+    #[test]
+    fn snapshots_and_patches_carry_the_composer_when_present() {
+        let wire = json!({"models": [], "model": null, "compacting": false});
+        let snapshot = Event::Snapshot {
+            agent_id: "a1".into(),
+            epoch: 1,
+            omitted: 0,
+            items: vec![],
+            activity: None,
+            git: None,
+            composer: Some(Composer::default()),
+            accounts: None,
+            review: None,
+        };
+        assert_eq!(frame_value(snapshot.frame())["data"]["composer"], wire);
+        let patch = Event::Patch {
+            agent_id: "a1".into(),
+            epoch: 1,
+            from: 0,
+            items: vec![],
+            running: false,
+            activity: None,
+            git: None,
+            composer: Some(Composer::default()),
+            accounts: None,
+            review: None,
+        };
+        assert_eq!(frame_value(patch.frame())["data"]["composer"], wire);
+    }
+
+    #[test]
+    fn snapshots_and_patches_carry_git_when_present() {
+        use crate::git::status::{FileChange, GitSnapshot};
+
+        let git = Git::bounded(Some(&GitSnapshot {
+            branch: None,
+            files: vec![FileChange {
+                path: "a.rs".into(),
+                status: 'M',
+                added: Some(1),
+                removed: Some(2),
+            }],
+        }));
+        let wire = json!({"branch": null, "changes": [{"path": "a.rs", "status": "modified", "added": 1, "removed": 2}]});
+        let snapshot = Event::Snapshot {
+            agent_id: "a1".into(),
+            epoch: 1,
+            omitted: 0,
+            items: vec![],
+            activity: None,
+            git: Some(git.clone()),
+            composer: None,
+            accounts: None,
+            review: None,
+        };
+        assert_eq!(frame_value(snapshot.frame())["data"]["git"], wire);
+        let patch = Event::Patch {
+            agent_id: "a1".into(),
+            epoch: 1,
+            from: 0,
+            items: vec![],
+            running: false,
+            activity: None,
+            git: Some(git),
+            composer: None,
+            accounts: None,
+            review: None,
+        };
+        assert_eq!(frame_value(patch.frame())["data"]["git"], wire);
+    }
+
+    #[test]
+    fn account_and_review_commands_parse_with_their_params() {
+        let cases = [
+            (
+                json!({"id":"1","method":"switch_account","params":{"agentId":"a1","name":"Work account"}}),
+                Method::SwitchAccount {
+                    agent_id: "a1".into(),
+                    name: "Work account".into(),
+                },
+            ),
+            (
+                json!({"id":"1","method":"account_usage","params":{"agentId":"a1","name":"Personal"}}),
+                Method::AccountUsage {
+                    agent_id: "a1".into(),
+                    name: Some("Personal".into()),
+                },
+            ),
+            (
+                json!({"id":"1","method":"account_usage","params":{"agentId":"a1"}}),
+                Method::AccountUsage {
+                    agent_id: "a1".into(),
+                    name: None,
+                },
+            ),
+            (
+                json!({"id":"1","method":"set_review_mode","params":{"agentId":"a1","enabled":false,"scope":"repository"}}),
+                Method::SetReviewMode {
+                    agent_id: "a1".into(),
+                    enabled: false,
+                    scope: review::Scope::Repository,
+                },
+            ),
+            (
+                json!({"id":"1","method":"set_review_mode","params":{"agentId":"a1","enabled":true,"scope":"global"}}),
+                Method::SetReviewMode {
+                    agent_id: "a1".into(),
+                    enabled: true,
+                    scope: review::Scope::Global,
+                },
+            ),
+            (
+                json!({"id":"1","method":"confirm_review_mode","params":{"agentId":"a1","token":"r1"}}),
+                Method::ConfirmReviewMode {
+                    agent_id: "a1".into(),
+                    token: "r1".into(),
+                },
+            ),
+        ];
+        for (frame, expected) in cases {
+            assert_eq!(method(frame.clone()), expected, "{frame}");
+        }
+        let exact = json!({"id":"c","method":"switch_account","params":{
+            "agentId":"a1","name":"n".repeat(512),
+        }});
+        assert!(Request::parse(&exact.to_string()).is_ok());
+    }
+
+    #[test]
+    fn account_and_review_commands_reject_bad_params() {
+        for (method, params) in [
+            ("switch_account", json!({"agentId":"a1"})),
+            ("switch_account", json!({"agentId":"a1","name":""})),
+            ("switch_account", json!({"agentId":"a1","name":7})),
+            (
+                "switch_account",
+                json!({"agentId":"a1","name":"n".repeat(513)}),
+            ),
+            ("switch_account", json!({"name":"A"})),
+            ("account_usage", json!({"agentId":"a1","name":""})),
+            ("account_usage", json!({"agentId":"a1","name":3})),
+            (
+                "account_usage",
+                json!({"agentId":"a1","name":"n".repeat(513)}),
+            ),
+            ("account_usage", json!({})),
+            ("set_review_mode", json!({"agentId":"a1","enabled":false})),
+            ("set_review_mode", json!({"agentId":"a1","scope":"global"})),
+            (
+                "set_review_mode",
+                json!({"agentId":"a1","enabled":"no","scope":"global"}),
+            ),
+            (
+                "set_review_mode",
+                json!({"agentId":"a1","enabled":true,"scope":"clone"}),
+            ),
+            (
+                "set_review_mode",
+                json!({"agentId":"a1","enabled":true,"scope":"default"}),
+            ),
+            ("confirm_review_mode", json!({"agentId":"a1"})),
+            ("confirm_review_mode", json!({"agentId":"a1","token":""})),
+            ("confirm_review_mode", json!({"agentId":"a1","token":1})),
+            (
+                "confirm_review_mode",
+                json!({"agentId":"a1","token":"t".repeat(513)}),
+            ),
+        ] {
+            let request = json!({"id":"c","method":method,"params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("c"), "{request}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{request}");
+        }
+    }
+
+    #[test]
+    fn review_results_name_their_fields_as_the_contract_does() {
+        assert_eq!(
+            value(&ReviewConfirm {
+                confirm: review::Confirm::new("Turn it off?", "Sure.", "r1".into()),
+            }),
+            json!({"confirm": {"text": "Turn it off?\n\nSure.", "token": "r1"}})
+        );
+        assert_eq!(
+            value(&ReviewSet {
+                state: review::State::Disabled,
+            }),
+            json!({"state": "disabled"})
+        );
+    }
+
+    #[test]
+    fn snapshots_carry_accounts_and_review_and_patches_can_clear_them() {
+        let feed = crate::codex_accounts::parse(
+            r#"{"v":1,"active":null,"accounts":[{"name":"A","active":false,"binding":null,"quota":null}]}"#,
+        )
+        .unwrap();
+        let accounts = Accounts::from_feed(&feed);
+        let review = Review {
+            state: review::State::Enabled,
+            scope: Some(review::Source::Default),
+            changing: false,
+        };
+        let snapshot = Event::Snapshot {
+            agent_id: "a1".into(),
+            epoch: 1,
+            omitted: 0,
+            items: vec![],
+            activity: None,
+            git: None,
+            composer: None,
+            accounts: Some(accounts.clone()),
+            review: Some(review.clone()),
+        };
+        let data = &frame_value(snapshot.frame())["data"];
+        assert_eq!(
+            data["accounts"],
+            json!({"active": null, "accounts": [{"name": "A", "active": false}]})
+        );
+        assert_eq!(
+            data["review"],
+            json!({"state": "enabled", "scope": "default"})
+        );
+        let patch = |accounts, review| {
+            frame_value(
+                Event::Patch {
+                    agent_id: "a1".into(),
+                    epoch: 1,
+                    from: 0,
+                    items: vec![],
+                    running: false,
+                    activity: None,
+                    git: None,
+                    composer: None,
+                    accounts,
+                    review,
+                }
+                .frame(),
+            )["data"]
+                .clone()
+        };
+        let cleared = patch(Some(None), Some(None));
+        assert_eq!(cleared["accounts"], Value::Null);
+        assert_eq!(cleared["review"], Value::Null);
+        assert!(cleared.get("accounts").is_some() && cleared.get("review").is_some());
+        let unchanged = patch(None, None);
+        assert!(unchanged.get("accounts").is_none() && unchanged.get("review").is_none());
+        assert_eq!(
+            patch(Some(Some(accounts)), None)["accounts"]["accounts"][0]["name"],
+            "A"
+        );
+    }
+
+    #[test]
     fn conversation_and_dialog_events_name_their_fields_in_camel_case() {
         let items = vec![wire::Item::Message {
             text: "hi".into(),
@@ -1416,6 +2360,11 @@ mod tests {
                     epoch: 2,
                     omitted: 5,
                     items: items.clone(),
+                    activity: None,
+                    git: None,
+                    composer: None,
+                    accounts: None,
+                    review: None,
                 }
                 .frame()
             ),
@@ -1429,6 +2378,11 @@ mod tests {
                     from: 41,
                     items,
                     running: true,
+                    activity: None,
+                    git: None,
+                    composer: None,
+                    accounts: None,
+                    review: None,
                 }
                 .frame()
             ),

@@ -83,6 +83,101 @@ fn branch_chat_label_follows_the_cached_snapshot(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_phone_sees_the_composer_bar(cx: &mut TestAppContext) {
+    use super::state::ModelInfo;
+
+    let model = |provider: &str, id: &str, reasoning| ModelInfo {
+        provider: provider.into(),
+        id: id.into(),
+        name: id.to_uppercase(),
+        context_window: 400_000,
+        reasoning,
+        images: true,
+    };
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.usage.context_test_ready = false;
+        view.usage.context_stats_received = false;
+        // No model and no context ring yet.
+        assert_eq!(
+            serde_json::to_value(view.remote_composer()).unwrap(),
+            json!({"models": [], "model": null, "compacting": false})
+        );
+        view.usage.context_test_ready = true;
+        view.usage.context_stats_received = true;
+        view.models.available = vec![
+            model("openai", "gpt-5", true),
+            model("anthropic", "claude", false),
+        ];
+        view.models.current = Some(model("openai", "gpt-5", true));
+        view.models.thinking_levels = ["off", "minimal", "low", "medium", "high", "xhigh"]
+            .map(String::from)
+            .to_vec();
+        view.models.thinking = "xhigh".into();
+        view.usage.context_tokens = Some(102_400);
+        view.usage.context_percent = Some(25.6);
+        view.usage.context_estimated = true;
+        view.usage.compacting = true;
+        assert_eq!(
+            serde_json::to_value(view.remote_composer()).unwrap(),
+            json!({
+                // The picker's order: the current model first.
+                "models": [
+                    {"id": "gpt-5", "name": "GPT-5", "provider": "openai"},
+                    {"id": "claude", "name": "CLAUDE", "provider": "anthropic"},
+                ],
+                "model": {"id": "gpt-5", "name": "GPT-5", "provider": "openai"},
+                "thinkingLevels": ["off", "minimal", "low", "medium", "high", "xhigh"],
+                "thinkingLevel": "xhigh",
+                // The window falls back to the model's, like the ring's.
+                "context": {"tokens": 102400, "window": 400000, "percent": 26, "estimated": true},
+                "compacting": true,
+            })
+        );
+        // A model that doesn't think has no effort control.
+        view.models.current = Some(model("anthropic", "claude", false));
+        view.usage.context_window = Some(200_000);
+        view.usage.context_tokens = None;
+        view.usage.context_estimated = false;
+        let composer = serde_json::to_value(view.remote_composer()).unwrap();
+        assert_eq!(composer.get("thinkingLevels"), None);
+        assert_eq!(composer.get("thinkingLevel"), None);
+        assert_eq!(
+            composer["context"],
+            json!({"window": 200000, "percent": 26})
+        );
+    });
+}
+
+#[gpui::test]
+fn the_phone_sees_the_cached_branch_and_changes(cx: &mut TestAppContext) {
+    use gentle_core::git::status::{FileChange, GitSnapshot};
+
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        assert_eq!(
+            serde_json::to_value(view.remote_git()).unwrap(),
+            serde_json::json!({"branch": null, "changes": []})
+        );
+        view.git.snapshot = Some(GitSnapshot {
+            branch: Some("main".into()),
+            files: vec![FileChange {
+                path: "src/a.rs".into(),
+                status: 'M',
+                added: Some(3),
+                removed: Some(1),
+            }],
+        });
+        assert_eq!(
+            serde_json::to_value(view.remote_git()).unwrap(),
+            serde_json::json!({"branch": "main", "changes": [
+                {"path": "src/a.rs", "status": "modified", "added": 3, "removed": 1}
+            ]})
+        );
+    });
+}
+
+#[gpui::test]
 fn worktree_chat_label_is_drawn_with_or_without_a_branch(cx: &mut TestAppContext) {
     use gentle_core::git::status::GitSnapshot;
 
@@ -4488,6 +4583,17 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
     *'"type":"get_available_models"'*) data='{"models":[{"provider":"anthropic","id":"claude","name":"Claude"}]}' ;;
+    *'"level":"refused"'*|*'"modelId":"refused"'*)
+      printf '{"type":"response","id":"%s","success":false,"error":"refused"}\n' "$id"
+      continue ;;
+    *'"type":"get_commands"'*)
+      if [ -e "${1%/*}/osdy" ]; then
+        data='{"commands":[{"name":"osdy-profile","source":"extension"},{"name":"osdy-usage","source":"extension"}]}'
+      else
+        data='{}'
+      fi ;;
+    *'"message":"/osdy-profile Refused'*) data='{"disposition":"unhandled"}' ;;
+    *'"message":"/osdy-'*|*review_mode*) data='{"disposition":"handled"}' ;;
     *) data='{}' ;;
   esac
   printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
@@ -4785,7 +4891,10 @@ fn remote_controls_do_not_succeed_after_backend_shutdown(cx: &mut TestAppContext
     let backend = Backend::start(&view, cx);
     view.update(cx, |view, cx| {
         assert!(view.remote_ready());
-        assert!(view.remote_prompt("hello from phone".into(), cx).is_ok());
+        assert!(
+            view.remote_prompt("hello from phone".into(), Vec::new(), &[], cx)
+                .is_ok()
+        );
     });
     assert_eq!(
         backend.settle(&view, cx, |read| read.contains(&"prompt".into())),
@@ -4806,7 +4915,7 @@ fn remote_controls_do_not_succeed_after_backend_shutdown(cx: &mut TestAppContext
         );
         assert!(view.shutdown_backend());
         let ready = view.remote_ready();
-        let prompt = view.remote_prompt("not delivered".into(), cx);
+        let prompt = view.remote_prompt("not delivered".into(), Vec::new(), &[], cx);
         let answer = view.answer_dialog_by_id("req", Reply::Confirmed(true), window, cx);
         (
             ready,
@@ -4823,6 +4932,100 @@ fn remote_controls_do_not_succeed_after_backend_shutdown(cx: &mut TestAppContext
         (ready, prompt.is_err(), answer, queued.as_deref()),
         (false, true, Err(ErrorCode::NotReady), Some("req"))
     );
+}
+
+/// The full commands of type `kind` the fake backend has read.
+#[cfg(unix)]
+fn commands(backend: &Backend, kind: &str) -> Vec<Value> {
+    std::fs::read_to_string(&backend.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|command| command["type"] == kind)
+        .collect()
+}
+
+/// A phone's prompt goes out as the composer's would: its images in
+/// `images`, its files named in the `Attached files:` block; without
+/// attachments it is the plain text it always was.
+#[cfg(unix)]
+#[gpui::test]
+fn a_phone_prompt_carries_attachments_like_the_composer(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let image = Attachment::from_bytes("photo.png", PNG.to_vec()).unwrap();
+    let path = std::path::PathBuf::from("/tmp/remote-uploads/c1-1/notes.txt");
+    let file = AttachedFile {
+        name: "notes.txt".into(),
+        path: path.clone(),
+        canonical: path,
+        bytes: 5,
+    };
+    let composer = view.read_with(cx, |view, _| {
+        view.prompt_message("look", std::slice::from_ref(&file))
+    });
+    // The composer names the file as this tab's backend reads it (relative
+    // to the tab's folder when it is inside it); the phone must match it.
+    assert!(composer.starts_with("look\n\nAttached files:\n- "));
+    assert!(composer.ends_with("remote-uploads/c1-1/notes.txt"));
+    view.update(cx, |view, cx| {
+        assert_eq!(
+            view.remote_prompt("plain".into(), Vec::new(), &[], cx),
+            Ok(())
+        );
+    });
+    backend.settle(&view, cx, |read| read.contains(&"prompt".into()));
+    view.update(cx, |view, cx| {
+        let sent = view.remote_prompt(
+            "look".into(),
+            vec![image.clone()],
+            std::slice::from_ref(&file),
+            cx,
+        );
+        assert_eq!(sent, Ok(()));
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|kind| *kind == "prompt").count() == 2
+    });
+    let sent = commands(&backend, "prompt");
+    backend.stop(&view, cx);
+    assert_eq!(sent[0]["message"], "plain");
+    assert!(sent[0].get("images").is_none(), "{}", sent[0]);
+    assert_eq!(sent[1]["message"], composer.as_str());
+    assert_eq!(sent[1]["images"], json!([image.payload()]));
+    assert!(sent[1].get("streamingBehavior").is_none());
+}
+
+/// A model without image input refuses a phone's images with the composer's
+/// warning, and nothing is sent.
+#[cfg(unix)]
+#[gpui::test]
+fn a_phone_image_to_a_text_only_model_is_refused(cx: &mut TestAppContext) {
+    use gentle_core::remote::protocol::ErrorCode;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let image = Attachment::from_bytes("photo.png", PNG.to_vec()).unwrap();
+    view.update(cx, |view, cx| {
+        view.models.current = Some(super::state::ModelInfo {
+            provider: "acme".into(),
+            id: "text".into(),
+            name: "Text Only".into(),
+            context_window: 1000,
+            reasoning: false,
+            images: false,
+        });
+        assert_eq!(
+            view.remote_prompt("look".into(), vec![image], &[], cx),
+            Err((
+                ErrorCode::BadRequest,
+                "Text Only does not accept images. Switch to a model with image input, or remove the attachments.".into()
+            ))
+        );
+    });
+    let read = backend.settle(&view, cx, |_| true);
+    backend.stop(&view, cx);
+    assert!(!read.contains(&"prompt".into()), "{read:?}");
 }
 
 #[cfg(unix)]
@@ -5236,6 +5439,522 @@ fn a_model_or_thinking_change_does_not_reload_the_conversation(cx: &mut TestAppC
         "the conversation was rebuilt"
     );
     backend.stop(&view, cx);
+}
+
+/// The phone's model, effort and compaction commands go through the same
+/// RPCs as the picker, the effort slider and the context ring, answer with
+/// what the agent accepted, and reject what the desktop wouldn't offer.
+#[cfg(unix)]
+#[gpui::test]
+fn phone_model_effort_and_compaction_use_the_desktop_rpcs(cx: &mut TestAppContext) {
+    use super::state::ModelInfo;
+    use crate::features::remote::InventoryReply;
+    use gentle_core::remote::protocol::ErrorCode;
+
+    fn answer(replies: &std::sync::mpsc::Receiver<InventoryReply>) -> Value {
+        match replies.try_recv() {
+            Ok(InventoryReply::ModelSet(set)) => serde_json::to_value(set).unwrap(),
+            Ok(InventoryReply::LevelSet(set)) => serde_json::to_value(set).unwrap(),
+            Ok(InventoryReply::Done) => json!({}),
+            Ok(InventoryReply::Error(code, message)) => json!({"error": code, "message": message}),
+            Ok(_) => panic!("unexpected reply"),
+            Err(error) => panic!("no reply: {error}"),
+        }
+    }
+    let model = |provider: &str, id: &str| ModelInfo {
+        provider: provider.into(),
+        id: id.into(),
+        name: id.to_uppercase(),
+        context_window: 0,
+        reasoning: true,
+        images: true,
+    };
+    let (view, cx) = tab(cx);
+    let (reply, replies) = std::sync::mpsc::channel();
+    let not_ready = json!({"error": "not_ready", "message": "The agent isn't ready"});
+    view.update(cx, |view, cx| {
+        view.remote_set_model("claude", None, reply.clone(), cx);
+        view.remote_set_thinking_level("high".into(), reply.clone(), cx);
+        let compact = view.remote_compact(cx);
+        assert!(matches!(
+            compact,
+            InventoryReply::Error(ErrorCode::NotReady, _)
+        ));
+    });
+    assert_eq!(answer(&replies), not_ready);
+    assert_eq!(answer(&replies), not_ready);
+
+    let backend = Backend::start(&view, cx);
+    view.update(cx, |view, cx| {
+        view.models.available = vec![
+            model("anthropic", "claude"),
+            model("openai", "gpt-5"),
+            model("refusing", "refused"),
+            model("github-copilot", "claude"),
+        ];
+        view.models.current = Some(model("openai", "gpt-5"));
+        view.models.thinking_levels = ["off", "low", "high", "refused"].map(String::from).to_vec();
+        view.models.thinking = "low".into();
+        // Rejected on the desktop, never sent.
+        view.remote_set_model("missing", None, reply.clone(), cx);
+        view.remote_set_model("claude", None, reply.clone(), cx);
+        view.remote_set_model("claude", Some("openai"), reply.clone(), cx);
+        view.remote_set_thinking_level("max".into(), reply.clone(), cx);
+        // Already selected: answered without asking the agent.
+        view.remote_set_model("gpt-5", None, reply.clone(), cx);
+        view.remote_set_thinking_level("low".into(), reply.clone(), cx);
+    });
+    let bad = |message: &str| json!({"error": "bad_request", "message": message});
+    assert_eq!(answer(&replies), bad("Unknown model \"missing\""));
+    assert_eq!(
+        answer(&replies),
+        bad("Several providers offer \"claude\": pass provider")
+    );
+    assert_eq!(answer(&replies), bad("Unknown model \"claude\""));
+    assert_eq!(
+        answer(&replies),
+        bad("The model does not support the thinking level \"max\"")
+    );
+    assert_eq!(
+        answer(&replies),
+        json!({"model": {"id": "gpt-5", "name": "GPT-5", "provider": "openai"}})
+    );
+    assert_eq!(answer(&replies), json!({"level": "low"}));
+
+    // The effort: optimistic, confirmed by the agent, reverted on refusal.
+    view.update(cx, |view, cx| {
+        view.remote_set_thinking_level("high".into(), reply.clone(), cx);
+        assert_eq!(view.models.thinking, "high");
+    });
+    backend.settle(&view, cx, |read| {
+        read.contains(&"set_thinking_level".into())
+    });
+    assert_eq!(answer(&replies), json!({"level": "high"}));
+    view.update(cx, |view, cx| {
+        view.remote_set_thinking_level("refused".into(), reply.clone(), cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|c| *c == "set_thinking_level").count() == 2
+    });
+    assert_eq!(
+        answer(&replies),
+        json!({"error": "not_ready", "message": "refused"})
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.models.thinking.clone()),
+        "high"
+    );
+
+    // The model: `provider` picks among the providers offering the id.
+    view.update(cx, |view, cx| {
+        view.remote_set_model("refused", None, reply.clone(), cx);
+    });
+    backend.settle(&view, cx, |read| read.contains(&"set_model".into()));
+    assert_eq!(
+        answer(&replies),
+        json!({"error": "not_ready", "message": "refused"})
+    );
+    view.update(cx, |view, cx| {
+        assert_eq!(view.models.current, Some(model("openai", "gpt-5")));
+        view.remote_set_model("claude", Some("github-copilot"), reply.clone(), cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|c| *c == "set_model").count() == 2
+    });
+    assert_eq!(
+        answer(&replies),
+        json!({"model": {"id": "claude", "name": "CLAUDE", "provider": "github-copilot"}})
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.models.current.clone()),
+        Some(model("github-copilot", "claude"))
+    );
+    let sent: Vec<Value> = std::fs::read_to_string(&backend.log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|command| command["type"] == "set_model" || command["type"] == "set_thinking_level")
+        .map(|mut command| {
+            command.as_object_mut().unwrap().remove("id");
+            command
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"type": "set_thinking_level", "level": "high"}),
+            json!({"type": "set_thinking_level", "level": "refused"}),
+            json!({"type": "set_model", "provider": "refusing", "modelId": "refused"}),
+            json!({"type": "set_model", "provider": "github-copilot", "modelId": "claude"}),
+        ]
+    );
+
+    // Compaction: answered once requested, once at a time.
+    view.update(cx, |view, cx| {
+        assert!(matches!(view.remote_compact(cx), InventoryReply::Done));
+        assert!(view.usage.compacting);
+        assert!(matches!(
+            view.remote_compact(cx),
+            InventoryReply::Error(ErrorCode::NotReady, message)
+                if message == "A compaction is already running"
+        ));
+    });
+    backend.settle(&view, cx, |read| read.contains(&"compact".into()));
+    assert_eq!(backend.read().iter().filter(|c| *c == "compact").count(), 1);
+    assert!(!view.read_with(cx, |view, _| view.usage.compacting));
+    backend.stop(&view, cx);
+}
+
+#[cfg(unix)]
+fn remote_answer(
+    replies: &std::sync::mpsc::Receiver<crate::features::remote::InventoryReply>,
+) -> Value {
+    use crate::features::remote::InventoryReply;
+    match replies.try_recv() {
+        Ok(InventoryReply::Done) => json!({}),
+        Ok(InventoryReply::ReviewConfirm(confirm)) => serde_json::to_value(confirm).unwrap(),
+        Ok(InventoryReply::ReviewSet(set)) => serde_json::to_value(set).unwrap(),
+        Ok(InventoryReply::Error(code, message)) => json!({"error": code, "message": message}),
+        Ok(_) => panic!("unexpected reply"),
+        Err(error) => panic!("no reply: {error}"),
+    }
+}
+
+/// The phone's Cuenta screen: the osdy-gentle feed as the account picker
+/// shows it, and switching or refreshing usage through the extension's own
+/// commands, gated exactly like the picker.
+#[cfg(unix)]
+#[gpui::test]
+fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
+    use gentle_core::codex_accounts::WIDGET_KEY as ACCOUNTS;
+
+    let (view, cx) = tab(cx);
+    let (reply, replies) = std::sync::mpsc::channel();
+    let not_ready = |message: &str| json!({"error": "not_ready", "message": message});
+    let bad = |message: &str| json!({"error": "bad_request", "message": message});
+    let missing = not_ready("The Osdy Gentle extension is not available");
+    view.update(cx, |view, cx| {
+        assert_eq!(view.remote_accounts(), None);
+        view.remote_switch_account("Home", reply.clone(), cx);
+        view.remote_account_usage(None, reply.clone(), cx);
+    });
+    assert_eq!(remote_answer(&replies), not_ready("The agent isn't ready"));
+    assert_eq!(remote_answer(&replies), not_ready("The agent isn't ready"));
+
+    let backend = Backend::start(&view, cx);
+    let cut = "x".repeat(65);
+    view.update(cx, |view, cx| {
+        // No feed: the extension isn't there.
+        view.remote_switch_account("Home", reply.clone(), cx);
+        view.remote_account_usage(Some("Home"), reply.clone(), cx);
+        view.extension.widgets.insert(
+            ACCOUNTS.into(),
+            vec![
+                json!({"v": 1, "active": "Work", "accounts": [
+                    {"name": "Work", "active": true, "binding": "Daily", "quota": "5h 68% left"},
+                    {"name": "Home", "active": false, "binding": null, "quota": null},
+                    {"name": "Refused", "active": false, "binding": null, "quota": null},
+                    {"name": cut, "active": false, "binding": null, "quota": null},
+                ]})
+                .to_string(),
+            ],
+        );
+        assert_eq!(
+            serde_json::to_value(view.remote_accounts()).unwrap(),
+            json!({"active": "Work", "accounts": [
+                {"name": "Work", "active": true, "binding": "Daily", "usage": "5h 68% left"},
+                {"name": "Home", "active": false},
+                {"name": "Refused", "active": false},
+                {"name": "x".repeat(64), "active": false},
+            ], "truncated": true})
+        );
+        // Rejected before anything is sent.
+        view.remote_switch_account("Nobody", reply.clone(), cx);
+        view.remote_switch_account(&"x".repeat(64), reply.clone(), cx);
+        // The active account: the picker just closes.
+        view.remote_switch_account("Work", reply.clone(), cx);
+        // `/osdy-usage` is not registered in this tab.
+        view.remote_account_usage(Some("Home"), reply.clone(), cx);
+        // The live command list lacks `/osdy-profile`.
+        view.remote_switch_account("Home", reply.clone(), cx);
+    });
+    backend.settle(&view, cx, |read| read.contains(&"get_commands".into()));
+    assert_eq!(remote_answer(&replies), missing);
+    assert_eq!(remote_answer(&replies), missing);
+    assert_eq!(remote_answer(&replies), bad("Unknown account \"Nobody\""));
+    assert_eq!(
+        remote_answer(&replies),
+        bad("This account name cannot be selected here")
+    );
+    assert_eq!(remote_answer(&replies), json!({}));
+    assert_eq!(remote_answer(&replies), missing);
+    assert_eq!(remote_answer(&replies), missing);
+    view.update(cx, |view, cx| {
+        view.extension.codex_usage_registered = true;
+        view.remote_account_usage(Some("Nobody"), reply.clone(), cx);
+        view.remote_account_usage(Some(&"x".repeat(64)), reply.clone(), cx);
+    });
+    assert_eq!(remote_answer(&replies), bad("Unknown account \"Nobody\""));
+    assert_eq!(
+        remote_answer(&replies),
+        bad("This account name cannot be selected here")
+    );
+    assert!(commands(&backend, "prompt").is_empty());
+
+    std::fs::write(backend.dir.join("osdy"), "").unwrap();
+    let prompts = |count: usize| {
+        move |read: &[String]| read.iter().filter(|c| *c == "prompt").count() == count
+    };
+    view.update(cx, |view, cx| {
+        view.remote_switch_account("Home", reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(1));
+    assert_eq!(remote_answer(&replies), json!({}));
+    view.update(cx, |view, cx| {
+        view.remote_switch_account("Refused", reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(2));
+    assert_eq!(
+        remote_answer(&replies),
+        not_ready(
+            "Gentle Shell did not run /osdy-profile Refused (disposition \"unhandled\"). Is gentle-pi up to date?"
+        )
+    );
+    view.update(cx, |view, cx| {
+        view.remote_account_usage(Some("Home"), reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(3));
+    assert_eq!(remote_answer(&replies), json!({}));
+    view.update(cx, |view, cx| {
+        view.remote_account_usage(None, reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(4));
+    assert_eq!(remote_answer(&replies), json!({}));
+    // A refresh of every account is running: answered, nothing new sent.
+    view.update(cx, |view, cx| {
+        view.remote_account_usage(None, reply.clone(), cx)
+    });
+    assert_eq!(remote_answer(&replies), json!({}));
+    // The desktop picker's own path is unchanged.
+    view.update(cx, |view, cx| {
+        view.run_codex_account_command("/osdy-profile Work".into(), cx)
+    });
+    backend.settle(&view, cx, prompts(5));
+    assert!(replies.try_recv().is_err());
+    let sent: Vec<String> = commands(&backend, "prompt")
+        .iter()
+        .map(|command| command["message"].as_str().unwrap().to_owned())
+        .collect();
+    backend.stop(&view, cx);
+    assert_eq!(
+        sent[..3],
+        [
+            "/osdy-profile Home",
+            "/osdy-profile Refused",
+            "/osdy-usage Home"
+        ]
+    );
+    assert!(sent[3].starts_with("/osdy-usage --all --run "), "{sent:?}");
+    assert_eq!(sent[4..], ["/osdy-profile Work"]);
+}
+
+/// The phone's RDD switch: the chip's state, and the desktop's own
+/// confirm-then-apply round with a phone token bound to the confirmation
+/// the desktop shows.
+#[cfg(unix)]
+#[gpui::test]
+fn phone_review_mode_follows_the_confirm_then_apply_flow(cx: &mut TestAppContext) {
+    use gentle_core::remote::review::Scope;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let (reply, replies) = std::sync::mpsc::channel();
+    let not_ready = |message: &str| json!({"error": "not_ready", "message": message});
+    let stale = json!({"error": "bad_request",
+        "message": "Unknown or stale confirmation token; ask again with set_review_mode"});
+    let prompts = |count: usize| {
+        move |read: &[String]| read.iter().filter(|c| *c == "prompt").count() == count
+    };
+    let land = |view: &Entity<SessionView>, cx: &mut VisualTestContext, record: Value| {
+        view.update_in(cx, |view, window, cx| {
+            let id = view.desktop.session().pending().unwrap().0.to_string();
+            let mut record = record;
+            record["requestId"] = json!(id);
+            view.handle_batch(vec![pi_rpc::Incoming::Ui(widget(record))], window, cx);
+        });
+    };
+    let ok = |data: Value| json!({"schema": SCHEMA, "kind": "response", "ok": true, "data": data});
+    let mode = |effective: &str, source: &str, clone: &str| json!({"effective": effective, "source": source, "scopes": {"global": "unset", "clone": clone}});
+    let confirmation = |token: &str| {
+        ok(json!({
+            "status": "confirmation_required", "enabled": false, "scope": "clone",
+            "mode": mode("enabled", "default", "unset"),
+            "confirmation": {
+                "title": "Turn review mode off for this repository?",
+                "message": "Reviews stop here.",
+                "token": token,
+            },
+        }))
+    };
+    let review = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            serde_json::to_value(view.remote_review()).unwrap()
+        })
+    };
+
+    // A Shell without the switch: hidden, and not available.
+    view.update(cx, |view, cx| {
+        assert_eq!(view.remote_review(), None);
+        view.remote_set_review_mode(false, Scope::Repository, reply.clone(), cx);
+        view.remote_confirm_review_mode("r1", reply.clone(), cx);
+    });
+    assert_eq!(
+        remote_answer(&replies),
+        not_ready("Review mode is not available for this agent")
+    );
+    assert_eq!(remote_answer(&replies), stale);
+
+    view.update(cx, |view, cx| {
+        let probe = view.desktop.ready(true).sends.remove(0);
+        let snapshot = view
+            .desktop
+            .ui(&response(
+                probe.request.request_id(),
+                json!({
+                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                    "methods": ["capabilities", "get_snapshot", "get_review_mode", "set_review_mode"],
+                    "events": ["review_mode_changed"],
+                }),
+            ))
+            .sends
+            .remove(0);
+        view.desktop.ui(&response(
+            snapshot.request.request_id(),
+            json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
+        ));
+        view.sync_review(cx);
+    });
+    backend.settle(&view, cx, prompts(1));
+    land(&view, cx, ok(mode("enabled", "default", "unset")));
+    assert_eq!(
+        review(&view, cx),
+        json!({"state": "enabled", "scope": "default"})
+    );
+
+    // First step: Gentle Shell's confirmation, nothing written.
+    view.update(cx, |view, cx| {
+        view.remote_set_review_mode(false, Scope::Repository, reply.clone(), cx);
+        // Another change while this one is on its way.
+        view.remote_set_review_mode(true, Scope::Global, reply.clone(), cx);
+    });
+    assert_eq!(
+        remote_answer(&replies),
+        not_ready("Review mode is already being changed; try again in a moment.")
+    );
+    assert_eq!(
+        review(&view, cx),
+        json!({"state": "enabled", "scope": "default", "changing": true})
+    );
+    backend.settle(&view, cx, prompts(2));
+    land(&view, cx, confirmation("t1"));
+    assert_eq!(
+        remote_answer(&replies),
+        json!({"confirm": {
+            "text": "Turn review mode off for this repository?\n\nReviews stop here.",
+            "token": "r1",
+        }})
+    );
+    assert!(view.read_with(cx, |view, _| view.desktop.review().confirmation().is_some()));
+
+    // An unknown token; then the right one, which the switch moved under:
+    // Gentle Shell asks again and nothing is written.
+    view.update(cx, |view, cx| {
+        view.remote_confirm_review_mode("nope", reply.clone(), cx);
+        view.remote_confirm_review_mode("r1", reply.clone(), cx);
+    });
+    assert_eq!(remote_answer(&replies), stale);
+    backend.settle(&view, cx, prompts(3));
+    land(&view, cx, confirmation("t2"));
+    assert_eq!(remote_answer(&replies), stale);
+    view.update(cx, |view, cx| {
+        view.remote_confirm_review_mode("r1", reply.clone(), cx)
+    });
+    assert_eq!(remote_answer(&replies), stale);
+
+    // The desktop user declines the phone's confirmation: its token is spent.
+    view.update(cx, |view, cx| {
+        view.remote_set_review_mode(false, Scope::Repository, reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(4));
+    land(&view, cx, confirmation("t3"));
+    assert_eq!(remote_answer(&replies)["confirm"]["token"], "r2");
+    view.update(cx, |view, cx| {
+        view.dismiss_review_mode(cx);
+        view.remote_confirm_review_mode("r2", reply.clone(), cx);
+    });
+    assert_eq!(remote_answer(&replies), stale);
+
+    // Asked, approved on the phone, applied.
+    view.update(cx, |view, cx| {
+        view.remote_set_review_mode(false, Scope::Repository, reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(5));
+    land(&view, cx, confirmation("t4"));
+    assert_eq!(remote_answer(&replies)["confirm"]["token"], "r3");
+    view.update(cx, |view, cx| {
+        view.remote_confirm_review_mode("r3", reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(6));
+    land(
+        &view,
+        cx,
+        ok(json!({
+            "status": "applied", "enabled": false, "scope": "clone", "changed": true,
+            "mode": mode("disabled", "clone", "disabled"),
+        })),
+    );
+    assert_eq!(remote_answer(&replies), json!({"state": "disabled"}));
+    assert_eq!(
+        review(&view, cx),
+        json!({"state": "disabled", "scope": "repository"})
+    );
+
+    // A failure answers the phone instead of leaving it waiting.
+    view.update(cx, |view, cx| {
+        view.remote_set_review_mode(true, Scope::Global, reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(7));
+    land(
+        &view,
+        cx,
+        json!({"schema": SCHEMA, "kind": "response", "ok": false,
+            "error": {"code": "review_mode_busy", "message": "busy"}}),
+    );
+    assert_eq!(
+        remote_answer(&replies),
+        not_ready("Review mode is already being changed; try again in a moment.")
+    );
+    let sent: Vec<Value> = commands(&backend, "prompt")
+        .iter()
+        .map(|command| {
+            let message = command["message"].as_str().unwrap();
+            let json = message.split_once(' ').unwrap().1;
+            serde_json::from_str::<Value>(json).unwrap()["params"].clone()
+        })
+        .collect();
+    backend.stop(&view, cx);
+    assert_eq!(
+        sent,
+        [
+            json!({}),
+            json!({"enabled": false, "scope": "clone"}),
+            json!({"enabled": false, "scope": "clone", "confirmationToken": "t1"}),
+            json!({"enabled": false, "scope": "clone"}),
+            json!({"enabled": false, "scope": "clone"}),
+            json!({"enabled": false, "scope": "clone", "confirmationToken": "t4"}),
+            json!({"enabled": true, "scope": "global"}),
+        ]
+    );
 }
 
 /// Opening a saved session still loads its conversation.
@@ -6497,6 +7216,7 @@ fn compaction_core_paints_with_a_todo_island(cx: &mut TestAppContext) {
             let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
             view.backend.started = true;
             view.todo.apply(vec![gentle_core::tools::TodoTask {
+                id: None,
                 title: "Finish the change".into(),
                 status: "in_progress".into(),
                 note: None,

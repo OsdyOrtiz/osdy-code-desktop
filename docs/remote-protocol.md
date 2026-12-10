@@ -77,37 +77,196 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `start_tab` | `tabId` | `{agentIds: [string]}`. Builds an existing restored tab, so its agents start; does not create tabs. | `not_found`, `not_ready` |
 | `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found`, `not_ready` |
 | `unsubscribe` | `agentId` | `{}` | — |
-| `prompt` | `agentId`, `text` | `{}` once written to the backend, without waiting for its reply. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
+| `get_job_output` | `agentId`, `jobId` (non-empty strings, up to 512 UTF-8 bytes each) | `{output: string, truncated?: true}` | `bad_request`, `not_found`, `not_ready`, `unsupported` |
+| `prompt` | `agentId`, `text`, `attachments?: [uploadId]` (finished uploads, distinct, at most 8; absent or `[]` sends no attachments) | `{}` once written to the backend, without waiting for its reply. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. Attachments go as the desktop composer's do (see Uploads). | `bad_request`, `not_found`, `not_ready` |
 | `stop` | `agentId` | `{}` | `not_found`, `not_ready` |
 | `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` once written to the backend. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. If writing fails, the dialog stays pending. A desktop-only dialog returns `not_found`. | `not_found`, `stale_request`, `bad_request`, `not_ready` |
 | `set_permission_mode` | `agentId`, `mode: "normal" \| "auto" \| "yolo" \| "super-yolo"` | `{mode, persisted}` | `not_found`, `not_ready`, `unsupported` |
+| `set_model` | `agentId`, `model` (a `Model.id`), `provider?` (a `Model.provider`; required when several providers offer that id) | `{model: Model}` once the agent switched | `bad_request`, `not_found`, `not_ready` |
+| `set_thinking_level` | `agentId`, `level` (one of `Composer.thinkingLevels`) | `{level}` once the agent accepted it | `bad_request`, `not_found`, `not_ready` |
+| `compact` | `agentId` | `{}` once the compaction was requested, without waiting for it to end | `not_found`, `not_ready` |
+| `switch_account` | `agentId`, `name` (an `Accounts.accounts[].name`) | `{}` once the extension ran `/osdy-profile <name>`; its confirmation arrives as a `dialog_opened`, the new active account in a `patch` | `bad_request`, `not_found`, `not_ready` |
+| `account_usage` | `agentId`, `name?` (an `Accounts.accounts[].name`; omitted for every account) | `{}` once the extension ran `/osdy-usage`; the usage arrives in a `patch` | `bad_request`, `not_found`, `not_ready` |
+| `set_review_mode` | `agentId`, `enabled: bool`, `scope: "repository" \| "global"` | `{confirm: {text, token}}` when Gentle Shell asks to confirm first (nothing changed yet), or `{state}` once applied | `bad_request`, `not_found`, `not_ready` |
+| `confirm_review_mode` | `agentId`, `token` (from `set_review_mode`'s `confirm`) | `{state}` once applied | `bad_request`, `not_found`, `not_ready` |
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
-| `register_push` | Required `expoToken: string \| null` (`null` stops pushes) | `{}` | `bad_request`, `not_ready` |
+| `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
+| `list_dir` | `agentId`, `path` (relative to the agent's `cwd`; `""` is the `cwd` itself) | `{entries: [Entry], truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
+| `upload_begin` | `agentId`, `name` (the file's name on the phone), `size` (bytes, at most 104857600) | `{uploadId, chunkSize}` (`chunkSize`: most decoded bytes per chunk, 524288) | `bad_request`, `not_ready` |
+| `upload_chunk` | `uploadId`, `offset` (bytes received so far), `data` (base64, at most `chunkSize` bytes decoded) | `{received}` (bytes received so far) | `bad_request`, `not_found`, `not_ready` |
+| `upload_end` | `uploadId` | `{kind: "image" \| "file", name, size}` | `bad_request`, `not_found`, `not_ready` |
+| `upload_cancel` | `uploadId` | `{}`; the upload and its bytes are removed | `bad_request`, `not_found` |
 
-An omitted `expoToken` is a `bad_request`. If the desktop can't save the token, it returns `not_ready`. The request changes only the authenticated device's registration.
+An omitted `expoToken` is a `bad_request`. An omitted or unrecognized `language` defaults to English, so older phones that omit it still get English. The phone re-sends `register_push` with its Expo token and selected `language` when the user changes language. If the desktop can't save the registration, it returns `not_ready`. The request changes only the authenticated device's registration.
 
 Omit `cursor` for the first page of `list_sessions`. Pass `nextCursor` back unchanged for the next page; it is absent on the last page. A cursor is an opaque offset, not a snapshot: the listing can change between requests. A cursor must be a string if present; `null`, an invalid string, or an out-of-range cursor returns `bad_request`. A page that cannot fit the frame limit returns `not_ready`.
 
-Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript events for that agent. Reconnecting requires subscribing again.
+Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript and activity updates for that agent. Reconnecting requires subscribing again.
+
+`get_job_output` requires authentication but not a subscription. It reads that agent's own job through Gentle Shell's bounded `get_job_output` call, not from a path supplied by the phone. The response is plain text (terminal control sequences already stripped by Gentle Shell), with at most the last 20 lines and 16 KiB kept from the end at a UTF-8 boundary. `truncated` is present when Gentle Shell or the bridge cut the output. A known job with no output returns an empty string; an unknown agent or a job the backend can't find returns `not_found`. An unavailable or busy backend returns `not_ready`; a backend that doesn't offer job output returns `unsupported`. Phase 1 does not expose subagent threads: they are a separate structured feed, not a plain output tail.
+
+```json
+{"id":"r8","method":"get_job_output","params":{"agentId":"a3","jobId":"job-7"}}
+{"id":"r8","result":{"output":"Compiling…\nFinished","truncated":true}}
+```
+
+`list_dir` is read-only, requires authentication but not a subscription, and lists one folder level like the desktop's file tree: folders first, then files, each case-insensitively by name. Hidden files are listed; entries ignored by `.gitignore` (including those of parent folders), `.git/info/exclude`, the global git excludes or `.ignore` are not, and neither is `.git`. A symlink to a folder lists as a `dir`. At most the first 500 entries are sent; `truncated` is present when more were left out. `path` uses `/` between folder names, with no leading or trailing `/`, no empty, `.` or `..` names, and no absolute or drive path; any of those returns `bad_request`. A path that doesn't name a listed folder inside the agent's `cwd` (missing, a file, ignored, `.git`, or a symlink resolving outside the `cwd`) returns `not_found`, as does an unknown agent or a `cwd` that no longer exists. A listing that cannot fit the frame limit returns `not_ready`.
+
+```json
+{"id":"r9","method":"list_dir","params":{"agentId":"a3","path":"crates/core"}}
+{"id":"r9","result":{"entries":[{"name":"src","kind":"dir"},{"name":"Cargo.toml","kind":"file"}]}}
+{"id":"r10","method":"list_dir","params":{"agentId":"a3","path":"../secrets"}}
+{"id":"r10","error":{"code":"bad_request","message":"path must be relative to the agent's folder, without empty, . or .. names"}}
+```
+
+`set_model`, `set_thinking_level` and `compact` work like the desktop's model picker, effort slider and context ring, and need authentication but not a subscription. `model`, `provider` and `level` are non-empty strings of at most 512 UTF-8 bytes. `set_model` accepts only a model of the agent's current `Composer.models` list (the desktop's available models), and `set_thinking_level` only a level of the current model's `thinkingLevels`; anything else, including a level for a model without `thinkingLevels` or a model id offered by several providers without `provider`, returns `bad_request`. Choosing the model or level already selected returns it without asking the agent. If the agent refuses or fails the change, the response is `not_ready` and the selection stays as it was, so the phone reverts its optimistic change. A model change can change the thinking levels and the level; the new values arrive in the next `patch`. `compact` returns `not_ready` while a compaction is already running; its progress and result arrive as `Composer.compacting` and conversation items.
+
+```json
+{"id":"m1","method":"set_model","params":{"agentId":"a3","model":"claude-sonnet-4-5","provider":"anthropic"}}
+{"id":"m1","result":{"model":{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"}}}
+{"id":"t1","method":"set_thinking_level","params":{"agentId":"a3","level":"high"}}
+{"id":"t1","result":{"level":"high"}}
+{"id":"t2","method":"set_thinking_level","params":{"agentId":"a3","level":"max"}}
+{"id":"t2","error":{"code":"bad_request","message":"The model does not support the thinking level \"max\""}}
+{"id":"c1","method":"compact","params":{"agentId":"a3"}}
+{"id":"c1","result":{}}
+```
+
+`switch_account` and `account_usage` work like the desktop's Codex accounts picker and plan-limits popover, through the osdy-gentle extension's own commands, and need authentication but not a subscription. `name` is a non-empty string of at most 512 UTF-8 bytes and must be exactly the `name` of a row in the agent's current `accounts`; an unknown name, or a row whose name the feed cut or that holds a line break, returns `bad_request` and nothing is sent. `switch_account` on the account already active returns `{}` without running anything, as the picker just closes. Otherwise the desktop checks that the agent's Gentle Shell lists the extension's command before sending it (a missing command is never sent as a chat message), then runs `/osdy-profile <name>`; the extension asks to confirm in its own dialog, which reaches the phone as an ordinary `dialog_opened`. `account_usage` with a `name` runs `/osdy-usage <name>`; without one it refreshes every account (`/osdy-usage --all`, as the popover's Refresh button), returning `{}` without starting another while such a refresh runs. The usage text arrives as `Account.usage` in a later `patch`. Without the accounts feed, or when the extension's command is missing, the response is `not_ready` with `The Osdy Gentle extension is not available`; a backend that is not running or doesn't run the command returns `not_ready` too.
+
+```json
+{"id":"a1","method":"switch_account","params":{"agentId":"a3","name":"Personal"}}
+{"id":"a1","result":{}}
+{"id":"a2","method":"account_usage","params":{"agentId":"a3","name":"Personal"}}
+{"id":"a2","result":{}}
+{"id":"a3","method":"switch_account","params":{"agentId":"a3","name":"Nobody"}}
+{"id":"a3","error":{"code":"bad_request","message":"Unknown account \"Nobody\""}}
+```
+
+`set_review_mode` and `confirm_review_mode` change the review mode (receipt-driven development) as the desktop's review chip does, and need authentication but not a subscription. A change takes two steps: `set_review_mode` returns `confirm` with Gentle Shell's confirmation `text` (its title, then a blank line and its message when it has one; at most 16 KiB, keeping the start) and an opaque `token`, and nothing is written yet; the desktop shows the same confirmation. The phone shows `text` and sends `confirm_review_mode` with the `token` only when the user approves; declining sends nothing. `token` is a non-empty string of at most 512 UTF-8 bytes and is valid only for the latest confirmation: once the desktop user answers it, a newer `set_review_mode` replaces it, or the switch moved meanwhile (Gentle Shell then asks again and nothing is written), the response is `bad_request` and the phone starts over with `set_review_mode`. A machine-wide off wins over a repository's on, which Gentle Shell's confirmation says. Without `review` (the agent's Gentle Shell doesn't offer the switch or has no `gentle-ai`), while another change is running, or when Gentle Shell fails or doesn't answer, the response is `not_ready`.
+
+```json
+{"id":"v1","method":"set_review_mode","params":{"agentId":"a3","enabled":false,"scope":"repository"}}
+{"id":"v1","result":{"confirm":{"text":"Turn review mode off for this repository?\n\nReviews stop here; other repositories keep theirs.","token":"r1"}}}
+{"id":"v2","method":"confirm_review_mode","params":{"agentId":"a3","token":"r1"}}
+{"id":"v2","result":{"state":"disabled"}}
+{"id":"v3","method":"confirm_review_mode","params":{"agentId":"a3","token":"r1"}}
+{"id":"v3","error":{"code":"bad_request","message":"Unknown or stale confirmation token; ask again with set_review_mode"}}
+```
 
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
 
+### Uploads
+
+A phone attaches images and files to a `prompt` by uploading them first, in chunks that keep each frame under 1 MiB. Uploads require authentication and belong to the connection: their ids mean nothing on another connection.
+
+1. `upload_begin` with the agent the prompt will go to, the file's name and its exact size. The desktop answers an `uploadId` and the `chunkSize`.
+2. `upload_chunk` in order: each chunk's `offset` is the `received` the previous one returned (`0` first), carries at most `chunkSize` decoded bytes, and never goes past `size`. A gap, a repeated or past offset, data that isn't base64, an oversized chunk or one past `size` returns `bad_request` and changes nothing, so the phone can resend the right chunk.
+3. `upload_end` once `received` equals `size` (earlier returns `bad_request`). The result says how the desktop will send it: `image` if the bytes are an image the desktop composer accepts (PNG, JPEG, GIF or WebP, detected from the bytes, not the name; BMP and TIFF are converted to PNG) of at most 20 MiB, otherwise `file`. `name` is the name the desktop stored, which may differ from the one sent (see below).
+4. `prompt` with `attachments: [uploadId, …]`. The desktop sends it as its own composer does: images go with the message (a model without image input refuses them with `bad_request` and the desktop composer's warning, and nothing is sent); files are named by path in an `Attached files:` block after the text, which may be empty. Unknown, unfinished or another agent's uploads return `bad_request` and nothing is sent. Once the prompt is sent, its uploads leave the connection: they can't be referenced or cancelled again. If the prompt fails, they stay and the phone can send it again.
+
+`upload_cancel` removes an upload that no prompt has carried yet. At most 8 uploads may wait for a prompt on a connection; another `upload_begin` returns `bad_request` until one is sent or cancelled. A desktop without a data folder, or one that can't write the upload, returns `not_ready`.
+
+The desktop stores each upload under its data folder, in `remote-uploads/<connection>-<n>/<name>`, never at a path the phone chose. `name` keeps only the last `/` or `\` component of the phone's name, replaces control characters, line separators and `: * ? " < > |` with `_`, trims surrounding spaces and trailing dots, keeps at most 255 UTF-8 bytes, and becomes `attachment` when nothing is left (so `..` never names a folder).
+
+**Retention.** An image's file is removed when the upload ends; the image stays in memory until the prompt is sent or the connection ends. When the connection ends, uploads no prompt carried are removed. Files a prompt carried stay for the agent to read; when remote access starts, the desktop removes whatever in `remote-uploads` is 7 days old or older.
+
+```json
+{"id":"r10","method":"upload_begin","params":{"agentId":"a3","name":"report.pdf","size":700000}}
+{"id":"r10","result":{"uploadId":"u1","chunkSize":524288}}
+{"id":"r11","method":"upload_chunk","params":{"uploadId":"u1","offset":0,"data":"JVBERi0xLjcK…"}}
+{"id":"r11","result":{"received":524288}}
+{"id":"r12","method":"upload_chunk","params":{"uploadId":"u1","offset":524288,"data":"…"}}
+{"id":"r12","result":{"received":700000}}
+{"id":"r13","method":"upload_end","params":{"uploadId":"u1"}}
+{"id":"r13","result":{"kind":"file","name":"report.pdf","size":700000}}
+{"id":"r14","method":"prompt","params":{"agentId":"a3","text":"Summarize this","attachments":["u1","u2"]}}
+{"id":"r14","result":{}}
+```
+
 ## Push notifications
 
-With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body is “needs you” or “finished”, and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. Browser and canvas floating agents can trigger pushes without appearing in `list_agents`. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
+With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body uses the recipient's registered language (“needs you” or “finished” in English, “te necesita” or “terminó” in Spanish), and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. Browser and canvas floating agents can trigger pushes without appearing in `list_agents`. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
 
 ## Events
 
 | Event | Data | When |
 | --- | --- | --- |
 | `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
-| `snapshot` | `{agentId, epoch, omitted, items: [Item]}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
-| `patch` | `{agentId, epoch, from, items: [Item], running}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
+| `snapshot` | `{agentId, epoch, omitted, items: [Item], activity?: Activity, git?: Git, composer?: Composer, accounts?: Accounts, review?: Review}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
+| `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity, git?: Git, composer?: Composer, accounts?: Accounts \| null, review?: Review \| null}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running`, `activity`, `git`, `composer`, `accounts` or `review` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
 | `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled, including when the agent exits or restarts. |
 
+Phase 1 adds `activity` to the subscription's existing frames so it shares the conversation epoch, coalescing and frame fitting without a second stream. A supporting desktop includes it in every `snapshot`; a `patch` includes it only if the view changed since the last delivered frame. Replace all three lists when it appears; absence on a patch leaves them unchanged. On a snapshot, absence means the desktop does not provide live activity. An object with three empty arrays is a real empty view. The desktop samples the live state at subscribe and about every 500 ms thereafter. Old phones ignore the unknown field.
+
+```json
+{"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"activity":{"subagents":[{"id":"task-2","name":"reviewer","status":"running","model":"example-model","lastStep":"writing","elapsedMs":4500}],"jobs":[{"id":"job-7","label":"cargo test","status":"running","startedAt":1730000000000}],"todos":[{"id":1,"title":"Run tests","status":"in_progress","note":"Check the core crate first"}]}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"activity":{"subagents":[],"jobs":[],"todos":[]}}}
+```
+
+Phase 2 adds `git` the same way: the branch and working-tree changes of the agent's `cwd`, as the desktop's branch label and change list last read them (at the agent's start, after a turn or a file edit, and when the desktop window is activated). A supporting desktop includes it in every `snapshot`; a `patch` includes it only if it changed since the last delivered frame, and its absence leaves the phone's copy unchanged. On a snapshot, absence means the desktop does not provide Git state. Old phones ignore the unknown field.
+
+```json
+{"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"activity":{"subagents":[],"jobs":[],"todos":[]},"git":{"branch":"main","changes":[{"path":"src/main.rs","status":"modified","added":3,"removed":1},{"path":"logo.png","status":"added"},{"path":"notes.md","status":"untracked","added":12,"removed":0}]}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"git":{"branch":null,"changes":[]}}}
+```
+
+Phase 3 adds `composer` the same way: the model, thinking level, context use, compaction and plan limits the desktop's composer bar shows for the agent. A supporting desktop includes it in every `snapshot`; a `patch` includes it, whole, only if it changed since the last delivered frame, and its absence leaves the phone's copy unchanged. On a snapshot, absence means the desktop does not provide composer state. Old phones ignore the unknown field.
+
+```json
+{"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"composer":{"models":[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"},{"id":"gpt-5","name":"GPT-5","provider":"openai-codex"}],"model":{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"},"thinkingLevels":["off","minimal","low","medium","high"],"thinkingLevel":"medium","context":{"tokens":51234,"window":200000,"percent":26},"compacting":false,"plan":{"name":"plus","windows":[{"label":"5-hour limit","percent":42,"resetsAt":1730003600000},{"label":"Weekly · all models","percent":9}]}}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"composer":{"models":[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"}],"model":{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"},"thinkingLevels":["off","minimal","low","medium","high"],"thinkingLevel":"high","context":{"tokens":51234,"window":200000,"percent":26},"compacting":true}}}
+```
+
+Phase 4 adds `accounts` and `review` the same way, but each only while the desktop has it: `accounts` while the agent's osdy-gentle extension publishes its Codex accounts feed, `review` while the agent's Gentle Shell offers the review switch and the desktop has read it. A `snapshot` without them means the phone hides that feature (or shows it as not available). A `patch` includes one, whole, only if it changed since the last delivered frame; `null` means it is no longer available, and absence leaves the phone's copy unchanged. Old phones ignore the unknown fields.
+
+```json
+{"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"accounts":{"active":"Work account","accounts":[{"name":"Work account","active":true,"binding":"Daily","usage":"5h 68% left · weekly 91% left"},{"name":"Personal","active":false}]},"review":{"state":"enabled","scope":"default"}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"review":{"state":"enabled","scope":"default","changing":true}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"accounts":null}}
+```
+
 ## Types
+
+**Activity:** `{subagents: [Subagent], jobs: [Job], todos: [Todo], truncated?: true}`. Each list keeps at most its first 32 desktop entries. Text is capped at 512 UTF-8 bytes, keeping the start. Subagent and job ids are opaque strings and are never cut; an entry with an empty or oversized id is omitted. `truncated` appears if a list or field was cut, an entry was skipped, or the upstream todo feed reported truncation. Activity is kept even when older transcript items must be omitted to fit the frame.
+
+| Type | Fields |
+| --- | --- |
+| `Subagent` | `id`, `name` (the helper's role), `status` (as reported by Gentle Shell), `model?`, `lastStep?`, `elapsedMs?`. Elapsed is real run time as of the sample (final duration once the end time is known); omitted unless the desktop has a recorded start time. No limit is inferred. |
+| `Job` | `id`, `label` (the command or display label), `status: "running" \| "exited"`, `startedAt?`, `endedAt?` (Unix milliseconds), `exitCode?` (integer or `null` if a code-less exit was explicitly recorded). Timestamps and exit code are omitted if unreported. Gentle Shell's job projection does not report cwd; the agent's cwd is not a substitute. |
+| `Todo` | `id` (the backend's numeric task id), `title`, `status: "pending" \| "in_progress" \| "done" \| "blocked" \| "dropped"`, `note?`. Rows without an id or a supported status are omitted. |
+
+**Git:** `{branch: string | null, changes: [Change], truncated?: true}`. `branch` is `null` on a detached HEAD, outside a Git repository, or before the desktop's first read; outside a repository `changes` is empty. `changes` keeps the desktop's order and at most its first 100 entries. A branch name over 512 UTF-8 bytes keeps its start; a change whose path is over 512 bytes is omitted. `truncated` appears if the list or the branch was cut or a change was omitted.
+
+| Type | Fields |
+| --- | --- |
+| `Change` | `path` (relative to the repository's top level, `/`-separated), `status: "modified" \| "added" \| "deleted" \| "renamed" \| "untracked"`, `added?`, `removed?` (line counts against `HEAD`; an untracked file counts its lines as added and `0` removed). Counts are omitted for binary files and when unknown. A rename lists its new path; a copy lists its new path as `added`. As in the desktop's change list, a merge conflict shows as the side's change (usually `modified`). |
+| `Entry` | `name`, `kind: "dir" \| "file"` |
+
+**Composer:** `{models: [Model], model: Model | null, thinkingLevels?: [string], thinkingLevel?: string, context?: Context, compacting: bool, plan?: Plan, truncated?: true}`.
+
+- `models` lists the models the desktop's model picker offers, in its order (the selected model first), at most 200. `model` is the selected one, `null` when the agent hasn't reported it. Model ids and providers are never cut: a model whose id or provider is over 512 UTF-8 bytes is left out (and `model` is `null` if it is the selected one).
+- `thinkingLevels` and `thinkingLevel` appear only when the selected model thinks, as the desktop shows the effort control only then. `thinkingLevels` lists the levels the model accepts, lowest to highest (at most 16), for example `off`, `minimal`, `low`, `medium`, `high`, plus `xhigh` or `max` for models that support them. `thinkingLevel` is the selected level.
+- `context` appears when the desktop shows the context ring. `compacting` is `true` while a compaction (by `compact`, the desktop, or the agent itself) runs.
+- `plan` appears when the selected model's provider reports subscription windows, as the desktop's plan-limits chip shows them. Legacy limit notices aren't included.
+- Display text (model names, the plan name and window labels) keeps its first 512 UTF-8 bytes. `truncated` appears if a list or field was cut or an entry was left out.
+
+| Type | Fields |
+| --- | --- |
+| `Model` | `id`, `name` (the picker's label), `provider?` (omitted when the agent reports none). Send `id` and `provider` back in `set_model`. |
+| `Context` | `tokens?` (tokens in use), `window?` (the context window's size in tokens), `percent?` (integer percent used, as the ring shows it), `estimated?: true` (the numbers are compaction's estimate; the desktop prefixes them with `~`). Unknown numbers are omitted. |
+| `Plan` | `name?` (the plan, such as `plus`), `windows: [PlanWindow]` shortest first, at most 16. |
+| `PlanWindow` | `label` (in the desktop's language, such as `5-hour limit`), `percent` (integer 0–100 used), `resetsAt?` (Unix milliseconds; omitted when unknown). |
+
+**Accounts:** `{active: string | null, accounts: [Account], truncated?: true}`, the osdy-gentle extension's Codex accounts feed as the desktop's account picker shows it. `active` is the active account's name, `null` when none is. The list keeps the feed's order and at most its first 50 rows; `active` and each text keep their first 64 characters. `truncated` appears if a row or a text was cut. There are no ids, emails, plans or percentages: `usage` is the extension's own display text.
+
+| Type | Fields |
+| --- | --- |
+| `Account` | `name`, `active: bool`, `binding?` (the model profile bound to the account), `usage?` (the extension's usage text, such as `5h 68% left`; omitted until it has one). Send `name` back in `switch_account` and `account_usage`. |
+
+**Review:** `{state: "enabled" | "disabled" | "unknown", scope?: "default" | "global" | "repository", changing?: true}`, the review mode as the desktop's review chip shows it. `state` is whether reviews run for the agent's folder; `unknown` means Gentle Shell could not read it (it fails closed). `scope` is what decided it: nothing (`default`, on), the machine-wide setting (`global`, which wins over the repository's), or this repository's setting (`repository`); omitted when unknown. `changing` appears while a change is on its way to Gentle Shell.
 
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 
@@ -166,7 +325,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | --- | --- |
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
-| `not_found` | The workspace, tab, agent, session or request doesn't exist. |
+| `not_found` | The workspace, tab, agent, session, job or request doesn't exist. |
 | `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |

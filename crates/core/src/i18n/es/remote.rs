@@ -1,7 +1,8 @@
-//! Spanish text of Configuration › Devices (Osdy Code Go).
+//! Spanish text of Configuration › Devices and push notifications (Osdy Code Go).
 
 pub(super) fn lookup(en: &str) -> Option<&'static str> {
     Some(match en {
+        "finished" => "terminó",
         "Remote access" => "Acceso remoto",
         "Follow your agents from Osdy Code Go" => "Seguí a tus agentes desde Osdy Code Go",
         "Listen for Osdy Code Go" => "Escuchar a Osdy Code Go",
@@ -47,7 +48,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Escanealo desde tu teléfono y permitilo en esta computadora."
         }
         "Turn on Osdy Code Go first." => "Primero activá Osdy Code Go.",
-        "Download the APK" => "Descargar el APK",
+        "Get the APK on your phone" => "Bajar el APK al teléfono",
+        "Hide the APK code" => "Ocultar el código del APK",
+        "Scan with your phone's camera" => "Escaneá con la cámara del teléfono",
+        "It opens the latest Osdy Code Go release on GitHub: download the APK there." => {
+            "Abre la última versión de Osdy Code Go en GitHub: descargá el APK desde ahí."
+        }
         "Osdy Code Go for Android, latest release" => "Osdy Code Go para Android, última versión",
         "Scan with Osdy Code Go" => "Escaneá con Osdy Code Go",
         "Waiting for the phone…" => "Esperando al teléfono…",

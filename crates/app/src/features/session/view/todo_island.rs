@@ -480,6 +480,7 @@ mod tests {
     #[test]
     fn todo_island_height_counts_rows_notes_and_gaps() {
         let task = |status: &str, note: Option<&str>| gentle_core::tools::TodoTask {
+            id: None,
             title: "Task".into(),
             status: status.into(),
             note: note.map(str::to_string),
