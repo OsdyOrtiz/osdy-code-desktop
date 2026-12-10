@@ -95,6 +95,8 @@ enum UsageState {
 enum UsageText {
     Key(&'static str),
     Detail(&'static str, String),
+    /// An HTTP status the app itself read, in place of `{detail}`.
+    HttpStatus(&'static str, u16),
     PathError(String, String),
     External(String),
 }
@@ -111,6 +113,7 @@ impl UsageText {
         match self {
             Self::Key(key) => t(key).to_string(),
             Self::Detail(key, detail) => t(key).replace("{detail}", detail),
+            Self::HttpStatus(key, status) => t(key).replace("{detail}", &status.to_string()),
             Self::PathError(path, error) => gentle_core::i18n::fill(
                 t("Could not read {path}: {error}"),
                 &[("path", path), ("error", error)],

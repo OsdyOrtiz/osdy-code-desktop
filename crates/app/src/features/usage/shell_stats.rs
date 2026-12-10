@@ -123,6 +123,7 @@ pub(super) fn shell_notes(stats: &UsageStats) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use gentle_core::remote::usage::Stats;
     use gentle_core::usage::stats::StatsRange;
     use gentle_core::usage::time::{DAY, days_from_civil};
     use pi_rpc::desktop_rpc::{DesktopRecord, SCHEMA, UsageStats, decode_payload};
@@ -253,6 +254,41 @@ mod tests {
             data.as_object_mut().unwrap().remove("byProvider");
         });
         assert!(!has_day_cost(&older_empty));
+    }
+
+    /// The `u1` example in docs/remote-protocol.md is what the Shell path
+    /// sends for this 7-day answer, field for field.
+    #[test]
+    fn the_documented_u1_stats_are_what_the_shell_path_sends() {
+        let doc = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/remote-protocol.md"
+        ));
+        let line = doc
+            .lines()
+            .find(|line| line.starts_with(r#"{"id":"u1","result":"#))
+            .unwrap();
+        let expected: serde_json::Value = serde_json::from_str(line).unwrap();
+        let shell = stats(serde_json::json!({
+            "range": "7d", "scope": "all",
+            "totals": { "sessions": 3, "messages": 4, "inputTokens": 1310, "outputTokens": 155, "cacheReadTokens": 1000, "cacheWriteTokens": 200, "totalTokens": 2665, "cost": 1.76 },
+            "byModel": [{ "model": "gpt-5.5", "messages": 4, "tokens": 2665, "cost": 1.76, "share": 1 }],
+            "byDay": [{ "day": "2026-10-08", "tokens": 300, "cost": 0.25 }, { "day": "2026-10-09", "tokens": 2365, "cost": 1.51 }],
+            "byProvider": [{ "provider": "openai-codex", "messages": 4, "tokens": 2665, "cost": 1.76, "share": 1 }],
+            "byProject": [{ "name": "project", "sessions": 3, "messages": 4, "tokens": 2665, "cost": 1.76 }],
+            "truncated": { "byModel": false, "byDay": false, "byProvider": false, "byProject": false }
+        }));
+        let now = (days_from_civil(2026, 10, 9) * DAY + 12 * 3600) * 1000;
+        let summary = shell_summary(&shell, StatsRange::Week, now, 0);
+        let notes = shell_notes(&shell).into_iter().map(String::from).collect();
+        let actual = serde_json::to_value(Stats::bounded(
+            &summary,
+            StatsRange::Week,
+            has_day_cost(&shell),
+            notes,
+        ))
+        .unwrap();
+        assert_eq!(actual, expected["result"]["stats"]);
     }
 
     fn stats_with(edit: impl FnOnce(&mut serde_json::Value)) -> UsageStats {

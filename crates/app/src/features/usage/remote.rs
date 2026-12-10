@@ -165,10 +165,7 @@ async fn legacy(cx: &mut AsyncApp) -> Subscription {
 /// Shell's error, a network or file error), which stays on the desktop.
 fn wire_text(text: &UsageText, fallback: &'static str) -> String {
     match text {
-        UsageText::Key(_) => text.render(),
-        UsageText::Detail(_, status) if status.bytes().all(|byte| byte.is_ascii_digit()) => {
-            text.render()
-        }
+        UsageText::Key(_) | UsageText::HttpStatus(..) => text.render(),
         UsageText::Detail(..) | UsageText::PathError(..) | UsageText::External(_) => {
             crate::shared::i18n::t(fallback).to_string()
         }
@@ -435,11 +432,21 @@ mod tests {
                     CardState::Failed(UsageText::External(PRIVATE.into())),
                     "Usage could not be read for this provider.",
                 ),
+                // Only a status the app read is one; digits or nothing in a
+                // passed-through detail are not.
+                (
+                    CardState::Failed(UsageText::Detail("Network error: {detail}", String::new())),
+                    "Usage could not be read for this provider.",
+                ),
+                (
+                    CardState::Failed(UsageText::Detail("Network error: {detail}", "503".into())),
+                    "Usage could not be read for this provider.",
+                ),
                 // App-owned notes, a status code included, still say why.
                 (
-                    CardState::Failed(UsageText::Detail(
+                    CardState::Failed(UsageText::HttpStatus(
                         "Usage request failed (HTTP {detail}).",
-                        "503".into(),
+                        503,
                     )),
                     "Usage request failed (HTTP 503).",
                 ),

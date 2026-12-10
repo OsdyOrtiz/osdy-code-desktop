@@ -71,9 +71,9 @@ pub(super) fn run_fetch(fetch: Fetch, now: i64) -> CardState {
                 Ok((401 | 403, None)) => {
                     CardState::SignIn("ChatGPT rejected the stored token — sign in again.".into())
                 }
-                Ok((status, None)) => CardState::Failed(UsageText::Detail(
+                Ok((status, None)) => CardState::Failed(UsageText::HttpStatus(
                     "Usage request failed (HTTP {detail}).",
-                    status.to_string(),
+                    status,
                 )),
                 Err(error) => CardState::Failed(error),
             }
@@ -103,13 +103,13 @@ pub(super) fn run_fetch(fetch: Fetch, now: i64) -> CardState {
                 Ok((401 | 403, None)) => CardState::SignIn(
                     "NaN rejected the API key — set it again in Providers.".into(),
                 ),
-                Ok((status @ 300..=399, None)) => CardState::Failed(UsageText::Detail(
+                Ok((status @ 300..=399, None)) => CardState::Failed(UsageText::HttpStatus(
                     "Refused a redirect from the quota endpoint (HTTP {detail}).",
-                    status.to_string(),
+                    status,
                 )),
-                Ok((status, None)) => CardState::Failed(UsageText::Detail(
+                Ok((status, None)) => CardState::Failed(UsageText::HttpStatus(
                     "Quota request failed (HTTP {detail}).",
-                    status.to_string(),
+                    status,
                 )),
                 Err(error) => CardState::Failed(error),
             }

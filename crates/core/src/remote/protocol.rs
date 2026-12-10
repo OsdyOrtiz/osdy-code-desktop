@@ -240,8 +240,7 @@ impl Request {
         let Some(name) = named else {
             return Err(reject(bad("A request needs a string \"method\"")));
         };
-        let params = frame.get("params").cloned().unwrap_or(Value::Null);
-        let method = Method::parse(name, params).map_err(reject)?;
+        let method = Method::parse(name, frame.get("params").cloned()).map_err(reject)?;
         Ok(Self {
             id: request_id.to_owned(),
             method,
@@ -250,7 +249,10 @@ impl Request {
 }
 
 impl Method {
-    fn parse(name: &str, params: Value) -> Result<Self, (ErrorCode, String)> {
+    /// `params` is `None` when the frame omits it.
+    fn parse(name: &str, params: Option<Value>) -> Result<Self, (ErrorCode, String)> {
+        let omitted = params.is_none();
+        let params = params.unwrap_or(Value::Null);
         Ok(match name {
             "pair" => {
                 let PairParams {
@@ -383,8 +385,9 @@ impl Method {
                 Self::AccountUsage { agent_id, name }
             }
             "usage_stats" => {
-                // Every param is optional, so the phone may omit them all.
-                let params = if params.is_null() { json!({}) } else { params };
+                // Every param is optional, so the phone may omit them all;
+                // a present `params` (`null` included) must be an object.
+                let params = if omitted { json!({}) } else { params };
                 let UsageStatsParams { range, refresh } = parse_object_params(params)?;
                 let range = match range {
                     None => StatsRange::All,
@@ -1481,11 +1484,22 @@ mod tests {
     }
 
     #[test]
+    fn usage_stats_rejects_explicit_null_params() {
+        let error =
+            Request::parse(r#"{"id":"u","method":"usage_stats","params":null}"#).unwrap_err();
+        assert_eq!(error.id.as_deref(), Some("u"));
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert_eq!(error.message, "params must be an object");
+    }
+
+    #[test]
     fn new_remote_methods_reject_positional_params() {
         for (method, params) in [
             ("usage_stats", json!([])),
             ("usage_stats", json!(["7d", true])),
+            ("usage_stats", json!(null)),
             ("new_session", json!(["w1"])),
+            ("new_session", json!(null)),
         ] {
             let error = parse(json!({"id": "p", "method": method, "params": params})).unwrap_err();
             assert_eq!(error.id.as_deref(), Some("p"), "{method} {params}");
