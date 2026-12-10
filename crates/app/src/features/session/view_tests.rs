@@ -4964,10 +4964,10 @@ fn a_phone_prompt_carries_attachments_like_the_composer(cx: &mut TestAppContext)
     let composer = view.read_with(cx, |view, _| {
         view.prompt_message("look", std::slice::from_ref(&file))
     });
-    assert_eq!(
-        composer,
-        "look\n\nAttached files:\n- /tmp/remote-uploads/c1-1/notes.txt"
-    );
+    // The composer names the file as this tab's backend reads it (relative
+    // to the tab's folder when it is inside it); the phone must match it.
+    assert!(composer.starts_with("look\n\nAttached files:\n- "));
+    assert!(composer.ends_with("remote-uploads/c1-1/notes.txt"));
     view.update(cx, |view, cx| {
         assert_eq!(
             view.remote_prompt("plain".into(), Vec::new(), &[], cx),
@@ -5605,6 +5605,7 @@ fn phone_model_effort_and_compaction_use_the_desktop_rpcs(cx: &mut TestAppContex
     backend.stop(&view, cx);
 }
 
+#[cfg(unix)]
 fn remote_answer(
     replies: &std::sync::mpsc::Receiver<crate::features::remote::InventoryReply>,
 ) -> Value {
