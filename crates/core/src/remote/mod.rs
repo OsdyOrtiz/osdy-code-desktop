@@ -10,6 +10,7 @@ pub mod folders;
 pub mod git;
 pub mod inventory;
 pub mod pairing;
+pub mod profiles;
 pub mod protocol;
 pub mod push;
 pub mod review;

@@ -88,7 +88,7 @@ impl OrchestratorMode {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "organic" => Some(Self::Organic),
             "full-delegation" => Some(Self::FullDelegation),

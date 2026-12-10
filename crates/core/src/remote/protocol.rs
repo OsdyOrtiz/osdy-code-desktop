@@ -14,6 +14,7 @@ use super::activity::{Activity, valid_id};
 use super::composer::{Composer, Model};
 use super::folders;
 use super::git::Git;
+use super::profiles;
 use super::review::{self, Review};
 use super::uploads;
 use super::usage;
@@ -159,6 +160,16 @@ pub enum Method {
     },
     NewSession {
         workspace_id: String,
+    },
+    /// The agent's model profiles, as the desktop's Profiles screen shows
+    /// them.
+    GetProfiles {
+        agent_id: String,
+    },
+    /// One of the Profiles screen's operations, for the agent's session.
+    ProfileAction {
+        agent_id: String,
+        action: profiles::Action,
     },
     /// `None` stops pushes to this device.
     RegisterPush {
@@ -438,6 +449,14 @@ impl Method {
             "new_session" => Self::NewSession {
                 workspace_id: parse_object_params::<NewSessionParams>(params)?.workspace_id,
             },
+            "get_profiles" => Self::GetProfiles {
+                agent_id: parse_object_params::<AgentParams>(params)?.agent_id,
+            },
+            "profile_action" => {
+                let (agent_id, action) =
+                    profiles::parse_action(params).map_err(|message| bad(&message))?;
+                Self::ProfileAction { agent_id, action }
+            }
             "register_push" => {
                 let PushParams {
                     expo_token,
@@ -1343,6 +1362,21 @@ mod tests {
                 },
             ),
             (
+                json!({"id": "1", "method": "get_profiles", "params": {"agentId": "a3"}}),
+                Method::GetProfiles {
+                    agent_id: "a3".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "profile_action", "params": {"agentId": "a3", "op": "delete", "profile": "fast"}}),
+                Method::ProfileAction {
+                    agent_id: "a3".into(),
+                    action: profiles::Action::Delete {
+                        profile: "fast".into(),
+                    },
+                },
+            ),
+            (
                 json!({"id": "1", "method": "usage_stats"}),
                 Method::UsageStats {
                     range: StatsRange::All,
@@ -1526,6 +1560,21 @@ mod tests {
             let error =
                 parse(json!({"id": "n", "method": "new_session", "params": params})).unwrap_err();
             assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
+        }
+    }
+
+    #[test]
+    fn profile_methods_reject_malformed_params() {
+        for (method, params) in [
+            ("get_profiles", json!({})),
+            ("get_profiles", json!(["a3"])),
+            ("profile_action", json!({"agentId": "a3"})),
+            ("profile_action", json!({"agentId": "a3", "op": "fly"})),
+            ("profile_action", json!(["a3", "unlink"])),
+        ] {
+            let error = parse(json!({"id": "p", "method": method, "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("p"), "{method} {params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{method} {params}");
         }
     }
 
