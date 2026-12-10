@@ -28,6 +28,32 @@ impl ProfilesView {
         }
     }
 
+    /// The efforts one row's menu is limited to (`None`: every level); the
+    /// every-agent row offers only what all its agents' models support.
+    pub(in crate::features::profiles) fn effort_supported(
+        &self,
+        key: &str,
+    ) -> Option<Vec<&'static str>> {
+        if key == ALL_ROW {
+            let known: Vec<Vec<&str>> = self
+                .names
+                .iter()
+                .filter_map(|n| {
+                    self.supported_levels(self.draft.get(n).and_then(|e| e.model.as_deref()))
+                })
+                .collect();
+            (!known.is_empty()).then(|| {
+                THINKING_LEVELS
+                    .iter()
+                    .copied()
+                    .filter(|l| known.iter().all(|k| k.contains(l)))
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            self.supported_levels(self.draft.get(key).and_then(|e| e.model.as_deref()))
+        }
+    }
+
     /// The value one row shows; the every-agent row shows the shared value or
     /// "mixed".
     pub(super) fn current_value(
@@ -111,24 +137,7 @@ impl ProfilesView {
                 .child(t("follows model"))
                 .into_any_element();
         }
-        let supported = if key == ALL_ROW {
-            let known: Vec<Vec<&str>> = self
-                .names
-                .iter()
-                .filter_map(|n| {
-                    self.supported_levels(self.draft.get(n).and_then(|e| e.model.as_deref()))
-                })
-                .collect();
-            (!known.is_empty()).then(|| {
-                THINKING_LEVELS
-                    .iter()
-                    .copied()
-                    .filter(|l| known.iter().all(|k| k.contains(l)))
-                    .collect::<Vec<_>>()
-            })
-        } else {
-            self.supported_levels(model.as_deref())
-        };
+        let supported = self.effort_supported(key);
         let current = self.current_value(key, |e| &e.thinking);
         let label = match &current {
             Ok(Some(level)) => match &supported {

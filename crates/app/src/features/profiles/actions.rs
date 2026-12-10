@@ -597,6 +597,14 @@ impl ProfilesView {
     pub(super) fn submit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mode) = self.name_mode else { return };
         let answer = self.name_input.read(cx).value().trim().to_string();
+        self.name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.apply_name(mode, answer, cx);
+    }
+
+    /// New, Duplicate or Rename with the name entered (trimmed), on the
+    /// shown profile.
+    pub(super) fn apply_name(&mut self, mode: NameMode, answer: String, cx: &mut Context<Self>) {
         let current = self.selected.clone().unwrap_or_default();
         let result = match mode {
             NameMode::New if answer.is_empty() => {
@@ -628,8 +636,6 @@ impl ProfilesView {
                 .map(|f| (f, answer.clone()))
                 .map_err(|error| ProfileText::store_error(error.into_parts())),
         };
-        self.name_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
         match result {
             Err(error) => self.say(error, Tone::Bad),
             Ok((next, name)) => {
@@ -762,19 +768,11 @@ impl ProfilesView {
         let (Some(name), Some(env)) = (self.selected.clone(), self.env.clone()) else {
             return;
         };
-        let Some(config) = self.file.get(&name) else {
-            return;
-        };
-        let text = match ProfilesFile::export(&name, config) {
-            Ok(text) => text,
-            Err(error) => {
-                self.say(
-                    profile_msg!(
-                        "Profile not exported: {error}",
-                        error = ProfileText::store_error(error.into_parts())
-                    ),
-                    Tone::Bad,
-                );
+        let text = match self.exported(&name) {
+            None => return,
+            Some(Ok(text)) => text,
+            Some(Err(error)) => {
+                self.say(error, Tone::Bad);
                 cx.notify();
                 return;
             }
@@ -812,6 +810,18 @@ impl ProfilesView {
             });
         })
         .detach();
+    }
+
+    /// The saved profile `name` as an export, or why it cannot be; `None`
+    /// when there is no such profile.
+    pub(super) fn exported(&self, name: &str) -> Option<Result<String, ProfileText>> {
+        let config = self.file.get(name)?;
+        Some(ProfilesFile::export(name, config).map_err(|error| {
+            profile_msg!(
+                "Profile not exported: {error}",
+                error = ProfileText::store_error(error.into_parts())
+            )
+        }))
     }
 
     /// Save pending edits, then read a profile export the user picks and

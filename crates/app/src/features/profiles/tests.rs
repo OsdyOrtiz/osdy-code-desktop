@@ -34,16 +34,16 @@ use super::pins::{
     local_pin_write, pin_status_at, renamed_pin_write, repo_pin_write, rpc_pin_status, write_pin,
 };
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("gsg-profiles-{tag}-{}", unique_token()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
 
-    fn env(&self) -> Env {
+    pub(super) fn env(&self) -> Env {
         Env {
             cwd: self.0.join("project"),
             agent_home: self.0.join("agent"),
@@ -53,7 +53,7 @@ impl Scratch {
         }
     }
 
-    fn write(&self, rel: &str, text: &str) -> PathBuf {
+    pub(super) fn write(&self, rel: &str, text: &str) -> PathBuf {
         let path = self.0.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();

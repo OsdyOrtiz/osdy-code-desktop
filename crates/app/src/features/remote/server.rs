@@ -4,6 +4,7 @@
 //! it hasn't heard from in 40. Dropping the [`Server`] closes everything;
 //! a phone that stops reading is dropped once a write stalls 10 seconds.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -17,6 +18,7 @@ use gentle_core::attachments::AttachedFile;
 use gentle_core::remote::devices::Device;
 use gentle_core::remote::inventory::{change_frame, event_due, reply_frame};
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
+use gentle_core::remote::pal::{self, Pal};
 use gentle_core::remote::protocol::{
     self, Desktop, DeviceInfo, DeviceRef, ErrorCode, MAX_FRAME, Method, Paired, Request, VERSION,
     Welcome, close,
@@ -64,6 +66,11 @@ pub struct Shared {
     /// A broadcast slot, not a queue: slow phones pick up only the latest
     /// inventory, independently, and never make GPUI wait on a socket.
     pub latest_inventory: Mutex<Option<Arc<String>>>,
+    /// The latest `pal` event, broadcast the same way.
+    pub latest_pal: Mutex<Option<Arc<String>>>,
+    /// The spritesheet of the Pal in [`Self::latest_pal`], the only one
+    /// `pal_sprite` serves.
+    pub pal_sprite: Mutex<Option<Arc<PalSprite>>>,
     /// The UI updates only agents with a live connection holding their slot.
     pub transcripts: Mutex<HashMap<String, Weak<Transcript>>>,
     /// The open pairing QR's code; `None` while no QR is open.
@@ -94,6 +101,23 @@ pub struct Ask {
     pub answer: mpsc::Sender<bool>,
 }
 
+/// The shown Pal's spritesheet, as stored, named by its SHA-256.
+pub struct PalSprite {
+    pub(super) hash: String,
+    pub(super) bytes: Cow<'static, [u8]>,
+    pub(super) mime: &'static str,
+}
+
+impl PalSprite {
+    pub fn new(bytes: Cow<'static, [u8]>) -> Self {
+        Self {
+            hash: sha256_hex(&bytes),
+            mime: pal::mime(&bytes),
+            bytes,
+        }
+    }
+}
+
 type Transcript = Mutex<Arc<Conversation>>;
 type TranscriptSlot = Arc<Transcript>;
 
@@ -121,9 +145,17 @@ pub enum InventoryOp {
     NewSession {
         workspace_id: String,
     },
+    CloseSession {
+        tab_id: String,
+    },
     Usage {
         range: gentle_core::usage::stats::StatsRange,
         refresh: bool,
+    },
+    /// `get_profiles` (no action) or `profile_action`.
+    Profiles {
+        agent_id: String,
+        action: Option<gentle_core::remote::profiles::Action>,
     },
     ListDir {
         agent_id: String,
@@ -153,6 +185,8 @@ pub enum InventoryReply {
     Sessions(protocol::Sessions),
     Resumed(protocol::Resumed),
     Usage(Box<gentle_core::remote::usage::UsageReport>),
+    Profiles(Box<gentle_core::remote::profiles::Profiles>),
+    ProfileDone(Box<gentle_core::remote::profiles::ActionDone>),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -282,6 +316,21 @@ impl Shared {
         }
     }
 
+    /// Make `pal` the state phones get, with the sheet `pal_sprite` serves.
+    pub(super) fn publish_pal(&self, pal: Option<(Pal, Arc<PalSprite>)>) {
+        let (pal, sprite) = pal.unzip();
+        let frame = protocol::Event::Pal { pal }.frame();
+        if lock(&self.latest_pal)
+            .as_deref()
+            .is_some_and(|latest| *latest == frame)
+        {
+            return;
+        }
+        // The sheet first: a phone that reads the event can ask for it.
+        *lock(&self.pal_sprite) = sprite;
+        *lock(&self.latest_pal) = Some(Arc::new(frame));
+    }
+
     pub(super) fn publish_dialog(&self, event: protocol::Event) {
         let listeners = lock(&self.dialog_listeners);
         if listeners.is_empty() {
@@ -391,8 +440,12 @@ impl Drop for Server {
 /// The SHA-256 of a device token, lowercase hex: what `remote-devices.json`
 /// keeps instead of the token.
 pub fn token_hash(token: &str) -> String {
+    sha256_hex(token.as_bytes())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest as _, Sha256};
-    Sha256::digest(token.as_bytes())
+    Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -527,6 +580,7 @@ fn serve(
     let mut device: Option<String> = None;
     let (mut heard, mut pinged) = (Instant::now(), Instant::now());
     let mut seen_inventory: Option<Arc<String>> = None;
+    let mut seen_pal: Option<Arc<String>> = None;
     let mut last_event: Option<Instant> = None;
     let mut follows = HashMap::<String, Follow>::new();
     let mut dialogs = None::<DialogListener>;
@@ -600,6 +654,26 @@ fn serve(
                 }
                 seen_inventory = Some(frame);
                 last_event = Some(Instant::now());
+            }
+        }
+        if device.is_some() {
+            // Unseen right after `hello`, so the phone gets the current Pal.
+            let latest = lock(&identity.shared.latest_pal).clone();
+            if let Some(frame) = latest
+                && !seen_pal
+                    .as_ref()
+                    .is_some_and(|seen| Arc::ptr_eq(seen, &frame))
+            {
+                if !deliver(
+                    &mut socket,
+                    Message::text(frame.as_ref().clone()),
+                    stop,
+                    device.as_deref(),
+                    &identity.shared,
+                ) {
+                    return;
+                }
+                seen_pal = Some(frame);
             }
         }
         let mut index = 0;
@@ -857,6 +931,10 @@ fn answer(
             };
             (frame, None)
         }
+        (true, Method::PalSprite { sprite, offset }) => (
+            pal_sprite(&request.id, &identity.shared, &sprite, offset),
+            None,
+        ),
         (true, Method::Unsubscribe { agent_id }) => {
             follows.remove(&agent_id);
             (protocol::result(&request.id, &json!({})), None)
@@ -910,7 +988,10 @@ fn answer(
             | Method::ListSessions { .. }
             | Method::ResumeSession { .. }
             | Method::NewSession { .. }
+            | Method::CloseSession { .. }
             | Method::UsageStats { .. }
+            | Method::GetProfiles { .. }
+            | Method::ProfileAction { .. }
             | Method::ListDir { .. }),
         ) => {
             let mut referenced = Vec::new();
@@ -955,9 +1036,26 @@ fn answer(
                     session_id,
                 },
                 Method::NewSession { workspace_id } => InventoryOp::NewSession { workspace_id },
-                Method::UsageStats { range, refresh } => {
-                    // Reading usage can take a while: don't hold the socket.
-                    let op = InventoryOp::Usage { range, refresh };
+                Method::CloseSession { tab_id } => InventoryOp::CloseSession { tab_id },
+                method @ (Method::UsageStats { .. }
+                | Method::GetProfiles { .. }
+                | Method::ProfileAction { .. }) => {
+                    // Reading usage or running a profile operation can take
+                    // a while: don't hold the socket.
+                    let op = match method {
+                        Method::UsageStats { range, refresh } => {
+                            InventoryOp::Usage { range, refresh }
+                        }
+                        Method::GetProfiles { agent_id } => InventoryOp::Profiles {
+                            agent_id,
+                            action: None,
+                        },
+                        Method::ProfileAction { agent_id, action } => InventoryOp::Profiles {
+                            agent_id,
+                            action: Some(action),
+                        },
+                        _ => unreachable!("matched above"),
+                    };
                     let device = device.as_deref().unwrap();
                     let Some((reply, deadline)) =
                         queue_inventory(op, device, &identity.shared, stop)
@@ -1057,6 +1155,8 @@ fn inventory_frame(
                 result
             }
         }
+        InventoryReply::Profiles(profiles) => bounded(request_id, &profiles, "profiles"),
+        InventoryReply::ProfileDone(done) => bounded(request_id, &done, "profiles"),
         InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
         InventoryReply::Following {
             agent_id,
@@ -1073,6 +1173,51 @@ fn inventory_frame(
             protocol::result(request_id, &json!({}))
         }
     }
+}
+
+/// `result` as a response, or `not_ready` when it cannot fit a frame.
+fn bounded(request_id: &str, result: &impl serde::Serialize, what: &str) -> String {
+    let frame = protocol::result(request_id, result);
+    if frame.len() > MAX_FRAME {
+        protocol::error(
+            Some(request_id),
+            ErrorCode::NotReady,
+            &format!("The {what} exceed the frame limit"),
+            None,
+        )
+    } else {
+        frame
+    }
+}
+
+/// `pal_sprite`'s response: part of the current Pal's sheet.
+fn pal_sprite(request_id: &str, shared: &Shared, sprite: &str, offset: u64) -> String {
+    use base64::Engine as _;
+    let current = lock(&shared.pal_sprite).clone();
+    let Some(current) = current.filter(|current| current.hash == sprite) else {
+        return protocol::error(
+            Some(request_id),
+            ErrorCode::NotFound,
+            "Unknown or stale sprite; use the latest pal event's",
+            None,
+        );
+    };
+    let total = current.bytes.len();
+    let Some(range) = pal::chunk_range(total, offset) else {
+        return protocol::error(
+            Some(request_id),
+            ErrorCode::BadRequest,
+            &format!("offset must be below the sprite's {total} bytes"),
+            None,
+        );
+    };
+    let chunk = pal::Chunk {
+        data: base64::engine::general_purpose::STANDARD.encode(&current.bytes[range]),
+        offset,
+        total: total as u64,
+        mime: current.mime,
+    };
+    protocol::result(request_id, &chunk)
 }
 
 fn seed_dialogs(device: &str, shared: &Shared, stop: &Arc<AtomicBool>) -> Option<DialogListener> {
@@ -1297,6 +1442,9 @@ mod tests {
     use tungstenite::stream::MaybeTlsStream;
     use tungstenite::{Message, WebSocket};
 
+    use gentle_core::remote::profiles::{
+        Action as ProfileAction, ActionDone, Export, Profiles, ScreenState,
+    };
     use gentle_core::remote::usage::{
         Limit, Provider, ProviderStatus, Stats, Subscription, SubscriptionState, UsageReport,
         Window,
@@ -1360,6 +1508,8 @@ mod tests {
             inventory,
             dialog_listeners: Default::default(),
             latest_inventory: Mutex::new(None),
+            latest_pal: Mutex::new(None),
+            pal_sprite: Mutex::new(None),
             transcripts: Default::default(),
             pairing: Mutex::new(None),
             asks,
@@ -2197,10 +2347,28 @@ mod tests {
                 "No workspace missing",
             ),
             (
+                "close_session",
+                json!({"tabId":"missing"}),
+                ErrorCode::NotFound,
+                "No tab missing",
+            ),
+            (
                 "usage_stats",
                 json!({"range":"90d"}),
                 ErrorCode::BadRequest,
                 r#"range must be "all", "30d" or "7d""#,
+            ),
+            (
+                "get_profiles",
+                json!({"agentId":"missing"}),
+                ErrorCode::NotFound,
+                "No agent missing",
+            ),
+            (
+                "profile_action",
+                json!({"agentId":"a1","op":"delete","profile":"fast"}),
+                ErrorCode::BadRequest,
+                "Profile fast is active. Apply another profile before deleting it.",
             ),
         ] {
             let frame = json!({"id":"r","method":method,"params":params});
@@ -2279,6 +2447,15 @@ mod tests {
                 json!({"id":"r","result":{"tabId":"t2","agentIds":["a2"]}}),
             ),
             (
+                "close_session",
+                json!({"tabId":"t2"}),
+                InventoryOp::CloseSession {
+                    tab_id: "t2".into(),
+                },
+                InventoryReply::Done,
+                json!({"id":"r","result":{}}),
+            ),
+            (
                 "usage_stats",
                 json!({"range":"7d","refresh":true}),
                 InventoryOp::Usage {
@@ -2291,6 +2468,37 @@ mod tests {
                     "stats":{"range":"7d","totals":{"tokens":0,"cost":0.0,"sessions":0,"messages":0,"activeDays":0,
                         "input":0,"output":0,"cacheRead":0,"cacheWrite":0},"daily":[],"models":[],"projects":[]},
                 }}),
+            ),
+            (
+                "get_profiles",
+                json!({"agentId":"a1"}),
+                InventoryOp::Profiles {
+                    agent_id: "a1".into(),
+                    action: None,
+                },
+                InventoryReply::Profiles(Box::new(empty_profiles())),
+                json!({"id":"r","result":empty_profiles_json()}),
+            ),
+            (
+                "profile_action",
+                json!({"agentId":"a1","op":"export","profile":"fast"}),
+                InventoryOp::Profiles {
+                    agent_id: "a1".into(),
+                    action: Some(ProfileAction::Export {
+                        profile: "fast".into(),
+                    }),
+                },
+                InventoryReply::ProfileDone(Box::new(ActionDone {
+                    state: empty_profiles(),
+                    message: None,
+                    confirm: None,
+                    export: Some(Export {
+                        file_name: "profiles.export.json".into(),
+                        text: "{}\n".into(),
+                    }),
+                })),
+                json!({"id":"r","result":{"state":empty_profiles_json(),
+                    "export":{"fileName":"profiles.export.json","text":"{}\n"}}}),
             ),
         ] {
             send(
@@ -2315,6 +2523,26 @@ mod tests {
             ask.answer.send(answer).unwrap();
             assert_eq!(reply(&mut phone), expected);
         }
+    }
+
+    fn empty_profiles() -> Profiles {
+        Profiles::snapshot(ScreenState {
+            file: &Default::default(),
+            agents: &[],
+            models: &[],
+            session: None,
+            pin: None,
+            shown: None,
+            pi_default: None,
+            notices: vec![],
+            language: gentle_core::i18n::Language::English,
+        })
+    }
+
+    fn empty_profiles_json() -> Value {
+        json!({"profiles":[],"agents":[],"models":[],
+            "thinkingLevels":["off","minimal","low","medium","high","xhigh","max"],
+            "default":null,"session":null,"pin":null,"shown":null,"notices":[]})
     }
 
     fn usage_report(subscription: SubscriptionState) -> UsageReport {
@@ -2534,6 +2762,101 @@ mod tests {
             reply(&mut guest),
             json!({"id": "g", "error": {"code": "unauthorized", "message": "Say hello with a paired device's token first"}})
         );
+    }
+
+    fn test_pal(bytes: &[u8]) -> (Pal, Arc<PalSprite>) {
+        let sprite = Arc::new(PalSprite::new(Cow::Owned(bytes.to_vec())));
+        let manifest = gentle_core::pets::parse_manifest(
+            r#"{"id":"osdy-bit","displayName":"Osdy Bit","spriteVersionNumber":2,"spritesheetPath":"s.webp"}"#,
+        )
+        .unwrap();
+        let pal = Pal::new(
+            &manifest,
+            sprite.hash.clone(),
+            gentle_core::pets::PetState::Idle,
+        );
+        (pal, sprite)
+    }
+
+    #[test]
+    fn phones_get_the_pal_after_hello_and_each_change() {
+        let dir = folder("pal-events");
+        let (server, shared, _, _) = start_sharing(&dir);
+        let (pal, sprite) = test_pal(b"sheet");
+        shared.publish_pal(Some((pal.clone(), sprite)));
+        let mut phone = authenticate(&server);
+        let mut guest = connect(&server);
+        assert_eq!(
+            reply(&mut phone),
+            json!({"event":"pal","data":{"pal":{"id":"osdy-bit","name":"Osdy Bit","version":2,
+                "sprite":sha256_hex(b"sheet"),"pose":"idle","row":0,"frames":[280,110,110,140,140,320]}}})
+        );
+        let mut running = pal;
+        running.pose = "running";
+        shared.publish_pal(Some((
+            running,
+            Arc::new(PalSprite::new(Cow::Borrowed(b"sheet"))),
+        )));
+        assert_eq!(reply(&mut phone)["data"]["pal"]["pose"], "running");
+        shared.publish_pal(None);
+        assert_eq!(
+            reply(&mut phone),
+            json!({"event":"pal","data":{"pal":null}})
+        );
+        // A phone that hasn't said hello gets nothing until it asks.
+        send(
+            &mut guest,
+            json!({"id":"g","method":"pal_sprite","params":{"sprite":"x","offset":0}}),
+        );
+        assert_eq!(reply(&mut guest)["error"]["code"], "unauthorized");
+    }
+
+    #[test]
+    fn pal_sprite_serves_only_the_current_sheet_in_bounded_chunks() {
+        use base64::Engine as _;
+        let dir = folder("pal-sprite");
+        let (server, shared, _, _) = start_sharing(&dir);
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(pal::CHUNK_SIZE + 3, 7);
+        let (pal, sprite) = test_pal(&bytes);
+        let hash = sprite.hash.clone();
+        shared.publish_pal(Some((pal, sprite)));
+        let mut phone = authenticate(&server);
+        assert_eq!(reply(&mut phone)["event"], "pal");
+        let ask = |phone: &mut Client, id: &str, sprite: &str, offset: u64| {
+            send(
+                phone,
+                json!({"id":id,"method":"pal_sprite","params":{"sprite":sprite,"offset":offset}}),
+            );
+            reply(phone)
+        };
+        let total = bytes.len() as u64;
+        let mut received = Vec::new();
+        for (offset, len) in [(0, pal::CHUNK_SIZE), (pal::CHUNK_SIZE as u64, 3)] {
+            let chunk = ask(&mut phone, "c", &hash, offset);
+            let data = chunk["result"]["data"].as_str().unwrap();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            assert_eq!(decoded.len(), len);
+            assert_eq!(
+                chunk,
+                json!({"id":"c","result":{"data":data,"offset":offset,"total":total,"mime":"image/png"}})
+            );
+            assert!(chunk.to_string().len() <= MAX_FRAME);
+            received.extend(decoded);
+        }
+        assert_eq!(received, bytes);
+        assert_eq!(
+            ask(&mut phone, "end", &hash, total),
+            json!({"id":"end","error":{"code":"bad_request",
+                "message":format!("offset must be below the sprite's {total} bytes")}})
+        );
+        let stale = json!({"code":"not_found","message":"Unknown or stale sprite; use the latest pal event's"});
+        assert_eq!(ask(&mut phone, "other", "0000", 0)["error"], stale);
+        shared.publish_pal(None);
+        assert_eq!(reply(&mut phone)["data"]["pal"], Value::Null);
+        assert_eq!(ask(&mut phone, "gone", &hash, 0)["error"], stale);
     }
 
     fn follow_request(id: &str, method: &str, agent: &str) -> Value {
@@ -3750,6 +4073,8 @@ mod tests {
                 inventory: async_channel::bounded(INVENTORY_QUEUE).0,
                 dialog_listeners: Default::default(),
                 latest_inventory: Mutex::new(None),
+                latest_pal: Mutex::new(None),
+                pal_sprite: Mutex::new(None),
                 transcripts: Default::default(),
                 pairing: Mutex::new(None),
                 asks: async_channel::unbounded().0,

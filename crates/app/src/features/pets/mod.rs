@@ -8,8 +8,9 @@
 //! Imported copies live in `<app data dir>/pets/`. Included companions live
 //! in the binary, and `${CODEX_HOME:-~/.codex}/pets/` is read-only.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -68,6 +69,38 @@ impl Sheet {
     pub fn cell(&self, cell: Cell) -> Option<Arc<RenderImage>> {
         self.cells.get(&cell).cloned()
     }
+
+    pub(crate) fn package(&self) -> &PetPackage {
+        &self.package
+    }
+}
+
+/// The phone's Pal (docs/remote-protocol.md, Pal): the one on screen now,
+/// and what it plays for every agent when nobody drags it.
+pub(crate) fn remote(cx: &App) -> Option<(Arc<Sheet>, PetState)> {
+    Some((sheet(cx)?, pets::state_for(activity::signals(cx))))
+}
+
+/// The package's spritesheet as stored, for phones; at most
+/// [`gentle_core::remote::pal::MAX_SPRITE_BYTES`].
+pub(crate) fn sprite_file(package: &PetPackage) -> Result<Cow<'static, [u8]>, String> {
+    use gentle_core::remote::pal::MAX_SPRITE_BYTES;
+    let bytes = match &package.location {
+        PetLocation::Builtin(files) => Cow::Borrowed(files.spritesheet),
+        PetLocation::Imported(dir) | PetLocation::Codex(dir) => {
+            let file = std::fs::File::open(dir.join(&package.manifest.spritesheet_path))
+                .map_err(|error| error.to_string())?;
+            let mut bytes = Vec::new();
+            file.take(MAX_SPRITE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            Cow::Owned(bytes)
+        }
+    };
+    if bytes.len() as u64 > MAX_SPRITE_BYTES {
+        return Err(format!("the spritesheet is over {MAX_SPRITE_BYTES} bytes"));
+    }
+    Ok(bytes)
 }
 
 pub struct Pets {

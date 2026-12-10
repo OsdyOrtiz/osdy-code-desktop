@@ -956,19 +956,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<remote_protocol::Started, remote_protocol::ErrorCode> {
         use remote_protocol::ErrorCode;
-        let scope = window.window_handle().window_id().as_u64();
-        let (space, index, tab) = self
-            .spaces
-            .iter()
-            .enumerate()
-            .find_map(|(space, s)| {
-                s.tabs
-                    .iter()
-                    .enumerate()
-                    .find(|(_, tab)| tab_id(scope, tab.id) == id)
-                    .map(|(index, tab)| (space, index, tab))
-            })
+        let (space, index) = self
+            .remote_tab_location(id, window)
             .ok_or(ErrorCode::NotFound)?;
+        let tab = &self.spaces[space].tabs[index];
         let local_id = tab.id;
         if let Some(saved) = tab.state.unbuilt() {
             // Restoring a legacy mixed browser layout can split it into
@@ -991,6 +982,48 @@ impl Workspace {
         Ok(remote_protocol::Started {
             agent_ids: self.tab_agents(tab).map(Self::remote_agent_id).collect(),
         })
+    }
+
+    /// Where the tab the phone names as `id` is: `(space, index)`.
+    fn remote_tab_location(&self, id: &str, window: &Window) -> Option<(usize, usize)> {
+        let scope = window.window_handle().window_id().as_u64();
+        self.spaces.iter().enumerate().find_map(|(space, s)| {
+            s.tabs
+                .iter()
+                .position(|tab| tab_id(scope, tab.id) == id)
+                .map(|index| (space, index))
+        })
+    }
+
+    /// Close the tab as the desktop's close does once confirmed: the phone
+    /// asked its user first, so nothing is asked here. A tab holding edits
+    /// not yet saved on the desktop, which the phone can't see, stays open.
+    /// An emptied workspace stays too, without the last-tab question.
+    pub(crate) fn close_remote_tab(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), remote_protocol::ErrorCode> {
+        use remote_protocol::ErrorCode;
+        let (space, index) = self
+            .remote_tab_location(id, window)
+            .ok_or(ErrorCode::NotFound)?;
+        let tab = &self.spaces[space].tabs[index];
+        if !tab.is_built() {
+            self.close_unbuilt_tab(space, index, false, window, cx);
+            return Ok(());
+        }
+        let leaves = tab.leaves();
+        let draft = leaves.iter().any(|pane| {
+            self.browser_view(*pane)
+                .is_some_and(|browser| browser.read(cx).manual_draft().is_dirty())
+        });
+        if draft || !self.unsaved_titles(leaves, cx).is_empty() {
+            return Err(ErrorCode::NotReady);
+        }
+        self.close_built_tab(space, index, false, window, cx);
+        Ok(())
     }
 
     pub(crate) fn resume_remote_tab(
@@ -1447,7 +1480,7 @@ impl Workspace {
             return;
         };
         if !tab.is_built() {
-            self.close_unbuilt_tab(space, index, window, cx);
+            self.close_unbuilt_tab(space, index, true, window, cx);
             return;
         }
         let leaves = tab.leaves();
@@ -1513,10 +1546,13 @@ impl Workspace {
         }
     }
 
+    /// `last_tab_rule`: an emptied workspace closes or asks as Configuration
+    /// says ([`Self::after_last_tab`]); without it, it stays.
     fn close_unbuilt_tab(
         &mut self,
         space: usize,
         index: usize,
+        last_tab_rule: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1545,7 +1581,7 @@ impl Workspace {
             self.closed.push(closed);
         }
         self.spaces[space].tabs.remove(index);
-        self.finish_tab_close(space, index, window, cx);
+        self.finish_tab_close(space, index, last_tab_rule, window, cx);
     }
 
     pub(super) fn close_tab_now(
@@ -1564,6 +1600,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_built_tab(space, index, true, window, cx);
+    }
+
+    /// Close built tab `index` without asking; `last_tab_rule` as in
+    /// [`Self::close_unbuilt_tab`].
+    fn close_built_tab(
+        &mut self,
+        space: usize,
+        index: usize,
+        last_tab_rule: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.spaces[space].tabs.len() {
             return;
         }
@@ -1576,13 +1625,14 @@ impl Workspace {
             }
             self.panes.remove(&pane);
         }
-        self.finish_tab_close(space, index, window, cx);
+        self.finish_tab_close(space, index, last_tab_rule, window, cx);
     }
 
     fn finish_tab_close(
         &mut self,
         space: usize,
         index: usize,
+        last_tab_rule: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1601,7 +1651,7 @@ impl Workspace {
             }
             self.schedule_save(cx);
             cx.notify();
-            if self.spaces[space].tabs.is_empty() {
+            if last_tab_rule && self.spaces[space].tabs.is_empty() {
                 self.after_last_tab(space, window, cx, |_, _, _, _| {});
             }
         }
@@ -1660,5 +1710,55 @@ mod tests {
             assert_eq!(window.notifications(cx).len(), 0);
         });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The phone can't see edits not yet saved on the desktop: a remote
+    /// close keeps such a tab, and asks nothing on the desktop.
+    #[gpui::test]
+    fn a_remote_close_keeps_a_tab_with_unsaved_edits(cx: &mut TestAppContext) {
+        use gentle_core::remote::protocol::ErrorCode;
+
+        use super::super::with_remote_test_workspace;
+        use crate::features::workspaces::SavedTab;
+        use crate::shared::pane::PaneTree;
+
+        // Missing cwd exercises real startup without launching a backend.
+        let root =
+            std::env::temp_dir().join(format!("gs-remote-close-unsaved-{}", std::process::id()));
+        assert!(!root.exists());
+        let agent = SavedTab {
+            layout: PaneTree::Leaf(SavedPane {
+                kind: PaneKind::Agent,
+                cwd: root.clone(),
+                path: None,
+                session: None,
+                browser: None,
+            }),
+            pinned: false,
+            focused: 0,
+        };
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        with_remote_test_workspace(cx, root, vec![agent], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let tab = workspace.remote_workspaces(scope, cx)[1].tabs[0].id.clone();
+            workspace.start_remote_tab(&tab, window, cx).unwrap();
+            let pane = workspace.spaces[1].tabs[0].leaves()[0];
+            workspace.panes.get_mut(&pane).unwrap().item.unsaved = Some(std::rc::Rc::new(|_| true));
+            let before = workspace.remote_workspaces(scope, cx);
+            assert_eq!(
+                workspace.close_remote_tab(&tab, window, cx),
+                Err(ErrorCode::NotReady)
+            );
+            assert_eq!(workspace.remote_workspaces(scope, cx), before);
+            assert!(workspace.panes.contains_key(&pane));
+            assert!(!window.has_active_dialog(cx));
+        });
     }
 }

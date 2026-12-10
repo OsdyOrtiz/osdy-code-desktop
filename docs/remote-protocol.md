@@ -93,6 +93,10 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
 | `new_session` | `workspaceId` | `{tabId, agentIds: [string]}`. Opens a new agent tab in the workspace's folder, as the desktop's New Tab does, and starts its agent with a new conversation. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the new tab becomes its only tab. | `bad_request`, `not_found`, `not_ready` |
+| `close_session` | `tabId` (a `Tab.id`) | `{}` once the tab is closed, as the desktop closes a tab from its workspace tab list (see below) | `bad_request`, `not_found`, `not_ready` |
+| `get_profiles` | `agentId` | `Profiles`: the agent's model profiles as the desktop's Profiles screen (`/gentle:profiles`) shows them for that agent's tab (see Model profiles) | `bad_request`, `not_found`, `not_ready` |
+| `profile_action` | `agentId`, `op`, and that operation's params (see Model profiles) | `{state: Profiles, message?, confirm?: {text, token}, export?: {fileName, text}}` | `bad_request`, `not_found`, `not_ready` |
+| `pal_sprite` | `sprite` (the current `Pal.sprite`), `offset` (bytes already received, below the sheet's size) | `{data, offset, total, mime}`: up to 524288 bytes of the Pal's spritesheet from `offset`, base64 in `data` (see Pal) | `bad_request`, `not_found` |
 | `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
 | `list_dir` | `agentId`, `path` (relative to the agent's `cwd`; `""` is the `cwd` itself) | `{entries: [Entry], truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
 | `upload_begin` | `agentId`, `name` (the file's name on the phone), `size` (bytes, at most 104857600) | `{uploadId, chunkSize}` (`chunkSize`: most decoded bytes per chunk, 524288) | `bad_request`, `not_ready` |
@@ -186,7 +190,99 @@ The desktop reads usage without holding up the connection: responses to later re
 {"id":"n1","result":{"tabId":"t9","agentIds":["a12"]}}
 ```
 
+`close_session` closes one session, the desktop tab with that `Tab.id`, whatever its workspace, and needs authentication but not a subscription. It names the tab, not an agent, because the phone's workspace list shows tabs: a restored tab that hasn't started has no agents, and a split tab has several, which all close with it. `params` must be an object with a string `tabId` (unknown fields are ignored); anything else, including positional `params` such as `["t9"]`, returns `bad_request`. An unknown `tabId`, including one already closed, returns `not_found`.
+
+The tab closes through the desktop's own close: its agents stop, it goes on the desktop's closed-tab stack (Reopen Closed Tab brings it back) and the desktop shows its usual "closed" notice. The phone asks its user before sending it, more so when the tab's agent is working, so the desktop does not ask again: an agent that is running or waiting for an answer closes at once, as after confirming the desktop's "Close anyway?". Edits the phone can't see are kept instead: a tab holding a file with unsaved edits, or a browser page with unsaved manual-test edits, stays open and the response is `not_ready` (`This tab has unsaved changes on the desktop; close it there`). Closing a workspace's last tab leaves the workspace open with no tabs, without the desktop's "Close the workspace too?" question, so no dialog is left waiting on the desktop. The selected workspace is unchanged; when the closed tab was the one shown, the desktop shows the next one, as its own close does. The tab then disappears from the inventory in the next `agents_changed`, and requests that name its agents return `not_found`.
+
+```json
+{"id":"x1","method":"close_session","params":{"tabId":"t9"}}
+{"id":"x1","result":{}}
+{"id":"x2","method":"close_session","params":{"tabId":"t9"}}
+{"id":"x2","error":{"code":"not_found","message":"No tab t9"}}
+{"id":"x3","method":"close_session","params":{"tabId":"t4"}}
+{"id":"x3","error":{"code":"not_ready","message":"This tab has unsaved changes on the desktop; close it there"}}
+```
+
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
+
+### Model profiles
+
+`get_profiles` and `profile_action` give the phone the desktop's Profiles screen (`/gentle:profiles`): named model profiles that set the model, effort and service tier each agent uses. They need authentication but not a subscription. Both name an agent because profiles belong to its tab: the folder decides the repository pin, the tab's Gentle Shell owns the stores, and "this session" is that agent's session. The desktop runs each request through the screen itself, without showing it: the same stores, the same Gentle Shell requests (`get_config`, `set_config`, `apply_profile`, `clear_profile_binding`) or the same files when the Shell doesn't serve them, and the same rules. Messages are the screen's own, in the desktop's language.
+
+`profile_action` takes an object with `agentId`, `op` and the operation's params; unknown fields are ignored. Every op except `create`, `import`, `unlink` and `confirm` names a saved `profile`; an unknown one returns `not_found`. Each op starts from the saved profile (the phone keeps its own unsaved edits and sends them with `save`), so an op that saves first on the desktop finds nothing to save here.
+
+| `op` | Params | What the screen does |
+| --- | --- | --- |
+| `create` | `name` | New: an empty profile. |
+| `duplicate` | `profile`, `name?` (omitted or empty: `<profile>-copy`) | Duplicate. |
+| `rename` | `profile`, `name` | Rename; the clone pin and the profile fallbacks follow it, a committed declaration is only reported. |
+| `delete` | `profile` | Delete, refused for the global default and for a profile the repository's clone pin or declaration names (remove the pin with `use_in_repository` or `publish` first). The phone asks its user before sending it. |
+| `save` | `profile`, `edits: [Edit]` (at most 512, applied in order) | The table's edits, then Save. |
+| `use_in_session` | `profile` | Use in this session. |
+| `make_default` | `profile` | Make default. The desktop's own path always asks first (`confirm`); through Gentle Shell's `apply_profile`, the Shell may apply it at once or ask with its own dialog. |
+| `use_in_repository` | `profile` | Use in this repo: pins the profile for this clone, or removes the clone pin when it already names it. |
+| `publish` | `profile` | Publish to repo: writes the committed declaration, or removes it when it already names the profile. |
+| `unlink` | — | Clear session binding. |
+| `export` | `profile` | Export: the result's `export` is the file Gentle Shell's `/gentle:profiles export` writes (`fileName: "profiles.export.json"`, `text`); the phone saves or shares it. Nothing is written on the desktop. |
+| `import` | `text` (an export's contents) | Import: adds the profile, or asks first (`confirm`) when one of that name exists. |
+| `confirm` | `token` | Accepts the latest `confirm` (see below). |
+
+**Edit**, one change the table makes, as an object with `kind`:
+
+| `kind` | Fields | Checked as the table offers it |
+| --- | --- | --- |
+| `model` | `row`, `model: string \| null` | `model` is a `Profiles.models[].id` or a custom `provider/model` id the screen accepts; `null` inherits (the orchestrator: leaves it untouched). A new model clears the row's tier. |
+| `thinking` | `row`, `level: string \| null` | `level` is one of `thinkingLevels` the row's effort menu lists: only `off` for a model whose `reasoning` is `false`, every level otherwise (the `all` row: only levels every agent's model supports). The orchestrator has an effort only once it routes a model. `null` inherits. |
+| `tier` | `row` (not `all`), `tier: "fast" \| "standard"` | Only for a routed model whose `fast` is `true`. |
+| `allFast` | — | "All Fast": every compatible route in Fast. |
+| `mode` | `mode: "organic" \| "full-delegation"` | Orquestador: Orgánico or Delegación total. |
+| `controlledEngineering` | `enabled: bool` | Controlled Engineering on or off. |
+
+`row` is `orchestrator`, one of `Profiles.agents`, or `all` (the screen's "every agent" row, which sets every agent row). A malformed edit (an unknown `kind`, a level outside `thinkingLevels`, a tier or mode the table lacks) returns `bad_request` before anything runs; a row, model or level the screen doesn't offer returns `bad_request` with nothing saved.
+
+**Answers.** The result carries the screen's `state` after the operation and its status line as `message` when it shows one. When the screen refuses or fails the operation (an invalid or taken name, a protected delete, a write Gentle Shell refused), the response is `bad_request` with the screen's message; nothing is saved unless the message says so. While the desktop's Profiles screen is open for the same tab, or another request for that agent is still running, `profile_action` returns `not_ready` (`get_profiles` then reads the open screen). A screen that can't load (Gentle Shell hasn't said whether it serves its config, or a store is invalid), or an operation that hasn't settled within 30 seconds, returns `not_ready` with the reason; after a timeout the phone reads `get_profiles` again, since the operation may still finish.
+
+**Confirmations.** Where the desktop shows a confirmation (Make default's plan, Gentle Shell's own `apply_profile` dialog, replacing a profile on import), nothing is done yet: the result has `confirm` with the dialog's `text` (its title, a blank line, then its lines; at most 16 KiB) and an opaque `token`. The phone shows `text` and sends `op: "confirm"` with the `token` only when the user approves; declining sends nothing. Only the latest confirmation the desktop asked (for any agent) is valid, for that agent, and once: another one replaces it, and a used, replaced or unknown token returns `bad_request`. Confirming may ask again (Gentle Shell can answer an apply with its own dialog).
+
+**Privacy.** Profiles carry model ids, efforts and tiers, never credentials: no `auth.json`, provider tokens or account details reach the phone. Notices may name files on the desktop (`profiles.json`, a pin's path), as the screen does.
+
+```json
+{"id":"p1","method":"get_profiles","params":{"agentId":"a3"}}
+{"id":"p1","result":{"profiles":[{"name":"balanced","roles":2,"default":true,"session":false,"pinned":false,"declared":false,"mode":"organic","controlledEngineering":false,"routes":[{"row":"orchestrator","model":"openai/gpt-6-sol","thinking":"high","tier":"fast"},{"row":"gentle-ai-worker","model":"anthropic/haiku","thinking":"off"},{"row":"gentle-ai-explore","thinking":"low"}],"notes":[]},{"name":"cheap","roles":0,"default":false,"session":true,"pinned":true,"declared":false,"mode":"full-delegation","controlledEngineering":true,"routes":[],"notes":[]}],"agents":["review-refuter","review-validator","gentle-ai-explore","gentle-ai-worker"],"models":[{"id":"openai/gpt-6-sol","name":"GPT-6 Sol","reasoning":true,"fast":true},{"id":"anthropic/haiku","name":"Haiku","reasoning":false,"fast":false}],"thinkingLevels":["off","minimal","low","medium","high","xhigh","max"],"default":"balanced","session":"cheap","pin":{"local":"cheap","declaration":null,"winner":"cheap"},"shown":"cheap","piDefault":{"model":"openai/gpt-6-sol","thinking":"high"},"notices":["This repository pins \"cheap\" (local pin at /Users/osdy/project/.git/gentle-ai/profile-pin.json), so its subagent launches resolve that profile instead of the global routing."]}}
+{"id":"p2","method":"profile_action","params":{"agentId":"a3","op":"save","profile":"balanced","edits":[{"kind":"model","row":"all","model":"anthropic/haiku"},{"kind":"thinking","row":"orchestrator","level":"xhigh"},{"kind":"mode","mode":"full-delegation"}]}}
+{"id":"p2","result":{"state":{"profiles":[…],"…":"…"},"message":"Saved \"balanced\"."}}
+{"id":"p3","method":"profile_action","params":{"agentId":"a3","op":"delete","profile":"balanced"}}
+{"id":"p3","error":{"code":"bad_request","message":"Profile balanced is active. Apply another profile before deleting it."}}
+{"id":"p4","method":"profile_action","params":{"agentId":"a3","op":"make_default","profile":"cheap"}}
+{"id":"p4","result":{"state":{"…":"…"},"confirm":{"text":"Make \"cheap\" the default?\n\n…","token":"p7"}}}
+{"id":"p5","method":"profile_action","params":{"agentId":"a3","op":"confirm","token":"p7"}}
+{"id":"p5","result":{"state":{"…":"…"},"message":"…"}}
+{"id":"p6","method":"profile_action","params":{"agentId":"a3","op":"export","profile":"cheap"}}
+{"id":"p6","result":{"state":{"…":"…"},"export":{"fileName":"profiles.export.json","text":"{\n  \"kind\": \"gentle-pi.agent_model_profile\",\n  \"version\": 1,\n  \"name\": \"cheap\",\n  \"config\": {}\n}\n"}}}
+```
+
+### Pal
+
+The phone shows the desktop's Osdy Pal in place of its own logo, read-only: nothing in the protocol selects, adds, edits or hides a Pal. The `pal` event says which Pal the desktop shows and what it plays; `pal_sprite` downloads its spritesheet. Both need authentication but not a subscription.
+
+**Which Pal.** `pal` is the Pal the desktop has on screen: Pals turned on, the selection resolved as the desktop resolves it (the chosen Pal; without a match, the first imported or Codex Pal, since included Pals need an explicit choice), and its spritesheet loaded. Imported and Codex Pals count like included ones. It is `null` when Pals are off, nothing resolves, or the desktop can't load or read the sheet (a sheet over 16 MiB is not offered); the phone then shows its own logo. Where the Pal stands on the desktop (window or desktop placement, size, position) is not sent.
+
+**Pose.** `pose` is the animation the desktop's Pal plays for every agent together when nobody drags it: `waiting` while any agent asks the person, else `review` during a review, `running` during a turn, `jumping` while subagents or background jobs run, `failed` for 4 seconds after a turn ends in an error, otherwise `idle`. Drags and look directions follow the desktop's pointer and are not sent. `row` is the pose's atlas row and `frames` how long each frame shows in milliseconds, one per column from column 0; the phone loops them. With reduced motion, the phone holds the first `idle` frame (column 0, row 0), as the desktop does.
+
+**Atlas.** The sheet is 8 columns of 192×208-pixel cells: `version` 1 has 9 rows (1536×1872), `version` 2 has 11 (1536×2288, the last two are look directions). The poses use rows 0–8.
+
+**Spritesheet.** `sprite` is the SHA-256 of the sheet's bytes (lowercase hex); the phone keeps sheets by it and downloads only one it doesn't have. `pal_sprite` takes an object with `sprite` and `offset` (unknown fields are ignored) and returns the sheet's bytes from `offset`: at most 524288 per response, base64 in `data`, with `offset` echoed, `total` the sheet's size in bytes and `mime` its image type as detected from the bytes (`image/webp`, `image/png`, …). The phone asks again at `offset` plus the bytes received until it has `total`. Only the current `pal`'s sheet is served: any other `sprite` (the Pal changed, or Pals were turned off) returns `not_found`, and the phone starts over with the latest `pal`. An `offset` at or past `total`, a missing or empty `sprite`, or positional `params` return `bad_request`. Nothing else of the Pal's package, and no file path, reaches the phone.
+
+```json
+{"event":"pal","data":{"pal":{"id":"osdy-bit","name":"Osdy Bit","version":2,"sprite":"5f2b…e9","pose":"running","row":7,"frames":[120,120,120,120,120,220]}}}
+{"id":"s1","method":"pal_sprite","params":{"sprite":"5f2b…e9","offset":0}}
+{"id":"s1","result":{"data":"UklGRl6…","offset":0,"total":2669976,"mime":"image/webp"}}
+{"id":"s2","method":"pal_sprite","params":{"sprite":"5f2b…e9","offset":524288}}
+{"id":"s2","result":{"data":"…","offset":524288,"total":2669976,"mime":"image/webp"}}
+{"event":"pal","data":{"pal":null}}
+{"id":"s3","method":"pal_sprite","params":{"sprite":"5f2b…e9","offset":1048576}}
+{"id":"s3","error":{"code":"not_found","message":"Unknown or stale sprite; use the latest pal event's"}}
+```
 
 ### Uploads
 
@@ -229,6 +325,7 @@ With remote access enabled, each paired phone with an Expo token and no open aut
 | `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity, git?: Git, composer?: Composer, accounts?: Accounts \| null, review?: Review \| null}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running`, `activity`, `git`, `composer`, `accounts` or `review` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
 | `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled, including when the agent exits or restarts. |
+| `pal` | `{pal: Pal \| null}` | Right after `hello` or `pair` succeeds, then whenever the desktop's Pal, its spritesheet or its pose changes (see Pal), sent to every authenticated connection. The desktop looks about every 500 ms; only the latest state is sent. |
 
 Phase 1 adds `activity` to the subscription's existing frames so it shares the conversation epoch, coalescing and frame fitting without a second stream. A supporting desktop includes it in every `snapshot`; a `patch` includes it only if the view changed since the last delivered frame. Replace all three lists when it appears; absence on a patch leaves them unchanged. On a snapshot, absence means the desktop does not provide live activity. An object with three empty arrays is a real empty view. The desktop samples the live state at subscribe and about every 500 ms thereafter. Old phones ignore the unknown field.
 
@@ -317,6 +414,18 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 | `StatsProvider` | `name`, `messages`, `tokens`, `cost`, `share` |
 | `StatsProject` | `name` (as the screen lists it; see Usage), `sessions`, `messages`, `tokens`, `cost` |
 
+**Profiles:** `{profiles: [Profile], agents: [string], models: [ProfileModel], thinkingLevels: [string], default: string | null, session: string | null, pin: Pin | null, shown: string | null, piDefault?: Route, notices: [string]}`, the Profiles screen for the agent. `agents` are the table's agent rows in its order (the orchestrator is not one). `models` are the model picker's choices. `default` is the global default (the store's active profile), `session` the profile the agent's session is bound to. `pin` is `null` outside a Git worktree, where nothing can be pinned (Use in this repo is unavailable). `shown` is the profile the screen opens on (after an action, the one it shows then). `piDefault` is Pi's default orchestrator now, when known. `notices` are the screen's warnings, in the desktop's language. A result that cannot fit the frame limit returns `not_ready`.
+
+| Type | Fields |
+| --- | --- |
+| `Profile` | `name`, `roles` (routed agents, as the list counts them), `default`, `session`, `pinned` (the repository's pin resolves to it), `declared` (the committed declaration names it), `mode: "organic" \| "full-delegation"`, `controlledEngineering: bool`, `routes: [RouteRow]` (the orchestrator first when routed, then agents in the store's order; a row without one inherits), `notes` (routes naming no agent, as the screen notes them) |
+| `RouteRow` | `row` and the `Route` fields |
+| `Route` | `model?` (`provider/model`), `thinking?` (one of `thinkingLevels`), `tier?: "fast" \| "standard"`; each omitted when it inherits |
+| `ProfileModel` | `id` (`provider/model`, as routes and edits name it), `name`, `reasoning` (`false` offers only the `off` effort), `fast` (offers the Fast tier) |
+| `Pin` | `local` (the clone pin's profile), `declaration` (the committed declaration's), `winner` (the one that applies here, local first); each `null` when absent, invalid or naming no profile |
+
+**Pal:** `{id, name, version: 1 | 2, sprite, pose: "idle" | "running" | "waiting" | "review" | "jumping" | "failed", row, frames: [ms]}`. `id` and `name` are the `pet.json`'s id and display name (the id when it has none); `version` is its sprite version; `sprite` names the sheet `pal_sprite` serves; `pose`, `row` and `frames` are the current animation (see Pal).
+
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 
 **Tab:** `{id, title, started: bool, agents: [Agent]}`. A tab split into several agent panes has several agents. A tab restored but not opened has `started: false` and no agents.
@@ -374,7 +483,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | --- | --- |
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
-| `not_found` | The workspace, tab, agent, session, job or request doesn't exist. |
+| `not_found` | The workspace, tab, agent, session, job, request, profile or Pal sprite doesn't exist. |
 | `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |
@@ -385,5 +494,5 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 ## Compatibility
 
 - **Within v1**, the desktop may add methods, events, fields and item kinds. The phone ignores events and fields it doesn't know, and shows an unknown item kind as a placeholder.
-- **Newer methods on an older desktop:** a desktop without `usage_stats` or `new_session` answers them with `unknown_method`; the phone then keeps the usage button and the new-session action and, when used, says to update the desktop.
+- **Newer methods on an older desktop:** a desktop without `usage_stats`, `new_session`, `get_profiles` or `profile_action` answers them with `unknown_method`; the phone then keeps the usage button, the new-session action and the profiles section and, when used, says to update the desktop. A desktop without the Pal never sends `pal` (and answers `pal_sprite` with `unknown_method`), so the phone keeps its own logo.
 - **Removing something or changing its meaning** is a new version: the desktop answers older phones with `unsupported_protocol`, and the phone asks the user to update.

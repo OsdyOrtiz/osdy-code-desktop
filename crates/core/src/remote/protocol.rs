@@ -14,6 +14,8 @@ use super::activity::{Activity, valid_id};
 use super::composer::{Composer, Model};
 use super::folders;
 use super::git::Git;
+use super::pal::Pal;
+use super::profiles;
 use super::review::{self, Review};
 use super::uploads;
 use super::usage;
@@ -159,6 +161,26 @@ pub enum Method {
     },
     NewSession {
         workspace_id: String,
+    },
+    /// Close a desktop tab as the desktop's own close does.
+    CloseSession {
+        tab_id: String,
+    },
+    /// The agent's model profiles, as the desktop's Profiles screen shows
+    /// them.
+    GetProfiles {
+        agent_id: String,
+    },
+    /// One of the Profiles screen's operations, for the agent's session.
+    ProfileAction {
+        agent_id: String,
+        action: profiles::Action,
+    },
+    /// Part of the shown Pal's spritesheet; `sprite` is checked by the app
+    /// against the current one.
+    PalSprite {
+        sprite: String,
+        offset: u64,
     },
     /// `None` stops pushes to this device.
     RegisterPush {
@@ -438,6 +460,24 @@ impl Method {
             "new_session" => Self::NewSession {
                 workspace_id: parse_object_params::<NewSessionParams>(params)?.workspace_id,
             },
+            "close_session" => Self::CloseSession {
+                tab_id: parse_object_params::<TabParams>(params)?.tab_id,
+            },
+            "get_profiles" => Self::GetProfiles {
+                agent_id: parse_object_params::<AgentParams>(params)?.agent_id,
+            },
+            "profile_action" => {
+                let (agent_id, action) =
+                    profiles::parse_action(params).map_err(|message| bad(&message))?;
+                Self::ProfileAction { agent_id, action }
+            }
+            "pal_sprite" => {
+                let PalSpriteParams { sprite, offset } = parse_object_params(params)?;
+                if !valid_id(&sprite) {
+                    return Err(bad("sprite must be non-empty and at most 512 bytes"));
+                }
+                Self::PalSprite { sprite, offset }
+            }
             "register_push" => {
                 let PushParams {
                     expo_token,
@@ -610,6 +650,12 @@ struct UploadChunkParams {
     upload_id: String,
     offset: u64,
     data: String,
+}
+
+#[derive(Deserialize)]
+struct PalSpriteParams {
+    sprite: String,
+    offset: u64,
 }
 
 #[derive(Deserialize)]
@@ -938,6 +984,10 @@ pub enum Event {
     DialogClosed {
         agent_id: String,
         request_id: String,
+    },
+    /// The Pal the desktop shows; `None`, sent as `null`: none.
+    Pal {
+        pal: Option<Pal>,
     },
 }
 
@@ -1343,6 +1393,27 @@ mod tests {
                 },
             ),
             (
+                json!({"id": "1", "method": "close_session", "params": {"tabId": "t9"}}),
+                Method::CloseSession {
+                    tab_id: "t9".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "get_profiles", "params": {"agentId": "a3"}}),
+                Method::GetProfiles {
+                    agent_id: "a3".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "profile_action", "params": {"agentId": "a3", "op": "delete", "profile": "fast"}}),
+                Method::ProfileAction {
+                    agent_id: "a3".into(),
+                    action: profiles::Action::Delete {
+                        profile: "fast".into(),
+                    },
+                },
+            ),
+            (
                 json!({"id": "1", "method": "usage_stats"}),
                 Method::UsageStats {
                     range: StatsRange::All,
@@ -1500,6 +1571,8 @@ mod tests {
             ("usage_stats", json!(null)),
             ("new_session", json!(["w1"])),
             ("new_session", json!(null)),
+            ("close_session", json!(["t9"])),
+            ("close_session", json!(null)),
         ] {
             let error = parse(json!({"id": "p", "method": method, "params": params})).unwrap_err();
             assert_eq!(error.id.as_deref(), Some("p"), "{method} {params}");
@@ -1521,10 +1594,71 @@ mod tests {
     }
 
     #[test]
+    fn close_session_requires_a_tab_id() {
+        for params in [json!({}), json!({"tabId": 9}), json!({"agentId": "a3"})] {
+            let error =
+                parse(json!({"id": "x", "method": "close_session", "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("x"), "{params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
+        }
+        // Unknown object fields are ignored.
+        assert_eq!(
+            parse(
+                json!({"id": "x", "method": "close_session", "params": {"tabId": "t9", "extra": 1}})
+            )
+            .unwrap()
+            .method,
+            Method::CloseSession {
+                tab_id: "t9".into()
+            }
+        );
+    }
+
+    #[test]
     fn new_session_requires_a_workspace_id() {
         for params in [json!({}), json!({"workspaceId": 1}), json!(null)] {
             let error =
                 parse(json!({"id": "n", "method": "new_session", "params": params})).unwrap_err();
+            assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
+        }
+    }
+
+    #[test]
+    fn profile_methods_reject_malformed_params() {
+        for (method, params) in [
+            ("get_profiles", json!({})),
+            ("get_profiles", json!(["a3"])),
+            ("profile_action", json!({"agentId": "a3"})),
+            ("profile_action", json!({"agentId": "a3", "op": "fly"})),
+            ("profile_action", json!(["a3", "unlink"])),
+        ] {
+            let error = parse(json!({"id": "p", "method": method, "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("p"), "{method} {params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{method} {params}");
+        }
+    }
+
+    #[test]
+    fn pal_sprite_names_the_sheet_and_an_offset() {
+        assert_eq!(
+            method(
+                json!({"id": "s", "method": "pal_sprite", "params": {"sprite": "ab12", "offset": 524288, "extra": 1}})
+            ),
+            Method::PalSprite {
+                sprite: "ab12".into(),
+                offset: 524288,
+            }
+        );
+        for params in [
+            json!({"sprite": "ab12"}),
+            json!({"offset": 0}),
+            json!({"sprite": "", "offset": 0}),
+            json!({"sprite": "ab12", "offset": -1}),
+            json!(["ab12", 0]),
+        ] {
+            let error =
+                parse(json!({"id": "s", "method": "pal_sprite", "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("s"), "{params}");
             assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
         }
     }
