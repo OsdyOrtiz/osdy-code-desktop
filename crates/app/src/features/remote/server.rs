@@ -145,6 +145,9 @@ pub enum InventoryOp {
     NewSession {
         workspace_id: String,
     },
+    CloseSession {
+        tab_id: String,
+    },
     Usage {
         range: gentle_core::usage::stats::StatsRange,
         refresh: bool,
@@ -985,6 +988,7 @@ fn answer(
             | Method::ListSessions { .. }
             | Method::ResumeSession { .. }
             | Method::NewSession { .. }
+            | Method::CloseSession { .. }
             | Method::UsageStats { .. }
             | Method::GetProfiles { .. }
             | Method::ProfileAction { .. }
@@ -1032,6 +1036,7 @@ fn answer(
                     session_id,
                 },
                 Method::NewSession { workspace_id } => InventoryOp::NewSession { workspace_id },
+                Method::CloseSession { tab_id } => InventoryOp::CloseSession { tab_id },
                 method @ (Method::UsageStats { .. }
                 | Method::GetProfiles { .. }
                 | Method::ProfileAction { .. }) => {
@@ -2342,6 +2347,12 @@ mod tests {
                 "No workspace missing",
             ),
             (
+                "close_session",
+                json!({"tabId":"missing"}),
+                ErrorCode::NotFound,
+                "No tab missing",
+            ),
+            (
                 "usage_stats",
                 json!({"range":"90d"}),
                 ErrorCode::BadRequest,
@@ -2434,6 +2445,15 @@ mod tests {
                     agent_ids: vec!["a2".into()],
                 }),
                 json!({"id":"r","result":{"tabId":"t2","agentIds":["a2"]}}),
+            ),
+            (
+                "close_session",
+                json!({"tabId":"t2"}),
+                InventoryOp::CloseSession {
+                    tab_id: "t2".into(),
+                },
+                InventoryReply::Done,
+                json!({"id":"r","result":{}}),
             ),
             (
                 "usage_stats",

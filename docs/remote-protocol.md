@@ -93,6 +93,7 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
 | `new_session` | `workspaceId` | `{tabId, agentIds: [string]}`. Opens a new agent tab in the workspace's folder, as the desktop's New Tab does, and starts its agent with a new conversation. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the new tab becomes its only tab. | `bad_request`, `not_found`, `not_ready` |
+| `close_session` | `tabId` (a `Tab.id`) | `{}` once the tab is closed, as the desktop closes a tab from its workspace tab list (see below) | `bad_request`, `not_found`, `not_ready` |
 | `get_profiles` | `agentId` | `Profiles`: the agent's model profiles as the desktop's Profiles screen (`/gentle:profiles`) shows them for that agent's tab (see Model profiles) | `bad_request`, `not_found`, `not_ready` |
 | `profile_action` | `agentId`, `op`, and that operation's params (see Model profiles) | `{state: Profiles, message?, confirm?: {text, token}, export?: {fileName, text}}` | `bad_request`, `not_found`, `not_ready` |
 | `pal_sprite` | `sprite` (the current `Pal.sprite`), `offset` (bytes already received, below the sheet's size) | `{data, offset, total, mime}`: up to 524288 bytes of the Pal's spritesheet from `offset`, base64 in `data` (see Pal) | `bad_request`, `not_found` |
@@ -187,6 +188,19 @@ The desktop reads usage without holding up the connection: responses to later re
 ```json
 {"id":"n1","method":"new_session","params":{"workspaceId":"w1"}}
 {"id":"n1","result":{"tabId":"t9","agentIds":["a12"]}}
+```
+
+`close_session` closes one session, the desktop tab with that `Tab.id`, whatever its workspace, and needs authentication but not a subscription. It names the tab, not an agent, because the phone's workspace list shows tabs: a restored tab that hasn't started has no agents, and a split tab has several, which all close with it. `params` must be an object with a string `tabId` (unknown fields are ignored); anything else, including positional `params` such as `["t9"]`, returns `bad_request`. An unknown `tabId`, including one already closed, returns `not_found`.
+
+The tab closes through the desktop's own close: its agents stop, it goes on the desktop's closed-tab stack (Reopen Closed Tab brings it back) and the desktop shows its usual "closed" notice. The phone asks its user before sending it, more so when the tab's agent is working, so the desktop does not ask again: an agent that is running or waiting for an answer closes at once, as after confirming the desktop's "Close anyway?". Edits the phone can't see are kept instead: a tab holding a file with unsaved edits, or a browser page with unsaved manual-test edits, stays open and the response is `not_ready` (`This tab has unsaved changes on the desktop; close it there`). Closing a workspace's last tab leaves the workspace open with no tabs, without the desktop's "Close the workspace too?" question, so no dialog is left waiting on the desktop. The selected workspace is unchanged; when the closed tab was the one shown, the desktop shows the next one, as its own close does. The tab then disappears from the inventory in the next `agents_changed`, and requests that name its agents return `not_found`.
+
+```json
+{"id":"x1","method":"close_session","params":{"tabId":"t9"}}
+{"id":"x1","result":{}}
+{"id":"x2","method":"close_session","params":{"tabId":"t9"}}
+{"id":"x2","error":{"code":"not_found","message":"No tab t9"}}
+{"id":"x3","method":"close_session","params":{"tabId":"t4"}}
+{"id":"x3","error":{"code":"not_ready","message":"This tab has unsaved changes on the desktop; close it there"}}
 ```
 
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.

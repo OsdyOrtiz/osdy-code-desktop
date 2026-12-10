@@ -900,6 +900,86 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn remote_close_closes_only_that_tab_without_a_desktop_dialog(cx: &mut TestAppContext) {
+        use crate::features::workspace::{remote_test_selection, with_remote_test_workspace};
+        use crate::features::workspaces::{SavedPane, SavedTab};
+        use crate::shared::pane::{PaneKind, PaneTree};
+        use gentle_core::remote::protocol::ErrorCode;
+        use gpui_kit::component::WindowExt as _;
+
+        // Missing cwd exercises real startup without launching a backend.
+        let root = std::env::temp_dir().join(format!("osdy-remote-close-missing-{}", now_ms()));
+        assert!(!root.exists());
+        let agent = SavedTab {
+            layout: PaneTree::Leaf(SavedPane {
+                kind: PaneKind::Agent,
+                cwd: root.clone(),
+                path: None,
+                session: None,
+                browser: None,
+            }),
+            pinned: false,
+            focused: 0,
+        };
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        with_remote_test_workspace(
+            cx,
+            root.clone(),
+            vec![agent.clone(), agent],
+            move |workspace, window, cx| {
+                let scope = window.window_handle().window_id().as_u64();
+                let before = workspace.remote_workspaces(scope, cx);
+                let selection = remote_test_selection(workspace);
+                let (built, restored) = (&before[1].tabs[0], &before[1].tabs[1]);
+                assert_eq!(
+                    workspace.close_remote_tab("unknown", window, cx),
+                    Err(ErrorCode::NotFound)
+                );
+                assert_eq!(workspace.remote_workspaces(scope, cx), before);
+
+                // A started tab: its agent goes with it, the rest stays.
+                let started = workspace.start_remote_tab(&built.id, window, cx).unwrap();
+                assert_eq!(started.agent_ids.len(), 1);
+                assert_eq!(workspace.close_remote_tab(&built.id, window, cx), Ok(()));
+                let after = workspace.remote_workspaces(scope, cx);
+                assert_eq!(after[0], before[0]);
+                assert_eq!(after[1].id, before[1].id);
+                assert_eq!(after[1].tabs, std::slice::from_ref(restored));
+                assert!(workspace.remote_session(&started.agent_ids[0]).is_none());
+                assert_eq!(remote_test_selection(workspace), selection);
+                assert_eq!(
+                    workspace.close_remote_tab(&built.id, window, cx),
+                    Err(ErrorCode::NotFound)
+                );
+
+                // A restored tab that never started, and the workspace's
+                // last: the workspace stays, with no question on the desktop.
+                assert!(!restored.started);
+                assert_eq!(workspace.close_remote_tab(&restored.id, window, cx), Ok(()));
+                let after = workspace.remote_workspaces(scope, cx);
+                assert_eq!(after.len(), 2);
+                assert_eq!(after[0], before[0]);
+                assert_eq!(after[1].id, before[1].id);
+                assert!(after[1].tabs.is_empty());
+                assert!(!window.has_active_dialog(cx));
+                assert_eq!(remote_test_selection(workspace), selection);
+            },
+        );
+        cx.update(|cx| {
+            let inventory = inventory::list(cx);
+            assert_eq!(inventory.workspaces.len(), 2);
+            assert!(inventory.workspaces.iter().all(|w| w.tabs.is_empty()));
+        });
+    }
+
     fn listening(cx: &mut App) {
         cx.update_global::<Bridge, _>(|bridge, _| {
             bridge.status = Status::Listening("100.64.0.1:47615".parse().unwrap());

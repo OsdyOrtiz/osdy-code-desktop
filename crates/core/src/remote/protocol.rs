@@ -162,6 +162,10 @@ pub enum Method {
     NewSession {
         workspace_id: String,
     },
+    /// Close a desktop tab as the desktop's own close does.
+    CloseSession {
+        tab_id: String,
+    },
     /// The agent's model profiles, as the desktop's Profiles screen shows
     /// them.
     GetProfiles {
@@ -455,6 +459,9 @@ impl Method {
             }
             "new_session" => Self::NewSession {
                 workspace_id: parse_object_params::<NewSessionParams>(params)?.workspace_id,
+            },
+            "close_session" => Self::CloseSession {
+                tab_id: parse_object_params::<TabParams>(params)?.tab_id,
             },
             "get_profiles" => Self::GetProfiles {
                 agent_id: parse_object_params::<AgentParams>(params)?.agent_id,
@@ -1386,6 +1393,12 @@ mod tests {
                 },
             ),
             (
+                json!({"id": "1", "method": "close_session", "params": {"tabId": "t9"}}),
+                Method::CloseSession {
+                    tab_id: "t9".into(),
+                },
+            ),
+            (
                 json!({"id": "1", "method": "get_profiles", "params": {"agentId": "a3"}}),
                 Method::GetProfiles {
                     agent_id: "a3".into(),
@@ -1558,6 +1571,8 @@ mod tests {
             ("usage_stats", json!(null)),
             ("new_session", json!(["w1"])),
             ("new_session", json!(null)),
+            ("close_session", json!(["t9"])),
+            ("close_session", json!(null)),
         ] {
             let error = parse(json!({"id": "p", "method": method, "params": params})).unwrap_err();
             assert_eq!(error.id.as_deref(), Some("p"), "{method} {params}");
@@ -1574,6 +1589,27 @@ mod tests {
                 .method,
             Method::NewSession {
                 workspace_id: "w1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn close_session_requires_a_tab_id() {
+        for params in [json!({}), json!({"tabId": 9}), json!({"agentId": "a3"})] {
+            let error =
+                parse(json!({"id": "x", "method": "close_session", "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("x"), "{params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
+        }
+        // Unknown object fields are ignored.
+        assert_eq!(
+            parse(
+                json!({"id": "x", "method": "close_session", "params": {"tabId": "t9", "extra": 1}})
+            )
+            .unwrap()
+            .method,
+            Method::CloseSession {
+                tab_id: "t9".into()
             }
         );
     }

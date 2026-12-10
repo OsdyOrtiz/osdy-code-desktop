@@ -490,6 +490,30 @@ fn new_session(workspace_id: &str, cx: &mut App) -> InventoryReply {
     no_workspace(workspace_id)
 }
 
+/// Close the tab as the desktop's own close does, once confirmed.
+fn close_session(id: &str, cx: &mut App) -> InventoryReply {
+    for handle in windows(cx) {
+        let result = handle.update(cx, |root, window, cx| {
+            let root = root.downcast::<Root>().ok()?;
+            let workspace = workspace(root.read(cx))?;
+            Some(workspace.update(cx, |workspace, cx| {
+                workspace.close_remote_tab(id, window, cx)
+            }))
+        });
+        match result {
+            Ok(Some(Ok(()))) => return InventoryReply::Done,
+            Ok(Some(Err(ErrorCode::NotReady))) => {
+                return InventoryReply::Error(
+                    ErrorCode::NotReady,
+                    "This tab has unsaved changes on the desktop; close it there".into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    InventoryReply::Error(ErrorCode::NotFound, format!("No tab {id}"))
+}
+
 /// The Usage screen's data, read through the agent that screen would use in
 /// the desktop's active window (else its first one).
 fn usage(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
@@ -590,6 +614,7 @@ pub(super) async fn answer(
                 }
                 InventoryOp::ListDir { .. } => return list_dir(ask, shared.clone(), cx),
                 InventoryOp::NewSession { ref workspace_id } => new_session(workspace_id, cx),
+                InventoryOp::CloseSession { ref tab_id } => close_session(tab_id, cx),
                 InventoryOp::Usage { .. } => return usage(ask, shared.clone(), cx),
                 InventoryOp::Profiles { .. } => return profiles(ask, shared.clone(), cx),
                 InventoryOp::Prompt {
