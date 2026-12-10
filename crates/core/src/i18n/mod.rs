@@ -9,7 +9,9 @@ mod es;
 pub const SETTINGS_KEY: &str = "language";
 
 /// A language the interface is written in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize,
+)]
 pub enum Language {
     #[default]
     #[serde(rename = "en")]

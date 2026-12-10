@@ -97,6 +97,8 @@ pub struct SettingsView {
     overlay_focus: FocusHandle,
     pair_modal_focus: FocusHandle,
     pair_deny_focus: FocusHandle,
+    /// Configuration › Devices: the QR to the Osdy Code Go release, while shown.
+    apk_qr: Option<std::sync::Arc<gpui_kit::RenderImage>>,
     before_pair_modal: Option<FocusHandle>,
     /// Notification configuration write feedback.
     notifications: notifications::NotificationUiState,
@@ -236,6 +238,7 @@ impl SettingsView {
                 this.sync_workspace(workspace, cx);
             }),
             compact_categories_open: false,
+            apk_qr: None,
             snapshot: None,
             package,
             _load: Task::ready(()),
