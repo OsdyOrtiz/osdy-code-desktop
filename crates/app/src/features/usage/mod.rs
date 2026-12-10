@@ -28,6 +28,7 @@ use crate::features::session::{
 
 mod credentials;
 mod fetch;
+mod remote;
 mod shell_stats;
 mod stats;
 mod view;
@@ -36,6 +37,7 @@ use credentials::{CardState, ProviderCard, discover, read_auth};
 use fetch::run_fetch;
 use stats::{MAX_SESSION_BYTES, StatsData, forget_sessions, load_sessions};
 
+pub(crate) use remote::report as remote_report;
 /// The local UTC offset in seconds, for views outside this feature that
 /// render local times (the session's plan-limits chip).
 pub(crate) use stats::local_offset_secs;

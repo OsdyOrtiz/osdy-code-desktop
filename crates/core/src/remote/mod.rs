@@ -17,4 +17,5 @@ pub mod sessions;
 pub mod subscription;
 pub mod tailscale;
 pub mod uploads;
+pub mod usage;
 pub mod wire;

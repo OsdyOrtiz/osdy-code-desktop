@@ -118,6 +118,13 @@ pub enum InventoryOp {
         workspace_id: String,
         session_id: String,
     },
+    NewSession {
+        workspace_id: String,
+    },
+    Usage {
+        range: gentle_core::usage::stats::StatsRange,
+        refresh: bool,
+    },
     ListDir {
         agent_id: String,
         path: String,
@@ -145,6 +152,7 @@ pub enum InventoryReply {
     Started(protocol::Started),
     Sessions(protocol::Sessions),
     Resumed(protocol::Resumed),
+    Usage(Box<gentle_core::remote::usage::UsageReport>),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -840,6 +848,8 @@ fn answer(
             | Method::ConfirmReviewMode { .. }
             | Method::ListSessions { .. }
             | Method::ResumeSession { .. }
+            | Method::NewSession { .. }
+            | Method::UsageStats { .. }
             | Method::ListDir { .. }),
         ) => {
             let mut referenced = Vec::new();
@@ -880,6 +890,8 @@ fn answer(
                     workspace_id,
                     session_id,
                 },
+                Method::NewSession { workspace_id } => InventoryOp::NewSession { workspace_id },
+                Method::UsageStats { range, refresh } => InventoryOp::Usage { range, refresh },
                 Method::ListDir { agent_id, path } => InventoryOp::ListDir { agent_id, path },
                 method => InventoryOp::Control(method),
             };
@@ -936,6 +948,19 @@ fn answer(
                     }
                 }
                 InventoryReply::Resumed(resumed) => protocol::result(&request.id, &resumed),
+                InventoryReply::Usage(report) => {
+                    let result = protocol::result(&request.id, &report);
+                    if result.len() > MAX_FRAME {
+                        protocol::error(
+                            id,
+                            ErrorCode::NotReady,
+                            "The usage report exceeds the frame limit",
+                            None,
+                        )
+                    } else {
+                        result
+                    }
+                }
                 InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
                 InventoryReply::Following {
                     agent_id,
@@ -1167,6 +1192,12 @@ mod tests {
     use tungstenite::protocol::frame::coding::CloseCode;
     use tungstenite::stream::MaybeTlsStream;
     use tungstenite::{Message, WebSocket};
+
+    use gentle_core::remote::usage::{
+        Limit, Provider, ProviderStatus, Stats, Subscription, SubscriptionState, UsageReport,
+        Window,
+    };
+    use gentle_core::usage::stats::{StatsRange, aggregate_stats};
 
     use super::super::{FixtureFolder, devices};
     use super::*;
@@ -2055,6 +2086,18 @@ mod tests {
                 ErrorCode::NotFound,
                 "No session missing",
             ),
+            (
+                "new_session",
+                json!({"workspaceId":"missing"}),
+                ErrorCode::NotFound,
+                "No workspace missing",
+            ),
+            (
+                "usage_stats",
+                json!({"range":"90d"}),
+                ErrorCode::BadRequest,
+                r#"range must be "all", "30d" or "7d""#,
+            ),
         ] {
             let frame = json!({"id":"r","method":method,"params":params});
             send(&mut guest, frame.clone());
@@ -2119,6 +2162,32 @@ mod tests {
                 }),
                 json!({"id":"r","result":{"tabId":"t1","agentIds":["a1"]}}),
             ),
+            (
+                "new_session",
+                json!({"workspaceId":"w1"}),
+                InventoryOp::NewSession {
+                    workspace_id: "w1".into(),
+                },
+                InventoryReply::Resumed(protocol::Resumed {
+                    tab_id: "t2".into(),
+                    agent_ids: vec!["a2".into()],
+                }),
+                json!({"id":"r","result":{"tabId":"t2","agentIds":["a2"]}}),
+            ),
+            (
+                "usage_stats",
+                json!({"range":"7d","refresh":true}),
+                InventoryOp::Usage {
+                    range: StatsRange::Week,
+                    refresh: true,
+                },
+                InventoryReply::Usage(Box::new(usage_report(SubscriptionState::Loading))),
+                json!({"id":"r","result":{
+                    "subscription":{"providers":[],"loading":true},
+                    "stats":{"range":"7d","totals":{"tokens":0,"cost":0.0,"sessions":0,"messages":0,"activeDays":0,
+                        "input":0,"output":0,"cacheRead":0,"cacheWrite":0},"daily":[],"models":[],"projects":[]},
+                }}),
+            ),
         ] {
             send(
                 &mut phone,
@@ -2142,6 +2211,63 @@ mod tests {
             ask.answer.send(answer).unwrap();
             assert_eq!(reply(&mut phone), expected);
         }
+    }
+
+    fn usage_report(subscription: SubscriptionState) -> UsageReport {
+        let mut summary = aggregate_stats(&[], StatsRange::Week, 0, 0);
+        summary.daily.clear();
+        UsageReport {
+            subscription: Subscription::bounded(subscription),
+            stats: Stats::bounded(&summary, StatsRange::Week, true, vec![]),
+        }
+    }
+
+    #[test]
+    fn an_oversized_usage_report_is_not_ready() {
+        let dir = folder("oversized-usage");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        // Every list and text at its cap: about 2 MiB of meters.
+        let text = "x".repeat(512);
+        let window = Window {
+            label: text.clone(),
+            percent: 100,
+            resets_at: None,
+            used: None,
+            budget: None,
+        };
+        let limit = Limit {
+            name: text.clone(),
+            limit_reached: false,
+            windows: vec![window; 16],
+        };
+        let provider = Provider {
+            id: "p".into(),
+            title: text,
+            status: ProviderStatus::Ok,
+            plan: None,
+            message: None,
+            fetched_at: None,
+            refresh: None,
+            limits: vec![limit; 16],
+        };
+        let report = usage_report(SubscriptionState::Loaded {
+            providers: vec![provider; 16],
+            others: vec![],
+        });
+        send(
+            &mut phone,
+            json!({"id":"r","method":"usage_stats","params":{}}),
+        );
+        let ask = next_ask(&requests);
+        ask.answer
+            .send(InventoryReply::Usage(Box::new(report)))
+            .unwrap();
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"r","error":{"code":"not_ready","message":"The usage report exceeds the frame limit"}})
+        );
     }
 
     #[test]

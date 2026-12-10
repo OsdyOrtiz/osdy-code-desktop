@@ -905,6 +905,17 @@ impl Workspace {
         Some(&self.spaces[self.remote_space_index(id)?].root)
     }
 
+    /// The agent the Usage screen would read through, built and started as
+    /// opening that screen does ([`Self::open_usage`]).
+    pub(crate) fn remote_usage_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<SessionView>> {
+        self.start_active_session(window, cx);
+        self.active_session()
+    }
+
     pub(crate) fn remote_open_files(&self, window_id: u64, cx: &App) -> Vec<(String, PathBuf)> {
         let mut open = Vec::new();
         for tab in self.spaces.iter().flat_map(|space| &space.tabs) {
