@@ -4883,7 +4883,10 @@ fn remote_controls_do_not_succeed_after_backend_shutdown(cx: &mut TestAppContext
     let backend = Backend::start(&view, cx);
     view.update(cx, |view, cx| {
         assert!(view.remote_ready());
-        assert!(view.remote_prompt("hello from phone".into(), cx).is_ok());
+        assert!(
+            view.remote_prompt("hello from phone".into(), Vec::new(), &[], cx)
+                .is_ok()
+        );
     });
     assert_eq!(
         backend.settle(&view, cx, |read| read.contains(&"prompt".into())),
@@ -4904,7 +4907,7 @@ fn remote_controls_do_not_succeed_after_backend_shutdown(cx: &mut TestAppContext
         );
         assert!(view.shutdown_backend());
         let ready = view.remote_ready();
-        let prompt = view.remote_prompt("not delivered".into(), cx);
+        let prompt = view.remote_prompt("not delivered".into(), Vec::new(), &[], cx);
         let answer = view.answer_dialog_by_id("req", Reply::Confirmed(true), window, cx);
         (
             ready,
@@ -4921,6 +4924,100 @@ fn remote_controls_do_not_succeed_after_backend_shutdown(cx: &mut TestAppContext
         (ready, prompt.is_err(), answer, queued.as_deref()),
         (false, true, Err(ErrorCode::NotReady), Some("req"))
     );
+}
+
+/// The full commands of type `kind` the fake backend has read.
+#[cfg(unix)]
+fn commands(backend: &Backend, kind: &str) -> Vec<Value> {
+    std::fs::read_to_string(&backend.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|command| command["type"] == kind)
+        .collect()
+}
+
+/// A phone's prompt goes out as the composer's would: its images in
+/// `images`, its files named in the `Attached files:` block; without
+/// attachments it is the plain text it always was.
+#[cfg(unix)]
+#[gpui::test]
+fn a_phone_prompt_carries_attachments_like_the_composer(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let image = Attachment::from_bytes("photo.png", PNG.to_vec()).unwrap();
+    let path = std::path::PathBuf::from("/tmp/remote-uploads/c1-1/notes.txt");
+    let file = AttachedFile {
+        name: "notes.txt".into(),
+        path: path.clone(),
+        canonical: path,
+        bytes: 5,
+    };
+    let composer = view.read_with(cx, |view, _| {
+        view.prompt_message("look", std::slice::from_ref(&file))
+    });
+    assert_eq!(
+        composer,
+        "look\n\nAttached files:\n- /tmp/remote-uploads/c1-1/notes.txt"
+    );
+    view.update(cx, |view, cx| {
+        assert_eq!(
+            view.remote_prompt("plain".into(), Vec::new(), &[], cx),
+            Ok(())
+        );
+    });
+    backend.settle(&view, cx, |read| read.contains(&"prompt".into()));
+    view.update(cx, |view, cx| {
+        let sent = view.remote_prompt(
+            "look".into(),
+            vec![image.clone()],
+            std::slice::from_ref(&file),
+            cx,
+        );
+        assert_eq!(sent, Ok(()));
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|kind| *kind == "prompt").count() == 2
+    });
+    let sent = commands(&backend, "prompt");
+    backend.stop(&view, cx);
+    assert_eq!(sent[0]["message"], "plain");
+    assert!(sent[0].get("images").is_none(), "{}", sent[0]);
+    assert_eq!(sent[1]["message"], composer.as_str());
+    assert_eq!(sent[1]["images"], json!([image.payload()]));
+    assert!(sent[1].get("streamingBehavior").is_none());
+}
+
+/// A model without image input refuses a phone's images with the composer's
+/// warning, and nothing is sent.
+#[cfg(unix)]
+#[gpui::test]
+fn a_phone_image_to_a_text_only_model_is_refused(cx: &mut TestAppContext) {
+    use gentle_core::remote::protocol::ErrorCode;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let image = Attachment::from_bytes("photo.png", PNG.to_vec()).unwrap();
+    view.update(cx, |view, cx| {
+        view.models.current = Some(super::state::ModelInfo {
+            provider: "acme".into(),
+            id: "text".into(),
+            name: "Text Only".into(),
+            context_window: 1000,
+            reasoning: false,
+            images: false,
+        });
+        assert_eq!(
+            view.remote_prompt("look".into(), vec![image], &[], cx),
+            Err((
+                ErrorCode::BadRequest,
+                "Text Only does not accept images. Switch to a model with image input, or remove the attachments.".into()
+            ))
+        );
+    });
+    let read = backend.settle(&view, cx, |_| true);
+    backend.stop(&view, cx);
+    assert!(!read.contains(&"prompt".into()), "{read:?}");
 }
 
 #[cfg(unix)]

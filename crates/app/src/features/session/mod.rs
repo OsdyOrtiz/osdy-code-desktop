@@ -38,6 +38,7 @@ mod window_move;
 pub(in crate::features) use view_tests::Backend as TestBackend;
 
 pub use agents::{AgentsPanel, AgentsTab};
+pub(crate) use attachments::{Attachment, MAX_IMAGE_BYTES};
 pub(crate) use reads::READ_DECIDE_WAIT;
 pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,

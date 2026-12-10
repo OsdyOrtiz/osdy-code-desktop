@@ -78,7 +78,7 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found`, `not_ready` |
 | `unsubscribe` | `agentId` | `{}` | — |
 | `get_job_output` | `agentId`, `jobId` (non-empty strings, up to 512 UTF-8 bytes each) | `{output: string, truncated?: true}` | `bad_request`, `not_found`, `not_ready`, `unsupported` |
-| `prompt` | `agentId`, `text` | `{}` once written to the backend, without waiting for its reply. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. | `not_found`, `not_ready` |
+| `prompt` | `agentId`, `text`, `attachments?: [uploadId]` (finished uploads, distinct, at most 8; absent or `[]` sends no attachments) | `{}` once written to the backend, without waiting for its reply. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. Attachments go as the desktop composer's do (see Uploads). | `bad_request`, `not_found`, `not_ready` |
 | `stop` | `agentId` | `{}` | `not_found`, `not_ready` |
 | `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` once written to the backend. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. If writing fails, the dialog stays pending. A desktop-only dialog returns `not_found`. | `not_found`, `stale_request`, `bad_request`, `not_ready` |
 | `set_permission_mode` | `agentId`, `mode: "normal" \| "auto" \| "yolo" \| "super-yolo"` | `{mode, persisted}` | `not_found`, `not_ready`, `unsupported` |
@@ -89,6 +89,10 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
 | `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
 | `list_dir` | `agentId`, `path` (relative to the agent's `cwd`; `""` is the `cwd` itself) | `{entries: [Entry], truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
+| `upload_begin` | `agentId`, `name` (the file's name on the phone), `size` (bytes, at most 104857600) | `{uploadId, chunkSize}` (`chunkSize`: most decoded bytes per chunk, 524288) | `bad_request`, `not_ready` |
+| `upload_chunk` | `uploadId`, `offset` (bytes received so far), `data` (base64, at most `chunkSize` bytes decoded) | `{received}` (bytes received so far) | `bad_request`, `not_found`, `not_ready` |
+| `upload_end` | `uploadId` | `{kind: "image" \| "file", name, size}` | `bad_request`, `not_found`, `not_ready` |
+| `upload_cancel` | `uploadId` | `{}`; the upload and its bytes are removed | `bad_request`, `not_found` |
 
 An omitted `expoToken` is a `bad_request`. An omitted or unrecognized `language` defaults to English, so older phones that omit it still get English. The phone re-sends `register_push` with its Expo token and selected `language` when the user changes language. If the desktop can't save the registration, it returns `not_ready`. The request changes only the authenticated device's registration.
 
@@ -126,6 +130,34 @@ Subscriptions belong to the authenticated connection. After `unsubscribe`, the c
 ```
 
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
+
+### Uploads
+
+A phone attaches images and files to a `prompt` by uploading them first, in chunks that keep each frame under 1 MiB. Uploads require authentication and belong to the connection: their ids mean nothing on another connection.
+
+1. `upload_begin` with the agent the prompt will go to, the file's name and its exact size. The desktop answers an `uploadId` and the `chunkSize`.
+2. `upload_chunk` in order: each chunk's `offset` is the `received` the previous one returned (`0` first), carries at most `chunkSize` decoded bytes, and never goes past `size`. A gap, a repeated or past offset, data that isn't base64, an oversized chunk or one past `size` returns `bad_request` and changes nothing, so the phone can resend the right chunk.
+3. `upload_end` once `received` equals `size` (earlier returns `bad_request`). The result says how the desktop will send it: `image` if the bytes are an image the desktop composer accepts (PNG, JPEG, GIF or WebP, detected from the bytes, not the name; BMP and TIFF are converted to PNG) of at most 20 MiB, otherwise `file`. `name` is the name the desktop stored, which may differ from the one sent (see below).
+4. `prompt` with `attachments: [uploadId, …]`. The desktop sends it as its own composer does: images go with the message (a model without image input refuses them with `bad_request` and the desktop composer's warning, and nothing is sent); files are named by path in an `Attached files:` block after the text, which may be empty. Unknown, unfinished or another agent's uploads return `bad_request` and nothing is sent. Once the prompt is sent, its uploads leave the connection: they can't be referenced or cancelled again. If the prompt fails, they stay and the phone can send it again.
+
+`upload_cancel` removes an upload that no prompt has carried yet. At most 8 uploads may wait for a prompt on a connection; another `upload_begin` returns `bad_request` until one is sent or cancelled. A desktop without a data folder, or one that can't write the upload, returns `not_ready`.
+
+The desktop stores each upload under its data folder, in `remote-uploads/<connection>-<n>/<name>`, never at a path the phone chose. `name` keeps only the last `/` or `\` component of the phone's name, replaces control characters, line separators and `: * ? " < > |` with `_`, trims surrounding spaces and trailing dots, keeps at most 255 UTF-8 bytes, and becomes `attachment` when nothing is left (so `..` never names a folder).
+
+**Retention.** An image's file is removed when the upload ends; the image stays in memory until the prompt is sent or the connection ends. When the connection ends, uploads no prompt carried are removed. Files a prompt carried stay for the agent to read; when remote access starts, the desktop removes whatever in `remote-uploads` is 7 days old or older.
+
+```json
+{"id":"r10","method":"upload_begin","params":{"agentId":"a3","name":"report.pdf","size":700000}}
+{"id":"r10","result":{"uploadId":"u1","chunkSize":524288}}
+{"id":"r11","method":"upload_chunk","params":{"uploadId":"u1","offset":0,"data":"JVBERi0xLjcK…"}}
+{"id":"r11","result":{"received":524288}}
+{"id":"r12","method":"upload_chunk","params":{"uploadId":"u1","offset":524288,"data":"…"}}
+{"id":"r12","result":{"received":700000}}
+{"id":"r13","method":"upload_end","params":{"uploadId":"u1"}}
+{"id":"r13","result":{"kind":"file","name":"report.pdf","size":700000}}
+{"id":"r14","method":"prompt","params":{"agentId":"a3","text":"Summarize this","attachments":["u1","u2"]}}
+{"id":"r14","result":{}}
+```
 
 ## Push notifications
 

@@ -10,6 +10,7 @@ use gentle_core::remote::{sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
 
+use crate::features::session::SessionView;
 use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
 
@@ -163,6 +164,35 @@ fn start_tab(id: &str, cx: &mut App) -> InventoryReply {
     InventoryReply::Error(ErrorCode::NotFound, format!("No tab {id}"))
 }
 
+fn agent_session(
+    agent_id: &str,
+    cx: &App,
+) -> Option<(AnyWindowHandle, gpui_kit::Entity<SessionView>)> {
+    windows(cx).into_iter().find_map(|handle| {
+        let session = handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                workspace(root.read(cx))?
+                    .read(cx)
+                    .remote_session(agent_id)
+                    .cloned()
+            })
+            .ok()
+            .flatten()?;
+        Some((handle, session))
+    })
+}
+
+fn no_agent(agent_id: &str) -> InventoryReply {
+    InventoryReply::Error(ErrorCode::NotFound, format!("No agent {agent_id}"))
+}
+
+fn prompted(sent: Result<(), (ErrorCode, String)>) -> InventoryReply {
+    match sent {
+        Ok(()) => InventoryReply::Done,
+        Err((code, message)) => InventoryReply::Error(code, message),
+    }
+}
+
 fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: &mut App) {
     let agent_id = match &method {
         Method::Prompt { agent_id, .. }
@@ -175,22 +205,8 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
         | Method::GetJobOutput { agent_id, .. } => agent_id,
         _ => unreachable!("only agent control methods are dispatched here"),
     };
-    let Some((handle, session)) = windows(cx).into_iter().find_map(|handle| {
-        let session = handle
-            .read::<Root, _, _>(cx, |root, cx| {
-                workspace(root.read(cx))?
-                    .read(cx)
-                    .remote_session(agent_id)
-                    .cloned()
-            })
-            .ok()
-            .flatten()?;
-        Some((handle, session))
-    }) else {
-        let _ = answer.send(InventoryReply::Error(
-            ErrorCode::NotFound,
-            format!("No agent {agent_id}"),
-        ));
+    let Some((handle, session)) = agent_session(agent_id, cx) else {
+        let _ = answer.send(no_agent(agent_id));
         return;
     };
     let _ = handle.update(cx, |_, window, cx| {
@@ -235,12 +251,9 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
                         "The reply does not match the dialog kind".into(),
                     ),
                 },
-                Method::Prompt { text, .. } => match session.remote_prompt(text, cx) {
-                    Ok(()) => InventoryReply::Done,
-                    Err(_) => {
-                        InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into())
-                    }
-                },
+                Method::Prompt { text, .. } => {
+                    prompted(session.remote_prompt(text, Vec::new(), &[], cx))
+                }
                 _ if !session.remote_ready() => {
                     InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into())
                 }
@@ -458,6 +471,24 @@ pub(super) async fn answer(
                     return history(ask, shared.clone(), cx);
                 }
                 InventoryOp::ListDir { .. } => return list_dir(ask, shared.clone(), cx),
+                InventoryOp::Prompt {
+                    agent_id,
+                    text,
+                    images,
+                    files,
+                } => {
+                    let Some((handle, session)) = agent_session(&agent_id, cx) else {
+                        let _ = ask.answer.send(no_agent(&agent_id));
+                        return;
+                    };
+                    let _ = handle.update(cx, |_, _, cx| {
+                        session.update(cx, |session, cx| {
+                            let sent = session.remote_prompt(text, images, &files, cx);
+                            let _ = ask.answer.send(prompted(sent));
+                        })
+                    });
+                    return;
+                }
             };
             let _ = ask.answer.send(reply);
         });

@@ -1453,14 +1453,32 @@ impl SessionView {
         self.send_prompt_with(text, Vec::new(), cx);
     }
 
-    /// A phone's success means the command was written, not that the agent
-    /// has replied. Track the turn only after the write succeeds.
-    pub(crate) fn remote_prompt(&mut self, text: String, cx: &mut Context<Self>) -> Result<()> {
-        let process = self.process().context("No running backend")?;
+    /// A phone's prompt, with the images and files it uploaded, sent as the
+    /// composer sends its own ([`SessionView::submit`]): images refused by a
+    /// model without image input, files named in the message. A phone's
+    /// success means the command was written, not that the agent has
+    /// replied. Track the turn only after the write succeeds.
+    pub(crate) fn remote_prompt(
+        &mut self,
+        text: String,
+        images: Vec<attachments::Attachment>,
+        files: &[attachments::AttachedFile],
+        cx: &mut Context<Self>,
+    ) -> Result<(), (gentle_core::remote::protocol::ErrorCode, String)> {
+        use gentle_core::remote::protocol::ErrorCode;
+
+        if !images.is_empty()
+            && let Some(model) = self.no_image_model()
+        {
+            return Err((ErrorCode::BadRequest, super::submit::image_warning(model)));
+        }
+        let not_ready = || (ErrorCode::NotReady, "The agent isn't ready".to_owned());
+        let process = self.process().ok_or_else(not_ready)?;
         let steer = self.transcript.running;
-        let command = attachments::prompt_command(&text, &[], steer);
-        let response = process.try_request(command)?;
-        let capture = self.track_prompt(&text, &[], steer, cx);
+        let message = self.prompt_message(&text, files);
+        let command = attachments::prompt_command(&message, &images, steer);
+        let response = process.try_request(command).map_err(|_| not_ready())?;
+        let capture = self.track_prompt(&message, &images, steer, cx);
         self.await_request(&process, response, cx, move |this, result, cx| {
             this.prompt_replied(capture, result, cx);
         });

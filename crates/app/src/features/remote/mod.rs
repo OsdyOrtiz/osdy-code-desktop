@@ -10,6 +10,7 @@ mod push;
 mod qr;
 mod server;
 mod tailscale;
+mod uploads;
 
 use std::collections::HashSet;
 use std::net::{SocketAddr, SocketAddrV4};

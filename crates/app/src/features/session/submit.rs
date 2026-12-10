@@ -21,7 +21,7 @@ const SHELL_ATTACHMENTS: &str =
 
 /// What a model that takes no image input is told when images wait beside the
 /// text.
-fn image_warning(model: &str) -> String {
+pub(super) fn image_warning(model: &str) -> String {
     t("{model} does not accept images. Switch to a model with image input, or remove the attachments.").replace("{model}", model)
 }
 
@@ -123,7 +123,7 @@ impl SessionView {
 
     /// The current model's name when it takes no image input: what the image
     /// guard warns with.
-    fn no_image_model(&self) -> Option<&str> {
+    pub(super) fn no_image_model(&self) -> Option<&str> {
         self.models
             .current
             .as_ref()

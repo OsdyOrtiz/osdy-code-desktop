@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use gentle_core::attachments::AttachedFile;
 use gentle_core::remote::devices::Device;
 use gentle_core::remote::inventory::{change_frame, event_due, reply_frame};
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
@@ -27,6 +28,9 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::protocol::frame::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{HandshakeError, Message, WebSocket};
+
+use super::uploads::{self, Uploads};
+use crate::features::session::Attachment;
 
 const PATH: &str = "/v1";
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
@@ -117,6 +121,13 @@ pub enum InventoryOp {
     ListDir {
         agent_id: String,
         path: String,
+    },
+    /// A `prompt` with the uploads it references.
+    Prompt {
+        agent_id: String,
+        text: String,
+        images: Vec<Attachment>,
+        files: Vec<AttachedFile>,
     },
 }
 
@@ -333,6 +344,9 @@ impl Server {
         let address = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        if let Some(folder) = uploads_folder(&identity) {
+            uploads::sweep(&folder, std::time::SystemTime::now());
+        }
         let connections = Connections::default();
         identity.shared.track_connections(&connections);
         let registry = connections.clone();
@@ -434,6 +448,12 @@ fn idle(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
 }
 
+/// `<data dir>/remote-uploads`, beside `remote-devices.json`.
+fn uploads_folder(identity: &Identity) -> Option<PathBuf> {
+    let data = identity.devices.as_deref()?.parent()?;
+    Some(data.join(uploads::FOLDER))
+}
+
 pub(super) fn is_revoked(device: Option<&str>, shared: &Shared) -> bool {
     device.is_some_and(|id| lock(&shared.revoked).contains(id))
 }
@@ -500,6 +520,7 @@ fn serve(
     let mut last_event: Option<Instant> = None;
     let mut follows = HashMap::<String, Follow>::new();
     let mut dialogs = None::<DialogListener>;
+    let mut uploads = Uploads::new(uploads_folder(identity), format!("{}-{id}", now_ms()));
     loop {
         if stop.load(Ordering::Relaxed) {
             return close(&mut socket, CloseCode::Away, "Remote access was turned off");
@@ -583,6 +604,7 @@ fn serve(
                     identity,
                     stop,
                     &mut follows,
+                    &mut uploads,
                 ) else {
                     return;
                 };
@@ -663,6 +685,7 @@ fn answer(
     identity: &Identity,
     stop: &Arc<AtomicBool>,
     follows: &mut HashMap<String, Follow>,
+    uploads: &mut Uploads,
 ) -> Option<ReplyFrame> {
     let request = match Request::parse(text) {
         Ok(request) => request,
@@ -769,6 +792,35 @@ fn answer(
         }
         (
             true,
+            Method::UploadBegin {
+                agent_id,
+                name,
+                size,
+            },
+        ) => (
+            uploads::frame(&request.id, uploads.begin(agent_id, &name, size)),
+            None,
+        ),
+        (
+            true,
+            Method::UploadChunk {
+                upload_id,
+                offset,
+                data,
+            },
+        ) => (
+            uploads::frame(&request.id, uploads.chunk(&upload_id, offset, &data)),
+            None,
+        ),
+        (true, Method::UploadEnd { upload_id }) => {
+            (uploads::frame(&request.id, uploads.end(&upload_id)), None)
+        }
+        (true, Method::UploadCancel { upload_id }) => (
+            uploads::frame(&request.id, uploads.cancel(&upload_id).map(|()| json!({}))),
+            None,
+        ),
+        (
+            true,
             method @ (Method::ListAgents
             | Method::StartTab { .. }
             | Method::Subscribe { .. }
@@ -784,7 +836,27 @@ fn answer(
             | Method::ResumeSession { .. }
             | Method::ListDir { .. }),
         ) => {
+            let mut referenced = Vec::new();
             let op = match method {
+                Method::Prompt {
+                    agent_id,
+                    text,
+                    attachments,
+                } if !attachments.is_empty() => {
+                    let (images, files) = match uploads.resolve(&agent_id, &attachments) {
+                        Ok(found) => found,
+                        Err((code, message)) => {
+                            return Some((protocol::error(id, code, &message, None), None));
+                        }
+                    };
+                    referenced = attachments;
+                    InventoryOp::Prompt {
+                        agent_id,
+                        text,
+                        images,
+                        files,
+                    }
+                }
                 Method::StartTab { tab_id } => InventoryOp::Start(tab_id),
                 Method::Subscribe { agent_id } => InventoryOp::Follow(agent_id),
                 Method::ListAgents => InventoryOp::List,
@@ -806,6 +878,9 @@ fn answer(
                 method => InventoryOp::Control(method),
             };
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
+            if matches!(reply, InventoryReply::Done) {
+                uploads.sent(&referenced);
+            }
             let frame = match reply {
                 InventoryReply::Done => protocol::result(&request.id, &json!({})),
                 InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
@@ -2540,6 +2615,183 @@ mod tests {
             json!({}),
             &[None, Some(ErrorCode::NotFound), Some(ErrorCode::NotReady)],
         );
+    }
+
+    #[test]
+    fn uploads_need_authentication() {
+        let dir = folder("upload-auth");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        for (method, params) in [
+            (
+                "upload_begin",
+                json!({"agentId":"a1","name":"a.txt","size":1}),
+            ),
+            (
+                "upload_chunk",
+                json!({"uploadId":"u1","offset":0,"data":"YQ=="}),
+            ),
+            ("upload_end", json!({"uploadId":"u1"})),
+            ("upload_cancel", json!({"uploadId":"u1"})),
+        ] {
+            send(
+                &mut guest,
+                json!({"id":"g","method":method,"params":params}),
+            );
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"g","error":{"code":"unauthorized",
+                    "message":"Say hello with a paired device's token first"}})
+            );
+        }
+        assert!(!dir.join(super::super::uploads::FOLDER).exists());
+        assert!(requests.try_recv().is_err());
+    }
+
+    /// Upload `bytes` in one chunk and finish it; the upload's id.
+    fn upload(phone: &mut Client, name: &str, bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        send(
+            phone,
+            json!({"id":"b","method":"upload_begin","params":{"agentId":"a1","name":name,"size":bytes.len()}}),
+        );
+        let begun = reply(phone);
+        assert_eq!(begun["result"]["chunkSize"], 524_288, "{begun}");
+        let id = begun["result"]["uploadId"].as_str().unwrap().to_owned();
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        send(
+            phone,
+            json!({"id":"c","method":"upload_chunk","params":{"uploadId":id,"offset":0,"data":data}}),
+        );
+        assert_eq!(
+            reply(phone),
+            json!({"id":"c","result":{"received":bytes.len()}})
+        );
+        send(
+            phone,
+            json!({"id":"e","method":"upload_end","params":{"uploadId":id}}),
+        );
+        assert_eq!(reply(phone)["result"]["name"], name);
+        id
+    }
+
+    fn next_ask(requests: &async_channel::Receiver<InventoryAsk>) -> InventoryAsk {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(ask) = requests.try_recv() {
+                return ask;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the prompt never reached the desktop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_prompt_with_an_unknown_upload_never_reaches_the_desktop() {
+        let dir = folder("upload-unknown");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        send(
+            &mut phone,
+            json!({"id":"p","method":"prompt","params":{"agentId":"a1","text":"look","attachments":["u1"]}}),
+        );
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"p","error":{"code":"bad_request","message":"No upload u1 waiting for a prompt"}})
+        );
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn uploads_go_with_one_prompt_and_its_files_outlive_the_connection() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let dir = folder("upload-prompt");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        let file = upload(&mut phone, "notes.txt", b"hello");
+        let image = upload(&mut phone, "photo.png", PNG);
+        upload(&mut phone, "draft.txt", b"draft");
+        let prompt = json!({"id":"p","method":"prompt","params":{
+            "agentId":"a1","text":"look","attachments":[file, image],
+        }});
+        let mut sent_file = None;
+        // A refused prompt keeps its uploads for another try.
+        for outcome in [
+            InventoryReply::Error(ErrorCode::NotReady, "failed".into()),
+            InventoryReply::Done,
+        ] {
+            send(&mut phone, prompt.clone());
+            let ask = next_ask(&requests);
+            let InventoryOp::Prompt {
+                agent_id,
+                text,
+                images,
+                files,
+            } = &ask.op
+            else {
+                panic!("expected a prompt, got {:?}", ask.op);
+            };
+            assert_eq!((agent_id.as_str(), text.as_str()), ("a1", "look"));
+            assert_eq!(
+                images,
+                &[
+                    crate::features::session::Attachment::from_bytes("photo.png", PNG.to_vec())
+                        .unwrap()
+                ]
+            );
+            assert_eq!(files.len(), 1);
+            assert_eq!((files[0].name.as_str(), files[0].bytes), ("notes.txt", 5));
+            assert!(
+                files[0]
+                    .path
+                    .starts_with(dir.join(super::super::uploads::FOLDER))
+            );
+            sent_file = Some(files[0].path.clone());
+            let done = matches!(outcome, InventoryReply::Done);
+            ask.answer.send(outcome).unwrap();
+            assert_eq!(
+                reply(&mut phone),
+                if done {
+                    json!({"id":"p","result":{}})
+                } else {
+                    json!({"id":"p","error":{"code":"not_ready","message":"failed"}})
+                }
+            );
+        }
+        // Sent uploads leave the connection.
+        send(&mut phone, prompt);
+        assert_eq!(reply(&mut phone)["error"]["code"], "bad_request");
+        assert!(requests.try_recv().is_err());
+        send(
+            &mut phone,
+            json!({"id":"x","method":"upload_cancel","params":{"uploadId":file}}),
+        );
+        assert_eq!(reply(&mut phone)["error"]["code"], "not_found");
+        let unsent_path = dir
+            .join(super::super::uploads::FOLDER)
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path().join("draft.txt"))
+            .find(|path| path.exists())
+            .expect("the unsent upload is stored");
+        drop(phone);
+        let sent_file = sent_file.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsent_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the unsent upload outlived its connection"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(&sent_file).unwrap(), b"hello");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use super::activity::{Activity, valid_id};
 use super::composer::{Composer, Model};
 use super::folders;
 use super::git::Git;
+use super::uploads;
 use super::wire::{Item, TEXT_LIMIT, head_slice};
 use crate::background::Light;
 use crate::gentle_state::PermissionMode;
@@ -87,9 +88,12 @@ pub enum Method {
         agent_id: String,
         job_id: String,
     },
+    /// `attachments`: finished upload ids, distinct, at most
+    /// [`uploads::MAX_PENDING`]; empty when the phone sent none.
     Prompt {
         agent_id: String,
         text: String,
+        attachments: Vec<String>,
     },
     Stop {
         agent_id: String,
@@ -133,6 +137,24 @@ pub enum Method {
     ListDir {
         agent_id: String,
         path: String,
+    },
+    /// `size` is at most [`uploads::MAX_UPLOAD_BYTES`].
+    UploadBegin {
+        agent_id: String,
+        name: String,
+        size: u64,
+    },
+    /// `data` is base64, decoded by the app.
+    UploadChunk {
+        upload_id: String,
+        offset: u64,
+        data: String,
+    },
+    UploadEnd {
+        upload_id: String,
+    },
+    UploadCancel {
+        upload_id: String,
     },
 }
 
@@ -235,8 +257,25 @@ impl Method {
                 Self::GetJobOutput { agent_id, job_id }
             }
             "prompt" => {
-                let PromptParams { agent_id, text } = parse_params(params)?;
-                Self::Prompt { agent_id, text }
+                let PromptParams {
+                    agent_id,
+                    text,
+                    attachments,
+                } = parse_params(params)?;
+                if attachments.len() > uploads::MAX_PENDING
+                    || attachments.iter().any(|id| !valid_id(id))
+                    || (1..attachments.len()).any(|i| attachments[..i].contains(&attachments[i]))
+                {
+                    return Err(bad(&format!(
+                        "attachments must be at most {} distinct upload ids",
+                        uploads::MAX_PENDING
+                    )));
+                }
+                Self::Prompt {
+                    agent_id,
+                    text,
+                    attachments,
+                }
             }
             "stop" => Self::Stop {
                 agent_id: parse_params::<AgentParams>(params)?.agent_id,
@@ -342,6 +381,50 @@ impl Method {
                 }
                 Self::ListDir { agent_id, path }
             }
+            "upload_begin" => {
+                let UploadBeginParams {
+                    agent_id,
+                    name,
+                    size,
+                } = parse_params(params)?;
+                if !valid_id(&agent_id) {
+                    return Err(bad("agentId must be non-empty and at most 512 bytes"));
+                }
+                if size > uploads::MAX_UPLOAD_BYTES {
+                    return Err(bad(&format!(
+                        "size must be at most {} bytes",
+                        uploads::MAX_UPLOAD_BYTES
+                    )));
+                }
+                Self::UploadBegin {
+                    agent_id,
+                    name,
+                    size,
+                }
+            }
+            "upload_chunk" => {
+                let UploadChunkParams {
+                    upload_id,
+                    offset,
+                    data,
+                } = parse_params(params)?;
+                upload_id_checked(&upload_id)?;
+                Self::UploadChunk {
+                    upload_id,
+                    offset,
+                    data,
+                }
+            }
+            "upload_end" => {
+                let UploadParams { upload_id } = parse_params(params)?;
+                upload_id_checked(&upload_id)?;
+                Self::UploadEnd { upload_id }
+            }
+            "upload_cancel" => {
+                let UploadParams { upload_id } = parse_params(params)?;
+                upload_id_checked(&upload_id)?;
+                Self::UploadCancel { upload_id }
+            }
             _ => {
                 return Err((
                     ErrorCode::UnknownMethod,
@@ -349,6 +432,14 @@ impl Method {
                 ));
             }
         })
+    }
+}
+
+fn upload_id_checked(id: &str) -> Result<(), (ErrorCode, String)> {
+    if valid_id(id) {
+        Ok(())
+    } else {
+        Err(bad("uploadId must be non-empty and at most 512 bytes"))
     }
 }
 
@@ -404,6 +495,30 @@ struct ListDirParams {
 struct PromptParams {
     agent_id: String,
     text: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadBeginParams {
+    agent_id: String,
+    name: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadChunkParams {
+    upload_id: String,
+    offset: u64,
+    data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadParams {
+    upload_id: String,
 }
 
 #[derive(Deserialize)]
@@ -567,6 +682,35 @@ pub struct ModelSet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LevelSet {
     pub level: String,
+}
+
+/// `upload_begin`'s result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadStarted {
+    pub upload_id: String,
+    pub chunk_size: u64,
+}
+
+/// `upload_chunk`'s result: the bytes received so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChunkReceived {
+    pub received: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UploadKind {
+    Image,
+    File,
+}
+
+/// `upload_end`'s result: how the desktop will send the upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Uploaded {
+    pub kind: UploadKind,
+    pub name: String,
+    pub size: u64,
 }
 
 /// `list_sessions`' result.
@@ -931,6 +1075,51 @@ mod tests {
                 Method::Prompt {
                     agent_id: "a1".into(),
                     text: "run the tests".into(),
+                    attachments: vec![],
+                },
+            ),
+            (
+                json!({"id": "1", "method": "prompt", "params": {"agentId": "a1", "text": "look", "attachments": []}}),
+                Method::Prompt {
+                    agent_id: "a1".into(),
+                    text: "look".into(),
+                    attachments: vec![],
+                },
+            ),
+            (
+                json!({"id": "1", "method": "prompt", "params": {"agentId": "a1", "text": "", "attachments": ["u1", "u2"]}}),
+                Method::Prompt {
+                    agent_id: "a1".into(),
+                    text: String::new(),
+                    attachments: vec!["u1".into(), "u2".into()],
+                },
+            ),
+            (
+                json!({"id": "1", "method": "upload_begin", "params": {"agentId": "a1", "name": "report.pdf", "size": 1234}}),
+                Method::UploadBegin {
+                    agent_id: "a1".into(),
+                    name: "report.pdf".into(),
+                    size: 1234,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "upload_chunk", "params": {"uploadId": "u1", "offset": 0, "data": "aGk="}}),
+                Method::UploadChunk {
+                    upload_id: "u1".into(),
+                    offset: 0,
+                    data: "aGk=".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "upload_end", "params": {"uploadId": "u1"}}),
+                Method::UploadEnd {
+                    upload_id: "u1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "upload_cancel", "params": {"uploadId": "u1"}}),
+                Method::UploadCancel {
+                    upload_id: "u1".into(),
                 },
             ),
             (
@@ -1671,6 +1860,107 @@ mod tests {
             "agentId":"a1","model":"m".repeat(512),"provider":"p".repeat(512),
         }});
         assert!(Request::parse(&exact.to_string()).is_ok());
+    }
+
+    #[test]
+    fn prompt_attachments_are_bounded_distinct_upload_ids() {
+        for attachments in [
+            json!(null),
+            json!("u1"),
+            json!([1]),
+            json!([""]),
+            json!(["u".repeat(513)]),
+            json!(["u1", "u1"]),
+            json!(["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9"]),
+        ] {
+            let request = json!({"id":"p","method":"prompt","params":{
+                "agentId":"a1","text":"look","attachments":attachments,
+            }});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("p"), "{request}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{request}");
+        }
+        let eight = json!({"id":"p","method":"prompt","params":{
+            "agentId":"a1","text":"","attachments":["1","2","3","4","5","6","7","8"],
+        }});
+        assert!(Request::parse(&eight.to_string()).is_ok());
+        let rejected = Request::parse(
+            &json!({"id":"p","method":"prompt","params":{"agentId":"a1","text":"x","attachments":["u1","u1"]}})
+                .to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            rejected.message,
+            "attachments must be at most 8 distinct upload ids"
+        );
+    }
+
+    #[test]
+    fn uploads_require_their_params_and_a_bounded_size() {
+        for (method, params) in [
+            ("upload_begin", json!({"agentId":"a1","name":"a.txt"})),
+            ("upload_begin", json!({"agentId":"a1","size":1})),
+            ("upload_begin", json!({"name":"a.txt","size":1})),
+            (
+                "upload_begin",
+                json!({"agentId":"a1","name":"a.txt","size":-1}),
+            ),
+            (
+                "upload_begin",
+                json!({"agentId":"a1","name":"a.txt","size":104_857_601u64}),
+            ),
+            ("upload_chunk", json!({"uploadId":"u1","offset":0})),
+            ("upload_chunk", json!({"uploadId":"u1","data":""})),
+            ("upload_chunk", json!({"offset":0,"data":""})),
+            ("upload_end", json!({})),
+            ("upload_end", json!({"uploadId":""})),
+            (
+                "upload_chunk",
+                json!({"uploadId":"u".repeat(513),"offset":0,"data":""}),
+            ),
+            ("upload_begin", json!({"agentId":"","name":"a","size":1})),
+            ("upload_cancel", json!({"uploadId":3})),
+        ] {
+            let request = json!({"id":"u","method":method,"params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("u"), "{request}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{request}");
+        }
+        let largest = json!({"id":"u","method":"upload_begin","params":{
+            "agentId":"a1","name":"a.bin","size":104_857_600u64,
+        }});
+        assert!(Request::parse(&largest.to_string()).is_ok());
+    }
+
+    #[test]
+    fn upload_results_name_their_fields_as_the_contract_does() {
+        assert_eq!(
+            value(&UploadStarted {
+                upload_id: "u1".into(),
+                chunk_size: 524_288,
+            }),
+            json!({"uploadId": "u1", "chunkSize": 524_288})
+        );
+        assert_eq!(
+            value(&ChunkReceived { received: 10 }),
+            json!({"received": 10})
+        );
+        assert_eq!(
+            value(&Uploaded {
+                kind: UploadKind::Image,
+                name: "a.png".into(),
+                size: 3,
+            }),
+            json!({"kind": "image", "name": "a.png", "size": 3})
+        );
+        assert_eq!(
+            value(&Uploaded {
+                kind: UploadKind::File,
+                name: "a.pdf".into(),
+                size: 4,
+            }),
+            json!({"kind": "file", "name": "a.pdf", "size": 4})
+        );
     }
 
     #[test]
