@@ -40,30 +40,11 @@ impl StatsTable {
     }
 }
 
-impl UsageView {
-    pub(super) fn render_stats(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (source, summary) = match &self.stats {
-            StatsState::Idle | StatsState::Loading => {
-                return h_flex()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(ui::muted())
-                    .child(Spinner::new().small().color(ui::muted()))
-                    .child(t("Reading session history…"))
-                    .into_any_element();
-            }
-            StatsState::Loaded { source, summary } => (source, summary),
-        };
-        let range_button = |id: &'static str, label: &'static str, range: StatsRange| {
-            Button::new(id)
-                .xsmall()
-                .ghost()
-                .selected(self.range == range)
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_range(range, cx)))
-        };
+impl StatsSource {
+    /// What the tab says about rows left out or files skipped.
+    pub(in crate::features::usage) fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
-        match source {
+        match self {
             StatsSource::Files { data, .. } => {
                 if !data.skipped_large.is_empty() {
                     let count = data.skipped_large.len();
@@ -87,10 +68,42 @@ impl UsageView {
                 notes.extend(shell.iter().map(|note| t(note).to_string()))
             }
         }
-        let day_cost = match source {
+        notes
+    }
+
+    /// Whether the chart's days carry their cost.
+    pub(in crate::features::usage) fn day_cost(&self) -> bool {
+        match self {
             StatsSource::Files { .. } => true,
             StatsSource::Shell { day_cost, .. } => *day_cost,
+        }
+    }
+}
+
+impl UsageView {
+    pub(super) fn render_stats(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (source, summary) = match &self.stats {
+            StatsState::Idle | StatsState::Loading => {
+                return h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(ui::muted())
+                    .child(Spinner::new().small().color(ui::muted()))
+                    .child(t("Reading session history…"))
+                    .into_any_element();
+            }
+            StatsState::Loaded { source, summary } => (source, summary),
         };
+        let range_button = |id: &'static str, label: &'static str, range: StatsRange| {
+            Button::new(id)
+                .xsmall()
+                .ghost()
+                .selected(self.range == range)
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_range(range, cx)))
+        };
+        let notes = source.notes();
+        let day_cost = source.day_cost();
         v_flex()
             .gap_4()
             .child(
