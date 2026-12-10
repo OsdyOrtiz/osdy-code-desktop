@@ -41,6 +41,8 @@ pub(super) struct PlanRow {
     pub(super) label: String,
     /// "resets at 5:30 p.m." today, "resets Sun 6:00 a.m." later, "" unknown.
     pub(super) reset: String,
+    /// Unix milliseconds, when the provider reports it.
+    pub(super) reset_at: Option<i64>,
     pub(super) percent: i64,
 }
 
@@ -112,6 +114,7 @@ pub(super) fn plan_chip(
                         now,
                         offset_secs,
                     ),
+                    reset_at: window.reset_at,
                     percent: percent(window.used_percent),
                 })
                 .collect(),
@@ -171,6 +174,36 @@ fn row_color(percent: i64) -> Hsla {
 }
 
 impl SessionView {
+    /// The plan-limits card's name and windows for the phone: only the
+    /// structured windows, never the legacy notices' fallback.
+    pub(super) fn remote_plan(
+        &self,
+    ) -> Option<(
+        Option<String>,
+        Vec<gentle_core::remote::composer::PlanWindow>,
+    )> {
+        let snapshot = self.subscription_snapshot();
+        let chip = plan_chip(
+            &snapshot.providers,
+            snapshot.legacy,
+            true,
+            &self.extension.rate_limits,
+            self.models.current.as_ref().map(|m| m.provider.as_str()),
+            *self.local_offset.get_or_init(local_offset_secs),
+            now_ms(),
+        )?;
+        let windows = chip
+            .rows
+            .into_iter()
+            .map(|row| gentle_core::remote::composer::PlanWindow {
+                label: row.label,
+                percent: row.percent,
+                resets_at: row.reset_at,
+            })
+            .collect();
+        Some((chip.plan, windows))
+    }
+
     /// The plan-limits chip, inside the composer's box just after the effort
     /// picker: the current model provider's plan usage, toned by the shared
     /// 80/95 thresholds. While it has nothing to show and the session has a
@@ -536,6 +569,8 @@ mod tests {
         assert_eq!(chip.rows.len(), 2, "shortest first");
         assert_eq!(chip.rows[0].label, "5-hour limit");
         assert_eq!(chip.rows[0].reset, "");
+        assert_eq!(chip.rows[0].reset_at, None);
+        assert_eq!(chip.rows[1].reset_at, Some(1_762_668_000_000));
         assert_eq!(chip.rows[1].label, "Weekly · all models");
         assert_eq!(chip.rows[1].percent, 10);
         assert_eq!(

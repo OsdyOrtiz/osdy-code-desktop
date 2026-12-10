@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use super::activity::{Activity, valid_id};
+use super::composer::{Composer, Model};
 use super::folders;
 use super::git::Git;
 use super::wire::{Item, TEXT_LIMIT, head_slice};
@@ -101,6 +102,19 @@ pub enum Method {
     SetPermissionMode {
         agent_id: String,
         mode: PermissionMode,
+    },
+    /// `provider` picks among several providers offering `model`.
+    SetModel {
+        agent_id: String,
+        model: String,
+        provider: Option<String>,
+    },
+    SetThinkingLevel {
+        agent_id: String,
+        level: String,
+    },
+    Compact {
+        agent_id: String,
     },
     ListSessions {
         workspace_id: String,
@@ -258,6 +272,33 @@ impl Method {
                 };
                 Self::SetPermissionMode { agent_id, mode }
             }
+            "set_model" => {
+                let ModelParams {
+                    agent_id,
+                    model,
+                    provider,
+                } = parse_params(params)?;
+                if !valid_id(&model) || provider.as_deref().is_some_and(|p| !valid_id(p)) {
+                    return Err(bad(
+                        "model and provider must be non-empty and at most 512 bytes",
+                    ));
+                }
+                Self::SetModel {
+                    agent_id,
+                    model,
+                    provider,
+                }
+            }
+            "set_thinking_level" => {
+                let LevelParams { agent_id, level } = parse_params(params)?;
+                if !valid_id(&level) {
+                    return Err(bad("level must be non-empty and at most 512 bytes"));
+                }
+                Self::SetThinkingLevel { agent_id, level }
+            }
+            "compact" => Self::Compact {
+                agent_id: parse_params::<AgentParams>(params)?.agent_id,
+            },
             "list_sessions" => {
                 let SessionsParams {
                     workspace_id,
@@ -384,6 +425,22 @@ struct ModeParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ModelParams {
+    agent_id: String,
+    model: String,
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LevelParams {
+    agent_id: String,
+    level: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionsParams {
     workspace_id: String,
     #[serde(default, deserialize_with = "present_session_cursor")]
@@ -500,6 +557,18 @@ pub struct ModeSet {
     pub persisted: bool,
 }
 
+/// `set_model`'s result: the model the agent switched to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelSet {
+    pub model: Model,
+}
+
+/// `set_thinking_level`'s result: the level the agent accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LevelSet {
+    pub level: String,
+}
+
 /// `list_sessions`' result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -539,6 +608,8 @@ pub enum Event {
         activity: Option<Activity>,
         #[serde(skip_serializing_if = "Option::is_none")]
         git: Option<Git>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        composer: Option<Composer>,
     },
     Patch {
         agent_id: String,
@@ -550,6 +621,8 @@ pub enum Event {
         activity: Option<Activity>,
         #[serde(skip_serializing_if = "Option::is_none")]
         git: Option<Git>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        composer: Option<Composer>,
     },
     DialogOpened {
         agent_id: String,
@@ -937,6 +1010,35 @@ mod tests {
                 Method::ListDir {
                     agent_id: "a1".into(),
                     path: "crates/core".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "set_model", "params": {"agentId": "a1", "model": "gpt-5"}}),
+                Method::SetModel {
+                    agent_id: "a1".into(),
+                    model: "gpt-5".into(),
+                    provider: None,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "set_model", "params": {"agentId": "a1", "model": "gpt-5", "provider": "openai"}}),
+                Method::SetModel {
+                    agent_id: "a1".into(),
+                    model: "gpt-5".into(),
+                    provider: Some("openai".into()),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "set_thinking_level", "params": {"agentId": "a1", "level": "high"}}),
+                Method::SetThinkingLevel {
+                    agent_id: "a1".into(),
+                    level: "high".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "compact", "params": {"agentId": "a1"}}),
+                Method::Compact {
+                    agent_id: "a1".into(),
                 },
             ),
         ];
@@ -1535,6 +1637,89 @@ mod tests {
     }
 
     #[test]
+    fn composer_commands_require_bounded_nonempty_string_values() {
+        for (method, params) in [
+            ("set_model", json!({"agentId":"a1"})),
+            ("set_model", json!({"agentId":"a1","model":""})),
+            ("set_model", json!({"agentId":"a1","model":7})),
+            ("set_model", json!({"agentId":"a1","model":"m".repeat(513)})),
+            (
+                "set_model",
+                json!({"agentId":"a1","model":"m","provider":""}),
+            ),
+            (
+                "set_model",
+                json!({"agentId":"a1","model":"m","provider":3}),
+            ),
+            ("set_model", json!({"model":"m"})),
+            ("set_thinking_level", json!({"agentId":"a1"})),
+            ("set_thinking_level", json!({"agentId":"a1","level":""})),
+            ("set_thinking_level", json!({"agentId":"a1","level":null})),
+            (
+                "set_thinking_level",
+                json!({"agentId":"a1","level":"l".repeat(513)}),
+            ),
+            ("compact", json!({})),
+            ("compact", json!({"agentId":1})),
+        ] {
+            let request = json!({"id":"c","method":method,"params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("c"), "{request}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{request}");
+        }
+        let exact = json!({"id":"c","method":"set_model","params":{
+            "agentId":"a1","model":"m".repeat(512),"provider":"p".repeat(512),
+        }});
+        assert!(Request::parse(&exact.to_string()).is_ok());
+    }
+
+    #[test]
+    fn composer_results_name_their_fields_as_the_contract_does() {
+        assert_eq!(
+            value(&ModelSet {
+                model: Model {
+                    id: "gpt-5".into(),
+                    name: "GPT-5".into(),
+                    provider: "openai".into(),
+                },
+            }),
+            json!({"model": {"id": "gpt-5", "name": "GPT-5", "provider": "openai"}})
+        );
+        assert_eq!(
+            value(&LevelSet {
+                level: "high".into()
+            }),
+            json!({"level": "high"})
+        );
+    }
+
+    #[test]
+    fn snapshots_and_patches_carry_the_composer_when_present() {
+        let wire = json!({"models": [], "model": null, "compacting": false});
+        let snapshot = Event::Snapshot {
+            agent_id: "a1".into(),
+            epoch: 1,
+            omitted: 0,
+            items: vec![],
+            activity: None,
+            git: None,
+            composer: Some(Composer::default()),
+        };
+        assert_eq!(frame_value(snapshot.frame())["data"]["composer"], wire);
+        let patch = Event::Patch {
+            agent_id: "a1".into(),
+            epoch: 1,
+            from: 0,
+            items: vec![],
+            running: false,
+            activity: None,
+            git: None,
+            composer: Some(Composer::default()),
+        };
+        assert_eq!(frame_value(patch.frame())["data"]["composer"], wire);
+    }
+
+    #[test]
     fn snapshots_and_patches_carry_git_when_present() {
         use crate::git::status::{FileChange, GitSnapshot};
 
@@ -1555,6 +1740,7 @@ mod tests {
             items: vec![],
             activity: None,
             git: Some(git.clone()),
+            composer: None,
         };
         assert_eq!(frame_value(snapshot.frame())["data"]["git"], wire);
         let patch = Event::Patch {
@@ -1565,6 +1751,7 @@ mod tests {
             running: false,
             activity: None,
             git: Some(git),
+            composer: None,
         };
         assert_eq!(frame_value(patch.frame())["data"]["git"], wire);
     }
@@ -1584,6 +1771,7 @@ mod tests {
                     items: items.clone(),
                     activity: None,
                     git: None,
+                    composer: None,
                 }
                 .frame()
             ),
@@ -1599,6 +1787,7 @@ mod tests {
                     running: true,
                     activity: None,
                     git: None,
+                    composer: None,
                 }
                 .frame()
             ),

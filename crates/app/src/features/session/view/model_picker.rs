@@ -113,7 +113,7 @@ impl SessionView {
     fn pick_model(&mut self, model: ModelInfo, window: &mut Window, cx: &mut Context<Self>) {
         self.set_model_picker(false, window, cx);
         if self.models.current.as_ref() != Some(&model) {
-            self.set_model(model, cx);
+            self.set_model(model, None, cx);
         }
     }
 

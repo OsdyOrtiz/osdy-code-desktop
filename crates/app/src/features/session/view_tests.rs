@@ -83,6 +83,73 @@ fn branch_chat_label_follows_the_cached_snapshot(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_phone_sees_the_composer_bar(cx: &mut TestAppContext) {
+    use super::state::ModelInfo;
+
+    let model = |provider: &str, id: &str, reasoning| ModelInfo {
+        provider: provider.into(),
+        id: id.into(),
+        name: id.to_uppercase(),
+        context_window: 400_000,
+        reasoning,
+        images: true,
+    };
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.usage.context_test_ready = false;
+        view.usage.context_stats_received = false;
+        // No model and no context ring yet.
+        assert_eq!(
+            serde_json::to_value(view.remote_composer()).unwrap(),
+            json!({"models": [], "model": null, "compacting": false})
+        );
+        view.usage.context_test_ready = true;
+        view.usage.context_stats_received = true;
+        view.models.available = vec![
+            model("openai", "gpt-5", true),
+            model("anthropic", "claude", false),
+        ];
+        view.models.current = Some(model("openai", "gpt-5", true));
+        view.models.thinking_levels = ["off", "minimal", "low", "medium", "high", "xhigh"]
+            .map(String::from)
+            .to_vec();
+        view.models.thinking = "xhigh".into();
+        view.usage.context_tokens = Some(102_400);
+        view.usage.context_percent = Some(25.6);
+        view.usage.context_estimated = true;
+        view.usage.compacting = true;
+        assert_eq!(
+            serde_json::to_value(view.remote_composer()).unwrap(),
+            json!({
+                // The picker's order: the current model first.
+                "models": [
+                    {"id": "gpt-5", "name": "GPT-5", "provider": "openai"},
+                    {"id": "claude", "name": "CLAUDE", "provider": "anthropic"},
+                ],
+                "model": {"id": "gpt-5", "name": "GPT-5", "provider": "openai"},
+                "thinkingLevels": ["off", "minimal", "low", "medium", "high", "xhigh"],
+                "thinkingLevel": "xhigh",
+                // The window falls back to the model's, like the ring's.
+                "context": {"tokens": 102400, "window": 400000, "percent": 26, "estimated": true},
+                "compacting": true,
+            })
+        );
+        // A model that doesn't think has no effort control.
+        view.models.current = Some(model("anthropic", "claude", false));
+        view.usage.context_window = Some(200_000);
+        view.usage.context_tokens = None;
+        view.usage.context_estimated = false;
+        let composer = serde_json::to_value(view.remote_composer()).unwrap();
+        assert_eq!(composer.get("thinkingLevels"), None);
+        assert_eq!(composer.get("thinkingLevel"), None);
+        assert_eq!(
+            composer["context"],
+            json!({"window": 200000, "percent": 26})
+        );
+    });
+}
+
+#[gpui::test]
 fn the_phone_sees_the_cached_branch_and_changes(cx: &mut TestAppContext) {
     use gentle_core::git::status::{FileChange, GitSnapshot};
 
@@ -4516,6 +4583,9 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
     *'"type":"get_available_models"'*) data='{"models":[{"provider":"anthropic","id":"claude","name":"Claude"}]}' ;;
+    *'"level":"refused"'*|*'"modelId":"refused"'*)
+      printf '{"type":"response","id":"%s","success":false,"error":"refused"}\n' "$id"
+      continue ;;
     *) data='{}' ;;
   esac
   printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
@@ -5263,6 +5333,170 @@ fn a_model_or_thinking_change_does_not_reload_the_conversation(cx: &mut TestAppC
         user_texts(&view, cx).is_empty(),
         "the conversation was rebuilt"
     );
+    backend.stop(&view, cx);
+}
+
+/// The phone's model, effort and compaction commands go through the same
+/// RPCs as the picker, the effort slider and the context ring, answer with
+/// what the agent accepted, and reject what the desktop wouldn't offer.
+#[cfg(unix)]
+#[gpui::test]
+fn phone_model_effort_and_compaction_use_the_desktop_rpcs(cx: &mut TestAppContext) {
+    use super::state::ModelInfo;
+    use crate::features::remote::InventoryReply;
+    use gentle_core::remote::protocol::ErrorCode;
+
+    fn answer(replies: &std::sync::mpsc::Receiver<InventoryReply>) -> Value {
+        match replies.try_recv() {
+            Ok(InventoryReply::ModelSet(set)) => serde_json::to_value(set).unwrap(),
+            Ok(InventoryReply::LevelSet(set)) => serde_json::to_value(set).unwrap(),
+            Ok(InventoryReply::Done) => json!({}),
+            Ok(InventoryReply::Error(code, message)) => json!({"error": code, "message": message}),
+            Ok(_) => panic!("unexpected reply"),
+            Err(error) => panic!("no reply: {error}"),
+        }
+    }
+    let model = |provider: &str, id: &str| ModelInfo {
+        provider: provider.into(),
+        id: id.into(),
+        name: id.to_uppercase(),
+        context_window: 0,
+        reasoning: true,
+        images: true,
+    };
+    let (view, cx) = tab(cx);
+    let (reply, replies) = std::sync::mpsc::channel();
+    let not_ready = json!({"error": "not_ready", "message": "The agent isn't ready"});
+    view.update(cx, |view, cx| {
+        view.remote_set_model("claude", None, reply.clone(), cx);
+        view.remote_set_thinking_level("high".into(), reply.clone(), cx);
+        let compact = view.remote_compact(cx);
+        assert!(matches!(
+            compact,
+            InventoryReply::Error(ErrorCode::NotReady, _)
+        ));
+    });
+    assert_eq!(answer(&replies), not_ready);
+    assert_eq!(answer(&replies), not_ready);
+
+    let backend = Backend::start(&view, cx);
+    view.update(cx, |view, cx| {
+        view.models.available = vec![
+            model("anthropic", "claude"),
+            model("openai", "gpt-5"),
+            model("refusing", "refused"),
+            model("github-copilot", "claude"),
+        ];
+        view.models.current = Some(model("openai", "gpt-5"));
+        view.models.thinking_levels = ["off", "low", "high", "refused"].map(String::from).to_vec();
+        view.models.thinking = "low".into();
+        // Rejected on the desktop, never sent.
+        view.remote_set_model("missing", None, reply.clone(), cx);
+        view.remote_set_model("claude", None, reply.clone(), cx);
+        view.remote_set_model("claude", Some("openai"), reply.clone(), cx);
+        view.remote_set_thinking_level("max".into(), reply.clone(), cx);
+        // Already selected: answered without asking the agent.
+        view.remote_set_model("gpt-5", None, reply.clone(), cx);
+        view.remote_set_thinking_level("low".into(), reply.clone(), cx);
+    });
+    let bad = |message: &str| json!({"error": "bad_request", "message": message});
+    assert_eq!(answer(&replies), bad("Unknown model \"missing\""));
+    assert_eq!(
+        answer(&replies),
+        bad("Several providers offer \"claude\": pass provider")
+    );
+    assert_eq!(answer(&replies), bad("Unknown model \"claude\""));
+    assert_eq!(
+        answer(&replies),
+        bad("The model does not support the thinking level \"max\"")
+    );
+    assert_eq!(
+        answer(&replies),
+        json!({"model": {"id": "gpt-5", "name": "GPT-5", "provider": "openai"}})
+    );
+    assert_eq!(answer(&replies), json!({"level": "low"}));
+
+    // The effort: optimistic, confirmed by the agent, reverted on refusal.
+    view.update(cx, |view, cx| {
+        view.remote_set_thinking_level("high".into(), reply.clone(), cx);
+        assert_eq!(view.models.thinking, "high");
+    });
+    backend.settle(&view, cx, |read| {
+        read.contains(&"set_thinking_level".into())
+    });
+    assert_eq!(answer(&replies), json!({"level": "high"}));
+    view.update(cx, |view, cx| {
+        view.remote_set_thinking_level("refused".into(), reply.clone(), cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|c| *c == "set_thinking_level").count() == 2
+    });
+    assert_eq!(
+        answer(&replies),
+        json!({"error": "not_ready", "message": "refused"})
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.models.thinking.clone()),
+        "high"
+    );
+
+    // The model: `provider` picks among the providers offering the id.
+    view.update(cx, |view, cx| {
+        view.remote_set_model("refused", None, reply.clone(), cx);
+    });
+    backend.settle(&view, cx, |read| read.contains(&"set_model".into()));
+    assert_eq!(
+        answer(&replies),
+        json!({"error": "not_ready", "message": "refused"})
+    );
+    view.update(cx, |view, cx| {
+        assert_eq!(view.models.current, Some(model("openai", "gpt-5")));
+        view.remote_set_model("claude", Some("github-copilot"), reply.clone(), cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|c| *c == "set_model").count() == 2
+    });
+    assert_eq!(
+        answer(&replies),
+        json!({"model": {"id": "claude", "name": "CLAUDE", "provider": "github-copilot"}})
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.models.current.clone()),
+        Some(model("github-copilot", "claude"))
+    );
+    let sent: Vec<Value> = std::fs::read_to_string(&backend.log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|command| command["type"] == "set_model" || command["type"] == "set_thinking_level")
+        .map(|mut command| {
+            command.as_object_mut().unwrap().remove("id");
+            command
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"type": "set_thinking_level", "level": "high"}),
+            json!({"type": "set_thinking_level", "level": "refused"}),
+            json!({"type": "set_model", "provider": "refusing", "modelId": "refused"}),
+            json!({"type": "set_model", "provider": "github-copilot", "modelId": "claude"}),
+        ]
+    );
+
+    // Compaction: answered once requested, once at a time.
+    view.update(cx, |view, cx| {
+        assert!(matches!(view.remote_compact(cx), InventoryReply::Done));
+        assert!(view.usage.compacting);
+        assert!(matches!(
+            view.remote_compact(cx),
+            InventoryReply::Error(ErrorCode::NotReady, message)
+                if message == "A compaction is already running"
+        ));
+    });
+    backend.settle(&view, cx, |read| read.contains(&"compact".into()));
+    assert_eq!(backend.read().iter().filter(|c| *c == "compact").count(), 1);
+    assert!(!view.read_with(cx, |view, _| view.usage.compacting));
     backend.stop(&view, cx);
 }
 

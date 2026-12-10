@@ -162,6 +162,36 @@ impl SessionView {
         })
     }
 
+    /// What the composer bar shows, for the phone: the picker's models, the
+    /// effort control's levels (only for a model that thinks), the context
+    /// ring (only while it shows) and the plan-limits windows.
+    pub(crate) fn remote_composer(&self) -> gentle_core::remote::composer::Composer {
+        use gentle_core::remote::composer::{self, Composer, Parts};
+
+        let current = self.models.current.as_ref();
+        Composer::bounded(Parts {
+            models: self.ordered_models().iter().map(|model| model.wire()),
+            model: current.map(|model| model.wire()),
+            thinking: current.filter(|model| model.reasoning).map(|_| {
+                (
+                    self.models.thinking_levels.clone(),
+                    self.models.thinking.clone(),
+                )
+            }),
+            context: self
+                .usage
+                .context_visible(self.backend.is_ready())
+                .then(|| composer::Context {
+                    tokens: self.usage.context_tokens,
+                    window: self.context_window(),
+                    percent: self.usage.context_percent.map(|p| p.round().max(0.) as u64),
+                    estimated: self.usage.context_estimated,
+                }),
+            compacting: self.usage.compacting,
+            plan: self.remote_plan(),
+        })
+    }
+
     fn render_context_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let compacting = self.usage.compacting;
         let auto = self.usage.auto_compaction;

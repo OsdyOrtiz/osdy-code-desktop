@@ -3,6 +3,7 @@
 //! mobile app, and the conversation's wire form.
 
 pub mod activity;
+pub mod composer;
 pub mod devices;
 pub mod folders;
 pub mod git;

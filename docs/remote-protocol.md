@@ -82,6 +82,9 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `stop` | `agentId` | `{}` | `not_found`, `not_ready` |
 | `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` once written to the backend. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. If writing fails, the dialog stays pending. A desktop-only dialog returns `not_found`. | `not_found`, `stale_request`, `bad_request`, `not_ready` |
 | `set_permission_mode` | `agentId`, `mode: "normal" \| "auto" \| "yolo" \| "super-yolo"` | `{mode, persisted}` | `not_found`, `not_ready`, `unsupported` |
+| `set_model` | `agentId`, `model` (a `Model.id`), `provider?` (a `Model.provider`; required when several providers offer that id) | `{model: Model}` once the agent switched | `bad_request`, `not_found`, `not_ready` |
+| `set_thinking_level` | `agentId`, `level` (one of `Composer.thinkingLevels`) | `{level}` once the agent accepted it | `bad_request`, `not_found`, `not_ready` |
+| `compact` | `agentId` | `{}` once the compaction was requested, without waiting for it to end | `not_found`, `not_ready` |
 | `list_sessions` | `workspaceId`, `cursor?` | `{sessions: [Session], nextCursor?}`: the workspace folder's saved conversations, newest first, up to 50 per page | `bad_request`, `not_found`, `not_ready` |
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
 | `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
@@ -109,6 +112,19 @@ Subscriptions belong to the authenticated connection. After `unsubscribe`, the c
 {"id":"r10","error":{"code":"bad_request","message":"path must be relative to the agent's folder, without empty, . or .. names"}}
 ```
 
+`set_model`, `set_thinking_level` and `compact` work like the desktop's model picker, effort slider and context ring, and need authentication but not a subscription. `model`, `provider` and `level` are non-empty strings of at most 512 UTF-8 bytes. `set_model` accepts only a model of the agent's current `Composer.models` list (the desktop's available models), and `set_thinking_level` only a level of the current model's `thinkingLevels`; anything else, including a level for a model without `thinkingLevels` or a model id offered by several providers without `provider`, returns `bad_request`. Choosing the model or level already selected returns it without asking the agent. If the agent refuses or fails the change, the response is `not_ready` and the selection stays as it was, so the phone reverts its optimistic change. A model change can change the thinking levels and the level; the new values arrive in the next `patch`. `compact` returns `not_ready` while a compaction is already running; its progress and result arrive as `Composer.compacting` and conversation items.
+
+```json
+{"id":"m1","method":"set_model","params":{"agentId":"a3","model":"claude-sonnet-4-5","provider":"anthropic"}}
+{"id":"m1","result":{"model":{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"}}}
+{"id":"t1","method":"set_thinking_level","params":{"agentId":"a3","level":"high"}}
+{"id":"t1","result":{"level":"high"}}
+{"id":"t2","method":"set_thinking_level","params":{"agentId":"a3","level":"max"}}
+{"id":"t2","error":{"code":"bad_request","message":"The model does not support the thinking level \"max\""}}
+{"id":"c1","method":"compact","params":{"agentId":"a3"}}
+{"id":"c1","result":{}}
+```
+
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
 
 ## Push notifications
@@ -120,8 +136,8 @@ With remote access enabled, each paired phone with an Expo token and no open aut
 | Event | Data | When |
 | --- | --- | --- |
 | `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
-| `snapshot` | `{agentId, epoch, omitted, items: [Item], activity?: Activity, git?: Git}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
-| `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity, git?: Git}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running`, `activity` or `git` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
+| `snapshot` | `{agentId, epoch, omitted, items: [Item], activity?: Activity, git?: Git, composer?: Composer}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
+| `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity, git?: Git, composer?: Composer}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running`, `activity`, `git` or `composer` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
 | `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled, including when the agent exits or restarts. |
 
@@ -137,6 +153,13 @@ Phase 2 adds `git` the same way: the branch and working-tree changes of the agen
 ```json
 {"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"activity":{"subagents":[],"jobs":[],"todos":[]},"git":{"branch":"main","changes":[{"path":"src/main.rs","status":"modified","added":3,"removed":1},{"path":"logo.png","status":"added"},{"path":"notes.md","status":"untracked","added":12,"removed":0}]}}}
 {"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"git":{"branch":null,"changes":[]}}}
+```
+
+Phase 3 adds `composer` the same way: the model, thinking level, context use, compaction and plan limits the desktop's composer bar shows for the agent. A supporting desktop includes it in every `snapshot`; a `patch` includes it, whole, only if it changed since the last delivered frame, and its absence leaves the phone's copy unchanged. On a snapshot, absence means the desktop does not provide composer state. Old phones ignore the unknown field.
+
+```json
+{"event":"snapshot","data":{"agentId":"a3","epoch":2,"omitted":0,"items":[],"composer":{"models":[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"},{"id":"gpt-5","name":"GPT-5","provider":"openai-codex"}],"model":{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"},"thinkingLevels":["off","minimal","low","medium","high"],"thinkingLevel":"medium","context":{"tokens":51234,"window":200000,"percent":26},"compacting":false,"plan":{"name":"plus","windows":[{"label":"5-hour limit","percent":42,"resetsAt":1730003600000},{"label":"Weekly · all models","percent":9}]}}}}
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":0,"items":[],"running":false,"composer":{"models":[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"}],"model":{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic"},"thinkingLevels":["off","minimal","low","medium","high"],"thinkingLevel":"high","context":{"tokens":51234,"window":200000,"percent":26},"compacting":true}}}
 ```
 
 ## Types
@@ -155,6 +178,21 @@ Phase 2 adds `git` the same way: the branch and working-tree changes of the agen
 | --- | --- |
 | `Change` | `path` (relative to the repository's top level, `/`-separated), `status: "modified" \| "added" \| "deleted" \| "renamed" \| "untracked"`, `added?`, `removed?` (line counts against `HEAD`; an untracked file counts its lines as added and `0` removed). Counts are omitted for binary files and when unknown. A rename lists its new path; a copy lists its new path as `added`. As in the desktop's change list, a merge conflict shows as the side's change (usually `modified`). |
 | `Entry` | `name`, `kind: "dir" \| "file"` |
+
+**Composer:** `{models: [Model], model: Model | null, thinkingLevels?: [string], thinkingLevel?: string, context?: Context, compacting: bool, plan?: Plan, truncated?: true}`.
+
+- `models` lists the models the desktop's model picker offers, in its order (the selected model first), at most 200. `model` is the selected one, `null` when the agent hasn't reported it. Model ids and providers are never cut: a model whose id or provider is over 512 UTF-8 bytes is left out (and `model` is `null` if it is the selected one).
+- `thinkingLevels` and `thinkingLevel` appear only when the selected model thinks, as the desktop shows the effort control only then. `thinkingLevels` lists the levels the model accepts, lowest to highest (at most 16), for example `off`, `minimal`, `low`, `medium`, `high`, plus `xhigh` or `max` for models that support them. `thinkingLevel` is the selected level.
+- `context` appears when the desktop shows the context ring. `compacting` is `true` while a compaction (by `compact`, the desktop, or the agent itself) runs.
+- `plan` appears when the selected model's provider reports subscription windows, as the desktop's plan-limits chip shows them. Legacy limit notices aren't included.
+- Display text (model names, the plan name and window labels) keeps its first 512 UTF-8 bytes. `truncated` appears if a list or field was cut or an entry was left out.
+
+| Type | Fields |
+| --- | --- |
+| `Model` | `id`, `name` (the picker's label), `provider?` (omitted when the agent reports none). Send `id` and `provider` back in `set_model`. |
+| `Context` | `tokens?` (tokens in use), `window?` (the context window's size in tokens), `percent?` (integer percent used, as the ring shows it), `estimated?: true` (the numbers are compaction's estimate; the desktop prefixes them with `~`). Unknown numbers are omitted. |
+| `Plan` | `name?` (the plan, such as `plus`), `windows: [PlanWindow]` shortest first, at most 16. |
+| `PlanWindow` | `label` (in the desktop's language, such as `5-hour limit`), `percent` (integer 0–100 used), `resetsAt?` (Unix milliseconds; omitted when unknown). |
 
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 

@@ -72,6 +72,7 @@ pub(super) fn transcript(agent_id: &str, cx: &App) -> Option<Conversation> {
                     running,
                     activity: session.remote_activity(),
                     git: session.remote_git(),
+                    composer: session.remote_composer(),
                 })
             })
             .ok()
@@ -168,6 +169,9 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
         | Method::Stop { agent_id }
         | Method::Answer { agent_id, .. }
         | Method::SetPermissionMode { agent_id, .. }
+        | Method::SetModel { agent_id, .. }
+        | Method::SetThinkingLevel { agent_id, .. }
+        | Method::Compact { agent_id }
         | Method::GetJobOutput { agent_id, .. } => agent_id,
         _ => unreachable!("only agent control methods are dispatched here"),
     };
@@ -200,6 +204,17 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
                     session.remote_set_permission_mode(mode, answer, cx);
                     return;
                 }
+                Method::SetModel {
+                    model, provider, ..
+                } => {
+                    session.remote_set_model(&model, provider.as_deref(), answer, cx);
+                    return;
+                }
+                Method::SetThinkingLevel { level, .. } => {
+                    session.remote_set_thinking_level(level, answer, cx);
+                    return;
+                }
+                Method::Compact { .. } => session.remote_compact(cx),
                 Method::Answer {
                     request_id, reply, ..
                 } => match session.answer_dialog_by_id(&request_id, reply, window, cx) {
@@ -631,6 +646,8 @@ mod tests {
             assert_eq!(first["data"]["activity"], json!({"subagents":[],"jobs":[],"todos":[]}));
             // The tab's folder is missing, so not a repository.
             assert_eq!(first["data"]["git"], json!({"branch":null,"changes":[]}));
+            // No backend yet: no model, no context ring, no plan windows.
+            assert_eq!(first["data"]["composer"], json!({"models":[],"model":null,"compacting":false}));
             handle.update(cx, |_, window, cx| {
                 agent.update(cx, |view, cx| view.receive_for_test(vec![
                     Incoming::Ui(UiRequest {

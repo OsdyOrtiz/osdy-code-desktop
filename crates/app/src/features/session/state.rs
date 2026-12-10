@@ -116,6 +116,15 @@ pub(super) struct ModelInfo {
 }
 
 impl ModelInfo {
+    /// The model as the phone's composer lists it.
+    pub(super) fn wire(&self) -> gentle_core::remote::composer::Model {
+        gentle_core::remote::composer::Model {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            provider: self.provider.clone(),
+        }
+    }
+
     pub(super) fn parse(value: &Value) -> Option<Self> {
         let id = value["id"].as_str()?;
         if id == "unknown" {

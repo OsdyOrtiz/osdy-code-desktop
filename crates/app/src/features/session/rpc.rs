@@ -1111,10 +1111,31 @@ impl SessionView {
         }
     }
 
-    pub(super) fn set_model(&mut self, model: ModelInfo, cx: &mut Context<Self>) {
+    /// Switch to `model`. `remote` hears the model once the agent switched,
+    /// or `not_ready` if it refused.
+    pub(super) fn set_model(
+        &mut self,
+        model: ModelInfo,
+        remote: Option<std::sync::mpsc::Sender<crate::features::remote::InventoryReply>>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
         let command = json!({"type": "set_model", "provider": model.provider, "modelId": model.id});
         self.request(command, cx, move |this, result, cx| {
+            if let (Some(reply), Err(error)) = (&remote, &result) {
+                let _ = reply.send(InventoryReply::Error(
+                    gentle_core::remote::protocol::ErrorCode::NotReady,
+                    format!("{error:#}"),
+                ));
+            }
             if this.report(result).is_some() {
+                if let Some(reply) = remote {
+                    let _ = reply.send(InventoryReply::ModelSet(
+                        gentle_core::remote::protocol::ModelSet {
+                            model: model.wire(),
+                        },
+                    ));
+                }
                 this.models.current = Some(model);
                 this.refresh_stats(cx);
                 this.refresh_thinking_levels(cx);
@@ -1126,6 +1147,77 @@ impl SessionView {
                 });
             }
         });
+    }
+
+    /// `set_model` from the phone: only a model the picker offers; `provider`
+    /// picks among several providers offering `id`.
+    pub(crate) fn remote_set_model(
+        &mut self,
+        id: &str,
+        provider: Option<&str>,
+        reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::{ErrorCode, ModelSet};
+        if !self.remote_ready() {
+            let _ = reply.send(InventoryReply::Error(
+                ErrorCode::NotReady,
+                "The agent isn't ready".into(),
+            ));
+            return;
+        }
+        let matches: Vec<&ModelInfo> = self
+            .models
+            .available
+            .iter()
+            .filter(|m| m.id == id && provider.is_none_or(|p| m.provider == p))
+            .collect();
+        let model = match matches.as_slice() {
+            [model] => (*model).clone(),
+            [] => {
+                let _ = reply.send(InventoryReply::Error(
+                    ErrorCode::BadRequest,
+                    format!("Unknown model \"{id}\""),
+                ));
+                return;
+            }
+            _ => {
+                let _ = reply.send(InventoryReply::Error(
+                    ErrorCode::BadRequest,
+                    format!("Several providers offer \"{id}\": pass provider"),
+                ));
+                return;
+            }
+        };
+        if self.models.current.as_ref() == Some(&model) {
+            let _ = reply.send(InventoryReply::ModelSet(ModelSet {
+                model: model.wire(),
+            }));
+            return;
+        }
+        self.set_model(model, Some(reply), cx);
+    }
+
+    /// `compact` from the phone, like the context ring's button: answered
+    /// once requested; the compaction's progress flows in the composer state.
+    pub(crate) fn remote_compact(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> crate::features::remote::InventoryReply {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::ErrorCode;
+        if !self.remote_ready() {
+            return InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into());
+        }
+        if self.usage.compacting {
+            return InventoryReply::Error(
+                ErrorCode::NotReady,
+                "A compaction is already running".into(),
+            );
+        }
+        self.compact(None, cx);
+        InventoryReply::Done
     }
 
     /// Stop what is running: a `!command` with `abort_bash` (its `bash`

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     activity::Activity,
+    composer::Composer,
     git::Git,
     protocol::{Event, MAX_FRAME},
     wire::{self, Item, Update},
@@ -19,6 +20,7 @@ pub struct Conversation {
     pub running: bool,
     pub activity: Activity,
     pub git: Git,
+    pub composer: Composer,
 }
 
 pub struct Frame {
@@ -52,6 +54,10 @@ impl Subscription {
             .sent
             .as_ref()
             .is_some_and(|sent| sent.git != current.git);
+        let composer_changed = self
+            .sent
+            .as_ref()
+            .is_some_and(|sent| sent.composer != current.composer);
         let from = match self.sent.as_ref().filter(|sent| sent.id == current.id) {
             None => {
                 self.epoch += 1;
@@ -63,7 +69,10 @@ impl Subscription {
                 Update::Snapshot => None,
                 Update::Patch { from } => Some(from),
                 Update::Unchanged
-                    if sent.running != current.running || activity_changed || git_changed =>
+                    if sent.running != current.running
+                        || activity_changed
+                        || git_changed
+                        || composer_changed =>
                 {
                     Some(current.items.len())
                 }
@@ -85,6 +94,7 @@ impl Subscription {
                 running: current.running,
                 activity: activity_changed.then(|| current.activity.clone()),
                 git: git_changed.then(|| current.git.clone()),
+                composer: composer_changed.then(|| current.composer.clone()),
             }
             .frame();
             if text.len() <= MAX_FRAME {
@@ -121,6 +131,7 @@ fn fit_snapshot(agent_id: &str, epoch: u64, current: &Conversation) -> (usize, S
             items: items[omitted..].to_vec(),
             activity: Some(current.activity.clone()),
             git: Some(current.git.clone()),
+            composer: Some(current.composer.clone()),
         }
         .frame()
     };
@@ -165,6 +176,7 @@ mod tests {
             running,
             activity: Activity::default(),
             git: Git::default(),
+            composer: Composer::default(),
         })
     }
 
@@ -189,6 +201,7 @@ mod tests {
             "items":vec![json!({"kind":"message", "text":"shown"}); 200],
             "activity":{"subagents":[],"jobs":[],"todos":[]},
             "git":{"branch":null,"changes":[]},
+            "composer":{"models":[],"model":null,"compacting":false},
         }});
         assert_eq!(follow(&mut sub, state(3, &rows, false), now), expected);
         assert_eq!(follow(&mut sub, state(3, &rows, false), now), Value::Null);
@@ -217,6 +230,7 @@ mod tests {
                 "agentId":"a1", "epoch":2, "omitted":0, "items":[],
                 "activity":{"subagents":[],"jobs":[],"todos":[]},
                 "git":{"branch":null,"changes":[]},
+                "composer":{"models":[],"model":null,"compacting":false},
             }})
         );
     }
@@ -302,6 +316,53 @@ mod tests {
         );
         assert_eq!(
             follow(&mut sub, with_git(true), now + PATCH_INTERVAL),
+            json!({"event":"patch", "data":{
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":true,
+            }})
+        );
+    }
+
+    #[test]
+    fn a_composer_change_alone_sends_a_patch_with_only_the_new_composer() {
+        use super::super::composer::{Parts, PlanWindow};
+
+        let mut sub = Subscription::default();
+        let now = Instant::now();
+        follow(&mut sub, state(3, &["start"], false), now);
+        let with_composer = |running| {
+            let mut changed = state(3, &["start"], running);
+            Arc::get_mut(&mut changed).unwrap().composer = Composer::bounded(Parts {
+                models: vec![],
+                model: None,
+                thinking: None,
+                context: None,
+                compacting: true,
+                plan: Some((
+                    None,
+                    vec![PlanWindow {
+                        label: "5-hour limit".into(),
+                        percent: 42,
+                        resets_at: None,
+                    }],
+                )),
+            });
+            changed
+        };
+        assert_eq!(
+            follow(&mut sub, with_composer(false), now),
+            json!({"event":"patch", "data":{
+                "agentId":"a1", "epoch":1, "from":1, "items":[], "running":false,
+                "composer":{"models":[],"model":null,"compacting":true,
+                    "plan":{"windows":[{"label":"5-hour limit","percent":42}]}},
+            }})
+        );
+        // Unchanged afterwards: no composer, and no frame at all.
+        assert_eq!(
+            follow(&mut sub, with_composer(false), now + PATCH_INTERVAL),
+            Value::Null
+        );
+        assert_eq!(
+            follow(&mut sub, with_composer(true), now + PATCH_INTERVAL),
             json!({"event":"patch", "data":{
                 "agentId":"a1", "epoch":1, "from":1, "items":[], "running":true,
             }})

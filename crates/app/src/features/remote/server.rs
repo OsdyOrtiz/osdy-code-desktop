@@ -123,6 +123,8 @@ pub enum InventoryOp {
 pub enum InventoryReply {
     Done,
     ModeSet(protocol::ModeSet),
+    ModelSet(protocol::ModelSet),
+    LevelSet(protocol::LevelSet),
     JobOutput(gentle_core::remote::activity::JobOutput),
     Folder(gentle_core::remote::folders::Folder),
     Agents(protocol::Agents),
@@ -775,6 +777,9 @@ fn answer(
             | Method::Stop { .. }
             | Method::Answer { .. }
             | Method::SetPermissionMode { .. }
+            | Method::SetModel { .. }
+            | Method::SetThinkingLevel { .. }
+            | Method::Compact { .. }
             | Method::ListSessions { .. }
             | Method::ResumeSession { .. }
             | Method::ListDir { .. }),
@@ -804,6 +809,8 @@ fn answer(
             let frame = match reply {
                 InventoryReply::Done => protocol::result(&request.id, &json!({})),
                 InventoryReply::ModeSet(mode) => protocol::result(&request.id, &mode),
+                InventoryReply::ModelSet(model) => protocol::result(&request.id, &model),
+                InventoryReply::LevelSet(level) => protocol::result(&request.id, &level),
                 InventoryReply::JobOutput(output) => protocol::result(&request.id, &output),
                 InventoryReply::Folder(folder) => {
                     let result = protocol::result(&request.id, &folder);
@@ -2193,6 +2200,7 @@ mod tests {
             running,
             activity: Default::default(),
             git: Default::default(),
+            composer: Default::default(),
         })
     }
 
@@ -2256,7 +2264,8 @@ mod tests {
         json!({"event": "snapshot", "data": {"agentId": "a1", "epoch": epoch, "omitted": 0,
             "items": [{"kind": "user", "text": text}],
             "activity": {"subagents": [], "jobs": [], "todos": []},
-            "git": {"branch": null, "changes": []}}})
+            "git": {"branch": null, "changes": []},
+            "composer": {"models": [], "model": null, "compacting": false}}})
     }
 
     fn patch(epoch: u64, text: &str, running: bool) -> Value {
@@ -2511,6 +2520,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn remote_composer_commands() {
+        let errors = [
+            None,
+            Some(ErrorCode::NotFound),
+            Some(ErrorCode::NotReady),
+            Some(ErrorCode::BadRequest),
+        ];
+        control_cases("set_model", json!({"model":"gpt-5"}), &errors);
+        control_cases(
+            "set_model",
+            json!({"model":"gpt-5","provider":"openai"}),
+            &[None],
+        );
+        control_cases("set_thinking_level", json!({"level":"high"}), &errors);
+        control_cases(
+            "compact",
+            json!({}),
+            &[None, Some(ErrorCode::NotFound), Some(ErrorCode::NotReady)],
+        );
+    }
+
+    #[test]
+    fn composer_commands_need_authentication_and_valid_params() {
+        let dir = folder("composer-auth");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        for method in ["set_model", "set_thinking_level", "compact"] {
+            send(
+                &mut guest,
+                json!({"id":"g","method":method,"params":{"agentId":"a1","model":"m","level":"high"}}),
+            );
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"g","error":{"code":"unauthorized",
+                    "message":"Say hello with a paired device's token first"}})
+            );
+        }
+        let mut phone = authenticate(&server);
+        send(
+            &mut phone,
+            json!({"id":"b","method":"set_thinking_level","params":{"agentId":"a1","level":""}}),
+        );
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"b","error":{"code":"bad_request",
+                "message":"level must be non-empty and at most 512 bytes"}})
+        );
+        // Malformed params never reach the desktop's UI thread.
+        assert!(requests.try_recv().is_err());
+    }
+
     fn control_cases(method: &str, mut params: Value, errors: &[Option<ErrorCode>]) {
         let dir = folder(method);
         let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
@@ -2531,6 +2593,24 @@ mod tests {
                         persisted: false,
                     }),
                     json!({"id":"r","result":{"mode":"yolo","persisted":false}}),
+                )
+            } else if method == "set_model" {
+                (
+                    InventoryReply::ModelSet(protocol::ModelSet {
+                        model: gentle_core::remote::composer::Model {
+                            id: "gpt-5".into(),
+                            name: "GPT-5".into(),
+                            provider: "openai".into(),
+                        },
+                    }),
+                    json!({"id":"r","result":{"model":{"id":"gpt-5","name":"GPT-5","provider":"openai"}}}),
+                )
+            } else if method == "set_thinking_level" {
+                (
+                    InventoryReply::LevelSet(protocol::LevelSet {
+                        level: "high".into(),
+                    }),
+                    json!({"id":"r","result":{"level":"high"}}),
                 )
             } else {
                 (InventoryReply::Done, json!({"id":"r","result":{}}))
