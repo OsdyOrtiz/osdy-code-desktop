@@ -450,6 +450,7 @@ Osdy Code Go, the mobile app, follows and drives agents from a phone ([ADR-0005]
 
 - **Push notifications:** the app calls Expo's push API (`https://exp.host/--/api/v2/push/send`) for registered phones that aren't connected. It sends the phone's Expo token, workspace name, and event kind, never conversation or dialog content.
 - **Sleep:** the bridge holds the app's sleep inhibitor while any authenticated phone is connected, independently of the Keep Screen Awake preference.
+- **Pal:** the bridge only reads the Pal the desktop shows (`pets` in `settings.json`, the chosen package's spritesheet) to send its identity, pose and sheet bytes to phones (`pal`, `pal_sprite`); a phone never writes Pal settings or packages, and no path goes over the wire.
 
 ## Devices: Android emulators and iOS simulators
 

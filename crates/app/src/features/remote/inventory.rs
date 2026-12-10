@@ -5,17 +5,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
+use gentle_core::remote::pal::Pal;
 use gentle_core::remote::protocol::{Agents, ErrorCode, Event, Method, Resumed, Session, Sessions};
 use gentle_core::remote::{sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
 
+use crate::features::pets;
 use crate::features::profiles::RemoteReply;
 use crate::features::session::SessionView;
 use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
 
-use super::server::{InventoryAsk, InventoryOp, InventoryReply, Shared, lock};
+use super::server::{InventoryAsk, InventoryOp, InventoryReply, PalSprite, Shared, lock};
 
 fn windows(cx: &App) -> Vec<AnyWindowHandle> {
     let mut windows = cx.windows();
@@ -616,6 +618,7 @@ pub(super) async fn answer(
 
 pub(super) async fn watch(cx: &mut AsyncApp, shared: Arc<Shared>) {
     let mut inventory = Inventory::default();
+    let mut pal = PalWatch::default();
     loop {
         // Chrome events do not cover every backend or transcript change.
         cx.update(|cx| {
@@ -624,7 +627,51 @@ pub(super) async fn watch(cx: &mut AsyncApp, shared: Arc<Shared>) {
             }
             refresh_transcripts(cx, &shared);
         });
+        pal.refresh(cx, &shared).await;
         cx.background_executor().timer(INVENTORY_INTERVAL).await;
+    }
+}
+
+/// The Pal phones were last given, and its sheet, read once per loaded Pal.
+#[derive(Default)]
+struct PalWatch {
+    sheet: Option<Arc<pets::Sheet>>,
+    sprite: Option<Arc<PalSprite>>,
+}
+
+impl PalWatch {
+    async fn refresh(&mut self, cx: &mut AsyncApp, shared: &Shared) {
+        let Some((sheet, pose)) = cx.update(|cx| pets::remote(cx)) else {
+            *self = Self::default();
+            return shared.publish_pal(None);
+        };
+        // A new selection, or the same one loaded again: read its sheet.
+        if !self
+            .sheet
+            .as_ref()
+            .is_some_and(|known| Arc::ptr_eq(known, &sheet))
+        {
+            let package = sheet.package().clone();
+            self.sprite = cx
+                .background_executor()
+                .spawn(async move {
+                    match pets::sprite_file(&package) {
+                        Ok(bytes) => Some(Arc::new(PalSprite::new(bytes))),
+                        Err(error) => {
+                            eprintln!(
+                                "gentle-shell-gpui: could not read the Pal's spritesheet for phones: {error}"
+                            );
+                            None
+                        }
+                    }
+                })
+                .await;
+            self.sheet = Some(sheet.clone());
+        }
+        shared.publish_pal(self.sprite.clone().map(|sprite| {
+            let pal = Pal::new(&sheet.package().manifest, sprite.hash.clone(), pose);
+            (pal, sprite)
+        }));
     }
 }
 
@@ -841,6 +888,96 @@ mod tests {
             ]}));
             assert!(refreshed["data"].get("review").is_none());
         });
+    }
+
+    #[gpui::test]
+    fn phones_follow_the_shown_pal_its_pose_selection_and_switch(cx: &mut gpui::TestAppContext) {
+        use crate::features::remote::Bridge;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = FixtureFolder::new("remote-pal");
+        // `install_test_pet` places its sheet, `unused.webp`, next to the store.
+        let sheet = b"RIFF\x10\0\0\0WEBPVP8L test sheet";
+        std::fs::write(dir.join("unused.webp"), sheet).unwrap();
+        let shared = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            pets::install_test_pet(dir.join("settings.json"), cx);
+            Bridge::new(cx).shared.clone()
+        });
+        let watch = Rc::new(RefCell::new(PalWatch::default()));
+        let refresh = |cx: &mut gpui::TestAppContext| {
+            let (watch, sharing) = (watch.clone(), shared.clone());
+            cx.update(|cx| {
+                cx.spawn(async move |cx| {
+                    let mut state = watch.take();
+                    state.refresh(cx, &sharing).await;
+                    *watch.borrow_mut() = state;
+                })
+                .detach()
+            });
+            cx.run_until_parked();
+            let frame = lock(&shared.latest_pal).clone().expect("a pal event");
+            serde_json::from_str::<serde_json::Value>(&frame).unwrap()
+        };
+        let served = |shared: &Shared| {
+            lock(&shared.pal_sprite)
+                .as_ref()
+                .map(|sprite| (sprite.bytes.to_vec(), sprite.mime))
+        };
+        let first = refresh(cx);
+        let hash = first["data"]["pal"]["sprite"].as_str().unwrap().to_owned();
+        assert_eq!(hash.len(), 64);
+        assert_eq!(
+            first,
+            json!({"event":"pal","data":{"pal":{"id":"test-pet","name":"test-pet","version":2,
+                "sprite":hash,"pose":"idle","row":0,"frames":[280,110,110,140,140,320]}}})
+        );
+        assert_eq!(served(&shared), Some((sheet.to_vec(), "image/webp")));
+        // Every agent together, as the desktop's Pal plays it.
+        let agent = gpui_kit::EntityId::from(1u64);
+        let turn = pets::Turn {
+            running: true,
+            ..Default::default()
+        };
+        cx.update(|cx| pets::report(agent, turn, false, "project", cx));
+        let running = refresh(cx);
+        assert_eq!(
+            (
+                &running["data"]["pal"]["pose"],
+                &running["data"]["pal"]["row"],
+                &running["data"]["pal"]["sprite"]
+            ),
+            (&json!("running"), &json!(7), &json!(hash))
+        );
+        cx.update(|cx| {
+            let mut settings = pets::settings(cx).clone();
+            settings.enabled = false;
+            pets::set(settings, cx);
+        });
+        assert_eq!(refresh(cx), json!({"event":"pal","data":{"pal":null}}));
+        assert_eq!(served(&shared), None);
+        cx.update(|cx| {
+            pets::add_test_package(&dir, cx);
+            let mut settings = pets::settings(cx).clone();
+            settings.enabled = true;
+            settings.pet = Some("second-pet".into());
+            pets::set(settings, cx);
+        });
+        cx.run_until_parked();
+        let second = refresh(cx);
+        let atlas = std::fs::read(dir.join("source/atlas.png")).unwrap();
+        assert_eq!(
+            (
+                &second["data"]["pal"]["id"],
+                &second["data"]["pal"]["name"],
+                &second["data"]["pal"]["version"],
+            ),
+            (&json!("second-pet"), &json!("Second Pet"), &json!(1))
+        );
+        assert_ne!(second["data"]["pal"]["sprite"], json!(hash));
+        assert_eq!(served(&shared), Some((atlas, "image/png")));
     }
 
     #[gpui::test]

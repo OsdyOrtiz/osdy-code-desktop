@@ -14,6 +14,7 @@ use super::activity::{Activity, valid_id};
 use super::composer::{Composer, Model};
 use super::folders;
 use super::git::Git;
+use super::pal::Pal;
 use super::profiles;
 use super::review::{self, Review};
 use super::uploads;
@@ -170,6 +171,12 @@ pub enum Method {
     ProfileAction {
         agent_id: String,
         action: profiles::Action,
+    },
+    /// Part of the shown Pal's spritesheet; `sprite` is checked by the app
+    /// against the current one.
+    PalSprite {
+        sprite: String,
+        offset: u64,
     },
     /// `None` stops pushes to this device.
     RegisterPush {
@@ -457,6 +464,13 @@ impl Method {
                     profiles::parse_action(params).map_err(|message| bad(&message))?;
                 Self::ProfileAction { agent_id, action }
             }
+            "pal_sprite" => {
+                let PalSpriteParams { sprite, offset } = parse_object_params(params)?;
+                if !valid_id(&sprite) {
+                    return Err(bad("sprite must be non-empty and at most 512 bytes"));
+                }
+                Self::PalSprite { sprite, offset }
+            }
             "register_push" => {
                 let PushParams {
                     expo_token,
@@ -629,6 +643,12 @@ struct UploadChunkParams {
     upload_id: String,
     offset: u64,
     data: String,
+}
+
+#[derive(Deserialize)]
+struct PalSpriteParams {
+    sprite: String,
+    offset: u64,
 }
 
 #[derive(Deserialize)]
@@ -957,6 +977,10 @@ pub enum Event {
     DialogClosed {
         agent_id: String,
         request_id: String,
+    },
+    /// The Pal the desktop shows; `None`, sent as `null`: none.
+    Pal {
+        pal: Option<Pal>,
     },
 }
 
@@ -1575,6 +1599,31 @@ mod tests {
             let error = parse(json!({"id": "p", "method": method, "params": params})).unwrap_err();
             assert_eq!(error.id.as_deref(), Some("p"), "{method} {params}");
             assert_eq!(error.code, ErrorCode::BadRequest, "{method} {params}");
+        }
+    }
+
+    #[test]
+    fn pal_sprite_names_the_sheet_and_an_offset() {
+        assert_eq!(
+            method(
+                json!({"id": "s", "method": "pal_sprite", "params": {"sprite": "ab12", "offset": 524288, "extra": 1}})
+            ),
+            Method::PalSprite {
+                sprite: "ab12".into(),
+                offset: 524288,
+            }
+        );
+        for params in [
+            json!({"sprite": "ab12"}),
+            json!({"offset": 0}),
+            json!({"sprite": "", "offset": 0}),
+            json!({"sprite": "ab12", "offset": -1}),
+            json!(["ab12", 0]),
+        ] {
+            let error =
+                parse(json!({"id": "s", "method": "pal_sprite", "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("s"), "{params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
         }
     }
 

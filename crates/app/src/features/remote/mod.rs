@@ -168,6 +168,8 @@ impl Bridge {
             inventory,
             dialog_listeners: Default::default(),
             latest_inventory: Mutex::new(None),
+            latest_pal: Mutex::new(None),
+            pal_sprite: Mutex::new(None),
             transcripts: Default::default(),
             pairing: Mutex::new(None),
             asks,
