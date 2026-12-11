@@ -72,7 +72,7 @@ pub(super) fn transcript(agent_id: &str, cx: &App) -> Option<Conversation> {
                 let (items, running, id) = session.remote_transcript();
                 Some(Conversation {
                     id,
-                    items: wire::items(items),
+                    items: wire::items(items, &super::images::digest),
                     running,
                     activity: session.remote_activity(),
                     git: session.remote_git(),
@@ -117,6 +117,26 @@ fn agent_cwd(agent_id: &str, cx: &App) -> Option<PathBuf> {
             .ok()
             .flatten()
     })
+}
+
+/// `transcript_image`: the base64 data of the image the agent's conversation
+/// names `image`.
+fn conversation_image(agent_id: &str, image: &str, cx: &App) -> InventoryReply {
+    windows(cx)
+        .into_iter()
+        .find_map(|handle| {
+            handle
+                .read::<Root, _, _>(cx, |root, cx| {
+                    let workspace = workspace(root.read(cx))?;
+                    let session = workspace.read(cx).remote_session(agent_id)?.read(cx);
+                    let (items, ..) = session.remote_transcript();
+                    let found = wire::find_image(items, image, &super::images::digest);
+                    Some(InventoryReply::Image(found.map(|found| found.data.clone())))
+                })
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_else(|| no_agent(agent_id))
 }
 
 /// The dev-server URLs the agent printed (`list_previews`, `open_preview`).
@@ -677,6 +697,14 @@ pub(super) async fn answer(
                 InventoryOp::Engram { .. } => return engram(ask, shared.clone(), cx),
                 InventoryOp::Previews { ref agent_id } => match agent_previews(agent_id, cx) {
                     Some(urls) => InventoryReply::Previews(urls),
+                    None => no_agent(agent_id),
+                },
+                InventoryOp::TranscriptImage {
+                    ref agent_id,
+                    ref image,
+                } => conversation_image(agent_id, image, cx),
+                InventoryOp::AgentFolder { ref agent_id } => match agent_cwd(agent_id, cx) {
+                    Some(cwd) => InventoryReply::AgentFolder(cwd),
                     None => no_agent(agent_id),
                 },
                 InventoryOp::Prompt {

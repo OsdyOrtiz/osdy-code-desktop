@@ -35,6 +35,23 @@ pub struct UserImage {
     pub data: std::sync::Arc<str>,
     /// [`image_key`] of `data`, computed once: the view's decode-cache key.
     pub key: u64,
+    /// The phone's reference to it ([`crate::remote::wire`]), worked out the
+    /// first time it is sent.
+    pub(crate) remote: RemoteRef,
+}
+
+/// A [`UserImage`]'s [`crate::remote::wire::ImageRef`], computed once and
+/// shared by its clones; `None` inside when the data doesn't decode.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RemoteRef(
+    pub(crate) std::sync::Arc<std::sync::OnceLock<Option<crate::remote::wire::ImageRef>>>,
+);
+
+/// A cache of the image's data, not part of its identity.
+impl PartialEq for RemoteRef {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl UserImage {
@@ -43,6 +60,7 @@ impl UserImage {
             mime_type: mime_type.into(),
             key: image_key(&data),
             data,
+            remote: RemoteRef::default(),
         }
     }
 

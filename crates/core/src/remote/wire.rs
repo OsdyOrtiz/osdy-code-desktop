@@ -4,7 +4,7 @@
 
 use serde::Serialize;
 
-use crate::transcript::{self, NoticeLevel, ToolStatus};
+use crate::transcript::{self, NoticeLevel, ToolStatus, UserImage};
 
 /// Longest text an item carries, in bytes; a longer one is cut and its
 /// item marked `truncated`.
@@ -12,6 +12,24 @@ pub const TEXT_LIMIT: usize = 16 * 1024;
 
 /// Most items a snapshot carries: the conversation's last ones.
 pub const SNAPSHOT_ITEMS: usize = 200;
+
+/// Most images an item names: its first ones; more mark it `truncated`.
+pub const MAX_IMAGES: usize = 8;
+
+/// An image of a user message or a tool result, as the phone names it to
+/// download it with `transcript_image`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImageRef {
+    /// The SHA-256 of the image's bytes, lowercase hex.
+    pub id: String,
+    /// Detected from the bytes.
+    pub mime: &'static str,
+    pub size: u64,
+}
+
+/// The [`ImageRef`] of base64 image data; `None` when it doesn't decode.
+/// Hashing and decoding are the app's.
+pub type Digest<'a> = &'a dyn Fn(&str) -> Option<ImageRef>;
 
 /// One conversation row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -23,6 +41,8 @@ pub const SNAPSHOT_ITEMS: usize = 200;
 pub enum Item {
     User {
         text: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
         #[serde(skip_serializing_if = "is_false")]
         truncated: bool,
     },
@@ -43,6 +63,8 @@ pub enum Item {
         output: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
         #[serde(skip_serializing_if = "is_false")]
         truncated: bool,
     },
@@ -105,20 +127,70 @@ fn is_false(value: &bool) -> bool {
 /// The wire form of a conversation's items. Rows the window doesn't show
 /// either (a finished assistant message that only announced tool calls)
 /// are left out.
-pub fn items(items: &[transcript::Item]) -> Vec<Item> {
+pub fn items(items: &[transcript::Item], digest: Digest) -> Vec<Item> {
     items
         .iter()
         .filter(|item| transcript::assistant_visible(item))
-        .map(item)
+        .map(|source| item(source, digest))
         .collect()
 }
 
-fn item(item: &transcript::Item) -> Item {
+/// The image of the conversation's items that they name as `id`: only
+/// those [`items`] sends.
+pub fn find_image<'a>(
+    items: &'a [transcript::Item],
+    id: &str,
+    digest: Digest,
+) -> Option<&'a UserImage> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            transcript::Item::User { images, .. } | transcript::Item::Tool { images, .. } => {
+                Some(images)
+            }
+            _ => None,
+        })
+        .flat_map(|images| sent(images, digest).take(MAX_IMAGES))
+        .find_map(|(image, sent)| (sent.id == id).then_some(image))
+}
+
+/// The images that decode, with their references, in order.
+fn sent<'a>(
+    images: &'a [UserImage],
+    digest: Digest<'_>,
+) -> impl Iterator<Item = (&'a UserImage, &'a ImageRef)> {
+    images.iter().filter_map(move |image| {
+        image
+            .remote
+            .0
+            .get_or_init(|| digest(&image.data))
+            .as_ref()
+            .map(|sent| (image, sent))
+    })
+}
+
+/// An item's first [`MAX_IMAGES`] references, and whether it had more.
+fn refs(images: &[UserImage], digest: Digest) -> (Vec<ImageRef>, bool) {
+    let mut refs: Vec<ImageRef> = sent(images, digest)
+        .take(MAX_IMAGES + 1)
+        .map(|(_, sent)| sent.clone())
+        .collect();
+    let cut = refs.len() > MAX_IMAGES;
+    refs.truncate(MAX_IMAGES);
+    (refs, cut)
+}
+
+fn item(item: &transcript::Item, digest: Digest) -> Item {
     use transcript::Item as Source;
     match item {
-        Source::User { text, .. } => {
-            let (text, truncated) = head(text);
-            Item::User { text, truncated }
+        Source::User { text, images } => {
+            let (text, text_cut) = head(text);
+            let (images, images_cut) = refs(images, digest);
+            Item::User {
+                text,
+                images,
+                truncated: text_cut || images_cut,
+            }
         }
         Source::Assistant {
             blocks,
@@ -153,10 +225,12 @@ fn item(item: &transcript::Item) -> Item {
             status,
             output,
             duration_ms,
+            images,
             ..
         } => {
             let (args, args_cut) = head(&serde_json::to_string_pretty(args).unwrap_or_default());
             let (output, output_cut) = tail(output);
+            let (images, images_cut) = refs(images, digest);
             Item::Tool {
                 call_id: call_id.clone(),
                 name: name.clone(),
@@ -168,7 +242,8 @@ fn item(item: &transcript::Item) -> Item {
                 },
                 output,
                 duration_ms: *duration_ms,
-                truncated: args_cut || output_cut,
+                images,
+                truncated: args_cut || output_cut || images_cut,
             }
         }
         Source::Shell {
@@ -292,8 +367,37 @@ mod tests {
         }
     }
 
+    /// A stand-in for the app's hashing: data starting with `!` doesn't
+    /// decode.
+    fn digest(data: &str) -> Option<ImageRef> {
+        (!data.starts_with('!')).then(|| ImageRef {
+            id: format!("sha-{data}"),
+            mime: "image/png",
+            size: data.len() as u64,
+        })
+    }
+
     fn json_of(items: &[transcript::Item]) -> Value {
-        serde_json::to_value(super::items(items)).unwrap()
+        serde_json::to_value(super::items(items, &digest)).unwrap()
+    }
+
+    fn images(data: &[&str]) -> Vec<transcript::UserImage> {
+        data.iter()
+            .map(|data| transcript::UserImage::new("image/png", (*data).into()))
+            .collect()
+    }
+
+    fn tool_with(images: Vec<transcript::UserImage>) -> transcript::Item {
+        transcript::Item::Tool {
+            call_id: "c".into(),
+            name: "browser".into(),
+            args: json!({}),
+            status: ToolStatus::Done,
+            output: "ok".into(),
+            images,
+            details: Value::Null,
+            duration_ms: None,
+        }
     }
 
     fn message(text: &str) -> Item {
@@ -365,7 +469,8 @@ mod tests {
         assert_eq!(
             json_of(&source),
             json!([
-                {"kind": "user", "text": "run the tests"},
+                {"kind": "user", "text": "run the tests",
+                 "images": [{"id": "sha-AAAA", "mime": "image/png", "size": 4}]},
                 {"kind": "assistant", "blocks": [
                     {"type": "thinking", "text": "Let me look"},
                     {"type": "text", "text": "Done."}
@@ -430,23 +535,29 @@ mod tests {
     fn long_texts_keep_their_start_and_outputs_their_end() {
         // "é" is two bytes: the cut must not split it.
         let long = format!("{}{}", "é".repeat(TEXT_LIMIT / 2), "tail");
-        let items = super::items(&[
-            transcript::Item::User {
-                text: long.clone(),
-                images: vec![],
-            },
-            transcript::Item::Shell {
-                command: "make".into(),
-                output: format!("head{long}"),
-                exit_code: Some(1),
-                running: false,
-            },
-            transcript::Item::User {
-                text: "é".repeat(TEXT_LIMIT / 2),
-                images: vec![],
-            },
-        ]);
-        let Item::User { text, truncated } = &items[0] else {
+        let items = super::items(
+            &[
+                transcript::Item::User {
+                    text: long.clone(),
+                    images: vec![],
+                },
+                transcript::Item::Shell {
+                    command: "make".into(),
+                    output: format!("head{long}"),
+                    exit_code: Some(1),
+                    running: false,
+                },
+                transcript::Item::User {
+                    text: "é".repeat(TEXT_LIMIT / 2),
+                    images: vec![],
+                },
+            ],
+            &digest,
+        );
+        let Item::User {
+            text, truncated, ..
+        } = &items[0]
+        else {
             panic!("{:?}", items[0])
         };
         assert!(*truncated);
@@ -465,6 +576,7 @@ mod tests {
             items[2],
             Item::User {
                 text: "é".repeat(TEXT_LIMIT / 2),
+                images: vec![],
                 truncated: false
             }
         );
@@ -473,16 +585,19 @@ mod tests {
 
     #[test]
     fn a_cut_in_any_tool_field_marks_the_item() {
-        let items = super::items(&[transcript::Item::Tool {
-            call_id: "c".into(),
-            name: "write".into(),
-            args: json!({"content": "x".repeat(TEXT_LIMIT)}),
-            status: ToolStatus::Done,
-            output: "ok".into(),
-            images: vec![],
-            details: Value::Null,
-            duration_ms: None,
-        }]);
+        let items = super::items(
+            &[transcript::Item::Tool {
+                call_id: "c".into(),
+                name: "write".into(),
+                args: json!({"content": "x".repeat(TEXT_LIMIT)}),
+                status: ToolStatus::Done,
+                output: "ok".into(),
+                images: vec![],
+                details: Value::Null,
+                duration_ms: None,
+            }],
+            &digest,
+        );
         let Item::Tool {
             args,
             output,
@@ -494,6 +609,110 @@ mod tests {
         };
         assert!(*truncated && args.len() == TEXT_LIMIT && args.starts_with("{\n"));
         assert_eq!(output, "ok");
+    }
+
+    #[test]
+    fn user_and_tool_items_name_their_images_and_omit_none() {
+        let source = vec![
+            transcript::Item::User {
+                text: "look".into(),
+                images: images(&["one", "!broken", "two"]),
+            },
+            tool_with(images(&["shot"])),
+            transcript::Item::User {
+                text: "no images".into(),
+                images: vec![],
+            },
+            // Nothing decodes: no field either.
+            tool_with(images(&["!x"])),
+        ];
+        assert_eq!(
+            json_of(&source),
+            json!([
+                {"kind": "user", "text": "look", "images": [
+                    {"id": "sha-one", "mime": "image/png", "size": 3},
+                    {"id": "sha-two", "mime": "image/png", "size": 3}
+                ]},
+                {"kind": "tool", "callId": "c", "name": "browser", "args": "{}", "status": "done",
+                 "output": "ok", "images": [{"id": "sha-shot", "mime": "image/png", "size": 4}]},
+                {"kind": "user", "text": "no images"},
+                {"kind": "tool", "callId": "c", "name": "browser", "args": "{}", "status": "done",
+                 "output": "ok"}
+            ])
+        );
+    }
+
+    #[test]
+    fn an_item_names_at_most_its_first_eight_images() {
+        let names: Vec<String> = (0..=MAX_IMAGES).map(|i| format!("i{i}")).collect();
+        let all: Vec<&str> = names.iter().map(String::as_str).collect();
+        let expected: Vec<Value> = all[..MAX_IMAGES]
+            .iter()
+            .map(|name| json!({"id": format!("sha-{name}"), "mime": "image/png", "size": 2}))
+            .collect();
+        for item in [
+            transcript::Item::User {
+                text: "many".into(),
+                images: images(&all),
+            },
+            tool_with(images(&all)),
+        ] {
+            let sent = json_of(&[item])[0].clone();
+            assert_eq!(sent["images"], json!(expected));
+            assert_eq!(sent["truncated"], true);
+        }
+        // Exactly eight, or more that don't all decode: not cut.
+        let mut eight = all[..MAX_IMAGES].to_vec();
+        let exact = json_of(&[tool_with(images(&eight))])[0].clone();
+        assert_eq!(exact["images"], json!(expected));
+        assert!(exact.get("truncated").is_none());
+        eight.push("!bad");
+        assert!(
+            json_of(&[tool_with(images(&eight))])[0]
+                .get("truncated")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn only_images_the_items_name_are_found() {
+        let names: Vec<String> = (0..=MAX_IMAGES).map(|i| format!("i{i}")).collect();
+        let all: Vec<&str> = names.iter().map(String::as_str).collect();
+        let source = vec![
+            transcript::Item::User {
+                text: "look".into(),
+                images: images(&["!broken", "mine"]),
+            },
+            tool_with(images(&all)),
+        ];
+        let found = |id: &str| find_image(&source, id, &digest).map(|image| &*image.data);
+        assert_eq!(found("sha-mine"), Some("mine"));
+        assert_eq!(found("sha-i0"), Some("i0"));
+        assert_eq!(found("sha-i7"), Some("i7"));
+        // Past the item's first eight, undecodable, or not in the
+        // conversation.
+        assert_eq!(found("sha-i8"), None);
+        assert_eq!(found("sha-!broken"), None);
+        assert_eq!(found("sha-other"), None);
+        assert_eq!(find_image(&[], "sha-mine", &digest), None);
+    }
+
+    #[test]
+    fn an_image_is_hashed_once_and_its_clones_share_it() {
+        let calls = std::cell::Cell::new(0);
+        let counting = |data: &str| {
+            calls.set(calls.get() + 1);
+            digest(data)
+        };
+        let source = vec![transcript::Item::User {
+            text: "x".into(),
+            images: images(&["once"]),
+        }];
+        let copy = source.clone();
+        super::items(&source, &counting);
+        super::items(&copy, &counting);
+        find_image(&copy, "sha-once", &counting).unwrap();
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

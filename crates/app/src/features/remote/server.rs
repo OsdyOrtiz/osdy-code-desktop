@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use gentle_core::attachments::AttachedFile;
 use gentle_core::remote::devices::Device;
+use gentle_core::remote::images;
 use gentle_core::remote::inventory::{change_frame, event_due, reply_frame};
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
 use gentle_core::remote::pal::{self, Pal};
@@ -171,6 +172,15 @@ pub enum InventoryOp {
     Previews {
         agent_id: String,
     },
+    /// `transcript_image`: the conversation's image the phone names.
+    TranscriptImage {
+        agent_id: String,
+        image: String,
+    },
+    /// `transcript_image`: the agent's folder, for a Markdown image.
+    AgentFolder {
+        agent_id: String,
+    },
     /// A `prompt` with the uploads it references.
     Prompt {
         agent_id: String,
@@ -209,6 +219,10 @@ pub enum InventoryReply {
     Engram(serde_json::Value),
     /// The agent's dev-server URLs, oldest first.
     Previews(Vec<String>),
+    /// The named conversation image's base64 data; `None` when the
+    /// conversation names no such image.
+    Image(Option<Arc<str>>),
+    AgentFolder(PathBuf),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -467,7 +481,7 @@ pub fn token_hash(token: &str) -> String {
     sha256_hex(token.as_bytes())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest as _, Sha256};
     Sha256::digest(bytes)
         .iter()
@@ -967,6 +981,57 @@ fn answer(
             pal_sprite(&request.id, &identity.shared, &sprite, offset),
             None,
         ),
+        (
+            true,
+            Method::TranscriptImage {
+                agent_id,
+                source,
+                offset,
+            },
+        ) => {
+            let device = device.as_deref().unwrap();
+            let (found, missing) = match source {
+                images::Source::Image(image) => {
+                    let op = InventoryOp::TranscriptImage {
+                        agent_id,
+                        image: image.clone(),
+                    };
+                    let data = match ask_inventory(op, device, &identity.shared, stop) {
+                        InventoryReply::Image(data) => data,
+                        reply => {
+                            let frame = inventory_frame(&request.id, reply, follows);
+                            return Some(Answered::Now((frame, None)));
+                        }
+                    };
+                    let found = data
+                        .and_then(|data| super::images::decode(&data))
+                        .map(|bytes| {
+                            let mime = pal::mime(&bytes);
+                            (bytes, mime)
+                        });
+                    (found, format!("No image {image} in the conversation"))
+                }
+                images::Source::Src(src) => {
+                    let op = InventoryOp::AgentFolder { agent_id };
+                    let root = match ask_inventory(op, device, &identity.shared, stop) {
+                        InventoryReply::AgentFolder(root) => root,
+                        reply => {
+                            let frame = inventory_frame(&request.id, reply, follows);
+                            return Some(Answered::Now((frame, None)));
+                        }
+                    };
+                    (
+                        super::images::markdown_image(&root, &src),
+                        "No image at that source in the agent's folder".to_owned(),
+                    )
+                }
+            };
+            let frame = match found {
+                Some((bytes, mime)) => chunk_frame(&request.id, &bytes, mime, offset, "image's"),
+                None => protocol::error(id, ErrorCode::NotFound, &missing, None),
+            };
+            (frame, None)
+        }
         (true, Method::ListPreviews { agent_id }) => {
             let op = InventoryOp::Previews { agent_id };
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
@@ -1249,6 +1314,9 @@ fn inventory_frame(
             "previews",
         ),
         InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
+        InventoryReply::Image(_) | InventoryReply::AgentFolder(_) => {
+            unreachable!("only transcript_image asks for these")
+        }
         InventoryReply::Following {
             agent_id,
             transcript,
@@ -1283,7 +1351,6 @@ fn bounded(request_id: &str, result: &impl serde::Serialize, what: &str) -> Stri
 
 /// `pal_sprite`'s response: part of the current Pal's sheet.
 fn pal_sprite(request_id: &str, shared: &Shared, sprite: &str, offset: u64) -> String {
-    use base64::Engine as _;
     let current = lock(&shared.pal_sprite).clone();
     let Some(current) = current.filter(|current| current.hash == sprite) else {
         return protocol::error(
@@ -1293,20 +1360,34 @@ fn pal_sprite(request_id: &str, shared: &Shared, sprite: &str, offset: u64) -> S
             None,
         );
     };
-    let total = current.bytes.len();
+    chunk_frame(request_id, &current.bytes, current.mime, offset, "sprite's")
+}
+
+/// A `{data, offset, total, mime}` response with `bytes` from `offset`
+/// (`pal_sprite`, `transcript_image`); `bad_request` at or past their end,
+/// naming them as `whose` (`sprite's`).
+fn chunk_frame(
+    request_id: &str,
+    bytes: &[u8],
+    mime: &'static str,
+    offset: u64,
+    whose: &str,
+) -> String {
+    use base64::Engine as _;
+    let total = bytes.len();
     let Some(range) = pal::chunk_range(total, offset) else {
         return protocol::error(
             Some(request_id),
             ErrorCode::BadRequest,
-            &format!("offset must be below the sprite's {total} bytes"),
+            &format!("offset must be below the {whose} {total} bytes"),
             None,
         );
     };
     let chunk = pal::Chunk {
-        data: base64::engine::general_purpose::STANDARD.encode(&current.bytes[range]),
+        data: base64::engine::general_purpose::STANDARD.encode(&bytes[range]),
         offset,
         total: total as u64,
-        mime: current.mime,
+        mime,
     };
     protocol::result(request_id, &chunk)
 }
@@ -2745,6 +2826,115 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transcript_image_serves_the_conversations_images_and_folder_files_in_chunks() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        let dir = folder("transcript-image");
+        let agent = FixtureFolder::new("transcript-image-agent");
+        let (tx, requests) = async_channel::bounded::<InventoryAsk>(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(pal::CHUNK_SIZE + 3, 7);
+        std::fs::write(agent.join("shot.png"), &png).unwrap();
+        let image = sha256_hex(&png);
+        let (known, encoded): (String, Arc<str>) = (image.clone(), STANDARD.encode(&png).into());
+        let root = agent.to_path_buf();
+        std::thread::spawn(move || {
+            while let Ok(ask) = requests.recv_blocking() {
+                let answer = match ask.op {
+                    InventoryOp::TranscriptImage { agent_id, image } if agent_id == "a1" => {
+                        InventoryReply::Image((image == known).then(|| encoded.clone()))
+                    }
+                    InventoryOp::AgentFolder { agent_id } if agent_id == "a1" => {
+                        InventoryReply::AgentFolder(root.clone())
+                    }
+                    InventoryOp::TranscriptImage { agent_id, .. }
+                    | InventoryOp::AgentFolder { agent_id } => {
+                        InventoryReply::Error(ErrorCode::NotFound, format!("No agent {agent_id}"))
+                    }
+                    op => panic!("unexpected {op:?}"),
+                };
+                let _ = ask.answer.send(answer);
+            }
+        });
+        let mut guest = connect(&server);
+        let mut phone = authenticate(&server);
+        let ask = |client: &mut Client, params: Value| {
+            send(
+                client,
+                json!({"id":"i","method":"transcript_image","params":params}),
+            );
+            reply(client)
+        };
+        assert_eq!(
+            ask(&mut guest, json!({"agentId":"a1","image":image,"offset":0}))["error"]["code"],
+            "unauthorized"
+        );
+        let total = png.len() as u64;
+        for source in [json!({"image": image}), json!({"src": "shot.png"})] {
+            let mut received = Vec::new();
+            for (offset, len) in [(0, pal::CHUNK_SIZE), (pal::CHUNK_SIZE as u64, 3)] {
+                let mut params = source.clone();
+                params["agentId"] = "a1".into();
+                params["offset"] = offset.into();
+                let chunk = ask(&mut phone, params);
+                let data = chunk["result"]["data"].as_str().unwrap();
+                let decoded = STANDARD.decode(data).unwrap();
+                assert_eq!(decoded.len(), len);
+                assert_eq!(
+                    chunk,
+                    json!({"id":"i","result":{"data":data,"offset":offset,"total":total,"mime":"image/png"}})
+                );
+                assert!(chunk.to_string().len() <= MAX_FRAME);
+                received.extend(decoded);
+            }
+            assert_eq!(received, png, "{source}");
+            let mut params = source.clone();
+            params["agentId"] = "a1".into();
+            params["offset"] = total.into();
+            assert_eq!(
+                ask(&mut phone, params),
+                json!({"id":"i","error":{"code":"bad_request",
+                    "message":format!("offset must be below the image's {total} bytes")}})
+            );
+        }
+        let error =
+            |code: &str, message: &str| json!({"id":"i","error":{"code":code,"message":message}});
+        for (params, expected) in [
+            (
+                json!({"agentId":"a1","image":"0000","offset":0}),
+                error("not_found", "No image 0000 in the conversation"),
+            ),
+            (
+                json!({"agentId":"a2","image":image,"offset":0}),
+                error("not_found", "No agent a2"),
+            ),
+            (
+                json!({"agentId":"a2","src":"shot.png","offset":0}),
+                error("not_found", "No agent a2"),
+            ),
+            (
+                json!({"agentId":"a1","src":"../shot.png","offset":0}),
+                error("not_found", "No image at that source in the agent's folder"),
+            ),
+            (
+                json!({"agentId":"a1","src":"https://example.com/shot.png","offset":0}),
+                error("not_found", "No image at that source in the agent's folder"),
+            ),
+        ] {
+            assert_eq!(ask(&mut phone, params.clone()), expected, "{params}");
+        }
+        // Malformed requests never reach the desktop's UI thread.
+        assert_eq!(
+            ask(
+                &mut phone,
+                json!({"agentId":"a1","image":image,"src":"shot.png","offset":0})
+            )["error"]["code"],
+            "bad_request"
+        );
+    }
+
     fn empty_profiles() -> Profiles {
         Profiles::snapshot(ScreenState {
             file: &Default::default(),
@@ -3088,6 +3278,7 @@ mod tests {
             id,
             items: vec![gentle_core::remote::wire::Item::User {
                 text: text.into(),
+                images: vec![],
                 truncated: false,
             }],
             running,

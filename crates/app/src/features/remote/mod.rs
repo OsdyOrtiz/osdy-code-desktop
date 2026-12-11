@@ -5,6 +5,7 @@
 
 mod devices;
 mod folders;
+mod images;
 mod inventory;
 mod preview;
 mod push;
