@@ -1,15 +1,19 @@
 /**
- * Codex account snapshots for Gentle Shell, ported from Osdy-Pi's
+ * Codex and Claude account snapshots for Gentle Shell, ported from Osdy-Pi's
  * `scripts/osdy-pi-account-profiles.mjs`.
  *
  * Layout under the Pi agent dir (Gentle Shell: `~/.gentle-shell/agent`):
- *   auth.json                                 canonical credentials Pi reads
- *   osdy-gentle/active-account.json           { version: 1, profile }
- *   osdy-gentle/profiles/<name>/auth.json     Codex snapshot (also reads legacy whole auth)
- *   osdy-gentle/backups/auth-<ts>.json        unowned canonical auth before a switch
+ *   auth.json                                    canonical credentials Pi reads
+ *   osdy-gentle/active-account.json              { version: 1, profile } active Codex account
+ *   osdy-gentle/active-claude-account.json       { version: 1, profile } active Claude account
+ *   osdy-gentle/profiles/<name>/auth.json        snapshot of the account's provider entry
+ *                                                (Codex also reads legacy whole auth)
+ *   osdy-gentle/profiles/<name>/provider.json    { version: 1, provider } (absent: Codex)
+ *   osdy-gentle/backups/auth-<ts>.json           unowned canonical auth before a switch
  *
- * Switches share an account fence with other store mutations and use Pi's auth
- * lock for the keyed OAuth update and any rollback.
+ * Account names share one namespace across providers. Switches share an account
+ * fence with other store mutations and use Pi's auth lock for the keyed OAuth
+ * update of the account's provider only, and any rollback.
  */
 import { t, type Translate } from "./i18n.ts";
 import { constants as fsConstants, lstatSync, unlinkSync, type Stats } from "node:fs";
@@ -36,14 +40,24 @@ const MAX_AUTH_BYTES = 4 * 1024 * 1024;
 const MAX_METADATA_BYTES = 4096;
 const LOCK_TIMEOUT_MS = 2000;
 const LOCK_RETRY_MS = 25;
-const CODEX = "openai-codex";
+export const PROVIDERS = {
+	CODEX: "openai-codex",
+	CLAUDE: "anthropic",
+} as const;
+export type Provider = (typeof PROVIDERS)[keyof typeof PROVIDERS];
+const CODEX = PROVIDERS.CODEX;
+const PROVIDER_FILE = "provider.json";
 export const STORE_DIR = "osdy-gentle";
 export class AccountSwitchBusyError extends Error {
 	constructor(translate: Translate = t) {
 		super(translate("The agent is busy; nothing was switched. Try again when it is idle."));
 	}
 }
-const ACTIVE_FILE = "active-account.json";
+// The v1 Codex marker keeps its name so older readers still find it.
+const ACTIVE_FILES: Record<Provider, string> = {
+	[PROVIDERS.CODEX]: "active-account.json",
+	[PROVIDERS.CLAUDE]: "active-claude-account.json",
+};
 const SWITCH_LOCK = "account-switch.lock";
 const IMPORT_MARKER = "imported-from-osdy.json";
 
@@ -60,6 +74,15 @@ export type StoredCodexCredential = {
 	expires: number;
 	accountId?: string;
 };
+
+export interface AccountEntry {
+	name: string;
+	provider: Provider;
+}
+
+export function isProvider(value: unknown): value is Provider {
+	return value === PROVIDERS.CODEX || value === PROVIDERS.CLAUDE;
+}
 
 export type ImportResult = {
 	imported: string[];
@@ -269,44 +292,78 @@ export async function listProfiles(agentDir: string): Promise<string[]> {
 	}
 }
 
-export async function readActiveAccount(agentDir: string): Promise<ActiveAccount> {
+function providerPath(agentDir: string, name: string): string {
+	return join(profilesDir(agentDir), name, PROVIDER_FILE);
+}
+
+/** An account without provider metadata (legacy, imported, or saved before Claude support) is Codex. */
+async function readProvider(agentDir: string, name: string): Promise<Provider> {
+	const raw = await readBoundedFile(providerPath(agentDir, name), MAX_METADATA_BYTES);
+	if (raw === undefined) return CODEX;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw.toString("utf8"));
+	} catch {
+		// Reported below without the raw bytes.
+	}
+	if (isAuthDocument(parsed) && parsed.version === 1 && isProvider(parsed.provider)) return parsed.provider;
+	throw new Error(t("Account {name} has invalid provider metadata.", { name }));
+}
+
+/** Every account with its provider, sorted by name. */
+export async function listAccounts(agentDir: string): Promise<AccountEntry[]> {
+	const names = await listProfiles(agentDir);
+	return Promise.all(names.map(async (name) => ({ name, provider: await readProvider(agentDir, name) })));
+}
+
+export async function readActiveAccount(agentDir: string, provider: Provider = CODEX): Promise<ActiveAccount> {
 	try {
 		if (!(await checkManagedDirectory(storeDir(agentDir)))) return { status: "unset" };
-		const raw = await readBoundedFile(join(storeDir(agentDir), ACTIVE_FILE), MAX_METADATA_BYTES);
+		const raw = await readBoundedFile(join(storeDir(agentDir), ACTIVE_FILES[provider]), MAX_METADATA_BYTES);
 		if (raw === undefined) return { status: "unset" };
 		const parsed = JSON.parse(raw.toString("utf8"));
 		if (!parsed || parsed.version !== 1 || !isProfileName(parsed.profile)) return { status: "invalid" };
 		const profile = await findProfile(agentDir, parsed.profile);
-		return profile === undefined ? { status: "invalid" } : { status: "valid", profile };
+		if (profile === undefined || (await readProvider(agentDir, profile)) !== provider) return { status: "invalid" };
+		return { status: "valid", profile };
 	} catch (error) {
 		if (error instanceof ManagedDirectoryError) throw error;
 		return { status: "invalid" };
 	}
 }
 
-async function writeActive(agentDir: string, name: string): Promise<void> {
+async function writeActive(agentDir: string, provider: Provider, name: string): Promise<void> {
 	await checkManagedDirectory(storeDir(agentDir));
 	await replacePrivateFile(
-		join(storeDir(agentDir), ACTIVE_FILE),
+		join(storeDir(agentDir), ACTIVE_FILES[provider]),
 		`${JSON.stringify({ version: 1, profile: name })}\n`,
 	);
 }
 
-async function createProfileDir(agentDir: string, name: string): Promise<string> {
+async function createProfileDir(agentDir: string, name: string, provider: Provider): Promise<string> {
 	const safe = validateProfileName(name);
 	if ((await findProfile(agentDir, safe)) !== undefined)
 		throw new Error(t("An account named {safe} already exists.", { safe }));
 	await ensurePrivateDirectory(profilesDir(agentDir));
 	await mkdir(join(profilesDir(agentDir), safe), { mode: 0o700 });
+	if (provider !== CODEX) {
+		try {
+			await replacePrivateFile(providerPath(agentDir, safe), `${JSON.stringify({ version: 1, provider })}\n`);
+		} catch (error) {
+			await rmdir(join(profilesDir(agentDir), safe)).catch(() => {});
+			throw error;
+		}
+	}
 	return safe;
 }
 
-/** Create an empty account; switching to it removes live Codex so the user can sign in. */
-export async function createProfile(agentDir: string, name: string): Promise<string> {
-	return serialized(agentDir, () => createProfileDir(agentDir, name));
+/** Create an empty account; switching to it removes only its provider's live sign-in so the user can sign in. */
+export async function createProfile(agentDir: string, name: string, provider: Provider = CODEX): Promise<string> {
+	return serialized(agentDir, () => createProfileDir(agentDir, name, provider));
 }
 
 export type AccountAuthOptions = { authBackend?: PiAuthBackend };
+export type SaveOptions = AccountAuthOptions & { provider?: Provider };
 type AuthDocument = Record<string, unknown>;
 
 function isAuthDocument(value: unknown): value is AuthDocument {
@@ -324,17 +381,20 @@ function parseAuthDocument(raw: Buffer | undefined, label: string): AuthDocument
 	throw new Error(t("{label} is not a valid auth document.", { label }));
 }
 
-function codexSignIn(auth: AuthDocument, label: string): AuthDocument | undefined {
-	if (!Object.hasOwn(auth, CODEX)) return undefined;
-	const codex = auth[CODEX];
-	if (!isAuthDocument(codex) || codex.type !== "oauth" ||
-		typeof codex.access !== "string" || !codex.access ||
-		typeof codex.refresh !== "string" || !codex.refresh ||
-		typeof codex.expires !== "number" || !Number.isFinite(codex.expires) ||
-		("accountId" in codex && (typeof codex.accountId !== "string" || !codex.accountId))) {
-		throw new Error(t("{label} contains invalid Codex credentials.", { label }));
+/** The provider's OAuth entry: `{ type: "oauth", access, refresh, expires }` (Codex may add `accountId`). */
+function signIn(auth: AuthDocument, provider: Provider, label: string): AuthDocument | undefined {
+	if (!Object.hasOwn(auth, provider)) return undefined;
+	const entry = auth[provider];
+	if (!isAuthDocument(entry) || entry.type !== "oauth" ||
+		typeof entry.access !== "string" || !entry.access ||
+		typeof entry.refresh !== "string" || !entry.refresh ||
+		typeof entry.expires !== "number" || !Number.isFinite(entry.expires) ||
+		(provider === CODEX && "accountId" in entry && (typeof entry.accountId !== "string" || !entry.accountId))) {
+		throw new Error(provider === CODEX
+			? t("{label} contains invalid Codex credentials.", { label })
+			: t("{label} contains invalid Claude credentials.", { label }));
 	}
-	return codex;
+	return entry;
 }
 
 function encodeAuth(auth: AuthDocument): string {
@@ -343,9 +403,9 @@ function encodeAuth(auth: AuthDocument): string {
 	return contents;
 }
 
-function updateCodex(auth: AuthDocument, codex: AuthDocument | undefined): string {
-	if (codex === undefined) delete auth[CODEX];
-	else auth[CODEX] = codex;
+function updateEntry(auth: AuthDocument, provider: Provider, entry: AuthDocument | undefined): string {
+	if (entry === undefined) delete auth[provider];
+	else auth[provider] = entry;
 	return encodeAuth(auth);
 }
 
@@ -358,26 +418,29 @@ async function withCanonicalAuth<T>(path: string, backend: PiAuthBackend, run: (
 	return withPiAuthLock(backend, run);
 }
 
-/** Save only the current Codex OAuth sign-in and mark the new account active. */
-export async function saveCurrentAs(agentDir: string, name: string, { authBackend }: AccountAuthOptions = {}): Promise<string> {
+/** Save only the current OAuth sign-in of `provider` (default Codex) and mark the new account active for it. */
+export async function saveCurrentAs(agentDir: string, name: string, { authBackend, provider = CODEX }: SaveOptions = {}): Promise<string> {
 	if (!authBackend) throw new Error(t("Pi's auth lock is unavailable; no account changes were made."));
 	const canonical = canonicalAuthPath(agentDir);
 	return serialized(agentDir, () => withCanonicalAuth(canonical, authBackend, async () => {
 		const label = t("Current auth.json");
 		const current = parseAuthDocument(await readBoundedFile(canonical, MAX_AUTH_BYTES), label);
-		const codex = codexSignIn(current, label);
-		if (!codex) throw new Error(t("There is no signed-in Codex account to save."));
-		const contents = encodeAuth({ [CODEX]: codex });
-		const safe = await createProfileDir(agentDir, name);
+		const entry = signIn(current, provider, label);
+		if (!entry) throw new Error(provider === CODEX
+			? t("There is no signed-in Codex account to save.")
+			: t("There is no signed-in Claude account to save."));
+		const contents = encodeAuth({ [provider]: entry });
+		const safe = await createProfileDir(agentDir, name, provider);
 		const snapshot = profileAuthPath(agentDir, safe);
 		let written = false;
 		try {
 			await replacePrivateFile(snapshot, contents);
 			written = true;
-			await writeActive(agentDir, safe);
+			await writeActive(agentDir, provider, safe);
 		} catch (error) {
 			try {
 				if (written) await unlink(snapshot);
+				if (provider !== CODEX) await unlink(providerPath(agentDir, safe));
 				await rmdir(dirname(snapshot));
 			} catch {
 				throw new Error(t("Account save failed and rollback could not be completed. Verify the account before retrying."));
@@ -403,30 +466,31 @@ export async function switchAccount(
 	if (!authBackend) throw new Error(t("Pi's auth lock is unavailable; no account changes were made."));
 	return serialized(agentDir, async () => {
 		const target = await requireProfile(agentDir, name);
+		const provider = await readProvider(agentDir, target);
 		const canonical = canonicalAuthPath(agentDir);
 		return withCanonicalAuth(canonical, authBackend, async () => {
-			const active = await readActiveAccount(agentDir);
+			const active = await readActiveAccount(agentDir, provider);
 			const canonicalBefore = await readBoundedFile(canonical, MAX_AUTH_BYTES);
 			const current = parseAuthDocument(canonicalBefore, t("Current auth.json"));
-			const currentCodex = codexSignIn(current, t("Current auth.json"));
+			const currentEntry = signIn(current, provider, t("Current auth.json"));
 			const incoming = parseAuthDocument(await readBoundedFile(profileAuthPath(agentDir, target), MAX_AUTH_BYTES), t("Incoming account auth.json"));
-			const incomingCodex = codexSignIn(incoming, t("Incoming account auth.json"));
+			const incomingEntry = signIn(incoming, provider, t("Incoming account auth.json"));
 			const unchanged = active.status === "valid" && active.profile === target;
-			const canonicalNext = !unchanged && (currentCodex || incomingCodex) ? updateCodex(current, incomingCodex) : undefined;
+			const canonicalNext = !unchanged && (currentEntry || incomingEntry) ? updateEntry(current, provider, incomingEntry) : undefined;
 			let outgoing: { path: string; previous: Buffer | undefined; next: string } | undefined;
 			if (!unchanged && active.status === "valid") {
 				const path = profileAuthPath(agentDir, active.profile);
 				const previous = await readBoundedFile(path, MAX_AUTH_BYTES);
 				const snapshot = parseAuthDocument(previous, t("Outgoing account auth.json"));
-				if (currentCodex || Object.hasOwn(snapshot, CODEX))
-					outgoing = { path, previous, next: updateCodex(snapshot, currentCodex) };
+				if (currentEntry || Object.hasOwn(snapshot, provider))
+					outgoing = { path, previous, next: updateEntry(snapshot, provider, currentEntry) };
 			}
 			if (guard) {
 				if (!guard()) throw new AccountSwitchBusyError();
 				await ensurePrivateDirectory(storeDir(agentDir));
 			}
 			if (unchanged) {
-				await writeActive(agentDir, target);
+				await writeActive(agentDir, provider, target);
 				return { profile: target, unchanged: true };
 			}
 			let backup: string | undefined;
@@ -447,7 +511,7 @@ export async function switchAccount(
 					await replacePrivateFile(canonical, canonicalNext);
 					canonicalWritten = true;
 				}
-				await writeActive(agentDir, target);
+				await writeActive(agentDir, provider, target);
 			} catch (error) {
 				const restores: Promise<void>[] = [];
 				if (canonicalWritten) restores.push(restoreAuth(canonical, canonicalBefore));
@@ -470,11 +534,12 @@ export async function renameProfile(agentDir: string, oldName: string, newName: 
 		const existing = await findProfile(agentDir, to);
 		if (existing !== undefined && existing.toLowerCase() !== from.toLowerCase())
 			throw new Error(t("An account named {to} already exists.", { to }));
-		const active = await readActiveAccount(agentDir);
+		const provider = await readProvider(agentDir, from);
+		const active = await readActiveAccount(agentDir, provider);
 		const tmp = join(profilesDir(agentDir), `.rename.${process.pid}.${randomUUID()}.tmp`);
 		await rename(join(profilesDir(agentDir), from), tmp);
 		await rename(tmp, join(profilesDir(agentDir), to));
-		if (active.status === "valid" && active.profile === from) await writeActive(agentDir, to);
+		if (active.status === "valid" && active.profile === from) await writeActive(agentDir, provider, to);
 		return to;
 	});
 }
@@ -482,7 +547,7 @@ export async function renameProfile(agentDir: string, oldName: string, newName: 
 export async function removeProfile(agentDir: string, name: string): Promise<void> {
 	return serialized(agentDir, async () => {
 		const profile = await requireProfile(agentDir, name);
-		const active = await readActiveAccount(agentDir);
+		const active = await readActiveAccount(agentDir, await readProvider(agentDir, profile));
 		if (active.status === "valid" && active.profile === profile)
 			throw new Error(t("Cannot remove the active account. Switch to another account first."));
 		const dir = join(profilesDir(agentDir), profile);
@@ -528,7 +593,7 @@ export async function importOsdyProfiles(
 			}
 			try {
 				const auth = await readBoundedFile(join(sourceRoot, name, "auth.json"), MAX_AUTH_BYTES);
-				await createProfileDir(agentDir, name);
+				await createProfileDir(agentDir, name, CODEX);
 				if (auth !== undefined) await replacePrivateFile(profileAuthPath(agentDir, name), auth);
 				result.imported.push(name);
 			} catch (error) {
@@ -549,6 +614,7 @@ export async function importOsdyProfiles(
 export async function readStoredCodexCredential(agentDir: string, name: string): Promise<StoredCodexCredential> {
 	try {
 		const profile = await requireProfile(agentDir, name);
+		if ((await readProvider(agentDir, profile)) !== CODEX) throw new Error("unsupported");
 		const raw = await readBoundedFile(profileAuthPath(agentDir, profile), MAX_AUTH_BYTES);
 		if (raw === undefined) throw new Error("missing");
 		const parsed = JSON.parse(raw.toString("utf8"));

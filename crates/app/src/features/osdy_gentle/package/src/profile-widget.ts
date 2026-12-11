@@ -1,4 +1,4 @@
-import { listProfiles, readActiveAccount } from "./account-store.ts";
+import { listAccounts, PROVIDERS, readActiveAccount, type AccountEntry, type ActiveAccount, type Provider } from "./account-store.ts";
 import { bindingFor, readBindings } from "./bindings.ts";
 import { formatFeedQuota, type CodexUsageSnapshot } from "./codex-usage.ts";
 import { resolveLocale } from "./i18n.ts";
@@ -65,23 +65,30 @@ export function registerProfileWidget(
 			while (session) {
 				const current = session;
 				const requested = revision;
-				const [names, account, bindings] = await Promise.all([
-					listProfiles(current.agentDir).catch(() => []),
+				const [entries, account, claudeAccount, bindings] = await Promise.all([
+					listAccounts(current.agentDir).catch((): AccountEntry[] => []),
 					readAccount(current.agentDir).catch(() => undefined),
+					readActiveAccount(current.agentDir, PROVIDERS.CLAUDE).catch(() => undefined),
 					readBindings(current.agentDir).catch(() => ({})),
 				]);
 				// A boundary or replacement requested a newer read while this one was in flight.
 				if (current !== session || requested !== revision) continue;
-				const active = account?.status === "valid" && names.includes(account.profile) ? account.profile : null;
+				const activeOf = (state: ActiveAccount | undefined, provider: Provider) =>
+					state?.status === "valid" && entries.some((e) => e.name === state.profile && e.provider === provider) ? state.profile : null;
+				// `active` stays the active Codex account, as v1 readers expect.
+				const active = activeOf(account, PROVIDERS.CODEX);
+				const claudeActive = activeOf(claudeAccount, PROVIDERS.CLAUDE);
 				const locale = resolveLocale();
 				publish(current, JSON.stringify({
 					v: 1,
 					active,
-					accounts: names.map((name) => {
-						const quota = knownQuota(current.agentDir, name);
+					accounts: entries.map(({ name, provider }) => {
+						const codex = provider === PROVIDERS.CODEX;
+						const quota = codex ? knownQuota(current.agentDir, name) : undefined;
 						return {
 							name,
-							active: name === active,
+							provider,
+							active: name === (codex ? active : claudeActive),
 							binding: displayBinding(bindingFor(bindings, name)),
 							quota: quota ? formatFeedQuota(quota, locale) : null,
 						};

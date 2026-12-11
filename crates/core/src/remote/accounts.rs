@@ -78,6 +78,17 @@ mod tests {
     }
 
     #[test]
+    fn claude_rows_never_reach_the_phone_as_codex_accounts() {
+        assert_eq!(
+            wire(json!({"v":1,"active":"Work","accounts":[
+                {"name":"Personal","provider":"anthropic","active":true,"binding":null,"quota":null},
+                {"name":"Work","provider":"openai-codex","active":true,"binding":null,"quota":null},
+            ]})),
+            json!({"active":"Work","accounts":[{"name":"Work","active":true}]})
+        );
+    }
+
+    #[test]
     fn a_bounded_feed_says_it_was_cut() {
         let long = "n".repeat(65);
         let rows: Vec<_> = (0..51)

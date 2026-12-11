@@ -27,8 +27,14 @@ const STRING_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Feed {
+    /// The active Codex account.
     pub active: Option<String>,
+    /// Codex rows (`provider` `openai-codex` or missing), the only ones
+    /// quota, plan limits and the phone see.
     pub accounts: Vec<Account>,
+    /// Claude rows (`provider` `anthropic`); `active` marks the active
+    /// Claude account. They never have a quota.
+    pub claude_accounts: Vec<Account>,
     pub usage_run: Option<String>,
     /// A row past the display cap was dropped or a text was cut.
     pub truncated: bool,
@@ -205,6 +211,7 @@ fn nullable(value: &Value, truncated: &mut bool) -> Option<Option<String>> {
 }
 
 /// Parse the one-line v1 widget, validating even rows past the display cap.
+/// The display cap counts the rows of both providers in feed order.
 pub fn parse(line: &str) -> Option<Feed> {
     if line.contains(['\r', '\n']) {
         return None;
@@ -219,9 +226,18 @@ pub fn parse(line: &str) -> Option<Feed> {
     let rows = object.get("accounts")?.as_array()?;
     truncated |= rows.len() > ACCOUNT_LIMIT;
     let mut accounts = Vec::with_capacity(rows.len().min(ACCOUNT_LIMIT));
+    let mut claude_accounts = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let row = row.as_object()?;
         let name = row.get("name")?.as_str()?;
+        let claude = match row.get("provider") {
+            None => false,
+            Some(provider) => match provider.as_str()? {
+                "openai-codex" => false,
+                "anthropic" => true,
+                _ => return None,
+            },
+        };
         let active = row.get("active")?.as_bool()?;
         // Rows past the cap are validated, not shown: their texts don't
         // make the shown feed truncated.
@@ -231,7 +247,12 @@ pub fn parse(line: &str) -> Option<Feed> {
         if index < ACCOUNT_LIMIT {
             let (name, truncated_name) = capped(name);
             truncated |= row_truncated || truncated_name;
-            accounts.push(Account {
+            let list = if claude {
+                &mut claude_accounts
+            } else {
+                &mut accounts
+            };
+            list.push(Account {
                 name,
                 active,
                 binding,
@@ -248,6 +269,7 @@ pub fn parse(line: &str) -> Option<Feed> {
     Some(Feed {
         active,
         accounts,
+        claude_accounts,
         usage_run,
         truncated,
     })
@@ -498,6 +520,57 @@ mod tests {
         assert!(feed(None, vec![row(&long, None, None)]).truncated);
         assert!(feed(None, vec![row("A", Some(&long), None)]).truncated);
         assert!(feed(None, vec![row("A", None, Some(&long))]).truncated);
+    }
+
+    #[test]
+    fn claude_rows_are_kept_apart_from_codex_accounts() {
+        let feed = parse(
+            &json!({"v":1,"active":"Work","accounts":[
+                {"name":"Personal","provider":"anthropic","active":true,"binding":"sonnet","quota":null},
+                {"name":"Legacy","active":false,"binding":null,"quota":null},
+                {"name":"Work","provider":"openai-codex","active":true,"binding":null,"quota":"5h 75% left"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        // Codex consumers (quota, plan limits, the phone) only see Codex rows;
+        // a row without a provider is Codex.
+        let codex: Vec<_> = feed.accounts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(codex, ["Legacy", "Work"]);
+        assert_eq!(feed.active.as_deref(), Some("Work"));
+        let [personal] = feed.claude_accounts.as_slice() else {
+            panic!("one Claude row: {:?}", feed.claude_accounts)
+        };
+        assert_eq!(personal.name, "Personal");
+        assert!(personal.active);
+        assert_eq!(personal.binding.as_deref(), Some("sonnet"));
+        assert_eq!(personal.command_name(), Some("Personal"));
+        assert_eq!(super::quotas(&feed).len(), 2);
+        assert!(!feed.truncated);
+    }
+
+    #[test]
+    fn rejects_unknown_or_malformed_providers() {
+        for provider in [json!("gemini"), json!(1), json!(null), json!("")] {
+            let input = json!({"v":1,"active":null,"accounts":[
+                {"name":"A","provider":provider,"active":false,"binding":null,"quota":null}
+            ]});
+            assert!(parse(&input.to_string()).is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn the_display_cap_counts_rows_of_both_providers() {
+        let rows: Vec<_> = (0..51)
+            .map(|i| {
+                let provider = if i % 2 == 0 { "openai-codex" } else { "anthropic" };
+                json!({"name":i.to_string(),"provider":provider,"active":false,"binding":null,"quota":null})
+            })
+            .collect();
+        let feed = parse(&json!({"v":1,"active":null,"accounts":rows}).to_string()).unwrap();
+        assert!(feed.truncated);
+        assert_eq!(feed.accounts.len() + feed.claude_accounts.len(), 50);
+        assert_eq!(feed.claude_accounts.last().unwrap().name, "49");
     }
 
     #[test]

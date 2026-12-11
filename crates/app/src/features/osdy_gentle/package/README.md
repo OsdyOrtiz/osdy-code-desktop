@@ -1,14 +1,14 @@
 # osdy-gentle
 
-Osdy-Pi's Codex accounts and profile switching for **Gentle Shell desktop**, as a lightweight Pi extension.
+Osdy-Pi's Codex accounts, plus Claude (`anthropic`) accounts, and profile switching for **Gentle Shell desktop**, as a lightweight Pi extension.
 
 It keeps the parts of [Osdy-Pi](https://github.com/OsdyOrtiz/Osdy-Pi) that work in the desktop app and leaves out themes, mascots, headers, the Companion workspace and every terminal-only UI. Every screen uses the dialogs Gentle Shell renders natively (select, confirm, input, notify).
 
 | Osdy-Pi feature | Here |
 | --- | --- |
-| `/osdy-account` Codex account snapshots | `/osdy-account` (switch, link model profile, quota, save, add, rename, remove, import) |
-| Profile selection | `/osdy-profile` = **Codex account + Gentle model profile** together |
-| Stored-account quota preview | `/osdy-usage <name>` refreshes one account; `/osdy-usage --all` refreshes every saved account. Neither switches accounts or prompts. Failed lookups keep the last known quota, and `--all` warns once with the failure count. Desktop RPC callers can use `--all --run <id>` (1–32 ASCII letters, digits, or hyphens) to receive the last completed batch's ID as `usageRun` in the account feed, after all lookups and any failure notice. Quotas are also shown in the `/osdy-profile` picker and in *Check account quota*. |
+| `/osdy-account` Codex account snapshots | `/osdy-account` (switch, link model profile, quota, save, add, rename, remove, import) for Codex and Claude accounts |
+| Profile selection | `/osdy-profile` = **Codex or Claude account + Gentle model profile** together |
+| Stored-account quota preview | Codex accounts only. `/osdy-usage <name>` refreshes one account; `/osdy-usage --all` refreshes every saved account. Neither switches accounts or prompts. Failed lookups keep the last known quota, and `--all` warns once with the failure count. Desktop RPC callers can use `--all --run <id>` (1–32 ASCII letters, digits, or hyphens) to receive the last completed batch's ID as `usageRun` in the account feed, after all lookups and any failure notice. Quotas are also shown in the `/osdy-profile` picker and in *Check account quota*. |
 | Banked Codex resets | `/osdy-account` → **Use or check banked reset** for the active Codex account |
 | Sound alerts | Gentle Shell's native **Configuration › Notifications** with Osdy's sound ([below](#sound-alerts)) |
 
@@ -30,20 +30,33 @@ Run `/osdy-account` → **Import accounts from Osdy-Pi**.
 
 If you were already signed in to Codex in Gentle Shell, run **Save current sign-in as account** to give that Codex sign-in a name. Otherwise the first switch backs up the full current sign-in file, including any other providers, to `osdy-gentle/backups/` instead of assigning it to an account.
 
+## Claude accounts
+
+Claude (`anthropic`) accounts work like Codex accounts: save, add, rename, remove, switch and link a model profile.
+
+- **One name namespace.** `work` cannot exist as both a Codex and a Claude account.
+- **Existing accounts are Codex.** Accounts saved before Claude support, and every imported Osdy-Pi account, stay Codex.
+- **Pick the provider when you create one.** **Save current sign-in as account** and **Add empty account** ask for the provider first; Codex is listed first.
+- **One active account per provider.** A Codex and a Claude account can be active at the same time. Switching a Claude account replaces only the `anthropic` entry under Pi's credential lock; the Codex sign-in and every other provider stay as they are, and vice versa.
+- **Only Claude OAuth sign-ins are saved** (`{ type: "oauth", access, refresh, expires }`). An API-key Claude sign-in is rejected.
+- **No quota preview.** Claude accounts show no quota, and `/osdy-usage` never sends a Claude token anywhere.
+
+> **Notice.** Anthropic may restrict rotating several Claude Pro/Max subscriptions to get around usage limits. The extension shows this notice when you save or add your first Claude account. Use more than one Claude account at your own risk.
+
 ## Profiles: account + model
 
-An Osdy profile is a Codex account with an optional linked **Gentle model profile** (the named routes in Configuration › Models › Profiles).
+An Osdy profile is a Codex or Claude account with an optional linked **Gentle model profile** (the named routes in Configuration › Models › Profiles).
 
 1. `/osdy-account` → **Link model profile to an account** → pick the account → pick a Gentle profile, or *no model profile* to switch only the account.
 2. `/osdy-profile` lists the accounts with their linked model and remaining Codex quota. You can also run `/osdy-profile <name>` directly; names autocomplete.
 
-**From the editor:** Open the Command Palette (`⌘K` on macOS, `Ctrl+K` elsewhere) and choose `osdy-profile`. This keeps your draft and attachments. The chip above the editor shows the active Codex account; click it to read the full name and shortcut, not to switch. Very narrow panes may hide the chip.
+**From the editor:** Open the Command Palette (`⌘K` on macOS, `Ctrl+K` elsewhere) and choose `osdy-profile`. This keeps your draft and attachments. The chip above the editor shows the active Codex account (or the active Claude account when no Codex account is active); click it to read the full name and shortcut, not to switch. Very narrow panes may hide the chip.
 
 Selecting a profile:
 
 1. Asks for confirmation.
 2. Waits until the agent is idle and checks again after acquiring the switch lock. If the agent is busy, nothing is switched.
-3. Saves the departing profile's latest Codex sign-in and replaces only the `openai-codex` entry under Pi's credential lock. Claude and other providers keep their live sign-ins. Legacy whole-file snapshots are still supported; their other providers are not restored.
+3. Saves the departing profile's latest sign-in for the same provider and replaces only that provider's entry (`openai-codex` or `anthropic`) under Pi's credential lock. The other providers keep their live sign-ins. Legacy whole-file Codex snapshots are still supported; their other providers are not restored.
 4. Applies the linked model profile **to this session**, through Gentle's own "Use in this session" action. If Gentle asks for a confirmation, you see its exact message.
 
 > **The account is global.** All Gentle Shell tabs share one `auth.json`, so switching affects every tab from its next request. The model profile applies only to the tab where you ran the command.
@@ -52,7 +65,7 @@ The two steps are not one transaction. If the model profile cannot be applied (f
 
 ### Adding a new account
 
-`/osdy-account` → **Add empty account (then sign in)**. Switching to an empty profile signs out of Codex only. Sign in to Codex from **Configuration › Models › Providers**; the next switch saves that sign-in to the profile.
+`/osdy-account` → **Add empty account (then sign in)** → pick **Codex** or **Claude**. Switching to an empty profile signs out of that provider only. Sign in to it from **Configuration › Models › Providers**; the next switch of that provider saves that sign-in to the profile.
 
 If a previous version signed you out of Claude, sign in to Claude once from **Providers**. The extension does not restore older Claude credentials.
 
@@ -103,8 +116,10 @@ Everything is stored under the Pi agent dir (Gentle Shell: `~/.gentle-shell/agen
 
 ```
 auth.json                                 active sign-in (read by Pi)
-osdy-gentle/profiles/<name>/auth.json     one snapshot per account (0600)
-osdy-gentle/active-account.json           { "version": 1, "profile": "<name>" }
+osdy-gentle/profiles/<name>/auth.json     one snapshot per account (0600): its provider's entry
+osdy-gentle/profiles/<name>/provider.json { "version": 1, "provider": "anthropic" } (absent: Codex)
+osdy-gentle/active-account.json           { "version": 1, "profile": "<name>" } active Codex account
+osdy-gentle/active-claude-account.json    { "version": 1, "profile": "<name>" } active Claude account
 osdy-gentle/bindings.json                 account → Gentle model profile
 osdy-gentle/backups/                      original sign-in file backed up before a first switch
 osdy-gentle/imported-from-osdy.json       import marker

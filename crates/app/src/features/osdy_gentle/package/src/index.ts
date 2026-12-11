@@ -1,5 +1,5 @@
 /**
- * osdy-gentle: Osdy-Pi Codex accounts and profiles for Gentle Shell desktop.
+ * osdy-gentle: Osdy-Pi Codex and Claude accounts and profiles for Gentle Shell desktop.
  * Registers `/osdy-profile`, `/osdy-account`, `/osdy-auth-status`, and `/osdy-usage`.
  */
 import type { CodexUsageSnapshot } from "./codex-usage.ts";
@@ -113,7 +113,7 @@ export default function osdyGentle(pi: PiLike): void {
 	);
 
 	pi.registerCommand("osdy-profile", {
-		description: t("Switch Osdy profile: Codex account (all tabs) + linked Gentle model profile"),
+		description: t("Switch Osdy profile: Codex or Claude account (all tabs) + linked Gentle model profile"),
 		getArgumentCompletions: async (prefix) => {
 			const names = await listProfiles(await currentAgentDir()).catch(() => [] as string[]);
 			const items = names.filter((n) => n.toLowerCase().startsWith(prefix.toLowerCase())).map((n) => ({ value: n, label: n }));
@@ -123,7 +123,7 @@ export default function osdyGentle(pi: PiLike): void {
 	});
 
 	pi.registerCommand("osdy-account", {
-		description: t("Manage Osdy Codex accounts: switch, link model profile, quota, banked resets, save, add, rename, remove, import"),
+		description: t("Manage Osdy Codex and Claude accounts: switch, link model profile, quota, banked resets, save, add, rename, remove, import"),
 		handler: async (args, ctx) => osdyAccountCommand(args, ctx, await deps(ctx)),
 	});
 

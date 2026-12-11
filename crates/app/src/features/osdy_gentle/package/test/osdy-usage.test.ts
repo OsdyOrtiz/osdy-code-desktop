@@ -113,8 +113,8 @@ const quotaEs = "5h 75% disp. · semanal 40% disp.";
 
 function feed(quota: string | null, personalQuota: string | null = null) {
 	return { v: 1, active: "Personal", accounts: [
-		{ name: "Personal", active: true, binding: null, quota: personalQuota },
-		{ name: "Work", active: false, binding: "model-work", quota },
+		{ name: "Personal", provider: "openai-codex", active: true, binding: null, quota: personalQuota },
+		{ name: "Work", provider: "openai-codex", active: false, binding: "model-work", quota },
 	] };
 }
 
