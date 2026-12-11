@@ -399,20 +399,31 @@ impl BrowserView {
             .external_page()
             .is_some_and(|page| !page.is_closed())
         {
-            self.prefill_manual_prompt(window, cx);
+            if self.manual_editor.is_some() {
+                self.prefill_manual_prompt(window, cx);
+            } else {
+                // A window an agent opened has no editor yet; building one
+                // reads this view, so after this update.
+                let view = cx.entity();
+                window.defer(cx, move |window, cx| Self::open_manual(&view, window, cx));
+            }
             return;
         }
         let url = panel.url().to_owned();
         self.launch_external(url, window, cx, |view, result, window, cx| {
-            if result.is_err() {
-                return;
+            if result.is_ok() {
+                Self::open_manual(view, window, cx);
             }
-            if view.read(cx).manual_editor.is_none() {
-                let editor = cx.new(|cx| ManualEditor::new(view, window, cx).embedded());
-                view.update(cx, |this, _| this.manual_editor = Some(editor));
-            }
-            view.update(cx, |this, cx| this.prefill_manual_prompt(window, cx));
         });
+    }
+
+    /// The embedded manual editor (built if missing) beside the prefilled chat.
+    fn open_manual(view: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        if view.read(cx).manual_editor.is_none() {
+            let editor = cx.new(|cx| ManualEditor::new(view, window, cx).embedded());
+            view.update(cx, |this, _| this.manual_editor = Some(editor));
+        }
+        view.update(cx, |this, cx| this.prefill_manual_prompt(window, cx));
     }
 
     /// A launch of the external Chrome window is under way.
@@ -885,6 +896,22 @@ mod tests {
             view.update_in(cx, BrowserView::end_agent);
             cx.run_until_parked();
         }
+    }
+
+    /// A window an agent opened (`open --external`) has no manual editor;
+    /// Generate manual on it adds one.
+    #[gpui::test]
+    fn generate_manual_on_an_agent_opened_window_adds_the_editor(cx: &mut TestAppContext) {
+        let (view, cx) = manual_browser(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.launch_external("about:blank".into(), window, cx, |_, result, _, _| {
+                assert!(result.is_ok())
+            })
+        });
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.has_embedded_manual_editor()));
+        click_manual(cx);
+        assert!(view.read_with(cx, |view, _| view.has_embedded_manual_editor()));
     }
 
     #[gpui::test]

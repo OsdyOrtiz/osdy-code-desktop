@@ -181,7 +181,7 @@ impl Workspace {
         self.activate(index, window, cx);
     }
 
-    fn append_pane_tab(&mut self, space: usize, pane: PaneId) -> usize {
+    pub(super) fn append_pane_tab(&mut self, space: usize, pane: PaneId) -> usize {
         let id = self.alloc_id();
         let tabs = &mut self.spaces[space].tabs;
         tabs.push(Tab {
@@ -1026,7 +1026,7 @@ impl Workspace {
         if draft || !self.unsaved_titles(leaves, cx).is_empty() {
             return Err(ErrorCode::NotReady);
         }
-        self.close_built_tab(space, index, false, window, cx);
+        self.close_built_tab(space, index, false, true, window, cx);
         Ok(())
     }
 
@@ -1579,7 +1579,7 @@ impl Workspace {
             self.closed.push(closed);
         }
         self.spaces[space].tabs.remove(index);
-        self.finish_tab_close(space, index, last_tab_rule, window, cx);
+        self.finish_tab_close(space, index, last_tab_rule, true, window, cx);
     }
 
     pub(super) fn close_tab_now(
@@ -1598,24 +1598,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_built_tab(space, index, true, window, cx);
+        self.close_built_tab(space, index, true, true, window, cx);
     }
 
     /// Close built tab `index` without asking; `last_tab_rule` as in
-    /// [`Self::close_unbuilt_tab`].
-    fn close_built_tab(
+    /// [`Self::close_unbuilt_tab`]. Without `remember` the close leaves no
+    /// reopen history and no notice (a tab that never held anything).
+    pub(super) fn close_built_tab(
         &mut self,
         space: usize,
         index: usize,
         last_tab_rule: bool,
+        remember: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if index >= self.spaces[space].tabs.len() {
             return;
         }
-        let leaves = self.spaces[space].tabs[index].leaves();
-        self.remember_close(space, index, &leaves, cx);
+        if remember {
+            let leaves = self.spaces[space].tabs[index].leaves();
+            self.remember_close(space, index, &leaves, cx);
+        }
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
             if let Some(browser) = self.browser_view(pane) {
@@ -1623,7 +1627,7 @@ impl Workspace {
             }
             self.panes.remove(&pane);
         }
-        self.finish_tab_close(space, index, last_tab_rule, window, cx);
+        self.finish_tab_close(space, index, last_tab_rule, remember, window, cx);
     }
 
     fn finish_tab_close(
@@ -1631,12 +1635,15 @@ impl Workspace {
         space: usize,
         index: usize,
         last_tab_rule: bool,
+        announce: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         tab_panel::after_removal(&mut self.spaces[space], index);
         self.prune_tab_selection(cx);
-        self.announce_close(window, cx);
+        if announce {
+            self.announce_close(window, cx);
+        }
         if space == self.current && !self.space().tabs.is_empty() {
             self.activate(self.space().active, window, cx);
         } else {
