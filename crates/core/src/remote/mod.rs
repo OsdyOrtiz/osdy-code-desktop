@@ -6,6 +6,7 @@ pub mod accounts;
 pub mod activity;
 pub mod composer;
 pub mod devices;
+pub mod engram;
 pub mod folders;
 pub mod git;
 pub mod inventory;

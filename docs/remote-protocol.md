@@ -99,6 +99,10 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `pal_sprite` | `sprite` (the current `Pal.sprite`), `offset` (bytes already received, below the sheet's size) | `{data, offset, total, mime}`: up to 524288 bytes of the Pal's spritesheet from `offset`, base64 in `data` (see Pal) | `bad_request`, `not_found` |
 | `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
 | `list_dir` | `agentId`, `path` (relative to the agent's `cwd`; `""` is the `cwd` itself) | `{entries: [Entry], truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
+| `engram_memories` | `agentId`, `scope: "project" \| "all"`, `query?` (at most 512 UTF-8 bytes), `limit?` (1–1000, default 60) | `{project: string \| null, items: [Memory], more?: true}`: the desktop's Memory screen list for the agent's project or every project (see Engram) | `bad_request`, `not_found`, `not_ready` |
+| `engram_memory` | `agentId`, `id` (a positive integer, a `Memory.id`) | `Memory` with `content` (see Engram) | `bad_request`, `not_found`, `not_ready` |
+| `engram_sync` | `agentId` | `SyncDone`: runs `engram sync` in the agent's folder, as the Memory screen's Sync does (see Engram) | `bad_request`, `not_found`, `not_ready` |
+| `engram_unignore` | `agentId` | `SyncDone`: the Memory screen's Stop ignoring for the agent's folder (see Engram) | `bad_request`, `not_found`, `not_ready` |
 | `upload_begin` | `agentId`, `name` (the file's name on the phone), `size` (bytes, at most 104857600) | `{uploadId, chunkSize}` (`chunkSize`: most decoded bytes per chunk, 524288) | `bad_request`, `not_ready` |
 | `upload_chunk` | `uploadId`, `offset` (bytes received so far), `data` (base64, at most `chunkSize` bytes decoded) | `{received}` (bytes received so far) | `bad_request`, `not_found`, `not_ready` |
 | `upload_end` | `uploadId` | `{kind: "image" \| "file", name, size}` | `bad_request`, `not_found`, `not_ready` |
@@ -259,6 +263,31 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 {"id":"p5","result":{"state":{"…":"…"},"message":"…"}}
 {"id":"p6","method":"profile_action","params":{"agentId":"a3","op":"export","profile":"cheap"}}
 {"id":"p6","result":{"state":{"…":"…"},"export":{"fileName":"profiles.export.json","text":"{\n  \"kind\": \"gentle-pi.agent_model_profile\",\n  \"version\": 1,\n  \"name\": \"cheap\",\n  \"config\": {}\n}\n"}}}
+```
+
+### Engram
+
+`engram_memories`, `engram_memory`, `engram_sync` and `engram_unignore` give the phone the desktop's Memory screen for an agent's folder. They need authentication but not a subscription, and the desktop answers them when ready, without holding up the connection's other traffic. The desktop reads Engram over its local HTTP API exactly as the screen does (the same address, token and queries); Engram itself is never exposed to the phone, and no Engram URL or token is sent.
+
+**List and search.** `engram_memories` takes an object with `agentId`, `scope` and the optional `query` and `limit`; unknown fields are ignored. `scope: "project"` is the screen's This project: the Engram project Engram assigns to the agent's `cwd`, returned as `project`. `scope: "all"` is All projects; `project` is still the agent's. `query` is trimmed. An empty or omitted `query` browses the newest `limit` memories (default 60, the screen's page) and sets `more` when Engram holds more; the phone loads more by asking again with a larger `limit`. A non-empty `query` is Engram's search: its best matches, at most 40, never with `more`. A folder Engram doesn't know (no project yet) returns `project: null` and, for `scope: "project"`, `items: []`, as the screen shows no memories there. A missing or bad `scope`, a `query` over 512 bytes, a `limit` outside 1–1000 or of the wrong type, or positional `params` return `bad_request`.
+
+**Detail.** `engram_memory` returns one memory with its `content`, as the screen's detail shows it; `id` must be a positive integer. A memory Engram doesn't return returns `not_found`.
+
+**Sync.** `engram_sync` runs `engram sync` in the agent's `cwd`, as the screen's Sync button does, without asking first. `engram_unignore` does the screen's Stop ignoring: it adds `!.engram/` to the folder's `.gitignore`. Both answer `SyncDone` with the strip the screen shows: `ok` and its `message`. After a sync, `ignored` is the screen's warning that git ignores `.engram/`; the phone shows it with a **Stop ignoring** button that sends `engram_unignore`. After `engram_unignore`, `ignored` names the rule that still ignores `.engram/` (the `message` says to change it by hand). A sync or unignore that fails is still a result, with `ok: false` and the screen's error as `message`.
+
+**Errors.** An unknown agent returns `not_found` (`No agent <id>`). When Engram can't be reached or fails a list, `engram_memories` returns `not_ready` with the screen's message (such as `Engram is not running. Gentle Shell starts it with the first session.`). Messages are the screen's own, in the desktop's language. Any of the four returns `not_ready` when the desktop doesn't answer in time or the result cannot fit the frame limit.
+
+```json
+{"id":"e1","method":"engram_memories","params":{"agentId":"a3","scope":"project"}}
+{"id":"e1","result":{"project":"osdy-code-desktop","items":[{"id":42,"type":"decision","title":"Use the Memory screen's client","project":"osdy-code-desktop","scope":"project","topicKey":"remote/engram","revisionCount":2,"createdAt":"2026-01-01 10:00:00","updatedAt":"2026-01-02 10:00:00"}],"more":true}}
+{"id":"e2","method":"engram_memory","params":{"agentId":"a3","id":42}}
+{"id":"e2","result":{"id":42,"type":"decision","title":"Use the Memory screen's client","project":"osdy-code-desktop","scope":"project","topicKey":"remote/engram","revisionCount":2,"createdAt":"2026-01-01 10:00:00","updatedAt":"2026-01-02 10:00:00","content":"**What**: …\n**Why**: …"}}
+{"id":"e3","method":"engram_sync","params":{"agentId":"a3"}}
+{"id":"e3","result":{"ok":true,"message":"…","ignored":"git ignores .engram/ (.gitignore:3 (.engram/)), so this sync won't be shared through the repository."}}
+{"id":"e4","method":"engram_unignore","params":{"agentId":"a3"}}
+{"id":"e4","result":{"ok":true,"message":"Added !.engram/ to .gitignore: commit .engram/ to share these memories."}}
+{"id":"e5","method":"engram_memories","params":{"agentId":"a3","scope":"all","limit":0}}
+{"id":"e5","error":{"code":"bad_request","message":"limit must be between 1 and 1000"}}
 ```
 
 ### Pal
@@ -426,6 +455,10 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 
 **Pal:** `{id, name, version: 1 | 2, sprite, pose: "idle" | "running" | "waiting" | "review" | "jumping" | "failed", row, frames: [ms]}`. `id` and `name` are the `pet.json`'s id and display name (the id when it has none); `version` is its sprite version; `sprite` names the sheet `pal_sprite` serves; `pose`, `row` and `frames` are the current animation (see Pal).
 
+**Memory:** `{id, type, title, project?, scope?, topicKey?, revisionCount, createdAt, updatedAt, content?, truncated?}`, one Engram observation as the Memory screen shows it. `type` is Engram's type (such as `decision` or `bugfix`), `scope` its scope (such as `project` or `personal`); `project`, `scope` and `topicKey` are omitted when Engram reports none. `createdAt` and `updatedAt` are Engram's timestamps as it reports them. `content` comes only from `engram_memory`, keeping its first 16 KiB (cut at a UTF-8 boundary); `title` keeps its first 512 bytes. `truncated: true` appears when either was cut.
+
+**SyncDone:** `{ok: bool, message: string, ignored?: string}`, the Memory screen's sync strip (see Engram).
+
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 
 **Tab:** `{id, title, started: bool, agents: [Agent]}`. A tab split into several agent panes has several agents. A tab restored but not opened has `started: false` and no agents.
@@ -483,7 +516,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | --- | --- |
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
-| `not_found` | The workspace, tab, agent, session, job, request, profile or Pal sprite doesn't exist. |
+| `not_found` | The workspace, tab, agent, session, job, request, profile, Engram memory or Pal sprite doesn't exist. |
 | `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |

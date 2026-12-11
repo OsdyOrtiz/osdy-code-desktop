@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::accounts::Accounts;
 use super::activity::{Activity, valid_id};
 use super::composer::{Composer, Model};
+use super::engram;
 use super::folders;
 use super::git::Git;
 use super::pal::Pal;
@@ -191,6 +192,21 @@ pub enum Method {
     ListDir {
         agent_id: String,
         path: String,
+    },
+    EngramMemories {
+        agent_id: String,
+        query: engram::Query,
+    },
+    /// `id` is positive.
+    EngramMemory {
+        agent_id: String,
+        id: i64,
+    },
+    EngramSync {
+        agent_id: String,
+    },
+    EngramUnignore {
+        agent_id: String,
     },
     /// `size` is at most [`uploads::MAX_UPLOAD_BYTES`].
     UploadBegin {
@@ -501,6 +517,32 @@ impl Method {
                 }
                 Self::ListDir { agent_id, path }
             }
+            "engram_memories" => {
+                let (agent_id, query) =
+                    engram::parse_memories(params).map_err(|message| bad(&message))?;
+                Self::EngramMemories { agent_id, query }
+            }
+            "engram_memory" => {
+                let EngramMemoryParams { agent_id, id } = parse_object_params(params)?;
+                if !valid_id(&agent_id) {
+                    return Err(bad("agentId must be non-empty and at most 512 bytes"));
+                }
+                if id < 1 {
+                    return Err(bad("id must be a positive integer"));
+                }
+                Self::EngramMemory { agent_id, id }
+            }
+            "engram_sync" | "engram_unignore" => {
+                let agent_id = parse_object_params::<AgentParams>(params)?.agent_id;
+                if !valid_id(&agent_id) {
+                    return Err(bad("agentId must be non-empty and at most 512 bytes"));
+                }
+                if name == "engram_sync" {
+                    Self::EngramSync { agent_id }
+                } else {
+                    Self::EngramUnignore { agent_id }
+                }
+            }
             "upload_begin" => {
                 let UploadBeginParams {
                     agent_id,
@@ -618,6 +660,13 @@ struct AgentParams {
 struct JobOutputParams {
     agent_id: String,
     job_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EngramMemoryParams {
+    agent_id: String,
+    id: i64,
 }
 
 #[derive(Deserialize)]
@@ -1470,6 +1519,36 @@ mod tests {
                 },
             ),
             (
+                json!({"id": "1", "method": "engram_memories", "params": {"agentId": "a1", "scope": "all", "query": "auth", "limit": 120}}),
+                Method::EngramMemories {
+                    agent_id: "a1".into(),
+                    query: engram::Query {
+                        scope: engram::Scope::All,
+                        query: "auth".into(),
+                        limit: 120,
+                    },
+                },
+            ),
+            (
+                json!({"id": "1", "method": "engram_memory", "params": {"agentId": "a1", "id": 42}}),
+                Method::EngramMemory {
+                    agent_id: "a1".into(),
+                    id: 42,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "engram_sync", "params": {"agentId": "a1"}}),
+                Method::EngramSync {
+                    agent_id: "a1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "engram_unignore", "params": {"agentId": "a1"}}),
+                Method::EngramUnignore {
+                    agent_id: "a1".into(),
+                },
+            ),
+            (
                 json!({"id": "1", "method": "set_model", "params": {"agentId": "a1", "model": "gpt-5"}}),
                 Method::SetModel {
                     agent_id: "a1".into(),
@@ -2193,6 +2272,28 @@ mod tests {
         }
         let request = json!({"id":"j","method":"get_job_output","params":{"agentId":"a1","jobId":"é".repeat(256)}});
         assert!(Request::parse(&request.to_string()).is_ok());
+    }
+
+    #[test]
+    fn engram_requests_reject_bad_params() {
+        for (method, params) in [
+            ("engram_memories", json!({"agentId":"a1"})),
+            ("engram_memories", json!({"agentId":"a1","scope":"mine"})),
+            ("engram_memories", json!(["a1", "all"])),
+            ("engram_memories", Value::Null),
+            ("engram_memory", json!({"agentId":"a1"})),
+            ("engram_memory", json!({"agentId":"a1","id":0})),
+            ("engram_memory", json!({"agentId":"a1","id":"7"})),
+            ("engram_memory", json!({"agentId":"","id":7})),
+            ("engram_sync", json!({})),
+            ("engram_sync", json!({"agentId":""})),
+            ("engram_unignore", json!(["a1"])),
+        ] {
+            let request = json!({"id":"e","method":method,"params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("e"), "{method} {params}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{method} {params}");
+        }
     }
 
     #[test]
