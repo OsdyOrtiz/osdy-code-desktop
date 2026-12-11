@@ -10,6 +10,7 @@
 //! directly to the active session's Engram project and memory ([`MemoryTarget`]).
 
 mod client;
+pub(crate) mod remote;
 mod sync;
 mod view;
 

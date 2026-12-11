@@ -17,7 +17,7 @@ use crate::features::session::SessionView;
 use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
 
-use super::server::{InventoryAsk, InventoryOp, InventoryReply, PalSprite, Shared, lock};
+use super::server::{EngramOp, InventoryAsk, InventoryOp, InventoryReply, PalSprite, Shared, lock};
 
 fn windows(cx: &App) -> Vec<AnyWindowHandle> {
     let mut windows = cx.windows();
@@ -139,6 +139,49 @@ fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
                 unreachable!()
             };
             let reply = super::folders::list(&cwd, path);
+            if ask.is_current(&shared) {
+                let _ = ask.answer.send(reply);
+            }
+        })
+        .detach();
+}
+
+/// `engram_*`: the Memory screen's reads and Sync for the agent's folder,
+/// off the GUI thread (Engram's API and `engram sync` can take a while).
+fn engram(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
+    let InventoryOp::Engram { agent_id, .. } = &ask.op else {
+        unreachable!("only Engram requests are dispatched here")
+    };
+    let Some(cwd) = agent_cwd(agent_id, cx) else {
+        let _ = ask.answer.send(no_agent(agent_id));
+        return;
+    };
+    if !ask.begin_scan() {
+        return;
+    }
+    cx.background_executor()
+        .spawn(async move {
+            use crate::features::memory::remote;
+            let InventoryOp::Engram { op, .. } = &ask.op else {
+                unreachable!()
+            };
+            fn value(result: &impl serde::Serialize) -> serde_json::Value {
+                serde_json::to_value(result).expect("Engram results serialize")
+            }
+            let reply = match op {
+                EngramOp::Memories(query) => match remote::memories(&cwd, query) {
+                    Ok(memories) => InventoryReply::Engram(value(&memories)),
+                    Err(error) => {
+                        InventoryReply::Error(ErrorCode::NotReady, error.render().to_string())
+                    }
+                },
+                EngramOp::Memory(id) => match remote::memory(*id) {
+                    Some(memory) => InventoryReply::Engram(value(&memory)),
+                    None => InventoryReply::Error(ErrorCode::NotFound, format!("No memory {id}")),
+                },
+                EngramOp::Sync => InventoryReply::Engram(value(&remote::sync(&cwd))),
+                EngramOp::Unignore => InventoryReply::Engram(value(&remote::unignore(&cwd))),
+            };
             if ask.is_current(&shared) {
                 let _ = ask.answer.send(reply);
             }
@@ -617,6 +660,7 @@ pub(super) async fn answer(
                 InventoryOp::CloseSession { ref tab_id } => close_session(tab_id, cx),
                 InventoryOp::Usage { .. } => return usage(ask, shared.clone(), cx),
                 InventoryOp::Profiles { .. } => return profiles(ask, shared.clone(), cx),
+                InventoryOp::Engram { .. } => return engram(ask, shared.clone(), cx),
                 InventoryOp::Prompt {
                     agent_id,
                     text,

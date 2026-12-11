@@ -161,6 +161,11 @@ pub enum InventoryOp {
         agent_id: String,
         path: String,
     },
+    /// `engram_memories`, `engram_memory`, `engram_sync` or `engram_unignore`.
+    Engram {
+        agent_id: String,
+        op: EngramOp,
+    },
     /// A `prompt` with the uploads it references.
     Prompt {
         agent_id: String,
@@ -168,6 +173,14 @@ pub enum InventoryOp {
         images: Vec<Attachment>,
         files: Vec<AttachedFile>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EngramOp {
+    Memories(gentle_core::remote::engram::Query),
+    Memory(i64),
+    Sync,
+    Unignore,
 }
 
 pub enum InventoryReply {
@@ -187,6 +200,8 @@ pub enum InventoryReply {
     Usage(Box<gentle_core::remote::usage::UsageReport>),
     Profiles(Box<gentle_core::remote::profiles::Profiles>),
     ProfileDone(Box<gentle_core::remote::profiles::ActionDone>),
+    /// An `engram_*` result, already serialized.
+    Engram(serde_json::Value),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -992,7 +1007,11 @@ fn answer(
             | Method::UsageStats { .. }
             | Method::GetProfiles { .. }
             | Method::ProfileAction { .. }
-            | Method::ListDir { .. }),
+            | Method::ListDir { .. }
+            | Method::EngramMemories { .. }
+            | Method::EngramMemory { .. }
+            | Method::EngramSync { .. }
+            | Method::EngramUnignore { .. }),
         ) => {
             let mut referenced = Vec::new();
             let op = match method {
@@ -1039,7 +1058,11 @@ fn answer(
                 Method::CloseSession { tab_id } => InventoryOp::CloseSession { tab_id },
                 method @ (Method::UsageStats { .. }
                 | Method::GetProfiles { .. }
-                | Method::ProfileAction { .. }) => {
+                | Method::ProfileAction { .. }
+                | Method::EngramMemories { .. }
+                | Method::EngramMemory { .. }
+                | Method::EngramSync { .. }
+                | Method::EngramUnignore { .. }) => {
                     // Reading usage or running a profile operation can take
                     // a while: don't hold the socket.
                     let op = match method {
@@ -1053,6 +1076,22 @@ fn answer(
                         Method::ProfileAction { agent_id, action } => InventoryOp::Profiles {
                             agent_id,
                             action: Some(action),
+                        },
+                        Method::EngramMemories { agent_id, query } => InventoryOp::Engram {
+                            agent_id,
+                            op: EngramOp::Memories(query),
+                        },
+                        Method::EngramMemory { agent_id, id } => InventoryOp::Engram {
+                            agent_id,
+                            op: EngramOp::Memory(id),
+                        },
+                        Method::EngramSync { agent_id } => InventoryOp::Engram {
+                            agent_id,
+                            op: EngramOp::Sync,
+                        },
+                        Method::EngramUnignore { agent_id } => InventoryOp::Engram {
+                            agent_id,
+                            op: EngramOp::Unignore,
                         },
                         _ => unreachable!("matched above"),
                     };
@@ -1157,6 +1196,7 @@ fn inventory_frame(
         }
         InventoryReply::Profiles(profiles) => bounded(request_id, &profiles, "profiles"),
         InventoryReply::ProfileDone(done) => bounded(request_id, &done, "profiles"),
+        InventoryReply::Engram(result) => bounded(request_id, &result, "memories"),
         InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
         InventoryReply::Following {
             agent_id,
@@ -2500,6 +2540,50 @@ mod tests {
                 json!({"id":"r","result":{"state":empty_profiles_json(),
                     "export":{"fileName":"profiles.export.json","text":"{}\n"}}}),
             ),
+            (
+                "engram_memories",
+                json!({"agentId":"a1","scope":"project"}),
+                InventoryOp::Engram {
+                    agent_id: "a1".into(),
+                    op: EngramOp::Memories(gentle_core::remote::engram::Query {
+                        scope: gentle_core::remote::engram::Scope::Project,
+                        query: String::new(),
+                        limit: 60,
+                    }),
+                },
+                InventoryReply::Engram(json!({"project":null,"items":[]})),
+                json!({"id":"r","result":{"project":null,"items":[]}}),
+            ),
+            (
+                "engram_memory",
+                json!({"agentId":"a1","id":7}),
+                InventoryOp::Engram {
+                    agent_id: "a1".into(),
+                    op: EngramOp::Memory(7),
+                },
+                InventoryReply::Error(ErrorCode::NotFound, "No memory 7".into()),
+                json!({"id":"r","error":{"code":"not_found","message":"No memory 7"}}),
+            ),
+            (
+                "engram_sync",
+                json!({"agentId":"a1"}),
+                InventoryOp::Engram {
+                    agent_id: "a1".into(),
+                    op: EngramOp::Sync,
+                },
+                InventoryReply::Engram(json!({"ok":true,"message":"Synced"})),
+                json!({"id":"r","result":{"ok":true,"message":"Synced"}}),
+            ),
+            (
+                "engram_unignore",
+                json!({"agentId":"a1"}),
+                InventoryOp::Engram {
+                    agent_id: "a1".into(),
+                    op: EngramOp::Unignore,
+                },
+                InventoryReply::Engram(json!({"ok":true,"message":"Added"})),
+                json!({"id":"r","result":{"ok":true,"message":"Added"}}),
+            ),
         ] {
             send(
                 &mut phone,
@@ -3085,6 +3169,30 @@ mod tests {
                 "message":"path must be relative to the agent's folder, without empty, . or .. names"}})
         );
         assert_no_transcript(&mut phone);
+    }
+
+    #[test]
+    fn engram_requests_need_authentication() {
+        let (_dir, server, _phone, _) = following_phone();
+        let mut guest = connect(&server);
+        for (method, params) in [
+            ("engram_memories", json!({"agentId":"a1","scope":"all"})),
+            ("engram_memory", json!({"agentId":"a1","id":7})),
+            ("engram_sync", json!({"agentId":"a1"})),
+            ("engram_unignore", json!({"agentId":"a1"})),
+        ] {
+            send(
+                &mut guest,
+                json!({"id":"e","method":method,"params":params}),
+            );
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"e","error":{
+                    "code":"unauthorized","message":"Say hello with a paired device's token first",
+                }}),
+                "{method}"
+            );
+        }
     }
 
     fn assert_no_transcript(client: &mut Client) {
