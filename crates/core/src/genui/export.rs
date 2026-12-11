@@ -259,10 +259,15 @@ pub fn docs_command_detailed(
 
 // ── Mermaid ────────────────────────────────────────────────────────────────
 
-/// A Mermaid front matter `title`, when there is one.
+/// A Mermaid front matter `title`, when there is one, as a double-quoted
+/// YAML string: a bare `Demo: Diagrama` is not valid YAML.
 fn mermaid_title(out: &mut String, title: &str) {
     if !title.trim().is_empty() {
-        let _ = writeln!(out, "---\ntitle: {}\n---", title.replace('\n', " "));
+        let quoted = title
+            .replace('\n', " ")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let _ = writeln!(out, "---\ntitle: \"{quoted}\"\n---");
     }
 }
 
@@ -1489,13 +1494,26 @@ mod tests {
 
     /// Mermaid read back structurally: the header, balanced subgraphs,
     /// every node declared once and every edge between declared nodes.
+    /// A title with `:` (or quotes, backslashes) must not break the YAML
+    /// front matter: Mermaid rejects `title: Demo: Diagrama`.
+    #[test]
+    fn mermaid_titles_are_quoted_yaml() {
+        let text = mermaid(&diagram(), "Demo: Diagrama \"v2\" \\ x");
+        assert!(
+            text.starts_with(
+                "---\ntitle: \"Demo: Diagrama \\\"v2\\\" \\\\ x\"\n---\nflowchart TB\n"
+            ),
+            "{text}"
+        );
+    }
+
     #[test]
     fn mermaid_is_a_well_formed_flowchart() {
         let text = mermaid(&diagram(), "Checkout");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             &lines[..4],
-            ["---", "title: Checkout", "---", "flowchart TB"]
+            ["---", "title: \"Checkout\"", "---", "flowchart TB"]
         );
         let mut depth = 0;
         let mut declared: Vec<String> = Vec::new();
@@ -1773,7 +1791,7 @@ mod tests {
         }))
         .unwrap();
         let text = sequence_mermaid(&seq, "Login");
-        assert!(text.starts_with("---\ntitle: Login\n---\nsequenceDiagram\n"));
+        assert!(text.starts_with("---\ntitle: \"Login\"\n---\nsequenceDiagram\n"));
         assert!(text.contains("  actor p_web as Web\n"));
         assert!(text.contains("  participant p_db as Users#59; DB\n"));
         assert!(text.contains("  p_web->>p_api: POST /login\n"));
