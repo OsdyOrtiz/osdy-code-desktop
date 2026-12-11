@@ -5657,6 +5657,7 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
                     {"name": "Refused", "active": false, "binding": null, "quota": null},
                     {"name": "Waits", "active": false, "binding": null, "quota": null},
                     {"name": cut, "active": false, "binding": null, "quota": null},
+                    {"name": "Lab", "provider": "anthropic", "active": false, "binding": null, "quota": null},
                 ]})
                 .to_string(),
             ],
@@ -5669,7 +5670,7 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
                 {"name": "Refused", "active": false},
                 {"name": "Waits", "active": false},
                 {"name": "x".repeat(64), "active": false},
-            ], "truncated": true})
+            ], "claudeAccounts": [{"name": "Lab", "active": false}], "truncated": true})
         );
         // Rejected before anything is sent.
         view.remote_switch_account("Nobody", reply.clone(), cx);
@@ -5725,15 +5726,21 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
     });
     backend.settle(&view, cx, prompts(3));
     assert_eq!(remote_answer(&replies), json!({}));
+    // A Claude row switches through the same command, as in the picker.
     view.update(cx, |view, cx| {
-        view.remote_account_usage(Some("Home"), reply.clone(), cx)
+        view.remote_switch_account("Lab", reply.clone(), cx)
     });
     backend.settle(&view, cx, prompts(4));
     assert_eq!(remote_answer(&replies), json!({}));
     view.update(cx, |view, cx| {
-        view.remote_account_usage(None, reply.clone(), cx)
+        view.remote_account_usage(Some("Home"), reply.clone(), cx)
     });
     backend.settle(&view, cx, prompts(5));
+    assert_eq!(remote_answer(&replies), json!({}));
+    view.update(cx, |view, cx| {
+        view.remote_account_usage(None, reply.clone(), cx)
+    });
+    backend.settle(&view, cx, prompts(6));
     assert_eq!(remote_answer(&replies), json!({}));
     // A refresh of every account is running: answered, nothing new sent.
     view.update(cx, |view, cx| {
@@ -5744,7 +5751,7 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         view.run_codex_account_command("/osdy-profile Work".into(), cx)
     });
-    backend.settle(&view, cx, prompts(6));
+    backend.settle(&view, cx, prompts(7));
     assert!(replies.try_recv().is_err());
     let sent: Vec<String> = commands(&backend, "prompt")
         .iter()
@@ -5752,16 +5759,17 @@ fn phone_accounts_use_the_extensions_own_commands(cx: &mut TestAppContext) {
         .collect();
     backend.stop(&view, cx);
     assert_eq!(
-        sent[..4],
+        sent[..5],
         [
             "/osdy-profile Home",
             "/osdy-profile Refused",
             "/osdy-profile Waits",
+            "/osdy-profile Lab",
             "/osdy-usage Home"
         ]
     );
-    assert!(sent[4].starts_with("/osdy-usage --all --run "), "{sent:?}");
-    assert_eq!(sent[5..], ["/osdy-profile Work"]);
+    assert!(sent[5].starts_with("/osdy-usage --all --run "), "{sent:?}");
+    assert_eq!(sent[6..], ["/osdy-profile Work"]);
 }
 
 /// The phone's RDD switch: the chip's state, and the desktop's own

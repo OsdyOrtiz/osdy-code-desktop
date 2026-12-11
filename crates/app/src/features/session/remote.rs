@@ -71,7 +71,7 @@ impl SessionView {
         })
     }
 
-    /// `switch_account`, as the account picker's row: the active account
+    /// `switch_account`, as the account picker's row (Codex or Claude): the active account
     /// needs nothing; another runs `/osdy-profile <name>`.
     pub(crate) fn remote_switch_account(
         &mut self,
@@ -85,7 +85,12 @@ impl SessionView {
         let Some(feed) = self.codex_account_feed() else {
             return error(&reply, ErrorCode::NotReady, EXTENSION_MISSING);
         };
-        let Some(account) = feed.accounts.iter().find(|account| account.name == name) else {
+        let Some(account) = feed
+            .accounts
+            .iter()
+            .chain(&feed.claude_accounts)
+            .find(|account| account.name == name)
+        else {
             return error(
                 &reply,
                 ErrorCode::BadRequest,
@@ -128,7 +133,12 @@ impl SessionView {
             self.refresh_codex_usage(true, Some(reply), cx);
             return;
         };
-        let Some(account) = feed.accounts.iter().find(|account| account.name == name) else {
+        let Some(account) = feed
+            .accounts
+            .iter()
+            .chain(&feed.claude_accounts)
+            .find(|account| account.name == name)
+        else {
             return error(
                 &reply,
                 ErrorCode::BadRequest,

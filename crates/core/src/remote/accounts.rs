@@ -1,4 +1,4 @@
-//! A subscribed agent's Codex accounts as the phone sees them: the
+//! A subscribed agent's Codex and Claude accounts as the phone sees them: the
 //! osdy-gentle extension's display-only feed, as the desktop's account
 //! picker shows it. The feed's parser already bounds it (50 rows, texts of
 //! 64 characters), so nothing is cut again here.
@@ -12,6 +12,10 @@ pub struct Accounts {
     /// `None` when no account is active.
     active: Option<String>,
     accounts: Vec<Account>,
+    /// The Claude rows, apart from the Codex ones as in the desktop picker;
+    /// omitted while there are none, as for older desktops.
+    #[serde(rename = "claudeAccounts", skip_serializing_if = "Vec::is_empty")]
+    claude_accounts: Vec<Account>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     truncated: bool,
 }
@@ -29,10 +33,8 @@ struct Account {
 
 impl Accounts {
     pub fn from_feed(feed: &Feed) -> Self {
-        Self {
-            active: feed.active.clone(),
-            accounts: feed
-                .accounts
+        let rows = |accounts: &[crate::codex_accounts::Account]| {
+            accounts
                 .iter()
                 .map(|account| Account {
                     name: account.name.clone(),
@@ -40,7 +42,12 @@ impl Accounts {
                     binding: account.binding.clone(),
                     usage: account.quota.clone(),
                 })
-                .collect(),
+                .collect()
+        };
+        Self {
+            active: feed.active.clone(),
+            accounts: rows(&feed.accounts),
+            claude_accounts: rows(&feed.claude_accounts),
             truncated: feed.truncated,
         }
     }
@@ -78,13 +85,15 @@ mod tests {
     }
 
     #[test]
-    fn claude_rows_never_reach_the_phone_as_codex_accounts() {
+    fn claude_rows_reach_the_phone_apart_from_the_codex_accounts() {
         assert_eq!(
             wire(json!({"v":1,"active":"Work","accounts":[
                 {"name":"Personal","provider":"anthropic","active":true,"binding":null,"quota":null},
                 {"name":"Work","provider":"openai-codex","active":true,"binding":null,"quota":null},
+                {"name":"Lab","provider":"anthropic","active":false,"binding":null,"quota":null},
             ]})),
-            json!({"active":"Work","accounts":[{"name":"Work","active":true}]})
+            json!({"active":"Work","accounts":[{"name":"Work","active":true}],
+                "claudeAccounts":[{"name":"Personal","active":true},{"name":"Lab","active":false}]})
         );
     }
 
