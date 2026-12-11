@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "chosen": "02-open-workbench.html",
+  "handoffs": {
+    "02-open-workbench.html": {
+      "status": "implemented",
+      "queued": false,
+      "sentAt": "2026-12-06T19:45:12.900Z",
+      "startedAt": null,
+      "implementedAt": "2026-12-06T19:54:43.846Z",
+      "feature": "odd/tasks/osdy-pal-collection.md",
+      "note": "Implemented in crates/app/src/features/pets (uncommitted on feat/osdy-pal). 48 pets + 57 settings tests, clippy green. Native visual check pending (no screen permissions)."
+    }
+  }
+}

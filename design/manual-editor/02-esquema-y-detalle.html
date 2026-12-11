@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Esquema y detalle · Leasing Atlántida</title>
+<style>
+:root {--bg:#1b1b1d;--fg:#ececec;--raised:#2a2a2e;--accent:var(--fg);--tint:color-mix(in srgb, var(--fg) 40%, var(--accent));--window:color-mix(in srgb, var(--bg) 97%, var(--fg));--panel:color-mix(in srgb, var(--bg) 95.5%, var(--tint));--surface:color-mix(in srgb, var(--bg) 91%, var(--tint));--hover:color-mix(in srgb, var(--bg) 78%, var(--tint));--well:color-mix(in srgb, var(--bg) 98%, var(--tint));--screen:color-mix(in srgb, var(--bg) 94.5%, var(--tint));--popover:color-mix(in srgb, var(--bg) 93.5%, var(--tint));--border:color-mix(in srgb, var(--bg) 80%, var(--tint));--border-strong:color-mix(in srgb, var(--bg) 75%, var(--fg));--on-accent:color-mix(in srgb, var(--bg) 92%, var(--accent));--backdrop:rgb(0 0 0 / 44%);--paper:#ffffff;--ui:system-ui;--mono:Menlo, Consolas, "DejaVu Sans Mono", monospace;--label:.625rem;--meta:.65625rem;--xs:.75rem;--card-type:.8125rem;--sm:.875rem;--base:1rem;--s1:.25rem;--s6:.375rem;--s2:.5rem;--s3:.75rem;--s4:1rem;--s5:1.25rem;--margin:2rem;--field:2.125rem;--r6:.375rem;--r8:.5rem;--r12:.75rem;--r16:1rem;--r18:1.125rem;--pill:999px;--island-shadow:0 10px 30px 2px color-mix(in srgb, var(--backdrop) 34%, transparent);--tooltip-shadow:0 4px 14px 0 color-mix(in srgb, var(--backdrop) 30%, transparent);}
+
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--window);color:var(--fg);font:var(--sm)/1.5 var(--ui)}
+h1,h2,h3,p,ol,figure{margin:0}h1{font-size:var(--base);font-weight:600}h2{font-size:var(--base);font-weight:600}h3{font-size:var(--sm);font-weight:600}strong{font-weight:600}small{font-size:var(--xs)}.eyebrow{font-size:var(--label);font-weight:600;letter-spacing:.08em;text-transform:uppercase}.soft{opacity:.82}.count,kbd{font-family:var(--mono)}.count{white-space:nowrap}.row{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap}.spread{justify-content:space-between}.stack{display:grid;gap:var(--s3);align-content:start;min-width:0}.push{margin-inline-start:auto}
+button,textarea,select,input{font:inherit;color:inherit}button{cursor:pointer;text-align:start;border:0;background:var(--surface);border-radius:var(--r8);min-height:var(--field);padding:var(--s1) var(--s3)}
+button:hover:not(:disabled){background:var(--hover)}button:disabled{opacity:.65;cursor:default}button.ghost{background:transparent}button.ghost:hover:not(:disabled){background:var(--hover)}button.primary,button.primary:hover:not(:disabled){background:var(--accent);color:var(--on-accent);font-weight:600}button[aria-pressed=true]:not(.primary),.selected{background:var(--raised);box-shadow:inset 0 0 0 1px var(--fg)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input,select,textarea{min-height:var(--field);width:100%;background:var(--well);border:1px solid var(--fg);border-radius:var(--r8);padding:var(--s1) var(--s2)}textarea{display:block;resize:vertical}label{display:grid;gap:var(--s1);font-size:var(--xs);font-weight:600}label textarea,label input,label select{font-size:var(--sm);font-weight:400}kbd{font-size:var(--meta);padding:var(--s1) var(--s6);border-radius:var(--r6);background:var(--surface)}
+.chrome{padding:var(--s2) var(--s4) 0}.mac{display:flex;gap:var(--s6);padding-inline:var(--s2);align-items:center}.mac i{width:.625rem;height:.625rem;background:var(--border-strong);border-radius:var(--pill)}.tab{background:var(--raised);border-radius:var(--r8) var(--r8) 0 0;padding:var(--s2) var(--s4);font-weight:600}.browser{padding:var(--s2) 0}.address{background:var(--well);min-width:15rem;border-radius:var(--r8);padding:var(--s1) var(--s3);flex:1}
+.window{min-height:100svh;max-width:1440px;margin:auto;display:flex;flex-direction:column}.workspace{display:grid;grid-template-columns:minmax(0,1fr) minmax(17rem,23%);gap:var(--s6);padding:0 var(--s6) var(--s6);flex:1}
+.manual,.chat{border-radius:var(--r12);min-width:0;background:var(--panel)}.manual{display:flex;flex-direction:column}.head{padding:var(--s3) var(--s4);display:grid;gap:var(--s3)}.name{display:grid;gap:var(--s1)}.status{font-size:var(--xs);border-radius:var(--pill);background:var(--raised);padding:var(--s1) var(--s2);display:inline-block;max-width:100%}.seg{display:flex;flex-wrap:wrap;gap:var(--s1);background:var(--well);border-radius:var(--r8);padding:var(--s1)}.seg button{border-radius:var(--r6);background:transparent}.variant{max-width:52ch}
+.work{padding:0 var(--s4) var(--s4);flex:1;min-width:0}.panel,.card,.well{min-width:0;border-radius:var(--r12);padding:var(--s3);background:var(--surface)}.well{background:var(--well);border-radius:var(--r8)}.editor-foot{padding:var(--s3) var(--s4);background:var(--well);border-radius:0 0 var(--r12) var(--r12)}.message{min-height:1.5em;overflow-wrap:anywhere}
+.chat{display:flex;flex-direction:column;padding:var(--s4);gap:var(--s4)}.chatlog{display:grid;gap:var(--s4);align-content:start;flex:1}.bubble{padding:var(--s3);border-radius:var(--r12);background:var(--raised)}.agent{padding:0 var(--s2)}.composer{background:var(--surface);padding:var(--s3);border-radius:var(--r12)}
+.capture-button{padding:0;overflow:hidden;display:block;width:100%;background:var(--well)}.capture-button span{display:block;padding:var(--s1) var(--s2);font-size:var(--xs);font-weight:600}.shot{display:block;width:100%;height:auto;font-family:var(--ui);color:var(--bg);background:var(--paper)}.canvas .shot{max-height:410px;touch-action:none}.canvas{overflow:hidden;display:grid;place-items:center;background:var(--well);padding:var(--s2);border-radius:var(--r8)}.canvas[data-tool=select] .shot{cursor:grab}.canvas:not([data-tool=select]) .shot{cursor:crosshair}.art-text{fill:var(--paper)}.art-dark{fill:var(--bg)}.art-paper{fill:var(--paper)}.art-surface{fill:var(--fg)}.art-mid{fill:var(--border-strong)}.art-line{stroke:var(--border-strong)}.mark{stroke:#D7282F}.badge-mark{fill:#D7282F}.handle{fill:var(--paper);stroke:var(--bg);stroke-width:2}.crop-shade{fill:var(--backdrop)}
+.steps{list-style:none;padding:0;display:grid;gap:var(--s2);margin-block-start:var(--s2)}.step{padding:var(--s2);background:var(--well);border-radius:var(--r8);min-width:0}.step:has([aria-pressed=true]){background:var(--raised)}.step button{max-width:100%}.step[draggable=true]{cursor:grab}.drop-target{outline:2px solid var(--fg);outline-offset:1px}.handle-label{font-family:var(--mono);margin-inline-end:var(--s2)}.page .card{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:var(--s4);max-width:62rem;margin-inline:auto;width:100%}.page .sectionhead{max-width:62rem;margin-inline:auto;width:100%}.page .capture-button{align-self:start}
+.split{display:grid;grid-template-columns:minmax(12rem,24%) minmax(0,1fr);gap:var(--s4);align-items:start}.side-detail{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,3fr);gap:var(--s3);align-items:start}
+.tracks{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:var(--s3)}.tracks .steps{grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr))}.tracks .step{display:grid;gap:var(--s1);align-content:start}.tracks .step svg{border-radius:var(--r6);aspect-ratio:16/7}
+.tracks .step button{padding:var(--s1) var(--s2);width:100%}.track-detail{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:var(--s3);align-items:start}
+.tool{display:flex;align-items:center;gap:var(--s1);font-size:var(--xs);text-align:start}.tool b{font:var(--base) var(--mono)}.tools{display:flex;gap:var(--s1);flex-wrap:wrap}.active-tool{background:var(--well);padding:var(--s2) var(--s3);border-radius:var(--r8);min-height:var(--field)}.focused{display:grid;grid-template-columns:minmax(8.5rem,auto) minmax(0,1fr) minmax(11rem,24%);gap:var(--s3);align-items:start}.focused .tools{display:grid}.context{font-size:var(--xs)}.context button{font-size:var(--xs)}.sample-result{max-width:13rem}
+details{font-size:var(--xs)}summary{cursor:pointer;padding:var(--s1);font-weight:600;min-height:var(--field);display:list-item;align-content:center}
+dialog{color:var(--fg);background:var(--screen);border:1px solid var(--border-strong);border-radius:var(--r16);width:min(calc(100% - 2 * var(--s4)),27rem);padding:0;max-height:calc(100% - 2 * var(--s4))}dialog::backdrop{background:var(--backdrop)}dialog header,dialog footer{padding:var(--s3) var(--s5);border-bottom:1px solid var(--border)}dialog footer{border:0;border-top:1px solid var(--border);justify-content:end}dialog .body{padding:var(--s4) var(--s5)}
+@media(max-width:70rem){.focused{grid-template-columns:minmax(0,1fr)}.focused .tools{display:flex}.variant{max-width:none}.side-detail,.track-detail{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:52rem){.workspace{grid-template-columns:minmax(0,1fr)}.chat{min-height:18rem}.chatlog{gap:var(--s2)}.address{min-width:0}}
+@media(max-width:38rem){.page .card,.split,.tracks{grid-template-columns:minmax(0,1fr)}.chrome,.head,.work,.editor-foot,.chat{padding-inline:var(--s2)}.head .push{margin-inline-start:0}.tab{white-space:normal}}
+@media(pointer:coarse){button,summary{min-height:2.75rem}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+
+/* At the intended desktop viewport, keep the draft actions visible while the manual scrolls. */
+@media(min-width:52.0625rem) and (min-height:40rem){
+.window{height:100svh}.workspace,.manual,.chat{min-height:0}.work,.chatlog{overflow:auto;scroll-padding:var(--s3)}.manual>.head,.editor-foot{flex:none}
+}
+@media(max-width:26rem){.panel,.card,.well{padding:var(--s2)}}
+
+</style>
+</head>
+<body>
+<div class="window">
+  <header class="chrome">
+    <div class="row">
+      <div class="mac" aria-hidden="true"><i></i><i></i><i></i></div>
+      <span class="eyebrow">Osdy Code Desktop</span>
+      <span class="tab" aria-current="page">◎ Leasing Atlántida</span>
+    </div>
+    <div class="browser row">
+      <div class="address"><span aria-hidden="true">◎</span> &nbsp; Portal interno / Leasing Atlántida</div>
+      <span class="status">Manual del navegador externo</span>
+    </div>
+  </header>
+  <div class="workspace">
+    <main class="manual" aria-labelledby="manual-title">
+      <header class="head">
+        <div class="row spread">
+          <div class="name">
+            <p class="eyebrow">Manual de usuario</p>
+            <h1 id="manual-title">Leasing Atlántida · Portal interno</h1>
+            <small id="totals">2 procesos · 3 pasos</small>
+          </div>
+          <div class="variant">
+            <p class="eyebrow">B / ESQUEMA + DETALLE · Esquema y detalle</p>
+            <small>El orden y la revisión son rápidos; el esquema resta ancho a la captura.</small>
+          </div>
+        </div>
+        <div class="row spread">
+          <div class="seg" role="group" aria-label="Vista del editor">
+            <button type="button" id="manual-mode" data-act="manual" aria-pressed="true">Manual completo</button>
+            <button type="button" id="capture-mode" data-act="capture" aria-pressed="false">Editar captura</button>
+          </div>
+          <small>Prototipo · datos y capturas ilustrativos</small>
+        </div>
+      </header>
+      <section id="work" class="work" aria-label="Área de edición"></section>
+      <footer class="editor-foot stack">
+        <div class="row">
+          <span class="status" id="save-state" role="status">● Cambios sin guardar</span>
+          <div class="push row">
+            <button type="button" data-act="open" class="ghost">Abrir borrador…</button>
+            <button type="button" data-act="export">Exportar…</button>
+            <button type="button" data-act="save" class="primary">Guardar</button>
+          </div>
+        </div>
+        <small id="message" class="message" role="status">Exportar no guarda el borrador.</small>
+      </footer>
+    </main>
+    <aside class="chat" aria-labelledby="chat-title">
+      <header>
+        <p class="eyebrow">Conversación vinculada</p>
+        <h2 id="chat-title">Agente</h2>
+        <small>Leasing Atlántida · Manual del navegador</small>
+      </header>
+      <div class="chatlog">
+        <div class="bubble"><p class="eyebrow">Tú</p><p>Documenta cómo abrir el directorio telefónico desde el gafete y buscar un contacto.</p></div>
+        <div class="agent"><p class="eyebrow">Agente</p><p>Organicé el flujo en dos procesos y dejé las capturas en el borrador de esta pestaña.</p></div>
+        <div class="well"><p class="eyebrow">Nota del agente</p><p>Dejé la captura del botón de teléfono pendiente de verificación.</p></div>
+      </div>
+      <div class="composer">
+        <label>Mensaje al agente<textarea rows="2" disabled placeholder="Chat no conectado en el prototipo"></textarea></label>
+      </div>
+    </aside>
+  </div>
+</div>
+<dialog id="action-dialog" aria-labelledby="dialog-title" aria-describedby="dialog-copy">
+  <form method="dialog">
+    <header><h2 id="dialog-title"></h2></header>
+    <div class="body stack"><p id="dialog-copy"></p><div id="dialog-extra" class="stack"></div></div>
+    <footer class="row">
+      <button value="cancel" autofocus>Cancelar</button>
+      <button value="confirm" class="primary" id="dialog-commit"></button>
+    </footer>
+  </form>
+</dialog>
+<script>
+(function(variant) {
+  const ui = document.querySelector("#work");
+  const dialog = document.querySelector("#action-dialog");
+  const message = document.querySelector("#message");
+  const $ = (s, root = document) => root.querySelector(s);
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const button = (action, name, cls = "", attrs = "") => `<button type="button" data-act="${action}" class="${cls}" ${attrs}>${name}</button>`;
+  const labels = ["Directorio telefónico", "Consulta de contactos"];
+  const sequences = [
+    {id:1, group:0, instruction:"Haga clic en el gancho del gafete para darle la vuelta.", notes:"Espere a que el gafete termine de girar.", name:"Girar el gafete", kind:0, status:"auto"},
+    {id:2, group:0, instruction:"Haga clic en el botón de teléfono para abrir el directorio telefónico.", notes:"El botón aparece al reverso del gafete.", name:"Abrir el directorio", kind:1, status:"pending"},
+    {id:3, group:1, instruction:"Escriba el nombre del área en el campo Buscar contacto.", notes:"Use el nombre del área, no la extensión.", name:"Buscar un contacto", kind:2, status:"user"},
+  ];
+  const initialMark = kind => ({type:"rect", x:[444,428,159][kind], y:[75,170,105][kind], w:[56,109,323][kind], h:[43,42,34][kind]});
+  for (const item of sequences) Object.assign(item,{marks:[initialMark(item.kind)],crop:null});
+  let steps=sequences, id=2, nextId=4, editing=false, tool="select", chosen=0, undo=[], redo=[], dragId=null, gesture=null;
+  let panelMarkup = "";
+  const current = () => steps.find(s => s.id===id);
+  const groupSteps = g => steps.filter(s=>s.group===g);
+  const position = s => groupSteps(s.group).indexOf(s)+1;
+  const badge = s => `<span class="status">${({auto:"✓ Verificada automáticamente",pending:"◷ Pendiente de verificación",user:"✓ Verificada por ti"})[s.status]}</span>`;
+  const announce = text => { message.textContent=text; };
+  const dirty = (text="Cambios en el borrador. Guarda para conservarlos.") => { $("#save-state").textContent="● Cambios sin guardar"; announce(text); };
+  function captureArt(kind) {
+    const base=`<rect class="art-paper" width="640" height="340"/><rect class="art-dark" width="640" height="45"/><g class="art-text" font-size="15"><text x="20" y="28" font-weight="600">LEASING ATLÁNTIDA</text><text x="422" y="28">Inicio</text><text x="478" y="28">Servicios</text><text x="556" y="28">Mi perfil</text></g><rect class="art-surface" y="45" width="128" height="295"/><g class="art-dark" font-size="12"><text x="16" y="82" font-weight="600">PORTAL INTERNO</text><text x="16" y="119">Mi espacio</text><text x="16" y="147">Documentos</text><text x="16" y="175">Directorio</text><text x="16" y="203">Ayuda</text></g>`;
+    if (kind===2) return base+`<g class="art-dark"><text x="160" y="84" font-size="20" font-weight="600">Directorio telefónico</text><text x="172" y="127" font-size="12">Buscar contacto</text><text x="163" y="172" font-size="12" font-weight="600">Área</text><text x="435" y="172" font-size="12" font-weight="600">Extensión</text>${["Recepción","Servicio al cliente","Operaciones"].map((n,i)=>`<text x="163" y="${204+i*34}" font-size="13">${n}</text><text x="435" y="${204+i*34}" font-size="13">${100+i*10}</text><path class="art-line" opacity=".35" d="M159 ${215+i*34}h443"/>`).join("")}</g><rect x="160" y="106" width="321" height="32" rx="5" fill="none" class="art-line"/>`;
+    return base+`<g class="art-dark"><text x="158" y="112" font-size="20" font-weight="600">Mi espacio</text><text x="158" y="139" font-size="12">Identificación y accesos</text><rect x="158" y="167" width="155" height="72" rx="8" class="art-surface"/><text x="174" y="194" font-size="13" font-weight="600">Accesos rápidos</text><text x="174" y="215" font-size="11">Documentos de trabajo</text></g><rect x="372" y="101" width="202" height="197" rx="12" class="art-surface"/><rect x="378" y="107" width="190" height="185" rx="9" fill="none" class="art-line"/><path d="M459 75h26v34h-26z" class="art-mid"/><circle cx="472" cy="84" r="5" class="art-paper"/><text x="473" y="144" text-anchor="middle" font-size="12" font-weight="600" class="art-dark">${kind===0?"GAFETE DIGITAL":"ACCESOS DEL GAFETE"}</text>${kind===0?'<circle cx="473" cy="192" r="25" class="art-mid"/><circle cx="473" cy="185" r="8" class="art-paper"/><path d="M458 205q15-23 30 0z" class="art-paper"/><text x="473" y="246" text-anchor="middle" font-size="13" class="art-dark">Leasing Atlántida</text>':'<rect x="431" y="173" width="103" height="36" rx="7" class="art-dark"/><text x="483" y="196" text-anchor="middle" font-size="13" class="art-text">☎ Teléfono</text><text x="483" y="247" text-anchor="middle" font-size="11" class="art-dark">Extensiones internas</text>'}`;
+  }
+  function overlay(s, active) {
+    const points=m=>[[m.x,m.y],[m.x+m.w,m.y],[m.x,m.y+m.h],[m.x+m.w,m.y+m.h]];
+    const handles = entries => entries.map(([x,y],i)=>`<rect class="handle" data-h="${i}" x="${x-5}" y="${y-5}" width="10" height="10" rx="1"/>`).join("");
+    const marks=s.marks.map((m,i)=>{
+      const {type,x,y,w,h}=m;
+      let art;
+      if(type==="rect") art=`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" class="mark" fill="none" stroke-width="4"/>`;
+      if(type==="arrow") {
+        const a=Math.atan2(h,w);
+        const end=[x+w,y+h];
+        const tip=k=>[end[0]-14*Math.cos(a+k),end[1]-14*Math.sin(a+k)].join(" ");
+        art=`<path d="M${x} ${y}L${end.join(" ")}M${tip(.55)}L${end.join(" ")}L${tip(-.55)}" fill="none" class="mark" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>`;
+      }
+      if(type==="number") art=`<circle cx="${x}" cy="${y}" r="13" class="badge-mark"/><text x="${x}" y="${y+5}" text-anchor="middle" class="art-text" font-size="14" font-weight="600">${m.text}</text>`;
+      if(type==="text") art=`<rect x="${x}" y="${y-17}" width="${m.text.length*8+14}" height="24" rx="7" class="badge-mark"/><text x="${x+7}" y="${y}" class="art-text" font-size="14" font-weight="600">${esc(m.text)}</text>`;
+      const selected=active&&tool==="select"&&chosen===i;
+      const handlePoints=type==="arrow"?[[x,y],[x+w,y+h]]:type==="rect"?points(m):[];
+      return `<g data-mark="${i}">${art}${selected?handles(handlePoints):""}</g>`;
+    }).join("");
+    const c=s.crop;
+    if(!active||tool!=="crop"||!c) return marks;
+    return `${marks}<path class="crop-shade" fill-rule="evenodd" d="M0 0H640V340H0Z M${c.x} ${c.y}h${c.w}v${c.h}h-${c.w}Z"/><rect x="${c.x}" y="${c.y}" width="${c.w}" height="${c.h}" fill="none" stroke="var(--paper)" stroke-width="2"/>${handles(points(c))}`;
+  }
+  function shot(s, active=false) {
+    const c=active?null:s.crop;
+    return `<svg viewBox="${c?`${c.x} ${c.y} ${c.w} ${c.h}`:"0 0 640 340"}" class="shot" role="img" aria-label="Captura ilustrativa: ${esc(s.name)}${active?", con edición de marcas":""}"${active?' tabindex="0"':""}>${captureArt(s.kind)}<g data-overlay>${overlay(s,active)}</g></svg>`;
+  }
+  const tools = [
+    ["select","↖","Seleccionar","Haz clic en una marca. Arrastra la marca para moverla; arrastra una manija para ajustar el tamaño o la punta."],
+    ["rect","□","Rectángulo","Arrastra desde una esquina hasta la opuesta para enmarcar el elemento."],
+    ["arrow","↗","Flecha","Arrastra desde el origen hasta el punto que debe señalar la flecha."],
+    ["number","①","Número","Haz clic donde quieras poner el siguiente número."],
+    ["text","T","Texto","Escribe la etiqueta (hasta 40 caracteres) y haz clic en la imagen para colocarla."],
+    ["crop","⌗","Recortar","Traza el área que quieres conservar o arrastra las manijas. El área exterior se oculta en el resultado; el original no se modifica."],
+  ];
+  const commands = s => `<div class="row">${button(`edit:${s.id}`,"Editar captura")}${button(`replace:${s.id}`,"Reemplazar captura")}${button(`move:${s.id}`,"Mover paso…","ghost")}${button(`delete:${s.id}`,"Eliminar paso…","ghost")}</div>`;
+  const fields=s=>`<label>Instrucción<textarea data-id="${s.id}" data-field="instruction" rows="2">${esc(s.instruction)}</textarea></label><label>Notas<textarea data-id="${s.id}" data-field="notes" rows="2">${esc(s.notes)}</textarea></label>`;
+  const verify=s=>`<div class="row">${badge(s)}${s.status==="pending"?button(`verify:${s.id}`,"Confirmar captura","ghost"):s.status==="user"?button(`verify:${s.id}`,"Quitar confirmación","ghost"):""}</div>`;
+  const openShot=s=>`<button type="button" class="capture-button" data-act="edit:${s.id}" aria-label="Editar captura: ${esc(s.name)}">${shot(s)}<span>↗ Editar captura</span></button>`;
+  const stepHeading=s=>`<div class="row spread"><h3><span class="count">${String(position(s)).padStart(2,"0")}</span> · ${esc(s.name)}</h3>${verify(s)}</div>`;
+  function page() {
+    if(editing&&current()) return `<div class="stack">${editor(current(),true)}</div>`;
+    return `<div class="stack page">${labels.map((label,g)=>`<section class="stack"><header class="sectionhead row spread" data-group="${g}"><div><p class="eyebrow">Proceso ${String(g+1).padStart(2,"0")}</p><h2>${label}</h2></div>${button(`add:${g}`,"＋ Agregar captura","ghost")}</header>${groupSteps(g).map(s=>`<article class="card step" data-step="${s.id}" draggable="true">${openShot(s)}<div class="stack">${stepHeading(s)}${fields(s)}<div class="row"><small>⠿ Arrastra para ordenar</small>${button(`move:${s.id}`,"Mover paso…","ghost")}</div><div class="row">${button(`replace:${s.id}`,"Reemplazar captura")}${button(`delete:${s.id}`,"Eliminar paso…","ghost")}</div></div></article>`).join("")||"<p class='sectionhead'>Este proceso no tiene pasos. Agrega una captura para empezar.</p>"}</section>`).join("")}</div>`;
+  }
+  function groups(story) {
+    return labels.map((label,g)=>`<section class="panel" data-group="${g}"><div class="row spread"><h3>${label}</h3><small class="count">${groupSteps(g).length} pasos</small></div><ol class="steps">${groupSteps(g).map(s=>`<li class="step" draggable="true" data-step="${s.id}">${story?shot(s):""}${button(`pick:${s.id}`,`<span class="handle-label" aria-hidden="true">⠿ ${String(position(s)).padStart(2,"0")}</span>${esc(s.name)}`,"ghost",`aria-pressed="${s.id===id}"`)}${badge(s)}</li>`).join("")||'<li>Sin pasos. Agrega una captura.</li>'}</ol><div class="row">${button(`add:${g}`,"＋ Agregar captura","ghost")}</div></section>`).join("");
+  }
+  function stage(s) {
+    if(!s) return `<p class="panel">Agrega una captura o selecciona un paso para empezar.</p>`;
+    const story=variant==="story";
+    const preview=`<figure class="stack">${openShot(s)}<figcaption class="eyebrow">Vista previa del manual</figcaption></figure>`;
+    const text=`<div class="stack"><div class="row spread"><h3>${esc(s.name)}</h3>${verify(s)}</div>${fields(s)}${commands(s)}</div>`;
+    if(editing) return story?`<div class="track-detail"><section class="stack">${editor(s,false)}</section><aside class="stack panel">${text}</aside></div>`:`<div class="stack panel">${editor(s,false)}<details><summary>Instrucción, notas y acciones del paso</summary>${text}</details></div>`;
+    return `<section class="stack panel"><div class="row spread"><h2>Paso ${position(s)} · ${labels[s.group]}</h2><small>${story?"Detalle de la tarjeta seleccionada":"Paso seleccionado"}</small></div><div class="${story?"track-detail":"side-detail"}">${preview}${text}</div></section>`;
+  }
+  function editor(s,focus) {
+    const item=tools.find(x=>x[0]===tool);
+    const selected=s.marks[chosen];
+    const toolMarkup=`<div class="tools" role="group" aria-label="Herramientas de captura">${tools.map(([key,icon,name,hint])=>button(`tool:${key}`,`<b aria-hidden="true">${icon}</b> ${name}`,"tool",`aria-pressed="${tool===key}" title="${hint}"`)).join("")}</div>`;
+    const guide=`<div class="active-tool"><strong>Herramienta activa · ${item[2]}</strong><br><small>${item[3]}</small></div>${tool==="text"?'<label>Etiqueta<input id="mark-text" maxlength="40" value="Teléfono"></label>':""}`;
+    const context=`<aside class="stack context"><div><p class="eyebrow">${tool==="crop"?"Recorte":"Marca seleccionada"}</p><h3>${tool==="crop"?(s.crop?"Área por conservar":"Sin recorte"):(selected&&tool==="select"?({rect:"Rectángulo",arrow:"Flecha",number:"Número",text:"Texto"})[selected.type]:"Ninguna")}</h3></div>${tool==="crop"?`<div class="row">${button("crop-demo","Ajustar al área de acción")}${button("clear-crop","Quitar recorte","ghost",s.crop?"":"disabled")}</div>`:`<div class="row">${button("next-mark","Seleccionar marca","ghost",s.marks.length?"":"disabled")}${button("remove-mark","Borrar marca","ghost",selected&&tool==="select"?"":"disabled")}</div>`}<details><summary>Controles con teclado</summary><p>En la imagen: <kbd>↑↓←→</kbd> mueve la marca; <kbd>Mayús</kbd> + flechas ajusta el tamaño del rectángulo o la punta de la flecha. En Recortar, ajusta el área. <kbd>Supr</kbd> borra solo la marca.</p></details>${focus?`<figure class="sample-result stack">${shot(s)}<figcaption>Resultado en el manual</figcaption></figure>`:""}</aside>`;
+    const canvas=`<div class="stack">${guide}<div class="canvas" data-tool="${tool}">${shot(s,true)}</div><div class="row spread"><small>Vista original · ${s.marks.length} ${s.marks.length===1?"marca":"marcas"}</small><small><kbd>⌘/Ctrl Z</kbd> Deshacer</small></div></div>`;
+    return `<header class="row spread"><div><p class="eyebrow">${labels[s.group]} / Paso ${position(s)}</p><h2 tabindex="-1" id="capture-title">Editar captura · ${esc(s.name)}</h2></div><div class="row">${button("undo","↶ Deshacer","ghost",undo.length?"":"disabled")}${button("redo","↷ Rehacer","ghost",redo.length?"":"disabled")}${button("done","Volver al manual")}</div></header>${focus?`<div class="focused panel">${toolMarkup}${canvas}${context}</div>`:`${toolMarkup}${canvas}${context}`}<small>Volver al manual conserva esta edición en el borrador. Usa Guardar para conservarla al cerrar.</small>`;
+  }
+  function draw(focus) {
+    if(!current()) editing=false;
+    ui.innerHTML=variant==="doc"?page():variant==="outline"?`<div class="split"><nav aria-label="Esquema del manual" class="stack"><div><p class="eyebrow">Índice de procesos</p><small>⠿ Arrastra dentro de un proceso o a otro.</small></div>${groups(false)}</nav>${stage(current())}</div>`:`<div class="stack"><div class="row spread"><h2>Secuencia de capturas</h2><small>⠿ Arrastra las tarjetas para cambiar su orden o proceso.</small></div><div class="tracks">${groups(true)}</div>${stage(current())}</div>`;
+    $("#manual-mode").setAttribute("aria-pressed",String(!editing));
+    $("#capture-mode").setAttribute("aria-pressed",String(editing));
+    $("#capture-mode").disabled=!current();
+    $("#totals").textContent=`${labels.length} procesos · ${steps.length} pasos`;
+    if(focus) $(focus)?.focus();
+  }
+  const resetEditor=()=>{tool="select";chosen=0;undo=[];redo=[];};
+  function pick(target) { if(id!==target) {id=target;resetEditor();} }
+  function showEditor(target) {pick(target);editing=true;draw("#capture-title");}
+  function closeEditor() {editing=false;draw(variant==="doc"?`.capture-button[data-act="edit:${id}"]`:"#manual-mode");}
+  const clone=s=>JSON.parse(JSON.stringify({marks:s.marks,crop:s.crop}));
+  function change(before, reason, focus) { undo.push(before);redo=[];dirty(reason);draw(focus); }
+  function rollback(reverse,focus) {
+    const from=reverse?redo:undo, to=reverse?undo:redo;
+    if(!from.length)return;
+    const s=current();to.push(clone(s));Object.assign(s,from.pop());chosen=-1;
+    dirty(reverse?"Edición rehecha.":"Edición deshecha.");draw(focus||(from.length?`[data-act=${reverse?"redo":"undo"}]`:"#capture-title"));
+  }
+  function removeMark(focus) {
+    const s=current();if(tool!=="select"||!s.marks[chosen])return;
+    const before=clone(s);
+    s.marks.splice(chosen,1);chosen=-1;change(before,"Marca eliminada. Puedes deshacer el cambio.",focus||"#capture-title");
+  }
+  function move(target,group,before) {
+    const s=steps.find(item=>item.id===target);
+    if(!s||before===target)return;
+    const from=steps.indexOf(s);steps.splice(from,1);s.group=group;
+    const to=steps.findIndex(item=>item.id===before);
+    if(to<0)steps.push(s);else steps.splice(to,0,s);
+    pick(target);dirty(`Paso movido a ${labels[group]}, posición ${position(s)}.`);draw(variant==="doc"?`[data-act="move:${target}"]`:`[data-act="pick:${target}"]`);
+  }
+  function prompt(title,copy,confirm,handler,extra="") {
+    $("#dialog-title").textContent=title;
+    $("#dialog-copy").textContent=copy;
+    $("#dialog-extra").innerHTML=extra;
+    $("#dialog-commit").textContent=confirm;
+    const trigger=document.activeElement;
+    dialog.onclose=()=>{trigger?.focus(); if(dialog.returnValue==="confirm")handler();};
+    dialog.returnValue="cancel";
+    dialog.showModal();
+  }
+  document.addEventListener("click", e=>{
+    const b=e.target.closest("[data-act]");if(!b||b.disabled)return;
+    const [act,raw]=b.dataset.act.split(":");const target=Number(raw);
+    const s=steps.find(item=>item.id===target)||current();
+    if(act==="manual"||act==="done")closeEditor();
+    if(act==="capture"&&s)showEditor(s.id);
+    if(act==="edit")showEditor(target);
+    if(act==="pick"){pick(target);draw(`[data-act="pick:${target}"]`);}
+    if(act==="tool"){tool=raw;draw(`[data-act="tool:${raw}"]`);}
+    if(act==="undo"||act==="redo")rollback(act==="redo");
+    if(act==="next-mark"){tool="select";chosen=(chosen+1)%s.marks.length;announce(`Marca ${chosen+1} seleccionada.`);draw('[data-act="next-mark"]');}
+    if(act==="remove-mark")removeMark();
+    if(act==="crop-demo"){const before=clone(s);s.crop={x:140,y:55,w:456,h:250};change(before,"Área de recorte ajustada a la acción.",'[data-act="crop-demo"]');}
+    if(act==="clear-crop"){const before=clone(s);s.crop=null;change(before,"Recorte quitado.",'[data-act="crop-demo"]');}
+    if(act==="save"){ $("#save-state").textContent="✓ Guardado (demo)";announce("Guardado simulado. Este ejemplo no escribe archivos."); }
+    if(act==="verify"){s.status=s.status==="pending"?"user":"pending";dirty(s.status==="user"?"Captura verificada por ti.":"Confirmación retirada.");draw(`[data-act="verify:${s.id}"]`);}
+    if(act==="delete")prompt(`¿Eliminar «${s.name}»?`,`Se quitarán del borrador este paso de ${labels[s.group]}, su instrucción, sus notas y su captura con marcas. Los demás pasos se renumerarán.`,"Eliminar paso",()=>{
+      steps=steps.filter(item=>item!==s);if(id===s.id){id=steps[0]?.id;resetEditor();}
+      dirty("Paso eliminado del borrador.");draw("#manual-mode");
+    });
+    if(act==="add"||act==="replace") {
+      const adding=act==="add";
+      prompt(adding?"Agregar captura":`Reemplazar captura · ${s.name}`,adding?`Se agregará un paso a ${labels[target]}. Elige una captura de ejemplo.`:"Se conservan la instrucción y las notas. El recorte y las marcas de la imagen anterior no se trasladan a la nueva.",adding?"Agregar al proceso":"Reemplazar captura",()=>{
+        const kind=Number($("#demo-file").value);
+        if(adding){const added={id:nextId++,group:target,instruction:"",notes:"",name:"Captura agregada",kind,status:"user",marks:[],crop:null};steps.push(added);pick(added.id);}
+        else {Object.assign(s,{kind,marks:[],crop:null,status:"user"});pick(s.id);resetEditor();}
+        dirty(adding?"Captura agregada. Escribe la instrucción del paso.":"Captura reemplazada. La instrucción y las notas se conservaron.");
+        draw(variant==="doc"?`[data-act="edit:${id}"]`:`[data-act="pick:${id}"]`);
+      },'<label>Archivo de ejemplo<select id="demo-file"><option value="0">gafete.png</option><option value="1">telefono.png</option><option value="2">directorio.png</option></select></label>');
+    }
+    if(act==="move") { prompt(`Mover «${s.name}»`,"Elige el proceso y la posición de destino. También puedes arrastrar el paso.","Mover paso",()=>{
+      const g=Number($("#move-process").value);
+      move(s.id,g,Number($("#move-before").value)||null);
+    },`<label>Proceso de destino<select id="move-process">${labels.map((l,g)=>`<option value="${g}" ${g===s.group?"selected":""}>${l}</option>`).join("")}</select></label><label>Posición<select id="move-before"></select></label>`);
+      const select=$("#move-process");
+      const list=()=>{$("#move-before").innerHTML=groupSteps(Number(select.value)).filter(x=>x!==s).map(x=>`<option value="${x.id}">Antes de: ${esc(x.name)}</option>`).join("")+'<option value="0" selected>Al final del proceso</option>';};
+      select.onchange=list;list();
+    }
+    if(act==="open")prompt("Abrir borrador","En la app puedes elegir un borrador guardado. No se abrirá ni se descartará ningún archivo en este ejemplo.","Cerrar vista previa",()=>{});
+    if(act==="export")prompt("Exportar manual","Se exporta el contenido actual, incluso los cambios sin guardar. Exportar no guarda el borrador.","Simular exportación",()=>announce(`Exportación ${$("#format").value} simulada. No se creó un archivo.`),'<label>Formato<select id="format"><option>Markdown</option><option>PDF</option><option>Word</option></select></label>');
+  });
+  ui.addEventListener("input",e=>{
+    const field=e.target.dataset.field;
+    if(!field)return;
+    const s=steps.find(s=>s.id===Number(e.target.dataset.id));s[field]=e.target.value;
+    if(!$("#save-state").textContent.includes("sin guardar"))dirty();
+  });
+  ui.addEventListener("dragstart",e=>{
+    const card=e.target.closest("[data-step]");
+    if(!card||e.target.closest("textarea, input"))return;
+    dragId=Number(card.dataset.step);
+    e.dataTransfer.setData("text/plain",String(dragId));e.dataTransfer.effectAllowed="move";
+  });
+  function dropZone(e){return e.target.closest("[data-step]")||e.target.closest("[data-group]");}
+  function clearZone(){ $(".drop-target",ui)?.classList.remove("drop-target"); }
+  ui.addEventListener("dragover",e=>{const zone=dropZone(e);if(dragId===null||!zone)return;e.preventDefault();clearZone();zone.classList.add("drop-target");});
+  ui.addEventListener("drop",e=>{
+    const zone=dropZone(e);if(dragId===null||!zone)return;e.preventDefault();
+    const before=Number(zone.dataset.step)||null;
+    const group=before?steps.find(s=>s.id===before).group:Number(zone.dataset.group);
+    const dragging=dragId;dragId=null;clearZone();move(dragging,group,before);
+  });
+  ui.addEventListener("dragend",()=>{dragId=null;clearZone();});
+  const clamp=(v,a,b)=>Math.min(Math.max(v,a),b);
+  function fromPointer(svg,e) {
+    const m=svg.getScreenCTM();const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(m.inverse());
+    return [clamp(Math.round(p.x),0,640),clamp(Math.round(p.y),0,340)];
+  }
+  function area(x,y,a,b) { return {x:Math.min(x,a),y:Math.min(y,b),w:Math.abs(x-a),h:Math.abs(y-b)}; }
+  ui.addEventListener("pointerdown",e=>{
+    const svg=e.target.closest(".canvas .shot");if(!svg||e.button!==0)return;
+    const s=current();const [x,y]=fromPointer(svg,e);const before=clone(s);
+    const hit=e.target.closest("[data-mark]");
+    const corner=e.target.dataset.h;
+    if(tool==="select") {
+      chosen=hit?Number(hit.dataset.mark):-1;
+      $("[data-overlay]",svg).innerHTML=overlay(s,true);
+      if(!hit){draw(".canvas .shot");return;}
+    }
+    if(tool==="number"||tool==="text"){
+      if(s.marks.length>=16){announce("Límite de 16 marcas por captura.");return;}
+      const text=tool==="number"?Math.max(0,...s.marks.filter(m=>m.type==="number").map(m=>m.text))+1:$("#mark-text").value.trim();
+      if(!text){announce("Escribe una etiqueta antes de colocarla.");return;}
+      s.marks.push({type:tool,x,y,text});chosen=s.marks.length-1;change(before,"Marca agregada.",".canvas .shot");return;
+    }
+    if((tool==="rect"||tool==="arrow")&&s.marks.length>=16){announce("Límite de 16 marcas por captura.");return;}
+    const selected=tool==="crop"?s.crop:s.marks[chosen];
+    gesture={svg,x,y,before,corner,original:selected?{...selected}:null,pointer:e.pointerId};
+    svg.focus();svg.setPointerCapture(e.pointerId);
+  });
+  ui.addEventListener("pointermove",e=>{
+    if(!gesture||gesture.pointer!==e.pointerId)return;
+    const {svg,x,y,original,corner,before}=gesture, [a,b]=fromPointer(svg,e);
+    const s=current();
+    if(tool==="select"){
+      const m=s.marks[chosen];if(!m)return;
+      if(corner!==undefined&&m.type==="rect"){
+        const i=Number(corner), px=original.x+(i%2?0:original.w), py=original.y+(i<2?original.h:0);
+        Object.assign(m,area(px,py,a,b));
+      }else if(corner!==undefined&&m.type==="arrow"){
+        if(corner==="0")Object.assign(m,{x:a,y:b,w:original.x+original.w-a,h:original.y+original.h-b});else Object.assign(m,{w:a-m.x,h:b-m.y});
+      }else {
+        const w=m.w||0,h=m.h||0;
+        m.x=clamp(original.x+a-x,Math.max(0,-w),640-Math.max(0,w));m.y=clamp(original.y+b-y,Math.max(0,-h),340-Math.max(0,h));
+      }
+    }
+    if(tool==="rect"||tool==="arrow")s.marks=[...before.marks,tool==="rect"?{type:tool,...area(x,y,a,b)}:{type:tool,x,y,w:a-x,h:b-y}];
+    if(tool==="crop"){
+      if(corner!==undefined&&original){
+        const i=Number(corner), px=original.x+(i%2?0:original.w), py=original.y+(i<2?original.h:0);
+        s.crop=area(px,py,a,b);
+      }else s.crop=area(x,y,a,b);
+    }
+    $("[data-overlay]",svg).innerHTML=overlay(s,true);
+  });
+  function finish(e,cancel=false) {
+    if(!gesture||(e.pointerId!==undefined&&gesture.pointer!==e.pointerId))return;
+    const {before}=gesture;gesture=null;const s=current(), last=s.marks.at(-1);
+    const invalid=(s.crop&&(s.crop.w<4||s.crop.h<4))||(last?.type==="rect"&&(last.w<4||last.h<4))||(last?.type==="arrow"&&Math.hypot(last.w,last.h)<4)||(tool==="select"&&s.marks[chosen]?.type==="rect"&&(s.marks[chosen].w<4||s.marks[chosen].h<4));
+    if(cancel||invalid||JSON.stringify(before)===JSON.stringify(clone(s))){if(cancel||invalid)Object.assign(s,before);draw(".canvas .shot");return;}
+    change(before,tool==="crop"?"Recorte actualizado.":"Marca actualizada.",".canvas .shot");
+  }
+  ui.addEventListener("pointerup",e=>finish(e));
+  ui.addEventListener("pointercancel",e=>finish(e,true));
+  ui.addEventListener("keydown",e=>{
+    if(!editing||!e.target.matches(".canvas .shot"))return;
+    if(e.key==="Escape"&&gesture){e.preventDefault();finish(e,true);}
+    if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="z"){e.preventDefault();rollback(e.shiftKey,".canvas .shot");}
+    if(e.key==="Delete"||e.key==="Backspace"){e.preventDefault();removeMark(".canvas .shot");}
+    const delta=({ArrowLeft:[-4,0],ArrowRight:[4,0],ArrowUp:[0,-4],ArrowDown:[0,4]})[e.key];
+    if(!delta)return;
+    const s=current(),m=tool==="crop"?s.crop:tool==="select"?s.marks[chosen]:null;
+    if(!m)return;
+    e.preventDefault();
+    const [dx,dy]=delta,before=clone(s);
+    if(e.shiftKey&&["rect","arrow",undefined].includes(m.type)) {m.w=clamp(m.w+dx,m.type==="arrow"?-m.x:4,640-m.x);m.h=clamp(m.h+dy,m.type==="arrow"?-m.y:4,340-m.y);}
+    else {m.x=clamp(m.x+dx,Math.max(0,-(m.w||0)),640-Math.max(0,m.w||0));m.y=clamp(m.y+dy,Math.max(0,-(m.h||0)),340-Math.max(0,m.h||0));}
+    change(before,tool==="crop"?"Recorte actualizado.":"Marca ajustada.",".canvas .shot");
+  });
+  draw();
+})("outline");
+</script>
+</body>
+</html>

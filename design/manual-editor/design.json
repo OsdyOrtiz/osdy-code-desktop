@@ -1,0 +1,28 @@
+{
+  "title": "Edición de manuales · Leasing Atlántida",
+  "brief": "Tres propuestas para editar el manual y sus capturas desde la pestaña que comparte el chat con el agente.",
+  "feature": "odd/tasks/manual-external-browser.md",
+  "artboards": [
+    {
+      "file": "01-documento.html",
+      "title": "Documento editable",
+      "tradeoff": "Se lee como la entrega final; buscar o reordenar muchos pasos exige más desplazamiento.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-esquema-y-detalle.html",
+      "title": "Esquema y detalle",
+      "tradeoff": "El orden y la revisión son rápidos; el esquema resta ancho a la captura.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-guion-visual.html",
+      "title": "Guion visual",
+      "tradeoff": "Permite comparar capturas de un vistazo; las instrucciones largas se leen mejor en el panel inferior.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

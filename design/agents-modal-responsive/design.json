@@ -1,0 +1,27 @@
+{
+  "title": "Modal de agentes · responsive",
+  "brief": "Propuesta para que el modal de agentes (Agentes / Actividad / Tareas) no se rompa al achicarse: columnas que se pisan, encabezados partidos, panel de detalle que ahoga la tabla.",
+  "artboards": [
+    {
+      "file": "01-tabla-con-prioridades.html",
+      "title": "Tabla con prioridades",
+      "tradeoff": "Conserva la comparación por columnas y esconde columnas por prioridad; el detalle pasa a cajón y en angosto ocupa todo. Más estados que mantener.",
+      "width": 1240,
+      "height": 760
+    },
+    {
+      "file": "02-lista-dos-lineas.html",
+      "title": "Lista de dos líneas",
+      "tradeoff": "Se lee bien en cualquier ancho y es la más simple de implementar; pierde la alineación en columnas para comparar números.",
+      "width": 1240,
+      "height": 760
+    },
+    {
+      "file": "03-resumen-arriba.html",
+      "title": "Resumen arriba",
+      "tradeoff": "La tabla siempre usa todo el ancho y el detalle nunca tapa la lista; la banda le roba alto, así que se ven menos filas.",
+      "width": 1240,
+      "height": 760
+    }
+  ]
+}

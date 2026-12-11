@@ -1,0 +1,28 @@
+{
+  "title": "Osdy Pal · Estudio",
+  "brief": "Rediseño de Osdy Pal en Configuración: vista previa grande, biblioteca con desplazamiento propio y ajustes a la vista o con acceso explícito.",
+  "feature": "odd/tasks/osdy-pal-collection.md",
+  "artboards": [
+    {
+      "file": "01-section-tabs.html",
+      "title": "Estudio por secciones",
+      "tradeoff": "La vista previa permanece en su sitio y cada pestaña nombra su contenido; cambiar entre biblioteca y ajustes requiere un paso.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-open-workbench.html",
+      "title": "Mesa de trabajo",
+      "tradeoff": "Biblioteca, poses y ajustes se ven a la vez; las columnas son más densas y se apilan en ventanas estrechas.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-gallery-drawer.html",
+      "title": "Galería con ficha lateral",
+      "tradeoff": "Las miniaturas facilitan comparar y la ficha mantiene una vista previa grande; los ajustes se abren en un panel aparte.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

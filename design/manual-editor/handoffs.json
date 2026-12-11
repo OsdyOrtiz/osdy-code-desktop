@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "chosen": "03-guion-visual.html",
+  "handoffs": {
+    "03-guion-visual.html": {
+      "status": "implemented",
+      "queued": false,
+      "sentAt": "2026-12-01T05:11:16.435Z",
+      "startedAt": "2026-12-01T05:11:29.102Z",
+      "implementedAt": "2026-12-01T06:28:36.928Z",
+      "feature": "odd/tasks/manual-external-browser.md",
+      "note": "Implemented in GPUI (caff13b1) and iterated per user feedback: real buttons, read-only storyboard, drag reorder, no verification UI, window-wide step editor with tool/action boxes (5e7ba275, 1c361d3a, 5e07001c). Desktop app, no loopback preview URL."
+    }
+  }
+}

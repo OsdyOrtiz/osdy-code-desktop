@@ -1,0 +1,21 @@
+{
+  "arrangement": "grid",
+  "positions": {
+    "system": {
+      "x": 0,
+      "y": 0
+    },
+    "01-tabla-con-prioridades.html": {
+      "x": 1520,
+      "y": 0
+    },
+    "02-lista-dos-lineas.html": {
+      "x": 0,
+      "y": 1344
+    },
+    "03-resumen-arriba.html": {
+      "x": 1520,
+      "y": 1344
+    }
+  }
+}

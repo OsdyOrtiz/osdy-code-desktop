@@ -1,0 +1,28 @@
+{
+  "title": "Pantalla de mascotas",
+  "brief": "Tres direcciones para darles a las mascotas su propio espacio en Osdy Code Desktop: elegir y previsualizar, ajustar cómo acompañan al agente, importar o compartir paquetes y crear con Codex.",
+  "feature": "odd/tasks/pets.md",
+  "artboards": [
+    {
+      "file": "01-galeria.html",
+      "title": "Galería y ajustes a mano",
+      "tradeoff": "Prioriza comparar y elegir por apariencia; la vista previa ocupa menos espacio.",
+      "width": 1280,
+      "height": 820
+    },
+    {
+      "file": "02-estudio.html",
+      "title": "Estudio de poses",
+      "tradeoff": "Prioriza probar el vínculo con el agente en un escenario grande; el catálogo pasa a una lista compacta.",
+      "width": 1280,
+      "height": 820
+    },
+    {
+      "file": "03-pestanas.html",
+      "title": "Mis mascotas, Crear y Ajustes",
+      "tradeoff": "Separa tareas y baja la densidad; cambiar de actividad requiere un clic más.",
+      "width": 1280,
+      "height": 820
+    }
+  ]
+}

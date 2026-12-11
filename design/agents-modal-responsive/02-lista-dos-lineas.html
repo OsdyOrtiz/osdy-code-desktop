@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lista de dos líneas</title>
+<style>
+:root{
+  --bg:#1b1b1d; --fg:#ececec; --raised:#2a2a2e; --accent:var(--fg);
+  --tint:color-mix(in srgb,var(--fg) 40%,var(--accent));
+  --window:color-mix(in srgb,var(--bg) 97%,var(--fg));
+  --panel:color-mix(in srgb,var(--bg) 95.5%,var(--tint));
+  --surface:color-mix(in srgb,var(--bg) 91%,var(--tint));
+  --hover:color-mix(in srgb,var(--bg) 78%,var(--tint));
+  --well:color-mix(in srgb,var(--bg) 98%,var(--tint));
+  --screen:color-mix(in srgb,var(--bg) 94.5%,var(--tint));
+  --popover:color-mix(in srgb,var(--bg) 93.5%,var(--tint));
+  --border:color-mix(in srgb,var(--bg) 80%,var(--tint));
+  --border-strong:color-mix(in srgb,var(--bg) 75%,var(--fg));
+  --on-accent:color-mix(in srgb,var(--bg) 92%,var(--accent));
+  --backdrop:rgb(0 0 0 / 44%);
+  --muted:color-mix(in srgb,var(--fg) 68%,var(--bg));
+  --ui:system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:Menlo,Consolas,"DejaVu Sans Mono",monospace;
+  --label:.625rem; --meta:.65625rem; --xs:.75rem; --card-type:.8125rem; --sm:.875rem; --base:1rem;
+  --s1:.25rem; --s6:.375rem; --s2:.5rem; --s3:.75rem; --s4:1rem; --s5:1.25rem; --margin:2rem;
+  --r6:.375rem; --r8:.5rem; --r12:.75rem; --r16:1rem; --r18:1.125rem; --pill:999px;
+  --island-shadow:0 10px 30px 2px color-mix(in srgb,var(--backdrop) 34%,transparent);
+}
+
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--window);color:var(--fg);font:var(--sm)/1.4 var(--ui);display:flex;flex-direction:column}
+:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s3);padding:var(--s3) var(--s5);font-size:var(--xs);color:var(--muted)}
+.controls label{display:flex;align-items:center;gap:var(--s2)}
+.controls input[type=range]{width:240px;accent-color:var(--fg)}
+.controls output{font-family:var(--mono);color:var(--fg);min-width:7ch}
+.chip{display:inline-flex;align-items:center;gap:var(--s1);padding:2px var(--s2);border-radius:var(--r6);background:var(--surface);color:var(--fg);font-size:var(--meta);white-space:nowrap}
+.btn{font:inherit;color:var(--fg);background:var(--surface);border:0;border-radius:var(--r8);padding:var(--s6) var(--s3);cursor:pointer}
+.btn:hover{background:var(--hover)}
+.btn.primary{background:var(--accent);color:var(--on-accent)}
+.stage{flex:1;display:flex;justify-content:center;align-items:flex-start;padding:var(--s4) var(--margin);background:var(--backdrop);overflow:auto}
+.modal{width:var(--w,1100px);max-width:100%;height:640px;container-type:inline-size;container-name:modal;background:var(--screen);border:1px solid var(--border);border-radius:var(--r16);box-shadow:var(--island-shadow);display:flex;flex-direction:column;overflow:hidden;position:relative}
+.mh{display:flex;align-items:center;gap:var(--s3);padding:var(--s3) var(--s5);border-bottom:1px solid var(--border);min-width:0}
+.mh h1{font-size:var(--base);margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.seg{display:flex;gap:2px;padding:2px;background:var(--well);border-radius:var(--r8);flex:none}
+.seg button{font:inherit;font-size:var(--xs);border:0;background:transparent;color:var(--muted);padding:var(--s1) var(--s3);border-radius:var(--r6);cursor:pointer;white-space:nowrap}
+.seg button[aria-selected=true]{background:var(--raised);color:var(--fg)}
+.spacer{flex:1}
+.x{width:28px;height:28px;border-radius:var(--r8);border:0;background:transparent;color:var(--muted);cursor:pointer;flex:none;font-size:16px}
+.x:hover{background:var(--hover);color:var(--fg)}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.ell{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.st{display:inline-flex;align-items:center;gap:var(--s1);white-space:nowrap;font-size:var(--xs)}
+.st .sym{font-family:var(--mono);width:1.1em;text-align:center}
+.st.running .sym{animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.muted{color:var(--muted)}
+.sec{font-size:var(--label);text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:var(--s4) 0 var(--s2)}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(124px,1fr));gap:var(--s2)}
+.metric{background:var(--surface);border-radius:var(--r12);padding:var(--s2) var(--s3);min-width:0}
+.metric .k{font-size:var(--label);text-transform:uppercase;letter-spacing:.06em;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metric .v{font-family:var(--mono);font-size:var(--sm);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metric.wide{grid-column:1/-1}
+.metric.wide .v{white-space:normal;overflow-wrap:anywhere;font-size:var(--xs)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:var(--s1) var(--s3);font-size:var(--xs)}
+.kv dt{color:var(--muted)} .kv dd{margin:0;font-family:var(--mono);text-align:right}
+.note{font-size:var(--xs);color:var(--muted);background:var(--well);border-radius:var(--r8);padding:var(--s2) var(--s3)}
+
+.body{flex:1;display:grid;grid-template-columns:minmax(0,1fr) 320px;min-height:0}
+.col{display:flex;flex-direction:column;min-height:0}
+.list{overflow:auto;padding:var(--s2) var(--s3);display:flex;flex-direction:column;gap:2px}
+.item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px var(--s3);align-items:center;width:100%;padding:var(--s2) var(--s3);border:0;border-radius:var(--r12);background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.item:hover{background:var(--hover)} .item[aria-selected=true]{background:var(--raised)}
+.item .st{grid-row:1/3}
+.item .n{font-weight:500}
+.item .m{grid-column:2;font-size:var(--xs);color:var(--muted)}
+.item .t{grid-row:1/3;grid-column:3}
+.detail{background:var(--panel);padding:var(--s4);overflow:auto;min-width:0}
+.back{display:none;margin-bottom:var(--s3)}
+.summary{font-size:var(--xs);color:var(--muted);padding:var(--s3) var(--s5) 0}
+@container modal (max-width:759px){
+  .body{grid-template-columns:1fr}
+  .detail{display:none}
+  .body.detail-open .col{display:none}
+  .body.detail-open .detail{display:block}
+  .back{display:inline-block}
+}
+@container modal (max-width:480px){ .mh h1{display:none} .item .m .tools{display:none} }
+</style></head>
+<body>
+<header class="controls" aria-label="Controles del mockup"></header>
+<main class="stage"><section class="modal" role="dialog" aria-modal="true" aria-label="Agentes del workspace"><div id="hdr"></div>
+<div class="body" id="body">
+  <div class="col"><div class="summary" aria-live="polite"></div><div class="list" role="listbox" aria-label="Agentes" id="rows"></div></div>
+  <aside class="detail" aria-label="Detalle del agente"><button class="btn back">← Agentes</button><div id="det"></div></aside>
+</div></section></main>
+<script>const AGENTS=[{"id": "a1", "name": "Build feature slice", "role": "gentle-ai-worker", "st": "running", "t": "51.7s", "turns": 4, "tools": 20, "cost": "$0.04", "tok": "97.9k", "eff": "medium"}, {"id": "a2", "name": "Map settings flow", "role": "gentle-ai-explore", "st": "done", "t": "1m 9s", "turns": 6, "tools": 16, "cost": "$0.06", "tok": "121k", "eff": "medium"}, {"id": "a3", "name": "Recheck clippy warnings", "role": "gentle-ai-worker", "st": "done", "t": "41.4s", "turns": 2, "tools": 3, "cost": "$0.01", "tok": "18.2k", "eff": "low"}, {"id": "a4", "name": "Verify title bar selection fix", "role": "gentle-ai-verify", "st": "done", "t": "1m 22s", "turns": 4, "tools": 12, "cost": "$0.05", "tok": "88.4k", "eff": "high"}, {"id": "a5", "name": "Find selection layer", "role": "gentle-ai-explore", "st": "done", "t": "1m 4s", "turns": 5, "tools": 18, "cost": "$0.04", "tok": "76.0k", "eff": "medium"}, {"id": "a6", "name": "Verify release workflow", "role": "gentle-ai-verify", "st": "failed", "t": "1m 46s", "turns": 6, "tools": 20, "cost": "$0.07", "tok": "132k", "eff": "high"}, {"id": "a7", "name": "Verify canvas export", "role": "gentle-ai-verify", "st": "done", "t": "2m 37s", "turns": 10, "tools": 44, "cost": "$0.12", "tok": "240k", "eff": "high"}, {"id": "a8", "name": "Use cases for PNG and SVG export", "role": "gentle-ai-worker", "st": "done", "t": "6m 11s", "turns": 18, "tools": 54, "cost": "$0.31", "tok": "611k", "eff": "medium"}, {"id": "a9", "name": "Map agents dashboard", "role": "gentle-ai-explore", "st": "done", "t": "1m 21s", "turns": 8, "tools": 25, "cost": "$0.05", "tok": "104k", "eff": "medium"}];
+const MODEL={provider:"openai-codex",name:"gpt-5.1-codex"};
+const STATUS={running:{sym:"◐",label:"En curso"},done:{sym:"✓",label:"Listo"},failed:{sym:"✕",label:"Falló"}};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+const st=a=>`<span class="st ${a.st}"><span class="sym" aria-hidden="true">${STATUS[a.st].sym}</span><span class="stl">${STATUS[a.st].label}</span></span>`;
+const dot=a=>`<span class="st ${a.st}" aria-label="${STATUS[a.st].label}"><span class="sym" aria-hidden="true">${STATUS[a.st].sym}</span></span>`;
+function detail(a){return `
+  <div style="display:flex;align-items:center;gap:var(--s2);min-width:0">
+    <h2 class="ell" style="font-size:var(--base);margin:0">${esc(a.name)}</h2>${st(a)}
+  </div>
+  <div class="muted ell" style="font-size:var(--xs);margin-top:2px">${esc(a.role)}</div>
+  <div class="sec">Resumen</div>
+  <div class="metrics">
+    <div class="metric wide"><div class="k">Modelo</div><div class="v">${MODEL.provider}/${MODEL.name}</div></div>
+    <div class="metric"><div class="k">Costo</div><div class="v">${a.cost}</div></div>
+    <div class="metric"><div class="k">Tiempo</div><div class="v">${a.t}</div></div>
+    <div class="metric"><div class="k">Turnos</div><div class="v">${a.turns}</div></div>
+    <div class="metric"><div class="k">Herramientas</div><div class="v">${a.tools}</div></div>
+  </div>
+  <div class="sec">Uso</div>
+  <dl class="kv"><dt>Tokens</dt><dd>${a.tok}</dd><dt>Razonamiento</dt><dd>${a.eff}</dd></dl>
+  <p class="note">Sin desglose de entrada, salida y caché: el proveedor no lo informa.</p>`}
+function header(){return `
+  <div class="mh">
+    <h1>Agentes del workspace</h1>
+    <div class="seg" role="tablist" aria-label="Vista">
+      <button role="tab" aria-selected="true">Agentes</button><button role="tab" aria-selected="false">Actividad</button><button role="tab" aria-selected="false">Tareas</button>
+    </div>
+    <span class="spacer"></span>
+    <button class="x" aria-label="Cerrar">✕</button>
+  </div>`}
+function controls(name,cuts){
+  const c=document.querySelector(".controls");
+  c.innerHTML=`<strong style="color:var(--fg)">${name}</strong>
+   <label>Ancho del modal <input id="w" type="range" min="360" max="1240" step="10" value="1100"><output id="wo">1100 px</output></label>
+   <span>Diseño actual: <span class="chip" id="layout"></span></span>
+   <span class="spacer"></span>
+   <button class="btn" data-w="1100">Ancho</button><button class="btn" data-w="780">Medio</button><button class="btn" data-w="420">Angosto</button>
+   <button class="btn primary" id="copy">Copiar como prompt</button>`;
+  const m=document.querySelector(".modal"),w=c.querySelector("#w"),o=c.querySelector("#wo");
+  const set=v=>{w.value=v;m.style.setProperty("--w",v+"px");o.textContent=v+" px";
+    const cut=cuts.find(b=>v>=b.min);c.querySelector("#layout").textContent=cut.label;window.onLayout&&window.onLayout(cut.kind)};
+  w.oninput=()=>set(+w.value);
+  c.querySelectorAll("[data-w]").forEach(b=>b.onclick=()=>set(+b.dataset.w));
+  c.querySelector("#copy").onclick=async e=>{
+    const t=`Implementá en el modal de agentes la dirección "${name}". Cortes por ancho del modal (no de la ventana): `+cuts.map(b=>`${b.label} desde ${b.min}px`).join(", ")+`. Ancho probado: ${w.value}px.`;
+    try{await navigator.clipboard.writeText(t);e.target.textContent="Copiado"}catch{prompt("Copiá el prompt:",t)}
+    setTimeout(()=>e.target.textContent="Copiar como prompt",1500)};
+  set(1100);
+}
+
+document.getElementById("hdr").outerHTML=header();
+let sel="a1";const body=document.getElementById("body");
+const run=AGENTS.filter(a=>a.st==="running").length,fail=AGENTS.filter(a=>a.st==="failed").length;
+document.querySelector(".summary").textContent=`${AGENTS.length} agentes · ${run} en curso · ${fail} falló`;
+function render(){
+  document.getElementById("rows").innerHTML=AGENTS.map(a=>`
+   <button class="item" role="option" aria-selected="${a.id===sel}" data-id="${a.id}" aria-label="${esc(a.name)}, ${STATUS[a.st].label}, ${a.t}">
+     ${dot(a)}
+     <span class="n ell">${esc(a.name)}</span>
+     <span class="m ell">${MODEL.name} · ${a.turns} turnos<span class="tools"> · ${a.tools} herramientas</span></span>
+     <span class="t num">${a.t}</span>
+   </button>`).join("");
+  document.getElementById("det").innerHTML=detail(AGENTS.find(a=>a.id===sel));
+}
+document.getElementById("rows").onclick=e=>{const r=e.target.closest(".item");if(!r)return;sel=r.dataset.id;render();body.classList.add("detail-open");if(getComputedStyle(document.querySelector(".back")).display!=="none")document.querySelector(".back").focus()};
+document.querySelector(".back").onclick=()=>{body.classList.remove("detail-open");document.querySelector(`[data-id="${sel}"]`).focus()};
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&body.classList.contains("detail-open"))document.querySelector(".back").click()});
+window.onLayout=k=>{if(k==="wide")body.classList.remove("detail-open")};
+render();
+controls("Lista de dos líneas",[{min:760,kind:"wide",label:"Lista + panel"},{min:0,kind:"narrow",label:"Lista → detalle (con volver)"}]);
+</script>
+</body></html>

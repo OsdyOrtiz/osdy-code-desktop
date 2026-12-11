@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "chosen": "02-estudio.html",
+  "handoffs": {
+    "02-estudio.html": {
+      "status": "implemented",
+      "queued": false,
+      "sentAt": "2026-12-04T00:28:01.931Z",
+      "startedAt": null,
+      "implementedAt": "2026-12-04T00:49:25.707Z",
+      "feature": "odd/tasks/pets.md",
+      "note": "Pantalla Mascotas en GPUI (commit a755199a): escenario con poses, lista compacta, inspector, crear con Codex, importar/exportar .zip. Revisión visual pendiente del usuario."
+    }
+  }
+}

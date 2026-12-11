@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "chosen": "01-tabla-con-prioridades.html",
+  "handoffs": {
+    "01-tabla-con-prioridades.html": {
+      "status": "implemented",
+      "queued": false,
+      "sentAt": "2026-12-03T15:30:56.138Z",
+      "startedAt": "2026-12-03T15:30:58.882Z",
+      "implementedAt": "2026-12-03T15:54:38.981Z",
+      "note": "Implementado en feat/agents-modal-responsive para Cmd+Shift+A y Agentes globales, con espacio de trabajo por subagente"
+    }
+  }
+}
