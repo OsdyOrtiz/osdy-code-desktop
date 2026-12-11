@@ -450,7 +450,7 @@ impl BrowserView {
         let sender = navigation.0.clone();
         let close_notice = sender.clone();
         #[cfg(test)]
-        let fixture = self.manual_launch_fixture;
+        let (fixture, requested) = (self.manual_launch_fixture, url.clone());
         self.manual_start = Some(cx.spawn_in(window, async move |this, cx| {
             let launch = async move {
                 if let Some(closing) = closing {
@@ -460,7 +460,10 @@ impl BrowserView {
             };
             #[cfg(test)]
             let result = match fixture {
-                Some(Ok(())) => Ok(chrome::Chrome::test_browser(close_notice.clone())),
+                Some(Ok(())) => Ok(chrome::Chrome::test_browser(
+                    close_notice.clone(),
+                    &requested,
+                )),
                 Some(Err(message)) => Err(NativeFailure::new(message)),
                 None => cx.background_spawn(launch).await,
             };

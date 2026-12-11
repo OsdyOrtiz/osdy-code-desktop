@@ -142,7 +142,7 @@ impl WebSurface {
         self.popups = Some((tx, task));
     }
 
-    pub(super) fn url(&self) -> &str {
+    pub(in crate::features) fn url(&self) -> &str {
         &self.url
     }
 
@@ -184,6 +184,8 @@ impl WebSurface {
         self.view = None;
         self._pump = None;
         self.failed = None;
+        // Navigation events only relay later loads: start at the attached page.
+        self.url = browser.url.clone();
         self.external = Some(browser);
         self.page_loads = Some((navigation.0, Self::watch_navigation(navigation.1, cx)));
         cx.notify();
@@ -193,7 +195,7 @@ impl WebSurface {
     pub(in crate::features) fn test_external(&mut self, cx: &mut Context<Self>) {
         let navigation = async_channel::bounded(1);
         self.set_external(
-            chrome::Chrome::test_browser(navigation.0.clone()),
+            chrome::Chrome::test_browser(navigation.0.clone(), gentle_core::web::BLANK_PAGE),
             navigation,
             cx,
         );

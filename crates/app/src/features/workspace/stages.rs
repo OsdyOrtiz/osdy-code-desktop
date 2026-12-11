@@ -1026,6 +1026,7 @@ impl Workspace {
     ) {
         use gentle_core::browser::{error, ok};
         let created = pane.is_none();
+        let previous = self.current_space().and_then(|space| space.previous);
         let pane = match pane {
             Some(pane) => {
                 if show {
@@ -1077,21 +1078,23 @@ impl Workspace {
         let workspace = cx.weak_entity();
         view.update(cx, |view, cx| {
             let url = url.unwrap_or_else(|| view.panel().read(cx).url().to_owned());
-            let answer_url = url.clone();
             view.launch_external(url, window, cx, move |view, result, window, cx| {
                 let answer = match result {
                     Ok(()) => {
                         let panel = view.read(cx).panel().clone();
                         panel.update(cx, |panel, cx| panel.set_driven(true, cx));
-                        ok(serde_json::json!({ "tab": tab, "url": answer_url }))
+                        let url = panel.read(cx).surface().read(cx).url().to_owned();
+                        ok(serde_json::json!({ "tab": tab, "url": url }))
                     }
                     Err(failure) => {
                         if created {
                             let _ = workspace.update(cx, |w, cx| {
                                 if let Some((space, index)) = w.pane_location(pane) {
                                     // It never held anything: no reopen
-                                    // history, notice or last-tab rule.
+                                    // history, notice or last-tab rule, and
+                                    // the tab shown before it stays so.
                                     w.close_built_tab(space, index, false, false, window, cx);
+                                    w.spaces[space].previous = previous;
                                 }
                             });
                         }
@@ -7671,6 +7674,7 @@ pub(super) mod tests {
             workspace.read_with(cx, |w, cx| {
                 assert!(w.stages.is_empty(), "no floating card");
                 assert_eq!(w.browser_tabs(cx).len(), 1);
+                assert_eq!(w.browser_tabs(cx)[0]["url"], url);
                 let view = w.browser_view(pane).expect("a browser tab");
                 let view = view.read(cx);
                 assert!(view.agent_session().is_none(), "no paired chat");
@@ -7688,6 +7692,27 @@ pub(super) mod tests {
                 request(json!({"op": "release", "tab": tab}), cx),
                 json!({"ok": {"released": tab}})
             );
+            // An ordinary open of the page it shows doesn't load it again.
+            let (reply, _answer) = std::sync::mpsc::channel();
+            workspace.update_in(cx, |w, window, cx| {
+                w.browser_request(
+                    json!({"op": "open", "name": tab, "url": url}),
+                    reply,
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |w, cx| {
+                let view = w.browser_view(pane).unwrap();
+                let surface = view.read(cx).panel().read(cx).surface().read(cx);
+                let sent = surface.external_page().unwrap().test_sent();
+                assert!(
+                    !sent.iter().any(|request| request.contains("__gentleMark")
+                        || request.contains("Page.navigate")),
+                    "no navigation: {sent:?}"
+                );
+            });
 
             // A browser tab's chat names its own tab: the window opens there.
             workspace.update_in(cx, |w, window, cx| w.open_browser_tab(window, cx));
@@ -7773,6 +7798,11 @@ pub(super) mod tests {
             workspace.update_in(cx, |w, window, cx| w.open_browser_tab(window, cx));
             let pane = workspace.read_with(cx, |w, _| w.focused_pane().unwrap());
             let name = BrowserView::tab_name(pane);
+            let old = "https://example.invalid/old";
+            workspace.update_in(cx, |w, _, cx| {
+                let panel = w.browser_view(pane).unwrap().read(cx).panel().clone();
+                panel.update(cx, |panel, cx| panel.navigate(old.into(), None, cx));
+            });
             let (reply, answer) = std::sync::mpsc::channel();
             workspace.update_in(cx, |w, window, cx| {
                 w.browser_request(
@@ -7789,6 +7819,40 @@ pub(super) mod tests {
             workspace.read_with(cx, |w, cx| {
                 let view = w.browser_view(pane).expect("a named tab is never closed");
                 assert!(!view.read(cx).panel().read(cx).is_driven());
+                assert_eq!(view.read(cx).panel().read(cx).url(), old);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn failed_external_open_preserves_the_previous_tab(test: &mut TestAppContext) {
+        use crate::features::browser::BrowserView;
+        use serde_json::json;
+        BrowserView::set_test_launch(Some(Err("No browser for this test.")));
+        with_manual_workspace(test, |workspace, _, cx| {
+            let previous = workspace.update_in(cx, |w, window, cx| {
+                for _ in 0..3 {
+                    w.open_browser_tab(window, cx);
+                }
+                let previous = w.space().tabs[2].id;
+                w.activate(0, window, cx);
+                assert_eq!(w.space().previous, Some(previous));
+                previous
+            });
+            let (reply, answer) = std::sync::mpsc::channel();
+            workspace.update_in(cx, |w, window, cx| {
+                w.browser_request(json!({"op": "open", "external": true}), reply, window, cx);
+            });
+            BrowserView::set_test_launch(None);
+            cx.run_until_parked();
+            assert_eq!(
+                answer.try_recv().unwrap(),
+                json!({"error": {"kind": "unavailable", "message": "No browser for this test."}})
+            );
+            workspace.update_in(cx, |w, window, cx| {
+                assert_eq!(w.space().tabs.len(), 3);
+                w.close_tab_now(0, window, cx);
+                assert_eq!(w.tab().unwrap().id, previous);
             });
         });
     }
