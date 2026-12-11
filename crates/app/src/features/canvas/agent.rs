@@ -178,7 +178,7 @@ impl CanvasView {
     }
 
     /// An agent over the canvas whose backend never starts.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::features) fn test_agent(
         &mut self,
         window: &mut Window,
