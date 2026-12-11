@@ -177,7 +177,7 @@ test("preserves the exact Pi 1.6.0 and 0.99.1 fingerprints", () => {
 	assert.equal(resolvePiRuntimeAuth("0.99.1", ctx, path), undefined);
 });
 
-for (const VERSION of ["1.6.1", "1.7.0", "1.8.0"]) {
+for (const VERSION of ["1.6.1", "1.7.0", "1.8.0", "1.9.0"]) {
 	test(`recognizes the exact Pi ${VERSION} bundle without relaxing store and backend checks`, () => {
 		const { ctx, backend, store } = bundledFixture();
 		const sdk = { VERSION };
@@ -205,7 +205,7 @@ for (const VERSION of ["1.6.1", "1.7.0", "1.8.0"]) {
 	});
 }
 
-test("rejects adjacent unknown Pi 1.8.1 and 1.9.0 bundles", () => {
+test("rejects adjacent unknown Pi 1.9.1 and 1.10.0 bundles", () => {
 	const { ctx, backend, store } = bundledFixture();
 	let inspections = 0;
 	let locks = 0;
@@ -213,7 +213,7 @@ test("rejects adjacent unknown Pi 1.8.1 and 1.9.0 bundles", () => {
 	const snapshot = backend.current = JSON.stringify({ [provider]: oauth });
 	const context = { get modelRegistry() { inspections++; return ctx.modelRegistry; } };
 	const unexpectedPath = () => assert.fail("unsupported SDK must not resolve the agent path");
-	for (const VERSION of ["1.8.1", "1.9.0"]) {
+	for (const VERSION of ["1.9.1", "1.10.0"]) {
 		assert.equal(runtimeAuth.describePiRuntimeAuth({ VERSION }, context, unexpectedPath),
 			`osdy-auth/v1 sdk=${VERSION} stage=sdk-version storePath=unchecked backendPath=unchecked`);
 		assert.equal(resolvePiRuntimeAuth(VERSION, context, path), undefined);
