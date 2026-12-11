@@ -3,12 +3,16 @@
 //! server, the one-time entry tokens and the proxy's cookie. The app owns
 //! the sockets.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
 use super::previews::Origin;
 
 /// The most bytes a request or response head may take.
 pub const MAX_HEAD: usize = 64 * 1024;
 /// How long an entry token works, once.
-pub const TOKEN_LIFETIME_MS: u64 = 2 * 60 * 1000;
+pub const TOKEN_LIFETIME: Duration = Duration::from_secs(2 * 60);
 /// The route that turns a token into the proxy's cookie.
 pub const ENTRY_PATH: &str = "/__osdy_preview";
 
@@ -97,8 +101,154 @@ pub fn parse_request(bytes: &[u8]) -> Option<Head> {
         && method.bytes().all(is_token)
         && target.starts_with('/')
         && target.bytes().all(|b| b.is_ascii_graphic())
-        && version.starts_with("HTTP/1.");
+        && matches!(version, "HTTP/1.0" | "HTTP/1.1");
     valid.then_some(head)
+}
+
+/// Where a request's body ends (RFC 9112, section 6): the proxy relays
+/// that many bytes, and none after them, to the upstream.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Body(Framing);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Framing {
+    /// Bytes still to come of a `Content-Length` body.
+    Length(u64),
+    /// A chunk-size line so far.
+    Size(Vec<u8>),
+    /// Bytes still to come of the current chunk.
+    Data(u64),
+    /// The CRLF after a chunk: `true` once its CR came.
+    DataEnd(bool),
+    /// The trailer section: its size so far and the current line.
+    Trailers(usize, Vec<u8>),
+    Done,
+}
+
+/// The body `head` frames; `None` when its framing is ambiguous or
+/// unsupported: more than one `Content-Length` or a bad one, a
+/// `Transfer-Encoding` other than exactly `chunked` (or on HTTP/1.0), or
+/// both headers.
+pub fn request_body(head: &Head) -> Option<Body> {
+    let encodings: Vec<_> = head.values("transfer-encoding").collect();
+    let lengths: Vec<_> = head.values("content-length").collect();
+    let framing = match (encodings.as_slice(), lengths.as_slice()) {
+        ([], []) => Framing::Done,
+        ([], [length]) => {
+            if length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            match length.parse().ok()? {
+                0 => Framing::Done,
+                length => Framing::Length(length),
+            }
+        }
+        ([encoding], [])
+            if encoding.eq_ignore_ascii_case("chunked") && !head.line.ends_with("HTTP/1.0") =>
+        {
+            Framing::Size(Vec::new())
+        }
+        _ => return None,
+    };
+    Some(Body(framing))
+}
+
+/// A body with a bad chunk.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BadChunk;
+
+/// The longest chunk-size line, extensions included.
+const MAX_SIZE_LINE: usize = 1024;
+
+impl Body {
+    /// Whether the body ended: the proxy reads nothing more.
+    pub fn is_done(&self) -> bool {
+        self.0 == Framing::Done
+    }
+
+    /// How many of `bytes` belong to the body; the rest come after it.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<usize, BadChunk> {
+        let mut at = 0;
+        while at < bytes.len() {
+            match &mut self.0 {
+                Framing::Done => break,
+                Framing::Length(left) | Framing::Data(left) => {
+                    let take = (bytes.len() - at).min(usize::try_from(*left).unwrap_or(usize::MAX));
+                    *left -= take as u64;
+                    at += take;
+                    if *left == 0 {
+                        self.0 = match self.0 {
+                            Framing::Length(_) => Framing::Done,
+                            _ => Framing::DataEnd(false),
+                        };
+                    }
+                }
+                Framing::DataEnd(cr) => {
+                    match (*cr, bytes[at]) {
+                        (false, b'\r') => *cr = true,
+                        (true, b'\n') => self.0 = Framing::Size(Vec::new()),
+                        _ => return Err(BadChunk),
+                    }
+                    at += 1;
+                }
+                Framing::Size(line) => {
+                    let byte = bytes[at];
+                    at += 1;
+                    if let Some(line) = line_end(line, byte, MAX_SIZE_LINE)? {
+                        self.0 = match chunk_size(&line)? {
+                            0 => Framing::Trailers(0, Vec::new()),
+                            size => Framing::Data(size),
+                        };
+                    }
+                }
+                Framing::Trailers(total, line) => {
+                    *total += 1;
+                    if *total > MAX_HEAD {
+                        return Err(BadChunk);
+                    }
+                    let byte = bytes[at];
+                    at += 1;
+                    if line_end(line, byte, MAX_HEAD)?.is_some_and(|line| line.is_empty()) {
+                        self.0 = Framing::Done;
+                    }
+                }
+            }
+        }
+        Ok(at)
+    }
+}
+
+/// Adds `byte` to `line`: the line without its CRLF once it ends. A bare CR
+/// or LF, another control byte, or more than `max` bytes is a bad chunk.
+fn line_end(line: &mut Vec<u8>, byte: u8, max: usize) -> Result<Option<Vec<u8>>, BadChunk> {
+    let after_cr = line.last() == Some(&b'\r');
+    match byte {
+        b'\n' if after_cr => {
+            line.pop();
+            return Ok(Some(std::mem::take(line)));
+        }
+        _ if after_cr => return Err(BadChunk),
+        b'\r' => {}
+        b'\t' => {}
+        byte if byte.is_ascii_control() => return Err(BadChunk),
+        _ => {}
+    }
+    line.push(byte);
+    if line.len() > max {
+        return Err(BadChunk);
+    }
+    Ok(None)
+}
+
+/// A chunk-size line's size: 1 to 16 hex digits, then nothing or `;` and
+/// extensions.
+fn chunk_size(line: &[u8]) -> Result<u64, BadChunk> {
+    let digits = line.split(|&b| b == b';').next().unwrap_or_default();
+    if digits.is_empty() || digits.len() > 16 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return Err(BadChunk);
+    }
+    let digits = std::str::from_utf8(digits).map_err(|_| BadChunk)?;
+    u64::from_str_radix(digits, 16).map_err(|_| BadChunk)
 }
 
 /// A request's target (path and query).
@@ -130,6 +280,18 @@ pub fn is_upgrade(head: &Head) -> bool {
     head.header("upgrade").is_some() && head.values("connection").any(|v| has_token(v, "upgrade"))
 }
 
+/// Whether an upgrade may go through: without an `Origin`, or with exactly
+/// `proxy_origin`, so another site's page can't open the dev server's
+/// WebSocket with the proxy's cookie.
+pub fn allowed_origin(head: &Head, proxy_origin: &str) -> bool {
+    let origins: Vec<_> = head.values("origin").collect();
+    match origins.as_slice() {
+        [] => true,
+        [origin] => *origin == proxy_origin,
+        _ => false,
+    }
+}
+
 const COOKIE_PREFIX: &str = "osdy_preview_";
 
 /// The proxy's cookie on port `port`.
@@ -138,12 +300,18 @@ pub fn cookie_name(port: u16) -> String {
 }
 
 /// Rewrites a request for `upstream`: `Host` is the upstream's, `Origin` and
-/// `Referer` from `proxy_origin` become the upstream's, every proxy's cookie
+/// `Referer` from `proxy_origin` become the upstream's (a `Referer` to the
+/// entry route, which carried a token, is removed), every proxy's cookie
 /// is removed (browsers send one host's cookies to all its ports), and a
 /// request that isn't an upgrade closes its connection after the response,
 /// so each request comes through the proxy's check and rewrite.
 pub fn rewrite_request(head: &mut Head, upstream: &Origin, proxy_origin: &str) {
     let upgrade = is_upgrade(head);
+    head.headers.retain(|(name, value)| {
+        !(name.eq_ignore_ascii_case("referer")
+            && strip_origin(value, proxy_origin)
+                .is_some_and(|rest| rest.split(['?', '#']).next() == Some(ENTRY_PATH)))
+    });
     head.set("Host", upstream.authority());
     for (name, value) in &mut head.headers {
         if name.eq_ignore_ascii_case("origin") && value.eq_ignore_ascii_case(proxy_origin) {
@@ -307,19 +475,20 @@ pub fn entry_url(proxy_origin: &str, token: &str, next: &str) -> String {
     )
 }
 
-/// One-time entry tokens, each working once until it expires.
+/// One-time entry tokens, each working once until it expires, on the
+/// monotonic clock so a changed system time neither extends nor ends them.
 #[derive(Debug, Default)]
-pub struct Tickets(Vec<(String, u64)>);
+pub struct Tickets(Vec<(String, Instant)>);
 
 impl Tickets {
-    pub fn issue(&mut self, token: String, now_ms: u64) {
-        self.0.retain(|(_, expires)| now_ms < *expires);
-        self.0.push((token, now_ms + TOKEN_LIFETIME_MS));
+    pub fn issue(&mut self, token: String, now: Instant) {
+        self.0.retain(|(_, expires)| now < *expires);
+        self.0.push((token, now + TOKEN_LIFETIME));
     }
 
     /// Whether `token` is a live ticket; it then stops working.
-    pub fn redeem(&mut self, token: &str, now_ms: u64) -> bool {
-        self.0.retain(|(_, expires)| now_ms < *expires);
+    pub fn redeem(&mut self, token: &str, now: Instant) -> bool {
+        self.0.retain(|(_, expires)| now < *expires);
         // Every ticket is compared, so the time says nothing of which matched.
         let found = self.0.iter().fold(None, |found, (ticket, _)| {
             if same_secret(ticket, token) {
@@ -332,6 +501,44 @@ impl Tickets {
             self.0.retain(|(ticket, _)| ticket != found);
         }
         found.is_some()
+    }
+}
+
+/// The most connections all of a bridge's proxies serve at once.
+pub const MAX_CONNECTIONS: usize = 64;
+/// The most connections one peer address may hold at once.
+pub const MAX_PER_PEER: usize = 16;
+
+/// The proxies' connections being served, counted before a thread starts
+/// for one: past [`MAX_CONNECTIONS`] or [`MAX_PER_PEER`] a connection is
+/// closed at once.
+#[derive(Debug, Default)]
+pub struct Admission {
+    total: usize,
+    peers: HashMap<IpAddr, usize>,
+}
+
+impl Admission {
+    /// Whether `peer` may open one more; if so, it counts until
+    /// [`Self::release`].
+    pub fn admit(&mut self, peer: IpAddr) -> bool {
+        let held = self.peers.get(&peer).copied().unwrap_or_default();
+        if self.total >= MAX_CONNECTIONS || held >= MAX_PER_PEER {
+            return false;
+        }
+        self.peers.insert(peer, held + 1);
+        self.total += 1;
+        true
+    }
+
+    pub fn release(&mut self, peer: IpAddr) {
+        if let Some(held) = self.peers.get_mut(&peer) {
+            *held -= 1;
+            self.total -= 1;
+            if *held == 0 {
+                self.peers.remove(&peer);
+            }
+        }
     }
 }
 
@@ -350,13 +557,16 @@ pub fn enter(cookie: &str, secret: &str, next: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 302 Found\r\nLocation: {next}\r\n\
          Set-Cookie: {cookie}={secret}; Path=/; HttpOnly; SameSite=Lax\r\n\
-         Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+         Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
     )
     .into_bytes()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     const PROXY: &str = "http://100.64.0.1:53817";
@@ -392,6 +602,10 @@ mod tests {
             "GET evil.com:80 HTTP/1.1\r\n\r\n",
             "CONNECT localhost:22 HTTP/1.1\r\n\r\n",
             "GET / HTTP/2\r\n\r\n",
+            "GET / HTTP/1.2\r\n\r\n",
+            "GET / HTTP/1.\r\n\r\n",
+            "GET / HTTP/1.10\r\n\r\n",
+            "GET / http/1.1\r\n\r\n",
             "GET /  HTTP/1.1\r\n\r\n",
             "GET /\r\n\r\n",
             "GET / HTTP/1.1\r\nNo colon\r\n\r\n",
@@ -403,6 +617,30 @@ mod tests {
             assert_eq!(parse_request(bad.as_bytes()), None, "{bad:?}");
         }
         assert_eq!(parse_request(b"GET /\xff HTTP/1.1\r\n\r\n"), None);
+        assert!(parse_request(b"GET / HTTP/1.0\r\n\r\n").is_some());
+    }
+
+    #[test]
+    fn a_referer_to_the_entry_route_never_reaches_the_upstream() {
+        assert_eq!(
+            rewritten(
+                "GET /app HTTP/1.1\r\nReferer: http://100.64.0.1:53817/__osdy_preview?token=t&next=%2F\r\n\r\n"
+            ),
+            "GET /app HTTP/1.1\r\nHost: localhost:5173\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            rewritten(
+                "GET /app HTTP/1.1\r\nReferer: http://100.64.0.1:53817/__osdy_preview\r\n\r\n"
+            ),
+            "GET /app HTTP/1.1\r\nHost: localhost:5173\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            rewritten(
+                "GET /app HTTP/1.1\r\nReferer: http://100.64.0.1:53817/__osdy_preview/x\r\n\r\n"
+            ),
+            "GET /app HTTP/1.1\r\nReferer: http://localhost:5173/__osdy_preview/x\r\n\
+             Host: localhost:5173\r\nConnection: close\r\n\r\n"
+        );
     }
 
     #[test]
@@ -512,17 +750,168 @@ mod tests {
     }
 
     #[test]
-    fn tickets_work_once_and_expire() {
+    fn tickets_work_once_and_expire_on_the_monotonic_clock() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
         let mut tickets = Tickets::default();
-        tickets.issue("one".into(), 1_000);
-        tickets.issue("two".into(), 1_000);
-        assert!(!tickets.redeem("wrong", 1_000));
-        assert!(!tickets.redeem("", 1_000));
-        assert!(tickets.redeem("one", 1_000));
-        assert!(!tickets.redeem("one", 1_001), "single use");
-        assert!(tickets.redeem("two", 1_000 + TOKEN_LIFETIME_MS - 1));
-        tickets.issue("three".into(), 0);
-        assert!(!tickets.redeem("three", TOKEN_LIFETIME_MS), "expired");
+        tickets.issue("one".into(), at(1_000));
+        tickets.issue("two".into(), at(1_000));
+        assert!(!tickets.redeem("wrong", at(1_000)));
+        assert!(!tickets.redeem("", at(1_000)));
+        assert!(tickets.redeem("one", at(1_000)));
+        assert!(!tickets.redeem("one", at(1_001)), "single use");
+        assert!(tickets.redeem("two", at(1_000) + TOKEN_LIFETIME - Duration::from_millis(1)));
+        tickets.issue("three".into(), start);
+        assert!(!tickets.redeem("three", start + TOKEN_LIFETIME), "expired");
+    }
+
+    /// The body `head` frames, fed `bytes` in pieces of `step`: what it
+    /// takes, or `None` when the framing or a chunk is bad.
+    fn framed(head: &str, bytes: &str, step: usize) -> Option<String> {
+        let mut body = request_body(&request(head))?;
+        let mut taken = String::new();
+        for piece in bytes.as_bytes().chunks(step.max(1)) {
+            let took = body.feed(piece).ok()?;
+            taken.push_str(std::str::from_utf8(&piece[..took]).unwrap());
+            if body.is_done() {
+                break;
+            }
+        }
+        body.is_done().then_some(taken)
+    }
+
+    #[test]
+    fn a_body_ends_where_its_framing_says_and_no_later() {
+        let post = |headers: &str| format!("POST / HTTP/1.1\r\n{headers}\r\n");
+        let extra = "GET /admin HTTP/1.1\r\n\r\n";
+        for step in [1, 3, 1000] {
+            assert_eq!(framed(&post(""), extra, step).as_deref(), Some(""));
+            assert_eq!(
+                framed(&post("Content-Length: 0\r\n"), extra, step).as_deref(),
+                Some("")
+            );
+            assert_eq!(
+                framed(
+                    &post("Content-Length: 5\r\n"),
+                    &format!("hello{extra}"),
+                    step
+                )
+                .as_deref(),
+                Some("hello")
+            );
+            let chunks = "5;name=v\r\nhello\r\nA\r\n0123456789\r\n0\r\nX-Trailer: t\r\n\r\n";
+            for te in ["chunked", "Chunked"] {
+                assert_eq!(
+                    framed(
+                        &post(&format!("Transfer-Encoding: {te}\r\n")),
+                        &format!("{chunks}{extra}"),
+                        step
+                    )
+                    .as_deref(),
+                    Some(chunks)
+                );
+            }
+            assert_eq!(
+                framed(
+                    &post("Transfer-Encoding: chunked\r\n"),
+                    &format!("0\r\n\r\n{extra}"),
+                    step
+                )
+                .as_deref(),
+                Some("0\r\n\r\n")
+            );
+            // Not yet complete: still waiting.
+            assert_eq!(framed(&post("Content-Length: 5\r\n"), "hel", step), None);
+            for bad in [
+                "5\nhello\r\n0\r\n\r\n",
+                "5\r\nhelloX\r\n0\r\n\r\n",
+                "z\r\nhello\r\n0\r\n\r\n",
+                "\r\nhello\r\n0\r\n\r\n",
+                " 5\r\nhello\r\n0\r\n\r\n",
+                "-5\r\nhello\r\n0\r\n\r\n",
+                "11111111111111111\r\n",
+                "0\r\nX: a\rb\r\n\r\n",
+                "0\r\nX: a\n\r\n",
+            ] {
+                assert_eq!(
+                    framed(&post("Transfer-Encoding: chunked\r\n"), bad, step),
+                    None,
+                    "{bad:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_framing_is_refused() {
+        for headers in [
+            "Content-Length: 5\r\nContent-Length: 5\r\n",
+            "Content-Length: 5\r\nContent-Length: 6\r\n",
+            "Content-Length: 5, 5\r\n",
+            "Content-Length: +5\r\n",
+            "Content-Length: -1\r\n",
+            "Content-Length: \r\n",
+            "Content-Length: 0x5\r\n",
+            "Content-Length: 99999999999999999999\r\n",
+            "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+            "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+            "Transfer-Encoding: gzip\r\n",
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "Transfer-Encoding: chunked, chunked\r\n",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+            "Transfer-Encoding: identity\r\n",
+            "Transfer-Encoding: \r\n",
+        ] {
+            let head = request(&format!("POST / HTTP/1.1\r\n{headers}\r\n"));
+            assert_eq!(request_body(&head), None, "{headers:?}");
+        }
+        // HTTP/1.0 has no chunked encoding.
+        let head = request("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n");
+        assert_eq!(request_body(&head), None);
+        let head = request("POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\n");
+        assert!(request_body(&head).is_some());
+    }
+
+    #[test]
+    fn an_upgrade_must_come_from_the_proxy_origin_or_none() {
+        let allowed = |origins: &str| {
+            allowed_origin(
+                &request(&format!("GET /hmr HTTP/1.1\r\n{origins}\r\n")),
+                PROXY,
+            )
+        };
+        assert!(allowed(""));
+        assert!(allowed("Origin: http://100.64.0.1:53817\r\n"));
+        for origins in [
+            "Origin: http://evil.com\r\n",
+            "Origin: null\r\n",
+            "Origin: http://100.64.0.1:53818\r\n",
+            "Origin: http://100.64.0.1:53817/\r\n",
+            "Origin: HTTP://100.64.0.1:53817\r\n",
+            "Origin: http://100.64.0.1:53817\r\nOrigin: http://evil.com\r\n",
+        ] {
+            assert!(!allowed(origins), "{origins:?}");
+        }
+    }
+
+    #[test]
+    fn admission_caps_connections_per_peer_and_in_all() {
+        let peer = |n: u8| IpAddr::from([100, 64, 0, n]);
+        let mut admission = Admission::default();
+        for _ in 0..MAX_PER_PEER {
+            assert!(admission.admit(peer(1)));
+        }
+        assert!(!admission.admit(peer(1)), "one peer's cap");
+        admission.release(peer(1));
+        assert!(admission.admit(peer(1)), "a released slot is free again");
+        for n in 2..=(MAX_CONNECTIONS / MAX_PER_PEER) as u8 {
+            for _ in 0..MAX_PER_PEER {
+                assert!(admission.admit(peer(n)));
+            }
+        }
+        assert!(!admission.admit(peer(200)), "the global cap");
+        admission.release(peer(2));
+        assert!(admission.admit(peer(200)));
     }
 
     #[test]
@@ -575,7 +964,8 @@ mod tests {
             String::from_utf8(enter("osdy_preview_1", "s", "/app")).unwrap(),
             "HTTP/1.1 302 Found\r\nLocation: /app\r\n\
              Set-Cookie: osdy_preview_1=s; Path=/; HttpOnly; SameSite=Lax\r\n\
-             Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+             Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
         );
     }
 }
