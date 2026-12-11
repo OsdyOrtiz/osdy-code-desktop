@@ -15,6 +15,7 @@ use super::composer::{Composer, Model};
 use super::engram;
 use super::folders;
 use super::git::Git;
+use super::images;
 use super::pal::Pal;
 use super::profiles;
 use super::review::{self, Review};
@@ -181,6 +182,13 @@ pub enum Method {
     /// against the current one.
     PalSprite {
         sprite: String,
+        offset: u64,
+    },
+    /// Part of a conversation image; the app checks `source` against the
+    /// agent's conversation or folder.
+    TranscriptImage {
+        agent_id: String,
+        source: images::Source,
         offset: u64,
     },
     /// `None` stops pushes to this device.
@@ -502,6 +510,31 @@ impl Method {
                 }
                 Self::PalSprite { sprite, offset }
             }
+            "transcript_image" => {
+                let TranscriptImageParams {
+                    agent_id,
+                    image,
+                    src,
+                    offset,
+                } = parse_object_params(params)?;
+                if !valid_id(&agent_id) {
+                    return Err(bad("agentId must be non-empty and at most 512 bytes"));
+                }
+                let source = match (image, src) {
+                    (Some(image), None) if valid_id(&image) => images::Source::Image(image),
+                    (None, Some(src)) if !src.is_empty() => images::Source::Src(src),
+                    _ => {
+                        return Err(bad(
+                            "Exactly one of image (at most 512 bytes) and src, non-empty",
+                        ));
+                    }
+                };
+                Self::TranscriptImage {
+                    agent_id,
+                    source,
+                    offset,
+                }
+            }
             "register_push" => {
                 let PushParams {
                     expo_token,
@@ -742,6 +775,15 @@ struct UploadChunkParams {
 #[derive(Deserialize)]
 struct PalSpriteParams {
     sprite: String,
+    offset: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TranscriptImageParams {
+    agent_id: String,
+    image: Option<String>,
+    src: Option<String>,
     offset: u64,
 }
 
@@ -1789,6 +1831,50 @@ mod tests {
             let error =
                 parse(json!({"id": "s", "method": "pal_sprite", "params": params})).unwrap_err();
             assert_eq!(error.id.as_deref(), Some("s"), "{params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
+        }
+    }
+
+    #[test]
+    fn transcript_image_names_an_image_or_a_markdown_source() {
+        assert_eq!(
+            method(json!({"id": "i", "method": "transcript_image",
+                "params": {"agentId": "a1", "image": "ab12", "offset": 524288, "extra": 1}})),
+            Method::TranscriptImage {
+                agent_id: "a1".into(),
+                source: images::Source::Image("ab12".into()),
+                offset: 524288,
+            }
+        );
+        // A source is any non-empty text; the app decides what it serves.
+        let long = "x".repeat(513);
+        assert_eq!(
+            method(json!({"id": "i", "method": "transcript_image",
+                "params": {"agentId": "a1", "src": long, "offset": 0}})),
+            Method::TranscriptImage {
+                agent_id: "a1".into(),
+                source: images::Source::Src(long.clone()),
+                offset: 0,
+            }
+        );
+        for params in [
+            json!({"agentId": "a1", "offset": 0}),
+            json!({"agentId": "a1", "image": "ab12", "src": "a.png", "offset": 0}),
+            json!({"agentId": "a1", "image": "", "offset": 0}),
+            json!({"agentId": "a1", "image": long, "offset": 0}),
+            json!({"agentId": "a1", "src": "", "offset": 0}),
+            json!({"agentId": "a1", "image": 7, "offset": 0}),
+            json!({"agentId": "a1", "image": "ab12"}),
+            json!({"agentId": "a1", "image": "ab12", "offset": -1}),
+            json!({"agentId": "", "image": "ab12", "offset": 0}),
+            json!({"agentId": long, "image": "ab12", "offset": 0}),
+            json!({"image": "ab12", "offset": 0}),
+            json!(["a1", "ab12", 0]),
+            Value::Null,
+        ] {
+            let error = parse(json!({"id": "i", "method": "transcript_image", "params": params}))
+                .unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("i"), "{params}");
             assert_eq!(error.code, ErrorCode::BadRequest, "{params}");
         }
     }

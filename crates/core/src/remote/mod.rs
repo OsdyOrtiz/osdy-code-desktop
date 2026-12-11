@@ -9,6 +9,7 @@ pub mod devices;
 pub mod engram;
 pub mod folders;
 pub mod git;
+pub mod images;
 pub mod inventory;
 pub mod pairing;
 pub mod pal;

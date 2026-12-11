@@ -97,6 +97,7 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `get_profiles` | `agentId` | `Profiles`: the agent's model profiles as the desktop's Profiles screen (`/gentle:profiles`) shows them for that agent's tab (see Model profiles) | `bad_request`, `not_found`, `not_ready` |
 | `profile_action` | `agentId`, `op`, and that operation's params (see Model profiles) | `{state: Profiles, message?, confirm?: {text, token}, export?: {fileName, text}}` | `bad_request`, `not_found`, `not_ready` |
 | `pal_sprite` | `sprite` (the current `Pal.sprite`), `offset` (bytes already received, below the sheet's size) | `{data, offset, total, mime}`: up to 524288 bytes of the Pal's spritesheet from `offset`, base64 in `data` (see Pal) | `bad_request`, `not_found` |
+| `transcript_image` | `agentId`, exactly one of `image` (an `ImageRef.id`) or `src` (a Markdown image's source), `offset` (bytes already received, below the image's size) | `{data, offset, total, mime}`: up to 524288 bytes of the image from `offset`, base64 in `data` (see Images) | `bad_request`, `not_found`, `not_ready` |
 | `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
 | `list_dir` | `agentId`, `path` (relative to the agent's `cwd`; `""` is the `cwd` itself) | `{entries: [Entry], truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
 | `engram_memories` | `agentId`, `scope: "project" \| "all"`, `query?` (at most 512 UTF-8 bytes), `limit?` (1–1000, default 60) | `{project: string \| null, items: [Memory], more?: true}`: the desktop's Memory screen list for the agent's project or every project (see Engram) | `bad_request`, `not_found`, `not_ready` |
@@ -311,6 +312,29 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 {"id":"v3","error":{"code":"not_ready","message":"The dev server is not running"}}
 ```
 
+### Images
+
+The phone shows the conversation's images as the desktop does: the images you attached to a message, the ones a tool returned (a page screenshot) and the ones an assistant answer embeds in its Markdown (`![alt](src)`). Items never carry image bytes: `user` and `tool` items name their images with `images: [ImageRef]`, and `transcript_image` downloads one in chunks, as `pal_sprite` does. It needs authentication but not a subscription.
+
+**References.** `ImageRef.id` is the SHA-256 of the image's bytes (lowercase hex), so the phone keeps images by it and downloads only one it doesn't have; `mime` is the image type detected from the bytes (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, …; `application/octet-stream` when none is recognized) and `size` the byte count. An item carries at most its first 8 images, in the desktop's order; with more, the item gets `truncated: true`. An image whose data the desktop can't decode is left out. `images` is omitted when there are none.
+
+**Request.** `transcript_image` takes an object with `agentId`, `offset` and exactly one of `image` and `src`; unknown fields are ignored. It returns the image's bytes from `offset`: at most 524288 per response, base64 in `data`, with `offset` echoed, `total` the image's size in bytes and `mime` its type as detected from the bytes. The phone asks again at `offset` plus the bytes received until it has `total`. An `offset` at or past `total`, both or neither of `image` and `src`, an empty `agentId`, `image` or `src`, an `agentId` or `image` over 512 bytes, or positional `params` return `bad_request`. An unknown agent returns `not_found` (`No agent <id>`).
+
+- **`image`** serves only an image a `user` or `tool` item of that agent's current conversation names in its `images`. Any other id (another agent's, a conversation that was replaced, an image past an item's first 8) returns `not_found` (`No image <id> in the conversation`).
+- **`src`** serves an assistant Markdown image, given as it appears in the Markdown: a base64 `data:` URI, or a local file as a path (relative to the agent's `cwd`, or absolute) or a `file://` URL. `src` is not percent-decoded, and a query or fragment is part of the path. A file is served only when its path, with symlinks resolved, is inside the agent's `cwd` (also resolved) and names a regular file. Either way, the bytes must be a PNG, JPEG, GIF or WebP image, detected from the bytes, of at most 10485760 bytes (10 MiB). Anything else (a path outside the folder by `..`, an absolute path or a symlink, a missing file, a folder, a file that isn't one of those images or is larger, an `http(s)` or other URL, which the desktop never fetches) returns `not_found` (`No image at that source in the agent's folder`). A file that changes while the phone downloads it can arrive mixed; the phone starts over when `total` changes.
+
+```json
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":7,"items":[{"kind":"user","text":"What's wrong here?","images":[{"id":"9f86d0…0a08","mime":"image/png","size":700000}]}],"running":true}}
+{"id":"i1","method":"transcript_image","params":{"agentId":"a3","image":"9f86d0…0a08","offset":0}}
+{"id":"i1","result":{"data":"iVBORw0K…","offset":0,"total":700000,"mime":"image/png"}}
+{"id":"i2","method":"transcript_image","params":{"agentId":"a3","image":"9f86d0…0a08","offset":524288}}
+{"id":"i2","result":{"data":"…","offset":524288,"total":700000,"mime":"image/png"}}
+{"id":"i3","method":"transcript_image","params":{"agentId":"a3","src":"docs/screenshot.png","offset":0}}
+{"id":"i3","result":{"data":"/9j/4AAQ…","offset":0,"total":48213,"mime":"image/jpeg"}}
+{"id":"i4","method":"transcript_image","params":{"agentId":"a3","src":"../../.ssh/id_ed25519","offset":0}}
+{"id":"i4","error":{"code":"not_found","message":"No image at that source in the agent's folder"}}
+```
+
 ### Pal
 
 The phone shows the desktop's Osdy Pal in place of its own logo, read-only: nothing in the protocol selects, adds, edits or hides a Pal. The `pal` event says which Pal the desktop shows and what it plays; `pal_sprite` downloads its spritesheet. Both need authentication but not a subscription.
@@ -482,6 +506,8 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 
 **Preview:** `{id, url}`, a dev server the agent started: `id` is opaque, `url` the loopback `http` URL it printed (see Previews).
 
+**ImageRef:** `{id, mime, size}`, an image of a `user` or `tool` item: `id` is the SHA-256 of its bytes (lowercase hex), `mime` its type detected from the bytes, `size` its byte count; `transcript_image` downloads it (see Images).
+
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 
 **Tab:** `{id, title, started: bool, agents: [Agent]}`. A tab split into several agent panes has several agents. A tab restored but not opened has `started: false` and no agents.
@@ -524,14 +550,14 @@ For a truncated select, the phone sends the option text exactly as received and 
 
 | `kind` | Fields |
 | --- | --- |
-| `user` | `text` |
+| `user` | `text`, `images?: [ImageRef]` (the attached images) |
 | `assistant` | `blocks: [{type: "text" \| "thinking", text}]`, `streaming`, `error?` |
-| `tool` | `callId`, `name`, `args` (pretty JSON as text), `status: "running" \| "done" \| "failed"`, `output`, `durationMs?` |
+| `tool` | `callId`, `name`, `args` (pretty JSON as text), `status: "running" \| "done" \| "failed"`, `output`, `durationMs?`, `images?: [ImageRef]` (the images in its result) |
 | `shell` | `command`, `output`, `status: "running" \| "done" \| "failed"` |
 | `notice` | `severity: "info" \| "warning" \| "error"`, `text` |
 | `message` | `text`: a visible extension message or a command's output |
 
-A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` and `shell`) keep their end, where errors and summaries are; every other text keeps its start. A finished assistant message that only announced tool calls isn't sent, as the window doesn't show it either.
+A text over 16 KiB is cut and its item gets `truncated: true`, as does an item with more than 8 images (it keeps the first 8; see Images). Outputs (`tool` and `shell`) keep their end, where errors and summaries are; every other text keeps its start. A finished assistant message that only announced tool calls isn't sent, as the window doesn't show it either.
 
 ## Errors
 
@@ -539,7 +565,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | --- | --- |
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
-| `not_found` | The workspace, tab, agent, session, job, request, profile, Engram memory, preview or Pal sprite doesn't exist. |
+| `not_found` | The workspace, tab, agent, session, job, request, profile, Engram memory, preview, conversation image or Pal sprite doesn't exist. |
 | `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; a preview's dev server isn't running; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |
@@ -550,5 +576,5 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 ## Compatibility
 
 - **Within v1**, the desktop may add methods, events, fields and item kinds. The phone ignores events and fields it doesn't know, and shows an unknown item kind as a placeholder.
-- **Newer methods on an older desktop:** a desktop without `usage_stats`, `new_session`, `get_profiles` or `profile_action` answers them with `unknown_method`; the phone then keeps the usage button, the new-session action and the profiles section and, when used, says to update the desktop. A desktop without the Pal never sends `pal` (and answers `pal_sprite` with `unknown_method`), so the phone keeps its own logo.
+- **Newer methods on an older desktop:** a desktop without `usage_stats`, `new_session`, `get_profiles` or `profile_action` answers them with `unknown_method`; the phone then keeps the usage button, the new-session action and the profiles section and, when used, says to update the desktop. A desktop without the Pal never sends `pal` (and answers `pal_sprite` with `unknown_method`), so the phone keeps its own logo. A desktop without conversation images sends no `images` and answers `transcript_image` with `unknown_method`; the phone then shows an assistant Markdown image as its alt text and says to update the desktop. Older phones ignore `images`.
 - **Removing something or changing its meaning** is a new version: the desktop answers older phones with `unsupported_protocol`, and the phone asks the user to update.
