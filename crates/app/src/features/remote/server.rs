@@ -1139,6 +1139,7 @@ fn answer(
             | Method::StartTab { .. }
             | Method::Subscribe { .. }
             | Method::GetJobOutput { .. }
+            | Method::CancelJob { .. }
             | Method::Prompt { .. }
             | Method::Stop { .. }
             | Method::Answer { .. }
@@ -3415,6 +3416,14 @@ mod tests {
                             )
                         }
                     }
+                    InventoryOp::Control(Method::CancelJob { agent_id, job_id }) => {
+                        assert_eq!(agent_id, "a1");
+                        if job_id == "job-1" {
+                            InventoryReply::Done
+                        } else {
+                            InventoryReply::Error(ErrorCode::NotFound, format!("No job {job_id}"))
+                        }
+                    }
                     InventoryOp::Control(Method::GetJobOutput { agent_id, job_id }) => {
                         assert_eq!(agent_id, "a1");
                         if job_id == "job-1" {
@@ -3554,6 +3563,28 @@ mod tests {
         assert_eq!(
             reply(&mut phone),
             json!({"id":"j","error":{"code":"not_found","message":"No job missing"}})
+        );
+        assert_no_transcript(&mut phone);
+    }
+
+    #[test]
+    fn cancel_job_needs_authentication_and_reaches_the_agent_without_subscribing() {
+        let (_dir, server, mut phone, _) = following_phone();
+        let mut guest = connect(&server);
+        let request = |job_id| json!({"id":"c","method":"cancel_job","params":{"agentId":"a1","jobId":job_id}});
+        send(&mut guest, request("job-1"));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id":"c","error":{
+                "code":"unauthorized","message":"Say hello with a paired device's token first",
+            }})
+        );
+        send(&mut phone, request("job-1"));
+        assert_eq!(reply(&mut phone), json!({"id":"c","result":{}}));
+        send(&mut phone, request("missing"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"c","error":{"code":"not_found","message":"No job missing"}})
         );
         assert_no_transcript(&mut phone);
     }

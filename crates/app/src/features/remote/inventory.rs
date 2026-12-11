@@ -310,7 +310,8 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
         | Method::AccountUsage { agent_id, .. }
         | Method::SetReviewMode { agent_id, .. }
         | Method::ConfirmReviewMode { agent_id, .. }
-        | Method::GetJobOutput { agent_id, .. } => agent_id,
+        | Method::GetJobOutput { agent_id, .. }
+        | Method::CancelJob { agent_id, .. } => agent_id,
         _ => unreachable!("only agent control methods are dispatched here"),
     };
     let Some((handle, session)) = agent_session(agent_id, cx) else {
@@ -339,6 +340,7 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
                     return;
                 }
                 Method::Compact { .. } => session.remote_compact(cx),
+                Method::CancelJob { job_id, .. } => session.remote_cancel_job(job_id, cx),
                 Method::SwitchAccount { name, .. } => {
                     session.remote_switch_account(&name, answer, cx);
                     return;

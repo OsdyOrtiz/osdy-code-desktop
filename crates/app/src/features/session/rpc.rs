@@ -584,6 +584,28 @@ impl SessionView {
         self.apply_supervision(applied, cx);
     }
 
+    /// The phone's `cancel_job`: the job row's cancel button. The job's end
+    /// reaches the phone in its activity, as it reaches the desktop's list.
+    pub(crate) fn remote_cancel_job(
+        &mut self,
+        id: String,
+        cx: &mut Context<Self>,
+    ) -> crate::features::remote::InventoryReply {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::ErrorCode;
+        if !self.remote_ready() {
+            return InventoryReply::Error(ErrorCode::NotReady, "The agent isn't ready".into());
+        }
+        if !self.desktop.cancel_job_supported() {
+            return InventoryReply::Error(
+                ErrorCode::Unsupported,
+                "This agent can't stop background jobs".into(),
+            );
+        }
+        self.cancel_running_job(id, cx);
+        InventoryReply::Done
+    }
+
     pub(super) fn remote_mode_rejected(
         report: Option<&desktop::permission::Report>,
     ) -> crate::features::remote::InventoryReply {
