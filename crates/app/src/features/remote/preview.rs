@@ -1,10 +1,11 @@
 //! Preview proxies (docs/remote-protocol.md, Previews): one per dev-server
 //! origin, on the bridge's Tailscale address, letting only a browser that
 //! came in with a one-time token reach the loopback dev server. A thread
-//! per connection, like the bridge itself; all stop with the bridge's
-//! listener.
+//! per admitted connection, like the bridge itself; all stop with the
+//! bridge's listener or when a device is revoked, and one stops when its
+//! origin leaves every agent's previews.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,17 +14,20 @@ use std::time::{Duration, Instant};
 
 use gentle_core::remote::previews::Origin;
 use gentle_core::remote::protocol::ErrorCode;
-use gentle_core::remote::proxy::{self, MAX_HEAD, Route, Tickets};
+use gentle_core::remote::proxy::{self, Admission, Body, MAX_HEAD, Route, Tickets};
 
-use super::server::{lock, now_ms};
+use super::server::lock;
 use crate::features::browser::manual::new_grant;
 
 /// How long an idle read waits before looking at `stop` again.
 const TICK: Duration = Duration::from_millis(200);
 /// How long a browser may take to send a request head.
 const REQUEST_WITHIN: Duration = Duration::from_secs(10);
-/// How long a dev server may take to answer (a first compile can be slow).
+/// How long a dev server may take to answer (a first compile can be slow),
+/// and may then send nothing before the response is dropped.
 const RESPONSE_WITHIN: Duration = Duration::from_secs(120);
+/// How long a WebSocket may carry nothing either way before it is closed.
+const TUNNEL_IDLE: Duration = Duration::from_secs(10 * 60);
 /// How long a write may stall before the connection is dropped.
 const WRITE_WITHIN: Duration = Duration::from_secs(10);
 /// How long connecting to the loopback dev server may take.
@@ -37,6 +41,8 @@ pub struct Previews {
     /// The bridge listener's: set, every proxy stops.
     stop: Arc<AtomicBool>,
     proxies: Mutex<HashMap<Origin, Arc<Proxy>>>,
+    /// All proxies' connections, counted before each gets a thread.
+    admission: Arc<Mutex<Admission>>,
 }
 
 struct Proxy {
@@ -46,6 +52,17 @@ struct Proxy {
     cookie: String,
     secret: String,
     tickets: Mutex<Tickets>,
+    /// Set, the proxy stops listening and its connections end.
+    closed: AtomicBool,
+}
+
+impl Proxy {
+    /// Stops it: its links and cookie stop working, its connections end
+    /// within a tick.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        *lock(&self.tickets) = Tickets::default();
+    }
 }
 
 impl Previews {
@@ -55,7 +72,28 @@ impl Previews {
             ip,
             stop,
             proxies: Default::default(),
+            admission: Default::default(),
         }
+    }
+
+    /// Stops every proxy (a device was revoked): links, cookies and open
+    /// connections stop working; a later `open_preview` starts a new proxy
+    /// with a new cookie.
+    pub fn close_all(&self) {
+        for (_, proxy) in lock(&self.proxies).drain() {
+            proxy.close();
+        }
+    }
+
+    /// Stops the proxies of origins not in `live`, the agents' previews.
+    pub fn retain(&self, live: &HashSet<Origin>) {
+        lock(&self.proxies).retain(|origin, proxy| {
+            let keep = live.contains(origin);
+            if !keep {
+                proxy.close();
+            }
+            keep
+        });
     }
 
     /// `open_preview`'s link to `path` on `upstream`, through its proxy,
@@ -70,22 +108,51 @@ impl Previews {
             match proxies.get(upstream) {
                 Some(proxy) => proxy.clone(),
                 None => {
-                    let proxy =
-                        start(self.ip, upstream.clone(), self.stop.clone()).map_err(|error| {
-                            not_ready(&format!("Could not start the preview: {error}"))
-                        })?;
+                    let proxy = start(
+                        self.ip,
+                        upstream.clone(),
+                        self.stop.clone(),
+                        self.admission.clone(),
+                    )
+                    .map_err(|error| not_ready(&format!("Could not start the preview: {error}")))?;
                     proxies.insert(upstream.clone(), proxy.clone());
                     proxy
                 }
             }
         };
         let token = new_grant().ok_or_else(|| not_ready("Could not make a preview link"))?;
-        lock(&proxy.tickets).issue(token.clone(), now_ms());
+        lock(&proxy.tickets).issue(token.clone(), Instant::now());
         Ok(proxy::entry_url(&proxy.origin, &token, path))
     }
 }
 
-fn start(ip: IpAddr, upstream: Origin, stop: Arc<AtomicBool>) -> std::io::Result<Arc<Proxy>> {
+/// A connection [`Admission`] let in, released when its thread ends.
+struct Admitted {
+    admission: Arc<Mutex<Admission>>,
+    peer: IpAddr,
+}
+
+impl Admitted {
+    fn new(admission: &Arc<Mutex<Admission>>, peer: IpAddr) -> Option<Self> {
+        lock(admission).admit(peer).then(|| Self {
+            admission: admission.clone(),
+            peer,
+        })
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        lock(&self.admission).release(self.peer);
+    }
+}
+
+fn start(
+    ip: IpAddr,
+    upstream: Origin,
+    stop: Arc<AtomicBool>,
+    admission: Arc<Mutex<Admission>>,
+) -> std::io::Result<Arc<Proxy>> {
     let listener = TcpListener::bind(SocketAddr::new(ip, 0))?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
@@ -96,23 +163,32 @@ fn start(ip: IpAddr, upstream: Origin, stop: Arc<AtomicBool>) -> std::io::Result
         cookie: proxy::cookie_name(address.port()),
         secret,
         tickets: Default::default(),
+        closed: AtomicBool::new(false),
     });
     let serving = proxy.clone();
     std::thread::Builder::new()
         .name("remote-preview-accept".into())
         .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Relaxed) && !serving.closed.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        let (proxy, stop) = (serving.clone(), stop.clone());
+                    Ok((stream, peer)) => {
+                        // Past the caps the connection closes here, threadless.
+                        let Some(admitted) = Admitted::new(&admission, peer.ip()) else {
+                            continue;
+                        };
+                        let proxy = serving.clone();
                         let _ = std::thread::Builder::new()
                             .name("remote-preview".into())
-                            .spawn(move || serve(stream, &proxy, &stop));
+                            .spawn(move || {
+                                let _admitted = admitted;
+                                serve(stream, &proxy);
+                            });
                     }
                     // `WouldBlock`: nobody is connecting; anything else is retried.
                     Err(_) => std::thread::sleep(TICK),
                 }
             }
+            serving.close();
         })?;
     Ok(proxy)
 }
@@ -165,11 +241,16 @@ fn prepare(stream: &TcpStream) -> bool {
         .is_ok()
 }
 
-/// Sends `response` and closes. What the browser still sends is read for a
-/// moment first: closing with unread bytes would reset the connection and
-/// could lose the response.
+/// Sends `response` and closes.
 fn answer(mut client: TcpStream, response: &[u8]) {
     let _ = client.write_all(response);
+    finish(&client);
+}
+
+/// Closes after a response. What the browser still sends is read for a
+/// moment first, and dropped: closing with unread bytes would reset the
+/// connection and could lose the response.
+fn finish(mut client: &TcpStream) {
     let _ = client.shutdown(Shutdown::Write);
     let until = Instant::now() + Duration::from_secs(1);
     let mut chunk = [0; 8 * 1024];
@@ -183,12 +264,13 @@ fn answer(mut client: TcpStream, response: &[u8]) {
     }
 }
 
-fn serve(mut client: TcpStream, proxy: &Proxy, stop: &Arc<AtomicBool>) {
-    if !prepare(&client) {
+fn serve(mut client: TcpStream, proxy: &Arc<Proxy>) {
+    let halt = &proxy.closed;
+    if halt.load(Ordering::Relaxed) || !prepare(&client) {
         return;
     }
     let bad = || proxy::plain(400, "Bad Request", "Bad request");
-    let Ok((buffer, end)) = read_head(&mut client, stop, REQUEST_WITHIN) else {
+    let Ok((buffer, end)) = read_head(&mut client, halt, REQUEST_WITHIN) else {
         return answer(client, &bad());
     };
     let Some(mut head) = proxy::parse_request(&buffer[..end]) else {
@@ -197,7 +279,7 @@ fn serve(mut client: TcpStream, proxy: &Proxy, stop: &Arc<AtomicBool>) {
     match proxy::route(proxy::target(&head)) {
         Route::BadEntry => return answer(client, &bad()),
         Route::Entry { token, next } => {
-            let response = if lock(&proxy.tickets).redeem(&token, now_ms()) {
+            let response = if lock(&proxy.tickets).redeem(&token, Instant::now()) {
                 proxy::enter(&proxy.cookie, &proxy.secret, &next)
             } else {
                 proxy::plain(
@@ -216,67 +298,193 @@ fn serve(mut client: TcpStream, proxy: &Proxy, stop: &Arc<AtomicBool>) {
             &proxy::plain(403, "Forbidden", "Open this preview from Osdy Code Go."),
         );
     }
+    // The framing is settled before the dev server is dialed: one with two
+    // readings could smuggle a second request past the checks above.
+    let upgrade = proxy::is_upgrade(&head);
+    let Some(body) = proxy::request_body(&head).filter(|body| !upgrade || body.is_done()) else {
+        return answer(client, &bad());
+    };
+    if upgrade && !proxy::allowed_origin(&head, &proxy.origin) {
+        return answer(
+            client,
+            &proxy::plain(
+                403,
+                "Forbidden",
+                "Only the preview's own pages may connect.",
+            ),
+        );
+    }
     let Some(mut upstream) = connect(&proxy.upstream).filter(prepare) else {
         return answer(client, &proxy::plain(502, "Bad Gateway", NOT_RUNNING));
     };
     proxy::rewrite_request(&mut head, &proxy.upstream, &proxy.origin);
-    if upstream
-        .write_all(&head.render())
-        .and_then(|()| upstream.write_all(&buffer[end..]))
-        .is_err()
-    {
+    if upstream.write_all(&head.render()).is_err() {
+        let _ = upstream.shutdown(Shutdown::Both);
         return answer(client, &proxy::plain(502, "Bad Gateway", NOT_RUNNING));
     }
-    // The request's body (or the WebSocket's frames) while the response comes.
-    let Ok(to_upstream) = upstream.try_clone() else {
-        return;
-    };
-    let (from_client, sending) = (client.try_clone(), stop.clone());
-    let _ = std::thread::Builder::new()
-        .name("remote-preview-send".into())
-        .spawn(move || {
-            if let Ok(from_client) = from_client {
-                pipe(&from_client, &to_upstream, &sending);
-            }
-            let _ = to_upstream.shutdown(Shutdown::Write);
-        });
-    let response = read_head(&mut upstream, stop, RESPONSE_WITHIN)
-        .ok()
-        .and_then(|(buffer, end)| {
-            let (head, status) = proxy::parse_response(&buffer[..end])?;
-            Some((head, status, buffer, end))
-        });
-    match response {
-        Some((mut head, status, buffer, end)) => {
-            proxy::rewrite_response(&mut head, status, &proxy.upstream, &proxy.origin);
-            if client
-                .write_all(&head.render())
-                .and_then(|()| client.write_all(&buffer[end..]))
-                .is_ok()
-            {
-                pipe(&upstream, &client, stop);
-            }
-        }
-        None => {
-            let _ = client.write_all(&proxy::plain(502, "Bad Gateway", NOT_RUNNING));
-        }
+    let after = &buffer[end..];
+    if upgrade {
+        tunnel(client, upstream, after, proxy);
+    } else {
+        relay(client, upstream, after, body, proxy);
     }
-    let _ = client.shutdown(Shutdown::Both);
-    let _ = upstream.shutdown(Shutdown::Both);
 }
 
-/// Copies `from` to `to` until either closes or `stop` is set.
-fn pipe(mut from: &TcpStream, mut to: &TcpStream, stop: &AtomicBool) {
+/// One request's body, and nothing after it, then the response; whatever
+/// else the browser sends is dropped.
+fn relay(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    after: &[u8],
+    mut body: Body,
+    proxy: &Arc<Proxy>,
+) {
+    let sent = body
+        .feed(after)
+        .map(|taken| upstream.write_all(&after[..taken]).is_ok());
+    if sent != Ok(true) {
+        let _ = upstream.shutdown(Shutdown::Both);
+        let response = if sent.is_err() {
+            proxy::plain(400, "Bad Request", "Bad request")
+        } else {
+            proxy::plain(502, "Bad Gateway", NOT_RUNNING)
+        };
+        return answer(client, &response);
+    }
+    if !body.is_done() {
+        // The rest of the body while the response comes: a dev server may
+        // answer before reading it all.
+        let (Ok(from), Ok(to)) = (client.try_clone(), upstream.try_clone()) else {
+            let _ = upstream.shutdown(Shutdown::Both);
+            return;
+        };
+        let sending = proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name("remote-preview-send".into())
+            .spawn(move || send_body(&from, &to, body, &sending.closed));
+    }
+    if let Some((head, rest, _)) = respond(&mut upstream, proxy) {
+        if client
+            .write_all(&head)
+            .and_then(|()| client.write_all(&rest))
+            .is_ok()
+        {
+            pipe(
+                &upstream,
+                &client,
+                &proxy.closed,
+                RESPONSE_WITHIN,
+                &Mutex::new(Instant::now()),
+            );
+        }
+    } else {
+        let _ = client.write_all(&proxy::plain(502, "Bad Gateway", NOT_RUNNING));
+    }
+    let _ = upstream.shutdown(Shutdown::Both);
+    finish(&client);
+}
+
+/// An upgrade: the WebSocket's bytes (`early`, those that came with the
+/// head, first) go both ways only once the dev server switched protocols
+/// (`101`); any other answer is relayed and the connection closed.
+fn tunnel(mut client: TcpStream, mut upstream: TcpStream, early: &[u8], proxy: &Arc<Proxy>) {
+    let Some((head, rest, status)) = respond(&mut upstream, proxy) else {
+        let _ = upstream.shutdown(Shutdown::Both);
+        return answer(client, &proxy::plain(502, "Bad Gateway", NOT_RUNNING));
+    };
+    let switched = status == 101;
+    let sent = client
+        .write_all(&head)
+        .and_then(|()| client.write_all(&rest))
+        .is_ok();
+    if sent && !switched {
+        pipe(
+            &upstream,
+            &client,
+            &proxy.closed,
+            RESPONSE_WITHIN,
+            &Mutex::new(Instant::now()),
+        );
+    } else if sent
+        && upstream.write_all(early).is_ok()
+        && let (Ok(from), Ok(to)) = (client.try_clone(), upstream.try_clone())
+    {
+        let active = Arc::new(Mutex::new(Instant::now()));
+        let (sending, sent_at) = (proxy.clone(), active.clone());
+        let _ = std::thread::Builder::new()
+            .name("remote-preview-send".into())
+            .spawn(move || {
+                pipe(&from, &to, &sending.closed, TUNNEL_IDLE, &sent_at);
+                let _ = from.shutdown(Shutdown::Both);
+                let _ = to.shutdown(Shutdown::Both);
+            });
+        pipe(&upstream, &client, &proxy.closed, TUNNEL_IDLE, &active);
+    }
+    let _ = upstream.shutdown(Shutdown::Both);
+    if switched {
+        let _ = client.shutdown(Shutdown::Both);
+    } else {
+        finish(&client);
+    }
+}
+
+/// The dev server's response head, rewritten for the browser, the bytes
+/// that came after it, and its status.
+fn respond(upstream: &mut TcpStream, proxy: &Proxy) -> Option<(Vec<u8>, Vec<u8>, u16)> {
+    let (buffer, end) = read_head(upstream, &proxy.closed, RESPONSE_WITHIN).ok()?;
+    let (mut head, status) = proxy::parse_response(&buffer[..end])?;
+    proxy::rewrite_response(&mut head, status, &proxy.upstream, &proxy.origin);
+    Some((head.render(), buffer[end..].to_vec(), status))
+}
+
+/// Copies what is left of `body` from `from` to `to`, and nothing after
+/// it. A bad chunk, or nothing for [`RESPONSE_WITHIN`], ends both.
+fn send_body(mut from: &TcpStream, mut to: &TcpStream, mut body: Body, halt: &AtomicBool) {
     let mut chunk = [0; 16 * 1024];
-    while !stop.load(Ordering::Relaxed) {
+    let mut active = Instant::now();
+    while !body.is_done() && !halt.load(Ordering::Relaxed) {
         match from.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
+                active = Instant::now();
+                let Ok(taken) = body.feed(&chunk[..read]) else {
+                    break;
+                };
+                if to.write_all(&chunk[..taken]).is_err() {
+                    return;
+                }
+            }
+            Err(error) if waiting(&error) && active.elapsed() < RESPONSE_WITHIN => {}
+            Err(_) => break,
+        }
+    }
+    if !body.is_done() {
+        let _ = from.shutdown(Shutdown::Both);
+        let _ = to.shutdown(Shutdown::Both);
+    }
+}
+
+/// Copies `from` to `to` until either closes, `halt` is set, or no bytes
+/// went for `idle` (`active` is when they last did, shared by both
+/// directions of a WebSocket).
+fn pipe(
+    mut from: &TcpStream,
+    mut to: &TcpStream,
+    halt: &AtomicBool,
+    idle: Duration,
+    active: &Mutex<Instant>,
+) {
+    let mut chunk = [0; 16 * 1024];
+    while !halt.load(Ordering::Relaxed) {
+        match from.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                *lock(active) = Instant::now();
                 if to.write_all(&chunk[..read]).is_err() {
                     break;
                 }
             }
-            Err(error) if waiting(&error) => {}
+            Err(error) if waiting(&error) && lock(active).elapsed() < idle => {}
             Err(_) => break,
         }
     }
@@ -310,6 +518,8 @@ mod tests {
                     let upgrade = head.contains("Upgrade: websocket");
                     let _ = heads.send(head);
                     if upgrade {
+                        // The echo stays open until the proxy closes it.
+                        stream.set_read_timeout(None).unwrap();
                         stream
                             .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
                             .unwrap();
@@ -333,6 +543,305 @@ mod tests {
         });
         let origin = Origin::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         (origin, received)
+    }
+
+    /// A dev server that records everything each connection sends (an
+    /// empty string for `open`'s probe) and, once it is quiet for a moment,
+    /// answers `200 ok`.
+    fn recorder() -> (Origin, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let sent = sent.clone();
+                std::thread::spawn(move || {
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(300)))
+                        .unwrap();
+                    let (mut bytes, mut chunk) = (Vec::new(), [0; 1024]);
+                    while let Ok(read) = stream.read(&mut chunk) {
+                        if read == 0 {
+                            break;
+                        }
+                        bytes.extend_from_slice(&chunk[..read]);
+                    }
+                    if !bytes.is_empty() {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                    let _ = sent.send(String::from_utf8_lossy(&bytes).into_owned());
+                });
+            }
+        });
+        let origin = Origin::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        (origin, received)
+    }
+
+    /// The next request a [`recorder`] received.
+    fn next_request(received: &mpsc::Receiver<String>) -> String {
+        loop {
+            let request = received.recv_timeout(Duration::from_secs(5)).unwrap();
+            if !request.is_empty() {
+                return request;
+            }
+        }
+    }
+
+    /// A proxy for `upstream` and its cookie, after `open`'s probe reached
+    /// the dev server.
+    fn entered(
+        previews: &Previews,
+        upstream: &Origin,
+        received: &mpsc::Receiver<String>,
+    ) -> (String, String) {
+        let (proxy, target) = split(&previews.open(upstream, "/").unwrap());
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), "");
+        let entered = get(&proxy, &target, "");
+        let cookie = entered
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .and_then(|cookie| cookie.split(';').next())
+            .unwrap()
+            .to_owned();
+        (proxy, cookie)
+    }
+
+    #[test]
+    fn ambiguous_or_unsupported_requests_get_400_before_the_dev_server_is_dialed() {
+        let (upstream, received) = recorder();
+        let (previews, _stop) = previews();
+        let (proxy, cookie) = entered(&previews, &upstream, &received);
+        for headers in [
+            "Content-Length: 5\r\nContent-Length: 5\r\n",
+            "Content-Length: 5\r\nContent-Length: 6\r\n",
+            "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+            "Transfer-Encoding: gzip\r\n",
+            "Transfer-Encoding: gzip, chunked\r\n",
+        ] {
+            let response = exchange(
+                &proxy,
+                &format!("POST / HTTP/1.1\r\nCookie: {cookie}\r\n{headers}\r\nhello"),
+            );
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{headers:?}: {response}"
+            );
+        }
+        for version in ["HTTP/1.2", "HTTP/1.10", "HTTP/2"] {
+            let response = exchange(
+                &proxy,
+                &format!("GET / {version}\r\nCookie: {cookie}\r\n\r\n"),
+            );
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{version}: {response}"
+            );
+        }
+        // Not even a connection reached the dev server.
+        assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
+    }
+
+    #[test]
+    fn nothing_after_a_requests_body_reaches_the_dev_server() {
+        let (upstream, received) = recorder();
+        let (previews, _stop) = previews();
+        let (proxy, cookie) = entered(&previews, &upstream, &received);
+        let host = upstream.authority();
+        for (framing, body) in [
+            ("", ""),
+            ("Content-Length: 5\r\n", "hello"),
+            (
+                "Transfer-Encoding: chunked\r\n",
+                "5\r\nhello\r\n0\r\nX-Trailer: t\r\n\r\n",
+            ),
+        ] {
+            let response = exchange(
+                &proxy,
+                &format!(
+                    "POST /a HTTP/1.1\r\nCookie: {cookie}\r\n{framing}\r\n{body}\
+                     GET /b HTTP/1.1\r\nCookie: {cookie}\r\n\r\n"
+                ),
+            );
+            assert_eq!(
+                response,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            );
+            assert_eq!(
+                next_request(&received),
+                format!(
+                    "POST /a HTTP/1.1\r\n{framing}Host: {host}\r\nConnection: close\r\n\r\n{body}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn an_upgrade_the_dev_server_refuses_is_answered_and_closed() {
+        let (upstream, received) = recorder();
+        let (previews, _stop) = previews();
+        let (proxy, cookie) = entered(&previews, &upstream, &received);
+        // The bytes after the head would be the WebSocket's: never sent
+        // without a `101`.
+        let response = exchange(
+            &proxy,
+            &format!(
+                "GET /hmr HTTP/1.1\r\n{UPGRADE}Cookie: {cookie}\r\nOrigin: http://{proxy}\r\n\r\nping"
+            ),
+        );
+        assert_eq!(
+            response,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        let request = next_request(&received);
+        assert!(request.starts_with("GET /hmr HTTP/1.1\r\n"), "{request}");
+        assert!(request.ends_with("\r\n\r\n"), "{request}");
+    }
+
+    #[test]
+    fn a_websocket_from_another_origin_is_forbidden() {
+        let (upstream, received) = recorder();
+        let (previews, _stop) = previews();
+        let (proxy, cookie) = entered(&previews, &upstream, &received);
+        for origin in ["http://evil.com", "null", "http://localhost:5173"] {
+            let response = get(
+                &proxy,
+                "/hmr",
+                &format!("{UPGRADE}Cookie: {cookie}\r\nOrigin: {origin}\r\n"),
+            );
+            assert!(
+                response.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "{origin}: {response}"
+            );
+        }
+        assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
+    }
+
+    #[test]
+    fn connections_past_a_peers_cap_close_at_once() {
+        let (upstream, _received) = recorder();
+        let (previews, _stop) = previews();
+        let (proxy, _) = split(&previews.open(&upstream, "/").unwrap());
+        // Connections that send nothing hold their slot.
+        let held: Vec<_> = (0..proxy::MAX_PER_PEER)
+            .map(|_| TcpStream::connect(&proxy).unwrap())
+            .collect();
+        let mut extra = TcpStream::connect(&proxy).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let closed = match extra.read(&mut [0; 64]) {
+            Ok(read) => read == 0,
+            Err(error) => !waiting(&error),
+        };
+        assert!(closed, "the connection past the cap stays open");
+        drop(held);
+        let answered = || {
+            let mut stream = TcpStream::connect(&proxy).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut response = String::new();
+            stream.write_all(b"GET / HTTP/1.1\r\n\r\n").is_ok()
+                && stream.read_to_string(&mut response).is_ok()
+                && response.starts_with("HTTP/1.1 403 Forbidden\r\n")
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !answered() {
+            assert!(Instant::now() < deadline, "no slot came free");
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// Waits until nothing listens at `proxy`.
+    fn assert_stops_listening(proxy: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(proxy).is_ok() {
+            assert!(Instant::now() < deadline, "the proxy still listens");
+            std::thread::sleep(TICK);
+        }
+    }
+
+    #[test]
+    fn closing_all_ends_the_proxies_their_cookies_and_their_websockets() {
+        let (upstream, _heads) = dev_server();
+        let (previews, _stop) = previews();
+        let (proxy, target) = split(&previews.open(&upstream, "/").unwrap());
+        let entered = get(&proxy, &target, "");
+        let cookie = entered
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .and_then(|cookie| cookie.split(';').next())
+            .unwrap()
+            .to_owned();
+        let mut socket = TcpStream::connect(&proxy).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket
+            .write_all(format!("GET /hmr HTTP/1.1\r\n{UPGRADE}Cookie: {cookie}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut head = vec![0; "HTTP/1.1 101 ".len()];
+        socket.read_exact(&mut head).unwrap();
+        assert_eq!(head, b"HTTP/1.1 101 ");
+
+        previews.close_all();
+        // The WebSocket ends, and the proxy with it.
+        let mut rest = Vec::new();
+        let ended = match socket.read_to_end(&mut rest) {
+            Ok(_) => true,
+            Err(error) => !waiting(&error),
+        };
+        assert!(ended, "the WebSocket is still open");
+        assert_stops_listening(&proxy);
+        // A new link gets a new proxy, where the old cookie doesn't work.
+        let (again, _) = split(&previews.open(&upstream, "/").unwrap());
+        let old = cookie.split_once('=').unwrap().1;
+        let port = again.rsplit(':').next().unwrap();
+        assert!(
+            get(
+                &again,
+                "/",
+                &format!("Cookie: osdy_preview_{port}={old}\r\n")
+            )
+            .starts_with("HTTP/1.1 403 Forbidden\r\n")
+        );
+    }
+
+    #[test]
+    fn a_proxy_retires_when_its_origin_leaves_the_previews() {
+        let (kept, _) = dev_server();
+        let (gone, _) = dev_server();
+        let (previews, _stop) = previews();
+        let (retired, _) = split(&previews.open(&gone, "/").unwrap());
+        let (proxy, target) = split(&previews.open(&kept, "/").unwrap());
+        previews.retain(&HashSet::from([kept.clone()]));
+        assert_stops_listening(&retired);
+        assert!(get(&proxy, &target, "").starts_with("HTTP/1.1 302 Found\r\n"));
+    }
+
+    #[test]
+    fn a_quiet_relay_ends_after_its_idle_time() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _quiet = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (from, _) = listener.accept().unwrap();
+        let _other = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (to, _) = listener.accept().unwrap();
+        assert!(prepare(&from));
+        let started = Instant::now();
+        let never = AtomicBool::new(false);
+        pipe(
+            &from,
+            &to,
+            &never,
+            Duration::from_millis(300),
+            &Mutex::new(Instant::now()),
+        );
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
     }
 
     fn previews() -> (Previews, Arc<AtomicBool>) {
@@ -409,6 +918,8 @@ mod tests {
             .to_owned();
         assert!(cookie.starts_with(&format!("osdy_preview_{port}=")));
         assert!(entered.contains("; Path=/; HttpOnly; SameSite=Lax\r\n"));
+        assert!(entered.contains("\r\nCache-Control: no-store\r\n"));
+        assert!(entered.contains("\r\nReferrer-Policy: no-referrer\r\n"));
         assert!(
             get(&proxy, &target, "").starts_with(forbidden),
             "single use"

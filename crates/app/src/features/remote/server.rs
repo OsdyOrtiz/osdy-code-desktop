@@ -429,6 +429,7 @@ pub struct Server {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
     connections: Connections,
+    previews: Arc<Previews>,
 }
 
 impl Server {
@@ -447,14 +448,21 @@ impl Server {
         let registry = connections.clone();
         // Preview proxies listen on the same address and stop with it.
         let previews = Arc::new(Previews::new(address.ip(), stop.clone()));
+        let accepting = previews.clone();
         std::thread::Builder::new()
             .name("remote-accept".into())
-            .spawn(move || accept(listener, &identity, &flag, registry, previews))?;
+            .spawn(move || accept(listener, &identity, &flag, registry, accepting))?;
         Ok(Self {
             address,
             stop,
             connections,
+            previews,
         })
+    }
+
+    /// The preview proxies, for retiring those no agent lists any more.
+    pub(super) fn previews(&self) -> &Previews {
+        &self.previews
     }
 
     /// Where it listens, with the port the system picked.
@@ -497,9 +505,16 @@ fn accept(
     previews: Arc<Previews>,
 ) {
     let mut next_id = 0;
+    let mut revocations = 0;
     while !stop.load(Ordering::Relaxed) {
         {
             let revoked = lock(&identity.shared.revoked);
+            // Preview cookies and links name no device: any revocation
+            // ends them all.
+            if revoked.len() != revocations {
+                revocations = revoked.len();
+                previews.close_all();
+            }
             if !revoked.is_empty() {
                 let now = Instant::now();
                 for conn in lock(&connections).values_mut() {
@@ -2823,6 +2838,31 @@ mod tests {
             ),
         ] {
             assert_eq!(ask("open_preview", params, answer), expected);
+        }
+    }
+
+    #[test]
+    fn revoking_a_device_closes_the_preview_proxies() {
+        let dir = folder("revoke-previews");
+        let (tx, _requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, shared, _, _) = start_with_inventory(&dir, tx);
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = gentle_core::remote::previews::Origin::parse(&format!(
+            "http://127.0.0.1:{}/",
+            live.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let url = server.previews().open(&origin, "/").unwrap();
+        let proxy = url["http://".len()..].split('/').next().unwrap().to_owned();
+        assert!(TcpStream::connect(&proxy).is_ok());
+        lock(&shared.revoked).insert("d1".into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(&proxy).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "the proxy outlived the revocation"
+            );
+            std::thread::sleep(TICK);
         }
     }
 

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
 use gentle_core::remote::pal::Pal;
+use gentle_core::remote::previews::Origin;
 use gentle_core::remote::protocol::{Agents, ErrorCode, Event, Method, Resumed, Session, Sessions};
 use gentle_core::remote::{sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
@@ -151,6 +152,27 @@ fn agent_previews(agent_id: &str, cx: &App) -> Option<Vec<String>> {
             .ok()
             .flatten()
     })
+}
+
+/// Stops the preview proxies of origins that left every agent's previews,
+/// so none keeps serving a port that another program may take.
+fn retire_previews(agents: &Agents, cx: &App) {
+    let Some(server) = cx
+        .try_global::<super::Bridge>()
+        .and_then(|bridge| bridge.server.as_ref())
+    else {
+        return;
+    };
+    let live = agents
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.tabs)
+        .flat_map(|tab| &tab.agents)
+        .filter_map(|agent| agent_previews(&agent.id, cx))
+        .flatten()
+        .filter_map(|url| Origin::parse(&url))
+        .collect();
+    server.previews().retain(&live);
 }
 
 fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
@@ -737,7 +759,9 @@ pub(super) async fn watch(cx: &mut AsyncApp, shared: Arc<Shared>) {
     loop {
         // Chrome events do not cover every backend or transcript change.
         cx.update(|cx| {
-            if let Some(Event::AgentsChanged { workspaces }) = inventory.observe(list(cx)) {
+            let agents = list(cx);
+            retire_previews(&agents, cx);
+            if let Some(Event::AgentsChanged { workspaces }) = inventory.observe(agents) {
                 shared.publish_inventory(workspaces);
             }
             refresh_transcripts(cx, &shared);
