@@ -68,6 +68,9 @@ pub enum Item {
         images: Vec<ImageRef>,
         #[serde(skip_serializing_if = "is_false")]
         truncated: bool,
+        /// A `gentle_ui` call's surface, once known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ui: Option<UiRef>,
     },
     /// A `!command`.
     Shell {
@@ -95,7 +98,35 @@ pub enum Item {
         /// Only the fields the desktop's card shows, for the types it knows.
         #[serde(skip_serializing_if = "Option::is_none")]
         details: Option<Value>,
+        /// A `gentle-ui.event` message's surface and version.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ui: Option<UiRef>,
     },
+}
+
+/// The generative UI surface an item belongs to (docs/remote-protocol.md,
+/// "Generative UI"): taken from the item's result details or call
+/// arguments, never from the cut `args` text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UiRef {
+    pub id: String,
+    /// What a `gentle_ui` call does to it; `None` on messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<UiAction>,
+    /// The version the item records, once it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    /// A template the user inserted: a new surface living at its message.
+    #[serde(skip_serializing_if = "is_false")]
+    pub inserted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiAction {
+    Show,
+    Update,
+    Close,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -234,15 +265,16 @@ fn item(item: &transcript::Item, digest: Digest) -> Item {
             output,
             duration_ms,
             images,
-            ..
+            details,
         } => {
-            let (args, args_cut) = head(&serde_json::to_string_pretty(args).unwrap_or_default());
+            let (args_text, args_cut) =
+                head(&serde_json::to_string_pretty(args).unwrap_or_default());
             let (output, output_cut) = tail(output);
             let (images, images_cut) = refs(images, digest);
             Item::Tool {
                 call_id: call_id.clone(),
                 name: name.clone(),
-                args,
+                args: args_text,
                 status: match status {
                     ToolStatus::Running => Status::Running,
                     ToolStatus::Done => Status::Done,
@@ -252,6 +284,9 @@ fn item(item: &transcript::Item, digest: Digest) -> Item {
                 duration_ms: *duration_ms,
                 images,
                 truncated: args_cut || output_cut || images_cut,
+                ui: (name == crate::genui::TOOL)
+                    .then(|| tool_ui(args, details))
+                    .flatten(),
             }
         }
         Source::Shell {
@@ -300,6 +335,9 @@ fn item(item: &transcript::Item, digest: Digest) -> Item {
                 truncated,
                 details: card_details(kind, details),
                 custom_type,
+                ui: (kind == crate::genui::EVENT_MESSAGE)
+                    .then(|| event_ui(details))
+                    .flatten(),
             }
         }
         Source::CommandOutput { notices, .. } => {
@@ -309,6 +347,49 @@ fn item(item: &transcript::Item, digest: Digest) -> Item {
     }
 }
 
+/// A `gentle_ui` call's surface: the id its result recorded, or for
+/// `update` and `close` the one its arguments name (a `show` may get
+/// another id than the one asked for).
+fn tool_ui(args: &Value, details: &Value) -> Option<UiRef> {
+    let action = match args.get("action")?.as_str()? {
+        "show" => UiAction::Show,
+        "update" => UiAction::Update,
+        "close" => UiAction::Close,
+        _ => return None,
+    };
+    let recorded = crate::genui::snapshot(details);
+    let id = match &recorded {
+        Some(snapshot) => snapshot.id.clone(),
+        None if action == UiAction::Show => return None,
+        None => args.get("id")?.as_str()?.to_owned(),
+    };
+    if !super::genui::valid_surface_id(&id) {
+        return None;
+    }
+    Some(UiRef {
+        id,
+        action: Some(action),
+        version: recorded.map(|snapshot| snapshot.version),
+        inserted: false,
+    })
+}
+
+/// A `gentle-ui.event` message's surface (a docs request's `surface`) and
+/// the version it records.
+fn event_ui(details: &Value) -> Option<UiRef> {
+    let id = details
+        .get("id")
+        .or_else(|| details.get("surface"))?
+        .as_str()
+        .filter(|id| super::genui::valid_surface_id(id))?;
+    Some(UiRef {
+        id: id.to_owned(),
+        action: None,
+        version: Some(details.get("version")?.as_u64()?),
+        inserted: details.get("inserted") == Some(&Value::Bool(true)),
+    })
+}
+
 fn message(text: &str) -> Item {
     let (text, truncated) = head(text);
     Item::Message {
@@ -316,6 +397,7 @@ fn message(text: &str) -> Item {
         truncated,
         custom_type: None,
         details: None,
+        ui: None,
     }
 }
 
@@ -463,7 +545,150 @@ mod tests {
             truncated: false,
             custom_type: None,
             details: None,
+            ui: None,
         }
+    }
+
+    fn gentle_ui(args: Value, status: ToolStatus, details: Value) -> transcript::Item {
+        transcript::Item::Tool {
+            call_id: "c".into(),
+            name: "gentle_ui".into(),
+            args,
+            status,
+            output: "ok".into(),
+            images: vec![],
+            details,
+            duration_ms: None,
+        }
+    }
+
+    fn ui_of(item: transcript::Item) -> Value {
+        json_of(&[item])[0]
+            .get("ui")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn gentle_ui_calls_name_their_surface_and_action() {
+        let done = ToolStatus::Done;
+        let running = ToolStatus::Running;
+        let surface = |id: &str, version: u64| json!({"id": id, "version": version, "kind": "table", "spec": {}});
+        // show: the result's id, which may differ from the one asked for.
+        assert_eq!(
+            ui_of(gentle_ui(
+                json!({"action": "show", "id": "taken"}),
+                done,
+                surface("ui-3", 1)
+            )),
+            json!({"id": "ui-3", "action": "show", "version": 1})
+        );
+        // A running show doesn't know its id yet.
+        assert_eq!(
+            ui_of(gentle_ui(
+                json!({"action": "show", "id": "board"}),
+                running,
+                Value::Null
+            )),
+            Value::Null
+        );
+        // update and close name it from their arguments while running.
+        assert_eq!(
+            ui_of(gentle_ui(
+                json!({"action": "update", "id": "board", "patch": {}}),
+                running,
+                Value::Null
+            )),
+            json!({"id": "board", "action": "update"})
+        );
+        assert_eq!(
+            ui_of(gentle_ui(
+                json!({"action": "update", "id": "board"}),
+                done,
+                surface("board", 4)
+            )),
+            json!({"id": "board", "action": "update", "version": 4})
+        );
+        assert_eq!(
+            ui_of(gentle_ui(
+                json!({"action": "close", "id": "board"}),
+                done,
+                json!({"id": "board", "version": 4, "kind": "table", "spec": null, "closed": true})
+            )),
+            json!({"id": "board", "action": "close", "version": 4})
+        );
+        // Unknown action, an id that isn't a surface id, a failed call
+        // without a result, or another tool: no ui.
+        for item in [
+            gentle_ui(json!({"action": "fly", "id": "board"}), done, Value::Null),
+            gentle_ui(json!({"id": "board"}), done, Value::Null),
+            gentle_ui(
+                json!({"action": "update", "id": "Not A Slug"}),
+                running,
+                Value::Null,
+            ),
+            gentle_ui(json!({"action": "update"}), ToolStatus::Failed, Value::Null),
+            gentle_ui(json!("not an object"), done, Value::Null),
+            tool_with(vec![]),
+        ] {
+            assert_eq!(ui_of(item), Value::Null);
+        }
+        // The args text keeps its old form.
+        let sent = json_of(&[gentle_ui(
+            json!({"action": "update", "id": "b"}),
+            running,
+            Value::Null,
+        )]);
+        assert_eq!(
+            sent[0]["args"],
+            "{\n  \"action\": \"update\",\n  \"id\": \"b\"\n}"
+        );
+    }
+
+    #[test]
+    fn gentle_ui_event_messages_name_their_surface_and_version() {
+        let event = |details: Value| transcript::Item::Custom {
+            kind: "gentle-ui.event".into(),
+            text: "The user edited".into(),
+            details,
+        };
+        assert_eq!(
+            json_of(
+                &[event(json!({"id": "board", "version": 5, "kind": "kanban",
+                "spec": {"columns": []}, "changes": [], "summary": [], "baseVersion": 4}))]
+            ),
+            json!([{"kind": "message", "text": "The user edited", "type": "gentle-ui.event",
+                    "ui": {"id": "board", "version": 5}}])
+        );
+        assert_eq!(
+            ui_of(event(
+                json!({"id": "tpl", "version": 1, "inserted": true, "spec": {}})
+            )),
+            json!({"id": "tpl", "version": 1, "inserted": true})
+        );
+        // A docs request names the surface it is about.
+        assert_eq!(
+            ui_of(event(
+                json!({"request": "docs", "surface": "board", "version": 5})
+            )),
+            json!({"id": "board", "version": 5})
+        );
+        for details in [
+            json!({"id": "board"}),
+            json!({"version": 5}),
+            json!({"id": "", "version": 5}),
+            json!({"id": "board", "version": "5"}),
+            Value::Null,
+        ] {
+            assert_eq!(ui_of(event(details.clone())), Value::Null, "{details}");
+        }
+        // Another extension's message with the same fields: no ui.
+        let other = transcript::Item::Custom {
+            kind: "other.thing".into(),
+            text: "x".into(),
+            details: json!({"id": "board", "version": 5}),
+        };
+        assert_eq!(ui_of(other), Value::Null);
     }
 
     #[test]

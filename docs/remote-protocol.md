@@ -107,6 +107,8 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `engram_unignore` | `agentId` | `SyncDone`: the Memory screen's Stop ignoring for the agent's folder (see Engram) | `bad_request`, `not_found`, `not_ready` |
 | `list_previews` | `agentId` | `{previews: [Preview]}`: the local dev servers the agent started, newest first, at most 16 (see Previews) | `bad_request`, `not_found`, `not_ready` |
 | `open_preview` | `agentId`, `previewId` (a `Preview.id`) | `{url}`: a one-time link to that dev server through the desktop, for the phone's system browser (see Previews) | `bad_request`, `not_found`, `not_ready` |
+| `genui_surfaces` | `agentId`, `id?` (a `Surface.id`: only that surface) | `{surfaces: [Surface]}`: the agent's generative UI surfaces at their current version, as the desktop holds them (see Generative UI) | `bad_request`, `not_found`, `not_ready` |
+| `genui_event` | `agentId`, `id` (a `Surface.id`), `version` (the surface version the edits are based on), `changes: [any]`, `summary: [string] \| string`, `spec: object`, `note?: string` | `{ok: true, current: Surface}` or `{ok: false, error}`: the extension's answer to the user's edits, sent as the desktop's own surfaces send them (see Generative UI) | `bad_request`, `not_found`, `not_ready`, `unsupported` |
 | `upload_begin` | `agentId`, `name` (the file's name on the phone), `size` (bytes, at most 104857600) | `{uploadId, chunkSize}` (`chunkSize`: most decoded bytes per chunk, 524288) | `bad_request`, `not_ready` |
 | `upload_chunk` | `uploadId`, `offset` (bytes received so far), `data` (base64, at most `chunkSize` bytes decoded) | `{received}` (bytes received so far) | `bad_request`, `not_found`, `not_ready` |
 | `upload_end` | `uploadId` | `{kind: "image" \| "file", name, size}` | `bad_request`, `not_found`, `not_ready` |
@@ -323,6 +325,35 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 {"id":"v3","error":{"code":"not_ready","message":"The dev server is not running"}}
 ```
 
+### Generative UI
+
+The agent shows interactive surfaces in the conversation with the `gentle_ui` tool (from the `gentle-ui` extension the desktop ships): `diagram`, `table`, `form`, `checklist`, `kanban`, `chart`, `sequence`, `erd`, `state`, `timeline`, `html` and `review`. The desktop keeps no copy of its own: every version of a surface is a `gentle_ui` tool result's or a `gentle-ui.event` message's details, and the desktop rebuilds the surfaces from the conversation. The phone gets the same thing: it never rebuilds a surface from `args` (cut at 16 KiB, and an `update` holds only a patch). `genui_surfaces` and `genui_event` need authentication but not a subscription, and take an object; unknown fields are ignored, and positional `params` return `bad_request`.
+
+**Which item is a surface.** A `tool` item whose `name` is `gentle_ui` carries `ui: {id, action, version?}`: the surface it shows (`action: "show"`), changes (`"update"`) or closes (`"close"`), and the version its result holds once it has one. While a `show` call runs, its surface's id isn't known yet (the extension may pick another id than the one asked for), so `ui` appears once the result arrives; `update` and `close` name it from the start. `ui` is omitted while the id or the action is unknown (a `show` without a result, an unknown `action`, an `id` that isn't a surface id); a failed `update` or `close` keeps its `ui`, without `version`. A `message` item whose `type` is `gentle-ui.event` (the user's edits, a docs request, or a template the user inserted) carries `ui: {id, version, inserted?: true}`: the surface and the version it records (for a docs request, the version it was about); `inserted: true` marks a template the user inserted, a new surface that lives at that message. The desktop draws each surface's live card at its latest `gentle_ui` item (or at its `inserted` message when it has no `gentle_ui` item after it) and a quiet line at the earlier ones; the phone can do the same with these fields.
+
+**Snapshots.** `genui_surfaces` returns the agent's surfaces in the order they first appeared in its conversation, each at its latest version (see **Surface**). A surface the agent closed stays in the list with `closed: true` and `spec: null`. With `id`, the list holds only that surface; an `id` the conversation doesn't have returns `not_found` (`No surface <id>`). The desktop adds `export` for the kinds it exports: `svg` (the desktop's own drawing, light colors) for `diagram` and `chart`, and `mermaid` for `diagram`, `sequence`, `erd`, `state` and `timeline`, so the phone needn't lay them out itself; an export is left out when the spec doesn't parse. The phone asks again when a `ui` item with a newer `version` arrives in a `patch`.
+
+**Limits.** A result that doesn't fit the 1 MiB frame first loses every `export`; if it still doesn't fit, the largest specs are dropped one by one (`spec: null` with `truncated: true` on that surface) until it does. The phone then asks for a truncated surface alone with `id`: an `html` spec, the largest kind, holds at most 512 KiB of page and fits a frame on its own. A surface that can't fit even alone comes back truncated; the phone shows it as unavailable. A list that can't fit even without specs returns `not_ready`.
+
+**Edits.** `genui_event` sends the user's edits to the agent as the desktop's surfaces send them: the desktop builds the same `/gentle-ui:event {id, version, changes, summary, spec, note?}` extension command and runs it the same way, never as a chat prompt (no user turn is added; the extension records the edits in the conversation as a `gentle-ui.event` message for the agent). `id` matches `^[a-z0-9][a-z0-9_-]{0,63}$`; `version` is a non-negative integer, the surface version the edits were made on; `changes` is an array, the kind's change records as the desktop's surfaces make them (such as a kanban's `{op: "order", column, cards}`, or `{op: "message", text}` and `{op: "context", …}` for `html`); `summary` is the lines the agent reads about the edits, an array of strings (a single string is taken as one line), at most 16 KiB in total; `spec` is the whole edited spec, an object (for `html`, whose spec the user doesn't edit, any object; the extension keeps the agent's); `note` is the user's optional note for the agent, at most 16 KiB. Anything else returns `bad_request`. The desktop then waits up to 15 seconds for the extension's answer:
+
+- `{ok: true, current}`: the extension took the edits; `current` is the surface at its new version (or at the same one, for `html` context and docs requests, which don't change the spec). `current.spec` is the one the conversation records for that version; when that record hasn't reached the desktop yet, it is the `spec` the phone sent (the extension's normalized copy follows in the conversation).
+- `{ok: false, error}`: the extension refused them, with its reason (in English): the agent changed the surface meanwhile (`version` is stale; the phone shows the error and the newer version, from `genui_surfaces`, and lets the user send again), the agent no longer has that surface open, or the spec is invalid. Nothing was recorded.
+
+An unknown agent returns `not_found` (`No agent <id>`); an agent whose Gentle Shell isn't ready, a command that can't be written or isn't run, or no answer within the 15 seconds returns `not_ready` (after a timeout, the edits may still arrive: the phone reads `genui_surfaces` again); an agent whose Gentle Shell doesn't list the `gentle-ui:event` command (the extension is missing or turned off) returns `unsupported`, and nothing is sent. Edits can be sent while the agent works, as on the desktop: the extension delivers them to the agent as steering.
+
+```json
+{"event":"patch","data":{"agentId":"a3","epoch":2,"from":12,"items":[{"kind":"tool","callId":"c9","name":"gentle_ui","args":"{\n  \"action\": \"show\",\n  \"kind\": \"kanban\", …","status":"done","output":"Kanban \"Sprint\" (sprint, v1): …","ui":{"id":"sprint","action":"show","version":1}}],"running":true}}
+{"id":"g1","method":"genui_surfaces","params":{"agentId":"a3"}}
+{"id":"g1","result":{"surfaces":[{"id":"arch","version":3,"kind":"diagram","title":"Checkout","spec":{"nodes":[{"id":"api","label":"API"}],"edges":[]},"export":{"svg":"<svg …</svg>","mermaid":"flowchart TB\n  …"}},{"id":"sprint","version":1,"kind":"kanban","title":"Sprint","spec":{"columns":[…]}},{"id":"ui-1","version":2,"kind":"table","spec":null,"closed":true}]}}
+{"id":"g2","method":"genui_event","params":{"agentId":"a3","id":"sprint","version":1,"changes":[{"op":"order","column":"doing","cards":["login"]}],"summary":["Moved \"Login\" to In progress"],"spec":{"columns":[…]}}}
+{"id":"g2","result":{"ok":true,"current":{"id":"sprint","version":2,"kind":"kanban","title":"Sprint","spec":{"columns":[…]}}}}
+{"id":"g3","method":"genui_event","params":{"agentId":"a3","id":"sprint","version":1,"changes":[],"summary":[],"spec":{"columns":[…]}}}
+{"id":"g3","result":{"ok":false,"error":"The agent changed this board meanwhile (now v2); review your edits on it and send again."}}
+{"id":"g4","method":"genui_event","params":{"agentId":"a3","id":"Sprint!","version":1,"changes":[],"summary":[],"spec":{}}}
+{"id":"g4","error":{"code":"bad_request","message":"id must match ^[a-z0-9][a-z0-9_-]{0,63}$"}}
+```
+
 ### Images
 
 The phone shows the conversation's images as the desktop does: the images you attached to a message, the ones a tool returned (a page screenshot) and the ones an assistant answer embeds in its Markdown (`![alt](src)`). Items never carry image bytes: `user` and `tool` items name their images with `images: [ImageRef]`, and `transcript_image` downloads one in chunks, as `pal_sprite` does. It needs authentication but not a subscription.
@@ -517,6 +548,10 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 
 **Preview:** `{id, url}`, a dev server the agent started: `id` is opaque, `url` the loopback `http` URL it printed (see Previews).
 
+**Surface:** `{id, version, kind, title?, spec, closed?: true, export?: {svg?: string, mermaid?: string}, truncated?: true}`, one generative UI surface at one version (see Generative UI). `kind` is one of the `gentle_ui` kinds (`diagram` when the extension recorded none); `title` is omitted when empty; `spec` is the kind's spec as the extension recorded it (`null` when `closed` or `truncated`). `export` appears for the kinds the desktop exports, with the formats that rendered. `truncated` means the spec was left out to fit the frame.
+
+**UiRef:** the `ui` field of `gentle_ui` tool items, `{id, action: "show" | "update" | "close", version?}`, and of `gentle-ui.event` message items, `{id, version, inserted?: true}` (see Generative UI).
+
 **ImageRef:** `{id, mime, size}`, an image of a `user` or `tool` item: `id` is the SHA-256 of its bytes (lowercase hex), `mime` its type detected from the bytes, `size` its byte count; `transcript_image` downloads it (see Images).
 
 **Workspace:** `{id, name, root, tabs: [Tab]}`
@@ -563,10 +598,10 @@ For a truncated select, the phone sends the option text exactly as received and 
 | --- | --- |
 | `user` | `text`, `images?: [ImageRef]` (the attached images) |
 | `assistant` | `blocks: [{type: "text" \| "thinking", text}]`, `streaming`, `error?` |
-| `tool` | `callId`, `name`, `args` (pretty JSON as text), `status: "running" \| "done" \| "failed"`, `output`, `durationMs?`, `images?: [ImageRef]` (the images in its result) |
+| `tool` | `callId`, `name`, `args` (pretty JSON as text), `status: "running" \| "done" \| "failed"`, `output`, `durationMs?`, `images?: [ImageRef]` (the images in its result), `ui?: UiRef` (`gentle_ui` calls: the surface it shows, updates or closes) |
 | `shell` | `command`, `output`, `status: "running" \| "done" \| "failed"` |
 | `notice` | `severity: "info" \| "warning" \| "error"`, `text` |
-| `message` | `text`: a visible extension message or a command's output; `type?`: the extension's message type (`customType`, such as `gentle-jobs.notice`), absent for command output; `details?`: for the types the desktop draws as a card, only the fields its card shows (`gentle-jobs.notice`: `{gentleJobs: {label?, command?, status?, exitCode?, kind?, event?}}`; `gentle-agents.result`, `gentle-agents.message`, `gentle-agents.orchestrator-message`: `{gentleAgents: {agent?, status?}}`) |
+| `message` | `text`: a visible extension message or a command's output; `type?`: the extension's message type (`customType`, such as `gentle-jobs.notice`), absent for command output; `details?`: for the types the desktop draws as a card, only the fields its card shows (`gentle-jobs.notice`: `{gentleJobs: {label?, command?, status?, exitCode?, kind?, event?}}`; `gentle-agents.result`, `gentle-agents.message`, `gentle-agents.orchestrator-message`: `{gentleAgents: {agent?, status?}}`); `ui?: UiRef`: for `gentle-ui.event`, the surface and version it records |
 
 A text over 16 KiB is cut and its item gets `truncated: true`, as does an item with more than 8 images (it keeps the first 8; see Images). Outputs (`tool` and `shell`) keep their end, where errors and summaries are; every other text keeps its start. A finished assistant message that only announced tool calls isn't sent, as the window doesn't show it either.
 
@@ -576,7 +611,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`, as does an item w
 | --- | --- |
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
-| `not_found` | The workspace, tab, agent, session, job, request, profile, Engram memory, preview, conversation image or Pal sprite doesn't exist. |
+| `not_found` | The workspace, tab, agent, session, job, request, profile, Engram memory, preview, generative UI surface, conversation image or Pal sprite doesn't exist. |
 | `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; a preview's dev server isn't running; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |
@@ -587,5 +622,5 @@ A text over 16 KiB is cut and its item gets `truncated: true`, as does an item w
 ## Compatibility
 
 - **Within v1**, the desktop may add methods, events, fields and item kinds. The phone ignores events and fields it doesn't know, and shows an unknown item kind as a placeholder.
-- **Newer methods on an older desktop:** a desktop without `usage_stats`, `new_session`, `get_profiles` or `profile_action` answers them with `unknown_method`; the phone then keeps the usage button, the new-session action and the profiles section and, when used, says to update the desktop. A desktop without the Pal never sends `pal` (and answers `pal_sprite` with `unknown_method`), so the phone keeps its own logo. A desktop without conversation images sends no `images` and answers `transcript_image` with `unknown_method`; the phone then shows an assistant Markdown image as its alt text and says to update the desktop. Older phones ignore `images`.
+- **Newer methods on an older desktop:** a desktop without `usage_stats`, `new_session`, `get_profiles` or `profile_action` answers them with `unknown_method`; the phone then keeps the usage button, the new-session action and the profiles section and, when used, says to update the desktop. A desktop without the Pal never sends `pal` (and answers `pal_sprite` with `unknown_method`), so the phone keeps its own logo. A desktop without conversation images sends no `images` and answers `transcript_image` with `unknown_method`; the phone then shows an assistant Markdown image as its alt text and says to update the desktop. Older phones ignore `images`. A desktop without generative UI for the phone sends no `ui` and answers `genui_surfaces` and `genui_event` with `unknown_method`; the phone then shows `gentle_ui` items as ordinary tool steps and says to update the desktop. Older phones ignore `ui`.
 - **Removing something or changing its meaning** is a new version: the desktop answers older phones with `unsupported_protocol`, and the phone asks the user to update.

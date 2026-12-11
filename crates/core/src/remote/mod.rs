@@ -8,6 +8,7 @@ pub mod composer;
 pub mod devices;
 pub mod engram;
 pub mod folders;
+pub mod genui;
 pub mod git;
 pub mod images;
 pub mod inventory;

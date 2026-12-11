@@ -193,6 +193,7 @@ mod tests {
                     truncated: false,
                     custom_type: None,
                     details: None,
+                    ui: None,
                 })
                 .collect(),
             running,
@@ -304,6 +305,7 @@ mod tests {
             truncated: false,
             custom_type: None,
             details: None,
+            ui: None,
         };
         assert_eq!(
             follow(&mut sub, changed, now),

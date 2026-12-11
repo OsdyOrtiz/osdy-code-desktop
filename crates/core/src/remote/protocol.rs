@@ -14,6 +14,7 @@ use super::activity::{Activity, valid_id};
 use super::composer::{Composer, Model};
 use super::engram;
 use super::folders;
+use super::genui;
 use super::git::Git;
 use super::images;
 use super::pal::Pal;
@@ -228,6 +229,16 @@ pub enum Method {
     OpenPreview {
         agent_id: String,
         preview_id: String,
+    },
+    /// The agent's generative UI surfaces; `id`: only that one.
+    GenuiSurfaces {
+        agent_id: String,
+        id: Option<String>,
+    },
+    /// The user's edits to a surface, for the extension.
+    GenuiEvent {
+        agent_id: String,
+        event: genui::Event,
     },
     /// `size` is at most [`uploads::MAX_UPLOAD_BYTES`].
     UploadBegin {
@@ -620,6 +631,16 @@ impl Method {
                     agent_id,
                     preview_id,
                 }
+            }
+            "genui_surfaces" => {
+                let (agent_id, id) =
+                    genui::parse_surfaces(params).map_err(|message| bad(&message))?;
+                Self::GenuiSurfaces { agent_id, id }
+            }
+            "genui_event" => {
+                let (agent_id, event) =
+                    genui::parse_event(params).map_err(|message| bad(&message))?;
+                Self::GenuiEvent { agent_id, event }
             }
             "upload_begin" => {
                 let UploadBeginParams {
@@ -1663,6 +1684,35 @@ mod tests {
                 },
             ),
             (
+                json!({"id": "1", "method": "genui_surfaces", "params": {"agentId": "a1"}}),
+                Method::GenuiSurfaces {
+                    agent_id: "a1".into(),
+                    id: None,
+                },
+            ),
+            (
+                json!({"id": "1", "method": "genui_surfaces", "params": {"agentId": "a1", "id": "ui-2"}}),
+                Method::GenuiSurfaces {
+                    agent_id: "a1".into(),
+                    id: Some("ui-2".into()),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "genui_event", "params": {"agentId": "a1", "id": "ui-2",
+                    "version": 3, "changes": [], "summary": ["Sorted"], "spec": {"rows": []}, "note": "n"}}),
+                Method::GenuiEvent {
+                    agent_id: "a1".into(),
+                    event: genui::Event {
+                        id: "ui-2".into(),
+                        version: 3,
+                        changes: vec![],
+                        summary: vec!["Sorted".into()],
+                        spec: json!({"rows": []}),
+                        note: Some("n".into()),
+                    },
+                },
+            ),
+            (
                 json!({"id": "1", "method": "set_model", "params": {"agentId": "a1", "model": "gpt-5"}}),
                 Method::SetModel {
                     agent_id: "a1".into(),
@@ -1829,6 +1879,36 @@ mod tests {
             assert_eq!(error.id.as_deref(), Some("p"), "{method} {params}");
             assert_eq!(error.code, ErrorCode::BadRequest, "{method} {params}");
         }
+    }
+
+    #[test]
+    fn genui_methods_reject_malformed_params() {
+        for (method, params) in [
+            ("genui_surfaces", json!(["a1"])),
+            ("genui_surfaces", json!(null)),
+            ("genui_surfaces", json!({})),
+            (
+                "genui_surfaces",
+                json!({"agentId": "a1", "id": "Not a slug"}),
+            ),
+            ("genui_event", json!(["a1", "ui-1", 1, [], [], {}])),
+            ("genui_event", json!(null)),
+            (
+                "genui_event",
+                json!({"agentId": "a1", "id": "ui-1", "version": 1, "changes": [], "summary": [], "spec": []}),
+            ),
+            (
+                "genui_event",
+                json!({"agentId": "a1", "id": "ui-1", "version": -1, "changes": [], "summary": [], "spec": {}}),
+            ),
+        ] {
+            let error = parse(json!({"id": "g", "method": method, "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("g"), "{method} {params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{method} {params}");
+        }
+        // Omitted params are not an object either.
+        let error = Request::parse(r#"{"id":"g","method":"genui_surfaces"}"#).unwrap_err();
+        assert_eq!(error.message, "params must be an object");
     }
 
     #[test]
@@ -2939,6 +3019,7 @@ mod tests {
             truncated: false,
             custom_type: None,
             details: None,
+            ui: None,
         }];
         assert_eq!(
             frame_value(
