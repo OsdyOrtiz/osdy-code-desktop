@@ -503,7 +503,7 @@ impl BrowserView {
         }
     }
 
-    fn end_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::features) fn end_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(agent) = self.agent.take() {
             agent.close_window(cx);
             agent.session.read(cx).shutdown_backend();

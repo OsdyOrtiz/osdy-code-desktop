@@ -203,13 +203,17 @@ impl Pane {
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
-        let (running, needs_you, background) =
+        let (mut running, needs_you, background) =
             self.session
                 .as_ref()
                 .map_or((false, false, Background::default()), |s| {
                     let s = s.read(cx);
                     (s.is_running(), s.needs_you(), s.background())
                 });
+        // A canvas's or browser's agent floats in it instead of being the pane's.
+        running |= self
+            .floating_agent(cx)
+            .is_some_and(|s| s.read(cx).is_running());
         let changed = title != self.title
             || running != self.running
             || needs_you != self.needs_you
@@ -219,6 +223,17 @@ impl Pane {
         self.needs_you = needs_you;
         self.background = background;
         changed
+    }
+
+    /// The agent floating in a canvas or browser pane, once opened.
+    fn floating_agent(&self, cx: &App) -> Option<Entity<SessionView>> {
+        let view = &self.item.view;
+        (view.clone().downcast::<CanvasView>().ok())
+            .and_then(|canvas| canvas.read(cx).agent_session())
+            .or_else(|| {
+                (view.clone().downcast::<BrowserView>().ok())
+                    .and_then(|browser| browser.read(cx).agent_session())
+            })
     }
 }
 

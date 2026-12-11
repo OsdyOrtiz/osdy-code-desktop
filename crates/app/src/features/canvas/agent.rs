@@ -177,6 +177,18 @@ impl CanvasView {
         self.agent.as_ref().map(|agent| agent.session.clone())
     }
 
+    /// An agent over the canvas whose backend never starts.
+    #[cfg(test)]
+    pub(in crate::features) fn test_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SessionView> {
+        let session = cx.new(|cx| SessionView::new(self.cwd.clone(), None, window, cx, false));
+        self.agent = Some(FloatingAgent::new(session.clone(), false));
+        session
+    }
+
     /// The conversation to resume when the agent opens (saved with the pane).
     pub fn resume_agent(&mut self, session: PathBuf) {
         self.agent_resume = Some(session);
