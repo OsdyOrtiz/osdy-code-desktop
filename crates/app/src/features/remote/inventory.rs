@@ -140,6 +140,61 @@ fn conversation_image(agent_id: &str, image: &str, cx: &App) -> InventoryReply {
         .unwrap_or_else(|| no_agent(agent_id))
 }
 
+/// `genui_surfaces`: the agent's generative UI surfaces at their latest
+/// version, rebuilt from its conversation as the desktop's own are.
+fn genui_surfaces(agent_id: &str, id: Option<&str>, cx: &App) -> InventoryReply {
+    let found = windows(cx).into_iter().find_map(|handle| {
+        handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                let workspace = workspace(root.read(cx))?;
+                let session = workspace.read(cx).remote_session(agent_id)?.read(cx);
+                let (items, ..) = session.remote_transcript();
+                Some(gentle_core::remote::genui::latest(items))
+            })
+            .ok()
+            .flatten()
+    });
+    let Some(mut surfaces) = found else {
+        return no_agent(agent_id);
+    };
+    if let Some(id) = id {
+        surfaces.retain(|surface| surface.id == id);
+        if surfaces.is_empty() {
+            return InventoryReply::Error(ErrorCode::NotFound, format!("No surface {id}"));
+        }
+    }
+    InventoryReply::GenuiSurfaces(surfaces)
+}
+
+/// `genui_event`: the user's edits through the agent's extension, answered
+/// once it does (or doesn't in time).
+fn genui_event(ask: InventoryAsk, cx: &mut App) {
+    let InventoryOp::GenuiEvent { agent_id, .. } = &ask.op else {
+        unreachable!("only generative UI events are dispatched here")
+    };
+    let Some((handle, session)) = agent_session(agent_id, cx) else {
+        let _ = ask.answer.send(no_agent(agent_id));
+        return;
+    };
+    // The extension answers later than the GPUI wait; the session bounds it.
+    if !ask.begin_scan() {
+        return;
+    }
+    let InventoryAsk {
+        op: InventoryOp::GenuiEvent { event, .. },
+        answer,
+        ..
+    } = ask
+    else {
+        unreachable!()
+    };
+    let _ = handle.update(cx, |_, _, cx| {
+        session.update(cx, |session, cx| {
+            session.remote_genui_event(event, answer, cx);
+        })
+    });
+}
+
 /// The dev-server URLs the agent printed (`list_previews`, `open_preview`).
 fn agent_previews(agent_id: &str, cx: &App) -> Option<Vec<String>> {
     windows(cx).into_iter().find_map(|handle| {
@@ -727,6 +782,11 @@ pub(super) async fn answer(
                     ref agent_id,
                     ref image,
                 } => conversation_image(agent_id, image, cx),
+                InventoryOp::GenuiSurfaces {
+                    ref agent_id,
+                    ref id,
+                } => genui_surfaces(agent_id, id.as_deref(), cx),
+                InventoryOp::GenuiEvent { .. } => return genui_event(ask, cx),
                 InventoryOp::AgentFolder { ref agent_id } => match agent_cwd(agent_id, cx) {
                     Some(cwd) => InventoryReply::AgentFolder(cwd),
                     None => no_agent(agent_id),

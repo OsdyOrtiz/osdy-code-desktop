@@ -328,16 +328,18 @@ impl SessionView {
                 if key == gentle_core::genui::OUTCOME_WIDGET {
                     // The generative UI extension's answer to sent edits;
                     // its clearing record carries no lines.
-                    if let Some(line) = lines.as_ref().and_then(|l| l.first())
-                        && let Some(error) = self.genui.outcome(line, cx)
-                    {
-                        self.toast(
-                            Notification::warning(
-                                t("The template couldn't be inserted: {error}")
-                                    .replace("{error}", &error),
-                            ),
-                            cx,
-                        );
+                    if let Some(line) = lines.as_ref().and_then(|l| l.first()) {
+                        // A phone's edits hear it too (`genui_event`).
+                        self.remote_genui_outcome(line);
+                        if let Some(error) = self.genui.outcome(line, cx) {
+                            self.toast(
+                                Notification::warning(
+                                    t("The template couldn't be inserted: {error}")
+                                        .replace("{error}", &error),
+                                ),
+                                cx,
+                            );
+                        }
                     }
                 } else if key == "gentle-agents" {
                     let next = lines.and_then(|l| gentle_core::activity::parse(&l));

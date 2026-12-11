@@ -1809,6 +1809,127 @@ impl SessionView {
 /// Where a phone's request hears its answer.
 pub(super) type RemoteReply = std::sync::mpsc::Sender<crate::features::remote::InventoryReply>;
 
+/// A phone's `genui_event` waiting for the extension's outcome line.
+pub(super) struct GenUiWait {
+    seq: u64,
+    event: gentle_core::remote::genui::Event,
+    reply: RemoteReply,
+}
+
+/// The phone's generative UI edits on their way, oldest first: the
+/// extension answers each `/gentle-ui:event` in order.
+#[derive(Default)]
+pub(super) struct RemoteGenUi {
+    waits: Vec<GenUiWait>,
+    next: u64,
+}
+
+impl RemoteGenUi {
+    fn take(&mut self, seq: u64) -> Option<GenUiWait> {
+        let ix = self.waits.iter().position(|wait| wait.seq == seq)?;
+        Some(self.waits.remove(ix))
+    }
+
+    /// The oldest wait `outcome` answers: same surface, same base version.
+    fn answered(&mut self, outcome: &gentle_core::genui::Outcome) -> Option<GenUiWait> {
+        let ix = self.waits.iter().position(|wait| {
+            wait.event.id == outcome.id && wait.event.version == outcome.version
+        })?;
+        Some(self.waits.remove(ix))
+    }
+}
+
+impl SessionView {
+    /// `genui_event`: the user's edits from the phone, sent as the
+    /// desktop's surfaces send theirs (`/gentle-ui:event` through
+    /// [`Self::run_extension_command`], never a prompt), answered with the
+    /// extension's outcome or `not_ready` after
+    /// [`gentle_core::remote::genui::EVENT_WAIT`].
+    pub(crate) fn remote_genui_event(
+        &mut self,
+        event: gentle_core::remote::genui::Event,
+        reply: RemoteReply,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::ErrorCode;
+        let not_ready = |reply: &RemoteReply, message: &str| {
+            let _ = reply.send(InventoryReply::Error(
+                ErrorCode::NotReady,
+                message.to_owned(),
+            ));
+        };
+        if !self.remote_ready() {
+            return not_ready(&reply, "The agent isn't ready");
+        }
+        // A missing command would turn the edits into a chat message.
+        self.request(
+            json!({"type": "get_commands"}),
+            cx,
+            move |this, result, cx| {
+                match result {
+                    Ok(data) if gentle_core::remote::genui::lists_event_command(&data) => {}
+                    Ok(_) => {
+                        let _ = reply.send(InventoryReply::Error(
+                            ErrorCode::Unsupported,
+                            "The gentle-ui extension is not available".into(),
+                        ));
+                        return;
+                    }
+                    Err(_) => return not_ready(&reply, "The agent isn't ready"),
+                }
+                let seq = this.remote_genui.next;
+                this.remote_genui.next += 1;
+                let command = event.command();
+                this.remote_genui
+                    .waits
+                    .push(GenUiWait { seq, event, reply });
+                let owner = cx.entity().downgrade();
+                this.run_extension_command(command, cx, move |result, cx| {
+                    if let Err(message) = result {
+                        let _ = owner.update(cx, |this, _| {
+                            if let Some(wait) = this.remote_genui.take(seq) {
+                                not_ready(&wait.reply, &message);
+                            }
+                        });
+                    }
+                });
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(gentle_core::remote::genui::EVENT_WAIT)
+                        .await;
+                    let _ = this.update(cx, |this, _| {
+                        if let Some(wait) = this.remote_genui.take(seq) {
+                            not_ready(&wait.reply, "The extension did not answer in time");
+                        }
+                    });
+                })
+                .detach();
+            },
+        );
+    }
+
+    /// The extension's outcome line for a `/gentle-ui:event`: the oldest
+    /// phone edit of that surface and version hears it, with the surface
+    /// the accepted edits left.
+    pub(super) fn remote_genui_outcome(&mut self, line: &str) {
+        let Some(outcome) = gentle_core::genui::outcome(line) else {
+            return;
+        };
+        let Some(wait) = self.remote_genui.answered(&outcome) else {
+            return;
+        };
+        let result = outcome.result.map(|current| {
+            gentle_core::remote::genui::adopted(&self.transcript.items, &wait.event, current)
+        });
+        let _ = wait
+            .reply
+            .send(crate::features::remote::InventoryReply::GenuiOutcome(
+                result,
+            ));
+    }
+}
+
 fn write_markdown(path: &Path, items: &[Item]) -> Result<()> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let export = transcript_markdown::format(items, &stem);
@@ -1927,7 +2048,46 @@ mod tests {
     use anyhow::anyhow;
     use serde_json::{Value, json};
 
-    use super::{discovers_desktop, export_file_stem, parse_commands};
+    use super::{GenUiWait, RemoteGenUi, discovers_desktop, export_file_stem, parse_commands};
+
+    #[test]
+    fn an_outcome_answers_the_oldest_phone_edit_of_its_surface_and_version() {
+        let mut remote = RemoteGenUi::default();
+        let mut replies = Vec::new();
+        for (seq, (id, version)) in [("a", 1), ("b", 1), ("a", 1), ("a", 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let (reply, heard) = std::sync::mpsc::channel();
+            replies.push(heard);
+            remote.waits.push(GenUiWait {
+                seq: seq as u64,
+                event: gentle_core::remote::genui::Event {
+                    id: id.into(),
+                    version,
+                    changes: vec![],
+                    summary: vec![],
+                    spec: json!({}),
+                    note: None,
+                },
+                reply,
+            });
+        }
+        let outcome = |line: &str| gentle_core::genui::outcome(line).unwrap();
+        let first = outcome(r#"{"id":"a","version":1,"ok":true,"current":2}"#);
+        assert_eq!(remote.answered(&first).map(|w| w.seq), Some(0));
+        assert_eq!(remote.answered(&first).map(|w| w.seq), Some(2));
+        assert!(remote.answered(&first).is_none());
+        // Another surface or version answers nobody else.
+        assert!(
+            remote
+                .answered(&outcome(r#"{"id":"c","version":1,"ok":false}"#))
+                .is_none()
+        );
+        assert_eq!(remote.take(3).map(|w| w.seq), Some(3));
+        assert_eq!(remote.waits.len(), 1);
+        drop(replies);
+    }
 
     #[test]
     fn only_a_listed_desktop_command_opens_the_channel() {

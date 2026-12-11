@@ -135,6 +135,8 @@ pub struct SessionView {
     remote_mode_reply: Option<std::sync::mpsc::Sender<crate::features::remote::InventoryReply>>,
     /// A phone's review-mode change and the confirmation it holds a token for.
     remote_review: remote::RemoteReview,
+    /// The phone's generative UI edits waiting for the extension's answer.
+    remote_genui: rpc::RemoteGenUi,
     /// A `reload_credentials` sent after a sign-in, until it answers: a
     /// failure falls back to restarting the tab.
     credentials_reload: Option<ReadTicket>,
@@ -422,6 +424,7 @@ impl SessionView {
             permission: state::desktop::permission::Permission::default(),
             remote_mode_reply: None,
             remote_review: Default::default(),
+            remote_genui: Default::default(),
             transcript: Transcript::default(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),

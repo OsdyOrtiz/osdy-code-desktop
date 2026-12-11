@@ -173,6 +173,17 @@ pub enum InventoryOp {
     Previews {
         agent_id: String,
     },
+    /// `genui_surfaces`: the agent's surfaces (`id`: only that one).
+    GenuiSurfaces {
+        agent_id: String,
+        id: Option<String>,
+    },
+    /// `genui_event`: the user's edits, answered with the extension's
+    /// outcome.
+    GenuiEvent {
+        agent_id: String,
+        event: gentle_core::remote::genui::Event,
+    },
     /// `transcript_image`: the conversation's image the phone names.
     TranscriptImage {
         agent_id: String,
@@ -224,6 +235,11 @@ pub enum InventoryReply {
     /// conversation names no such image.
     Image(Option<Arc<str>>),
     AgentFolder(PathBuf),
+    /// The agent's surfaces at their latest version.
+    GenuiSurfaces(Vec<gentle_core::genui::Snapshot>),
+    /// The surface accepted edits left, or the extension's reason for
+    /// refusing them.
+    GenuiOutcome(Result<gentle_core::genui::Snapshot, String>),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -1100,6 +1116,38 @@ fn answer(
             };
             (frame, None)
         }
+        (
+            true,
+            Method::GenuiSurfaces {
+                agent_id,
+                id: surface,
+            },
+        ) => {
+            let op = InventoryOp::GenuiSurfaces {
+                agent_id,
+                id: surface,
+            };
+            let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
+            (inventory_frame(&request.id, reply, follows), None)
+        }
+        (true, Method::GenuiEvent { agent_id, event }) => {
+            // The extension's answer can take seconds: don't hold the socket.
+            let op = InventoryOp::GenuiEvent { agent_id, event };
+            let device = device.as_deref().unwrap();
+            let Some((reply, deadline)) = queue_inventory(op, device, &identity.shared, stop)
+            else {
+                return Some(Answered::Now((
+                    inventory_frame(&request.id, late(), follows),
+                    None,
+                )));
+            };
+            waiting.push(Waiting {
+                id: request.id,
+                reply,
+                deadline,
+            });
+            return Some(Answered::Later);
+        }
         (true, Method::Unsubscribe { agent_id }) => {
             follows.remove(&agent_id);
             (protocol::result(&request.id, &json!({})), None)
@@ -1353,6 +1401,12 @@ fn inventory_frame(
             &gentle_core::remote::previews::list(&urls),
             "previews",
         ),
+        InventoryReply::GenuiSurfaces(snapshots) => {
+            gentle_core::remote::genui::surfaces_frame(request_id, snapshots)
+        }
+        InventoryReply::GenuiOutcome(outcome) => {
+            gentle_core::remote::genui::outcome_frame(request_id, outcome)
+        }
         InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
         InventoryReply::Image(_) | InventoryReply::AgentFolder(_) => {
             unreachable!("only transcript_image asks for these")
@@ -2757,6 +2811,98 @@ mod tests {
                 InventoryReply::Engram(json!({"ok":true,"message":"Added"})),
                 json!({"id":"r","result":{"ok":true,"message":"Added"}}),
             ),
+            (
+                "genui_surfaces",
+                json!({"agentId":"a1"}),
+                InventoryOp::GenuiSurfaces {
+                    agent_id: "a1".into(),
+                    id: None,
+                },
+                InventoryReply::GenuiSurfaces(vec![gentle_core::genui::Snapshot {
+                    id: "ui-1".into(),
+                    version: 2,
+                    kind: "table".into(),
+                    title: "Rows".into(),
+                    spec: json!({"rows": []}),
+                    closed: false,
+                }]),
+                json!({"id":"r","result":{"surfaces":[
+                    {"id":"ui-1","version":2,"kind":"table","title":"Rows","spec":{"rows":[]}}
+                ]}}),
+            ),
+            (
+                "genui_surfaces",
+                json!({"agentId":"a1","id":"gone"}),
+                InventoryOp::GenuiSurfaces {
+                    agent_id: "a1".into(),
+                    id: Some("gone".into()),
+                },
+                InventoryReply::Error(ErrorCode::NotFound, "No surface gone".into()),
+                json!({"id":"r","error":{"code":"not_found","message":"No surface gone"}}),
+            ),
+            (
+                "genui_event",
+                json!({"agentId":"a1","id":"ui-1","version":2,"changes":[{"op":"sort"}],
+                    "summary":"Sorted by name","spec":{"rows":[1]}}),
+                InventoryOp::GenuiEvent {
+                    agent_id: "a1".into(),
+                    event: gentle_core::remote::genui::Event {
+                        id: "ui-1".into(),
+                        version: 2,
+                        changes: vec![json!({"op":"sort"})],
+                        summary: vec!["Sorted by name".into()],
+                        spec: json!({"rows":[1]}),
+                        note: None,
+                    },
+                },
+                InventoryReply::GenuiOutcome(Ok(gentle_core::genui::Snapshot {
+                    id: "ui-1".into(),
+                    version: 3,
+                    kind: "table".into(),
+                    title: String::new(),
+                    spec: json!({"rows":[1]}),
+                    closed: false,
+                })),
+                json!({"id":"r","result":{"ok":true,"current":
+                    {"id":"ui-1","version":3,"kind":"table","spec":{"rows":[1]}}}}),
+            ),
+            (
+                "genui_event",
+                json!({"agentId":"a1","id":"ui-1","version":1,"changes":[],"summary":[],"spec":{}}),
+                InventoryOp::GenuiEvent {
+                    agent_id: "a1".into(),
+                    event: gentle_core::remote::genui::Event {
+                        id: "ui-1".into(),
+                        version: 1,
+                        changes: vec![],
+                        summary: vec![],
+                        spec: json!({}),
+                        note: None,
+                    },
+                },
+                InventoryReply::GenuiOutcome(Err("The agent changed this table meanwhile".into())),
+                json!({"id":"r","result":{"ok":false,"error":"The agent changed this table meanwhile"}}),
+            ),
+            (
+                "genui_event",
+                json!({"agentId":"a1","id":"ui-1","version":1,"changes":[],"summary":[],"spec":{}}),
+                InventoryOp::GenuiEvent {
+                    agent_id: "a1".into(),
+                    event: gentle_core::remote::genui::Event {
+                        id: "ui-1".into(),
+                        version: 1,
+                        changes: vec![],
+                        summary: vec![],
+                        spec: json!({}),
+                        note: None,
+                    },
+                },
+                InventoryReply::Error(
+                    ErrorCode::Unsupported,
+                    "The gentle-ui extension is not available".into(),
+                ),
+                json!({"id":"r","error":{"code":"unsupported","message":"The gentle-ui extension is not available"}}),
+            ),
         ] {
             send(
                 &mut phone,
@@ -3643,6 +3789,84 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[test]
+    fn genui_requests_need_authentication() {
+        let (_dir, server, _phone, _) = following_phone();
+        let mut guest = connect(&server);
+        for (method, params) in [
+            ("genui_surfaces", json!({"agentId":"a1"})),
+            (
+                "genui_event",
+                json!({"agentId":"a1","id":"ui-1","version":1,"changes":[],"summary":[],"spec":{}}),
+            ),
+            // Even with bad params.
+            ("genui_event", json!(["a1"])),
+        ] {
+            send(
+                &mut guest,
+                json!({"id":"g","method":method,"params":params}),
+            );
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"g","error":{
+                    "code":"unauthorized","message":"Say hello with a paired device's token first",
+                }}),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_waiting_genui_event_doesnt_hold_up_other_requests() {
+        let dir = folder("genui-waits");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
+        let next_ask = || {
+            let until = Instant::now() + Duration::from_secs(1);
+            loop {
+                if let Ok(ask) = requests.try_recv() {
+                    break ask;
+                }
+                assert!(Instant::now() < until, "missing GPUI request");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        send(
+            &mut phone,
+            json!({"id":"e","method":"genui_event","params":{"agentId":"a1","id":"ui-1",
+                "version":1,"changes":[],"summary":[],"spec":{}}}),
+        );
+        let event = next_ask();
+        assert!(matches!(event.op, InventoryOp::GenuiEvent { .. }));
+        // The extension's answer can take seconds: the desktop holds it.
+        assert!(event.begin_scan());
+        send(
+            &mut phone,
+            json!({"id":"s","method":"genui_surfaces","params":{"agentId":"a1"}}),
+        );
+        let surfaces = next_ask();
+        surfaces
+            .answer
+            .send(InventoryReply::GenuiSurfaces(vec![]))
+            .unwrap();
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"s","result":{"surfaces":[]}})
+        );
+        event
+            .answer
+            .send(InventoryReply::Error(
+                ErrorCode::NotReady,
+                "The extension did not answer in time".into(),
+            ))
+            .unwrap();
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"e","error":{"code":"not_ready","message":"The extension did not answer in time"}})
+        );
     }
 
     fn assert_no_transcript(client: &mut Client) {
