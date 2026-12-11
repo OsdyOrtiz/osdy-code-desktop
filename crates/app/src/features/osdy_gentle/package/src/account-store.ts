@@ -310,10 +310,51 @@ async function readProvider(agentDir: string, name: string): Promise<Provider> {
 	throw new Error(t("Account {name} has invalid provider metadata.", { name }));
 }
 
-/** Every account with its provider, sorted by name. */
+/** The raw account name in a provider's active marker, without checking that the account exists. */
+async function readMarkerName(agentDir: string, provider: Provider): Promise<string | undefined> {
+	try {
+		const raw = await readBoundedFile(join(storeDir(agentDir), ACTIVE_FILES[provider]), MAX_METADATA_BYTES);
+		if (raw === undefined) return undefined;
+		const parsed = JSON.parse(raw.toString("utf8"));
+		return parsed && parsed.version === 1 && isProfileName(parsed.profile) ? parsed.profile : undefined;
+	} catch (error) {
+		if (error instanceof ManagedDirectoryError) throw error;
+		return undefined;
+	}
+}
+
+/** The provider keys in an account's snapshot; an unreadable snapshot is no evidence (switch reports it). */
+async function snapshotKeys(agentDir: string, name: string): Promise<AuthDocument> {
+	try {
+		return parseAuthDocument(await readBoundedFile(profileAuthPath(agentDir, name), MAX_AUTH_BYTES), name);
+	} catch (error) {
+		if (error instanceof ManagedDirectoryError) throw error;
+		return {};
+	}
+}
+
+/**
+ * The account's provider, refusing contradictory evidence before any write:
+ * a Claude account whose snapshot holds Codex, a Codex (or metadata-less)
+ * account whose snapshot holds only Claude, or an account named by the other
+ * provider's active marker. Legacy whole-file Codex snapshots keep both keys.
+ */
+async function resolveProvider(agentDir: string, name: string): Promise<Provider> {
+	const provider = await readProvider(agentDir, name);
+	const snapshot = await snapshotKeys(agentDir, name);
+	const other = provider === CODEX ? PROVIDERS.CLAUDE : CODEX;
+	const foreignSnapshot = provider === CODEX
+		? Object.hasOwn(snapshot, PROVIDERS.CLAUDE) && !Object.hasOwn(snapshot, CODEX)
+		: Object.hasOwn(snapshot, CODEX);
+	if (foreignSnapshot || (await readMarkerName(agentDir, other))?.toLowerCase() === name.toLowerCase())
+		throw new Error(t("Account {name} has contradictory provider evidence.", { name }));
+	return provider;
+}
+
+/** Every account with its provider, sorted by name; contradictory evidence fails the whole list. */
 export async function listAccounts(agentDir: string): Promise<AccountEntry[]> {
 	const names = await listProfiles(agentDir);
-	return Promise.all(names.map(async (name) => ({ name, provider: await readProvider(agentDir, name) })));
+	return Promise.all(names.map(async (name) => ({ name, provider: await resolveProvider(agentDir, name) })));
 }
 
 export async function readActiveAccount(agentDir: string, provider: Provider = CODEX): Promise<ActiveAccount> {
@@ -466,7 +507,7 @@ export async function switchAccount(
 	if (!authBackend) throw new Error(t("Pi's auth lock is unavailable; no account changes were made."));
 	return serialized(agentDir, async () => {
 		const target = await requireProfile(agentDir, name);
-		const provider = await readProvider(agentDir, target);
+		const provider = await resolveProvider(agentDir, target);
 		const canonical = canonicalAuthPath(agentDir);
 		return withCanonicalAuth(canonical, authBackend, async () => {
 			const active = await readActiveAccount(agentDir, provider);
@@ -479,6 +520,7 @@ export async function switchAccount(
 			const canonicalNext = !unchanged && (currentEntry || incomingEntry) ? updateEntry(current, provider, incomingEntry) : undefined;
 			let outgoing: { path: string; previous: Buffer | undefined; next: string } | undefined;
 			if (!unchanged && active.status === "valid") {
+				await resolveProvider(agentDir, active.profile);
 				const path = profileAuthPath(agentDir, active.profile);
 				const previous = await readBoundedFile(path, MAX_AUTH_BYTES);
 				const snapshot = parseAuthDocument(previous, t("Outgoing account auth.json"));
@@ -534,7 +576,8 @@ export async function renameProfile(agentDir: string, oldName: string, newName: 
 		const existing = await findProfile(agentDir, to);
 		if (existing !== undefined && existing.toLowerCase() !== from.toLowerCase())
 			throw new Error(t("An account named {to} already exists.", { to }));
-		const provider = await readProvider(agentDir, from);
+		// Rejects an account named by the other provider's marker before any file changes.
+		const provider = await resolveProvider(agentDir, from);
 		const active = await readActiveAccount(agentDir, provider);
 		const tmp = join(profilesDir(agentDir), `.rename.${process.pid}.${randomUUID()}.tmp`);
 		await rename(join(profilesDir(agentDir), from), tmp);
@@ -547,7 +590,7 @@ export async function renameProfile(agentDir: string, oldName: string, newName: 
 export async function removeProfile(agentDir: string, name: string): Promise<void> {
 	return serialized(agentDir, async () => {
 		const profile = await requireProfile(agentDir, name);
-		const active = await readActiveAccount(agentDir, await readProvider(agentDir, profile));
+		const active = await readActiveAccount(agentDir, await resolveProvider(agentDir, profile));
 		if (active.status === "valid" && active.profile === profile)
 			throw new Error(t("Cannot remove the active account. Switch to another account first."));
 		const dir = join(profilesDir(agentDir), profile);

@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, readdir, stat, writeFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, stat, unlink, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -356,6 +356,116 @@ test("rename and remove follow the Claude active marker without touching Codex",
 	await removeProfile(dir, "Spare");
 	assert.deepEqual(await listAccounts(dir), [{ name: "Mine", provider: "anthropic" }, { name: "Work", provider: "openai-codex" }]);
 	assert.deepEqual(JSON.parse(await read(join(dir, "osdy-gentle/profiles/Mine/auth.json"))), { anthropic: claude("personal") });
+});
+
+test("S5.1: rename and remove reject a marker for the wrong provider", async (t) => {
+	const dir = await tempAgent(t);
+	await createProfile(dir, "Work", "anthropic");
+	const store = join(dir, "osdy-gentle");
+	const meta = join(store, "profiles", "Work", "provider.json");
+	const marker = '{"version":1,"profile":"Work"}\n';
+	await writeFile(codexMarker(dir), marker);
+	const providerBefore = await readFile(meta);
+	for (const operation of [
+		() => renameProfile(dir, "Work", "Renamed"),
+		() => removeProfile(dir, "Work"),
+	]) {
+		await assert.rejects(operation, { message: "Account Work has contradictory provider evidence." });
+		assert.equal(await read(codexMarker(dir)), marker);
+		assert.deepEqual(await readFile(meta), providerBefore);
+		assert.deepEqual(await readdir(join(store, "profiles")), ["Work"]);
+	}
+});
+
+test("S5.1/S5.3: lost metadata cannot reclassify the active Claude profile", async (t) => {
+	const dir = await tempAgent(t);
+	await createProfile(dir, "Work", "anthropic");
+	await writeFile(claudeMarker(dir), '{"version":1,"profile":"Work"}\n');
+	assert.deepEqual(await listAccounts(dir), [{ name: "Work", provider: "anthropic" }]);
+	await unlink(join(dir, "osdy-gentle", "profiles", "Work", "provider.json"));
+	const rows = await listAccounts(dir).catch(() => []);
+	assert.ok(!rows.some((row) => row.name === "Work" && row.provider === "openai-codex"));
+	await assert.rejects(listAccounts(dir), { message: "Account Work has contradictory provider evidence." });
+});
+
+/** Every file a contradictory switch must leave byte-for-byte unchanged. */
+async function contradictionSetup(t: TestContext, name: string, provider: "openai-codex" | "anthropic", snapshot: object) {
+	const dir = await tempAgent(t);
+	await writeFile(join(dir, "auth.json"), both("work", "personal"));
+	await saveCurrentAs(dir, "Work");
+	await saveClaude(dir, "Personal");
+	await createProfile(dir, name, provider);
+	await writeFile(join(dir, "osdy-gentle/profiles", name, "auth.json"), JSON.stringify(snapshot));
+	const paths = [
+		join(dir, "auth.json"), codexMarker(dir), claudeMarker(dir),
+		join(dir, "osdy-gentle/profiles/Work/auth.json"), join(dir, "osdy-gentle/profiles/Personal/auth.json"),
+		join(dir, "osdy-gentle/profiles", name, "auth.json"),
+	];
+	const snapshotAll = () => Promise.all(paths.map((p) => readFile(p)));
+	return { dir, before: await snapshotAll(), snapshotAll };
+}
+
+test("switching to a metadata-less account whose snapshot holds only Claude is rejected and changes nothing", async (t) => {
+	const { dir, before, snapshotAll } = await contradictionSetup(t, "Lost", "openai-codex", { anthropic: claude("lost") });
+	await assert.rejects(switchAccount(dir, "Lost"), { message: "Account Lost has contradictory provider evidence." });
+	assert.deepEqual(await snapshotAll(), before);
+	assert.deepEqual(await readActiveAccount(dir), { status: "valid", profile: "Work" });
+	assert.deepEqual(await readActiveAccount(dir, "anthropic"), { status: "valid", profile: "Personal" });
+	assert.equal((await readdir(join(dir, "osdy-gentle"))).includes("backups"), false);
+});
+
+test("switching to a Claude-declared account whose snapshot holds Codex is rejected and changes nothing", async (t) => {
+	const { dir, before, snapshotAll } = await contradictionSetup(t, "Mixed", "anthropic", { "openai-codex": codex("mixed") });
+	await assert.rejects(switchAccount(dir, "Mixed"), { message: "Account Mixed has contradictory provider evidence." });
+	assert.deepEqual(await snapshotAll(), before);
+	assert.deepEqual(await readActiveAccount(dir), { status: "valid", profile: "Work" });
+	assert.deepEqual(await readActiveAccount(dir, "anthropic"), { status: "valid", profile: "Personal" });
+	await assert.rejects(listAccounts(dir), { message: "Account Mixed has contradictory provider evidence." });
+});
+
+test("legacy metadata-less accounts named only by the Codex marker keep listing and switching as Codex", async (t) => {
+	const dir = await tempAgent(t);
+	await writeFile(join(dir, "auth.json"), both("work", "personal"));
+	await saveCurrentAs(dir, "Work");
+	await createProfile(dir, "Empty");
+	await createProfile(dir, "Whole");
+	await writeFile(join(dir, "osdy-gentle/profiles/Whole/auth.json"), both("whole", "legacy"));
+	assert.deepEqual(await listAccounts(dir), [
+		{ name: "Empty", provider: "openai-codex" }, { name: "Whole", provider: "openai-codex" }, { name: "Work", provider: "openai-codex" },
+	]);
+	assert.deepEqual(await switchAccount(dir, "Whole"), { profile: "Whole", unchanged: false });
+	assert.deepEqual(JSON.parse(await read(join(dir, "auth.json"))), JSON.parse(both("whole", "personal")));
+});
+
+test("a Claude switch whose marker commit fails rolls back live auth, both markers and the outgoing snapshot", async (t) => {
+	const dir = await tempAgent(t);
+	const canonical = join(dir, "auth.json");
+	const store = join(dir, "osdy-gentle");
+	const personal = join(store, "profiles/Personal/auth.json");
+	await writeFile(canonical, both("work", "personal"));
+	await saveCurrentAs(dir, "Work");
+	await saveClaude(dir, "Personal");
+	await createProfile(dir, "Team", "anthropic");
+	await writeFile(join(store, "profiles/Team/auth.json"), JSON.stringify({ anthropic: claude("team") }));
+	// Pi refreshed the live Claude token, so the outgoing snapshot would be rotated.
+	await writeFile(canonical, both("work", "personal-refreshed"));
+	const before = await Promise.all([canonical, codexMarker(dir), claudeMarker(dir), personal].map((p) => readFile(p)));
+	// Inside Pi's lock, the store directory stops accepting new files: the marker commit fails.
+	const failing: PiAuthBackend = {
+		async withLockAsync(run) {
+			await chmod(store, 0o500);
+			try {
+				return (await run(undefined)).result;
+			} finally {
+				await chmod(store, 0o700);
+			}
+		},
+	};
+	await assert.rejects(switchWithOptions(dir, "Team", { authBackend: failing }), /^Error: Account switch failed and was rolled back:/);
+	assert.deepEqual(await Promise.all([canonical, codexMarker(dir), claudeMarker(dir), personal].map((p) => readFile(p))), before);
+	assert.deepEqual(JSON.parse(await read(join(store, "profiles/Team/auth.json"))), { anthropic: claude("team") });
+	assert.deepEqual(await readActiveAccount(dir, "anthropic"), { status: "valid", profile: "Personal" });
+	assert.deepEqual(await readActiveAccount(dir), { status: "valid", profile: "Work" });
 });
 
 test("readStoredCodexCredential refuses Claude accounts", async (t) => {

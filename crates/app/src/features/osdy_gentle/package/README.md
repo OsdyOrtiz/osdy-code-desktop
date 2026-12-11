@@ -6,7 +6,7 @@ It keeps the parts of [Osdy-Pi](https://github.com/OsdyOrtiz/Osdy-Pi) that work 
 
 | Osdy-Pi feature | Here |
 | --- | --- |
-| `/osdy-account` Codex account snapshots | `/osdy-account` (switch, link model profile, quota, save, add, rename, remove, import) for Codex and Claude accounts |
+| `/osdy-account` Codex account snapshots | `/osdy-account` (switch, link model profile, save, add, rename, remove) for Codex and Claude accounts; quota and import are Codex-only |
 | Profile selection | `/osdy-profile` = **Codex or Claude account + Gentle model profile** together |
 | Stored-account quota preview | Codex accounts only. `/osdy-usage <name>` refreshes one account; `/osdy-usage --all` refreshes every saved account. Neither switches accounts or prompts. Failed lookups keep the last known quota, and `--all` warns once with the failure count. Desktop RPC callers can use `--all --run <id>` (1–32 ASCII letters, digits, or hyphens) to receive the last completed batch's ID as `usageRun` in the account feed, after all lookups and any failure notice. Quotas are also shown in the `/osdy-profile` picker and in *Check account quota*. |
 | Banked Codex resets | `/osdy-account` → **Use or check banked reset** for the active Codex account |
@@ -40,6 +40,7 @@ Claude (`anthropic`) accounts work like Codex accounts: save, add, rename, remov
 - **One active account per provider.** A Codex and a Claude account can be active at the same time. Switching a Claude account replaces only the `anthropic` entry under Pi's credential lock; the Codex sign-in and every other provider stay as they are, and vice versa.
 - **Only Claude OAuth sign-ins are saved** (`{ type: "oauth", access, refresh, expires }`). An API-key Claude sign-in is rejected.
 - **No quota preview.** Claude accounts show no quota, and `/osdy-usage` never sends a Claude token anywhere.
+- **Contradictions stop account changes.** If an account's evidence disagrees (a Claude account whose snapshot holds Codex, an account without `provider.json` whose snapshot holds only Claude, or an account named by the other provider's active marker), listing, switching, renaming and removing stop with *Account <name> has contradictory provider evidence.* and nothing is written.
 
 > **Notice.** Anthropic may restrict rotating several Claude Pro/Max subscriptions to get around usage limits. The extension shows this notice when you save or add your first Claude account. Use more than one Claude account at your own risk.
 

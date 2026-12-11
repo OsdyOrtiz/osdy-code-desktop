@@ -164,6 +164,7 @@ const es = {
 	"{label} contains invalid Codex credentials.": "{label} contiene credenciales de Codex no válidas.",
 	"{label} contains invalid Claude credentials.": "{label} contiene credenciales de Claude no válidas.",
 	"Account {name} has invalid provider metadata.": "La cuenta {name} tiene metadatos de proveedor no válidos.",
+	"Account {name} has contradictory provider evidence.": "La cuenta {name} tiene datos de proveedor contradictorios.",
 	"There is no signed-in Claude account to save.": "No hay ninguna sesión de Claude iniciada para guardar.",
 	"Updated auth document exceeds the size limit.": "El documento de autenticación actualizado supera el límite de tamaño.",
 	"Current auth.json": "El archivo auth.json actual",
