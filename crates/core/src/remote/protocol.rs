@@ -96,6 +96,11 @@ pub enum Method {
         agent_id: String,
         job_id: String,
     },
+    /// Stops one of the agent's background jobs, as the desktop's job row does.
+    CancelJob {
+        agent_id: String,
+        job_id: String,
+    },
     /// `attachments`: finished upload ids, distinct, at most
     /// [`uploads::MAX_PENDING`]; empty when the phone sent none.
     Prompt {
@@ -343,6 +348,15 @@ impl Method {
                     ));
                 }
                 Self::GetJobOutput { agent_id, job_id }
+            }
+            "cancel_job" => {
+                let JobOutputParams { agent_id, job_id } = parse_object_params(params)?;
+                if !valid_id(&agent_id) || !valid_id(&job_id) {
+                    return Err(bad(
+                        "agentId and jobId must be non-empty and at most 512 bytes",
+                    ));
+                }
+                Self::CancelJob { agent_id, job_id }
             }
             "prompt" => {
                 let PromptParams {
@@ -1629,6 +1643,13 @@ mod tests {
                 },
             ),
             (
+                json!({"id": "1", "method": "cancel_job", "params": {"agentId": "a1", "jobId": "job-1"}}),
+                Method::CancelJob {
+                    agent_id: "a1".into(),
+                    job_id: "job-1".into(),
+                },
+            ),
+            (
                 json!({"id": "1", "method": "list_previews", "params": {"agentId": "a1", "extra": 1}}),
                 Method::ListPreviews {
                     agent_id: "a1".into(),
@@ -2412,6 +2433,23 @@ mod tests {
     }
 
     #[test]
+    fn cancel_job_rejects_bad_params() {
+        for params in [
+            json!({"agentId": "a1"}),
+            json!({"jobId": "job-1"}),
+            json!({"agentId": "", "jobId": "job-1"}),
+            json!({"agentId": "a1", "jobId": ""}),
+            json!({"agentId": "a1", "jobId": "j".repeat(513)}),
+            json!(["a1", "job-1"]),
+        ] {
+            let request = json!({"id": "c", "method": "cancel_job", "params": params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("c"), "{params}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{params}");
+        }
+    }
+
+    #[test]
     fn engram_requests_reject_bad_params() {
         for (method, params) in [
             ("engram_memories", json!({"agentId":"a1"})),
@@ -2899,6 +2937,8 @@ mod tests {
         let items = vec![wire::Item::Message {
             text: "hi".into(),
             truncated: false,
+            custom_type: None,
+            details: None,
         }];
         assert_eq!(
             frame_value(

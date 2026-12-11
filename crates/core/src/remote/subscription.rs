@@ -191,6 +191,8 @@ mod tests {
                 .map(|text| Item::Message {
                     text: (*text).into(),
                     truncated: false,
+                    custom_type: None,
+                    details: None,
                 })
                 .collect(),
             running,
@@ -300,6 +302,8 @@ mod tests {
         Arc::get_mut(&mut changed).unwrap().items[69] = Item::Message {
             text: "small patch".into(),
             truncated: false,
+            custom_type: None,
+            details: None,
         };
         assert_eq!(
             follow(&mut sub, changed, now),

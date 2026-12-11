@@ -78,6 +78,7 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found`, `not_ready` |
 | `unsubscribe` | `agentId` | `{}` | — |
 | `get_job_output` | `agentId`, `jobId` (non-empty strings, up to 512 UTF-8 bytes each) | `{output: string, truncated?: true}` | `bad_request`, `not_found`, `not_ready`, `unsupported` |
+| `cancel_job` | `agentId`, `jobId` (non-empty strings, up to 512 UTF-8 bytes each) | `{}` once the cancel is sent to the agent's Gentle Shell | `bad_request`, `not_found`, `not_ready`, `unsupported` |
 | `prompt` | `agentId`, `text`, `attachments?: [uploadId]` (finished uploads, distinct, at most 8; absent or `[]` sends no attachments) | `{}` once written to the backend, without waiting for its reply. Sends plain text; no desktop `!` shell or native slash commands. While the agent runs, it goes as steer. Attachments go as the desktop composer's do (see Uploads). | `bad_request`, `not_found`, `not_ready` |
 | `stop` | `agentId` | `{}` | `not_found`, `not_ready` |
 | `answer` | `agentId`, `requestId`, and exactly one of `value: string`, `confirmed: bool`, `cancelled: true` | `{}` once written to the backend. Use `confirmed` for confirm, `value` for select/input/editor, or `cancelled` for any dialog. If writing fails, the dialog stays pending. A desktop-only dialog returns `not_found`. | `not_found`, `stale_request`, `bad_request`, `not_ready` |
@@ -118,6 +119,8 @@ Omit `cursor` for the first page of `list_sessions`. Pass `nextCursor` back unch
 Subscriptions belong to the authenticated connection. After `unsubscribe`, the connection stops receiving transcript and activity updates for that agent. Reconnecting requires subscribing again.
 
 `get_job_output` requires authentication but not a subscription. It reads that agent's own job through Gentle Shell's bounded `get_job_output` call, not from a path supplied by the phone. The response is plain text (terminal control sequences already stripped by Gentle Shell), with at most the last 20 lines and 16 KiB kept from the end at a UTF-8 boundary. `truncated` is present when Gentle Shell or the bridge cut the output. A known job with no output returns an empty string; an unknown agent or a job the backend can't find returns `not_found`. An unavailable or busy backend returns `not_ready`; a backend that doesn't offer job output returns `unsupported`. Phase 1 does not expose subagent threads: they are a separate structured feed, not a plain output tail.
+
+`cancel_job` stops one of the agent's background jobs (a dev server started with `npm run dev`, `dotnet run`…) as the desktop's job row does, through Gentle Shell's `cancel_job`. It needs authentication but not a subscription. The response comes once the cancel is sent, without waiting for the job to end: the job's new status arrives in the agent's `activity.jobs`, as it reaches the desktop's list. An unknown agent returns `not_found`; an agent that isn't ready returns `not_ready`; an agent whose Gentle Shell doesn't offer `cancel_job` returns `unsupported`. A job Gentle Shell can't find shows only on the desktop, as for its own button.
 
 ```json
 {"id":"r8","method":"get_job_output","params":{"agentId":"a3","jobId":"job-7"}}
@@ -563,7 +566,7 @@ For a truncated select, the phone sends the option text exactly as received and 
 | `tool` | `callId`, `name`, `args` (pretty JSON as text), `status: "running" \| "done" \| "failed"`, `output`, `durationMs?`, `images?: [ImageRef]` (the images in its result) |
 | `shell` | `command`, `output`, `status: "running" \| "done" \| "failed"` |
 | `notice` | `severity: "info" \| "warning" \| "error"`, `text` |
-| `message` | `text`: a visible extension message or a command's output |
+| `message` | `text`: a visible extension message or a command's output; `type?`: the extension's message type (`customType`, such as `gentle-jobs.notice`), absent for command output; `details?`: for the types the desktop draws as a card, only the fields its card shows (`gentle-jobs.notice`: `{gentleJobs: {label?, command?, status?, exitCode?, kind?, event?}}`; `gentle-agents.result`, `gentle-agents.message`, `gentle-agents.orchestrator-message`: `{gentleAgents: {agent?, status?}}`) |
 
 A text over 16 KiB is cut and its item gets `truncated: true`, as does an item with more than 8 images (it keeps the first 8; see Images). Outputs (`tool` and `shell`) keep their end, where errors and summaries are; every other text keeps its start. A finished assistant message that only announced tool calls isn't sent, as the window doesn't show it either.
 

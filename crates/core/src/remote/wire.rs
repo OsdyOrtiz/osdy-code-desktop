@@ -3,6 +3,7 @@
 //! after it changed.
 
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::transcript::{self, NoticeLevel, ToolStatus, UserImage};
 
@@ -87,6 +88,13 @@ pub enum Item {
         text: String,
         #[serde(skip_serializing_if = "is_false")]
         truncated: bool,
+        /// The extension's message type (`customType`), so the phone draws
+        /// the desktop's card for it; absent for command output.
+        #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+        custom_type: Option<String>,
+        /// Only the fields the desktop's card shows, for the types it knows.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
     },
 }
 
@@ -280,7 +288,20 @@ fn item(item: &transcript::Item, digest: Digest) -> Item {
                 truncated,
             }
         }
-        Source::Custom { text, .. } => message(text),
+        Source::Custom {
+            kind,
+            text,
+            details,
+        } => {
+            let (text, truncated) = head(text);
+            let custom_type = (!kind.is_empty()).then(|| head_slice(kind, FIELD_LIMIT).to_owned());
+            Item::Message {
+                text,
+                truncated,
+                details: card_details(kind, details),
+                custom_type,
+            }
+        }
         Source::CommandOutput { notices, .. } => {
             let lines: Vec<&str> = notices.iter().map(|(_, text)| text.as_str()).collect();
             message(&lines.join("\n"))
@@ -290,7 +311,43 @@ fn item(item: &transcript::Item, digest: Digest) -> Item {
 
 fn message(text: &str) -> Item {
     let (text, truncated) = head(text);
-    Item::Message { text, truncated }
+    Item::Message {
+        text,
+        truncated,
+        custom_type: None,
+        details: None,
+    }
+}
+
+/// Longest string kept in a card's details.
+const FIELD_LIMIT: usize = 512;
+
+/// The details the desktop's card reads (session/view/cards.rs), and no
+/// other field: extensions may put paths or output in theirs.
+fn card_details(kind: &str, details: &Value) -> Option<Value> {
+    let (key, fields): (&str, &[&str]) = match kind {
+        "gentle-jobs.notice" => (
+            "gentleJobs",
+            &["label", "command", "status", "exitCode", "kind", "event"],
+        ),
+        "gentle-agents.result" | "gentle-agents.message" | "gentle-agents.orchestrator-message" => {
+            ("gentleAgents", &["agent", "status"])
+        }
+        _ => return None,
+    };
+    let source = details.get(key)?.as_object()?;
+    let kept: serde_json::Map<String, Value> = fields
+        .iter()
+        .filter_map(|field| {
+            let value = match source.get(*field)? {
+                Value::String(text) => Value::String(head_slice(text, FIELD_LIMIT).to_owned()),
+                number @ Value::Number(_) => number.clone(),
+                _ => return None,
+            };
+            Some(((*field).to_owned(), value))
+        })
+        .collect();
+    Some(serde_json::json!({ key: kept }))
 }
 
 /// `text` cut to [`TEXT_LIMIT`] bytes keeping its start, and whether it was.
@@ -354,7 +411,7 @@ pub fn omitted(len: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
     use crate::transcript::Block as Source;
@@ -404,7 +461,46 @@ mod tests {
         Item::Message {
             text: text.into(),
             truncated: false,
+            custom_type: None,
+            details: None,
         }
+    }
+
+    #[test]
+    fn extension_messages_carry_their_type_and_only_the_card_details() {
+        let source = vec![
+            transcript::Item::Custom {
+                kind: "gentle-jobs.notice".into(),
+                text: "Background job job-1 exited with code 134".into(),
+                details: json!({"gentleJobs": {
+                    "label": "API backend :5092", "command": "dotnet run", "status": "exited",
+                    "exitCode": 134, "kind": "job", "event": "exit", "cwd": "/private/path",
+                    "output": "secret tail"
+                }, "other": {"x": 1}}),
+            },
+            transcript::Item::Custom {
+                kind: "gentle-agents.result".into(),
+                text: "Explorer found 3 files".into(),
+                details: json!({"gentleAgents": {"agent": "explorer", "status": "completed", "prompt": "p"}}),
+            },
+            transcript::Item::Custom {
+                kind: "some-extension.thing".into(),
+                text: "Hello".into(),
+                details: json!({"anything": "here"}),
+            },
+        ];
+        assert_eq!(
+            json_of(&source),
+            json!([
+                {"kind": "message", "text": "Background job job-1 exited with code 134",
+                 "type": "gentle-jobs.notice",
+                 "details": {"gentleJobs": {"label": "API backend :5092", "command": "dotnet run",
+                   "status": "exited", "exitCode": 134, "kind": "job", "event": "exit"}}},
+                {"kind": "message", "text": "Explorer found 3 files", "type": "gentle-agents.result",
+                 "details": {"gentleAgents": {"agent": "explorer", "status": "completed"}}},
+                {"kind": "message", "text": "Hello", "type": "some-extension.thing"},
+            ])
+        );
     }
 
     #[test]
@@ -480,7 +576,7 @@ mod tests {
                 {"kind": "tool", "callId": "c2", "name": "read", "args": "{}", "status": "running", "output": ""},
                 {"kind": "shell", "command": "ls", "output": "a\nb", "status": "done"},
                 {"kind": "notice", "severity": "warning", "text": "Retrying"},
-                {"kind": "message", "text": "Helper answer"},
+                {"kind": "message", "text": "Helper answer", "type": "gentle-agents.result"},
                 {"kind": "message", "text": "Engram: ok\nNode: missing"}
             ])
         );
