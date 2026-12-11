@@ -31,6 +31,7 @@ use tungstenite::protocol::frame::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
+use super::preview::Previews;
 use super::uploads::{self, Uploads};
 use crate::features::session::Attachment;
 
@@ -166,6 +167,10 @@ pub enum InventoryOp {
         agent_id: String,
         op: EngramOp,
     },
+    /// The agent's dev-server URLs, for `list_previews` or `open_preview`.
+    Previews {
+        agent_id: String,
+    },
     /// A `prompt` with the uploads it references.
     Prompt {
         agent_id: String,
@@ -202,6 +207,8 @@ pub enum InventoryReply {
     ProfileDone(Box<gentle_core::remote::profiles::ActionDone>),
     /// An `engram_*` result, already serialized.
     Engram(serde_json::Value),
+    /// The agent's dev-server URLs, oldest first.
+    Previews(Vec<String>),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -424,9 +431,11 @@ impl Server {
         let connections = Connections::default();
         identity.shared.track_connections(&connections);
         let registry = connections.clone();
+        // Preview proxies listen on the same address and stop with it.
+        let previews = Arc::new(Previews::new(address.ip(), stop.clone()));
         std::thread::Builder::new()
             .name("remote-accept".into())
-            .spawn(move || accept(listener, &identity, &flag, registry))?;
+            .spawn(move || accept(listener, &identity, &flag, registry, previews))?;
         Ok(Self {
             address,
             stop,
@@ -471,6 +480,7 @@ fn accept(
     identity: &Identity,
     stop: &Arc<AtomicBool>,
     connections: Connections,
+    previews: Arc<Previews>,
 ) {
     let mut next_id = 0;
     while !stop.load(Ordering::Relaxed) {
@@ -491,11 +501,15 @@ fn accept(
             Ok((stream, _)) => {
                 let id = next_id;
                 next_id += 1;
-                let (identity, stop, connections) =
-                    (identity.clone(), stop.clone(), connections.clone());
+                let (identity, stop, connections, previews) = (
+                    identity.clone(),
+                    stop.clone(),
+                    connections.clone(),
+                    previews.clone(),
+                );
                 let _ = std::thread::Builder::new()
                     .name("remote-connection".into())
-                    .spawn(move || serve(stream, &identity, &stop, &connections, id));
+                    .spawn(move || serve(stream, &identity, &stop, &connections, id, &previews));
             }
             // `WouldBlock`: nobody is connecting; anything else is retried.
             Err(_) => std::thread::sleep(TICK),
@@ -542,6 +556,7 @@ fn serve(
     stop: &Arc<AtomicBool>,
     connections: &Connections,
     id: u64,
+    previews: &Previews,
 ) {
     let Ok(clone) = stream.try_clone() else {
         return;
@@ -724,6 +739,7 @@ fn serve(
                     &mut follows,
                     &mut uploads,
                     &mut waiting,
+                    previews,
                 ) else {
                     return;
                 };
@@ -843,6 +859,7 @@ fn answer(
     follows: &mut HashMap<String, Follow>,
     uploads: &mut Uploads,
     waiting: &mut Vec<Waiting>,
+    previews: &Previews,
 ) -> Option<Answered> {
     let request = match Request::parse(text) {
         Ok(request) => request,
@@ -950,6 +967,35 @@ fn answer(
             pal_sprite(&request.id, &identity.shared, &sprite, offset),
             None,
         ),
+        (true, Method::ListPreviews { agent_id }) => {
+            let op = InventoryOp::Previews { agent_id };
+            let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
+            (inventory_frame(&request.id, reply, follows), None)
+        }
+        (
+            true,
+            Method::OpenPreview {
+                agent_id,
+                preview_id,
+            },
+        ) => {
+            let op = InventoryOp::Previews { agent_id };
+            let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
+            let InventoryReply::Previews(urls) = reply else {
+                return Some(Answered::Now((
+                    inventory_frame(&request.id, reply, follows),
+                    None,
+                )));
+            };
+            let opened = gentle_core::remote::previews::find(&urls, &preview_id)
+                .ok_or_else(|| (ErrorCode::NotFound, format!("No preview {preview_id}")))
+                .and_then(|(origin, path)| previews.open(&origin, &path));
+            let frame = match opened {
+                Ok(url) => protocol::result(&request.id, &json!({ "url": url })),
+                Err((code, message)) => protocol::error(id, code, &message, None),
+            };
+            (frame, None)
+        }
         (true, Method::Unsubscribe { agent_id }) => {
             follows.remove(&agent_id);
             (protocol::result(&request.id, &json!({})), None)
@@ -1197,6 +1243,11 @@ fn inventory_frame(
         InventoryReply::Profiles(profiles) => bounded(request_id, &profiles, "profiles"),
         InventoryReply::ProfileDone(done) => bounded(request_id, &done, "profiles"),
         InventoryReply::Engram(result) => bounded(request_id, &result, "memories"),
+        InventoryReply::Previews(urls) => bounded(
+            request_id,
+            &gentle_core::remote::previews::list(&urls),
+            "previews",
+        ),
         InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
         InventoryReply::Following {
             agent_id,
@@ -2606,6 +2657,91 @@ mod tests {
             }
             ask.answer.send(answer).unwrap();
             assert_eq!(reply(&mut phone), expected);
+        }
+    }
+
+    #[test]
+    fn previews_list_and_open_the_agents_dev_servers() {
+        let dir = folder("previews");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        let mut phone = authenticate(&server);
+        // Listening is enough: the backlog takes `open_preview`'s probe.
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = format!("http://localhost:{}/app", live.local_addr().unwrap().port());
+        let stopped = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = format!("http://127.0.0.1:{}/", stopped.local_addr().unwrap().port());
+        drop(stopped);
+        let urls = vec![gone.clone(), live.clone()];
+        let id = |url: &str| {
+            gentle_core::remote::previews::Origin::parse(url)
+                .unwrap()
+                .id()
+        };
+        let mut ask = |method: &str, params: Value, answer: InventoryReply| {
+            let frame = json!({"id":"v","method":method,"params":params});
+            send(&mut guest, frame.clone());
+            assert_eq!(
+                reply(&mut guest),
+                json!({"id":"v","error":{"code":"unauthorized","message":"Say hello with a paired device's token first"}})
+            );
+            send(&mut phone, frame);
+            let until = Instant::now() + Duration::from_secs(1);
+            let ask = loop {
+                if let Ok(ask) = requests.try_recv() {
+                    break ask;
+                }
+                assert!(Instant::now() < until, "missing GPUI request for {method}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(
+                ask.op,
+                InventoryOp::Previews {
+                    agent_id: "a1".into()
+                }
+            );
+            ask.answer.send(answer).unwrap();
+            reply(&mut phone)
+        };
+        assert_eq!(
+            ask(
+                "list_previews",
+                json!({"agentId":"a1"}),
+                InventoryReply::Previews(urls.clone())
+            ),
+            json!({"id":"v","result":{"previews":[
+                {"id":id(&live),"url":live},
+                {"id":id(&gone),"url":gone},
+            ]}})
+        );
+        let opened = ask(
+            "open_preview",
+            json!({"agentId":"a1","previewId":id(&live)}),
+            InventoryReply::Previews(urls.clone()),
+        );
+        let url = opened["result"]["url"].as_str().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"), "{opened}");
+        assert!(url.contains("/__osdy_preview?token="), "{opened}");
+        assert!(url.ends_with("&next=%2Fapp"), "{opened}");
+        for (params, answer, expected) in [
+            (
+                json!({"agentId":"a1","previewId":id(&gone)}),
+                InventoryReply::Previews(urls.clone()),
+                json!({"id":"v","error":{"code":"not_ready","message":"The dev server is not running"}}),
+            ),
+            (
+                json!({"agentId":"a1","previewId":id(&gone)}),
+                InventoryReply::Previews(vec!["http://127.0.0.1:1/".into()]),
+                json!({"id":"v","error":{"code":"not_found","message":format!("No preview {}", id(&gone))}}),
+            ),
+            (
+                json!({"agentId":"a1","previewId":"p1"}),
+                InventoryReply::Error(ErrorCode::NotFound, "No agent a1".into()),
+                json!({"id":"v","error":{"code":"not_found","message":"No agent a1"}}),
+            ),
+        ] {
+            assert_eq!(ask("open_preview", params, answer), expected);
         }
     }
 
@@ -4197,7 +4333,8 @@ mod tests {
         };
         let stop = Arc::new(AtomicBool::new(!revoke));
         let result = std::thread::scope(|scope| {
-            scope.spawn(|| accept(listener, &identity, &stop, connections));
+            let previews = Arc::new(Previews::new(address.ip(), stop.clone()));
+            scope.spawn(|| accept(listener, &identity, &stop, connections, previews));
             let result = client.read(&mut [0]);
             stop.store(true, Ordering::Relaxed);
             result

@@ -119,6 +119,20 @@ fn agent_cwd(agent_id: &str, cx: &App) -> Option<PathBuf> {
     })
 }
 
+/// The dev-server URLs the agent printed (`list_previews`, `open_preview`).
+fn agent_previews(agent_id: &str, cx: &App) -> Option<Vec<String>> {
+    windows(cx).into_iter().find_map(|handle| {
+        handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                let workspace = workspace(root.read(cx))?;
+                let session = workspace.read(cx).remote_session(agent_id)?.read(cx);
+                Some(session.previews().to_vec())
+            })
+            .ok()
+            .flatten()
+    })
+}
+
 fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
     let InventoryOp::ListDir { agent_id, .. } = &ask.op else {
         unreachable!("only folder listings are dispatched here")
@@ -661,6 +675,10 @@ pub(super) async fn answer(
                 InventoryOp::Usage { .. } => return usage(ask, shared.clone(), cx),
                 InventoryOp::Profiles { .. } => return profiles(ask, shared.clone(), cx),
                 InventoryOp::Engram { .. } => return engram(ask, shared.clone(), cx),
+                InventoryOp::Previews { ref agent_id } => match agent_previews(agent_id, cx) {
+                    Some(urls) => InventoryReply::Previews(urls),
+                    None => no_agent(agent_id),
+                },
                 InventoryOp::Prompt {
                     agent_id,
                     text,

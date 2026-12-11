@@ -169,6 +169,7 @@ impl SessionView {
                     Some("bash" | "bash_background" | "monitor")
                 ) && let Some(url) = web::loopback_url(&tool_output(event))
                 {
+                    gentle_core::remote::previews::remember(&mut self.previews, &url);
                     cx.emit(SessionEvent::AgentWeb(url));
                 }
             }
@@ -275,7 +276,10 @@ impl SessionView {
                     Some(NotifyTarget::Canvas(canvas)) => {
                         cx.emit(SessionEvent::DesignCanvas(canvas))
                     }
-                    Some(NotifyTarget::Web(url)) => cx.emit(SessionEvent::AgentWeb(url)),
+                    Some(NotifyTarget::Web(url)) => {
+                        gentle_core::remote::previews::remember(&mut self.previews, &url);
+                        cx.emit(SessionEvent::AgentWeb(url))
+                    }
                     None => {}
                 }
                 let error = level == NoticeLevel::Error;

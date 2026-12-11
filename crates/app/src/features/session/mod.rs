@@ -167,6 +167,9 @@ pub struct SessionView {
     canvas: Option<PathBuf>,
     /// The browser page this agent was opened beside.
     browser_tab: Option<String>,
+    /// The loopback dev-server URLs this agent printed, oldest first
+    /// (`gentle_core::remote::previews::remember`): the phone's previews.
+    previews: Vec<String>,
     manual_grant: std::cell::RefCell<Option<String>>,
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
@@ -431,6 +434,7 @@ impl SessionView {
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
             browser_tab: None,
+            previews: Vec::new(),
             manual_grant: Default::default(),
             runs_on: None,
             web_shown: false,
@@ -530,6 +534,11 @@ impl SessionView {
 
     pub fn cwd(&self) -> &PathBuf {
         &self.cwd
+    }
+
+    /// The dev servers this agent printed, oldest first.
+    pub fn previews(&self) -> &[String] {
+        &self.previews
     }
 
     /// Read the remote transcript without consuming the view's dirty marker.

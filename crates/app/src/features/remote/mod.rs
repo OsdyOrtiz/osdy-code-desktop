@@ -6,6 +6,7 @@
 mod devices;
 mod folders;
 mod inventory;
+mod preview;
 mod push;
 mod qr;
 mod server;
