@@ -32,6 +32,9 @@ click in a single-page app, `wait` for what you expect before reading the page. 
 `gentle-browser` alone for every command. To look at or use a page yourself, don't start Playwright, \
 Puppeteer or a browser of your own; the project's own test suites (`npx playwright test`, Cypress) run \
 as usual.
+- To drive a real Chrome window instead of the app's page, run `gentle-browser open <url> --external` \
+(`external: true` with the `browser` tool): it opens the app's dedicated external Chrome window in a \
+browser tab and prints its `tab-<id>` name; drive it with the same commands on that name.
 - To check a desktop app you build (a GUI, an Electron or native app), use the `screen` tool or \
 `gentle-screen`: `gentle-screen launch -- <command>` starts it and prints its window, `screenshot \
 --window <id>` shows it to you, `click <id> <x> <y>` (pixels of that screenshot), `type <id> \"text\"`, \

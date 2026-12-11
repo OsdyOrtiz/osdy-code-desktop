@@ -18,6 +18,13 @@ use crate::shared::pane::PaneId;
 
 const AGENT_SUBTITLE: &str = "paired with this browser tab";
 
+#[cfg(test)]
+thread_local! {
+    /// The launch result new browser tabs use instead of starting Chrome.
+    static TEST_LAUNCH: std::cell::Cell<Option<Result<(), &'static str>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub enum BrowserTabChanged {
     Page,
     AgentStarted(Entity<SessionView>),
@@ -91,11 +98,18 @@ impl BrowserView {
             manual_watch: None,
             manual_start: None,
             #[cfg(test)]
-            manual_launch_fixture: None,
+            manual_launch_fixture: TEST_LAUNCH.get(),
             manual_generation: 0,
             pending_captures: HashMap::new(),
             _observe: observe,
         }
+    }
+
+    /// Make browser tabs created on this thread use `launch` instead of
+    /// starting Chrome.
+    #[cfg(test)]
+    pub(in crate::features) fn set_test_launch(launch: Option<Result<(), &'static str>>) {
+        TEST_LAUNCH.set(launch);
     }
 
     pub fn title(&self, cx: &App) -> SharedString {
@@ -389,6 +403,35 @@ impl BrowserView {
             return;
         }
         let url = panel.url().to_owned();
+        self.launch_external(url, window, cx, |view, result, window, cx| {
+            if result.is_err() {
+                return;
+            }
+            if view.read(cx).manual_editor.is_none() {
+                let editor = cx.new(|cx| ManualEditor::new(view, window, cx).embedded());
+                view.update(cx, |this, _| this.manual_editor = Some(editor));
+            }
+            view.update(cx, |this, cx| this.prefill_manual_prompt(window, cx));
+        });
+    }
+
+    /// A launch of the external Chrome window is under way.
+    pub(in crate::features) fn external_starting(&self) -> bool {
+        self.manual_start.is_some()
+    }
+
+    /// Start the dedicated external Chrome window at `url` and attach it to
+    /// this tab's page (callers check [`Self::external_starting`] first).
+    /// A failure shows on the page; `then` runs once it is attached or failed.
+    pub(in crate::features) fn launch_external(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&Entity<Self>, Result<(), NativeFailure>, &mut Window, &mut App) + 'static,
+    ) {
+        self.manual_error(None, cx);
+        let surface = self.panel.read(cx).surface().clone();
         let chosen = external::browser(cx);
         self.manual_watch = None;
         let closing = surface.update(cx, |surface, _| surface.close_external());
@@ -416,12 +459,7 @@ impl BrowserView {
                 let Some(view) = this.upgrade() else {
                     return;
                 };
-                let editor = if result.is_ok() && view.read(cx).manual_editor.is_none() {
-                    Some(cx.new(|cx| ManualEditor::new(&view, window, cx).embedded()))
-                } else {
-                    None
-                };
-                view.update(cx, |this, cx| {
+                let result = view.update(cx, |this, cx| {
                     this.manual_start = None;
                     match result {
                         Ok(browser) => {
@@ -429,21 +467,22 @@ impl BrowserView {
                             surface.update(cx, |surface, cx| {
                                 surface.set_external(browser, navigation, cx)
                             });
-                            if editor.is_some() {
-                                this.manual_editor = editor;
-                            }
                             this.manual_watch = Some(cx.spawn(async move |this, cx| {
                                 close_notice.closed().await;
                                 let _ = this.update(cx, |this, cx| {
                                     this.manual_error(Some(NativeFailure::new(chrome::CLOSED)), cx);
                                 });
                             }));
-                            this.prefill_manual_prompt(window, cx);
+                            Ok(())
                         }
-                        Err(message) => this.manual_error(Some(message), cx),
+                        Err(message) => {
+                            this.manual_error(Some(message.clone()), cx);
+                            Err(message)
+                        }
                     }
-                    this.refresh_agent_ui(cx);
                 });
+                then(&view, result, window, cx);
+                view.update(cx, |this, cx| this.refresh_agent_ui(cx));
             });
         }));
         self.refresh_agent_ui(cx);

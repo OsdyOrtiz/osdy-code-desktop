@@ -728,6 +728,7 @@ impl Workspace {
                 url,
                 profile,
                 show,
+                external,
             } => {
                 if let Some(url) = &url
                     && !(url.starts_with("http://") || url.starts_with("https://"))
@@ -737,14 +738,38 @@ impl Workspace {
                 }
                 let profile = profile.as_deref().map(Profile::parse);
                 let found = name.as_deref().and_then(|name| self.find_stage(name, cx));
-                if profile.is_some()
-                    && let Some((BrowserPage::Tab(_), panel)) = &found
-                    && panel.read(cx).surface().read(cx).external_page().is_some()
-                {
+                let external_page = |closed: bool| {
+                    found.as_ref().is_some_and(|(page, panel)| {
+                        matches!(page, BrowserPage::Tab(_))
+                            && panel
+                                .read(cx)
+                                .surface()
+                                .read(cx)
+                                .external_page()
+                                .is_some_and(|page| closed || !page.is_closed())
+                    })
+                };
+                if profile.is_some() && (external || external_page(true)) {
                     let _ = reply.send(error(
                         "unsupported",
                         "The external manual browser uses its own profile; omit profile from open.",
                     ));
+                    return;
+                }
+                // A live external window takes the usual route below.
+                if external && !external_page(false) {
+                    let pane = match (&found, &name) {
+                        (Some((BrowserPage::Tab(pane), _)), _) => Some(*pane),
+                        (None, None) => None,
+                        _ => {
+                            let _ = reply.send(error(
+                                "bad_op",
+                                "external opens in a new browser tab or a tab-<pane id> from tabs; omit name or use one",
+                            ));
+                            return;
+                        }
+                    };
+                    self.open_external_browser(pane, url, reply, window, cx);
                     return;
                 }
                 // No page by that name, but one already shows the URL (the
@@ -984,6 +1009,75 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// `open` with `external`: the dedicated external Chrome window in browser
+    /// tab `pane`, or in a new one, without a paired chat or manual editor.
+    /// Answers with the tab's name once attached; a new tab that failed closes.
+    fn open_external_browser(
+        &mut self,
+        pane: Option<PaneId>,
+        url: Option<String>,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::browser::{error, ok};
+        let created = pane.is_none();
+        let pane = match pane {
+            Some(pane) => pane,
+            None => {
+                let Some(root) = self.root().map(Path::to_path_buf) else {
+                    let _ = reply.send(error("unavailable", t("Select a workspace")));
+                    return;
+                };
+                let Some(pane) = self.new_pane(PaneKind::Browser, root, None, None, window, cx)
+                else {
+                    let _ = reply.send(error("unavailable", "Browser tabs are not available"));
+                    return;
+                };
+                self.push_pane_tab(pane, window, cx);
+                pane
+            }
+        };
+        let Some(view) = self.browser_view(pane) else {
+            let _ = reply.send(error("unavailable", "Browser tabs are not available"));
+            return;
+        };
+        if view.read(cx).external_starting() {
+            let _ = reply.send(error(
+                "unavailable",
+                "The external browser is still starting",
+            ));
+            return;
+        }
+        let tab = BrowserView::tab_name(pane);
+        let workspace = cx.weak_entity();
+        view.update(cx, |view, cx| {
+            let panel = view.panel().clone();
+            panel.update(cx, |panel, cx| panel.set_driven(true, cx));
+            let url = url.unwrap_or_else(|| panel.read(cx).url().to_owned());
+            let answer_url = url.clone();
+            view.launch_external(url, window, cx, move |_, result, window, cx| {
+                let answer = match result {
+                    Ok(()) => ok(serde_json::json!({ "tab": tab, "url": answer_url })),
+                    Err(failure) => {
+                        if created {
+                            let _ = workspace.update(cx, |w, cx| {
+                                if let Some((space, index)) = w.pane_location(pane) {
+                                    w.close_tab_in_space(space, index, window, cx);
+                                }
+                            });
+                        }
+                        error(
+                            "unavailable",
+                            failure.render_in(gentle_core::i18n::Language::English),
+                        )
+                    }
+                };
+                let _ = reply.send(answer);
+            });
+        });
     }
 
     fn show_browser_page(
@@ -7525,6 +7619,119 @@ pub(super) mod tests {
                 assert!(w.stages.is_empty());
                 assert_eq!(surface.read(cx).external_page().unwrap().identity(), identity);
             });
+        });
+    }
+
+    /// Any agent opens the external Chrome window without Users or Generate
+    /// manual: a new browser tab (or the browser tab it names) drives it, with
+    /// no paired chat or manual editor, and later ops address it by name.
+    #[gpui::test]
+    fn open_external_launches_the_controllable_browser_in_a_browser_tab(test: &mut TestAppContext) {
+        use crate::features::browser::BrowserView;
+        use serde_json::json;
+        BrowserView::set_test_launch(Some(Ok(())));
+        with_manual_workspace(test, |workspace, _, cx| {
+            let request = |op, cx: &mut gpui_kit::VisualTestContext| {
+                let (reply, answer) = std::sync::mpsc::channel();
+                workspace.update_in(cx, |w, window, cx| w.browser_request(op, reply, window, cx));
+                cx.run_until_parked();
+                answer.try_recv().expect("open answers once launched")
+            };
+            let url = "http://localhost:3000/";
+            let answer = request(json!({"op": "open", "url": url, "external": true}), cx);
+            let pane = workspace.read_with(cx, |w, _| w.focused_pane().unwrap());
+            let tab = BrowserView::tab_name(pane);
+            assert_eq!(answer, json!({"ok": {"tab": tab, "url": url}}));
+            workspace.read_with(cx, |w, cx| {
+                assert!(w.stages.is_empty(), "no floating card");
+                assert_eq!(w.browser_tabs(cx).len(), 1);
+                let view = w.browser_view(pane).expect("a browser tab");
+                let view = view.read(cx);
+                assert!(view.agent_session().is_none(), "no paired chat");
+                assert!(!view.has_embedded_manual_editor());
+                let panel = view.panel().read(cx);
+                assert!(panel.is_driven());
+                let surface = panel.surface().read(cx);
+                assert!(
+                    surface
+                        .external_page()
+                        .is_some_and(|page| !page.is_closed())
+                );
+            });
+            assert_eq!(
+                request(json!({"op": "release", "tab": tab}), cx),
+                json!({"ok": {"released": tab}})
+            );
+
+            // A browser tab's chat names its own tab: the window opens there.
+            workspace.update_in(cx, |w, window, cx| w.open_browser_tab(window, cx));
+            let plain = workspace.read_with(cx, |w, _| w.focused_pane().unwrap());
+            let named = BrowserView::tab_name(plain);
+            let answer = request(json!({"op": "open", "name": named, "external": true}), cx);
+            assert_eq!(answer, json!({"ok": {"tab": named, "url": "about:blank"}}));
+            workspace.read_with(cx, |w, cx| {
+                assert_eq!(w.browser_tabs(cx).len(), 2);
+                let view = w.browser_view(plain).unwrap();
+                let surface = view.read(cx).panel().read(cx).surface().read(cx);
+                assert!(surface.external_page().is_some());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn open_external_failure_answers_it_and_leaves_no_tab(test: &mut TestAppContext) {
+        use crate::features::browser::BrowserView;
+        use serde_json::json;
+        BrowserView::set_test_launch(Some(Err("No browser for this test.")));
+        with_manual_workspace(test, |workspace, _, cx| {
+            let (reply, answer) = std::sync::mpsc::channel();
+            workspace.update_in(cx, |w, window, cx| {
+                w.browser_request(json!({"op": "open", "external": true}), reply, window, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                answer.try_recv(),
+                Ok(
+                    json!({"error": {"kind": "unavailable", "message": "No browser for this test."}})
+                )
+            );
+            workspace.read_with(cx, |w, cx| {
+                assert!(w.browser_tabs(cx).is_empty());
+                assert!(w.focused_pane().is_none());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn open_external_rejects_a_profile_or_a_name_that_is_no_browser_tab(cx: &mut TestAppContext) {
+        use serde_json::json;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            let mut request = |op, cx: &mut App| {
+                let (reply, answer) = std::sync::mpsc::channel();
+                workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+                answer.try_recv().expect("rejected at once")
+            };
+            assert_eq!(
+                request(
+                    json!({"op": "open", "external": true, "profile": "shared"}),
+                    cx
+                ),
+                json!({"error": {
+                    "kind": "unsupported",
+                    "message": "The external manual browser uses its own profile; omit profile from open."
+                }})
+            );
+            assert_eq!(
+                request(json!({"op": "open", "external": true, "name": "slack"}), cx),
+                json!({"error": {
+                    "kind": "bad_op",
+                    "message": "external opens in a new browser tab or a tab-<pane id> from tabs; omit name or use one"
+                }})
+            );
+            let w = workspace.read(cx);
+            assert!(w.browser_tabs(cx).is_empty());
+            assert!(w.stages.is_empty());
         });
     }
 

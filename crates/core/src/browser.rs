@@ -16,6 +16,8 @@ use crate::manual::{Mark, Rectangle, validate_annotation};
 pub enum Op {
     /// Show/navigate the page with `name`, or open `url` in a card.
     /// `show: false` lets the page run without bringing it into view.
+    /// `external` opens the page in the dedicated external Chrome window,
+    /// in a new browser tab (or the browser tab `name`).
     Open {
         #[serde(default)]
         name: Option<String>,
@@ -25,6 +27,8 @@ pub enum Op {
         profile: Option<String>,
         #[serde(default = "yes")]
         show: bool,
+        #[serde(default)]
+        external: bool,
     },
     /// Every page open in the window, the user's too.
     Tabs,
@@ -613,6 +617,7 @@ pub const USAGE: &str = "\
 gentle-browser: drive a page in the Osdy Code Desktop browser
 
   gentle-browser open <url> [--name N] [--profile P] [--hidden]
+  gentle-browser open [<url>] --external   (a dedicated external Chrome window in a new browser tab)
   gentle-browser tabs
   gentle-browser goto <tab> <url>         back|forward|reload|state|close|release <tab>
   gentle-browser snapshot <tab> [--text] [--root <target>] [--nodes N]
@@ -722,6 +727,7 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             url: words.get(1).map(|u| u.to_string()),
             profile: flag("--profile").map(str::to_string),
             show: !has("--hidden"),
+            external: has("--external"),
         }),
         "tabs" => Ok(Op::Tabs),
         "goto" => Ok(Op::Goto {
@@ -1114,7 +1120,18 @@ mod tests {
                 name: Some("slack-app".into()),
                 url: Some("https://x.dev".into()),
                 profile: Some("shared".into()),
-                show: false
+                show: false,
+                external: false
+            })
+        );
+        assert_eq!(
+            parse_args(&args("open http://localhost:3000/ --external")),
+            Ok(Op::Open {
+                name: None,
+                url: Some("http://localhost:3000/".into()),
+                profile: None,
+                show: true,
+                external: true
             })
         );
         assert_eq!(
@@ -1181,7 +1198,19 @@ mod tests {
                 name: None,
                 url: Some("https://x.dev".into()),
                 profile: None,
-                show: true
+                show: true,
+                external: false
+            }
+        );
+        let op: Op = serde_json::from_str(r#"{"op":"open","external":true}"#).unwrap();
+        assert_eq!(
+            op,
+            Op::Open {
+                name: None,
+                url: None,
+                profile: None,
+                show: true,
+                external: true
             }
         );
         let json = r#"{"op":"act","tab":"t","action":"press","text":"Meta+a"}"#;
