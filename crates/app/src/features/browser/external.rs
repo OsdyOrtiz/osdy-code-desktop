@@ -9,11 +9,22 @@ use gpui_kit::{App, Global};
 
 use crate::platform::browsers;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct External {
     pages: AgentPages,
     /// `None`: the system's default browser.
     browser: Option<&'static WebBrowser>,
+}
+
+/// Before [`init`] reads the saved choices (only tests run without it),
+/// pages stay in the app, so nothing launches a real browser.
+impl Default for External {
+    fn default() -> Self {
+        External {
+            pages: AgentPages::InApp,
+            browser: None,
+        }
+    }
 }
 
 impl Global for External {}

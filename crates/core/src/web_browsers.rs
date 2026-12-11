@@ -22,11 +22,11 @@ pub const BROWSER_KEY: &str = "externalBrowser";
 /// design canvas) goes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AgentPages {
-    /// The app's own browser card, waiting in the instance tray (what the
-    /// app has always done).
-    #[default]
+    /// The app's own browser card, waiting in the instance tray.
     InApp,
     /// A browser outside the app: the chosen one, or the system's default.
+    /// What a user who never chose gets (#24).
+    #[default]
     Browser,
 }
 
@@ -51,15 +51,15 @@ impl AgentPages {
     /// The saved value; anything else is the default.
     pub fn from_json(value: &Value) -> AgentPages {
         match value.as_str() {
-            Some("browser") => AgentPages::Browser,
-            _ => AgentPages::InApp,
+            Some("app") => AgentPages::InApp,
+            _ => AgentPages::default(),
         }
     }
 
     /// The choice from the settings file's [`PAGES_KEY`], when it has one:
-    /// without it (never chosen) pages stay in the app.
+    /// without it (never chosen) pages go to the browser.
     pub fn from_setting(saved: Option<&Value>) -> AgentPages {
-        saved.map_or(AgentPages::InApp, AgentPages::from_json)
+        saved.map_or(AgentPages::default(), AgentPages::from_json)
     }
 
     /// Whether pages agents open go to a browser outside the app.
@@ -410,8 +410,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn agent_pages_default_to_the_app_and_round_trip() {
-        assert_eq!(AgentPages::default(), AgentPages::InApp);
+    fn agent_pages_default_to_the_browser_and_round_trip() {
+        assert_eq!(AgentPages::default(), AgentPages::Browser);
         for pages in AgentPages::ALL {
             assert_eq!(AgentPages::from_json(&pages.to_json()), pages);
         }
@@ -419,13 +419,15 @@ mod tests {
             AgentPages::from_json(&json!("browser")),
             AgentPages::Browser
         );
-        assert_eq!(AgentPages::from_json(&json!("tab")), AgentPages::InApp);
-        assert_eq!(AgentPages::from_json(&Value::Null), AgentPages::InApp);
-        // Never chosen, or saved by something else: inside the app, and
-        // nothing opens outside.
-        assert_eq!(AgentPages::from_setting(None), AgentPages::InApp);
-        assert!(!AgentPages::from_setting(None).outside());
-        assert!(!AgentPages::from_setting(Some(&json!(true))).outside());
+        // A saved "Inside the app" keeps its choice.
+        assert_eq!(AgentPages::from_json(&json!("app")), AgentPages::InApp);
+        assert!(!AgentPages::from_setting(Some(&json!("app"))).outside());
+        // Never chosen, or saved by something else: the browser.
+        assert_eq!(AgentPages::from_json(&json!("tab")), AgentPages::Browser);
+        assert_eq!(AgentPages::from_json(&Value::Null), AgentPages::Browser);
+        assert_eq!(AgentPages::from_setting(None), AgentPages::Browser);
+        assert!(AgentPages::from_setting(None).outside());
+        assert!(AgentPages::from_setting(Some(&json!(true))).outside());
         assert!(AgentPages::from_setting(Some(&json!("browser"))).outside());
         assert_eq!(AgentPages::InApp.label(), "Inside the app");
         assert_eq!(AgentPages::Browser.label(), "In my browser");

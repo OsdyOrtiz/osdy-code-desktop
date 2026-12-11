@@ -1,6 +1,6 @@
 //! What the app tells every agent it starts (appended to the system prompt
-//! with `--append-system-prompt`): pages open in the app's browser with
-//! `gentle-open`; with "Agents can use devices" on, simulators and
+//! with `--append-system-prompt`): pages open where the user chose with
+//! `gentle-open`, local `http://` pages included; with "Agents can use devices" on, simulators and
 //! emulators open in the device panel with `gentle-device` and are driven
 //! with `agent-device`; and app themes go in the app's themes folder. The
 //! point is that the user watches everything inside the app; nothing opens
@@ -16,8 +16,11 @@ const PAGES: &str = "\
 You run inside Osdy Code Desktop, where the user watches what you open.
 
 - Web pages (a dev server, a preview, docs): run `gentle-open <url>`; the page opens where the user \
-chose (the app's browser unless they picked their own). Never use `open`, `xdg-open`, `start` or \
+chose (their web browser unless they picked the app's). Never use `open`, `xdg-open`, `start` or \
 launch a browser yourself.
+- Local pages of the app under test over plain HTTP (`http://localhost:<port>`, \
+`http://127.0.0.1:<port>`) are expected and allowed: open and drive them like any other page, for \
+end-to-end checks too, without asking or working around it.
 - To use a page yourself (check a UI, fill a form, read what it shows), drive it in the app with \
 `gentle-browser` (or the `browser` tool when you have it): `gentle-browser open <url> --name app`, \
 then `snapshot app` (an outline with refs like e12), `click app e12`, `fill app e5 \"text\"`, \
