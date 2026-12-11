@@ -14,7 +14,9 @@ use gpui_kit::*;
 use crate::features::session::{SessionEvent, SessionView};
 use crate::shared::{i18n::t, ui};
 
-/// The active Codex account, else the active Claude account, else **Codex**.
+/// A building icon plus the initial of the active Codex account, else the
+/// active Claude account, else **Codex**, tinted per name so each company
+/// reads at a glance; the full name lives in the tooltip.
 pub(super) fn button(feed: &Feed) -> Button {
     let label = feed
         .active
@@ -26,14 +28,32 @@ pub(super) fn button(feed: &Feed) -> Button {
                 .map(|account| account.name.as_str())
         })
         .unwrap_or(t("Codex"));
+    let initial: String = label
+        .chars()
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .collect();
+    let color = ui::provider_color(label);
     Button::new("codex-accounts-button")
         .ghost()
         .xsmall()
-        .max_w(rems(148. / 16.))
         .text_color(ui::muted())
-        .icon(Icon::new(IconName::KeyRound))
-        .label(label.to_owned())
-        .tooltip(title(feed))
+        .icon(Icon::new(IconName::Building2))
+        .child(
+            div()
+                .size(rems(14. / 16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(color.opacity(0.18))
+                .text_color(color)
+                .text_size(rems(9. / 16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(initial),
+        )
+        .tooltip(format!("{}: {label}", title(feed)))
 }
 
 /// **Codex accounts** until a Claude account is saved, then **Accounts**.

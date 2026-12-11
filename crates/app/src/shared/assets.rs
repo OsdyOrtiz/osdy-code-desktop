@@ -31,6 +31,8 @@ gpui_kit::assets::icon_assets!(
         Pencil,
         Bot,
         Brain,
+        // The account chip in the session status bar.
+        Building2,
         Command,
         Gauge,
         GitBranch,
