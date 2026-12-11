@@ -9,11 +9,22 @@ use gpui_kit::{App, Global};
 
 use crate::platform::browsers;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct External {
     pages: AgentPages,
     /// `None`: the system's default browser.
     browser: Option<&'static WebBrowser>,
+}
+
+/// Before [`init`] reads the saved choices, and in tests, pages stay in the
+/// app, so nothing launches a real browser.
+impl Default for External {
+    fn default() -> Self {
+        External {
+            pages: AgentPages::InApp,
+            browser: None,
+        }
+    }
 }
 
 impl Global for External {}
@@ -31,8 +42,14 @@ fn save(key: &str, value: serde_json::Value, what: &str) {
     }
 }
 
-/// Read the saved choices.
+/// Read the saved choices. Tests never read the user's settings: they keep
+/// [`External::default`], so pages stay in the app and no real browser opens
+/// (a clean machine, as in CI, would otherwise get the browser default).
 pub fn init(cx: &mut App) {
+    if cfg!(test) {
+        cx.set_global(External::default());
+        return;
+    }
     cx.set_global(External {
         pages: AgentPages::from_setting(read(PAGES_KEY).as_ref()),
         browser: read(BROWSER_KEY).and_then(|value| web_browsers::choice(&value)),

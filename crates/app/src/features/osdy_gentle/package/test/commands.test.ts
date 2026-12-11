@@ -5,9 +5,9 @@ import fsPromises, { mkdtemp, readdir, readFile, writeFile, rm } from "node:fs/p
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createProfile, readActiveAccount, saveCurrentAs } from "../src/account-store.ts";
+import { createProfile, listAccounts, readActiveAccount, saveCurrentAs } from "../src/account-store.ts";
 import { setBinding } from "../src/bindings.ts";
-import { osdyAccountCommand, osdyProfileCommand, type CommandContext, type Deps } from "../src/commands.ts";
+import { osdyAccountCommand, osdyProfileCommand, osdyUsageCommand, type CommandContext, type Deps } from "../src/commands.ts";
 import { PROFILES_SERVICE_SCHEMA, type ProfilesService } from "../src/gentle-profiles.ts";
 import osdyGentle from "../src/index.ts";
 import type { PiAuthBackend } from "../src/pi-auth-backend.ts";
@@ -263,6 +263,114 @@ test("extension registers commands and retires each session controller on start 
 	assert.equal(retired.length, 3);
 	assert.equal(new Set(retired).size, 3);
 	assert.ok(retired.every(signal => signal.aborted));
+});
+
+// Claude accounts.
+const claudeEntry = (tag: string) => ({ type: "oauth", access: `sk-ant-oat-${tag}`, refresh: `sk-ant-ort-${tag}`, expires: 9e15 });
+const codexEntry = (tag: string) => JSON.parse(auth(tag))["openai-codex"];
+const NOTICE = "Anthropic may restrict rotating several Claude Pro/Max subscriptions to get around usage limits. Use more than one Claude account at your own risk.";
+
+async function claudeSetup(t: { after(fn: () => unknown): void }) {
+	const dir = await mkdtemp(join(tmpdir(), "osdy-gentle-claude-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	await writeFile(join(dir, "auth.json"), JSON.stringify({ "openai-codex": codexEntry("work"), anthropic: claudeEntry("personal") }));
+	await saveCurrentAs(dir, "Work", { authBackend });
+	await saveCurrentAs(dir, "Personal", { authBackend, provider: "anthropic" });
+	await createProfile(dir, "Team", "anthropic");
+	await writeFile(join(dir, "osdy-gentle/profiles/Team/auth.json"), JSON.stringify({ anthropic: claudeEntry("team") }));
+	return dir;
+}
+
+test("saving asks for the provider and only the first Claude account shows the Anthropic notice", async t => {
+	const dir = await mkdtemp(join(tmpdir(), "osdy-gentle-claude-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const live = JSON.stringify({ "openai-codex": codexEntry("work"), anthropic: claudeEntry("personal") });
+	await writeFile(join(dir, "auth.json"), live);
+	const deps: Deps = { agentDir: dir, events: { emit: () => {} }, authBackend };
+	const first = fakeCtx({ selects: ["Save current sign-in as account", "Claude"], inputs: ["Personal"] });
+	await osdyAccountCommand("", first.ctx, deps);
+	assert.deepEqual(first.selects[1], ["Codex", "Claude"]);
+	assert.deepEqual(first.notes, [
+		{ message: "Saved current sign-in as Personal (now active).", type: "info" },
+		{ message: NOTICE, type: "warning" },
+	]);
+	const second = fakeCtx({ selects: ["Save current sign-in as account", "Claude"], inputs: ["Second"] });
+	await osdyAccountCommand("", second.ctx, deps);
+	assert.deepEqual(second.notes, [{ message: "Saved current sign-in as Second (now active).", type: "info" }]);
+	const codexSave = fakeCtx({ selects: ["Save current sign-in as account", "Codex"], inputs: ["Work"] });
+	await osdyAccountCommand("", codexSave.ctx, deps);
+	assert.deepEqual(codexSave.notes, [{ message: "Saved current sign-in as Work (now active).", type: "info" }]);
+	const cancelled = fakeCtx({ selects: ["Save current sign-in as account", undefined], inputs: ["Never"] });
+	await osdyAccountCommand("", cancelled.ctx, deps);
+	assert.deepEqual(cancelled.notes, []);
+	assert.deepEqual(await listAccounts(dir), [
+		{ name: "Personal", provider: "anthropic" }, { name: "Second", provider: "anthropic" }, { name: "Work", provider: "openai-codex" },
+	]);
+	assert.deepEqual(await readActiveAccount(dir, "anthropic"), { status: "valid", profile: "Second" });
+	assert.deepEqual(await readActiveAccount(dir), { status: "valid", profile: "Work" });
+	assert.equal(await readFile(join(dir, "auth.json"), "utf8"), live);
+});
+
+test("adding an empty account asks for the provider, Codex first, and warns on the first Claude account", async t => {
+	const dir = await mkdtemp(join(tmpdir(), "osdy-gentle-claude-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const deps: Deps = { agentDir: dir, events: { emit: () => {} }, authBackend };
+	const claude = fakeCtx({ selects: ["Add empty account (then sign in)", "Claude"], inputs: ["Fresh"], confirms: [false] });
+	await osdyAccountCommand("", claude.ctx, deps);
+	assert.deepEqual(claude.selects[1], ["Codex", "Claude"]);
+	assert.deepEqual(claude.confirms, ["Switch now?: Switch to Fresh now? Only Claude will be signed out. Sign in again under Configuration › Models › Providers."]);
+	assert.deepEqual(claude.notes, [{ message: NOTICE, type: "warning" }, { message: "Created Fresh.", type: "info" }]);
+	const codex = fakeCtx({ selects: ["Add empty account (then sign in)", options => options[0]], inputs: ["Spare"], confirms: [false] });
+	await osdyAccountCommand("", codex.ctx, deps);
+	assert.deepEqual(codex.confirms, ["Switch now?: Switch to Spare now? Only Codex will be signed out. Sign in again under Configuration › Models › Providers."]);
+	assert.deepEqual(codex.notes, [{ message: "Created Spare.", type: "info" }]);
+	assert.deepEqual(await listAccounts(dir), [{ name: "Fresh", provider: "anthropic" }, { name: "Spare", provider: "openai-codex" }]);
+	assert.deepEqual(await readdir(join(dir, "osdy-gentle")), ["profiles"]);
+});
+
+test("/osdy-profile <claude account> switches only Claude and applies its linked model profile", async t => {
+	const dir = await claudeSetup(t);
+	await setBinding(dir, "Team", "sonnet");
+	const calls: unknown[] = [];
+	const deps: Deps = { agentDir: dir, events: { emit: () => {} }, authBackend, discover: async () => service(calls) };
+	const { ctx, notes, confirms } = fakeCtx({ confirms: [true] });
+	await osdyProfileCommand("team", ctx, deps);
+	assert.match(confirms[0]!, /account Team and model profile "sonnet".*Other providers stay signed in/);
+	assert.deepEqual(JSON.parse(await readFile(join(dir, "auth.json"), "utf8")), { "openai-codex": codexEntry("work"), anthropic: claudeEntry("team") });
+	assert.deepEqual(JSON.parse(await readFile(join(dir, "osdy-gentle/profiles/Personal/auth.json"), "utf8")), { anthropic: claudeEntry("personal") });
+	assert.deepEqual(calls, [{ profile: "sonnet", mode: "session" }, "disposed"]);
+	assert.deepEqual(notes.at(-1), { message: 'Account switched to Team. Model profile "sonnet" applied to this session.', type: "info" });
+	assert.deepEqual(await readActiveAccount(dir, "anthropic"), { status: "valid", profile: "Team" });
+	assert.deepEqual(await readActiveAccount(dir), { status: "valid", profile: "Work" });
+});
+
+test("picker labels mark Claude accounts and both active accounts; quota is fetched only for Codex", async t => {
+	const dir = await claudeSetup(t);
+	const { ctx, selects, notes } = fakeCtx({ selects: [undefined] });
+	await osdyProfileCommand("", ctx, { agentDir: dir, events: { emit: () => {} }, fetch: forbiddenFetch });
+	// Every quota lookup goes through Codex's stored-token check; Claude rows have none.
+	assert.deepEqual(selects[0], ["Personal (active) — Claude", "Team — Claude", "Work (active) — quota: no valid stored token"]);
+	assert.deepEqual(notes, [{ message: "Checking Codex quota for stored accounts…", type: "info" }]);
+});
+
+const forbiddenFetch = (async () => assert.fail("no usage request expected")) as unknown as typeof fetch;
+
+test("/osdy-usage never requests Codex usage for Claude accounts", async t => {
+	const dir = await claudeSetup(t);
+	const looked: string[] = [];
+	const deps: Deps = { agentDir: dir, events: { emit: () => {} }, fetch: forbiddenFetch, startQuota: (account) => { looked.push(account); return () => {}; } };
+	const named = fakeCtx({});
+	await osdyUsageCommand("team", named.ctx, deps);
+	assert.deepEqual(named.notes, [{ message: "Claude accounts have no quota preview.", type: "info" }]);
+	assert.deepEqual(looked, []);
+	const all = fakeCtx({});
+	await osdyUsageCommand("--all", all.ctx, deps);
+	assert.deepEqual(looked, ["Work"]);
+	assert.deepEqual(all.notes, [{ message: "Accounts with unavailable Codex quota: 1.", type: "warning" }]);
+	const check = fakeCtx({ selects: ["Check account quota", options => options.find(o => o.startsWith("Team"))] });
+	await osdyAccountCommand("", check.ctx, deps);
+	assert.deepEqual(check.notes, [{ message: "Team: Claude accounts have no quota preview.", type: "info" }]);
+	assert.deepEqual(looked, ["Work"]);
 });
 
 test("Spanish account menu uses its displayed choice and leaves a declined import untouched", async t => {

@@ -44,6 +44,9 @@ struct State {
     target_closed: bool,
     main_frame: Option<String>,
     pending: HashMap<u64, Sender<Reply>>,
+    /// Every request asked for, as `<method> <params>`.
+    #[cfg(test)]
+    sent: Vec<String>,
 }
 
 struct Wire {
@@ -116,6 +119,8 @@ impl Wire {
         let (tx, rx) = async_channel::bounded(1);
         {
             let mut state = self.state.lock().unwrap();
+            #[cfg(test)]
+            state.sent.push(format!("{method} {params}"));
             if state.disconnected || session.is_some() && state.target_closed {
                 return Err(CLOSED.into());
             }
@@ -239,6 +244,9 @@ impl Drop for Profile {
 
 pub(super) struct Chrome {
     pub page: Page,
+    /// The page's address when attached (the requested one if Chrome
+    /// reported none the app shows).
+    pub url: String,
     stopped: Option<Receiver<()>>,
 }
 
@@ -274,7 +282,7 @@ fn launch_error(error: io::Error) -> Message {
 
 impl Chrome {
     #[cfg(test)]
-    pub(super) fn test_browser(navigation: Sender<String>) -> Self {
+    pub(super) fn test_browser(navigation: Sender<String>, url: &str) -> Self {
         Self {
             page: Page {
                 wire: Arc::new(Wire {
@@ -286,6 +294,7 @@ impl Chrome {
                 identity: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
                 session: String::new(),
             },
+            url: url.to_owned(),
             stopped: None,
         }
     }
@@ -368,6 +377,7 @@ impl Chrome {
                 identity: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
                 session: String::new(),
             },
+            url: url.to_owned(),
             stopped: Some(stopped),
         };
         chrome
@@ -433,9 +443,14 @@ impl Chrome {
             self.page.navigate("about:blank").await?;
         }
         let tree = self.page.request("Page.getFrameTree", json!({})).await?;
-        wire.state.lock().unwrap().main_frame = tree["frameTree"]["frame"]["id"]
+        let frame = &tree["frameTree"]["frame"];
+        wire.state.lock().unwrap().main_frame = frame["id"].as_str().map(ToOwned::to_owned);
+        if let Some(address) = frame["url"]
             .as_str()
-            .map(ToOwned::to_owned);
+            .filter(|address| super::tab::allowed_address(address))
+        {
+            self.url = address.to_owned();
+        }
         let [width, height] = VIEWPORT;
         self.page
             .request(
@@ -481,6 +496,11 @@ impl Page {
     pub fn is_closed(&self) -> bool {
         let state = self.wire.state.lock().unwrap();
         state.disconnected || state.target_closed
+    }
+
+    #[cfg(test)]
+    pub(in crate::features) fn test_sent(&self) -> Vec<String> {
+        self.wire.state.lock().unwrap().sent.clone()
     }
 
     async fn request(&self, method: &str, params: Value) -> Reply {

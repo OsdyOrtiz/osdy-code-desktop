@@ -4,6 +4,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
     Some(match en {
         // Codex account picker.
         "Codex" => "Codex",
+        "Claude" => "Claude",
         "View usage" => "Ver uso",
         "Accounts" => "Cuentas",
         "Usage unavailable" => "Uso no disponible",

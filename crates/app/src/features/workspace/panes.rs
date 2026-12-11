@@ -181,7 +181,7 @@ impl Workspace {
         self.activate(index, window, cx);
     }
 
-    fn append_pane_tab(&mut self, space: usize, pane: PaneId) -> usize {
+    pub(super) fn append_pane_tab(&mut self, space: usize, pane: PaneId) -> usize {
         let id = self.alloc_id();
         let tabs = &mut self.spaces[space].tabs;
         tabs.push(Tab {
@@ -619,6 +619,10 @@ impl Workspace {
                     BrowserTabChanged::AgentEnded => {
                         if let Some(pane) = this.panes.get_mut(&id) {
                             pane.session_file = None;
+                            // Its tab stops showing the agent working.
+                            if pane.sync_chrome(cx) {
+                                cx.notify();
+                            }
                         }
                         this.schedule_save(cx);
                     }
@@ -1022,7 +1026,7 @@ impl Workspace {
         if draft || !self.unsaved_titles(leaves, cx).is_empty() {
             return Err(ErrorCode::NotReady);
         }
-        self.close_built_tab(space, index, false, window, cx);
+        self.close_built_tab(space, index, false, true, window, cx);
         Ok(())
     }
 
@@ -1299,14 +1303,8 @@ impl Workspace {
     /// The session that would stop if the pane closed, including an agent
     /// hosted inside a canvas or browser tab.
     pub(super) fn closing_agent(&self, id: PaneId, cx: &App) -> Option<Entity<SessionView>> {
-        self.panes.get(&id)?.session.clone().or_else(|| {
-            self.canvas_view(id)
-                .and_then(|canvas| canvas.read(cx).agent_session())
-                .or_else(|| {
-                    self.browser_view(id)
-                        .and_then(|browser| browser.read(cx).agent_session())
-                })
-        })
+        let pane = self.panes.get(&id)?;
+        pane.session.clone().or_else(|| pane.floating_agent(cx))
     }
 
     /// Use the composer's live state, not the tab's cached status light:
@@ -1581,7 +1579,7 @@ impl Workspace {
             self.closed.push(closed);
         }
         self.spaces[space].tabs.remove(index);
-        self.finish_tab_close(space, index, last_tab_rule, window, cx);
+        self.finish_tab_close(space, index, last_tab_rule, true, window, cx);
     }
 
     pub(super) fn close_tab_now(
@@ -1600,24 +1598,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_built_tab(space, index, true, window, cx);
+        self.close_built_tab(space, index, true, true, window, cx);
     }
 
     /// Close built tab `index` without asking; `last_tab_rule` as in
-    /// [`Self::close_unbuilt_tab`].
-    fn close_built_tab(
+    /// [`Self::close_unbuilt_tab`]. Without `remember` the close leaves no
+    /// reopen history and no notice (a tab that never held anything).
+    pub(super) fn close_built_tab(
         &mut self,
         space: usize,
         index: usize,
         last_tab_rule: bool,
+        remember: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if index >= self.spaces[space].tabs.len() {
             return;
         }
-        let leaves = self.spaces[space].tabs[index].leaves();
-        self.remember_close(space, index, &leaves, cx);
+        if remember {
+            let leaves = self.spaces[space].tabs[index].leaves();
+            self.remember_close(space, index, &leaves, cx);
+        }
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
             if let Some(browser) = self.browser_view(pane) {
@@ -1625,7 +1627,7 @@ impl Workspace {
             }
             self.panes.remove(&pane);
         }
-        self.finish_tab_close(space, index, last_tab_rule, window, cx);
+        self.finish_tab_close(space, index, last_tab_rule, remember, window, cx);
     }
 
     fn finish_tab_close(
@@ -1633,12 +1635,15 @@ impl Workspace {
         space: usize,
         index: usize,
         last_tab_rule: bool,
+        announce: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         tab_panel::after_removal(&mut self.spaces[space], index);
         self.prune_tab_selection(cx);
-        self.announce_close(window, cx);
+        if announce {
+            self.announce_close(window, cx);
+        }
         if space == self.current && !self.space().tabs.is_empty() {
             self.activate(self.space().active, window, cx);
         } else {
@@ -1760,5 +1765,82 @@ mod tests {
             assert!(workspace.panes.contains_key(&pane));
             assert!(!window.has_active_dialog(cx));
         });
+    }
+
+    /// A browser or canvas tab shows its floating agent working, in both
+    /// tab presentations, until that agent settles or ends.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn browser_and_canvas_tabs_show_their_floating_agent_working(cx: &mut TestAppContext) {
+        use gpui_kit::{Entity, VisualTestContext};
+        use pi_rpc::Incoming;
+        use serde_json::json;
+
+        use crate::features::{browser::BrowserView, session::SessionView};
+
+        let dir = std::env::temp_dir().join(format!("gs-floating-running-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let canvas_file = dir.join("canvas.json");
+        let mut setup = None;
+        super::super::stages::tests::with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            workspace.update(cx, |w, cx| {
+                let root = w.space().root.clone();
+                w.open_tab(PaneKind::Browser, root, None, None, window, cx);
+                let browser = w.focused_pane().unwrap();
+                let browser_view = w.browser_view(browser).unwrap();
+                let browser_agent =
+                    browser_view.update(cx, |view, cx| view.test_manual_pair(window, cx));
+                w.subscribe_floating_agent(browser, &browser_agent, window, cx);
+                w.open_tab(PaneKind::Canvas, canvas_file, None, None, window, cx);
+                let canvas = w.focused_pane().unwrap();
+                let canvas_agent = w
+                    .canvas_view(canvas)
+                    .unwrap()
+                    .update(cx, |view, cx| view.test_agent(window, cx));
+                w.subscribe_floating_agent(canvas, &canvas_agent, window, cx);
+                setup = Some((
+                    workspace.clone(),
+                    window.window_handle(),
+                    browser_view,
+                    [(browser, browser_agent), (canvas, canvas_agent)],
+                ));
+            });
+        });
+        let (workspace, window, browser_view, agents) = setup.unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        // Horizontal strip and vertical sidebar, for the tab holding `pane`.
+        let shown_running = |pane, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| {
+                let index = w.space().tabs.iter().position(|t| t.state.contains(&pane));
+                let index = index.unwrap();
+                let horizontal = w.tab_running(&w.space().tabs[index]);
+                let vertical = w.sidebar_tabs(w.current)[index].running;
+                assert_eq!(horizontal, vertical);
+                horizontal
+            })
+        };
+        let receive = |session: &Entity<SessionView>, event, cx: &mut VisualTestContext| {
+            session.update_in(cx, |session, window, cx| {
+                session.receive_for_test(vec![Incoming::Event(event)], window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let settled = json!({"type": "agent_settled", "aborted": false});
+        for (pane, session) in &agents {
+            assert!(!shown_running(*pane, &mut cx));
+            receive(session, json!({"type": "agent_start"}), &mut cx);
+            assert!(shown_running(*pane, &mut cx));
+            receive(session, settled.clone(), &mut cx);
+            assert!(!shown_running(*pane, &mut cx));
+        }
+        let (browser, session) = &agents[0];
+        receive(session, json!({"type": "agent_start"}), &mut cx);
+        assert!(shown_running(*browser, &mut cx));
+        browser_view.update_in(&mut cx, BrowserView::end_agent);
+        cx.run_until_parked();
+        assert!(!shown_running(*browser, &mut cx));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

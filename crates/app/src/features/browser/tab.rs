@@ -18,6 +18,13 @@ use crate::shared::pane::PaneId;
 
 const AGENT_SUBTITLE: &str = "paired with this browser tab";
 
+#[cfg(test)]
+thread_local! {
+    /// The launch result new browser tabs use instead of starting Chrome.
+    static TEST_LAUNCH: std::cell::Cell<Option<Result<(), &'static str>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub enum BrowserTabChanged {
     Page,
     AgentStarted(Entity<SessionView>),
@@ -91,11 +98,18 @@ impl BrowserView {
             manual_watch: None,
             manual_start: None,
             #[cfg(test)]
-            manual_launch_fixture: None,
+            manual_launch_fixture: TEST_LAUNCH.get(),
             manual_generation: 0,
             pending_captures: HashMap::new(),
             _observe: observe,
         }
+    }
+
+    /// Make browser tabs created on this thread use `launch` instead of
+    /// starting Chrome.
+    #[cfg(test)]
+    pub(in crate::features) fn set_test_launch(launch: Option<Result<(), &'static str>>) {
+        TEST_LAUNCH.set(launch);
     }
 
     pub fn title(&self, cx: &App) -> SharedString {
@@ -385,10 +399,50 @@ impl BrowserView {
             .external_page()
             .is_some_and(|page| !page.is_closed())
         {
-            self.prefill_manual_prompt(window, cx);
+            if self.manual_editor.is_some() {
+                self.prefill_manual_prompt(window, cx);
+            } else {
+                // A window an agent opened has no editor yet; building one
+                // reads this view, so after this update.
+                let view = cx.entity();
+                window.defer(cx, move |window, cx| Self::open_manual(&view, window, cx));
+            }
             return;
         }
         let url = panel.url().to_owned();
+        self.launch_external(url, window, cx, |view, result, window, cx| {
+            if result.is_ok() {
+                Self::open_manual(view, window, cx);
+            }
+        });
+    }
+
+    /// The embedded manual editor (built if missing) beside the prefilled chat.
+    fn open_manual(view: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        if view.read(cx).manual_editor.is_none() {
+            let editor = cx.new(|cx| ManualEditor::new(view, window, cx).embedded());
+            view.update(cx, |this, _| this.manual_editor = Some(editor));
+        }
+        view.update(cx, |this, cx| this.prefill_manual_prompt(window, cx));
+    }
+
+    /// A launch of the external Chrome window is under way.
+    pub(in crate::features) fn external_starting(&self) -> bool {
+        self.manual_start.is_some()
+    }
+
+    /// Start the dedicated external Chrome window at `url` and attach it to
+    /// this tab's page (callers check [`Self::external_starting`] first).
+    /// A failure shows on the page; `then` runs once it is attached or failed.
+    pub(in crate::features) fn launch_external(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&Entity<Self>, Result<(), NativeFailure>, &mut Window, &mut App) + 'static,
+    ) {
+        self.manual_error(None, cx);
+        let surface = self.panel.read(cx).surface().clone();
         let chosen = external::browser(cx);
         self.manual_watch = None;
         let closing = surface.update(cx, |surface, _| surface.close_external());
@@ -396,7 +450,7 @@ impl BrowserView {
         let sender = navigation.0.clone();
         let close_notice = sender.clone();
         #[cfg(test)]
-        let fixture = self.manual_launch_fixture;
+        let (fixture, requested) = (self.manual_launch_fixture, url.clone());
         self.manual_start = Some(cx.spawn_in(window, async move |this, cx| {
             let launch = async move {
                 if let Some(closing) = closing {
@@ -406,7 +460,10 @@ impl BrowserView {
             };
             #[cfg(test)]
             let result = match fixture {
-                Some(Ok(())) => Ok(chrome::Chrome::test_browser(close_notice.clone())),
+                Some(Ok(())) => Ok(chrome::Chrome::test_browser(
+                    close_notice.clone(),
+                    &requested,
+                )),
                 Some(Err(message)) => Err(NativeFailure::new(message)),
                 None => cx.background_spawn(launch).await,
             };
@@ -416,12 +473,7 @@ impl BrowserView {
                 let Some(view) = this.upgrade() else {
                     return;
                 };
-                let editor = if result.is_ok() && view.read(cx).manual_editor.is_none() {
-                    Some(cx.new(|cx| ManualEditor::new(&view, window, cx).embedded()))
-                } else {
-                    None
-                };
-                view.update(cx, |this, cx| {
+                let result = view.update(cx, |this, cx| {
                     this.manual_start = None;
                     match result {
                         Ok(browser) => {
@@ -429,21 +481,22 @@ impl BrowserView {
                             surface.update(cx, |surface, cx| {
                                 surface.set_external(browser, navigation, cx)
                             });
-                            if editor.is_some() {
-                                this.manual_editor = editor;
-                            }
                             this.manual_watch = Some(cx.spawn(async move |this, cx| {
                                 close_notice.closed().await;
                                 let _ = this.update(cx, |this, cx| {
                                     this.manual_error(Some(NativeFailure::new(chrome::CLOSED)), cx);
                                 });
                             }));
-                            this.prefill_manual_prompt(window, cx);
+                            Ok(())
                         }
-                        Err(message) => this.manual_error(Some(message), cx),
+                        Err(message) => {
+                            this.manual_error(Some(message.clone()), cx);
+                            Err(message)
+                        }
                     }
-                    this.refresh_agent_ui(cx);
                 });
+                then(&view, result, window, cx);
+                view.update(cx, |this, cx| this.refresh_agent_ui(cx));
             });
         }));
         self.refresh_agent_ui(cx);
@@ -503,7 +556,7 @@ impl BrowserView {
         }
     }
 
-    fn end_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::features) fn end_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(agent) = self.agent.take() {
             agent.close_window(cx);
             agent.session.read(cx).shutdown_backend();
@@ -846,6 +899,22 @@ mod tests {
             view.update_in(cx, BrowserView::end_agent);
             cx.run_until_parked();
         }
+    }
+
+    /// A window an agent opened (`open --external`) has no manual editor;
+    /// Generate manual on it adds one.
+    #[gpui::test]
+    fn generate_manual_on_an_agent_opened_window_adds_the_editor(cx: &mut TestAppContext) {
+        let (view, cx) = manual_browser(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.launch_external("about:blank".into(), window, cx, |_, result, _, _| {
+                assert!(result.is_ok())
+            })
+        });
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.has_embedded_manual_editor()));
+        click_manual(cx);
+        assert!(view.read_with(cx, |view, _| view.has_embedded_manual_editor()));
     }
 
     #[gpui::test]

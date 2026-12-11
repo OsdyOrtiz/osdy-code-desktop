@@ -7,7 +7,9 @@ import {
 	AccountSwitchBusyError,
 	createProfile,
 	importOsdyProfiles,
+	listAccounts,
 	listProfiles,
+	PROVIDERS,
 	readActiveAccount,
 	readStoredCodexCredential,
 	removeProfile,
@@ -15,6 +17,8 @@ import {
 	saveCurrentAs,
 	switchAccount,
 	defaultOsdySharedDir,
+	type AccountEntry,
+	type Provider,
 } from "./account-store.ts";
 import { bindingFor, moveBinding, readBindings, setBinding } from "./bindings.ts";
 import type { CodexResetActions } from "./codex-reset.ts";
@@ -78,29 +82,54 @@ async function quotaFor(deps: Deps, profile: string): Promise<ProfileUsageResult
 	return result;
 }
 
-/** Pick an account; labels carry the active marker, bound Gentle profile and optional quota. */
-async function pickAccount(ctx: CommandContext, deps: Deps, title: string, withQuota: boolean, locale: Locale): Promise<string | undefined> {
+/** Pick an account; labels carry the active marker, provider (Claude), bound Gentle profile and optional Codex quota. */
+async function pickAccount(ctx: CommandContext, deps: Deps, title: string, withQuota: boolean, locale: Locale): Promise<AccountEntry | undefined> {
 	const t = translator(locale);
-	const accounts = await listProfiles(deps.agentDir);
+	const accounts = await listAccounts(deps.agentDir);
 	if (accounts.length === 0) {
 		ctx.ui.notify(t("No accounts yet. Use /osdy-account to save the current sign-in or import Osdy-Pi accounts."), "warning");
 		return undefined;
 	}
-	const [active, bindings] = await Promise.all([readActiveAccount(deps.agentDir), readBindings(deps.agentDir)]);
+	const [codexActive, claudeActive, bindings] = await Promise.all([
+		readActiveAccount(deps.agentDir, PROVIDERS.CODEX),
+		readActiveAccount(deps.agentDir, PROVIDERS.CLAUDE),
+		readBindings(deps.agentDir),
+	]);
 	if (withQuota) ctx.ui.notify(t("Checking Codex quota for stored accounts…"), "info");
-	const quotas = withQuota ? await mapLimit(accounts, 4, (a) => quotaFor(deps, a)) : [];
-	const labels = accounts.map((account, i) => {
-		const parts = [account];
-		if (active.status === "valid" && active.profile === account) parts[0] += t(" (active)");
-		const bound = bindingFor(bindings, account);
+	// Claude accounts have no quota preview (phase 1): never look them up.
+	const quotas = withQuota
+		? await mapLimit(accounts, 4, (a) => a.provider === PROVIDERS.CODEX ? quotaFor(deps, a.name) : Promise.resolve(undefined))
+		: [];
+	const labels = accounts.map(({ name, provider }, i) => {
+		const parts = [name];
+		const active = provider === PROVIDERS.CODEX ? codexActive : claudeActive;
+		if (active.status === "valid" && active.profile === name) parts[0] += t(" (active)");
+		if (provider === PROVIDERS.CLAUDE) parts.push(t("Claude"));
+		const bound = bindingFor(bindings, name);
 		if (bound) parts.push(t("model: {bound}", { bound }));
-		if (withQuota) parts.push(formatUsageLine(quotas[i]!, locale));
+		const quota = quotas[i];
+		if (quota) parts.push(formatUsageLine(quota, locale));
 		return parts.join(" — ");
 	});
 	const choice = await ctx.ui.select(title, labels);
 	if (choice === undefined) return undefined;
 	const index = labels.indexOf(choice);
 	return index >= 0 ? accounts[index] : undefined;
+}
+
+/** Ask which provider a new account belongs to; Codex is listed first as the default. */
+async function pickProvider(ctx: CommandContext, t: Translate): Promise<Provider | undefined> {
+	const options = [[t("Codex"), PROVIDERS.CODEX], [t("Claude"), PROVIDERS.CLAUDE]] as const;
+	const choice = await ctx.ui.select(t("Account provider"), options.map(([label]) => label));
+	return options.find(([label]) => label === choice)?.[1];
+}
+
+async function isFirstClaude(deps: Deps, provider: Provider): Promise<boolean> {
+	return provider === PROVIDERS.CLAUDE && !(await listAccounts(deps.agentDir)).some((a) => a.provider === PROVIDERS.CLAUDE);
+}
+
+function claudeNotice(t: Translate): string {
+	return t("Anthropic may restrict rotating several Claude Pro/Max subscriptions to get around usage limits. Use more than one Claude account at your own risk.");
 }
 
 async function ensureIdle(ctx: CommandContext, t: Translate): Promise<boolean> {
@@ -204,7 +233,7 @@ async function osdyProfileCommandBody(args: string, ctx: CommandContext, deps: D
 		return activateProfile(ctx, deps, match, { locale });
 	}
 	const account = await pickAccount(ctx, deps, t("Switch Osdy profile (account + model)"), true, locale);
-	if (account) await activateProfile(ctx, deps, account, { locale });
+	if (account) await activateProfile(ctx, deps, account.name, { locale });
 }
 
 async function osdyUsageCommandBody(args: string, ctx: CommandContext, deps: Deps): Promise<string | undefined> {
@@ -218,23 +247,28 @@ async function osdyUsageCommandBody(args: string, ctx: CommandContext, deps: Dep
 		ctx.ui.notify(t("Usage: /osdy-usage <name> | --all"), "warning");
 		return;
 	}
-	const accounts = await listProfiles(deps.agentDir).catch(() => undefined);
+	const accounts = await listAccounts(deps.agentDir).catch(() => undefined);
 	if (!accounts) {
 		ctx.ui.notify(t("Could not list saved accounts."), "error");
 		return runId;
 	}
 	if (requested === "--all" || runId !== undefined) {
-		const results = await mapLimit(accounts, 4, (account) => quotaFor(deps, account));
+		const codex = accounts.filter((a) => a.provider === PROVIDERS.CODEX).map((a) => a.name);
+		const results = await mapLimit(codex, 4, (account) => quotaFor(deps, account));
 		const count = results.filter((result) => result.status === "unavailable").length;
 		if (count) ctx.ui.notify(t("Accounts with unavailable Codex quota: {count}.", { count }), "warning");
 		return runId;
 	}
-	const account = accounts.find((name) => name.toLowerCase() === requested.toLowerCase());
+	const account = accounts.find((a) => a.name.toLowerCase() === requested.toLowerCase());
 	if (!account) {
 		ctx.ui.notify(t("Unknown account: {requested}", { requested }), "error");
 		return;
 	}
-	if ((await quotaFor(deps, account)).status === "unavailable")
+	if (account.provider !== PROVIDERS.CODEX) {
+		ctx.ui.notify(t("Claude accounts have no quota preview."), "info");
+		return;
+	}
+	if ((await quotaFor(deps, account.name)).status === "unavailable")
 		ctx.ui.notify(t("Codex quota unavailable."), "warning");
 }
 
@@ -259,7 +293,7 @@ async function osdyAccountCommandBody(_args: string, ctx: CommandContext, deps: 
 		case "Switch profile":
 			return osdyProfileCommand("", ctx, deps, locale);
 		case "Link model profile to an account": {
-			const account = await pickAccount(ctx, deps, t("Account to link"), false, locale);
+			const account = (await pickAccount(ctx, deps, t("Account to link"), false, locale))?.name;
 			if (!account) return;
 			const profiles = await listGentleProfiles(deps.gentleConfigHome);
 			if (profiles.length === 0) ctx.ui.notify(t("No saved Gentle model profiles found; create one in Configuration › Models › Profiles."), "warning");
@@ -273,7 +307,10 @@ async function osdyAccountCommandBody(_args: string, ctx: CommandContext, deps: 
 		case "Check account quota": {
 			const account = await pickAccount(ctx, deps, t("Account quota"), false, locale);
 			if (!account) return;
-			ctx.ui.notify(`${account}: ${formatUsageLine(await quotaFor(deps, account), locale)}`, "info");
+			const line = account.provider === PROVIDERS.CODEX
+				? formatUsageLine(await quotaFor(deps, account.name), locale)
+				: t("Claude accounts have no quota preview.");
+			ctx.ui.notify(`${account.name}: ${line}`, "info");
 			return;
 		}
 		case "Use or check banked reset": {
@@ -289,24 +326,34 @@ async function osdyAccountCommandBody(_args: string, ctx: CommandContext, deps: 
 			return;
 		}
 		case "Save current sign-in as account": {
+			const provider = await pickProvider(ctx, t);
+			if (!provider) return;
 			const name = (await ctx.ui.input(t("Account name"), t("e.g. Osdy-Work")))?.trim();
 			if (!name) return;
 			try {
-				const saved = await saveCurrentAs(deps.agentDir, name, deps.authBackend ? { authBackend: deps.authBackend } : {});
+				const first = await isFirstClaude(deps, provider);
+				const saved = await saveCurrentAs(deps.agentDir, name, { provider, ...(deps.authBackend ? { authBackend: deps.authBackend } : {}) });
 				ctx.ui.notify(t("Saved current sign-in as {saved} (now active).", { saved }), "info");
+				if (first) ctx.ui.notify(claudeNotice(t), "warning");
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : t("Could not save the account."), "error");
 			}
 			return;
 		}
 		case "Add empty account (then sign in)": {
+			const provider = await pickProvider(ctx, t);
+			if (!provider) return;
 			const name = (await ctx.ui.input(t("New account name"), t("e.g. Osdy-Personal")))?.trim();
 			if (!name) return;
 			try {
-				const created = await createProfile(deps.agentDir, name);
+				const first = await isFirstClaude(deps, provider);
+				const created = await createProfile(deps.agentDir, name, provider);
+				if (first) ctx.ui.notify(claudeNotice(t), "warning");
 				const go = await ctx.ui.confirm(
 					t("Switch now?"),
-					t("Switch to {created} now? Only Codex will be signed out. Sign in again under Configuration › Models › Providers.", { created }),
+					provider === PROVIDERS.CODEX
+						? t("Switch to {created} now? Only Codex will be signed out. Sign in again under Configuration › Models › Providers.", { created })
+						: t("Switch to {created} now? Only Claude will be signed out. Sign in again under Configuration › Models › Providers.", { created }),
 				);
 				if (go) await activateProfile(ctx, deps, created, { confirmFirst: false, locale });
 				else ctx.ui.notify(t("Created {created}.", { created }), "info");
@@ -316,7 +363,7 @@ async function osdyAccountCommandBody(_args: string, ctx: CommandContext, deps: 
 			return;
 		}
 		case "Rename account": {
-			const account = await pickAccount(ctx, deps, t("Account to rename"), false, locale);
+			const account = (await pickAccount(ctx, deps, t("Account to rename"), false, locale))?.name;
 			if (!account) return;
 			const name = (await ctx.ui.input(t("New name for {account}", { account }), account))?.trim();
 			if (!name) return;
@@ -330,7 +377,7 @@ async function osdyAccountCommandBody(_args: string, ctx: CommandContext, deps: 
 			return;
 		}
 		case "Remove account": {
-			const account = await pickAccount(ctx, deps, t("Account to remove"), false, locale);
+			const account = (await pickAccount(ctx, deps, t("Account to remove"), false, locale))?.name;
 			if (!account) return;
 			if (!(await ctx.ui.confirm(t("Remove account"), t("Remove {account} and its stored sign-in? This cannot be undone.", { account })))) return;
 			try {

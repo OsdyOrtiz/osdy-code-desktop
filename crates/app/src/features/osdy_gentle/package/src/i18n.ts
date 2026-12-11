@@ -96,6 +96,12 @@ const es = {
 	"Skipped existing: {names}.": "Cuentas que ya existían: {names}.",
 	"Failed: {names}.": "No se pudieron importar: {names}.",
 	"Import failed.": "No se pudieron importar las cuentas.",
+	"Codex": "Codex",
+	"Claude": "Claude",
+	"Account provider": "Proveedor de la cuenta",
+	"Anthropic may restrict rotating several Claude Pro/Max subscriptions to get around usage limits. Use more than one Claude account at your own risk.": "Anthropic puede restringir que se alternen varias suscripciones Claude Pro/Max para eludir los límites de uso. Usa más de una cuenta de Claude bajo tu propia responsabilidad.",
+	"Claude accounts have no quota preview.": "Las cuentas de Claude no tienen vista previa de cuota.",
+	"Switch to {created} now? Only Claude will be signed out. Sign in again under Configuration › Models › Providers.": "¿Cambiar a {created} ahora? Solo se cerrará la sesión de Claude. Vuelve a iniciar sesión en Configuración › Modelos › Proveedores.",
 
 	// codex-reset
 	"No banked reset attempt is saved for the active Codex account.": "No hay ningún intento de reinicio acumulado guardado para la cuenta activa de Codex.",
@@ -115,8 +121,8 @@ const es = {
 	"For the active Codex account: Use one banked reset; one banked reset will be consumed if rate limits are reset.\nReset {expiry}.": "Para la cuenta activa de Codex: usa un reinicio acumulado. Se consumirá uno si se restablecen los límites de uso.\nEl reinicio {expiry}.",
 
 	// index
-	"Switch Osdy profile: Codex account (all tabs) + linked Gentle model profile": "Cambia de perfil Osdy: cuenta de Codex (todas las pestañas) y perfil de modelo de Gentle vinculado",
-	"Manage Osdy Codex accounts: switch, link model profile, quota, banked resets, save, add, rename, remove, import": "Gestiona las cuentas de Codex de Osdy: cambia de cuenta, vincula perfiles de modelo, consulta cuotas, usa reinicios acumulados y guarda, añade, renombra, elimina o importa cuentas",
+	"Switch Osdy profile: Codex or Claude account (all tabs) + linked Gentle model profile": "Cambia de perfil Osdy: cuenta de Codex o Claude (todas las pestañas) y perfil de modelo de Gentle vinculado",
+	"Manage Osdy Codex and Claude accounts: switch, link model profile, quota, banked resets, save, add, rename, remove, import": "Gestiona las cuentas de Codex y Claude de Osdy: cambia de cuenta, vincula perfiles de modelo, consulta cuotas, usa reinicios acumulados y guarda, añade, renombra, elimina o importa cuentas",
 	"Report Pi auth owner compatibility without reading credentials or testing the lock": "Comprueba la compatibilidad con el gestor de autenticación de Pi sin leer credenciales ni probar el bloqueo",
 	"View Codex quota without switching accounts: /osdy-usage <name> | --all [--run <id>]": "Consulta la cuota de Codex sin cambiar de cuenta: /osdy-usage <nombre> | --all [--run <id>]",
 
@@ -156,6 +162,10 @@ const es = {
 	"An account named {safe} already exists.": "Ya existe una cuenta llamada {safe}.",
 	"{label} is not a valid auth document.": "{label} no es un documento de autenticación válido.",
 	"{label} contains invalid Codex credentials.": "{label} contiene credenciales de Codex no válidas.",
+	"{label} contains invalid Claude credentials.": "{label} contiene credenciales de Claude no válidas.",
+	"Account {name} has invalid provider metadata.": "La cuenta {name} tiene metadatos de proveedor no válidos.",
+	"Account {name} has contradictory provider evidence.": "La cuenta {name} tiene datos de proveedor contradictorios.",
+	"There is no signed-in Claude account to save.": "No hay ninguna sesión de Claude iniciada para guardar.",
 	"Updated auth document exceeds the size limit.": "El documento de autenticación actualizado supera el límite de tamaño.",
 	"Current auth.json": "El archivo auth.json actual",
 	"Incoming account auth.json": "El archivo auth.json de la cuenta entrante",

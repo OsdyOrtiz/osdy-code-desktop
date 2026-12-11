@@ -46,8 +46,9 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 		label: "Browser",
 		promptGuidelines: canRecord ? [__BROWSER_MANUAL_SKILL__] : [],
 		description:
-			"Drive a web page in Osdy Code Desktop or the external browser opened by Generate manual. " +
+			"Drive a web page in Osdy Code Desktop or its dedicated external Chrome window. " +
 			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). Omit profile when opening a page in an external manual tab; it uses its dedicated profile. " +
+			"open {url?, external: true} opens the external Chrome window in a new browser tab (in this conversation's paired tab, if any) and answers its tab name; drive it with the same ops on that tab. One external window runs at a time. " +
 			"tabs lists cards and workspace browser tabs; address a browser tab by its tab-<pane id> name. snapshot {tab, text?, root?} is an outline with refs (e12) to act on. " +
 			"click / hover / focus / check / uncheck {tab, target}; fill {tab, target, text}; type {tab, target?, text}; select {tab, target, text: option}; " +
 			"press {tab, text: keys like Enter or Meta+a}; scroll {tab, target?, dy?}; wait {tab, target, gone?, timeout?}; " +
@@ -88,6 +89,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			name: Type.Optional(Type.String({ description: "open: the page's name" })),
 			profile: Type.Optional(Type.String({ description: "open: agent, shared, private, repo:<path>, session:<id>, or a profile name; omit for an external manual tab" })),
 			hidden: Type.Optional(Type.Boolean({ description: "open: keep the app page out of sight (still live); does not hide the external manual browser" })),
+			external: Type.Optional(Type.Boolean({ description: "open: use the dedicated external Chrome window instead of an app page" })),
 			target: Type.Optional(Type.String(canRecord ? { description: "For capture_step, target the actual control before each meaningful action" } : {})),
 			text: Type.Optional(Type.String({ description: "fill/type text, select option, press keys" })),
 			js: Type.Optional(Type.String()),
@@ -103,7 +105,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 				? { op: "act", action: p.op, tab, target: p.target, text: p.text, dy: p.dy, step_id: "step_id" in p ? p.step_id : undefined }
 				: p.op === "open"
 					? // In a browser tab's chat, an unnamed open loads in that tab.
-						{ op: "open", url: p.url, name: p.name ?? (pairedTab || undefined), profile: p.profile, show: !p.hidden }
+						{ op: "open", url: p.url, name: p.name ?? (pairedTab || undefined), profile: p.profile, show: !p.hidden, external: p.external }
 					: p.op === "tabs"
 						? { ...p, op: p.op }
 						: (p.op === "capture_step" || p.op === "record_step") && "instruction" in p
