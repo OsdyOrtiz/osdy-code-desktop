@@ -82,7 +82,8 @@ pub struct Shared {
     /// Server changes that the bridge handles on GPUI.
     pub changed: async_channel::Sender<Change>,
     /// Devices revoked while the app runs: their connections close `4001`.
-    pub revoked: Mutex<HashSet<String>>,
+    pub(super) revoked: Mutex<HashSet<String>>,
+    pub(super) preview_registries: Mutex<Vec<Weak<Previews>>>,
     /// The listener's live registry, including any listener still closing its sockets.
     pub(super) connections: Mutex<Vec<Weak<ConnectionRegistry>>>,
 }
@@ -298,6 +299,30 @@ impl Shared {
         registries.push(Arc::downgrade(connections));
     }
 
+    fn track_previews(&self, previews: &Arc<Previews>) {
+        let mut registries = lock(&self.preview_registries);
+        registries.retain(|registry| registry.strong_count() != 0);
+        registries.push(Arc::downgrade(previews));
+    }
+
+    pub(super) fn revoke(&self, device: String) -> bool {
+        let mut revoked = lock(&self.revoked);
+        if !revoked.insert(device) {
+            return false;
+        }
+        // Keep new preview opens from passing the device check until all
+        // older attempts and sockets have been invalidated.
+        let mut registries = lock(&self.preview_registries);
+        registries.retain(|registry| {
+            let Some(previews) = registry.upgrade() else {
+                return false;
+            };
+            previews.close_all();
+            true
+        });
+        true
+    }
+
     pub(super) fn connected_devices(&self) -> HashSet<String> {
         let mut devices = HashSet::new();
         for connections in lock(&self.connections).iter().filter_map(Weak::upgrade) {
@@ -427,7 +452,6 @@ impl Drop for Registration<'_> {
 
 pub struct Server {
     address: SocketAddr,
-    stop: Arc<AtomicBool>,
     connections: Connections,
     previews: Arc<Previews>,
 }
@@ -439,7 +463,6 @@ impl Server {
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
         if let Some(folder) = uploads_folder(&identity) {
             uploads::sweep(&folder, std::time::SystemTime::now());
         }
@@ -448,13 +471,13 @@ impl Server {
         let registry = connections.clone();
         // Preview proxies listen on the same address and stop with it.
         let previews = Arc::new(Previews::new(address.ip(), stop.clone()));
+        identity.shared.track_previews(&previews);
         let accepting = previews.clone();
         std::thread::Builder::new()
             .name("remote-accept".into())
-            .spawn(move || accept(listener, &identity, &flag, registry, accepting))?;
+            .spawn(move || accept(listener, &identity, &stop, registry, accepting))?;
         Ok(Self {
             address,
-            stop,
             connections,
             previews,
         })
@@ -479,7 +502,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.previews.stop();
     }
 }
 
@@ -505,16 +528,9 @@ fn accept(
     previews: Arc<Previews>,
 ) {
     let mut next_id = 0;
-    let mut revocations = 0;
     while !stop.load(Ordering::Relaxed) {
         {
             let revoked = lock(&identity.shared.revoked);
-            // Preview cookies and links name no device: any revocation
-            // ends them all.
-            if revoked.len() != revocations {
-                revocations = revoked.len();
-                previews.close_all();
-            }
             if !revoked.is_empty() {
                 let now = Instant::now();
                 for conn in lock(&connections).values_mut() {
@@ -1059,8 +1075,16 @@ fn answer(
                 preview_id,
             },
         ) => {
+            let device = device.as_deref().unwrap();
+            let pending = {
+                let revoked = lock(&identity.shared.revoked);
+                if revoked.contains(device) {
+                    return None;
+                }
+                previews.begin_open()
+            };
             let op = InventoryOp::Previews { agent_id };
-            let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
+            let reply = ask_inventory(op, device, &identity.shared, stop);
             let InventoryReply::Previews(urls) = reply else {
                 return Some(Answered::Now((
                     inventory_frame(&request.id, reply, follows),
@@ -1069,7 +1093,7 @@ fn answer(
             };
             let opened = gentle_core::remote::previews::find(&urls, &preview_id)
                 .ok_or_else(|| (ErrorCode::NotFound, format!("No preview {preview_id}")))
-                .and_then(|(origin, path)| previews.open(&origin, &path));
+                .and_then(|(origin, path)| pending.open(&origin, &path));
             let frame = match opened {
                 Ok(url) => protocol::result(&request.id, &json!({ "url": url })),
                 Err((code, message)) => protocol::error(id, code, &message, None),
@@ -1702,6 +1726,7 @@ mod tests {
             asks,
             changed,
             revoked: Mutex::new(HashSet::new()),
+            preview_registries: Default::default(),
             connections: Default::default(),
         }
     }
@@ -2174,7 +2199,7 @@ mod tests {
     #[test]
     fn revocation_during_an_earlier_post_skips_the_next_phone() {
         assert_next_phone_skipped("revoked-during-push", |_, _, shared| {
-            lock(&shared.revoked).insert("d2".into());
+            shared.revoke("d2".into());
         });
     }
 
@@ -2842,10 +2867,11 @@ mod tests {
     }
 
     #[test]
-    fn revoking_a_device_closes_the_preview_proxies() {
+    fn revoking_a_device_closes_the_preview_proxies_and_cancels_a_pending_open() {
         let dir = folder("revoke-previews");
-        let (tx, _requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
         let (server, shared, _, _) = start_with_inventory(&dir, tx);
+        let mut phone = authenticate(&server);
         let live = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = gentle_core::remote::previews::Origin::parse(&format!(
             "http://127.0.0.1:{}/",
@@ -2855,7 +2881,33 @@ mod tests {
         let url = server.previews().open(&origin, "/").unwrap();
         let proxy = url["http://".len()..].split('/').next().unwrap().to_owned();
         assert!(TcpStream::connect(&proxy).is_ok());
-        lock(&shared.revoked).insert("d1".into());
+        send(
+            &mut phone,
+            json!({"id":"v", "method":"open_preview", "params":{"agentId":"a1", "previewId":origin.id()}}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let ask = loop {
+            if let Ok(ask) = requests.try_recv() {
+                break ask;
+            }
+            assert!(Instant::now() < deadline, "missing inventory request");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            ask.op,
+            InventoryOp::Previews {
+                agent_id: "a1".into()
+            }
+        );
+        // The other device is revoked while this phone is waiting for inventory.
+        assert!(shared.revoke("d2".into()));
+        ask.answer
+            .send(InventoryReply::Previews(vec![origin.url()]))
+            .unwrap();
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"v","error":{"code":"not_ready","message":"The preview is no longer available"}})
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         while TcpStream::connect(&proxy).is_ok() {
             assert!(
@@ -4450,7 +4502,7 @@ mod tests {
         let mut client = connect(&server);
         send(&mut client, hello("secret"));
         reply(&mut client);
-        lock(&shared.revoked).insert("d1".into());
+        shared.revoke("d1".into());
         assert_eq!(closed_with(&mut client), CloseCode::from(4001));
     }
 
@@ -4555,6 +4607,7 @@ mod tests {
                 asks: async_channel::unbounded().0,
                 changed: async_channel::unbounded().0,
                 connections: Default::default(),
+                preview_registries: Default::default(),
                 revoked: Mutex::new(if revoke {
                     HashSet::from(["d1".into()])
                 } else {
@@ -4649,10 +4702,7 @@ mod tests {
     #[test]
     fn revoking_drops_a_stalled_phone_within_grace() {
         let elapsed = assert_stalled_write_drops(|_, shared| {
-            assert!(
-                lock(&shared.revoked).insert("d1".into()),
-                "retried after revoke"
-            );
+            assert!(shared.revoke("d1".into()), "retried after revoke");
         });
         assert!(elapsed < GRACE);
     }

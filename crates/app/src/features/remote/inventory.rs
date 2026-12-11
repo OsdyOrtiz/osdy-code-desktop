@@ -172,7 +172,7 @@ fn retire_previews(agents: &Agents, cx: &App) {
         .flatten()
         .filter_map(|url| Origin::parse(&url))
         .collect();
-    server.previews().retain(&live);
+    server.previews().retain(live);
 }
 
 fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {

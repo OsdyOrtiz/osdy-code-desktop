@@ -40,9 +40,16 @@ pub struct Previews {
     ip: IpAddr,
     /// The bridge listener's: set, every proxy stops.
     stop: Arc<AtomicBool>,
-    proxies: Mutex<HashMap<Origin, Arc<Proxy>>>,
+    state: Mutex<PreviewState>,
     /// All proxies' connections, counted before each gets a thread.
     admission: Arc<Mutex<Admission>>,
+}
+
+#[derive(Default)]
+struct PreviewState {
+    proxies: HashMap<Origin, Arc<Proxy>>,
+    live: HashSet<Origin>,
+    generation: u64,
 }
 
 struct Proxy {
@@ -54,14 +61,78 @@ struct Proxy {
     tickets: Mutex<Tickets>,
     /// Set, the proxy stops listening and its connections end.
     closed: AtomicBool,
+    connections: Mutex<Connections>,
+}
+
+#[derive(Default)]
+struct Connections {
+    next_id: u64,
+    sockets: HashMap<u64, (TcpStream, Option<TcpStream>)>,
 }
 
 impl Proxy {
-    /// Stops it: its links and cookie stop working, its connections end
-    /// within a tick.
     fn close(&self) {
+        let mut connections = lock(&self.connections);
         self.closed.store(true, Ordering::Relaxed);
+        for (_, (client, upstream)) in connections.sockets.drain() {
+            let _ = client.shutdown(Shutdown::Both);
+            if let Some(upstream) = upstream {
+                let _ = upstream.shutdown(Shutdown::Both);
+            }
+        }
         *lock(&self.tickets) = Tickets::default();
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        client: &TcpStream,
+        peer: IpAddr,
+        admission: &Arc<Mutex<Admission>>,
+    ) -> Option<Arc<Registered>> {
+        let admitted = Admitted::new(admission, peer)?;
+        let mut connections = lock(&self.connections);
+        if self.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let id = connections.next_id;
+        connections.next_id += 1;
+        connections
+            .sockets
+            .insert(id, (client.try_clone().ok()?, None));
+        Some(Arc::new(Registered {
+            proxy: self.clone(),
+            id,
+            _admitted: admitted,
+        }))
+    }
+}
+
+/// The socket handles stay registered until both relay directions have left.
+struct Registered {
+    proxy: Arc<Proxy>,
+    id: u64,
+    _admitted: Admitted,
+}
+
+impl Registered {
+    fn attach_upstream(&self, stream: &TcpStream) -> bool {
+        let mut connections = lock(&self.proxy.connections);
+        if let Some((_, upstream)) = connections.sockets.get_mut(&self.id)
+            && let Ok(clone) = stream.try_clone()
+        {
+            *upstream = Some(clone);
+            return true;
+        }
+        // Invalidation can happen during connect_timeout, before there is
+        // an upstream socket to shut down. Never give that socket to a relay.
+        let _ = stream.shutdown(Shutdown::Both);
+        false
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        lock(&self.proxy.connections).sockets.remove(&self.id);
     }
 }
 
@@ -71,56 +142,100 @@ impl Previews {
         Self {
             ip,
             stop,
-            proxies: Default::default(),
+            state: Default::default(),
             admission: Default::default(),
         }
     }
 
-    /// Stops every proxy (a device was revoked): links, cookies and open
-    /// connections stop working; a later `open_preview` starts a new proxy
-    /// with a new cookie.
+    /// A revocation invalidates every proxy and every pending open.
     pub fn close_all(&self) {
-        for (_, proxy) in lock(&self.proxies).drain() {
-            proxy.close();
-        }
+        lock(&self.state).close_all();
+    }
+
+    /// Stops the bridge and its previews without allowing them to reopen.
+    pub fn stop(&self) {
+        let mut state = lock(&self.state);
+        self.stop.store(true, Ordering::Relaxed);
+        state.close_all();
     }
 
     /// Stops the proxies of origins not in `live`, the agents' previews.
-    pub fn retain(&self, live: &HashSet<Origin>) {
-        lock(&self.proxies).retain(|origin, proxy| {
-            let keep = live.contains(origin);
-            if !keep {
+    pub fn retain(&self, live: HashSet<Origin>) {
+        let mut state = lock(&self.state);
+        let mut retired = !state.live.is_subset(&live);
+        state.proxies.retain(|origin, proxy| {
+            if live.contains(origin) {
+                true
+            } else {
                 proxy.close();
+                retired = true;
+                false
             }
-            keep
         });
+        state.live = live;
+        if retired {
+            // An open may still be waiting on inventory and not yet know
+            // its origin. Retry pending opens against the new list.
+            state.generation += 1;
+        }
     }
 
-    /// `open_preview`'s link to `path` on `upstream`, through its proxy,
-    /// started when it has none.
+    pub fn begin_open(&self) -> PendingOpen<'_> {
+        PendingOpen {
+            previews: self,
+            generation: lock(&self.state).generation,
+        }
+    }
+
+    #[cfg(test)]
     pub fn open(&self, upstream: &Origin, path: &str) -> Result<String, (ErrorCode, String)> {
+        self.begin_open().open(upstream, path)
+    }
+}
+
+impl Drop for Previews {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl PreviewState {
+    fn close_all(&mut self) {
+        self.generation += 1;
+        for (_, proxy) in self.proxies.drain() {
+            proxy.close();
+        }
+    }
+}
+
+pub struct PendingOpen<'a> {
+    previews: &'a Previews,
+    generation: u64,
+}
+
+impl PendingOpen<'_> {
+    /// Probe without the state lock, then publish the listener and ticket
+    /// under that lock only if nothing invalidated the request in between.
+    pub fn open(self, upstream: &Origin, path: &str) -> Result<String, (ErrorCode, String)> {
         let not_ready = |message: &str| (ErrorCode::NotReady, message.to_owned());
-        if connect(upstream).is_none() {
+        let previews = self.previews;
+        let reachable = connect(upstream, &previews.stop).is_some();
+        let mut state = lock(&previews.state);
+        if previews.stop.load(Ordering::Relaxed) || self.generation != state.generation {
+            return Err(not_ready("The preview is no longer available"));
+        }
+        if !reachable {
             return Err(not_ready(NOT_RUNNING));
         }
-        let proxy = {
-            let mut proxies = lock(&self.proxies);
-            match proxies.get(upstream) {
-                Some(proxy) => proxy.clone(),
-                None => {
-                    let proxy = start(
-                        self.ip,
-                        upstream.clone(),
-                        self.stop.clone(),
-                        self.admission.clone(),
-                    )
+        let token = new_grant().ok_or_else(|| not_ready("Could not make a preview link"))?;
+        let proxy = match state.proxies.entry(upstream.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let proxy = start(previews.ip, upstream.clone(), previews.admission.clone())
                     .map_err(|error| not_ready(&format!("Could not start the preview: {error}")))?;
-                    proxies.insert(upstream.clone(), proxy.clone());
-                    proxy
-                }
+                entry.insert(proxy)
             }
         };
-        let token = new_grant().ok_or_else(|| not_ready("Could not make a preview link"))?;
         lock(&proxy.tickets).issue(token.clone(), Instant::now());
         Ok(proxy::entry_url(&proxy.origin, &token, path))
     }
@@ -150,7 +265,6 @@ impl Drop for Admitted {
 fn start(
     ip: IpAddr,
     upstream: Origin,
-    stop: Arc<AtomicBool>,
     admission: Arc<Mutex<Admission>>,
 ) -> std::io::Result<Arc<Proxy>> {
     let listener = TcpListener::bind(SocketAddr::new(ip, 0))?;
@@ -164,40 +278,38 @@ fn start(
         secret,
         tickets: Default::default(),
         closed: AtomicBool::new(false),
+        connections: Default::default(),
     });
     let serving = proxy.clone();
     std::thread::Builder::new()
         .name("remote-preview-accept".into())
         .spawn(move || {
-            while !stop.load(Ordering::Relaxed) && !serving.closed.load(Ordering::Relaxed) {
+            while !serving.closed.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer)) => {
                         // Past the caps the connection closes here, threadless.
-                        let Some(admitted) = Admitted::new(&admission, peer.ip()) else {
+                        let Some(registered) = serving.register(&stream, peer.ip(), &admission)
+                        else {
                             continue;
                         };
-                        let proxy = serving.clone();
                         let _ = std::thread::Builder::new()
                             .name("remote-preview".into())
-                            .spawn(move || {
-                                let _admitted = admitted;
-                                serve(stream, &proxy);
-                            });
+                            .spawn(move || serve(stream, &registered));
                     }
                     // `WouldBlock`: nobody is connecting; anything else is retried.
                     Err(_) => std::thread::sleep(TICK),
                 }
             }
-            serving.close();
         })?;
     Ok(proxy)
 }
 
 /// The first loopback address of `origin` that takes a connection.
-fn connect(origin: &Origin) -> Option<TcpStream> {
+fn connect(origin: &Origin, halt: &AtomicBool) -> Option<TcpStream> {
     origin
         .addresses()
         .iter()
+        .take_while(|_| !halt.load(Ordering::Relaxed))
         .find_map(|address| TcpStream::connect_timeout(address, CONNECT_WITHIN).ok())
 }
 
@@ -206,22 +318,26 @@ fn read_head(
     stream: &mut TcpStream,
     stop: &AtomicBool,
     within: Duration,
-) -> Result<(Vec<u8>, usize), ()> {
+) -> Result<(Vec<u8>, usize), Vec<u8>> {
     let started = Instant::now();
     let mut buffer = Vec::new();
     let mut chunk = [0; 8 * 1024];
     loop {
         if let Some(end) = proxy::head_end(&buffer) {
-            return (end <= MAX_HEAD).then_some((buffer, end)).ok_or(());
+            return if end <= MAX_HEAD {
+                Ok((buffer, end))
+            } else {
+                Err(buffer)
+            };
         }
         if buffer.len() > MAX_HEAD || stop.load(Ordering::Relaxed) || started.elapsed() > within {
-            return Err(());
+            return Err(buffer);
         }
         match stream.read(&mut chunk) {
-            Ok(0) => return Err(()),
+            Ok(0) => return Err(buffer),
             Ok(read) => buffer.extend_from_slice(&chunk[..read]),
             Err(error) if waiting(&error) => {}
-            Err(_) => return Err(()),
+            Err(_) => return Err(buffer),
         }
     }
 }
@@ -264,15 +380,17 @@ fn finish(mut client: &TcpStream) {
     }
 }
 
-fn serve(mut client: TcpStream, proxy: &Arc<Proxy>) {
+fn serve(mut client: TcpStream, registered: &Arc<Registered>) {
+    let proxy = &registered.proxy;
     let halt = &proxy.closed;
     if halt.load(Ordering::Relaxed) || !prepare(&client) {
         return;
     }
-    let bad = || proxy::plain(400, "Bad Request", "Bad request");
-    let Ok((buffer, end)) = read_head(&mut client, halt, REQUEST_WITHIN) else {
-        return answer(client, &bad());
+    let (buffer, end) = match read_head(&mut client, halt, REQUEST_WITHIN) {
+        Ok(head) => head,
+        Err(bytes) => return answer(client, &proxy::bad_request(&bytes)),
     };
+    let bad = || proxy::bad_request(&buffer[..end]);
     let Some(mut head) = proxy::parse_request(&buffer[..end]) else {
         return answer(client, &bad());
     };
@@ -282,7 +400,7 @@ fn serve(mut client: TcpStream, proxy: &Arc<Proxy>) {
             let response = if lock(&proxy.tickets).redeem(&token, Instant::now()) {
                 proxy::enter(&proxy.cookie, &proxy.secret, &next)
             } else {
-                proxy::plain(
+                proxy::entry_error(
                     403,
                     "Forbidden",
                     "This preview link expired or was already used. Open the preview again from Osdy Code Go.",
@@ -314,9 +432,12 @@ fn serve(mut client: TcpStream, proxy: &Arc<Proxy>) {
             ),
         );
     }
-    let Some(mut upstream) = connect(&proxy.upstream).filter(prepare) else {
+    let Some(mut upstream) = connect(&proxy.upstream, halt).filter(prepare) else {
         return answer(client, &proxy::plain(502, "Bad Gateway", NOT_RUNNING));
     };
+    if !registered.attach_upstream(&upstream) {
+        return;
+    }
     proxy::rewrite_request(&mut head, &proxy.upstream, &proxy.origin);
     if upstream.write_all(&head.render()).is_err() {
         let _ = upstream.shutdown(Shutdown::Both);
@@ -324,9 +445,9 @@ fn serve(mut client: TcpStream, proxy: &Arc<Proxy>) {
     }
     let after = &buffer[end..];
     if upgrade {
-        tunnel(client, upstream, after, proxy);
+        tunnel(client, upstream, after, registered);
     } else {
-        relay(client, upstream, after, body, proxy);
+        relay(client, upstream, after, body, registered);
     }
 }
 
@@ -337,8 +458,9 @@ fn relay(
     mut upstream: TcpStream,
     after: &[u8],
     mut body: Body,
-    proxy: &Arc<Proxy>,
+    registered: &Arc<Registered>,
 ) {
+    let proxy = &registered.proxy;
     let sent = body
         .feed(after)
         .map(|taken| upstream.write_all(&after[..taken]).is_ok());
@@ -358,10 +480,10 @@ fn relay(
             let _ = upstream.shutdown(Shutdown::Both);
             return;
         };
-        let sending = proxy.clone();
+        let sending = registered.clone();
         let _ = std::thread::Builder::new()
             .name("remote-preview-send".into())
-            .spawn(move || send_body(&from, &to, body, &sending.closed));
+            .spawn(move || send_body(&from, &to, body, &sending.proxy.closed));
     }
     if let Some((head, rest, _)) = respond(&mut upstream, proxy) {
         if client
@@ -387,7 +509,13 @@ fn relay(
 /// An upgrade: the WebSocket's bytes (`early`, those that came with the
 /// head, first) go both ways only once the dev server switched protocols
 /// (`101`); any other answer is relayed and the connection closed.
-fn tunnel(mut client: TcpStream, mut upstream: TcpStream, early: &[u8], proxy: &Arc<Proxy>) {
+fn tunnel(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    early: &[u8],
+    registered: &Arc<Registered>,
+) {
+    let proxy = &registered.proxy;
     let Some((head, rest, status)) = respond(&mut upstream, proxy) else {
         let _ = upstream.shutdown(Shutdown::Both);
         return answer(client, &proxy::plain(502, "Bad Gateway", NOT_RUNNING));
@@ -410,11 +538,11 @@ fn tunnel(mut client: TcpStream, mut upstream: TcpStream, early: &[u8], proxy: &
         && let (Ok(from), Ok(to)) = (client.try_clone(), upstream.try_clone())
     {
         let active = Arc::new(Mutex::new(Instant::now()));
-        let (sending, sent_at) = (proxy.clone(), active.clone());
+        let (sending, sent_at) = (registered.clone(), active.clone());
         let _ = std::thread::Builder::new()
             .name("remote-preview-send".into())
             .spawn(move || {
-                pipe(&from, &to, &sending.closed, TUNNEL_IDLE, &sent_at);
+                pipe(&from, &to, &sending.proxy.closed, TUNNEL_IDLE, &sent_at);
                 let _ = from.shutdown(Shutdown::Both);
                 let _ = to.shutdown(Shutdown::Both);
             });
@@ -815,7 +943,7 @@ mod tests {
         let (previews, _stop) = previews();
         let (retired, _) = split(&previews.open(&gone, "/").unwrap());
         let (proxy, target) = split(&previews.open(&kept, "/").unwrap());
-        previews.retain(&HashSet::from([kept.clone()]));
+        previews.retain(HashSet::from([kept]));
         assert_stops_listening(&retired);
         assert!(get(&proxy, &target, "").starts_with("HTTP/1.1 302 Found\r\n"));
     }
@@ -994,11 +1122,121 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_prevents_in_flight_opens_from_publishing() {
+        let (upstream, _) = dev_server();
+        let live = || HashSet::from([upstream.clone()]);
+        let (previews, _) = previews();
+        let pending = previews.begin_open();
+        previews.close_all();
+        assert!(matches!(
+            pending.open(&upstream, "/"),
+            Err((ErrorCode::NotReady, _))
+        ));
+
+        previews.retain(live());
+        let pending = previews.begin_open();
+        previews.retain(HashSet::new());
+        assert!(matches!(
+            pending.open(&upstream, "/"),
+            Err((ErrorCode::NotReady, _))
+        ));
+
+        previews.retain(live());
+        let (proxy, target) = split(&previews.open(&upstream, "/").unwrap());
+        assert!(get(&proxy, &target, "").starts_with("HTTP/1.1 302 Found\r\n"));
+        let pending = previews.begin_open();
+        previews.stop();
+        assert!(matches!(
+            pending.open(&upstream, "/"),
+            Err((ErrorCode::NotReady, _))
+        ));
+        assert_stops_listening(&proxy);
+    }
+
+    #[test]
+    fn invalidation_shuts_both_sockets_and_refuses_a_late_upstream() {
+        let pair = || {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            (socket, peer)
+        };
+        for invalidate in [Previews::close_all, Previews::stop, |p: &Previews| {
+            p.retain(HashSet::new())
+        }] {
+            let (origin, _) = dev_server();
+            let (previews, _) = previews();
+            previews.open(&origin, "/").unwrap();
+            let proxy = lock(&previews.state).proxies[&origin].clone();
+            let (client, mut browser) = pair();
+            let (upstream, mut dev) = pair();
+            let registered = proxy
+                .register(
+                    &client,
+                    IpAddr::from(Ipv4Addr::LOCALHOST),
+                    &previews.admission,
+                )
+                .unwrap();
+            assert!(registered.attach_upstream(&upstream));
+            let (pending, mut pending_browser) = pair();
+            let registered_pending = proxy
+                .register(
+                    &pending,
+                    IpAddr::from(Ipv4Addr::LOCALHOST),
+                    &previews.admission,
+                )
+                .unwrap();
+            invalidate(&previews);
+            // These socket handles are still alive: only shutdown can wake the peers.
+            let (late, mut late_dev) = pair();
+            assert!(!registered_pending.attach_upstream(&late));
+            for peer in [&mut browser, &mut dev, &mut pending_browser, &mut late_dev] {
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn entry_errors_have_the_same_privacy_headers_as_the_redirect() {
+        let (upstream, _) = dev_server();
+        let (previews, _) = previews();
+        let (proxy, target) = split(&previews.open(&upstream, "/").unwrap());
+        for (request, status) in [
+            (get(&proxy, proxy::ENTRY_PATH, ""), "400 Bad Request"),
+            (
+                get(&proxy, "/__osdy_preview?token=example&next=%2F", ""),
+                "403 Forbidden",
+            ),
+            (
+                exchange(&proxy, "GET /__osdy_preview HTTP/1.2\r\n\r\n"),
+                "400 Bad Request",
+            ),
+            (
+                exchange(
+                    &proxy,
+                    &format!(
+                        "GET /__osdy_preview HTTP/1.1\r\nX: {}\r\n\r\n",
+                        "a".repeat(MAX_HEAD)
+                    ),
+                ),
+                "400 Bad Request",
+            ),
+        ] {
+            assert!(request.starts_with(&format!("HTTP/1.1 {status}\r\n")));
+            assert!(request.contains("\r\nCache-Control: no-store\r\n"));
+            assert!(request.contains("\r\nReferrer-Policy: no-referrer\r\n"));
+            assert!(!request.contains("Set-Cookie:"));
+        }
+        assert!(get(&proxy, &target, "").starts_with("HTTP/1.1 302 Found\r\n"));
+    }
+
+    #[test]
     fn a_stopped_dev_server_is_not_ready_and_stopping_closes_the_proxies() {
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
-        let (previews, stop) = previews();
+        let (previews, _) = previews();
         let gone = Origin::parse(&format!("http://127.0.0.1:{port}")).unwrap();
         assert_eq!(
             previews.open(&gone, "/"),
@@ -1007,11 +1245,11 @@ mod tests {
 
         let (upstream, _heads) = dev_server();
         let (proxy, _) = split(&previews.open(&upstream, "/").unwrap());
-        stop.store(true, Ordering::Relaxed);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while TcpStream::connect(&proxy).is_ok() {
-            assert!(Instant::now() < deadline, "the proxy still listens");
-            std::thread::sleep(TICK);
-        }
+        previews.stop();
+        assert_stops_listening(&proxy);
+        assert!(matches!(
+            previews.open(&upstream, "/"),
+            Err((ErrorCode::NotReady, _))
+        ));
     }
 }

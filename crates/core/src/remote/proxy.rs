@@ -307,11 +307,8 @@ pub fn cookie_name(port: u16) -> String {
 /// so each request comes through the proxy's check and rewrite.
 pub fn rewrite_request(head: &mut Head, upstream: &Origin, proxy_origin: &str) {
     let upgrade = is_upgrade(head);
-    head.headers.retain(|(name, value)| {
-        !(name.eq_ignore_ascii_case("referer")
-            && strip_origin(value, proxy_origin)
-                .is_some_and(|rest| rest.split(['?', '#']).next() == Some(ENTRY_PATH)))
-    });
+    head.headers
+        .retain(|(name, value)| !(name.eq_ignore_ascii_case("referer") && is_entry_referer(value)));
     head.set("Host", upstream.authority());
     for (name, value) in &mut head.headers {
         if name.eq_ignore_ascii_case("origin") && value.eq_ignore_ascii_case(proxy_origin) {
@@ -336,6 +333,19 @@ pub fn rewrite_request(head: &mut Head, upstream: &Origin, proxy_origin: &str) {
         head.remove("Proxy-Connection");
         head.set("Connection", "close".into());
     }
+}
+
+/// Match the path, not the authority: another preview port also uses this route.
+fn is_entry_referer(value: &str) -> bool {
+    let path = value.split(['?', '#']).next().unwrap_or_default();
+    let path = if let Some((_, authority_and_path)) = path.split_once("://") {
+        authority_and_path
+            .find('/')
+            .map_or("", |at| &authority_and_path[at..])
+    } else {
+        path
+    };
+    path == ENTRY_PATH
 }
 
 /// `url` after `origin` when it starts with it (any letter case) and the
@@ -542,11 +552,37 @@ impl Admission {
     }
 }
 
+const ENTRY_PRIVACY: &str = "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n";
+
 /// A short plain-text answer that closes the connection.
 pub fn plain(status: u16, reason: &str, body: &str) -> Vec<u8> {
+    text_answer(status, reason, body, "")
+}
+
+/// A rejected entry link must not expose its URL either.
+pub fn entry_error(status: u16, reason: &str, body: &str) -> Vec<u8> {
+    text_answer(status, reason, body, ENTRY_PRIVACY)
+}
+
+/// Use entry privacy even when only the target of a malformed head is recognizable.
+pub fn bad_request(bytes: &[u8]) -> Vec<u8> {
+    let entry = bytes
+        .split(|b| b.is_ascii_control() && *b != b'\t')
+        .next()
+        .and_then(|line| line.split(|b| *b == b' ').nth(1))
+        .and_then(|target| target.split(|b| *b == b'?').next())
+        == Some(ENTRY_PATH.as_bytes());
+    if entry {
+        entry_error(400, "Bad Request", "Bad request")
+    } else {
+        plain(400, "Bad Request", "Bad request")
+    }
+}
+
+fn text_answer(status: u16, reason: &str, body: &str, headers: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+         {headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .into_bytes()
@@ -557,8 +593,7 @@ pub fn enter(cookie: &str, secret: &str, next: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 302 Found\r\nLocation: {next}\r\n\
          Set-Cookie: {cookie}={secret}; Path=/; HttpOnly; SameSite=Lax\r\n\
-         Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
-         Content-Length: 0\r\nConnection: close\r\n\r\n"
+         {ENTRY_PRIVACY}Content-Length: 0\r\nConnection: close\r\n\r\n"
     )
     .into_bytes()
 }
@@ -622,6 +657,18 @@ mod tests {
 
     #[test]
     fn a_referer_to_the_entry_route_never_reaches_the_upstream() {
+        assert_eq!(
+            rewritten(
+                "GET /app HTTP/1.1\r\nReferer: http://100.64.0.1:53818/__osdy_preview?token=example\r\n\r\n"
+            ),
+            "GET /app HTTP/1.1\r\nHost: localhost:5173\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            rewritten(
+                "GET /app HTTP/1.1\r\nReferer: http://100.64.0.1:53818/app?next=/__osdy_preview\r\n\r\n"
+            ),
+            "GET /app HTTP/1.1\r\nReferer: http://100.64.0.1:53818/app?next=/__osdy_preview\r\nHost: localhost:5173\r\nConnection: close\r\n\r\n"
+        );
         assert_eq!(
             rewritten(
                 "GET /app HTTP/1.1\r\nReferer: http://100.64.0.1:53817/__osdy_preview?token=t&next=%2F\r\n\r\n"

@@ -177,6 +177,7 @@ impl Bridge {
             asks,
             changed,
             revoked: Mutex::new(HashSet::new()),
+            preview_registries: Default::default(),
             connections: Default::default(),
         });
         let inventory_shared = shared.clone();
@@ -361,7 +362,7 @@ pub fn revoke(id: &str, cx: &mut App) {
     let Some(path) = devices_path() else { return };
     match devices::remove(&path, id) {
         Ok(_) => cx.update_global::<Bridge, _>(|bridge, _| {
-            lock(&bridge.shared.revoked).insert(id.to_owned());
+            bridge.shared.revoke(id.to_owned());
         }),
         Err(error) => eprintln!("gentle-shell-gpui: could not revoke the paired device: {error}"),
     }
