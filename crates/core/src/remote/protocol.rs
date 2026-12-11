@@ -208,6 +208,14 @@ pub enum Method {
     EngramUnignore {
         agent_id: String,
     },
+    ListPreviews {
+        agent_id: String,
+    },
+    /// `preview_id` is a [`super::previews::Preview`]'s `id`, unchecked.
+    OpenPreview {
+        agent_id: String,
+        preview_id: String,
+    },
     /// `size` is at most [`uploads::MAX_UPLOAD_BYTES`].
     UploadBegin {
         agent_id: String,
@@ -543,6 +551,29 @@ impl Method {
                     Self::EngramUnignore { agent_id }
                 }
             }
+            "list_previews" => {
+                let agent_id = parse_object_params::<AgentParams>(params)?.agent_id;
+                if !valid_id(&agent_id) {
+                    return Err(bad("agentId must be non-empty and at most 512 bytes"));
+                }
+                Self::ListPreviews { agent_id }
+            }
+            "open_preview" => {
+                let OpenPreviewParams {
+                    agent_id,
+                    preview_id,
+                } = parse_object_params(params)?;
+                if !valid_id(&agent_id) {
+                    return Err(bad("agentId must be non-empty and at most 512 bytes"));
+                }
+                if !valid_id(&preview_id) {
+                    return Err(bad("previewId must be non-empty and at most 512 bytes"));
+                }
+                Self::OpenPreview {
+                    agent_id,
+                    preview_id,
+                }
+            }
             "upload_begin" => {
                 let UploadBeginParams {
                     agent_id,
@@ -667,6 +698,13 @@ struct JobOutputParams {
 struct EngramMemoryParams {
     agent_id: String,
     id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenPreviewParams {
+    agent_id: String,
+    preview_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1549,6 +1587,19 @@ mod tests {
                 },
             ),
             (
+                json!({"id": "1", "method": "list_previews", "params": {"agentId": "a1", "extra": 1}}),
+                Method::ListPreviews {
+                    agent_id: "a1".into(),
+                },
+            ),
+            (
+                json!({"id": "1", "method": "open_preview", "params": {"agentId": "a1", "previewId": "p1"}}),
+                Method::OpenPreview {
+                    agent_id: "a1".into(),
+                    preview_id: "p1".into(),
+                },
+            ),
+            (
                 json!({"id": "1", "method": "set_model", "params": {"agentId": "a1", "model": "gpt-5"}}),
                 Method::SetModel {
                     agent_id: "a1".into(),
@@ -2292,6 +2343,29 @@ mod tests {
             let request = json!({"id":"e","method":method,"params":params});
             let rejected = Request::parse(&request.to_string()).unwrap_err();
             assert_eq!(rejected.id.as_deref(), Some("e"), "{method} {params}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{method} {params}");
+        }
+    }
+
+    #[test]
+    fn preview_requests_reject_bad_params() {
+        let long = "x".repeat(513);
+        for (method, params) in [
+            ("list_previews", json!({})),
+            ("list_previews", json!({"agentId":""})),
+            ("list_previews", json!({"agentId":long})),
+            ("list_previews", json!(["a1"])),
+            ("list_previews", Value::Null),
+            ("open_preview", json!({"agentId":"a1"})),
+            ("open_preview", json!({"agentId":"a1","previewId":""})),
+            ("open_preview", json!({"agentId":"a1","previewId":long})),
+            ("open_preview", json!({"agentId":"","previewId":"p1"})),
+            ("open_preview", json!({"agentId":"a1","previewId":7})),
+            ("open_preview", json!(["a1", "p1"])),
+        ] {
+            let request = json!({"id":"v","method":method,"params":params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("v"), "{method} {params}");
             assert_eq!(rejected.code, ErrorCode::BadRequest, "{method} {params}");
         }
     }

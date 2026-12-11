@@ -103,6 +103,8 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `engram_memory` | `agentId`, `id` (a positive integer, a `Memory.id`) | `Memory` with `content` (see Engram) | `bad_request`, `not_found`, `not_ready` |
 | `engram_sync` | `agentId` | `SyncDone`: runs `engram sync` in the agent's folder, as the Memory screen's Sync does (see Engram) | `bad_request`, `not_found`, `not_ready` |
 | `engram_unignore` | `agentId` | `SyncDone`: the Memory screen's Stop ignoring for the agent's folder (see Engram) | `bad_request`, `not_found`, `not_ready` |
+| `list_previews` | `agentId` | `{previews: [Preview]}`: the local dev servers the agent started, newest first, at most 16 (see Previews) | `bad_request`, `not_found`, `not_ready` |
+| `open_preview` | `agentId`, `previewId` (a `Preview.id`) | `{url}`: a one-time link to that dev server through the desktop, for the phone's system browser (see Previews) | `bad_request`, `not_found`, `not_ready` |
 | `upload_begin` | `agentId`, `name` (the file's name on the phone), `size` (bytes, at most 104857600) | `{uploadId, chunkSize}` (`chunkSize`: most decoded bytes per chunk, 524288) | `bad_request`, `not_ready` |
 | `upload_chunk` | `uploadId`, `offset` (bytes received so far), `data` (base64, at most `chunkSize` bytes decoded) | `{received}` (bytes received so far) | `bad_request`, `not_found`, `not_ready` |
 | `upload_end` | `uploadId` | `{kind: "image" \| "file", name, size}` | `bad_request`, `not_found`, `not_ready` |
@@ -290,6 +292,25 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 {"id":"e5","error":{"code":"bad_request","message":"limit must be between 1 and 1000"}}
 ```
 
+### Previews
+
+`list_previews` and `open_preview` let the phone open the web apps an agent runs on the desktop (`npm run dev` and the like) in its system browser. Both need authentication but not a subscription, and take an object; unknown fields are ignored, and positional `params`, a missing or empty `agentId` or `previewId`, or one over 512 bytes return `bad_request`.
+
+**Which servers.** A preview is a loopback `http` URL (`localhost`, `127.0.0.1` or `[::1]`) the agent's tool output printed, the same ones the desktop opens in its in-app browser. `https` and other hosts are never listed. One preview per origin (scheme, host and port): a later URL of the same origin replaces the earlier one and moves it first. The newest 16 are kept, newest first. `id` is opaque and stays the same for an origin while the desktop runs; `url` is the URL as printed. An agent that printed none returns `previews: []`; an unknown agent returns `not_found` (`No agent <id>`). The list is not a liveness check: a server may have stopped since.
+
+**Opening.** `open_preview` starts, or reuses, a proxy for that preview's origin on the desktop's Tailscale address (the one the bridge listens on) at a port the system picks, and returns `url`: `http://<tailscale-ipv4>:<port>/__osdy_preview?token=<base64url, 32 bytes>&next=<path>`, where `next` is the preview's path and query, percent-encoded (`/` when it has none). The phone opens it in the system browser as is. The token works once and only for 2 minutes; every `open_preview` mints a new one. A preview the agent doesn't have returns `not_found` (`No preview <id>`); a dev server that doesn't accept connections returns `not_ready` (`The dev server is not running`).
+
+**Proxy.** The token's page sets an `HttpOnly`, `SameSite=Lax` cookie `osdy_preview_<port>` for that proxy and redirects (`302`) to `next`; an expired, used or wrong token returns `403`, a `next` that isn't a path on the proxy (not starting with a single `/`) returns `400`. From then on the browser uses the dev server through the proxy: every request and WebSocket upgrade (hot reload) must carry the cookie, or it gets `403`. The proxy forwards to the loopback origin only, rewriting `Host`, and `Origin` and `Referer` from the proxy's origin to the dev server's, so the project runs as is (no `--host`, no allowed-hosts setting); it removes every `osdy_preview_` cookie before forwarding, and a `Location` pointing at the dev server comes back pointing at the proxy. Each HTTP request uses its own connection (`Connection: close`); a WebSocket stays open until either side closes. A request head over 64 KiB, malformed, or not in origin form (`/path`) returns `400`; a dev server that stopped returns `502`. The proxies stop when remote access is turned off, the Tailscale address changes, or the desktop quits; a new `open_preview` starts them again (the old cookie no longer works, a new port may be picked).
+
+```json
+{"id":"v1","method":"list_previews","params":{"agentId":"a3"}}
+{"id":"v1","result":{"previews":[{"id":"p1f0c9a27d3b4e611","url":"http://localhost:5173/"}]}}
+{"id":"v2","method":"open_preview","params":{"agentId":"a3","previewId":"p1f0c9a27d3b4e611"}}
+{"id":"v2","result":{"url":"http://100.101.102.103:53817/__osdy_preview?token=Zk9…Q&next=%2F"}}
+{"id":"v3","method":"open_preview","params":{"agentId":"a3","previewId":"p1f0c9a27d3b4e611"}}
+{"id":"v3","error":{"code":"not_ready","message":"The dev server is not running"}}
+```
+
 ### Pal
 
 The phone shows the desktop's Osdy Pal in place of its own logo, read-only: nothing in the protocol selects, adds, edits or hides a Pal. The `pal` event says which Pal the desktop shows and what it plays; `pal_sprite` downloads its spritesheet. Both need authentication but not a subscription.
@@ -459,6 +480,8 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 
 **SyncDone:** `{ok: bool, message: string, ignored?: string}`, the Memory screen's sync strip (see Engram).
 
+**Preview:** `{id, url}`, a dev server the agent started: `id` is opaque, `url` the loopback `http` URL it printed (see Previews).
+
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 
 **Tab:** `{id, title, started: bool, agents: [Agent]}`. A tab split into several agent panes has several agents. A tab restored but not opened has `started: false` and no agents.
@@ -516,8 +539,8 @@ A text over 16 KiB is cut and its item gets `truncated: true`. Outputs (`tool` a
 | --- | --- |
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
-| `not_found` | The workspace, tab, agent, session, job, request, profile, Engram memory or Pal sprite doesn't exist. |
-| `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; or the tab must first be opened on the desktop to repair its saved layout. |
+| `not_found` | The workspace, tab, agent, session, job, request, profile, Engram memory, preview or Pal sprite doesn't exist. |
+| `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; a preview's dev server isn't running; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |
 | `unauthorized` | Any request before `pair` or `hello` succeeds. |
