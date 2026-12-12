@@ -258,6 +258,51 @@ pub enum Method {
     UploadCancel {
         upload_id: String,
     },
+    Terminal(TerminalMethod),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalMethod {
+    Open {
+        workspace_id: String,
+        size: TerminalSize,
+    },
+    Attach {
+        terminal_id: String,
+        size: TerminalSize,
+    },
+    Input {
+        terminal_id: String,
+        data: String,
+    },
+    Resize {
+        terminal_id: String,
+        size: TerminalSize,
+    },
+    Detach {
+        terminal_id: String,
+    },
+    Close {
+        terminal_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TerminalSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl TerminalSize {
+    fn checked(self) -> Result<Self, (ErrorCode, String)> {
+        if !(2..=500).contains(&self.cols) {
+            return Err(bad("cols must be between 2 and 500"));
+        }
+        if !(1..=300).contains(&self.rows) {
+            return Err(bad("rows must be between 1 and 300"));
+        }
+        Ok(self)
+    }
 }
 
 /// A request from the phone: `{"id", "method", "params"}`.
@@ -686,6 +731,37 @@ impl Method {
                 upload_id_checked(&upload_id)?;
                 Self::UploadCancel { upload_id }
             }
+            "term_open" => {
+                let params: TerminalOpenParams = parse_object_params(params)?;
+                Self::Terminal(TerminalMethod::Open {
+                    workspace_id: params.workspace_id,
+                    size: params.size.checked()?,
+                })
+            }
+            "term_attach" | "term_resize" => {
+                let TerminalSizedParams { terminal_id, size } = parse_object_params(params)?;
+                let size = size.checked()?;
+                Self::Terminal(if name == "term_attach" {
+                    TerminalMethod::Attach { terminal_id, size }
+                } else {
+                    TerminalMethod::Resize { terminal_id, size }
+                })
+            }
+            "term_input" => {
+                let TerminalInputParams { terminal_id, data } = parse_object_params(params)?;
+                if data.len() > 65536 {
+                    return Err(bad("data must be at most 65536 bytes"));
+                }
+                Self::Terminal(TerminalMethod::Input { terminal_id, data })
+            }
+            "term_detach" | "term_close" => {
+                let TerminalParams { terminal_id } = parse_object_params(params)?;
+                Self::Terminal(if name == "term_detach" {
+                    TerminalMethod::Detach { terminal_id }
+                } else {
+                    TerminalMethod::Close { terminal_id }
+                })
+            }
             _ => {
                 return Err((
                     ErrorCode::UnknownMethod,
@@ -727,6 +803,35 @@ fn parse_object_params<T: DeserializeOwned>(params: Value) -> Result<T, (ErrorCo
         return Err(bad("params must be an object"));
     }
     parse_params(params)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalOpenParams {
+    workspace_id: String,
+    #[serde(flatten)]
+    size: TerminalSize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalSizedParams {
+    terminal_id: String,
+    #[serde(flatten)]
+    size: TerminalSize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalInputParams {
+    terminal_id: String,
+    data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalParams {
+    terminal_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1094,6 +1199,17 @@ pub struct Resumed {
     pub agent_ids: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct TerminalOpened {
+    pub terminal: Terminal,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct TerminalAttached {
+    pub offset: u64,
+    pub snapshot: String,
+}
+
 // ── Events ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1153,6 +1269,23 @@ pub enum Event {
     Pal {
         pal: Option<Pal>,
     },
+    TermOutput {
+        terminal_id: String,
+        offset: u64,
+        data: String,
+    },
+    TermSize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TermResync {
+        terminal_id: String,
+    },
+    TermExit {
+        terminal_id: String,
+        code: Option<i32>,
+    },
 }
 
 impl Event {
@@ -1179,6 +1312,17 @@ pub struct Tab {
     pub title: String,
     pub started: bool,
     pub agents: Vec<Agent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub terminals: Vec<Terminal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Terminal {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    #[serde(flatten)]
+    pub size: TerminalSize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1398,6 +1542,202 @@ mod tests {
 
     fn frame_value(frame: String) -> Value {
         serde_json::from_str(&frame).expect("frames are JSON")
+    }
+
+    #[test]
+    fn parses_terminal_requests_and_rejects_invalid_dimensions_or_input() {
+        let request =
+            |method, params| parse(json!({"id": "r", "method": method, "params": params}));
+        let terminal_id = || "t".to_owned();
+        for (name, params, expected) in [
+            (
+                "term_open",
+                json!({"workspaceId":"w", "cols":2, "rows":1}),
+                TerminalMethod::Open {
+                    workspace_id: "w".into(),
+                    size: TerminalSize { cols: 2, rows: 1 },
+                },
+            ),
+            (
+                "term_attach",
+                json!({"terminalId":"t", "cols":500, "rows":300}),
+                TerminalMethod::Attach {
+                    terminal_id: terminal_id(),
+                    size: TerminalSize {
+                        cols: 500,
+                        rows: 300,
+                    },
+                },
+            ),
+            (
+                "term_input",
+                json!({"terminalId":"t", "data":"é".repeat(32768)}),
+                TerminalMethod::Input {
+                    terminal_id: terminal_id(),
+                    data: "é".repeat(32768),
+                },
+            ),
+            (
+                "term_resize",
+                json!({"terminalId":"t", "cols":48, "rows":30}),
+                TerminalMethod::Resize {
+                    terminal_id: terminal_id(),
+                    size: TerminalSize { cols: 48, rows: 30 },
+                },
+            ),
+            (
+                "term_detach",
+                json!({"terminalId":"t"}),
+                TerminalMethod::Detach {
+                    terminal_id: terminal_id(),
+                },
+            ),
+            (
+                "term_close",
+                json!({"terminalId":"t"}),
+                TerminalMethod::Close {
+                    terminal_id: terminal_id(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                request(name, params).unwrap(),
+                Request {
+                    id: "r".into(),
+                    method: Method::Terminal(expected)
+                }
+            );
+            let err = request(name, json!([])).unwrap_err();
+            assert_eq!(
+                (err.id.as_deref(), err.code, err.message.as_str()),
+                (Some("r"), ErrorCode::BadRequest, "params must be an object")
+            );
+        }
+        for (name, id) in [
+            ("term_open", "workspaceId"),
+            ("term_attach", "terminalId"),
+            ("term_resize", "terminalId"),
+        ] {
+            for (cols, rows, expected) in [
+                (1, 1, "cols must be between 2 and 500"),
+                (501, 1, "cols must be between 2 and 500"),
+                (2, 0, "rows must be between 1 and 300"),
+                (2, 301, "rows must be between 1 and 300"),
+            ] {
+                let err = request(name, json!({(id):"t", "cols":cols, "rows":rows})).unwrap_err();
+                assert_eq!(
+                    (err.id.as_deref(), err.code, err.message.as_str()),
+                    (Some("r"), ErrorCode::BadRequest, expected)
+                );
+            }
+        }
+        let err = request(
+            "term_input",
+            json!({"terminalId":"t", "data":"é".repeat(32769)}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.id.as_deref(), err.code, err.message.as_str()),
+            (
+                Some("r"),
+                ErrorCode::BadRequest,
+                "data must be at most 65536 bytes"
+            )
+        );
+    }
+
+    #[test]
+    fn terminal_replies_inventory_and_events_have_the_documented_fields() {
+        let terminal = Terminal {
+            id: "t4".into(),
+            title: "zsh".into(),
+            cwd: "/project".into(),
+            size: TerminalSize { cols: 48, rows: 30 },
+        };
+        let expected = json!({"id":"t4","title":"zsh","cwd":"/project","cols":48,"rows":30});
+        assert_eq!(
+            frame_value(result(
+                "r20",
+                &TerminalOpened {
+                    terminal: terminal.clone()
+                }
+            )),
+            json!({"id":"r20","result":{"terminal": expected}})
+        );
+        assert_eq!(
+            frame_value(result(
+                "r21",
+                &TerminalAttached {
+                    offset: 512,
+                    snapshot: "\x1b[H\x1b[2Jprompt".into()
+                }
+            )),
+            json!({"id":"r21","result":{"offset":512,"snapshot":"\x1b[H\x1b[2Jprompt"}})
+        );
+        let mut tab = Tab {
+            id: "tab".into(),
+            title: "zsh".into(),
+            started: true,
+            agents: vec![],
+            terminals: vec![],
+        };
+        assert_eq!(
+            json!(tab),
+            json!({"id":"tab","title":"zsh","started":true,"agents":[]})
+        );
+        tab.terminals.push(terminal);
+        assert_eq!(
+            json!(tab),
+            json!({"id":"tab","title":"zsh","started":true,"agents":[],"terminals":[expected]})
+        );
+        for (event, name, data) in [
+            (
+                Event::TermOutput {
+                    terminal_id: "t4".into(),
+                    offset: 512,
+                    data: "bHMNCg==".into(),
+                },
+                "term_output",
+                json!({"terminalId":"t4","offset":512,"data":"bHMNCg=="}),
+            ),
+            (
+                Event::TermSize {
+                    terminal_id: "t4".into(),
+                    cols: 48,
+                    rows: 30,
+                },
+                "term_size",
+                json!({"terminalId":"t4","cols":48,"rows":30}),
+            ),
+            (
+                Event::TermResync {
+                    terminal_id: "t4".into(),
+                },
+                "term_resync",
+                json!({"terminalId":"t4"}),
+            ),
+            (
+                Event::TermExit {
+                    terminal_id: "t4".into(),
+                    code: None,
+                },
+                "term_exit",
+                json!({"terminalId":"t4","code":null}),
+            ),
+            (
+                Event::TermExit {
+                    terminal_id: "t4".into(),
+                    code: Some(5),
+                },
+                "term_exit",
+                json!({"terminalId":"t4","code":5}),
+            ),
+        ] {
+            assert_eq!(
+                frame_value(event.frame()),
+                json!({"event": name, "data": data})
+            );
+        }
     }
 
     #[test]
@@ -2399,12 +2739,14 @@ mod tests {
                             Some(PermissionMode::Yolo),
                             vec![confirm],
                         )],
+                        terminals: vec![],
                     },
                     Tab {
                         id: "t2".into(),
                         title: "Docs".into(),
                         started: false,
                         agents: vec![],
+                        terminals: vec![],
                     },
                 ],
             }],

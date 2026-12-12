@@ -91,6 +91,7 @@ mod tests {
             id: "t1".into(),
             title: "Work".into(),
             started: true,
+            terminals: vec![],
             agents: vec![Agent {
                 id: "a1".into(),
                 title: "Agent".into(),

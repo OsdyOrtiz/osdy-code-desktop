@@ -23,6 +23,7 @@ pub mod review;
 pub mod sessions;
 pub mod subscription;
 pub mod tailscale;
+pub mod terminals;
 pub mod uploads;
 pub mod usage;
 pub mod wire;
