@@ -30,18 +30,7 @@ pub fn repo_root(path: &std::path::Path) -> PathBuf {
 pub fn register(cx: &mut App) {
     crate::features::files::init(cx);
     let terminal: crate::shared::pane::PaneFactory =
-        Rc::new(|cwd: PathBuf, window: &mut Window, cx: &mut App| {
-            let view = cx.new(|cx| TerminalView::new(cwd, window, cx));
-            let focus = view.focus_handle(cx);
-            let title_view = view.clone();
-            PaneItem {
-                kind: PaneKind::Terminal,
-                view: view.into(),
-                focus,
-                title: Rc::new(move |cx: &App| title_view.read(cx).title()),
-                unsaved: None,
-            }
-        });
+        Rc::new(|cwd, window, cx| TerminalView::pane(cwd, None, window, cx));
     let file: crate::shared::pane::PaneFactory =
         Rc::new(|path: PathBuf, window: &mut Window, cx: &mut App| {
             let view = cx.new(|cx| FileView::open(path, window, cx));

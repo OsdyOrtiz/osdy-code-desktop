@@ -745,6 +745,85 @@ fn profiles(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
     .detach();
 }
 
+fn terminal(
+    method: gentle_core::remote::protocol::TerminalMethod,
+    request_id: &str,
+    input_size: Option<gentle_core::remote::protocol::TerminalSize>,
+    cx: &mut App,
+) -> InventoryReply {
+    use gentle_core::remote::protocol::{TerminalMethod::*, TerminalOpened};
+    if let Open { workspace_id, size } = &method {
+        for handle in windows(cx) {
+            let opened = handle.update(cx, |root, window, cx| {
+                let workspace = workspace(root.downcast::<Root>().ok()?.read(cx))?;
+                Some(workspace.update(cx, |workspace, cx| {
+                    workspace.open_remote_terminal(workspace_id, *size, window, cx)
+                }))
+            });
+            match opened {
+                Ok(Some(Ok(terminal))) => {
+                    return InventoryReply::TerminalOpened(TerminalOpened { terminal });
+                }
+                Ok(Some(Err(ErrorCode::NotReady))) => {
+                    return InventoryReply::Error(
+                        ErrorCode::NotReady,
+                        "Could not start the terminal".into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        return no_workspace(workspace_id);
+    }
+    let terminal_id = match &method {
+        Attach { terminal_id, .. }
+        | Input { terminal_id, .. }
+        | Resize { terminal_id, .. }
+        | Detach { terminal_id }
+        | Close { terminal_id } => terminal_id.clone(),
+        Open { .. } => unreachable!(),
+    };
+    for handle in windows(cx) {
+        let result = handle.update(cx, |root, window, cx| {
+            let workspace = workspace(root.downcast::<Root>().ok()?.read(cx))?;
+            let (pane, view) = workspace.read(cx).remote_terminal(&terminal_id, cx)?;
+            Some(match &method {
+                Attach { size, .. } => {
+                    let (result, feed) =
+                        view.update(cx, |view, cx| view.remote_attach(*size, request_id, cx));
+                    InventoryReply::TerminalAttached(result, feed)
+                }
+                Input { data, .. } => {
+                    let Some(size) = input_size else {
+                        return Some(InventoryReply::Error(
+                            ErrorCode::BadRequest,
+                            "Attach to the terminal first".into(),
+                        ));
+                    };
+                    view.update(cx, |view, cx| view.remote_input(size, data.clone(), cx));
+                    InventoryReply::Done
+                }
+                Resize { size, .. } => {
+                    view.update(cx, |view, cx| view.remote_resize(*size, cx));
+                    InventoryReply::Done
+                }
+                Detach { .. } => InventoryReply::Done,
+                Close { .. } => {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.close_pane_now(pane, window, cx)
+                    });
+                    InventoryReply::Done
+                }
+                Open { .. } => unreachable!(),
+            })
+        });
+        if let Ok(Some(reply)) = result {
+            return reply;
+        }
+    }
+    InventoryReply::Error(ErrorCode::NotFound, format!("No terminal {terminal_id}"))
+}
+
 pub(super) async fn answer(
     cx: &mut AsyncApp,
     shared: Arc<Shared>,
@@ -757,6 +836,11 @@ pub(super) async fn answer(
             }
             let reply = match ask.op {
                 InventoryOp::Control(method) => return control(method, ask.answer, cx),
+                InventoryOp::Terminal {
+                    method,
+                    request_id,
+                    input_size,
+                } => terminal(method, &request_id, input_size, cx),
                 InventoryOp::List => InventoryReply::Agents(list(cx)),
                 InventoryOp::ListenDialogs => {
                     // Dialog transitions also run on GPUI. There is no await between

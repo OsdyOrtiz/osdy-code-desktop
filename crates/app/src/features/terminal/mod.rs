@@ -3,6 +3,10 @@
 
 mod colors;
 mod keys;
+mod snapshot;
+mod tee;
+
+pub(crate) use tee::TerminalFeed;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -24,12 +28,16 @@ use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::CursorShape;
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
+use gentle_core::remote::protocol::{Terminal, TerminalAttached, TerminalSize};
+use gentle_core::remote::terminals::SizeOwner;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::platform::shell_idle::ShellIdle;
+use crate::shared::pane::{PaneItem, PaneKind};
 use crate::shared::ui;
+use tee::{Output, TeePty};
 
 /// Font size and padding in px at 100 %; they follow the interface size.
 const FONT_SIZE: f32 = 13.;
@@ -69,6 +77,15 @@ struct TermDims {
     lines: usize,
 }
 
+impl From<TerminalSize> for TermDims {
+    fn from(size: TerminalSize) -> Self {
+        Self {
+            columns: usize::from(size.cols),
+            lines: usize::from(size.rows),
+        }
+    }
+}
+
 impl Dimensions for TermDims {
     fn total_lines(&self) -> usize {
         self.lines
@@ -86,16 +103,35 @@ impl Dimensions for TermDims {
 struct Geometry {
     origin: Point<Pixels>,
     cell: Size<Pixels>,
-    dims: TermDims,
+    owner: SizeOwner,
+    layout: Option<Size<Pixels>>,
 }
 
 impl Geometry {
     fn window_size(&self) -> WindowSize {
+        let size = self.owner.current();
         WindowSize {
-            num_lines: self.dims.lines as u16,
-            num_cols: self.dims.columns as u16,
+            num_lines: size.rows,
+            num_cols: size.cols,
             cell_width: f32::from(self.cell.width) as u16,
             cell_height: f32::from(self.cell.height) as u16,
+        }
+    }
+
+    fn resize(
+        &self,
+        previous: TerminalSize,
+        term: &mut Term<Listener>,
+        pty: Option<&EventLoopSender>,
+        output: &FairMutex<Output>,
+    ) {
+        let size = self.owner.current();
+        if previous != size {
+            term.resize(TermDims::from(size));
+            if let Some(pty) = pty {
+                let _ = pty.send(Msg::Resize(self.window_size()));
+            }
+            output.lock().size(size);
         }
     }
 
@@ -105,8 +141,9 @@ impl Geometry {
         let ch = f32::from(self.cell.height).max(1.);
         let x = f32::from(position.x - self.origin.x).max(0.);
         let y = f32::from(position.y - self.origin.y).max(0.);
-        let col = ((x / cw) as usize).min(self.dims.columns.saturating_sub(1));
-        let row = ((y / ch) as usize).min(self.dims.lines.saturating_sub(1));
+        let dims = TermDims::from(self.owner.current());
+        let col = ((x / cw) as usize).min(dims.columns.saturating_sub(1));
+        let row = ((y / ch) as usize).min(dims.lines.saturating_sub(1));
         let side = if x - col as f32 * cw > cw / 2. {
             Side::Right
         } else {
@@ -118,6 +155,9 @@ impl Geometry {
 
 pub struct TerminalView {
     term: Arc<FairMutex<Term<Listener>>>,
+    output: Arc<FairMutex<Output>>,
+    remote_id: String,
+    child_code: Option<i32>,
     pty: Option<EventLoopSender>,
     error: Option<String>,
     focus_handle: FocusHandle,
@@ -152,6 +192,9 @@ impl Focusable for TerminalView {
 
 impl Drop for TerminalView {
     fn drop(&mut self) {
+        if !self.exited {
+            self.output.lock().exit(None);
+        }
         if let Some(pty) = &self.pty {
             let _ = pty.send(Msg::Shutdown);
         }
@@ -191,6 +234,7 @@ fn spawn_pty(
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
     size: WindowSize,
+    output: Arc<FairMutex<Output>>,
 ) -> anyhow::Result<(EventLoopSender, Option<ShellIdle>)> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
@@ -237,7 +281,7 @@ fn spawn_pty(
     }
     let pty = tty::new(&options, size, 0)?;
     let shell_idle = local.and_then(|program| ShellIdle::new(&pty, &program));
-    let event_loop = EventLoop::new(term, listener, pty, true, false)?;
+    let event_loop = EventLoop::new(term, listener, TeePty(pty, output), true, false)?;
     let sender = event_loop.channel();
     event_loop.spawn();
     Ok((sender, shell_idle))
@@ -248,14 +292,37 @@ fn mono_font() -> Font {
 }
 
 impl TerminalView {
-    pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Desktop and phone open the same pane, with different initial sizes.
+    pub(crate) fn pane(
+        cwd: PathBuf,
+        initial_size: Option<TerminalSize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> PaneItem {
+        let view = cx.new(|cx| Self::new(cwd, initial_size, window, cx));
+        let focus = view.focus_handle(cx);
+        let title_view = view.clone();
+        PaneItem {
+            kind: PaneKind::Terminal,
+            view: view.into(),
+            focus,
+            title: Rc::new(move |cx: &App| title_view.read(cx).title()),
+            unsaved: None,
+        }
+    }
+
+    fn new(
+        cwd: PathBuf,
+        initial_size: Option<TerminalSize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         keys::install(cx);
         let (tx, rx) = async_channel::unbounded::<TermEvent>();
         let listener = Listener(tx);
-        let dims = TermDims {
-            columns: 80,
-            lines: 24,
-        };
+        let owner = SizeOwner::new(initial_size);
+        let dims = TermDims::from(owner.current());
+        let output = Arc::new(FairMutex::new(Output::default()));
         let term = Arc::new(FairMutex::new(Term::new(
             TermConfig::default(),
             &dims,
@@ -266,13 +333,19 @@ impl TerminalView {
         let geometry = Geometry {
             origin: Point::default(),
             cell,
-            dims,
+            owner,
+            layout: None,
         };
-        let (pty, shell_idle, error) =
-            match spawn_pty(&cwd, term.clone(), listener, geometry.window_size()) {
-                Ok((sender, shell_idle)) => (Some(sender), shell_idle, None),
-                Err(err) => (None, None, Some(err.to_string())),
-            };
+        let (pty, shell_idle, error) = match spawn_pty(
+            &cwd,
+            term.clone(),
+            listener,
+            geometry.window_size(),
+            output.clone(),
+        ) {
+            Ok((sender, shell_idle)) => (Some(sender), shell_idle, None),
+            Err(err) => (None, None, Some(err.to_string())),
+        };
 
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
@@ -295,6 +368,9 @@ impl TerminalView {
 
         Self {
             term,
+            output,
+            remote_id: format!("term{}", cx.entity_id().as_u64()),
+            child_code: None,
             pty,
             error,
             focus_handle: cx.focus_handle(),
@@ -309,6 +385,65 @@ impl TerminalView {
             shell_idle,
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
+        }
+    }
+
+    pub(crate) fn remote_id(&self) -> Option<&str> {
+        (!self.exited && self.pty.is_some()).then_some(self.remote_id.as_str())
+    }
+
+    pub(crate) fn remote_terminal(&self) -> Option<Terminal> {
+        Some(Terminal {
+            id: self.remote_id()?.to_owned(),
+            title: self.title().to_string(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            size: self.geometry.borrow().owner.current(),
+        })
+    }
+
+    pub(crate) fn remote_attach(
+        &mut self,
+        size: TerminalSize,
+        request_id: &str,
+        cx: &mut Context<Self>,
+    ) -> (TerminalAttached, TerminalFeed) {
+        self.remote_resize(size, cx);
+        // A fair lock alone releases its lease once it owns the grid. Hold
+        // both so the I/O thread can't read upcoming bytes before the offset.
+        let _lease = self.term.lease();
+        let term = self.term.lock_unfair();
+        let (offset, feed) = self.output.lock().attach();
+        let snapshot = snapshot::fit(&term, request_id, offset);
+        (TerminalAttached { offset, snapshot }, feed)
+    }
+
+    pub(crate) fn remote_resize(&mut self, size: TerminalSize, cx: &mut Context<Self>) {
+        self.resize(|owner| owner.phone(size));
+        cx.notify();
+    }
+
+    pub(crate) fn remote_input(
+        &mut self,
+        size: TerminalSize,
+        data: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.resize(|owner| owner.phone(size));
+        self.send_input(data.into_bytes(), cx);
+    }
+
+    fn resize(&self, update: impl FnOnce(&mut SizeOwner)) {
+        let mut geometry = self.geometry.borrow_mut();
+        let previous = geometry.owner.current();
+        update(&mut geometry.owner);
+        if previous != geometry.owner.current() {
+            let _lease = self.term.lease();
+            geometry.resize(
+                previous,
+                &mut self.term.lock_unfair(),
+                self.pty.as_ref(),
+                &self.output,
+            );
         }
     }
 
@@ -409,6 +544,11 @@ impl TerminalView {
 
     /// User input: jump back to the live screen, drop the selection, send.
     fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.resize(SizeOwner::desktop_input);
+        self.send_input(bytes, cx);
+    }
+
+    fn send_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if self.exited {
             return;
         }
@@ -450,8 +590,11 @@ impl TerminalView {
                 let size = self.geometry.borrow().window_size();
                 self.write(format(size).into_bytes());
             }
-            TermEvent::ChildExit(_) | TermEvent::Exit => {
+            TermEvent::ChildExit(status) => self.child_code = status.code(),
+            TermEvent::Exit => {
                 if !self.exited {
+                    // EventLoop drains remaining output between ChildExit and Exit.
+                    self.output.lock().exit(self.child_code);
                     self.exited = true;
                     cx.emit(TerminalEvent::Exited);
                 }
@@ -1095,26 +1238,25 @@ impl Render for TerminalView {
         self.term.lock().is_focused = focused;
         let term = self.term.clone();
         let pty = self.pty.clone();
+        let output = self.output.clone();
         let geometry = self.geometry.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
 
         let grid = canvas(
             move |bounds, _window, _cx| {
-                let columns = ((bounds.size.width / cell.width).floor() as usize).max(2);
-                let lines = ((bounds.size.height / cell.height).floor() as usize).max(1);
+                let cols = ((bounds.size.width / cell.width).floor() as u16).max(2);
+                let rows = ((bounds.size.height / cell.height).floor() as u16).max(1);
                 let mut geometry = geometry.borrow_mut();
+                let previous = geometry.owner.current();
+                let changed = geometry.layout.replace(bounds.size) != Some(bounds.size)
+                    || geometry.cell != cell;
                 geometry.origin = bounds.origin;
                 geometry.cell = cell;
-                let resized = geometry.dims.columns != columns || geometry.dims.lines != lines;
-                let mut term = term.lock();
-                if resized {
-                    geometry.dims = TermDims { columns, lines };
-                    term.resize(geometry.dims);
-                    if let Some(pty) = &pty {
-                        let _ = pty.send(Msg::Resize(geometry.window_size()));
-                    }
-                }
+                geometry.owner.layout(TerminalSize { cols, rows }, changed);
+                let _lease = term.lease();
+                let mut term = term.lock_unfair();
+                geometry.resize(previous, &mut term, pty.as_ref(), &output);
                 build_frame(&term, bounds.origin, cell, focused)
             },
             move |bounds, frame, window, cx| {
@@ -1192,7 +1334,7 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Geometry, Listener, TermDims, build_frame};
+    use super::{Geometry, Listener, SizeOwner, TermDims, build_frame};
     use alacritty_terminal::index::Side;
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
@@ -1241,10 +1383,8 @@ mod tests {
         let geometry = Geometry {
             origin: point(px(10.), px(10.)),
             cell: size(px(8.), px(17.)),
-            dims: TermDims {
-                columns: 80,
-                lines: 24,
-            },
+            owner: SizeOwner::new(None),
+            layout: None,
         };
         assert!(matches!(
             geometry.cell_at(point(px(10.), px(10.))),

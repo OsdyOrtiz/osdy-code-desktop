@@ -526,7 +526,6 @@ impl Workspace {
             window,
             cx,
         );
-        let id = self.alloc_id();
         let (cwd, path) = match kind {
             PaneKind::File => (
                 target
@@ -541,6 +540,19 @@ impl Workspace {
             ),
             _ => (target, None),
         };
+        Some(self.insert_factory_pane(item, cwd, path, window, cx))
+    }
+
+    fn insert_factory_pane(
+        &mut self,
+        item: PaneItem,
+        cwd: PathBuf,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        let kind = item.kind;
+        let id = self.alloc_id();
         // A terminal whose shell exits (`exit`, Ctrl-D) closes its pane; a
         // double Ctrl+C at its idle prompt closes it as ⌘W does.
         let subscriptions = item
@@ -630,7 +642,11 @@ impl Workspace {
             ));
         }
         self.panes.insert(id, pane);
-        Some(id)
+        id
+    }
+
+    pub(super) fn terminal_view(&self, id: PaneId) -> Option<Entity<TerminalView>> {
+        self.panes.get(&id)?.item.view.clone().downcast().ok()
     }
 
     pub(super) fn browser_view(&self, id: PaneId) -> Option<Entity<BrowserView>> {
@@ -997,6 +1013,37 @@ impl Workspace {
                 .position(|tab| tab_id(scope, tab.id) == id)
                 .map(|index| (space, index))
         })
+    }
+
+    pub(crate) fn open_remote_terminal(
+        &mut self,
+        workspace_id: &str,
+        size: remote_protocol::TerminalSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<remote_protocol::Terminal, remote_protocol::ErrorCode> {
+        use remote_protocol::ErrorCode;
+        let space = self
+            .remote_space_index(workspace_id)
+            .ok_or(ErrorCode::NotFound)?;
+        let cwd = self.spaces[space].root.clone();
+        let item = TerminalView::pane(cwd.clone(), Some(size), window, cx);
+        let terminal = item
+            .view
+            .clone()
+            .downcast::<TerminalView>()
+            .ok()
+            .and_then(|view| view.read(cx).remote_terminal())
+            .ok_or(ErrorCode::NotReady)?;
+        let pane = self.insert_factory_pane(item, cwd, None, window, cx);
+        if space == self.current {
+            self.push_pane_tab(pane, window, cx);
+        } else {
+            self.append_pane_tab(space, pane);
+            self.schedule_save(cx);
+            cx.notify();
+        }
+        Ok(terminal)
     }
 
     /// Close the tab as the desktop's close does once confirmed: the phone
@@ -1396,28 +1443,22 @@ impl Workspace {
         });
     }
 
-    pub(super) fn close_pane_now(
+    pub(crate) fn close_pane_now(
         &mut self,
         pane: PaneId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self
-            .space()
-            .tabs
-            .iter()
-            .position(|t| t.state.contains(&pane))
-        else {
+        let Some((space, index)) = self.pane_location(pane) else {
             return;
         };
-        if self.space().tabs[index].state.len() == 1 {
-            self.close_tab_now(index, window, cx);
+        if self.spaces[space].tabs[index].state.len() == 1 {
+            self.close_tab_now_in_space(space, index, window, cx);
             return;
         }
-        let space = self.current;
         self.remember_close(space, index, &[pane], cx);
-        let active = index == self.space().active;
-        let tab = &mut self.space_mut().tabs[index];
+        let active = space == self.current && index == self.spaces[space].active;
+        let tab = &mut self.spaces[space].tabs[index];
         let tree = tab.built_tree_mut().expect("pane belongs to a built tab");
         let next = tree.focus_after_close(&pane);
         if let Some(new_tree) = tree.clone().without(&pane) {
@@ -1582,6 +1623,7 @@ impl Workspace {
         self.finish_tab_close(space, index, last_tab_rule, true, window, cx);
     }
 
+    #[cfg(test)]
     pub(super) fn close_tab_now(
         &mut self,
         index: usize,

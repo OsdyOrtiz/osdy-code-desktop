@@ -21,10 +21,11 @@ use gentle_core::remote::inventory::{change_frame, event_due, reply_frame};
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
 use gentle_core::remote::pal::{self, Pal};
 use gentle_core::remote::protocol::{
-    self, Desktop, DeviceInfo, DeviceRef, ErrorCode, MAX_FRAME, Method, Paired, Request, VERSION,
-    Welcome, close,
+    self, Desktop, DeviceInfo, DeviceRef, ErrorCode, MAX_FRAME, Method, Paired, Request,
+    TerminalMethod, TerminalSize, VERSION, Welcome, close,
 };
 use gentle_core::remote::subscription::{Conversation, Subscription};
+use gentle_core::remote::terminals::{Delivery, OUTPUT_INTERVAL};
 use serde_json::json;
 use tungstenite::handshake::server::{ErrorResponse, Request as Upgrade, Response};
 use tungstenite::protocol::WebSocketConfig;
@@ -35,6 +36,7 @@ use tungstenite::{HandshakeError, Message, WebSocket};
 use super::preview::Previews;
 use super::uploads::{self, Uploads};
 use crate::features::session::Attachment;
+use crate::features::terminal::TerminalFeed;
 
 const PATH: &str = "/v1";
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
@@ -130,9 +132,19 @@ struct Follow {
     snapshot: bool,
 }
 
+struct TerminalFollow {
+    feed: TerminalFeed,
+    phone_size: TerminalSize,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InventoryOp {
     Control(Method),
+    Terminal {
+        method: TerminalMethod,
+        request_id: String,
+        input_size: Option<TerminalSize>,
+    },
     List,
     Start(String),
     Follow(String),
@@ -212,6 +224,8 @@ pub enum EngramOp {
 
 pub enum InventoryReply {
     Done,
+    TerminalOpened(protocol::TerminalOpened),
+    TerminalAttached(protocol::TerminalAttached, TerminalFeed),
     ModeSet(protocol::ModeSet),
     ModelSet(protocol::ModelSet),
     LevelSet(protocol::LevelSet),
@@ -674,6 +688,9 @@ fn serve(
     let mut seen_pal: Option<Arc<String>> = None;
     let mut last_event: Option<Instant> = None;
     let mut follows = HashMap::<String, Follow>::new();
+    let mut terminals = HashMap::<String, TerminalFollow>::new();
+    let mut terminal_output_sent = HashMap::<String, Instant>::new();
+    let mut terminal_tick = false;
     let mut dialogs = None::<DialogListener>;
     let mut uploads = Uploads::new(uploads_folder(identity), format!("{}-{id}", now_ms()));
     let mut waiting = Vec::<Waiting>::new();
@@ -704,6 +721,33 @@ fn serve(
                     return;
                 }
             }
+        }
+        terminal_output_sent.retain(|_, sent| sent.elapsed() < OUTPUT_INTERVAL);
+        let mut terminal_exits = Vec::new();
+        for (terminal_id, terminal) in &terminals {
+            let since_output = terminal_output_sent.get(terminal_id).map(Instant::elapsed);
+            let delivery = terminal.feed.lock().next(since_output);
+            let Some(delivery) = delivery else { continue };
+            let sent_output = matches!(delivery, Delivery::Output { .. });
+            if matches!(delivery, Delivery::Exit(_)) {
+                terminal_exits.push(terminal_id.clone());
+            }
+            let frame = terminal_frame(terminal_id.clone(), delivery);
+            if !deliver(
+                &mut socket,
+                Message::text(frame),
+                stop,
+                device.as_deref(),
+                &identity.shared,
+            ) {
+                return;
+            }
+            if sent_output {
+                terminal_output_sent.insert(terminal_id.clone(), Instant::now());
+            }
+        }
+        for terminal_id in terminal_exits {
+            terminals.remove(&terminal_id);
         }
         for (agent, follow) in &mut follows {
             let current = lock(&follow.transcript).clone();
@@ -785,6 +829,18 @@ fn serve(
                 return;
             }
         }
+        let has_terminals = !terminals.is_empty();
+        if has_terminals != terminal_tick {
+            terminal_tick = has_terminals;
+            let read_timeout = if terminal_tick { OUTPUT_INTERVAL } else { TICK };
+            if socket
+                .get_ref()
+                .set_read_timeout(Some(read_timeout))
+                .is_err()
+            {
+                return;
+            }
+        }
         match socket.read() {
             // A frame after the deadline doesn't get to say hello.
             Ok(Message::Text(_)) if device.is_none() && accepted.elapsed() >= HELLO_WITHIN => {}
@@ -798,6 +854,7 @@ fn serve(
                     identity,
                     stop,
                     &mut follows,
+                    &mut terminals,
                     &mut uploads,
                     &mut waiting,
                     previews,
@@ -918,6 +975,7 @@ fn answer(
     identity: &Identity,
     stop: &Arc<AtomicBool>,
     follows: &mut HashMap<String, Follow>,
+    terminals: &mut HashMap<String, TerminalFollow>,
     uploads: &mut Uploads,
     waiting: &mut Vec<Waiting>,
     previews: &Previews,
@@ -1319,11 +1377,73 @@ fn answer(
             }
             (inventory_frame(&request.id, reply, follows), None)
         }
+        (true, Method::Terminal(method)) => {
+            let input_size = match &method {
+                TerminalMethod::Input { terminal_id, .. } => {
+                    terminals.get(terminal_id).map(|entry| entry.phone_size)
+                }
+                _ => None,
+            };
+            let reply = ask_inventory(
+                InventoryOp::Terminal {
+                    method: method.clone(),
+                    request_id: request.id.clone(),
+                    input_size,
+                },
+                device.as_deref().unwrap(),
+                &identity.shared,
+                stop,
+            );
+            match (method, &reply) {
+                (
+                    TerminalMethod::Attach { terminal_id, size },
+                    InventoryReply::TerminalAttached(_, feed),
+                ) => {
+                    terminals.insert(
+                        terminal_id,
+                        TerminalFollow {
+                            feed: feed.clone(),
+                            phone_size: size,
+                        },
+                    );
+                }
+                (TerminalMethod::Resize { terminal_id, size }, InventoryReply::Done) => {
+                    if let Some(entry) = terminals.get_mut(&terminal_id) {
+                        entry.phone_size = size;
+                    }
+                }
+                (TerminalMethod::Detach { terminal_id }, InventoryReply::Done) => {
+                    terminals.remove(&terminal_id);
+                }
+                _ => {}
+            }
+            (inventory_frame(&request.id, reply, follows), None)
+        }
         (true, _) => (
             protocol::error(id, ErrorCode::Unsupported, "Not available yet", None),
             None,
         ),
     }))
+}
+
+fn terminal_frame(terminal_id: String, delivery: Delivery) -> String {
+    use base64::Engine as _;
+    use protocol::Event;
+    let event = match delivery {
+        Delivery::Output { offset, bytes } => Event::TermOutput {
+            terminal_id,
+            offset,
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        },
+        Delivery::Size(TerminalSize { cols, rows }) => Event::TermSize {
+            terminal_id,
+            cols,
+            rows,
+        },
+        Delivery::Resync => Event::TermResync { terminal_id },
+        Delivery::Exit(code) => Event::TermExit { terminal_id, code },
+    };
+    event.frame()
 }
 
 /// The response frame for the desktop's `reply` to request `request_id`.
@@ -1335,6 +1455,8 @@ fn inventory_frame(
     let id = Some(request_id);
     match reply {
         InventoryReply::Done => protocol::result(request_id, &json!({})),
+        InventoryReply::TerminalOpened(opened) => protocol::result(request_id, &opened),
+        InventoryReply::TerminalAttached(attached, _) => protocol::result(request_id, &attached),
         InventoryReply::ModeSet(mode) => protocol::result(request_id, &mode),
         InventoryReply::ModelSet(model) => protocol::result(request_id, &model),
         InventoryReply::LevelSet(level) => protocol::result(request_id, &level),
@@ -2400,8 +2522,186 @@ mod tests {
                 title: "Saved".into(),
                 started: false,
                 agents: vec![],
+                terminals: vec![],
             }],
         }]
+    }
+
+    #[test]
+    fn terminal_stream_belongs_to_the_authenticated_connection() {
+        use alacritty_terminal::sync::FairMutex;
+        use gentle_core::remote::terminals::Feed;
+
+        let dir = folder("terminal-stream");
+        let (tx, rx) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, shared, _, _) = start_with_inventory(&dir, tx);
+        let mut first = connect(&server);
+        let request = |name, params| json!({"id":"r","method":name,"params":params});
+        let attach = || {
+            request(
+                "term_attach",
+                json!({"terminalId":"t4","cols":48,"rows":30}),
+            )
+        };
+        send(&mut first, attach());
+        assert_eq!(
+            reply(&mut first),
+            json!({"id":"r","error":{"code":"unauthorized","message":"Say hello with a paired device's token first"}})
+        );
+        assert!(rx.is_empty());
+        send(&mut first, hello("secret"));
+        assert_eq!(reply(&mut first)["result"]["device"]["id"], "d1");
+        let mut second = authenticate(&server);
+        let next = || {
+            smol::block_on(smol::future::race(
+                async { rx.recv().await.unwrap() },
+                async {
+                    smol::Timer::after(INVENTORY_WAIT).await;
+                    panic!("no terminal request reached the UI")
+                },
+            ))
+        };
+        let size = TerminalSize { cols: 48, rows: 30 };
+        send(&mut first, attach());
+        let ask = next();
+        assert_eq!(
+            ask.op,
+            InventoryOp::Terminal {
+                method: TerminalMethod::Attach {
+                    terminal_id: "t4".into(),
+                    size
+                },
+                request_id: "r".into(),
+                input_size: None
+            }
+        );
+        let feed = Arc::new(FairMutex::new(Feed::new(512)));
+        feed.lock().push(b"ls\r\n");
+        ask.answer
+            .send(InventoryReply::TerminalAttached(
+                protocol::TerminalAttached {
+                    offset: 512,
+                    snapshot: "prompt".into(),
+                },
+                feed.clone(),
+            ))
+            .unwrap();
+        assert_eq!(
+            reply(&mut first),
+            json!({"id":"r","result":{"offset":512,"snapshot":"prompt"}})
+        );
+        assert_eq!(
+            reply(&mut first),
+            json!({"event":"term_output","data":{"terminalId":"t4","offset":512,"data":"bHMNCg=="}})
+        );
+
+        feed.lock().size(TerminalSize { cols: 80, rows: 25 });
+        assert_eq!(
+            reply(&mut first),
+            json!({"event":"term_size","data":{"terminalId":"t4","cols":80,"rows":25}})
+        );
+        feed.lock().push(&vec![0; (512 << 10) + 1]);
+        assert_eq!(
+            reply(&mut first),
+            json!({"event":"term_resync","data":{"terminalId":"t4"}})
+        );
+
+        let input = || request("term_input", json!({"terminalId":"t4","data":"ls\r"}));
+        send(&mut second, input());
+        let ask = next();
+        assert!(matches!(
+            ask.op,
+            InventoryOp::Terminal {
+                input_size: None,
+                ..
+            }
+        ));
+        ask.answer
+            .send(InventoryReply::Error(
+                ErrorCode::BadRequest,
+                "Attach to the terminal first".into(),
+            ))
+            .unwrap();
+        assert_eq!(
+            reply(&mut second),
+            json!({"id":"r","error":{"code":"bad_request","message":"Attach to the terminal first"}})
+        );
+        send(&mut first, input());
+        let ask = next();
+        assert!(matches!(ask.op, InventoryOp::Terminal { input_size: Some(s), .. } if s == size));
+        ask.answer.send(InventoryReply::Done).unwrap();
+        assert_eq!(reply(&mut first), json!({"id":"r","result":{}}));
+
+        send(
+            &mut first,
+            request("term_detach", json!({"terminalId":"t4"})),
+        );
+        next().answer.send(InventoryReply::Done).unwrap();
+        assert_eq!(reply(&mut first), json!({"id":"r","result":{}}));
+        assert_eq!(Arc::strong_count(&feed), 1);
+        // A fresh attachment can resume at a later offset without keeping the old queue.
+        send(&mut first, attach());
+        let feed = Arc::new(FairMutex::new(Feed::new(520)));
+        next()
+            .answer
+            .send(InventoryReply::TerminalAttached(
+                protocol::TerminalAttached {
+                    offset: 520,
+                    snapshot: "new".into(),
+                },
+                feed.clone(),
+            ))
+            .unwrap();
+        assert_eq!(
+            reply(&mut first),
+            json!({"id":"r","result":{"offset":520,"snapshot":"new"}})
+        );
+        feed.lock().exit(Some(2));
+        assert_eq!(
+            reply(&mut first),
+            json!({"event":"term_exit","data":{"terminalId":"t4","code":2}})
+        );
+        send(&mut first, input());
+        let ask = next();
+        assert!(matches!(
+            ask.op,
+            InventoryOp::Terminal {
+                input_size: None,
+                ..
+            }
+        ));
+        ask.answer
+            .send(InventoryReply::Error(
+                ErrorCode::NotFound,
+                "No terminal t4".into(),
+            ))
+            .unwrap();
+        assert_eq!(
+            reply(&mut first),
+            json!({"id":"r","error":{"code":"not_found","message":"No terminal t4"}})
+        );
+        assert_eq!(Arc::strong_count(&feed), 1);
+
+        send(&mut second, attach());
+        next()
+            .answer
+            .send(InventoryReply::TerminalAttached(
+                protocol::TerminalAttached {
+                    offset: 0,
+                    snapshot: String::new(),
+                },
+                feed.clone(),
+            ))
+            .unwrap();
+        assert_eq!(
+            reply(&mut second),
+            json!({"id":"r","result":{"offset":0,"snapshot":""}})
+        );
+        shared.revoke("d1".into());
+        assert_eq!(
+            closed_with(&mut second),
+            CloseCode::from(close::UNAUTHORIZED)
+        );
     }
 
     #[test]

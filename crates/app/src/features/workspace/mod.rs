@@ -34,6 +34,7 @@ use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, SessionEvent, SessionView};
 use crate::features::sessions::{SessionsEvent, SessionsView};
 use crate::features::settings::{SettingsEvent, SettingsPage, SettingsView};
+use crate::features::terminal::TerminalView;
 use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
@@ -985,6 +986,13 @@ impl Workspace {
                             id: tab_id(window_id, tab.id),
                             title: title.to_string(),
                             started: tab.is_built(),
+                            terminals: tab
+                                .leaves()
+                                .into_iter()
+                                .filter_map(|pane| {
+                                    self.terminal_view(pane)?.read(cx).remote_terminal()
+                                })
+                                .collect(),
                             agents: self
                                 .tab_agents(tab)
                                 .map(|session| {
@@ -998,6 +1006,17 @@ impl Workspace {
                     .collect(),
             })
             .collect()
+    }
+
+    pub(crate) fn remote_terminal(
+        &self,
+        terminal_id: &str,
+        cx: &App,
+    ) -> Option<(PaneId, Entity<TerminalView>)> {
+        self.panes.iter().find_map(|(&id, pane)| {
+            let view = pane.item.view.clone().downcast::<TerminalView>().ok()?;
+            (view.read(cx).remote_id() == Some(terminal_id)).then_some((id, view))
+        })
     }
 
     /// Pushes name the owner of an agent, even if that agent is not part
