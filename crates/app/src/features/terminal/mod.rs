@@ -412,7 +412,8 @@ impl TerminalView {
         // both so the I/O thread can't read upcoming bytes before the offset.
         let _lease = self.term.lease();
         let term = self.term.lock_unfair();
-        let (offset, feed) = self.output.lock().attach();
+        let alternate = term.mode().contains(TermMode::ALT_SCREEN);
+        let (offset, feed) = self.output.lock().attach(alternate);
         let snapshot = snapshot::fit(&term, request_id, offset);
         (TerminalAttached { offset, snapshot }, feed)
     }

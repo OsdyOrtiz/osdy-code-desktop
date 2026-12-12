@@ -197,15 +197,31 @@ fn ansi<T: EventListener>(term: &Term<T>, history: usize, styled: bool) -> Optio
         }
     }
     let cursor = &grid.cursor;
+    let line = &grid[cursor.point.line];
+    // Past the last column the next character wraps; positioning the
+    // cursor would cancel that, so paint the last cell again instead.
+    let rewrite = cursor.input_needs_wrap.then(|| {
+        let mut column = cursor.point.column;
+        if line[column].flags.contains(Flags::WIDE_CHAR_SPACER) && column.0 > 0 {
+            column -= 1;
+        }
+        column
+    });
+    let column = rewrite.unwrap_or(cursor.point.column);
+    let _ = write!(out, "\x1b[{};{}H", cursor.point.line.0 + 1, column.0 + 1);
+    if let Some(column) = rewrite {
+        let cell = &line[column];
+        if styled {
+            Style::of(cell).emit(&mut out);
+        }
+        out.push(if cell.c.is_control() { ' ' } else { cell.c });
+        if let Some(extra) = cell.zerowidth() {
+            out.extend(extra);
+        }
+    }
     if styled {
         Style::of(&cursor.template).emit(&mut out);
     }
-    let _ = write!(
-        out,
-        "\x1b[{};{}H",
-        cursor.point.line.0 + 1,
-        cursor.point.column.0 + 1
-    );
     for (flag, number) in [
         (TermMode::APP_CURSOR, 1),
         (TermMode::SHOW_CURSOR, 25),
@@ -279,6 +295,22 @@ mod tests {
         assert!(!snapshot.contains("private") && !snapshot.contains("primary"));
         assert!(replay.mode().contains(TermMode::ALT_SCREEN));
         assert_eq!(replay.grid()[Line(0)][Column(0)].c, 'a');
+    }
+
+    #[test]
+    fn restored_snapshot_preserves_next_character_wrap() {
+        for (bytes, last) in [("abcd", 'd'), ("ab界\u{301}", '界')] {
+            let mut snapshot = fit(&terminal(4, 2, bytes.as_bytes()), "r", 4);
+            snapshot.push('X');
+            let replay = terminal(4, 2, snapshot.as_bytes());
+            let original = terminal(4, 2, format!("{bytes}X").as_bytes());
+            let column = Column(if last == 'd' { 3 } else { 2 });
+            assert_eq!(
+                replay.grid()[Line(0)][column],
+                original.grid()[Line(0)][column]
+            );
+            assert_eq!(replay.grid()[Line(1)][Column(0)].c, 'X');
+        }
     }
 
     #[test]

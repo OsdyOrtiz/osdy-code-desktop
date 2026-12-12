@@ -52,16 +52,24 @@ pub enum Delivery {
     Exit(Option<i32>),
 }
 
-enum Output {
-    Live(VecDeque<u8>),
+enum State {
+    Live,
     Overrun,
     Paused,
 }
 
+/// Output and size changes in the order the desktop produced them: a size
+/// applies to the bytes after it, never to bytes already queued.
+enum Item {
+    Bytes(VecDeque<u8>),
+    Size(TerminalSize),
+}
+
 pub struct Feed {
     offset: u64,
-    output: Output,
-    size: Option<TerminalSize>,
+    state: State,
+    queue: VecDeque<Item>,
+    pending: usize,
     exit: Option<Option<i32>>,
 }
 
@@ -69,53 +77,88 @@ impl Feed {
     pub fn new(offset: u64) -> Self {
         Self {
             offset,
-            output: Output::Live(VecDeque::new()),
-            size: None,
+            state: State::Live,
+            queue: VecDeque::new(),
+            pending: 0,
             exit: None,
         }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        if self.exit.is_some() {
+        if self.exit.is_some() || !matches!(self.state, State::Live) || bytes.is_empty() {
             return;
         }
-        if let Output::Live(pending) = &mut self.output {
-            if pending.len() + bytes.len() > BACKLOG {
-                self.output = Output::Overrun;
-            } else {
-                pending.extend(bytes);
-            }
+        if self.pending + bytes.len() > BACKLOG {
+            self.state = State::Overrun;
+            self.queue.clear();
+            self.pending = 0;
+            return;
+        }
+        self.pending += bytes.len();
+        if let Some(Item::Bytes(last)) = self.queue.back_mut() {
+            last.extend(bytes);
+        } else {
+            self.queue
+                .push_back(Item::Bytes(bytes.iter().copied().collect()));
         }
     }
 
     pub fn size(&mut self, size: TerminalSize) {
-        self.size = Some(size);
+        if !matches!(self.state, State::Live) {
+            return;
+        }
+        // Consecutive sizes with no output between them: only the latest matters.
+        if let Some(Item::Size(last)) = self.queue.back_mut() {
+            *last = size;
+        } else {
+            self.queue.push_back(Item::Size(size));
+        }
     }
 
     pub fn exit(&mut self, code: Option<i32>) {
         self.exit = Some(code);
     }
 
+    /// The phone's copy can't follow from here (the alternate screen it
+    /// attached in closed): drop what is queued and ask it to attach again.
+    pub fn resync(&mut self) {
+        if matches!(self.state, State::Live) {
+            self.state = State::Overrun;
+            self.queue.clear();
+            self.pending = 0;
+        }
+    }
+
     pub fn next(&mut self, since_output: Option<Duration>) -> Option<Delivery> {
-        if matches!(self.output, Output::Overrun) {
-            self.output = Output::Paused;
-            return Some(Delivery::Resync);
-        }
-        if let Some(size) = self.size.take() {
-            return Some(Delivery::Size(size));
-        }
-        if let Output::Live(pending) = &mut self.output
-            && !pending.is_empty()
-        {
-            if since_output.is_some_and(|elapsed| elapsed < OUTPUT_INTERVAL) {
-                return None;
+        match self.state {
+            State::Overrun => {
+                self.state = State::Paused;
+                return Some(Delivery::Resync);
             }
-            let bytes: Vec<_> = pending.drain(..pending.len().min(CHUNK)).collect();
-            let offset = self.offset;
-            self.offset += bytes.len() as u64;
-            return Some(Delivery::Output { offset, bytes });
+            State::Paused => return self.exit.take().map(Delivery::Exit),
+            State::Live => {}
         }
-        self.exit.take().map(Delivery::Exit)
+        match self.queue.front_mut() {
+            Some(Item::Size(size)) => {
+                let size = *size;
+                self.queue.pop_front();
+                Some(Delivery::Size(size))
+            }
+            Some(Item::Bytes(pending)) => {
+                if since_output.is_some_and(|elapsed| elapsed < OUTPUT_INTERVAL) {
+                    return None;
+                }
+                let bytes: Vec<_> = pending.drain(..pending.len().min(CHUNK)).collect();
+                if pending.is_empty() {
+                    self.queue.pop_front();
+                }
+                self.pending -= bytes.len();
+                let offset = self.offset;
+                self.offset += bytes.len() as u64;
+                Some(Delivery::Output { offset, bytes })
+            }
+            None => self.exit.take().map(Delivery::Exit),
+        }
     }
 }
 
@@ -181,6 +224,50 @@ mod tests {
             feed.next(Some(Duration::ZERO)),
             Some(Delivery::Exit(Some(23)))
         );
+        assert_eq!(feed.next(None), None);
+    }
+
+    #[test]
+    fn resize_follows_output_already_queued() {
+        let mut feed = Feed::new(7);
+        let size = TerminalSize { cols: 30, rows: 20 };
+        let next_size = TerminalSize { cols: 40, rows: 20 };
+        feed.push(b"old");
+        feed.size(size);
+        feed.push(b"new");
+        feed.size(next_size);
+        assert_eq!(feed.next(Some(Duration::ZERO)), None);
+        assert_eq!(
+            feed.next(None),
+            Some(Delivery::Output {
+                offset: 7,
+                bytes: b"old".to_vec()
+            })
+        );
+        assert_eq!(feed.next(Some(Duration::ZERO)), Some(Delivery::Size(size)));
+        assert_eq!(feed.next(Some(Duration::ZERO)), None);
+        assert_eq!(
+            feed.next(Some(OUTPUT_INTERVAL)),
+            Some(Delivery::Output {
+                offset: 10,
+                bytes: b"new".to_vec()
+            })
+        );
+        assert_eq!(
+            feed.next(Some(Duration::ZERO)),
+            Some(Delivery::Size(next_size))
+        );
+        assert_eq!(feed.next(None), None);
+    }
+
+    #[test]
+    fn resync_drops_pending_output_once() {
+        let mut feed = Feed::new(0);
+        feed.push(b"lost");
+        feed.resync();
+        feed.resync();
+        feed.push(b"after");
+        assert_eq!(feed.next(None), Some(Delivery::Resync));
         assert_eq!(feed.next(None), None);
     }
 
