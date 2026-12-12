@@ -788,21 +788,39 @@ fn attach_when_quiet(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
     if !ask.begin_scan() {
         return;
     }
+    // Weak: closing the pane while the phone waits ends the shell and the
+    // attach, instead of this wait keeping the terminal alive.
+    let view = view.downgrade();
     cx.spawn(async move |cx| {
         let started = Instant::now();
-        while started.elapsed() < ATTACH_WAIT {
-            if view.read_with(cx, |view, _| view.output_quiet_for()) >= ATTACH_QUIET {
-                break;
+        loop {
+            if !ask.is_current(&shared) {
+                return;
+            }
+            let give_up = started.elapsed() >= ATTACH_WAIT;
+            // Check the silence and attach in one update: no PTY byte can be
+            // parsed in between on this thread's turn.
+            let attached = view.update(cx, |view, cx| {
+                (give_up || view.output_quiet_for() >= ATTACH_QUIET)
+                    .then(|| view.remote_attach(size, &request_id, cx))
+            });
+            match attached {
+                Ok(Some((result, feed))) => {
+                    let _ = ask
+                        .answer
+                        .send(InventoryReply::TerminalAttached(result, feed));
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = ask.answer.send(InventoryReply::Error(
+                        ErrorCode::NotFound,
+                        format!("No terminal {terminal_id}"),
+                    ));
+                    return;
+                }
             }
             cx.background_executor().timer(ATTACH_POLL).await;
-        }
-        // An exit while waiting still reaches the phone (`remote_attach`).
-        let reply = view.update(cx, |view, cx| {
-            let (result, feed) = view.remote_attach(size, &request_id, cx);
-            InventoryReply::TerminalAttached(result, feed)
-        });
-        if ask.is_current(&shared) {
-            let _ = ask.answer.send(reply);
         }
     })
     .detach();
