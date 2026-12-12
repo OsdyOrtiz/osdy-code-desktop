@@ -164,6 +164,8 @@ pub struct TerminalView {
     cwd: PathBuf,
     osc_title: Option<String>,
     exited: bool,
+    /// The grid showed the alternate screen at the last wakeup.
+    alternate: bool,
     geometry: Rc<RefCell<Geometry>>,
     /// The cell measured for a font size and family; measured again when the
     /// interface size or the terminal font changes.
@@ -377,6 +379,7 @@ impl TerminalView {
             cwd,
             osc_title: None,
             exited: false,
+            alternate: false,
             geometry: Rc::new(RefCell::new(geometry)),
             cell: Some((font_size, ui::terminal_mono(), cell)),
             selecting: false,
@@ -414,8 +417,18 @@ impl TerminalView {
         let term = self.term.lock_unfair();
         let alternate = term.mode().contains(TermMode::ALT_SCREEN);
         let (offset, feed) = self.output.lock().attach(alternate);
+        if self.exited {
+            // Attached after the shell ended (a phone waiting for a quiet
+            // moment): it still learns the end.
+            feed.lock().exit(self.child_code);
+        }
         let snapshot = snapshot::fit(&term, request_id, offset);
         (TerminalAttached { offset, snapshot }, feed)
+    }
+
+    /// How long the shell has been silent; see `Output::quiet_for`.
+    pub(crate) fn output_quiet_for(&self) -> std::time::Duration {
+        self.output.lock().quiet_for()
     }
 
     pub(crate) fn remote_resize(&mut self, size: TerminalSize, cx: &mut Context<Self>) {
@@ -600,10 +613,13 @@ impl TerminalView {
                     cx.emit(TerminalEvent::Exited);
                 }
             }
-            TermEvent::Wakeup
-            | TermEvent::Bell
-            | TermEvent::MouseCursorDirty
-            | TermEvent::CursorBlinkingChange => {}
+            TermEvent::Wakeup => {
+                let alternate = self.term.lock().mode().contains(TermMode::ALT_SCREEN);
+                if std::mem::replace(&mut self.alternate, alternate) && !alternate {
+                    self.output.lock().left_alternate();
+                }
+            }
+            TermEvent::Bell | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
         }
     }
 

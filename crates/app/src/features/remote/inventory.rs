@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
 use gentle_core::remote::pal::Pal;
@@ -745,6 +746,68 @@ fn profiles(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
     .detach();
 }
 
+/// How long the shell must be silent before a snapshot, and the longest a
+/// busy shell can delay one (well within the request deadline).
+const ATTACH_QUIET: Duration = Duration::from_millis(200);
+const ATTACH_WAIT: Duration = Duration::from_secs(1);
+const ATTACH_POLL: Duration = Duration::from_millis(25);
+
+/// `term_attach`: snapshot once the shell pauses, so the grid holds every
+/// byte read so far and the stream continues from a clean point. A shell
+/// that never pauses is attached after `ATTACH_WAIT` anyway.
+fn attach_when_quiet(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
+    use gentle_core::remote::protocol::TerminalMethod::Attach;
+    let InventoryOp::Terminal {
+        method: Attach { terminal_id, size },
+        request_id,
+        ..
+    } = &ask.op
+    else {
+        unreachable!("only terminal attaches are dispatched here")
+    };
+    let (terminal_id, size, request_id) = (terminal_id.clone(), *size, request_id.clone());
+    let view = windows(cx).into_iter().find_map(|handle| {
+        handle
+            .update(cx, |root, _, cx| {
+                let workspace = workspace(root.downcast::<Root>().ok()?.read(cx))?;
+                workspace
+                    .read(cx)
+                    .remote_terminal(&terminal_id, cx)
+                    .map(|(_, view)| view)
+            })
+            .ok()
+            .flatten()
+    });
+    let Some(view) = view else {
+        let _ = ask.answer.send(InventoryReply::Error(
+            ErrorCode::NotFound,
+            format!("No terminal {terminal_id}"),
+        ));
+        return;
+    };
+    if !ask.begin_scan() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let started = Instant::now();
+        while started.elapsed() < ATTACH_WAIT {
+            if view.read_with(cx, |view, _| view.output_quiet_for()) >= ATTACH_QUIET {
+                break;
+            }
+            cx.background_executor().timer(ATTACH_POLL).await;
+        }
+        // An exit while waiting still reaches the phone (`remote_attach`).
+        let reply = view.update(cx, |view, cx| {
+            let (result, feed) = view.remote_attach(size, &request_id, cx);
+            InventoryReply::TerminalAttached(result, feed)
+        });
+        if ask.is_current(&shared) {
+            let _ = ask.answer.send(reply);
+        }
+    })
+    .detach();
+}
+
 fn terminal(
     method: gentle_core::remote::protocol::TerminalMethod,
     request_id: &str,
@@ -836,6 +899,10 @@ pub(super) async fn answer(
             }
             let reply = match ask.op {
                 InventoryOp::Control(method) => return control(method, ask.answer, cx),
+                InventoryOp::Terminal {
+                    method: gentle_core::remote::protocol::TerminalMethod::Attach { .. },
+                    ..
+                } => return attach_when_quiet(ask, shared.clone(), cx),
                 InventoryOp::Terminal {
                     method,
                     request_id,
