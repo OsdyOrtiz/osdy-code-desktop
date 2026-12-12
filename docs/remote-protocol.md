@@ -113,6 +113,12 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `upload_chunk` | `uploadId`, `offset` (bytes received so far), `data` (base64, at most `chunkSize` bytes decoded) | `{received}` (bytes received so far) | `bad_request`, `not_found`, `not_ready` |
 | `upload_end` | `uploadId` | `{kind: "image" \| "file", name, size}` | `bad_request`, `not_found`, `not_ready` |
 | `upload_cancel` | `uploadId` | `{}`; the upload and its bytes are removed | `bad_request`, `not_found` |
+| `term_open` | `workspaceId`, `cols`, `rows` | `{terminal: Terminal}`: a new terminal tab (see Terminals) | `bad_request`, `not_found`, `not_ready` |
+| `term_attach` | `terminalId`, `cols`, `rows` | `{offset, snapshot}` | `bad_request`, `not_found` |
+| `term_input` | `terminalId`, `data` | `{}` | `bad_request`, `not_found` |
+| `term_resize` | `terminalId`, `cols`, `rows` | `{}` | `bad_request`, `not_found` |
+| `term_detach` | `terminalId` | `{}` | `not_found` |
+| `term_close` | `terminalId` | `{}` | `not_found` |
 
 An omitted `expoToken` is a `bad_request`. An omitted or unrecognized `language` defaults to English, so older phones that omit it still get English. The phone re-sends `register_push` with its Expo token and selected `language` when the user changes language. If the desktop can't save the registration, it returns `not_ready`. The request changes only the authenticated device's registration.
 
@@ -428,6 +434,27 @@ The desktop stores each upload under its data folder, in `remote-uploads/<connec
 {"id":"r14","result":{}}
 ```
 
+### Terminals
+
+The phone uses the desktop's terminal panes: it opens a new one (a terminal tab on the desktop, visible there) or attaches to one already open, types into it and receives its output live. Why it works this way: [ADR-0006](adr/0006-remote-terminals.md). Every terminal method requires authentication; the phone asks for biometrics before `term_open` and `term_attach`.
+
+- **Open.** `term_open` opens a terminal tab in the workspace, in the workspace's root, as the desktop's New Terminal does (on a project backend, the backend's shell). The result describes it; the phone attaches to it next. The new tab also reaches every phone through `agents_changed`.
+- **Attach.** `term_attach` attaches the connection to the terminal and applies the phone's size. `snapshot` is ANSI text that, written into an empty emulator of `cols` × `rows`, redraws the screen: the last 1,000 lines of scrollback (none while the alternate screen is active), the visible screen, the cursor position and the modes the phone's emulator needs (alternate screen, cursor visibility, application cursor keys, bracketed paste). `offset` is the count of output bytes the terminal had produced when the snapshot was taken; output after it arrives as `term_output`. Attaching again while attached replaces the stream with a fresh snapshot.
+- **Input.** `term_input` writes `data` (UTF-8 text, as the emulator produces it, keys as their escape sequences) to the shell, at most 64 KiB. It requires the connection to be attached (`bad_request` otherwise) and makes the phone's size the terminal's size again if the desktop took it.
+- **Size.** `cols` is 2 to 500 and `rows` 1 to 300; outside that, `bad_request`. The terminal has one size, the last one used: attaching, resizing or typing from the phone applies the phone's; using the pane on the desktop applies the desktop's. Attached phones learn a size change from `term_size`.
+- **Detach and close.** `term_detach` stops the stream for this connection. Ending the connection, or revoking the device, detaches all its terminals; a terminal keeps running until its shell exits or someone closes it. `term_close` closes the pane as ⌘W does, ending its shell, and `term_exit` reaches every attached connection.
+- **Output.** `term_output` carries the PTY's raw bytes, base64, at most 32 KiB decoded per frame, at most 30 frames per second per terminal per connection; bytes in between are combined, never dropped. If a connection falls more than 512 KiB behind, the desktop drops its pending output and sends `term_resync`; the phone calls `term_attach` again. A frame whose `offset` isn't where the previous one ended means the same.
+
+```json
+{"id":"r20","method":"term_open","params":{"workspaceId":"w1","cols":48,"rows":30}}
+{"id":"r20","result":{"terminal":{"id":"t4","title":"zsh","cwd":"/Users/osdy/project","cols":48,"rows":30}}}
+{"id":"r21","method":"term_attach","params":{"terminalId":"t4","cols":48,"rows":30}}
+{"id":"r21","result":{"offset":512,"snapshot":"\u001b[H\u001b[2Josdy@mac project % "}}
+{"id":"r22","method":"term_input","params":{"terminalId":"t4","data":"ls\r"}}
+{"id":"r22","result":{}}
+{"event":"term_output","data":{"terminalId":"t4","offset":512,"data":"bHMNCg=="}}
+```
+
 ## Push notifications
 
 With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body uses the recipient's registered language (“needs you” or “finished” in English, “te necesita” or “terminó” in Spanish), and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. Browser and canvas floating agents can trigger pushes without appearing in `list_agents`. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
@@ -442,6 +469,10 @@ With remote access enabled, each paired phone with an Expo token and no open aut
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
 | `dialog_closed` | `{agentId, requestId}` | Answered (here or on the desktop), timed out or cancelled, including when the agent exits or restarts. |
 | `pal` | `{pal: Pal \| null}` | Right after `hello` or `pair` succeeds, then whenever the desktop's Pal, its spritesheet or its pose changes (see Pal), sent to every authenticated connection. The desktop looks about every 500 ms; only the latest state is sent. |
+| `term_output` | `{terminalId, offset, data}` | Output of a terminal this connection is attached to: raw bytes, base64, starting at byte `offset` (see Terminals). |
+| `term_size` | `{terminalId, cols, rows}` | An attached terminal's size changed (the desktop took it back, or another phone). |
+| `term_resync` | `{terminalId}` | The connection fell behind; call `term_attach` again. |
+| `term_exit` | `{terminalId, code: number \| null}` | An attached terminal's shell exited or the pane was closed; the connection is detached. |
 
 Phase 1 adds `activity` to the subscription's existing frames so it shares the conversation epoch, coalescing and frame fitting without a second stream. A supporting desktop includes it in every `snapshot`; a `patch` includes it only if the view changed since the last delivered frame. Replace all three lists when it appears; absence on a patch leaves them unchanged. On a snapshot, absence means the desktop does not provide live activity. An object with three empty arrays is a real empty view. The desktop samples the live state at subscribe and about every 500 ms thereafter. Old phones ignore the unknown field.
 
@@ -556,7 +587,9 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 
 **Workspace:** `{id, name, root, tabs: [Tab]}`
 
-**Tab:** `{id, title, started: bool, agents: [Agent]}`. A tab split into several agent panes has several agents. A tab restored but not opened has `started: false` and no agents.
+**Tab:** `{id, title, started: bool, agents: [Agent], terminals?: [Terminal]}`. A tab split into several agent panes has several agents. A tab restored but not opened has `started: false` and no agents. `terminals` lists the tab's terminal panes, omitted when it has none.
+
+**Terminal:** `{id, title, cwd, cols, rows}`, a terminal pane. `title` is the one the desktop shows (the shell's, or the program's while it sets one); `cwd` the folder it started in; `cols` and `rows` its current size. The id is opaque and lasts while the desktop app runs.
 
 **Agent:**
 
@@ -611,7 +644,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`, as does an item w
 | --- | --- |
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
-| `not_found` | The workspace, tab, agent, session, job, request, profile, Engram memory, preview, generative UI surface, conversation image or Pal sprite doesn't exist. |
+| `not_found` | The workspace, tab, agent, terminal, session, job, request, profile, Engram memory, preview, generative UI surface, conversation image or Pal sprite doesn't exist. |
 | `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; a preview's dev server isn't running; or the tab must first be opened on the desktop to repair its saved layout. |
 | `stale_request` | No dialog with that request id is pending for the agent. |
 | `unsupported` | That agent's Gentle Shell doesn't support the action. |
@@ -623,4 +656,5 @@ A text over 16 KiB is cut and its item gets `truncated: true`, as does an item w
 
 - **Within v1**, the desktop may add methods, events, fields and item kinds. The phone ignores events and fields it doesn't know, and shows an unknown item kind as a placeholder.
 - **Newer methods on an older desktop:** a desktop without `usage_stats`, `new_session`, `get_profiles` or `profile_action` answers them with `unknown_method`; the phone then keeps the usage button, the new-session action and the profiles section and, when used, says to update the desktop. A desktop without the Pal never sends `pal` (and answers `pal_sprite` with `unknown_method`), so the phone keeps its own logo. A desktop without conversation images sends no `images` and answers `transcript_image` with `unknown_method`; the phone then shows an assistant Markdown image as its alt text and says to update the desktop. Older phones ignore `images`. A desktop without generative UI for the phone sends no `ui` and answers `genui_surfaces` and `genui_event` with `unknown_method`; the phone then shows `gentle_ui` items as ordinary tool steps and says to update the desktop. Older phones ignore `ui`.
+- **Terminals on an older desktop:** a desktop without terminals sends no `terminals` and answers the `term_*` methods with `unknown_method`; the phone hides the terminal actions. Older phones ignore `terminals` and never receive terminal events, which only reach attached connections.
 - **Removing something or changing its meaning** is a new version: the desktop answers older phones with `unsupported_protocol`, and the phone asks the user to update.

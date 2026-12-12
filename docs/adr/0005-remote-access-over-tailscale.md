@@ -61,7 +61,7 @@ The bridge invents no behavior: each request runs the same code path as the desk
 
 Not in v1:
 
-- files, Git and terminals
+- files, Git and terminals (terminals: see [ADR-0006](0006-remote-terminals.md))
 - images in either direction
 - Gentle Tower, never: it will be replaced
 
