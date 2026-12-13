@@ -66,6 +66,28 @@ pub(super) fn badge_hue(color: BadgeColor) -> Hsla {
     }
 }
 
+/// The badge as the remote inventory sends it: only the attributes the
+/// person set, the color as the current theme draws it (`#RRGGBB`) and the
+/// icon by its saved snake_case name; `None` when neither is set.
+pub(super) fn remote_badge(badge: Badge) -> Option<remote_protocol::Badge> {
+    if badge.is_default() {
+        return None;
+    }
+    Some(remote_protocol::Badge {
+        color: badge.color.map(|color| {
+            let c = Rgba::from(badge_hue(color));
+            let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+            format!("#{:02X}{:02X}{:02X}", byte(c.r), byte(c.g), byte(c.b))
+        }),
+        icon: badge
+            .icon
+            .and_then(|icon| match serde_json::to_value(icon) {
+                Ok(serde_json::Value::String(name)) => Some(name),
+                _ => None,
+            }),
+    })
+}
+
 /// The first letters of a workspace's first `words` words, uppercase.
 pub(super) fn initials(name: &str, words: usize) -> String {
     let mut out: String = name
@@ -349,5 +371,41 @@ impl Workspace {
             .with_priority(1)
             .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Badge, BadgeColor, BadgeIcon, remote_badge};
+
+    #[test]
+    fn the_remote_badge_carries_only_what_the_person_set() {
+        assert_eq!(remote_badge(Badge::default()), None);
+        let icon = remote_badge(Badge {
+            icon: Some(BadgeIcon::GraduationCap),
+            color: None,
+        })
+        .unwrap();
+        assert_eq!(icon.icon.as_deref(), Some("graduation_cap"));
+        assert_eq!(icon.color, None);
+        let color = |c| {
+            remote_badge(Badge {
+                icon: None,
+                color: Some(c),
+            })
+            .unwrap()
+        };
+        let teal = color(BadgeColor::Teal);
+        assert_eq!(teal.icon, None);
+        let hex = teal.color.unwrap();
+        assert!(
+            hex.len() == 7
+                && hex.starts_with('#')
+                && hex[1..]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)),
+            "{hex}"
+        );
+        assert_ne!(color(BadgeColor::Danger).color, Some(hex));
     }
 }

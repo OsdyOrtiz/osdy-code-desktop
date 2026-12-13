@@ -82,7 +82,7 @@ pub fn tab_id(window: u64, tab: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::protocol::{Agent, AgentState, Dialog, DialogKind, Tab};
+    use crate::remote::protocol::{Agent, AgentState, Badge, Dialog, DialogKind, Tab};
     use serde_json::Value;
 
     fn with_dialogs(options: Vec<String>) -> Agents {
@@ -206,9 +206,59 @@ mod tests {
                 id: "w1".into(),
                 name: name.into(),
                 root: "/project".into(),
+                badge: None,
                 tabs: vec![],
             }],
         }
+    }
+
+    fn badge(color: Option<&str>, icon: Option<&str>) -> Option<Badge> {
+        Some(Badge {
+            color: color.map(str::to_owned),
+            icon: icon.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn badges_carry_only_the_attributes_the_person_set() {
+        let mut agents = inventory("Work");
+        agents.workspaces.push(agents.workspaces[0].clone());
+        agents.workspaces.push(agents.workspaces[0].clone());
+        agents.workspaces[0].badge = badge(Some("#A1B2C3"), Some("rocket"));
+        agents.workspaces[1].badge = badge(None, Some("map_pin"));
+        let json: Value = serde_json::from_str(&protocol::result("r", &agents)).unwrap();
+        let spaces = json["result"]["workspaces"].as_array().unwrap();
+        assert_eq!(
+            spaces[0]["badge"],
+            serde_json::json!({"color": "#A1B2C3", "icon": "rocket"})
+        );
+        assert_eq!(spaces[1]["badge"], serde_json::json!({"icon": "map_pin"}));
+        assert!(spaces[2].as_object().unwrap().get("badge").is_none());
+    }
+
+    #[test]
+    fn a_badge_change_alone_produces_an_event_for_that_workspace_only() {
+        let mut seen = Inventory::default();
+        let mut before = inventory("Work");
+        before.workspaces.push(before.workspaces[0].clone());
+        before.workspaces[1].id = "w2".into();
+        before.workspaces[0].badge = badge(Some("#A1B2C3"), Some("rocket"));
+        before.workspaces[1].badge = badge(Some("#112233"), Some("leaf"));
+        assert_eq!(seen.observe(before.clone()), None);
+        let mut after = before.clone();
+        after.workspaces[0].badge = badge(Some("#445566"), Some("rocket"));
+        let Some(Event::AgentsChanged { workspaces }) = seen.observe(after.clone()) else {
+            panic!("a color change must produce an event");
+        };
+        assert_eq!(workspaces[0].badge, badge(Some("#445566"), Some("rocket")));
+        assert_eq!(workspaces[1], before.workspaces[1]);
+        let mut icon = after.clone();
+        icon.workspaces[0].badge = badge(Some("#445566"), Some("bug"));
+        let Some(Event::AgentsChanged { workspaces }) = seen.observe(icon) else {
+            panic!("an icon change must produce an event");
+        };
+        assert_eq!(workspaces[0].badge, badge(Some("#445566"), Some("bug")));
+        assert_eq!(workspaces[1], before.workspaces[1]);
     }
 
     #[test]

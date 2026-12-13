@@ -1365,7 +1365,20 @@ pub struct Workspace {
     pub id: String,
     pub name: String,
     pub root: String,
+    /// Omitted when the person set neither attribute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<Badge>,
     pub tabs: Vec<Tab>,
+}
+
+/// A workspace badge's attributes the person set: `color` as `#RRGGBB`,
+/// `icon` as its snake_case name. An unset attribute is omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Badge {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 /// A tab restored but not opened yet has `started: false` and no agents.
@@ -2792,6 +2805,7 @@ mod tests {
                 id: "w1".into(),
                 name: "osdy".into(),
                 root: "/Users/osdy/project".into(),
+                badge: None,
                 tabs: vec![
                     Tab {
                         id: "t1".into(),
