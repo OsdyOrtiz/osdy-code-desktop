@@ -1,15 +1,18 @@
 //! GPUI side of inventory and live transcripts. Connection threads never
 //! hold GUI entities; tabs and agents are resolved by runtime id on GPUI.
 
+use std::borrow::Cow;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use gentle_core::pets::{PetLocation, PetPackage};
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
-use gentle_core::remote::pal::Pal;
-use gentle_core::remote::previews::Origin;
+use gentle_core::remote::pal::{self, Pal};
+use gentle_core::remote::previews::{self, Origin};
 use gentle_core::remote::protocol::{Agents, ErrorCode, Event, Method, Resumed, Session, Sessions};
-use gentle_core::remote::{sessions, subscription::Conversation, wire};
+use gentle_core::remote::{push::Target, sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
 
@@ -19,16 +22,18 @@ use crate::features::session::SessionView;
 use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
 
+use super::folders::{open_without_following_leaf, opened_path};
+use super::preview::Previews;
 use super::server::{EngramOp, InventoryAsk, InventoryOp, InventoryReply, PalSprite, Shared, lock};
 
-fn windows(cx: &App) -> Vec<AnyWindowHandle> {
+pub(super) fn windows(cx: &App) -> Vec<AnyWindowHandle> {
     let mut windows = cx.windows();
     // GPUI's window iteration order isn't part of the inventory.
     windows.sort_unstable_by_key(|handle| handle.window_id().as_u64());
     windows
 }
 
-fn workspace(root: &Root) -> Option<gpui_kit::Entity<Workspace>> {
+pub(super) fn workspace(root: &Root) -> Option<gpui_kit::Entity<Workspace>> {
     root.view().clone().downcast().ok()
 }
 
@@ -52,13 +57,13 @@ pub(super) fn list(cx: &App) -> Agents {
     Agents { workspaces }
 }
 
-pub(super) fn notification_workspace(agent: gpui_kit::EntityId, cx: &App) -> Option<String> {
+pub(super) fn notification_target(agent: gpui_kit::EntityId, cx: &App) -> Option<Target> {
     windows(cx).into_iter().find_map(|handle| {
         handle
             .read::<Root, _, _>(cx, |root, cx| {
                 workspace(root.read(cx))?
                     .read(cx)
-                    .notification_workspace(agent, cx)
+                    .notification_target(agent, cx)
             })
             .ok()
             .flatten()
@@ -196,50 +201,75 @@ fn genui_event(ask: InventoryAsk, cx: &mut App) {
     });
 }
 
-/// The dev-server URLs the agent printed (`list_previews`, `open_preview`).
-fn agent_previews(agent_id: &str, cx: &App) -> Option<Vec<String>> {
+/// Merge the agent's output and the live panes of its workspace, using
+/// inventory membership rather than cwd (two workspaces can share a root).
+fn agent_previews(agent_id: &str, agents: &Agents, cx: &App) -> Option<Vec<String>> {
+    let owner = agents.workspaces.iter().find(|workspace| {
+        workspace
+            .tabs
+            .iter()
+            .any(|tab| tab.agents.iter().any(|agent| agent.id == agent_id))
+    })?;
+    previews_in_workspace(agent_id, owner, cx)
+}
+
+fn previews_in_workspace(
+    agent_id: &str,
+    owner: &gentle_core::remote::protocol::Workspace,
+    cx: &App,
+) -> Option<Vec<String>> {
     windows(cx).into_iter().find_map(|handle| {
         handle
             .read::<Root, _, _>(cx, |root, cx| {
                 let workspace = workspace(root.read(cx))?;
-                let session = workspace.read(cx).remote_session(agent_id)?.read(cx);
-                Some(session.previews().to_vec())
+                let workspace = workspace.read(cx);
+                let session = workspace.remote_session(agent_id)?.read(cx);
+                let mut printed = session
+                    .previews()
+                    .map(|(order, url)| (order, url.to_owned()))
+                    .collect::<Vec<_>>();
+                for terminal in owner.tabs.iter().flat_map(|tab| &tab.terminals) {
+                    if let Some((_, pane)) = workspace.remote_terminal(&terminal.id, cx) {
+                        printed.extend(pane.read(cx).preview_urls());
+                    }
+                }
+                printed.sort_unstable_by_key(|(order, _)| *order);
+                let mut urls = Vec::new();
+                for (_, url) in printed {
+                    previews::remember(&mut urls, &url);
+                }
+                Some(urls)
             })
             .ok()
             .flatten()
     })
 }
 
-/// Stops the preview proxies of origins that left every agent's previews,
-/// so none keeps serving a port that another program may take.
-fn retire_previews(agents: &Agents, cx: &App) {
-    let Some(server) = cx
-        .try_global::<super::Bridge>()
-        .and_then(|bridge| bridge.server.as_ref())
-    else {
-        return;
-    };
+/// Stops the proxy once its origin is no longer listed by any agent.
+fn retain_previews(proxies: &Previews, agents: &Agents, cx: &App) {
     let live = agents
         .workspaces
         .iter()
-        .flat_map(|workspace| &workspace.tabs)
-        .flat_map(|tab| &tab.agents)
-        .filter_map(|agent| agent_previews(&agent.id, cx))
+        .flat_map(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| &tab.agents)
+                .filter_map(|agent| previews_in_workspace(&agent.id, workspace, cx))
+        })
         .flatten()
         .filter_map(|url| Origin::parse(&url))
         .collect();
-    server.previews().retain(live);
+    proxies.retain(live);
 }
 
-fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
-    let InventoryOp::ListDir { agent_id, .. } = &ask.op else {
-        unreachable!("only folder listings are dispatched here")
+fn files(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
+    let (InventoryOp::ListDir { agent_id, .. } | InventoryOp::ReadFile { agent_id, .. }) = &ask.op
+    else {
+        unreachable!("only file tree requests are dispatched here")
     };
     let Some(cwd) = agent_cwd(agent_id, cx) else {
-        let _ = ask.answer.send(InventoryReply::Error(
-            ErrorCode::NotFound,
-            format!("No agent {agent_id}"),
-        ));
+        let _ = ask.answer.send(no_agent(agent_id));
         return;
     };
     if !ask.begin_scan() {
@@ -247,15 +277,158 @@ fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
     }
     cx.background_executor()
         .spawn(async move {
-            let InventoryOp::ListDir { path, .. } = &ask.op else {
-                unreachable!()
+            let reply = match &ask.op {
+                InventoryOp::ListDir { path, .. } => super::folders::list(&cwd, path),
+                InventoryOp::ReadFile { path, .. } => super::folders::read(&cwd, path),
+                _ => unreachable!(),
             };
-            let reply = super::folders::list(&cwd, path);
             if ask.is_current(&shared) {
                 let _ = ask.answer.send(reply);
             }
         })
         .detach();
+}
+
+fn pal_unavailable() -> InventoryReply {
+    InventoryReply::Error(
+        ErrorCode::NotReady,
+        "The desktop Pal library is unavailable".into(),
+    )
+}
+
+fn select_pal(id: &str, cx: &mut App) -> InventoryReply {
+    if !cx.has_global::<pets::Pets>() {
+        return pal_unavailable();
+    }
+    if !pets::packages(cx)
+        .iter()
+        .any(|package| package.manifest.id == id)
+    {
+        return InventoryReply::Error(ErrorCode::NotFound, format!("No Pal {id}"));
+    }
+    pets::select(id, cx);
+    InventoryReply::PalSelected(id.to_owned())
+}
+
+fn read_pal_library(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
+    if !cx.has_global::<pets::Pets>() {
+        let _ = ask.answer.send(pal_unavailable());
+        return;
+    }
+    let packages = pets::packages(cx);
+    let selected = pets::settings(cx)
+        .pick(packages)
+        .map(|p| p.manifest.id.clone());
+    let packages = packages.to_vec();
+    if !ask.begin_scan() {
+        return;
+    }
+    cx.background_executor()
+        .spawn(async move {
+            let reply = match &ask.op {
+                InventoryOp::ListPals(cursor) => pal_page(*cursor, selected, &packages),
+                InventoryOp::CatalogSprite(hash) => {
+                    InventoryReply::CatalogSprite(packages.iter().find_map(|package| {
+                        if !pal::catalog_id(&package.manifest.id) {
+                            return None;
+                        }
+                        let sprite = PalSprite::new(sprite_file(package).ok()?);
+                        (sprite.hash == *hash && pets::valid_preview_atlas(package, &sprite.bytes))
+                            .then_some(sprite)
+                    }))
+                }
+                _ => unreachable!(),
+            };
+            if ask.is_current(&shared) {
+                let _ = ask.answer.send(reply);
+            }
+        })
+        .detach();
+}
+
+/// The phone reads cached package entries, so check the current target and
+/// the opened file before reading any bytes.
+fn sprite_file(package: &PetPackage) -> io::Result<Cow<'static, [u8]>> {
+    let bytes = match &package.location {
+        PetLocation::Builtin(files) => Cow::Borrowed(files.spritesheet),
+        PetLocation::Imported(dir) | PetLocation::Codex(dir) => {
+            let outside = || io::Error::other("the spritesheet is outside its package");
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err(outside());
+            }
+            let root = dir.canonicalize()?;
+            let target = root
+                .join(&package.manifest.spritesheet_path)
+                .canonicalize()?;
+            if !target.starts_with(&root) {
+                return Err(outside());
+            }
+            let file = open_without_following_leaf(&target)?;
+            if opened_path(&file)? != target
+                || !dir.symlink_metadata()?.is_dir()
+                || dir.canonicalize()? != root
+            {
+                return Err(outside());
+            }
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("the spritesheet is not a regular file"));
+            }
+            let mut bytes = Vec::new();
+            file.take(pal::MAX_SPRITE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            Cow::Owned(bytes)
+        }
+    };
+    if bytes.len() as u64 > pal::MAX_SPRITE_BYTES {
+        return Err(io::Error::other(format!(
+            "the spritesheet is over {} bytes",
+            pal::MAX_SPRITE_BYTES
+        )));
+    }
+    Ok(bytes)
+}
+
+fn pal_page(
+    cursor: Option<usize>,
+    selected: Option<String>,
+    packages: &[PetPackage],
+) -> InventoryReply {
+    if cursor.is_some_and(|offset| offset >= packages.len()) {
+        return InventoryReply::Error(ErrorCode::BadRequest, "Invalid Pal catalog cursor".into());
+    }
+    let mut truncated = selected.as_ref().is_some_and(|id| !pal::catalog_id(id));
+    let selected_id = selected.filter(|id| pal::catalog_id(id));
+    let mut pals = Vec::new();
+    let mut next_cursor = None;
+    for (index, package) in packages.iter().enumerate().skip(cursor.unwrap_or(0)) {
+        let manifest = &package.manifest;
+        if !pal::catalog_id(&manifest.id) {
+            truncated = true;
+            continue;
+        }
+        if pals.len() == 50 {
+            next_cursor = Some(index.to_string());
+            break;
+        }
+        let name = &manifest.display_name;
+        let end = name.floor_char_boundary(512);
+        truncated |= end < name.len();
+        let preview = sprite_file(package).ok().and_then(|bytes| {
+            pets::valid_preview_atlas(package, &bytes)
+                .then(|| pal::Preview::new(PalSprite::new(bytes).hash, manifest.version))
+        });
+        pals.push(pal::Choice {
+            id: manifest.id.clone(),
+            name: name[..end].to_owned(),
+            preview,
+        });
+    }
+    InventoryReply::PalCatalog(pal::Catalog {
+        pals,
+        selected_id,
+        next_cursor,
+        truncated,
+    })
 }
 
 /// `engram_*`: the Memory screen's reads and Sync for the agent's folder,
@@ -324,7 +497,7 @@ fn start_tab(id: &str, cx: &mut App) -> InventoryReply {
     InventoryReply::Error(ErrorCode::NotFound, format!("No tab {id}"))
 }
 
-fn agent_session(
+pub(super) fn agent_session(
     agent_id: &str,
     cx: &App,
 ) -> Option<(AnyWindowHandle, gpui_kit::Entity<SessionView>)> {
@@ -937,16 +1110,24 @@ pub(super) async fn answer(
                 InventoryOp::ListSessions { .. } | InventoryOp::ResumeSession { .. } => {
                     return history(ask, shared.clone(), cx);
                 }
-                InventoryOp::ListDir { .. } => return list_dir(ask, shared.clone(), cx),
+                InventoryOp::ListDir { .. } | InventoryOp::ReadFile { .. } => {
+                    return files(ask, shared.clone(), cx);
+                }
+                InventoryOp::ListPals(_) | InventoryOp::CatalogSprite(_) => {
+                    return read_pal_library(ask, shared.clone(), cx);
+                }
+                InventoryOp::SelectPal(ref id) => select_pal(id, cx),
                 InventoryOp::NewSession { ref workspace_id } => new_session(workspace_id, cx),
                 InventoryOp::CloseSession { ref tab_id } => close_session(tab_id, cx),
                 InventoryOp::Usage { .. } => return usage(ask, shared.clone(), cx),
                 InventoryOp::Profiles { .. } => return profiles(ask, shared.clone(), cx),
                 InventoryOp::Engram { .. } => return engram(ask, shared.clone(), cx),
-                InventoryOp::Previews { ref agent_id } => match agent_previews(agent_id, cx) {
-                    Some(urls) => InventoryReply::Previews(urls),
-                    None => no_agent(agent_id),
-                },
+                InventoryOp::Previews { ref agent_id } => {
+                    match agent_previews(agent_id, &list(cx), cx) {
+                        Some(urls) => InventoryReply::Previews(urls),
+                        None => no_agent(agent_id),
+                    }
+                }
                 InventoryOp::TranscriptImage {
                     ref agent_id,
                     ref image,
@@ -956,6 +1137,7 @@ pub(super) async fn answer(
                     ref id,
                 } => genui_surfaces(agent_id, id.as_deref(), cx),
                 InventoryOp::GenuiEvent { .. } => return genui_event(ask, cx),
+                InventoryOp::Git { .. } => return super::git::handle(ask, shared.clone(), cx),
                 InventoryOp::AgentFolder { ref agent_id } => match agent_cwd(agent_id, cx) {
                     Some(cwd) => InventoryReply::AgentFolder(cwd),
                     None => no_agent(agent_id),
@@ -991,7 +1173,12 @@ pub(super) async fn watch(cx: &mut AsyncApp, shared: Arc<Shared>) {
         // Chrome events do not cover every backend or transcript change.
         cx.update(|cx| {
             let agents = list(cx);
-            retire_previews(&agents, cx);
+            if let Some(server) = cx
+                .try_global::<super::Bridge>()
+                .and_then(|bridge| bridge.server.as_ref())
+            {
+                retain_previews(server.previews(), &agents, cx);
+            }
             if let Some(Event::AgentsChanged { workspaces }) = inventory.observe(agents) {
                 shared.publish_inventory(workspaces);
             }
@@ -1025,7 +1212,7 @@ impl PalWatch {
             self.sprite = cx
                 .background_executor()
                 .spawn(async move {
-                    match pets::sprite_file(&package) {
+                    match sprite_file(&package) {
                         Ok(bytes) => Some(Arc::new(PalSprite::new(bytes))),
                         Err(error) => {
                             eprintln!(
@@ -1257,6 +1444,363 @@ mod tests {
                 {"name":"Work","active":true,"usage":"5h 68% left"},
             ]}));
             assert!(refreshed["data"].get("review").is_none());
+        });
+    }
+
+    fn preview_workspace(cx: &mut gpui::TestAppContext, root: PathBuf) {
+        use crate::features::terminal::TestPty;
+        use crate::features::workspace::with_remote_test_workspace;
+        use gentle_core::remote::protocol::TerminalSize;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(TestPty);
+        });
+        with_remote_test_workspace(cx, root.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let spaces = workspace.remote_workspaces(scope, cx);
+            for i in [0, 1, 1] {
+                workspace
+                    .resume_remote_tab(&spaces[i].id, root.join("unused.jsonl"), window, cx)
+                    .unwrap();
+            }
+            workspace
+                .open_remote_terminal(
+                    &spaces[1].id,
+                    TerminalSize { cols: 80, rows: 24 },
+                    window,
+                    cx,
+                )
+                .unwrap();
+        });
+    }
+
+    fn listed_previews(agent: &str, cx: &App) -> gentle_core::remote::previews::Previews {
+        previews::list(&agent_previews(agent, &list(cx), cx).unwrap())
+    }
+
+    fn assert_previews(agent: &str, urls: &[&str], cx: &App) {
+        use gentle_core::remote::previews::Preview;
+        let expected = urls
+            .iter()
+            .map(|url| Preview {
+                id: Origin::parse(url).unwrap().id(),
+                url: (*url).to_owned(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(listed_previews(agent, cx).previews, expected);
+    }
+
+    fn print_in_terminal(terminal_id: &str, bytes: &[u8], cx: &App) {
+        let handle = windows(cx)[0];
+        handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                let workspace = workspace(root.read(cx)).unwrap();
+                let (_, terminal) = workspace.read(cx).remote_terminal(terminal_id, cx).unwrap();
+                terminal.read(cx).receive_pty_for_test(bytes);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn terminal_previews_are_listed_across_tabs_only_in_their_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gentle_core::remote::protocol::TerminalMethod;
+
+        let dir = FixtureFolder::new("terminal-previews");
+        preview_workspace(cx, dir.join("missing-cwd"));
+        cx.update(|cx| {
+            let agents = list(cx);
+            let other = &agents.workspaces[0].tabs[0].agents[0].id;
+            let same = &agents.workspaces[1].tabs;
+            let first = &same[0].agents[0].id;
+            let second = &same[1].agents[0].id;
+            let term = &same[2].terminals[0].id;
+            print_in_terminal(
+                term,
+                b"https://localhost:5173/ http://example.com:5173/\r\n",
+                cx,
+            );
+            print_in_terminal(term, b"\x1b]2;title http://localhost:5173/\x1b", cx);
+            print_in_terminal(term, b"\\\r\n", cx);
+            let oversized = format!("http://localhost:5173/{}\r\n", "x".repeat(8192));
+            print_in_terminal(term, oversized.as_bytes(), cx);
+            for agent in [other, first, second] {
+                assert_previews(agent, &[], cx);
+            }
+            print_in_terminal(term, b"Local: http://localhost:5173/\r\n", cx);
+            assert_previews(first, &["http://localhost:5173/"], cx);
+            assert_previews(second, &["http://localhost:5173/"], cx);
+            // These workspaces have the same root; only their IDs distinguish them.
+            assert_previews(other, &[], cx);
+
+            // An actual proxy stays at the same address while the pane lists it.
+            let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", upstream.local_addr().unwrap());
+            let origin = Origin::parse(&url).unwrap();
+            print_in_terminal(term, format!("{url}\r\n").as_bytes(), cx);
+            let proxies = Previews::new(std::net::Ipv4Addr::LOCALHOST.into(), Default::default());
+            retain_previews(&proxies, &list(cx), cx);
+            let first_open = proxies.open(&origin, "/").unwrap();
+            retain_previews(&proxies, &list(cx), cx);
+            let next_open = proxies.open(&origin, "/").unwrap();
+            assert_eq!(first_open.split('/').nth(2), next_open.split('/').nth(2));
+            let pending = proxies.begin_open();
+
+            assert!(matches!(
+                terminal(
+                    TerminalMethod::Close {
+                        terminal_id: term.clone()
+                    },
+                    "close",
+                    None,
+                    cx
+                ),
+                InventoryReply::Done
+            ));
+            for agent in [other, first, second] {
+                assert_previews(agent, &[], cx);
+            }
+            retain_previews(&proxies, &list(cx), cx);
+            assert_eq!(
+                pending.open(&origin, "/"),
+                Err((
+                    ErrorCode::NotReady,
+                    "The preview is no longer available".into()
+                ))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_preview_does_not_wait_for_a_newline(cx: &mut gpui::TestAppContext) {
+        let dir = FixtureFolder::new("terminal-preview-no-newline");
+        preview_workspace(cx, dir.join("missing-cwd"));
+        cx.update(|cx| {
+            let agents = list(cx);
+            let tabs = &agents.workspaces[1].tabs;
+            let agent = &tabs[0].agents[0].id;
+            let term = &tabs[2].terminals[0].id;
+            print_in_terminal(term, b"http://localhost:5173/", cx);
+            assert_previews(agent, &["http://localhost:5173/"], cx);
+            print_in_terminal(term, b"canvas", cx);
+            assert_previews(agent, &["http://localhost:5173/canvas"], cx);
+
+            print_in_terminal(term, b" http://localhost:30", cx);
+            assert_previews(
+                agent,
+                &["http://localhost:30", "http://localhost:5173/canvas"],
+                cx,
+            );
+            print_in_terminal(term, b"00/", cx);
+            assert_previews(
+                agent,
+                &["http://localhost:3000/", "http://localhost:5173/canvas"],
+                cx,
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_previews_merge_with_agent_output_by_recency(cx: &mut gpui::TestAppContext) {
+        use pi_rpc::Incoming;
+
+        let dir = FixtureFolder::new("merged-previews");
+        preview_workspace(cx, dir.join("missing-cwd"));
+        cx.update(|cx| {
+            let agents = list(cx);
+            let tabs = &agents.workspaces[1].tabs;
+            let agent = &tabs[0].agents[0].id;
+            let other_agent = &tabs[1].agents[0].id;
+            let term = &tabs[2].terminals[0].id;
+            let print_in_agent = |url: &str, cx: &mut App| {
+                let (handle, session) = agent_session(agent, cx).unwrap();
+                handle
+                    .update(cx, |_, window, cx| {
+                        session.update(cx, |session, cx| {
+                            session.receive_for_test(
+                                vec![Incoming::Event(json!({
+                                    "type": "tool_execution_end", "toolName": "bash",
+                                    "result": {"content": [{"type": "text", "text": url}]},
+                                }))],
+                                window,
+                                cx,
+                            );
+                        })
+                    })
+                    .unwrap();
+            };
+
+            let agent_first = "http://localhost:5173/agent";
+            let distinct = "http://localhost:3000/";
+            let terminal_url = "http://localhost:5173/";
+            print_in_agent(agent_first, cx);
+            print_in_agent(distinct, cx);
+            assert_previews(agent, &[distinct, agent_first], cx);
+
+            // Split both a color escape and the URL across reads.
+            print_in_terminal(term, b"Local: \x1b[32", cx);
+            print_in_terminal(term, b"mhttp://local", cx);
+            assert_previews(agent, &[distinct, agent_first], cx);
+            print_in_terminal(term, b"host:5173/\x1b[0m", cx);
+            assert_previews(agent, &[terminal_url, distinct], cx);
+            assert_previews(other_agent, &[terminal_url], cx);
+
+            let agent_latest = "http://LOCALHOST:5173/again";
+            print_in_agent(agent_latest, cx);
+            // Completing the unchanged terminal token doesn't make it newer.
+            print_in_terminal(term, b"\r\n", cx);
+            assert_previews(agent, &[agent_latest, distinct], cx);
+            assert_previews(other_agent, &[terminal_url], cx);
+
+            // The limit applies to the merged list, not to each source separately.
+            let newer = (6000..6015)
+                .map(|port| format!("http://localhost:{port}/"))
+                .collect::<Vec<_>>();
+            print_in_terminal(term, newer.join(",").as_bytes(), cx);
+            print_in_terminal(term, b"\r\n", cx);
+            let expected = newer
+                .iter()
+                .rev()
+                .map(String::as_str)
+                .chain([agent_latest])
+                .collect::<Vec<_>>();
+            assert_previews(agent, &expected, cx);
+            assert!(matches!(
+                terminal(
+                    gentle_core::remote::protocol::TerminalMethod::Close {
+                        terminal_id: term.clone()
+                    },
+                    "close",
+                    None,
+                    cx
+                ),
+                InventoryReply::Done
+            ));
+            assert_previews(agent, &[agent_latest, distinct], cx);
+            assert_previews(other_agent, &[], cx);
+        });
+    }
+
+    fn assert_canvas_preview(cx: &mut gpui::TestAppContext, url: &str, incoming: pi_rpc::Incoming) {
+        assert_canvas_notices(cx, url, |_| vec![incoming]);
+    }
+
+    fn assert_canvas_notices(
+        cx: &mut gpui::TestAppContext,
+        url: &str,
+        records: impl FnOnce(&mut SessionView) -> Vec<pi_rpc::Incoming>,
+    ) {
+        use crate::features::browser::CanvasNotice;
+        use crate::features::session::SessionEvent;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = FixtureFolder::new("canvas-preview");
+        preview_workspace(cx, dir.join("missing-cwd"));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (agent, other, _subscription) = cx.update(|cx| {
+            let agents = list(cx);
+            let tabs = &agents.workspaces[1].tabs;
+            let agent = tabs[0].agents[0].id.clone();
+            let other = tabs[1].agents[0].id.clone();
+            let (handle, session) = agent_session(&agent, cx).unwrap();
+            let seen = seen.clone();
+            let subscription = cx.subscribe(&session, move |_, event: &SessionEvent, _| {
+                if let SessionEvent::DesignCanvas(canvas) = event {
+                    seen.borrow_mut().push(canvas.clone());
+                }
+            });
+            handle
+                .update(cx, |_, window, cx| {
+                    session.update(cx, |session, cx| {
+                        let incoming = records(session);
+                        session.receive_for_test(incoming, window, cx);
+                    });
+                })
+                .unwrap();
+            (agent, other, subscription)
+        });
+        assert_eq!(
+            *seen.borrow(),
+            [CanvasNotice::Open {
+                url: url.into(),
+                refreshed: false
+            }]
+        );
+        cx.update(|cx| {
+            assert_previews(&agent, &[url], cx);
+            assert_previews(&other, &[], cx);
+        });
+    }
+
+    #[gpui::test]
+    fn canvas_previews_include_a_design_tool_result(cx: &mut gpui::TestAppContext) {
+        let url = "http://127.0.0.1:4100/test-canvas/d/landing/";
+        assert_canvas_preview(
+            cx,
+            url,
+            pi_rpc::Incoming::Event(json!({
+                "type": "tool_execution_end", "toolName": "gentle_design",
+                "result": { "details": { "url": url } },
+            })),
+        );
+    }
+
+    #[gpui::test]
+    fn canvas_previews_include_a_canvas_notification(cx: &mut gpui::TestAppContext) {
+        let url = "http://127.0.0.1:4101/test-canvas/d/landing/";
+        assert_canvas_preview(
+            cx,
+            url,
+            pi_rpc::Incoming::Ui(pi_rpc::UiRequest {
+                id: "design".into(),
+                timeout: None,
+                method: pi_rpc::UiMethod::Notify {
+                    message: format!("Design canvas: {url}"),
+                    notify_type: None,
+                },
+            }),
+        );
+    }
+
+    #[gpui::test]
+    fn canvas_previews_include_an_advertised_design_canvas_event(cx: &mut gpui::TestAppContext) {
+        use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+        use pi_rpc::{Incoming, UiMethod, UiRequest};
+
+        let url = "http://localhost:4102/test-canvas/d/landing/";
+        let widget = |record: serde_json::Value| {
+            Incoming::Ui(UiRequest {
+                id: "design".into(),
+                timeout: None,
+                method: UiMethod::SetWidget {
+                    key: WIDGET_KEY.into(),
+                    lines: Some(vec![record.to_string()]),
+                    placement: None,
+                },
+            })
+        };
+        assert_canvas_notices(cx, url, |session| {
+            let request = session.expect_desktop_capabilities_for_test();
+            vec![
+                widget(json!({
+                    "schema": SCHEMA, "kind": "response", "requestId": request, "ok": true,
+                    "data": {"schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                        "methods": ["capabilities", "get_design_canvas"], "events": ["design_canvas"]},
+                })),
+                widget(json!({
+                    "schema": SCHEMA, "kind": "event", "seq": 1, "event": "design_canvas",
+                    "data": {"transition": "open", "running": true, "slug": "landing",
+                        "url": url, "connectedClients": 0, "designs": []},
+                })),
+            ]
         });
     }
 

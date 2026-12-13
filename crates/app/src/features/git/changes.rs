@@ -153,18 +153,17 @@ pub fn push(toplevel: &Path) -> GitResult<()> {
     if git(toplevel, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_some() {
         return run(toplevel, &["push"]).map(drop);
     }
-    let remotes = run(toplevel, &["remote"])?;
-    let remotes: Vec<&str> = remotes
-        .lines()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .collect();
-    let remote = remotes
+    let remotes = super::log::remote_names(toplevel);
+    let remote = default_remote(&remotes).ok_or("This repository has no remote to push to")?;
+    run(toplevel, &["push", "--set-upstream", "--", remote, "HEAD"]).map(drop)
+}
+
+pub(crate) fn default_remote(remotes: &[String]) -> Option<&str> {
+    remotes
         .iter()
-        .find(|r| **r == "origin")
+        .find(|name| *name == "origin")
         .or(remotes.first())
-        .ok_or("This repository has no remote to push to")?;
-    run(toplevel, &["push", "--set-upstream", *remote, "HEAD"]).map(drop)
+        .map(String::as_str)
 }
 
 /// The last commit's message as `(summary, description)`.

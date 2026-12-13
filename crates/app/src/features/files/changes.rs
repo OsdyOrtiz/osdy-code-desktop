@@ -1407,7 +1407,7 @@ fn commit_prompt(diff: &str) -> String {
 
 /// Run the user's Gentle Shell once, in print mode without a session or
 /// tools, on the staged diff. Blocking; call off the UI thread.
-fn generate_message(toplevel: &Path) -> Result<(String, String), Text> {
+pub(crate) fn generate_message(toplevel: &Path) -> Result<(String, String), Text> {
     let diff = git::staged_diff(toplevel, DIFF_LIMIT)?;
     if diff.trim().is_empty() {
         return Err("Stage some changes first; the message is written from the staged diff".into());

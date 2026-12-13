@@ -72,8 +72,7 @@ pub struct Shared {
     pub latest_inventory: Mutex<Option<Arc<String>>>,
     /// The latest `pal` event, broadcast the same way.
     pub latest_pal: Mutex<Option<Arc<String>>>,
-    /// The spritesheet of the Pal in [`Self::latest_pal`], the only one
-    /// `pal_sprite` serves.
+    /// The live sheet in [`Self::latest_pal`]; catalog previews are separate.
     pub pal_sprite: Mutex<Option<Arc<PalSprite>>>,
     /// The UI updates only agents with a live connection holding their slot.
     pub transcripts: Mutex<HashMap<String, Weak<Transcript>>>,
@@ -176,6 +175,17 @@ pub enum InventoryOp {
         agent_id: String,
         path: String,
     },
+    ReadFile {
+        agent_id: String,
+        path: String,
+    },
+    Git {
+        request: gentle_core::remote::git_detail::Request,
+        request_id: String,
+    },
+    ListPals(Option<usize>),
+    SelectPal(String),
+    CatalogSprite(String),
     /// `engram_memories`, `engram_memory`, `engram_sync` or `engram_unignore`.
     Engram {
         agent_id: String,
@@ -233,6 +243,10 @@ pub enum InventoryReply {
     ReviewSet(protocol::ReviewSet),
     JobOutput(gentle_core::remote::activity::JobOutput),
     Folder(gentle_core::remote::folders::Folder),
+    FilePreview(crate::features::files::CheckedPreview),
+    PalCatalog(pal::Catalog),
+    PalSelected(String),
+    CatalogSprite(Option<PalSprite>),
     Agents(protocol::Agents),
     Listening(DialogListener),
     Started(protocol::Started),
@@ -254,6 +268,7 @@ pub enum InventoryReply {
     /// The surface accepted edits left, or the extension's reason for
     /// refusing them.
     GenuiOutcome(Result<gentle_core::genui::Snapshot, String>),
+    Git(Result<serde_json::Value, super::git::Failure>),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -1082,10 +1097,23 @@ fn answer(
             };
             (frame, None)
         }
-        (true, Method::PalSprite { sprite, offset }) => (
-            pal_sprite(&request.id, &identity.shared, &sprite, offset),
-            None,
-        ),
+        (true, Method::PalSprite { sprite, offset }) => {
+            let current = lock(&identity.shared.pal_sprite).clone();
+            let current = current.filter(|current| current.hash == sprite);
+            let catalog = current.is_none().then(|| {
+                ask_inventory(
+                    InventoryOp::CatalogSprite(sprite),
+                    device.as_deref().unwrap(),
+                    &identity.shared,
+                    stop,
+                )
+            });
+            let sheet = current.as_deref().or(match &catalog {
+                Some(InventoryReply::CatalogSprite(sheet)) => sheet.as_ref(),
+                _ => None,
+            });
+            (pal_sprite(&request.id, sheet, offset), None)
+        }
         (
             true,
             Method::TranscriptImage {
@@ -1188,9 +1216,18 @@ fn answer(
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
             (inventory_frame(&request.id, reply, follows), None)
         }
-        (true, Method::GenuiEvent { agent_id, event }) => {
-            // The extension's answer can take seconds: don't hold the socket.
-            let op = InventoryOp::GenuiEvent { agent_id, event };
+        (true, method @ (Method::GenuiEvent { .. } | Method::Git(_))) => {
+            // The extension's answer and Git commands can take time: don't hold the socket.
+            let op = match method {
+                Method::GenuiEvent { agent_id, event } => {
+                    InventoryOp::GenuiEvent { agent_id, event }
+                }
+                Method::Git(request_data) => InventoryOp::Git {
+                    request: request_data,
+                    request_id: request.id.clone(),
+                },
+                _ => unreachable!(),
+            };
             let device = device.as_deref().unwrap();
             let Some((reply, deadline)) = queue_inventory(op, device, &identity.shared, stop)
             else {
@@ -1265,6 +1302,9 @@ fn answer(
             | Method::GetProfiles { .. }
             | Method::ProfileAction { .. }
             | Method::ListDir { .. }
+            | Method::ReadFile { .. }
+            | Method::ListPals { .. }
+            | Method::SelectPal { .. }
             | Method::EngramMemories { .. }
             | Method::EngramMemory { .. }
             | Method::EngramSync { .. }
@@ -1369,6 +1409,9 @@ fn answer(
                     return Some(Answered::Later);
                 }
                 Method::ListDir { agent_id, path } => InventoryOp::ListDir { agent_id, path },
+                Method::ReadFile { agent_id, path } => InventoryOp::ReadFile { agent_id, path },
+                Method::ListPals { cursor } => InventoryOp::ListPals(cursor),
+                Method::SelectPal { pal_id } => InventoryOp::SelectPal(pal_id),
                 method => InventoryOp::Control(method),
             };
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
@@ -1515,6 +1558,10 @@ fn inventory_frame(
                 result
             }
         }
+        InventoryReply::FilePreview(checked) => protocol::result(request_id, &checked.preview),
+        InventoryReply::PalCatalog(catalog) => protocol::result(request_id, &catalog),
+        InventoryReply::PalSelected(id) => protocol::result(request_id, &json!({"selectedId": id})),
+        InventoryReply::CatalogSprite(_) => unreachable!("only pal_sprite asks for the sheet"),
         InventoryReply::Profiles(profiles) => bounded(request_id, &profiles, "profiles"),
         InventoryReply::ProfileDone(done) => bounded(request_id, &done, "profiles"),
         InventoryReply::Engram(result) => bounded(request_id, &result, "memories"),
@@ -1528,6 +1575,10 @@ fn inventory_frame(
         }
         InventoryReply::GenuiOutcome(outcome) => {
             gentle_core::remote::genui::outcome_frame(request_id, outcome)
+        }
+        InventoryReply::Git(Ok(value)) => bounded(request_id, &value, "Git results"),
+        InventoryReply::Git(Err(failure)) => {
+            protocol::error(id, failure.code, &failure.message, failure.data)
         }
         InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
         InventoryReply::Image(_) | InventoryReply::AgentFolder(_) => {
@@ -1565,10 +1616,9 @@ fn bounded(request_id: &str, result: &impl serde::Serialize, what: &str) -> Stri
     }
 }
 
-/// `pal_sprite`'s response: part of the current Pal's sheet.
-fn pal_sprite(request_id: &str, shared: &Shared, sprite: &str, offset: u64) -> String {
-    let current = lock(&shared.pal_sprite).clone();
-    let Some(current) = current.filter(|current| current.hash == sprite) else {
+/// `pal_sprite`'s response: part of a live or catalog sheet.
+fn pal_sprite(request_id: &str, sprite: Option<&PalSprite>, offset: u64) -> String {
+    let Some(sprite) = sprite else {
         return protocol::error(
             Some(request_id),
             ErrorCode::NotFound,
@@ -1576,7 +1626,7 @@ fn pal_sprite(request_id: &str, shared: &Shared, sprite: &str, offset: u64) -> S
             None,
         );
     };
-    chunk_frame(request_id, &current.bytes, current.mime, offset, "sprite's")
+    chunk_frame(request_id, &sprite.bytes, sprite.mime, offset, "sprite's")
 }
 
 /// A `{data, offset, total, mime}` response with `bytes` from `offset`
@@ -2191,6 +2241,35 @@ mod tests {
         drop(unauthed);
     }
 
+    fn push_routing_ids(
+        cx: &mut gpui::TestAppContext,
+        dir: &Path,
+        tokens: &[&str],
+    ) -> (Value, Vec<Value>) {
+        // Serve the real UI inventory without waking the GPUI test scheduler
+        // from the socket thread, as in install_bridge.
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(dir, tx);
+        let mut observer = authenticate(&server);
+        let inventory = request_inventory(
+            &mut observer,
+            &requests,
+            cx.update(|cx| super::super::inventory::list(cx)),
+        );
+        assert_eq!(inventory["id"], "l");
+        let devices = tokens
+            .iter()
+            .map(|token| {
+                let mut phone = connect(&server);
+                send(&mut phone, hello(token));
+                let device = reply(&mut phone)["result"]["device"]["id"].clone();
+                assert!(device.is_string());
+                device
+            })
+            .collect();
+        (inventory["result"]["workspaces"].clone(), devices)
+    }
+
     #[gpui::test]
     fn session_pushes_are_content_free_and_skip_connected_or_unregistered_phones(
         cx: &mut gpui::TestAppContext,
@@ -2303,15 +2382,30 @@ mod tests {
                 .unwrap();
         });
         cx.run_until_parked();
+        let (workspaces, devices) = push_routing_ids(cx, &dir, &["expired", "away", "english"]);
+        let [expired, away, english] = devices.as_slice() else {
+            unreachable!();
+        };
+        let owner = &workspaces[1];
+        assert_eq!(owner["name"], "Saved");
+        let workspace = &owner["id"];
+        let agent = &owner["tabs"][0]["agents"][0]["id"];
+        assert!(workspace.is_string() && agent.is_string());
+
         let mut actual = lock(&sent).clone();
         actual.sort_by_key(Value::to_string);
-        let mut expected = vec![
-            json!({"to":"away-token","title":"Saved","body":"te necesita","data":{"kind":"needs_you"}}),
-            json!({"to":"expired-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
-            json!({"to":"english-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
-            json!({"to":"away-token","title":"Saved","body":"terminó","data":{"kind":"finished"}}),
-            json!({"to":"english-token","title":"Saved","body":"finished","data":{"kind":"finished"}}),
-        ];
+        let mut expected = [
+            ("away-token", "te necesita", "needs_you", away),
+            ("expired-token", "needs you", "needs_you", expired),
+            ("english-token", "needs you", "needs_you", english),
+            ("away-token", "terminó", "finished", away),
+            ("english-token", "finished", "finished", english),
+        ]
+        .map(|(to, body, kind, device)| {
+            json!({"to":to,"title":"Saved","body":body,"data":{
+                "kind":kind,"device":device,"workspaceId":workspace,"agentId":agent
+            }})
+        });
         expected.sort_by_key(Value::to_string);
         assert_eq!(actual, expected);
         initial["devices"][1]
@@ -2350,7 +2444,7 @@ mod tests {
         during_first_post: impl Fn(&Path, &Server, &Shared) + Send + Sync + 'static,
     ) {
         use super::super::push;
-        use gentle_core::remote::push::Kind;
+        use gentle_core::remote::push::{Kind, Target};
 
         let dir = FixtureFolder::new(name);
         let path = push_batch_store(&dir);
@@ -2369,7 +2463,12 @@ mod tests {
                 Ok(json!({"data":{"status":"ok","id":"ticket"}}))
             })
         };
-        push::deliver(&path, "Work", Kind::Finished, &shared, &active, &send);
+        let target = Target {
+            workspace_name: "Work".into(),
+            workspace_id: "w1".into(),
+            agent_id: None,
+        };
+        push::deliver(&path, &target, Kind::Finished, &shared, &active, &send);
         assert_eq!(*lock(&sent), ["first-token"]);
     }
 
@@ -2411,7 +2510,7 @@ mod tests {
     #[gpui::test]
     fn turning_off_during_an_earlier_post_skips_the_next_phone(cx: &mut gpui::TestAppContext) {
         use super::super::{Bridge, apply, push};
-        use gentle_core::remote::push::Kind;
+        use gentle_core::remote::push::{Kind, Target};
 
         let dir = FixtureFolder::new("off-during-push");
         let path = push_batch_store(&dir);
@@ -2443,8 +2542,14 @@ mod tests {
             cx.set_global(bridge);
             delivery
         });
+        let target = Target {
+            workspace_name: "Work".into(),
+            workspace_id: "w1".into(),
+            agent_id: None,
+        };
         std::thread::scope(|scope| {
-            scope.spawn(|| push::deliver(&path, "Work", Kind::Finished, &shared, &active, &sender));
+            scope
+                .spawn(|| push::deliver(&path, &target, Kind::Finished, &shared, &active, &sender));
             posting.recv_timeout(Duration::from_secs(5)).unwrap();
             cx.update(|cx| apply(false, cx));
             resume.send(()).unwrap();
@@ -2488,11 +2593,6 @@ mod tests {
         });
         with_remote_test_workspace(cx, dir.to_path_buf(), vec![], |workspace, window, cx| {
             let agent = workspace.remote_test_floating_agent(1, window, cx);
-            let scope = window.window_handle().window_id().as_u64();
-            let saved = &workspace.remote_workspaces(scope, cx)[1];
-            assert_eq!(saved.name, "Saved");
-            assert_eq!(saved.tabs.len(), 1);
-            assert!(saved.tabs[0].agents.is_empty());
             agent.update(cx, |agent, cx| {
                 agent.receive_for_test(
                     vec![pi_rpc::Incoming::Event(
@@ -2504,10 +2604,17 @@ mod tests {
             });
         });
         cx.run_until_parked();
+        let (workspaces, devices) = push_routing_ids(cx, &dir, &["secret"]);
+        let owner = &workspaces[1];
+        assert_eq!(owner["name"], "Saved");
+        assert_eq!(owner["tabs"][0]["agents"], json!([]));
+        assert!(owner["id"].is_string());
         assert_eq!(
             *lock(&sent),
             [
-                json!({"to":"away-token","title":"Saved","body":"finished","data":{"kind":"finished"}})
+                json!({"to":"away-token","title":"Saved","body":"finished","data":{
+                    "kind":"finished","device":devices[0],"workspaceId":owner["id"]
+                }})
             ]
         );
     }
@@ -3806,6 +3913,1160 @@ mod tests {
         shared.publish_pal(None);
         assert_eq!(reply(&mut phone)["data"]["pal"], Value::Null);
         assert_eq!(ask(&mut phone, "gone", &hash, 0)["error"], stale);
+    }
+
+    // Relay socket requests on the test thread; GPUI's deterministic executor
+    // cannot be woken directly by a real socket worker.
+    fn request_through_app(
+        cx: &mut gpui::TestAppContext,
+        phone: &mut Client,
+        requests: &async_channel::Receiver<InventoryAsk>,
+        ui: &Arc<Shared>,
+        frame: Value,
+    ) -> Value {
+        std::thread::scope(|scope| {
+            let (send_reply, got_reply) = mpsc::channel();
+            scope.spawn(move || {
+                send(phone, frame);
+                send_reply.send(reply(phone)).unwrap();
+            });
+            loop {
+                if let Ok(ask) = requests.try_recv() {
+                    cx.update(|_| ui.inventory.try_send(ask).unwrap());
+                    cx.run_until_parked();
+                }
+                match got_reply.recv_timeout(Duration::from_millis(1)) {
+                    Ok(frame) => break frame,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(error) => panic!("request failed: {error}"),
+                }
+            }
+        })
+    }
+
+    fn response_error(frame: Value, code: &str) {
+        let message = frame["error"]["message"].as_str().unwrap_or_default();
+        assert_eq!(frame["id"], "r");
+        assert_eq!(frame["error"]["code"], code, "{frame}");
+        assert!(!message.is_empty());
+        assert_eq!(
+            frame,
+            json!({"id":"r","error":{"code":code,"message":message}})
+        );
+    }
+
+    #[gpui::test]
+    fn file_preview_requests_obey_tree_visibility_and_bound_utf8(cx: &mut gpui::TestAppContext) {
+        use crate::features::workspace::with_remote_test_workspace;
+        use std::fs;
+
+        let dir = folder("file-preview-wire");
+        let root = dir.join("project");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let bridge = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            super::super::Bridge::with_push_sender(cx, None, Arc::new(|_| unreachable!()))
+        });
+        let (agent_tx, agent_rx) = mpsc::channel();
+        let cwd = root.clone();
+        with_remote_test_workspace(cx, cwd.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let owner = &workspace.remote_workspaces(scope, cx)[1];
+            let started = workspace
+                .resume_remote_tab(&owner.id, cwd.join("unused.jsonl"), window, cx)
+                .unwrap();
+            agent_tx.send(started.agent_ids[0].clone()).unwrap();
+        });
+        let agent = agent_rx.try_recv().unwrap();
+        let file = |params| json!({"id":"r","method":"read_file","params":params});
+        let read = |path: &str| file(json!({"agentId":agent,"path":path,"extra":true}));
+        let mut guest = connect(&server);
+        send(&mut guest, read("empty"));
+        response_error(reply(&mut guest), "unauthorized");
+        let mut phone = authenticate(&server);
+        let mut request = |cx: &mut gpui::TestAppContext, frame| {
+            request_through_app(cx, &mut phone, &requests, &bridge.shared, frame)
+        };
+        // Restore a tab whose folder is absent so a real backend never starts.
+        response_error(request(cx, read("empty")), "not_found");
+        for name in ["project/src", "project/.git", "project/ignored", "outside"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        fs::write(root.join(".gitignore"), "ignored/\n*.log\nname-�\n").unwrap();
+        for path in [
+            "project/.git/hidden",
+            "project/ignored/hidden",
+            "project/src/debug.log",
+            "outside/sample",
+        ] {
+            fs::write(dir.join(path), "fixture\n").unwrap();
+        }
+        fs::write(root.join("src/hello.txt"), "hello\n").unwrap();
+        fs::write(root.join("empty"), "").unwrap();
+        fs::write(root.join("nul"), b"a\0b").unwrap();
+        fs::write(root.join("invalid"), [b'a', 0xc3]).unwrap();
+        let cap = 128 * 1024;
+        let text = "x".repeat(cap - 1);
+        fs::write(root.join("cut"), format!("{text}é!")).unwrap();
+        fs::write(root.join("escaped"), "\u{1}".repeat(cap + 1)).unwrap();
+        let mut exact = vec![b'x'; cap];
+        exact[8192] = 0;
+        fs::write(root.join("exact"), &exact).unwrap();
+        let exact_text = String::from_utf8(exact.clone()).unwrap();
+        exact.push(0xff);
+        fs::write(root.join("binary-after-cut"), exact).unwrap();
+        for i in 0..500 {
+            fs::write(root.join(format!("src/a{i:03}")), "").unwrap();
+        }
+        for (path, expected) in [
+            (
+                "src/hello.txt",
+                json!({"kind":"text","text":"hello\n","size":6}),
+            ),
+            ("empty", json!({"kind":"text","text":"","size":0})),
+            ("nul", json!({"kind":"binary","size":3})),
+            ("invalid", json!({"kind":"binary","size":2})),
+            (
+                "cut",
+                json!({"kind":"text","text":text,"size":cap+2,"truncated":true}),
+            ),
+            (
+                "escaped",
+                json!({"kind":"text","text":"\u{1}".repeat(cap),"size":cap+1,"truncated":true}),
+            ),
+            ("exact", json!({"kind":"text","text":exact_text,"size":cap})),
+            (
+                "binary-after-cut",
+                json!({"kind":"text","text":exact_text,"size":cap+1,"truncated":true}),
+            ),
+        ] {
+            let frame = request(cx, read(path));
+            assert!(frame.to_string().len() <= MAX_FRAME);
+            assert_eq!(frame, json!({"id":"r","result":expected}), "{path}");
+        }
+        for path in [
+            "..",
+            "src/../empty",
+            "/etc",
+            "src/",
+            "x\0y",
+            &"é".repeat(2049),
+        ] {
+            response_error(request(cx, read(path)), "bad_request");
+        }
+        for params in [
+            json!([agent, "empty"]),
+            json!({"agentId":agent}),
+            json!({"agentId":"","path":"empty"}),
+            json!({"agentId":"é".repeat(257),"path":"empty"}),
+        ] {
+            response_error(request(cx, file(params)), "bad_request");
+        }
+        for path in [
+            "",
+            "src",
+            "gone",
+            ".git/hidden",
+            "ignored/hidden",
+            "src/debug.log",
+        ] {
+            response_error(request(cx, read(path)), "not_found");
+        }
+        assert_eq!(
+            request(cx, file(json!({"agentId":"missing","path":"empty"}))),
+            json!({"id":"r","error":{"code":"not_found","message":"No agent missing"}})
+        );
+        assert_eq!(
+            request(
+                cx,
+                json!({"id":"r","method":"list_dir","params":{"agentId":agent,"path":"src"}})
+            ),
+            json!({"id":"r","result":{"entries":(0..500).map(|i| json!({"name":format!("a{i:03}"),"kind":"file"})).collect::<Vec<_>>(),"truncated":true}})
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            // A display name does not make differently encoded entries equal.
+            let raw = std::ffi::OsStr::from_bytes(b"name-\xff");
+            fs::write(root.join(raw), "different name").unwrap();
+            fs::write(root.join("name-�"), "ignored fixture").unwrap();
+            response_error(request(cx, read("name-�")), "not_found");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("src"), root.join("link")).unwrap();
+            symlink(root.join("gone"), root.join("dangling")).unwrap();
+            symlink("empty/", root.join("dangling-directory")).unwrap();
+            symlink(dir.join("outside"), root.join("outside")).unwrap();
+            symlink(root.join(".git/hidden"), root.join("hidden-link")).unwrap();
+            symlink(root.join("ignored"), root.join("ignored-link")).unwrap();
+            for path in [
+                "dangling",
+                "dangling-directory",
+                "outside/sample",
+                "hidden-link",
+                "ignored-link/hidden",
+            ] {
+                response_error(request(cx, read(path)), "not_found");
+            }
+            assert_eq!(
+                request(cx, read("link/hello.txt")),
+                json!({"id":"r","result":{"kind":"text","text":"hello\n","size":6}})
+            );
+        }
+        assert_eq!(fs::read(root.join("src/hello.txt")).unwrap(), b"hello\n");
+        assert_eq!(fs::read(root.join(".git/hidden")).unwrap(), b"fixture\n");
+    }
+
+    struct GitPhone {
+        phone: Client,
+        requests: async_channel::Receiver<InventoryAsk>,
+        bridge: super::super::Bridge,
+        _server: Server,
+        dir: FixtureFolder,
+        root: PathBuf,
+        agent: String,
+    }
+
+    impl GitPhone {
+        fn new(cx: &mut gpui::TestAppContext, name: &str) -> Self {
+            use crate::features::workspace::with_remote_test_workspace;
+
+            let dir = folder(name);
+            let root = dir.join("project");
+            let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+            let (server, _, _, _) = start_with_inventory(&dir, tx);
+            let bridge = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::shared::themes::init(cx);
+                crate::features::browser::init(cx);
+                crate::features::hydration::init(cx);
+                crate::features::active_break::init(cx);
+                cx.set_reduce_motion(true);
+                super::super::Bridge::with_push_sender(cx, None, Arc::new(|_| unreachable!()))
+            });
+            let (agent_tx, agent_rx) = mpsc::channel();
+            let cwd = root.join("nested");
+            with_remote_test_workspace(cx, cwd.clone(), vec![], move |workspace, window, cx| {
+                let scope = window.window_handle().window_id().as_u64();
+                let owner = &workspace.remote_workspaces(scope, cx)[1];
+                let started = workspace
+                    .resume_remote_tab(&owner.id, cwd.join("unused.jsonl"), window, cx)
+                    .unwrap();
+                agent_tx.send(started.agent_ids[0].clone()).unwrap();
+            });
+            let agent = agent_rx.try_recv().unwrap();
+            let phone = authenticate(&server);
+            Self {
+                phone,
+                requests,
+                bridge,
+                _server: server,
+                dir,
+                root,
+                agent,
+            }
+        }
+
+        fn setup(&self) {
+            std::fs::create_dir_all(self.root.join("nested")).unwrap();
+            self.git(&["init", "--initial-branch=main"]);
+            self.git(&["config", "user.name", "Fixture"]);
+            self.git(&["config", "user.email", "fixture@example.invalid"]);
+            self.git(&["config", "commit.gpgsign", "false"]);
+            self.git(&["config", "tag.gpgsign", "false"]);
+            self.git(&["config", "core.hooksPath", ".git/no-hooks"]);
+            // Stash's clean step must not remove the nested agent cwd.
+            self.write(".git/info/exclude", "/nested/keep\n");
+            self.write("nested/keep", "");
+        }
+
+        fn write(&self, name: &str, body: &str) {
+            std::fs::write(self.root.join(name), body).unwrap();
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .current_dir(&self.root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+
+        fn ask(&mut self, cx: &mut gpui::TestAppContext, method: &str, mut params: Value) -> Value {
+            if params.get("agentId").is_none() {
+                params["agentId"] = json!(self.agent);
+            }
+            request_through_app(
+                cx,
+                &mut self.phone,
+                &self.requests,
+                &self.bridge.shared,
+                json!({"id":"r","method":method,"params":params}),
+            )
+        }
+
+        fn result(&mut self, cx: &mut gpui::TestAppContext, method: &str, params: Value) -> Value {
+            let frame = self.ask(cx, method, params);
+            assert_eq!(frame["id"], "r", "{frame}");
+            assert!(frame.to_string().len() <= MAX_FRAME);
+            assert!(frame.get("error").is_none(), "{method}: {frame}");
+            frame["result"].clone()
+        }
+
+        fn action(&mut self, cx: &mut gpui::TestAppContext, params: Value) {
+            assert_eq!(self.result(cx, "git_action", params), json!({}));
+        }
+    }
+
+    #[gpui::test]
+    fn git_wire_reads_page_and_validate_selectors(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-reads-wire");
+        response_error(
+            repo.ask(cx, "git_status", json!({"agentId":"missing"})),
+            "not_found",
+        );
+        response_error(repo.ask(cx, "git_status", json!({})), "not_found");
+        repo.setup();
+        let unborn = repo.result(cx, "git_status", json!({}));
+        assert_eq!(
+            unborn["head"],
+            json!({"branch":"main","oid":null,"upstream":null,"ahead":0,"behind":0,"dirty":false})
+        );
+        assert_eq!(unborn["entries"], json!([]));
+        assert_eq!(unborn["inProgress"], Value::Null);
+        assert!(unborn["lfs"].is_boolean());
+        assert_eq!(
+            repo.result(cx, "git_log", json!({})),
+            json!({"scope":"head","total":0,"commits":[]})
+        );
+        response_error(repo.ask(cx, "git_commit", json!({})), "not_found");
+        repo.write("a.txt", "old\n");
+        repo.write("b.txt", "old\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "root"]);
+        let root = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["branch", "spare"]);
+        repo.write("a.txt", "index\n");
+        repo.git(&["add", "a.txt"]);
+        repo.write("a.txt", "worktree\n");
+        repo.write("b.txt", "other\n");
+        let page = repo.result(cx, "git_status", json!({"limit":1,"extra":true}));
+        assert_eq!(
+            page["entries"],
+            json!([{"path":"a.txt","kind":"tracked","index":"M","worktree":"M","staged":{"added":1,"removed":1},"unstaged":{"added":1,"removed":1}}])
+        );
+        let cursor = &page["nextCursor"];
+        assert_eq!(
+            repo.result(cx, "git_status", json!({"cursor":cursor}))["entries"][0]["path"],
+            "b.txt"
+        );
+        response_error(
+            repo.ask(cx, "git_refs", json!({"kind":"branches","cursor":cursor})),
+            "bad_request",
+        );
+        repo.write(".git/info/attributes", "a.txt diff=blocked\n");
+        repo.git(&["config", "diff.blocked.textconv", "this-should-not-run"]);
+        for (mode, removed, added) in [
+            ("head", "old", "worktree"),
+            ("staged", "old", "index"),
+            ("unstaged", "index", "worktree"),
+            ("commit", "/dev/null", "old"),
+        ] {
+            let mut params = json!({"path":"a.txt","mode":mode});
+            if mode == "commit" {
+                params["commit"] = json!(root);
+            }
+            let diff = repo.result(cx, "git_diff", params);
+            assert_eq!(diff["kind"], "text");
+            let patch = diff["patch"].as_str().unwrap();
+            let removed = if mode == "commit" {
+                "--- /dev/null\n".into()
+            } else {
+                format!("-{removed}\n")
+            };
+            assert!(patch.contains(&removed), "{patch}");
+            assert!(patch.ends_with(&format!("+{added}\n")), "{patch}");
+        }
+        let page = repo.result(cx, "git_commit", json!({"limit":1}));
+        assert_eq!(page["hash"], root);
+        assert_eq!(page["message"], "root");
+        assert_eq!(
+            page["files"],
+            json!([{"path":"a.txt","status":"A","added":1,"removed":0}])
+        );
+        let cursor = &page["nextCursor"];
+        let tail = repo.result(cx, "git_commit", json!({"cursor":cursor}));
+        assert_eq!(tail["files"][0]["path"], "b.txt");
+        assert!(tail.get("nextCursor").is_none());
+        repo.git(&["commit", "-m", "second"]);
+        response_error(
+            repo.ask(cx, "git_commit", json!({"cursor":cursor})),
+            "bad_request",
+        );
+        let log = repo.result(cx, "git_log", json!({"limit":1,"mode":"first_parent"}));
+        assert_eq!(log["total"], 2);
+        assert_eq!(log["commits"][0]["subject"], "second");
+        let log = repo.result(
+            cx,
+            "git_log",
+            json!({"cursor":log["nextCursor"],"mode":"first_parent"}),
+        );
+        assert_eq!(log["commits"][0]["hash"], root);
+        assert!(log.get("nextCursor").is_none());
+        let refs = repo.result(cx, "git_refs", json!({"kind":"branches","limit":1}));
+        let tail = repo.result(
+            cx,
+            "git_refs",
+            json!({"kind":"branches","cursor":refs["nextCursor"]}),
+        );
+        let mut branches = [&refs["entries"][0]["name"], &tail["entries"][0]["name"]];
+        branches.sort_by_key(|name| name.as_str());
+        assert_eq!(branches, [&json!("main"), &json!("spare")]);
+        let before = repo.result(cx, "git_status", json!({}));
+        for (method, params) in [
+            ("git_action", json!({"op":"stage","paths":["../a.txt"]})),
+            ("git_action", json!({"op":"switch_branch","branch":"-f"})),
+            ("git_action", json!({"op":"not_an_op"})),
+            ("git_diff", json!({"path":".git/config","mode":"head"})),
+            ("git_status", json!({"limit":101})),
+        ] {
+            response_error(repo.ask(cx, method, params), "bad_request");
+        }
+        assert_eq!(repo.result(cx, "git_status", json!({})), before);
+        repo.write("large.txt", &"payload\n".repeat(25_000));
+        let large = repo.result(cx, "git_diff", json!({"path":"large.txt","mode":"head"}));
+        let patch = large["patch"].as_str().unwrap();
+        assert!(patch.contains("@@ -0,0 +1,25000 @@\n"));
+        assert!(patch.ends_with("+payload\n"));
+        assert!(patch.len() <= 128 * 1024);
+        assert_eq!(large["truncated"], true);
+        repo.write("binary.txt", "one\0two");
+        assert_eq!(
+            repo.result(
+                cx,
+                "git_diff",
+                json!({"path":"binary.txt","mode":"unstaged"})
+            ),
+            json!({"kind":"binary"})
+        );
+        repo.write("literal[1]", "literal\n");
+        repo.write("literal1", "other\n");
+        let literal = repo.result(cx, "git_diff", json!({"path":"literal[1]","mode":"head"}));
+        assert!(literal["patch"].as_str().unwrap().contains("+literal\n"));
+        assert!(!literal["patch"].as_str().unwrap().contains("+other\n"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.root.join("b.txt"), repo.root.join("link")).unwrap();
+            let diff = repo.result(cx, "git_diff", json!({"path":"link","mode":"head"}));
+            assert!(!diff["patch"].as_str().unwrap().contains("+other\n"));
+        }
+    }
+
+    #[gpui::test]
+    fn git_wire_mutates_changes_branches_and_stashes(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-changes-wire");
+        repo.setup();
+        repo.write("a", "root\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["entries"][0]["index"],
+            "A"
+        );
+        repo.action(cx, json!({"op":"unstage","paths":["a"]}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["entries"][0]["kind"],
+            "untracked"
+        );
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"commit","summary":"root"}));
+        let root = repo.result(cx, "git_commit", json!({}))["hash"].clone();
+        repo.write("a", "dirty\n");
+        repo.write("extra", "untracked\n");
+        repo.action(cx, json!({"op":"stage_tracked"}));
+        let status = repo.result(cx, "git_status", json!({}));
+        assert_eq!(status["entries"][0]["index"], "M");
+        assert_eq!(status["entries"][1]["kind"], "untracked");
+        repo.action(cx, json!({"op":"unstage_all"}));
+        repo.action(cx, json!({"op":"discard","path":"a","side":"unstaged"}));
+        repo.action(cx, json!({"op":"discard","path":"extra","side":"unstaged"}));
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "root\n"
+        );
+        assert!(!repo.root.join("extra").exists());
+        repo.action(cx, json!({"op":"create_branch","name":"spare","at":root}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["branch"],
+            "spare"
+        );
+        repo.action(cx, json!({"op":"switch_branch","branch":"main"}));
+        repo.action(cx, json!({"op":"delete_branch","branch":"spare"}));
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"branches"}))["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        repo.write("a", "first\n");
+        repo.action(cx, json!({"op":"stash_push","message":"first"}));
+        let first = repo.result(cx, "git_refs", json!({"kind":"stashes"}))["entries"][0].clone();
+        repo.write("a", "second\n");
+        repo.action(cx, json!({"op":"stash_push","message":"second"}));
+        let before = repo.result(cx, "git_refs", json!({"kind":"stashes"}));
+        let stale = repo.ask(
+            cx,
+            "git_action",
+            json!({"op":"stash_drop","name":first["name"],"hash":first["hash"]}),
+        );
+        response_error(stale, "not_found");
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"stashes"})),
+            before
+        );
+        let second = &before["entries"][0];
+        let first = &before["entries"][1];
+        repo.action(
+            cx,
+            json!({"op":"stash_apply","name":first["name"],"hash":first["hash"]}),
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "first\n"
+        );
+        repo.action(cx, json!({"op":"discard","path":"a","side":"unstaged"}));
+        repo.action(
+            cx,
+            json!({"op":"stash_drop","name":first["name"],"hash":first["hash"]}),
+        );
+        repo.action(
+            cx,
+            json!({"op":"stash_pop","name":second["name"],"hash":second["hash"]}),
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "second\n"
+        );
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"stashes"}))["entries"],
+            json!([])
+        );
+        let bare = repo.dir.join("origin.git");
+        repo.git(&["init", "--bare", bare.to_str().unwrap()]);
+        repo.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"commit_push","summary":"published"}));
+        let published = repo.result(cx, "git_commit", json!({}));
+        assert_eq!(published["message"], "published");
+        assert_eq!(
+            published["hash"],
+            repo.git(&[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/main"
+            ])
+        );
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["upstream"],
+            "origin/main"
+        );
+        repo.write("a", "again\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"commit","summary":"another commit"}));
+        repo.action(cx, json!({"op":"push"}));
+        assert_eq!(
+            repo.git(&["rev-parse", "HEAD"]),
+            repo.git(&[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/main"
+            ])
+        );
+        repo.git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            repo.dir.join("missing.git").to_str().unwrap(),
+        ]);
+        repo.write("a", "stays committed\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        let failed = repo.ask(
+            cx,
+            "git_action",
+            json!({"op":"commit_push","summary":"retained"}),
+        );
+        assert_eq!(failed["error"]["code"], "git_failed");
+        assert_eq!(failed["error"]["data"], json!({"completed":"commit"}));
+        assert_eq!(
+            repo.result(cx, "git_commit", json!({}))["message"],
+            "retained"
+        );
+    }
+
+    #[gpui::test]
+    fn git_wire_history_network_and_conflict_actions(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-history-wire");
+        repo.setup();
+        repo.write("a", "root\n");
+        repo.git(&["add", "a"]);
+        repo.git(&["commit", "-m", "root"]);
+        let root = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["switch", "-c", "feature"]);
+        repo.write("a", "feature\n");
+        repo.git(&["commit", "-am", "feature", "-m", "body"]);
+        let feature = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["switch", "main"]);
+        repo.write("a", "main\n");
+        repo.git(&["commit", "-am", "main"]);
+        let main = repo.git(&["rev-parse", "HEAD"]);
+        let conflict = |repo: &mut GitPhone, cx: &mut gpui::TestAppContext| {
+            let response = repo.ask(
+                cx,
+                "git_action",
+                json!({"op":"cherry_pick","commit":feature}),
+            );
+            assert_eq!(response["id"], "r");
+            assert_eq!(response["error"]["code"], "git_conflict", "{response}");
+            assert!(!response["error"]["message"].as_str().unwrap().is_empty());
+            assert_eq!(
+                response["error"]["data"],
+                json!({"inProgress":"cherry_pick","hasConflicts":true})
+            );
+        };
+        conflict(&mut repo, cx);
+        repo.action(cx, json!({"op":"abort","operation":"cherry_pick"}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["oid"],
+            main
+        );
+        conflict(&mut repo, cx);
+        repo.write("a", "resolved\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"continue","operation":"cherry_pick"}));
+        assert_eq!(
+            repo.result(cx, "git_commit", json!({}))["message"],
+            "feature\n\nbody"
+        );
+        repo.action(cx, json!({"op":"reword","subject":"resolved"}));
+        let reworded = repo.result(cx, "git_commit", json!({}));
+        assert_eq!(reworded["message"], "resolved\n\nbody");
+        repo.action(cx, json!({"op":"revert","commit":reworded["hash"]}));
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "main\n"
+        );
+        repo.action(
+            cx,
+            json!({"op":"reset","commit":root,"mode":"keep_changes"}),
+        );
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["entries"][0]["worktree"],
+            "M"
+        );
+        repo.action(
+            cx,
+            json!({"op":"reset","commit":root,"mode":"discard_changes"}),
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "root\n"
+        );
+        let bare = repo.dir.join("origin.git");
+        repo.git(&["init", "--bare", bare.to_str().unwrap()]);
+        repo.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        repo.git(&["push", "-u", "origin", "main"]);
+        repo.git(&["push", "origin", "feature:main"]);
+        repo.action(cx, json!({"op":"fetch"}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["behind"],
+            1
+        );
+        repo.action(cx, json!({"op":"pull","mode":"ff_only"}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["oid"],
+            feature
+        );
+        repo.action(
+            cx,
+            json!({"op":"create_tag","name":"v1","at":root,"message":"release"}),
+        );
+        repo.action(cx, json!({"op":"push_tag","tag":"v1"}));
+        repo.action(cx, json!({"op":"delete_tag","tag":"v1"}));
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"tags"}))["entries"],
+            json!([])
+        );
+        assert_eq!(
+            repo.git(&[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "v1^{commit}"
+            ]),
+            root
+        );
+        repo.git(&["push", "origin", "feature:refs/heads/tracking"]);
+        repo.action(cx, json!({"op":"fetch"}));
+        repo.action(
+            cx,
+            json!({"op":"checkout_remote","branch":"origin/tracking"}),
+        );
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["upstream"],
+            "origin/tracking"
+        );
+        repo.action(cx, json!({"op":"checkout_detached","commit":root}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["branch"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn git_wire_needs_pairing_and_waits_without_blocking_the_socket() {
+        let dir = folder("git-wait-wire");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        for method in [
+            "git_status",
+            "git_diff",
+            "git_log",
+            "git_commit",
+            "git_refs",
+            "git_action",
+        ] {
+            send(&mut guest, json!({"id":"r","method":method}));
+            response_error(reply(&mut guest), "unauthorized");
+        }
+        let mut phone = authenticate(&server);
+        send(
+            &mut phone,
+            json!({"id":"fetch","method":"git_action","params":{"agentId":"a1","op":"fetch"}}),
+        );
+        let fetch = next_ask(&requests);
+        assert!(matches!(fetch.op, InventoryOp::Git { .. }));
+        assert!(fetch.begin_scan());
+        send(&mut phone, follow_request("other", "unsubscribe", "a1"));
+        assert_eq!(reply(&mut phone), json!({"id":"other","result":{}}));
+        fetch
+            .answer
+            .send(InventoryReply::Git(Ok(json!({}))))
+            .unwrap();
+        assert_eq!(reply(&mut phone), json!({"id":"fetch","result":{}}));
+    }
+
+    #[gpui::test]
+    fn git_wire_mutation_refreshes_the_existing_subscription(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-patch-wire");
+        repo.setup();
+        repo.write("a", "root\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"commit","summary":"root"}));
+        let commit = repo.result(cx, "git_commit", json!({}))["hash"].clone();
+        assert_eq!(repo.result(cx, "subscribe", json!({})), json!({}));
+        let snapshot = reply(&mut repo.phone);
+        assert_eq!(snapshot["event"], "snapshot");
+        assert_eq!(
+            snapshot["data"]["git"],
+            json!({"branch":"main","changes":[]})
+        );
+        let shared = repo.bridge.shared.clone();
+        let _watch = cx.update(|cx| {
+            cx.spawn(async move |cx| super::super::inventory::watch(cx, shared).await)
+        });
+        repo.action(
+            cx,
+            json!({"op":"create_branch","name":"updated","at":commit}),
+        );
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(gentle_core::remote::inventory::INVENTORY_INTERVAL);
+        cx.run_until_parked();
+        let patch = reply(&mut repo.phone);
+        assert_eq!(patch["event"], "patch");
+        assert_eq!(
+            patch["data"]["git"],
+            json!({"branch":"updated","changes":[]})
+        );
+        assert_eq!(patch["data"]["items"], json!([]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_worktree_root_preserves_trailing_whitespace() {
+        let fixture = FixtureFolder::new("git-root-whitespace");
+        let root = fixture.join("project ");
+        std::fs::create_dir(&root).unwrap();
+        assert!(
+            pi_rpc::command("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            crate::features::git::toplevel(&root).and_then(|path| path.canonicalize().ok()),
+            Some(root.canonicalize().unwrap())
+        );
+    }
+
+    #[gpui::test]
+    fn git_wire_rejects_empty_push_rewrite_without_editing_config(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-empty-push-rewrite");
+        repo.setup();
+        let config = repo.root.join(".git/config");
+        for key in [
+            "url.file:///nonexistent/.pushInsteadOf",
+            "url.file:///nonexistent/.insteadOf",
+        ] {
+            repo.git(&["config", key, ""]);
+            let before = std::fs::read(&config).unwrap();
+            assert_eq!(
+                (repo.ask(
+                    cx,
+                    "git_action",
+                    json!({"op":"add_remote","name":"other","url":"https://example.invalid/repo"}),
+                ), std::fs::read(&config).unwrap() == before),
+                (json!({"id":"r","error":{"code":"bad_request","message":"Remote URLs must use HTTPS or SSH without embedded credentials"}}), true)
+            );
+            repo.git(&["config", "--unset", key]);
+        }
+    }
+
+    fn assert_file_methods_hide(cx: &mut gpui::TestAppContext, repo: &mut GitPhone, dir: &str) {
+        let path = format!("{dir}/config");
+        assert_eq!(
+            (
+                repo.ask(cx, "read_file", json!({"path":path})),
+                repo.ask(cx, "list_dir", json!({"path":dir})),
+                repo.ask(cx, "list_dir", json!({"path":path})),
+            ),
+            (
+                json!({"id":"r","error":{"code":"not_found","message":format!("No file \"{path}\"")}}),
+                json!({"id":"r","error":{"code":"not_found","message":format!("No folder \"{dir}\"")}}),
+                json!({"id":"r","error":{"code":"not_found","message":format!("No folder \"{path}\"")}}),
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn file_methods_hide_case_variants_of_git_metadata(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "file-variant-metadata");
+        repo.setup();
+        for dir in [".GIT", ".Git"] {
+            std::fs::create_dir_all(repo.root.join("nested").join(dir)).unwrap();
+            repo.write(&format!("nested/{dir}/config"), "fixture");
+        }
+        for dir in [".GIT", ".Git"] {
+            assert_file_methods_hide(cx, &mut repo, dir);
+        }
+        repo.write("nested/visible", "fixture");
+        assert_eq!(
+            repo.result(cx, "list_dir", json!({"path":""})),
+            json!({"entries":[{"name":"visible","kind":"file"}]})
+        );
+    }
+
+    #[gpui::test]
+    fn file_methods_hide_the_actual_git_directory(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "file-actual-metadata");
+        std::fs::create_dir_all(repo.root.join("nested")).unwrap();
+        repo.git(&["-C", "nested", "init", "--separate-git-dir", "metadata"]);
+        assert_file_methods_hide(cx, &mut repo, "metadata");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("metadata", repo.root.join("nested/alias")).unwrap();
+            assert_file_methods_hide(cx, &mut repo, "alias");
+        }
+    }
+
+    #[gpui::test]
+    fn git_wire_remote_rewrites_and_nonforced_worktree_removal(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-remote-worktree-wire");
+        repo.setup();
+        repo.write("a", "root\n");
+        repo.git(&["add", "a"]);
+        repo.git(&["commit", "-m", "root"]);
+        for url in [
+            "/tmp/another",
+            "ext::command",
+            "https://secret@example.invalid/repo",
+            "ssh://git:secret@example.invalid/repo",
+            "C:/local/repo",
+            "https://example.invalid/repo?token=secret",
+        ] {
+            response_error(
+                repo.ask(
+                    cx,
+                    "git_action",
+                    json!({"op":"add_remote","name":"other","url":url}),
+                ),
+                "bad_request",
+            );
+        }
+        repo.git(&[
+            "config",
+            "url.file:///nonexistent/.insteadOf",
+            "https://rewritten.invalid/",
+        ]);
+        repo.git(&[
+            "config",
+            "url.file:///nonexistent/.pushInsteadOf",
+            "https://push-rewritten.invalid/",
+        ]);
+        for url in [
+            "https://rewritten.invalid/repo",
+            "https://push-rewritten.invalid/repo",
+        ] {
+            response_error(
+                repo.ask(
+                    cx,
+                    "git_action",
+                    json!({"op":"add_remote","name":"other","url":url}),
+                ),
+                "bad_request",
+            );
+        }
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"remotes"}))["entries"],
+            json!([])
+        );
+        repo.action(
+            cx,
+            json!({"op":"add_remote","name":"other","url":"ssh://git@example.invalid/repo"}),
+        );
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"remotes"}))["entries"],
+            json!([{"name":"other"}])
+        );
+        let linked = repo.dir.join("linked");
+        repo.git(&["worktree", "add", "-b", "linked", linked.to_str().unwrap()]);
+        let worktrees = repo.result(cx, "git_refs", json!({"kind":"worktrees"}));
+        let path = &worktrees["entries"][1]["path"];
+        assert_eq!(worktrees["entries"][1]["branch"], "linked");
+        std::fs::write(linked.join("a"), "uncommitted\n").unwrap();
+        response_error(
+            repo.ask(
+                cx,
+                "git_action",
+                json!({"op":"remove_worktree","path":path,"deleteBranch":"linked"}),
+            ),
+            "git_failed",
+        );
+        assert_eq!(
+            std::fs::read_to_string(linked.join("a")).unwrap(),
+            "uncommitted\n"
+        );
+        std::fs::write(linked.join("a"), "root\n").unwrap();
+        repo.action(
+            cx,
+            json!({"op":"remove_worktree","path":path,"deleteBranch":"linked"}),
+        );
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"worktrees"}))["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"branches"}))["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let prune = repo.result(cx, "git_refs", json!({"kind":"worktree_prune"}));
+        assert_eq!(prune, json!({"kind":"worktree_prune","entries":[]}));
+        repo.action(
+            cx,
+            json!({"op":"prune_worktrees","entries":prune["entries"]}),
+        );
+    }
+
+    #[gpui::test]
+    fn pal_catalog_requests_page_select_and_serve_previews_with_the_live_pal_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::features::pets;
+        use base64::Engine as _;
+        use gentle_core::pets::{PetSize, Place};
+        use std::fs;
+
+        let dir = folder("pal-catalog-wire");
+        let store = dir.join("settings.json");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let bridge = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            super::super::Bridge::with_push_sender(cx, None, Arc::new(|_| unreachable!()))
+        });
+        let list = || json!({"id":"r","method":"list_pals"});
+        let select =
+            |id: &str| json!({"id":"r","method":"select_pal","params":{"palId":id,"extra":0}});
+        let sprite = |hash: &str, offset| json!({"id":"r","method":"pal_sprite","params":{"sprite":hash,"offset":offset}});
+        let mut guest = connect(&server);
+        for frame in [list(), select("second-pet"), sprite("x", 0)] {
+            send(&mut guest, frame);
+            response_error(reply(&mut guest), "unauthorized");
+        }
+        let mut phone = authenticate(&server);
+        let mut request = |cx: &mut gpui::TestAppContext, frame| {
+            request_through_app(cx, &mut phone, &requests, &bridge.shared, frame)
+        };
+        response_error(request(cx, list()), "not_ready");
+        response_error(request(cx, select("second-pet")), "not_ready");
+        let original = cx.update(|cx| {
+            pets::install_test_pet(store.clone(), cx);
+            pets::add_test_package(&dir, cx);
+            pets::add_remote_catalog_fixtures(cx);
+            let mut settings = pets::settings(cx).clone();
+            settings.enabled = false;
+            settings.pet = None;
+            settings.place = Place::Desktop;
+            settings.size = PetSize::LARGE;
+            settings.position = Some((12., 34.));
+            pets::set(settings.clone(), cx);
+            settings
+        });
+        cx.run_until_parked();
+        let first = request(cx, list());
+        assert_eq!(first["id"], "r");
+        assert_eq!(first["result"]["selectedId"], "test-pet");
+        assert_eq!(first["result"]["truncated"], true);
+        let rows = first["result"]["pals"].as_array().unwrap();
+        assert_eq!(rows.len(), 50);
+        assert_eq!(
+            rows[0],
+            json!({"id":"test-pet","name":"test-pet","preview":null})
+        );
+        let bytes = fs::read(dir.join("source/atlas.png")).unwrap();
+        let hash = sha256_hex(&bytes);
+        assert_eq!(
+            rows[1],
+            json!({"id":"second-pet","name":"Second Pet","preview":{"sprite":hash,"version":1}})
+        );
+        assert_eq!(
+            rows[2],
+            json!({"id":"extra-00","name":"é".repeat(255) + "x","preview":null})
+        );
+        assert_eq!(rows[49]["id"], "extra-47");
+        let cursor = first["result"]["nextCursor"].as_str().unwrap();
+        let page = |cursor: Value| json!({"id":"r","method":"list_pals","params":{"cursor":cursor,"extra":true}});
+        assert_eq!(
+            request(cx, page(json!(cursor))),
+            json!({"id":"r","result":{"selectedId":"test-pet","pals":[
+                {"id":"extra-48","name":"extra-48","preview":null}, {"id":"extra-49","name":"extra-49","preview":null}
+            ]}})
+        );
+        for cursor in [
+            Value::Null,
+            json!(1),
+            json!("bad"),
+            json!("999"),
+            json!("x".repeat(1025)),
+        ] {
+            response_error(request(cx, page(cursor)), "bad_request");
+        }
+        for frame in [
+            select(""),
+            select(&"x".repeat(513)),
+            json!({"id":"r","method":"list_pals","params":null}),
+            json!({"id":"r","method":"select_pal","params":["second-pet"]}),
+            json!({"id":"r","method":"select_pal","params":{}}),
+            sprite("", 0),
+        ] {
+            response_error(request(cx, frame), "bad_request");
+        }
+        let stored = fs::read(&store).unwrap();
+        response_error(request(cx, select("absent")), "not_found");
+        assert_eq!(cx.update(|cx| pets::settings(cx).clone()), original);
+        assert_eq!(fs::read(&store).unwrap(), stored);
+        let data = base64::engine::general_purpose::STANDARD
+            .encode(&bytes[1..bytes.len().min(1 + pal::CHUNK_SIZE)]);
+        assert_eq!(
+            request(cx, sprite(&hash, 1)),
+            json!({"id":"r","result":{"data":data,"offset":1,"total":bytes.len(),"mime":"image/png"}})
+        );
+        response_error(request(cx, sprite(&hash, bytes.len())), "bad_request");
+        #[cfg(unix)]
+        {
+            let atlas = dir.join("source/atlas.png");
+            let outside = dir.join("outside.png");
+            fs::rename(&atlas, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &atlas).unwrap();
+            assert_eq!(
+                (
+                    request(cx, sprite(&hash, 0)),
+                    request(cx, list())["result"]["pals"][1]["preview"].clone(),
+                ),
+                (
+                    json!({"id":"r","error":{"code":"not_found","message":"Unknown or stale sprite; use the latest pal event's"}}),
+                    Value::Null,
+                )
+            );
+            fs::rename(&outside, &atlas).unwrap();
+        }
+        assert_eq!(
+            request(cx, select("second-pet")),
+            json!({"id":"r","result":{"selectedId":"second-pet"}})
+        );
+        let mut selected = original;
+        selected.pet = Some("second-pet".into());
+        assert_eq!(cx.update(|cx| pets::settings(cx).clone()), selected);
+        assert_eq!(request(cx, list())["result"]["selectedId"], "second-pet");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&store).unwrap()).unwrap()["pets"],
+            selected.to_json()
+        );
+        fs::write(&store, "{}").unwrap();
+        assert_eq!(
+            request(cx, select("second-pet")),
+            json!({"id":"r","result":{"selectedId":"second-pet"}})
+        );
+        assert_eq!(fs::read(&store).unwrap(), b"{}");
+        let atlas = dir.join("source/atlas.png");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&atlas)
+            .unwrap()
+            .set_len(pal::MAX_SPRITE_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            request(cx, list())["result"]["pals"][1]["preview"],
+            Value::Null
+        );
+        fs::write(atlas, b"no longer an atlas").unwrap();
+        response_error(request(cx, sprite(&hash, 0)), "not_found");
+        assert_eq!(
+            request(cx, list())["result"]["pals"][1]["preview"],
+            Value::Null
+        );
     }
 
     fn follow_request(id: &str, method: &str, agent: &str) -> Value {

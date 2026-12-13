@@ -97,10 +97,19 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `close_session` | `tabId` (a `Tab.id`) | `{}` once the tab is closed, as the desktop closes a tab from its workspace tab list (see below) | `bad_request`, `not_found`, `not_ready` |
 | `get_profiles` | `agentId` | `Profiles`: the agent's model profiles as the desktop's Profiles screen (`/gentle:profiles`) shows them for that agent's tab (see Model profiles) | `bad_request`, `not_found`, `not_ready` |
 | `profile_action` | `agentId`, `op`, and that operation's params (see Model profiles) | `{state: Profiles, message?, confirm?: {text, token}, export?: {fileName, text}}` | `bad_request`, `not_found`, `not_ready` |
-| `pal_sprite` | `sprite` (the current `Pal.sprite`), `offset` (bytes already received, below the sheet's size) | `{data, offset, total, mime}`: up to 524288 bytes of the Pal's spritesheet from `offset`, base64 in `data` (see Pal) | `bad_request`, `not_found` |
+| `pal_sprite` | `sprite` (a current `Pal.sprite` or a catalog `preview.sprite`), `offset` (bytes already received, below the sheet's size) | `{data, offset, total, mime}`: up to 524288 bytes of a Pal's spritesheet from `offset`, base64 in `data` (see Pal) | `bad_request`, `not_found` |
+| `list_pals` | `cursor?` | `{pals: [PalChoice], selectedId: string \| null, nextCursor?, truncated?: true}` (see Pal) | `bad_request`, `not_ready` |
+| `select_pal` | `palId` (a `PalChoice.id`) | `{selectedId: string}` once applied to the desktop's settings | `bad_request`, `not_found`, `not_ready` |
 | `transcript_image` | `agentId`, exactly one of `image` (an `ImageRef.id`) or `src` (a Markdown image's source), `offset` (bytes already received, below the image's size) | `{data, offset, total, mime}`: up to 524288 bytes of the image from `offset`, base64 in `data` (see Images) | `bad_request`, `not_found`, `not_ready` |
 | `register_push` | Required `expoToken: string \| null` (`null` stops pushes); optional `language: "es" \| "en"` | `{}` | `bad_request`, `not_ready` |
 | `list_dir` | `agentId`, `path` (relative to the agent's `cwd`; `""` is the `cwd` itself) | `{entries: [Entry], truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
+| `read_file` | `agentId`, `path` (relative to the agent's `cwd`) | `FilePreview`: text prefix or binary notice, with size (see Files) | `bad_request`, `not_found`, `not_ready` |
+| `git_status` | `agentId`, `cursor?`, `limit?` | `{head: GitHead, entries: [GitPath], inProgress: GitOperation \| null, lfs: bool, nextCursor?, truncated?: true}` (see Git) | `bad_request`, `not_found`, `not_ready` |
+| `git_diff` | `agentId`, `path`, `mode: "head" \| "staged" \| "unstaged" \| "commit"`, `commit?` (required only for `"commit"`) | `{kind: "text", patch: string, truncated?: true}` or `{kind: "binary"}` | `bad_request`, `not_found`, `not_ready` |
+| `git_log` | `agentId`, `scope?: "head" \| "branch" \| "all"`, `branch?` (required only for `"branch"`), `mode?: "full" \| "first_parent"`, `cursor?`, `limit?` | `{scope, branch?, total, commits: [GitCommit], nextCursor?, truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
+| `git_commit` | `agentId`, `commit?` (omitted: HEAD), `cursor?`, `limit?` | `{hash, message, files: [GitCommitFile], nextCursor?, truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
+| `git_refs` | `agentId`, `kind: "branches" \| "remote_branches" \| "tags" \| "remotes" \| "stashes" \| "worktrees" \| "submodules" \| "worktree_prune"`, `cursor?`, `limit?` | `{kind, entries: [row for kind], nextCursor?, truncated?: true}` | `bad_request`, `not_found`, `not_ready` |
+| `git_action` | `agentId`, `op`, and that operation's params (see Git) | `{}`, or the op-specific result below, once the desktop finishes | `bad_request`, `not_found`, `not_ready`, `unsupported`, `git_failed`, `git_conflict` |
 | `engram_memories` | `agentId`, `scope: "project" \| "all"`, `query?` (at most 512 UTF-8 bytes), `limit?` (1–1000, default 60) | `{project: string \| null, items: [Memory], more?: true}`: the desktop's Memory screen list for the agent's project or every project (see Engram) | `bad_request`, `not_found`, `not_ready` |
 | `engram_memory` | `agentId`, `id` (a positive integer, a `Memory.id`) | `Memory` with `content` (see Engram) | `bad_request`, `not_found`, `not_ready` |
 | `engram_sync` | `agentId` | `SyncDone`: runs `engram sync` in the agent's folder, as the Memory screen's Sync does (see Engram) | `bad_request`, `not_found`, `not_ready` |
@@ -135,7 +144,7 @@ Subscriptions belong to the authenticated connection. After `unsubscribe`, the c
 {"id":"r8","result":{"output":"Compiling…\nFinished","truncated":true}}
 ```
 
-`list_dir` is read-only, requires authentication but not a subscription, and lists one folder level like the desktop's file tree: folders first, then files, each case-insensitively by name. Hidden files are listed; entries ignored by `.gitignore` (including those of parent folders), `.git/info/exclude`, the global git excludes or `.ignore` are not, and neither is `.git`. A symlink to a folder lists as a `dir`. At most the first 500 entries are sent; `truncated` is present when more were left out. `path` uses `/` between folder names, with no leading or trailing `/`, no empty, `.` or `..` names, and no absolute or drive path; any of those returns `bad_request`. A path that doesn't name a listed folder inside the agent's `cwd` (missing, a file, ignored, `.git`, or a symlink resolving outside the `cwd`) returns `not_found`, as does an unknown agent or a `cwd` that no longer exists. A listing that cannot fit the frame limit returns `not_ready`.
+`list_dir` is read-only, requires authentication but not a subscription, and lists one folder level like the desktop's file tree: folders first, then files, each case-insensitively by name. Hidden files are listed; entries ignored by `.gitignore` (including those of parent folders), `.git/info/exclude`, the global git excludes or `.ignore` are not. `.git` entries are hidden regardless of case. A symlink to a folder lists as a `dir`. At most the first 500 entries are sent; `truncated` is present when more were left out. `path` uses `/` between folder names, with no leading or trailing `/`, no empty, `.` or `..` names, and no absolute or drive path; any of those returns `bad_request`. A path that doesn't name a listed folder inside the agent's `cwd` (missing, a file, ignored, a `.git` component regardless of case, or a symlink resolving outside the `cwd`) returns `not_found`. The same error applies to paths resolving inside the repository's Git directory or shared Git directory, unknown agents, and missing `cwd` folders. A listing that cannot fit the frame limit returns `not_ready`.
 
 ```json
 {"id":"r9","method":"list_dir","params":{"agentId":"a3","path":"crates/core"}}
@@ -306,9 +315,9 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 
 ### Previews
 
-`list_previews` and `open_preview` let the phone open the web apps an agent runs on the desktop (`npm run dev` and the like) in its system browser. Both need authentication but not a subscription, and take an object; unknown fields are ignored, and positional `params`, a missing or empty `agentId` or `previewId`, or one over 512 bytes return `bad_request`.
+`list_previews` and `open_preview` let the phone open desktop web apps (`npm run dev` and the like) in its system browser. Both need authentication but not a subscription, and take an object; unknown fields are ignored, and positional `params`, a missing or empty `agentId` or `previewId`, or one over 512 bytes return `bad_request`.
 
-**Which servers.** A preview is a loopback `http` URL (`localhost`, `127.0.0.1` or `[::1]`) the agent's tool output printed, the same ones the desktop opens in its in-app browser. `https` and other hosts are never listed. One preview per origin (scheme, host and port): a later URL of the same origin replaces the earlier one and moves it first. The newest 16 are kept, newest first. `id` is opaque and stays the same for an origin while the desktop runs; `url` is the URL as printed. An agent that printed none returns `previews: []`; an unknown agent returns `not_found` (`No agent <id>`). The list is not a liveness check: a server may have stopped since.
+**Which servers.** A preview is a loopback `http` URL (`localhost`, `127.0.0.1` or `[::1]`) printed by the agent's tool output or by a terminal pane in the same workspace, including in another tab. A Gentle Design canvas URL reported by the agent's tool result or canvas notification also counts. Terminal colors don't change the URL, and a URL need not be followed by a delimiter or newline. If later output extends that same token, the updated URL replaces it. `https` and other hosts are never listed. One preview per origin (scheme, host and port) across both sources: a later URL of the same origin replaces the earlier one and moves it first. The newest 16 are kept, newest first. `id` is opaque and stays the same for an origin while the desktop runs; `url` is the URL as printed. An agent with no previews returns `previews: []`; an unknown agent returns `not_found` (`No agent <id>`). The list is not a liveness check: a server may have stopped since.
 
 **Opening.** `open_preview` starts, or reuses, a proxy for that preview's origin on the desktop's Tailscale address (the one the bridge listens on) at a port the system picks, and returns `url`: `http://<tailscale-ipv4>:<port>/__osdy_preview?token=<base64url, 32 bytes>&next=<path>`, where `next` is the preview's path and query, percent-encoded (`/` when it has none). The phone opens it in the system browser as is. The token works once and only for 2 minutes; every `open_preview` mints a new one. A preview the agent doesn't have returns `not_found` (`No preview <id>`); a dev server that doesn't accept connections returns `not_ready` (`The dev server is not running`).
 
@@ -318,7 +327,7 @@ The phone asks for biometrics before sending `set_permission_mode` with `yolo` o
 
 **Limits.** All proxies serve at most 64 connections at once, and at most 16 from one address; a connection past either limit is closed at once, before it is read. A dev server may take 120 seconds to start a response and then pause up to 120 seconds; a WebSocket that carries nothing either way for 10 minutes is closed.
 
-**Lifetime.** The proxies stop when remote access is turned off, the Tailscale address changes, the desktop quits, or any paired device is revoked (their links, cookies and open connections, WebSockets included, stop working). A proxy also stops once its origin is in no agent's previews. An `open_preview` invalidated while in progress returns `not_ready` (`The preview is no longer available`) if its bridge connection is still open. A fresh `open_preview` starts a proxy again (the old cookie no longer works, a new port may be picked).
+**Lifetime.** The proxies stop when remote access is turned off, the Tailscale address changes, the desktop quits, or any paired device is revoked (their links, cookies and open connections, WebSockets included, stop working). Closing a terminal pane removes its contribution to the workspace's previews. A proxy stops once its origin is in no agent's previews, regardless of which source printed it. An `open_preview` invalidated while in progress returns `not_ready` (`The preview is no longer available`) if its bridge connection is still open. A fresh `open_preview` starts a proxy again (the old cookie no longer works, a new port may be picked).
 
 **Shared host.** Every proxy is a port on the same Tailscale address, and browsers send a host's cookies to all its ports: the cookie is named per port and the proxy strips every `osdy_preview_` cookie before forwarding, but another HTTP service listening on that Tailscale address would receive the cookies of the phone's browser. Previews assume the desktop's Tailscale address serves nothing else to that browser; a dedicated HTTPS host name per preview is not provided.
 
@@ -383,9 +392,86 @@ The phone shows the conversation's images as the desktop does: the images you at
 {"id":"i4","error":{"code":"not_found","message":"No image at that source in the agent's folder"}}
 ```
 
+### Files
+
+`read_file` is a read-only preview, not a download or an editor. It needs authentication but not a subscription. It takes an object with `agentId` (a non-empty string of at most 512 UTF-8 bytes) and `path` (a string of at most 4096 UTF-8 bytes). Unknown fields are ignored. It uses `list_dir`'s path syntax and ignore rules: every parent must be a listed folder and the leaf a listed regular file, regardless of whether the listing's first 500 entries included it. The empty path names the `cwd` itself and returns `not_found`, as does any other folder, a missing or dangling entry, a non-regular file, a missing agent or `cwd`, or a path hidden by ignore rules or `.git`. Symlinks may be followed only inside the resolved `cwd`, through allowed entries, including at the resolved target. The desktop checks the file it opens, not just its name before opening: a symlink change must not expose an outside, ignored or `.git` target. Invalid path syntax (including NUL), malformed params and oversized fields return `bad_request`; an eligible file that cannot be read returns `not_ready`.
+
+**Text and binary.** Like the desktop viewer's `read_text` (`features/files/viewer.rs`), a NUL in the first 8192 bytes or invalid UTF-8 means `kind: "binary"`; the response gives `size` in bytes but no content. The bridge applies the test to the preview bytes only. It reads at most 131073 bytes and returns at most the first 131072 bytes (128 KiB) as text, cutting at a UTF-8 boundary. An incomplete character at the cut is dropped, not treated as binary; invalid UTF-8 at EOF is binary. An empty file is text. `size` is the file's byte length as read from the opened file's metadata; `truncated: true` on text means only a prefix was returned. There is no load-anyway option or offset. Even if every text byte needs six bytes of JSON escaping, the whole result fits under 1 MiB.
+
+```json
+{"id":"f1","method":"read_file","params":{"agentId":"a3","path":"notes.txt"}}
+{"id":"f1","result":{"kind":"text","text":"hello\n","size":6}}
+{"id":"f2","method":"read_file","params":{"agentId":"a3","path":"logo.png"}}
+{"id":"f2","result":{"kind":"binary","size":3261}}
+```
+
+### Git
+
+The phone uses the desktop's Changes, History and Branches views' Git operations. Every `git_*` method needs authentication but not a subscription. The paired device token (`pair` or `hello`) is the desktop-side gate, independent of the agent's permission mode; see [ADR-0007](adr/0007-remote-git-files-pal.md). The desktop resolves `agentId` to its current `cwd` and that folder's Git worktree via `git::toplevel`, using the agent's project backend like the desktop. An unknown agent, a missing worktree or a non-repository returns `not_found`. The caller cannot supply a repository root, command, Git options, revision expression, refspec, or pathspec. Git paths are literal, `/`-separated names relative to the repository top level, which can differ from the agent's `cwd`. They cannot address `.git`, escape that worktree or cause a diff to read through a symlink (Git can compare the link itself).
+
+**Params and paging.** Params are objects; unknown fields are ignored, but unknown ops, bad enum values, missing required fields, NULs and invalid names or path syntax return `bad_request` before anything runs. Ids, ref names and other selectors are non-empty and at most 512 UTF-8 bytes, except paths (4096 bytes) and cursors (1024 bytes). Commit selectors are full object ids (40 or 64 lowercase hex digits for the repository's object format) of commits in the repository. The desktop resolves selectors by type (e.g. a local branch name is not a tag or an option) and checks the target still exists before acting; missing targets return `not_found`. Text input for messages is at most 16 KiB per field; remote URLs are at most 2048 UTF-8 bytes. `stage` and `unstage` take 1–32 distinct paths and only current status rows on the requested side (including a conflict for staging). The desktop supplies the old path for a rename from the current status, not from client input.
+
+For paged reads, `limit` is an integer from 1 to 100, default 50. Omit `cursor` for the first page, then pass `nextCursor` back unchanged with the same method, agent and selectors. It is absent on the last page. These are views of the current repository, not snapshots: an edit can move rows between pages. A malformed, wrong-view or out-of-range cursor returns `bad_request` and the phone starts over without it. Single-tip history and `git_commit` also reject a cursor if the resolved tip or commit changed; all-refs history can move between pages. Pages may hold fewer rows than requested to fit the serialized 1 MiB frame (including the envelope and JSON escaping); continue at the next unread row. Display text keeps at most 512 UTF-8 bytes per field, except patch and commit message text (128 KiB), and action/error messages (16 KiB). `GitCommit` bounds each nested list to 32 elements. Cut text at a UTF-8 boundary, never shorten a selector; omit entries whose selectors cannot be represented. `truncated: true` means a field or entry was cut or omitted, not simply that more pages are available. If even the required fields cannot fit, return `not_ready`. Reads and actions answer when ready without holding up other connection traffic.
+
+**Reads.** Source names below are under `crates/app/src/features/`.
+
+| Method | What the phone gets | Desktop source |
+| --- | --- | --- |
+| `git_status` | The Changes view's split index/worktree status in desktop order, with conflicts, HEAD/upstream counts, the operation in progress (if any) and LFS availability. A file edited on both sides holds both statuses; a clean repository has `entries: []`. The branch can exist before the first commit (`head.oid: null`). | `git/changes.rs::work_tree`, `git/log.rs::in_progress`, `git/ops.rs::lfs_available` |
+| `git_diff` | One path's unified patch. `head` compares the worktree against HEAD (both sides), with the viewer's staged-then-unstaged fallback on unborn HEAD; `staged` compares the index against HEAD (empty tree before the first commit); `unstaged` compares the worktree against the index. A new untracked file is shown as an addition in `head` or `unstaged`. `commit` compares the selected commit against its first parent (empty tree for a root commit); a missing file in the selected view returns `not_found`, but a known unchanged file returns an empty text patch. Use the current or commit row's `path` for renamed/deleted files, including when no worktree file exists. Binary differences give no patch or raw bytes. Text is plain, with no color, external diff or text conversions, and keeps the first 128 KiB (at a line break if possible, otherwise a UTF-8 boundary). | `files/viewer.rs::load_patch`, `load_commit_patch`, `untracked_patch`; use the separate comparisons from `git/changes.rs::work_tree` and `staged_diff` |
+| `git_log` | History in the desktop's topological order, newest first; `total` counts commits in that walk before paging. Default `scope` is `head`; `branch` selects one local branch, falling back to `head` if it is gone or now current, as the desktop does. The result identifies the scope actually read. Default `mode` is `full`; `first_parent` follows just first parents (`all` always uses `full`). An unborn HEAD has `total: 0` and `commits: []`. | `git/log.rs::history_mode`, `earlier` for a single tip; `history/mod.rs::load_earlier` re-reads the all-refs walk |
+| `git_commit` | Full commit message (bounded as above) and the paged file list against the first parent, or against the empty tree for a root commit. Omit `commit` to read HEAD, for example to prefill Amend. No commit at HEAD returns `not_found`. Read each file's patch with `git_diff` and the returned `hash`. | `git/ops.rs::message`, `commit_files`; `git/changes.rs::last_commit_message` for desktop Amend's summary/body split |
+| `git_refs` | One list in the desktop's order: local branches, remote-tracking branches, tags, configured remote names, stashes, worktrees, or submodules. `worktree_prune` is the desktop's dry-run list of worktree metadata Git would prune. It takes no `cursor` or `limit` and must fit in full (at most 64 KiB for the serialized entries array), or returns `not_ready`; never approve a truncated list. | `git/refs.rs::refs_snapshot`, `preview_prune_worktrees`; `git/log.rs::history_mode` for remote names |
+
+**Actions.** `git_action` takes one `op`, with its own fields at the top level like `profile_action`. **Biometrics** marks destructive ops: the phone shows the target and effect and requires a successful biometric prompt before sending that request. Cancelling sends nothing. This includes losing local work or saved refs, rewriting history, publishing to a remote, and changing a configured remote destination. No biometric proof or bypass flag is sent; the desktop still requires the paired token. The phone also keeps the desktop's ordinary warnings (for example, switching with uncommitted edits); they are not a replacement for biometrics.
+
+| `op` | Fields | Desktop function and effect | Biometrics |
+| --- | --- | --- | --- |
+| `stage` | `paths: [string]` | `git/changes.rs::stage`: stage selected unstaged or untracked entries, including removals. | No |
+| `stage_tracked` | — | `git/changes.rs::stage_tracked`: stage all tracked edits, leaving untracked files out. Stage All in the Untracked group uses `stage` with its rows. | No |
+| `unstage` | `paths: [string]` | `git/changes.rs::unstage`: unstage selected index entries. | No |
+| `unstage_all` | — | `git/changes.rs::unstage_all`: unstage all, also before the first commit. | No |
+| `discard` | `path`, `side: "staged" \| "unstaged"` | `git/changes.rs::discard`: staged resets both sides to HEAD (removes a staged new file); unstaged restores from the index (deletes an untracked file). | Yes |
+| `commit`, `commit_push` | `summary`, `description?` (default `""`), `amend?: bool` (default `false`) | `git/changes.rs::commit`; `files/changes.rs::ChangesView::commit` calls `git/changes.rs::push` only after a successful commit for `commit_push`. Empty summary is allowed only for amend, which then keeps the old message. | `commit` only with `amend: true`; `commit_push` always |
+| `generate_commit_message` | — | `files/changes.rs::generate_message`: return `{summary, description, truncated?: true}` from the same staged-diff one-shot prompt; no commit. | No |
+| `stash_push` | `message?` (default `""`) | `git/changes.rs::stash_push`: moves staged, unstaged and untracked changes to a new stash, leaving the working tree clean. | Yes |
+| `stash_apply`, `stash_pop`, `stash_drop` | `name`, `hash` (from the same stash row) | `git/refs.rs::stash` with `Apply`, `Pop` or `Drop`. Recheck the stash's hash at that `stash@{n}` so renumbering cannot redirect an action to another stash. Pop drops the stash only on success. | Pop and drop |
+| `fetch` | — | `git/ops.rs::fetch_all`: fetch every configured remote and prune stale remote-tracking branches. | No |
+| `pull` | `mode?: "merge" \| "ff_only" \| "rebase"` (default `"merge"`) | `git/ops.rs::pull`: fast-forward when possible or merge, fast-forward only, or replay local commits on the upstream. | `rebase` only |
+| `push` | — | `git/changes.rs::push`: push to the upstream, or publish and set upstream (`origin` or the first remote). No force. | Yes |
+| `create_branch` | `name`, `at` (commit id), `checkout?: bool` (default `true`) | `git/ops.rs::create_branch`: create at a commit and optionally switch. | No |
+| `switch_branch` | `branch` (local) | `git/ops.rs::switch` (History); the Branches menu uses `palette/sources.rs::switch_branch` for the same non-forced switch. | No |
+| `checkout_remote` | `branch` (remote-tracking) | `git/refs.rs::checkout_remote`: create and switch to a local tracking branch. | No |
+| `delete_branch` | `branch` (local) | `git/mod.rs::run` with the same non-forced `branch -d -- <branch>` as `git/refs.rs::remove_worktree`'s optional branch cleanup. The desktop currently exposes branch deletion there, not as a standalone Branches menu item. Git refuses a checked-out or unmerged branch under its normal rules. | Yes |
+| `checkout_detached` | `commit` | `git/ops.rs::checkout_detached`: check out the commit without switching onto a branch. | No |
+| `create_tag` | `name`, `at` (commit id), `message?` (default `""`) | `git/ops.rs::create_tag`: lightweight unless a nonblank annotation is given. | No |
+| `push_tag`, `delete_tag` | `tag` | `git/ops.rs::push_tag` uses the desktop's default remote (`origin` or first); `git/ops.rs::delete_tag` deletes only the local tag. | Yes |
+| `cherry_pick`, `revert` | `commit` | `git/ops.rs::cherry_pick`, `revert`: the desktop derives whether it is a merge and uses its first parent in that case. Revert adds a commit, not a history rewrite. | No |
+| `reset` | `commit`, `mode: "keep_changes" \| "discard_changes"` | `git/ops.rs::reset`: desktop's mixed (`keep_changes`) and hard (`discard_changes`) modes. Both move HEAD; mixed leaves changes unstaged. | Yes |
+| `reword` | `subject` | `history/ops.rs` reads `git/ops.rs::message` at HEAD, uses `gentle_core::git::ops::replace_subject` to keep its body, then calls `git/ops.rs::reword_head`. The index is not committed. | Yes |
+| `add_remote` | `name`, `url` | `git/ops.rs::add_remote`: add one configured remote. Remote requests may add HTTPS or SSH destinations only, with no embedded password or token. No local paths, executable remote helpers or arbitrary transport options; apply the restriction to the effective destination if Git rewrites the URL. Listing remotes sends names, never URLs or credentials. | Yes |
+| `lfs` | `action: "checkout" \| "pull" \| "push" \| "prune"` | `git/ops.rs::lfs`: checkout or download LFS objects, push all objects to the default remote, or prune local objects. `unsupported` if Git LFS is not installed. | `push` and `prune` |
+| `continue`, `abort` | `operation: GitOperation` | `git/ops.rs::continue_in_progress`, `abort_in_progress`: require the same live operation; continue keeps Git's prepared message and opens no editor. Abort returns to the operation's starting state. | `abort` always; `continue` for `rebase` |
+| `add_worktree` | `branch`, `new: bool`, `at?` (commit id, only with `new: true`; default HEAD) | `git/refs.rs::add_worktree` with its default sibling folder, then the normal agent tab open path in `workspace/worktrees.rs::open_create_worktree`. Returns `{path}` and the tab arrives in `agents_changed`. Custom destination paths are desktop-only. | No |
+| `remove_worktree` | `path` (an exact current `worktrees` row), `deleteBranch?` (its exact branch name, not a boolean) | `git/refs.rs::worktree_removal`, `remove_worktree`, with the desktop's `workspace/worktrees.rs::remove_reviewed_worktree` checks for open tabs. Never force. Refuse dirty, main, locked or prunable worktrees; refuse if an unsaved editor or an active agent would have to be closed. When the optional non-forced branch deletion fails after removal, return `{warning, truncated?: true}`; do not retry removal. | Yes |
+| `prune_worktrees` | `entries: [string]` (the complete `worktree_prune` result's entries, unchanged) | `git/refs.rs::prune_worktrees`: the desktop compares the confirmed list to a fresh dry run and refuses on a mismatch. An empty list does nothing. The same 64 KiB serialized array limit applies. | Yes |
+
+Copying commit text and filtering history are client UI actions; Explain with the agent can use the existing `prompt` with the wording from `gentle_core::git::ops::explain_prompt`. Opening a local IDE is not a Git operation.
+
+**Answers and refresh.** Mutations run one at a time for the same repository, including requests from different phones or linked worktrees; a competing request returns `not_ready`. The desktop uses the existing noninteractive Git execution (no credential or editor prompt on the phone). A successful mutation returns `{}` unless the table says otherwise. An operation Git refuses or fails (including a stale prune list or a mismatched in-progress operation) returns `git_failed` with the desktop's bounded diagnostic, stripped of credentials and terminal controls. If a command stops with conflicts, return `git_conflict` with `data: {inProgress: GitOperation | null, hasConflicts: bool}`. Stash apply/pop can leave unmerged entries without an operation to continue or abort; do not invent one. A commit followed by a failed push returns `git_failed` with `data: {completed: "commit"}`: the commit remains and the phone can offer only a new push. A timeout can return `not_ready` even if the operation later completes; a disconnect likewise does not undo work. Refresh before deciding whether to retry; never resend a mutation automatically.
+
+After an action finishes, including a failure or conflict, the desktop refreshes its Git view. Subscribed agents whose compact Git state changed receive the existing `patch.git` (or a fitted `snapshot`), not a new event or an enlarged `Git` payload. The compact view may not change for index-only or ref-only updates; after the answer, the phone re-reads `git_status` and any open refs/log/diff needed, whether or not a patch arrived.
+
+```json
+{"id":"g1","method":"git_diff","params":{"agentId":"a3","path":"src/main.rs","mode":"staged"}}
+{"id":"g1","result":{"kind":"text","patch":"diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old\n+new\n"}}
+{"id":"g2","method":"git_action","params":{"agentId":"a3","op":"pull","mode":"rebase"}}
+{"id":"g2","error":{"code":"git_conflict","message":"Rebase stopped with conflicts.","data":{"inProgress":"rebase","hasConflicts":true}}}
+```
+
 ### Pal
 
-The phone shows the desktop's Osdy Pal in place of its own logo, read-only: nothing in the protocol selects, adds, edits or hides a Pal. The `pal` event says which Pal the desktop shows and what it plays; `pal_sprite` downloads its spritesheet. Both need authentication but not a subscription.
+The phone shows the desktop's Osdy Pal in place of its own logo. The `pal` event says which Pal the desktop shows and what it plays; `pal_sprite` downloads a spritesheet. The phone's picker uses `list_pals` and `select_pal`; it cannot add, edit, hide, or turn Pals on or off. These methods and the event need authentication but not a subscription.
 
 **Which Pal.** `pal` is the Pal the desktop has on screen: Pals turned on, the selection resolved as the desktop resolves it (the chosen Pal; without a match, the first imported or Codex Pal, since included Pals need an explicit choice), and its spritesheet loaded. Imported and Codex Pals count like included ones. It is `null` when Pals are off, nothing resolves, or the desktop can't load or read the sheet (a sheet over 16 MiB is not offered); the phone then shows its own logo. Where the Pal stands on the desktop (window or desktop placement, size, position) is not sent.
 
@@ -393,17 +479,20 @@ The phone shows the desktop's Osdy Pal in place of its own logo, read-only: noth
 
 **Atlas.** The sheet is 8 columns of 192×208-pixel cells: `version` 1 has 9 rows (1536×1872), `version` 2 has 11 (1536×2288, the last two are look directions). The poses use rows 0–8.
 
-**Spritesheet.** `sprite` is the SHA-256 of the sheet's bytes (lowercase hex); the phone keeps sheets by it and downloads only one it doesn't have. `pal_sprite` takes an object with `sprite` and `offset` (unknown fields are ignored) and returns the sheet's bytes from `offset`: at most 524288 per response, base64 in `data`, with `offset` echoed, `total` the sheet's size in bytes and `mime` its image type as detected from the bytes (`image/webp`, `image/png`, …). The phone asks again at `offset` plus the bytes received until it has `total`. Only the current `pal`'s sheet is served: any other `sprite` (the Pal changed, or Pals were turned off) returns `not_found`, and the phone starts over with the latest `pal`. An `offset` at or past `total`, a missing or empty `sprite`, or positional `params` return `bad_request`. Nothing else of the Pal's package, and no file path, reaches the phone.
+**Catalog.** `list_pals` reads the same ordered, deduplicated library as `features/pets/screen.rs` through `pets::packages`: visible included, imported, and Codex Pals, even when Pals are off. `selectedId` is the library's `Settings::pick` result (including the desktop's fallback), or `null` when nothing resolves; it is not the currently visible `pal`. A row with a missing, unreadable, invalid or over-16-MiB sheet still appears, with `preview: null`. Otherwise `preview` names its sheet and atlas version for `pal_sprite`; the picker can hold its first idle frame. There are at most 50 rows per page, fewer if needed to fit. Omit `cursor` for the first page and pass `nextCursor` back unchanged (absent on the last page). It is an opaque offset, at most 1024 UTF-8 bytes; a bad cursor returns `bad_request`. A library edit may move rows between pages. IDs are never shortened; an unrepresentable id (empty or over 512 UTF-8 bytes) is omitted, and `selectedId` is `null` if it cannot be represented. Names keep the first 512 UTF-8 bytes. An omission or a cut field sets `truncated: true`.
+
+**Selection.** `select_pal` accepts one `palId`, exactly the id of a current library row, and returns that `selectedId`. As when clicking the library row, set only `settings.pet` to the chosen id via the desktop's settings update (`pets::set`), loading the sheet and saving in the same way; an unchanged choice is a no-op. This does not change whether Pals are enabled, placement, size or any other setting. The response acknowledges the in-memory settings update, not completion of asynchronous save or decoding. The existing `pal` event reflects any change to the live Pal once available, and may stay `null` while Pals are off. Unknown or no-longer-visible ids return `not_found`; a missing, empty or over-512-byte id or malformed params return `bad_request`. Both catalog methods return `not_ready` if the desktop library is unavailable. They take object params (omitted params to `list_pals` mean the first page), ignoring unknown fields.
+
+**Spritesheet.** `sprite` is the SHA-256 of the sheet's bytes (lowercase hex); the phone keeps sheets by it and downloads only one it doesn't have. `pal_sprite` takes an object with `sprite` and `offset` (unknown fields are ignored) and returns the sheet's bytes from `offset`: at most 524288 per response, base64 in `data`, with `offset` echoed, `total` the sheet's size in bytes and `mime` its image type as detected from the bytes (`image/webp`, `image/png`, …). The phone asks again at `offset` plus the bytes received until it has `total`. The desktop serves the current `pal`'s sheet or a sheet of a current library entry with a preview, under the same 16 MiB limit. A hash that no longer names such a sheet returns `not_found`; refresh the catalog or use the latest `pal` event. An `offset` at or past `total`, a missing or empty `sprite`, or positional `params` return `bad_request`. Nothing else of the Pal's package, and no file path, reaches the phone.
 
 ```json
+{"id":"s1","method":"list_pals","params":{}}
+{"id":"s1","result":{"pals":[{"id":"osdy-bit","name":"Osdy Bit","preview":{"version":2,"sprite":"5f2b…e9"}}],"selectedId":null}}
+{"id":"s2","method":"pal_sprite","params":{"sprite":"5f2b…e9","offset":0}}
+{"id":"s2","result":{"data":"UklGRl6…","offset":0,"total":2669976,"mime":"image/webp"}}
+{"id":"s3","method":"select_pal","params":{"palId":"osdy-bit"}}
+{"id":"s3","result":{"selectedId":"osdy-bit"}}
 {"event":"pal","data":{"pal":{"id":"osdy-bit","name":"Osdy Bit","version":2,"sprite":"5f2b…e9","pose":"running","row":7,"frames":[120,120,120,120,120,220]}}}
-{"id":"s1","method":"pal_sprite","params":{"sprite":"5f2b…e9","offset":0}}
-{"id":"s1","result":{"data":"UklGRl6…","offset":0,"total":2669976,"mime":"image/webp"}}
-{"id":"s2","method":"pal_sprite","params":{"sprite":"5f2b…e9","offset":524288}}
-{"id":"s2","result":{"data":"…","offset":524288,"total":2669976,"mime":"image/webp"}}
-{"event":"pal","data":{"pal":null}}
-{"id":"s3","method":"pal_sprite","params":{"sprite":"5f2b…e9","offset":1048576}}
-{"id":"s3","error":{"code":"not_found","message":"Unknown or stale sprite; use the latest pal event's"}}
 ```
 
 ### Uploads
@@ -457,7 +546,16 @@ The phone uses the desktop's terminal panes: it opens a new one (a terminal tab 
 
 ## Push notifications
 
-With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body uses the recipient's registered language (“needs you” or “finished” in English, “te necesita” or “terminó” in Spanish), and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. Browser and canvas floating agents can trigger pushes without appearing in `list_agents`. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
+With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, and the body uses the recipient's registered language (“needs you” or “finished” in English, “te necesita” or “terminó” in Spanish).
+
+Push `data` contains only the event kind and opaque routing IDs:
+
+- `kind`: `needs_you` or `finished`.
+- `device`: the recipient phone's paired device ID, the `device.id` returned by `pair` or `hello` on this desktop.
+- `workspaceId`: the owning workspace's `id` from `list_agents`.
+- `agentId`: the triggering agent's `id` from `list_agents`, present only if the agent is listed. Floating browser and canvas agents omit it.
+
+No conversation text, dialog text, or agent output goes to Expo. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
 
 ## Events
 
@@ -520,6 +618,24 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 | `Change` | `path` (relative to the repository's top level, `/`-separated), `status: "modified" \| "added" \| "deleted" \| "renamed" \| "untracked"`, `added?`, `removed?` (line counts against `HEAD`; an untracked file counts its lines as added and `0` removed). Counts are omitted for binary files and when unknown. A rename lists its new path; a copy lists its new path as `added`. As in the desktop's change list, a merge conflict shows as the side's change (usually `modified`). |
 | `Entry` | `name`, `kind: "dir" \| "file"` |
 
+**FilePreview:** `{kind: "text", text: string, size: number, truncated?: true}` or `{kind: "binary", size: number}` (see Files).
+
+**Git detail types** (on `git_*` requests only; the event's `Git` above is unchanged):
+
+| Type | Fields |
+| --- | --- |
+| `GitHead` | `branch: string \| null`, `oid: string \| null` (full HEAD hash), `upstream: string \| null`, `ahead`, `behind` (counts, zero without an upstream), `dirty: bool` (any status entries). |
+| `GitPath` | `path`, `oldPath?` (rename/copy source), `kind: "tracked" \| "untracked" \| "conflict"`, `index`, `worktree` (Git porcelain v2 X/Y codes; `.` unchanged and `?` for untracked), `staged?: {added, removed}`, `unstaged?: {added, removed}` (line counts omitted on either side when unknown or binary). |
+| `GitOperation` | `"merge" \| "rebase" \| "cherry_pick" \| "revert"`, as detected by the desktop, preferring rebase over cherry-pick markers. |
+| `GitCommit` | `hash`, `parents: [string]` (first parent first), `subject`, `author`, `time` (committer time, Unix seconds), `head: bool`, `refs: [{kind: "branch" \| "remote" \| "tag", name}]`, `coauthors: [string]`, `stat?: {files, insertions, deletions}` (omitted when unknown). |
+| `GitCommitFile` | `path`, `oldPath?`, `status: "A" \| "M" \| "D" \| "R" \| "C" \| "T"`, `added?`, `removed?` (line counts, omitted when unknown or binary). |
+| `branches`, `remote_branches`, `tags` row | `name` (e.g. `main`, `origin/main`, `v1.0`), `sha` (desktop's abbreviated display hash, not an action selector), `subject`, `current: bool`, `upstream: string \| null`, `ahead`, `behind`, `gone: bool` (upstream deleted). |
+| `remotes` row | `{name}` (configured remote, not a remote-tracking branch). |
+| `stashes` row | `name` (`stash@{n}`), `hash` (full stash object id), `branch: string \| null`, `message`. |
+| `worktrees` row | `path` (desktop path; action selector only for a listed worktree), `head: string \| null`, `branch: string \| null`, `main`, `current`, `detached`, `bare`, `locked`, `prunable` (booleans), `status?: {changed, upstream?: {ahead, behind}}`. |
+| `submodules` row | `path`, `sha`, `state` (Git's submodule status character), `describe?` (Git's commit description). |
+| `worktree_prune` row | A string describing the metadata Git's dry run would remove, in output order. |
+
 **Composer:** `{models: [Model], model: Model | null, thinkingLevels?: [string], thinkingLevel?: string, context?: Context, compacting: bool, plan?: Plan, truncated?: true}`.
 
 - `models` lists the models the desktop's model picker offers, in its order (the selected model first), at most 200. `model` is the selected one, `null` when the agent hasn't reported it. Model ids and providers are never cut: a model whose id or provider is over 512 UTF-8 bytes is left out (and `model` is `null` if it is the selected one).
@@ -572,6 +688,8 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 | `Pin` | `local` (the clone pin's profile), `declaration` (the committed declaration's), `winner` (the one that applies here, local first); each `null` when absent, invalid or naming no profile |
 
 **Pal:** `{id, name, version: 1 | 2, sprite, pose: "idle" | "running" | "waiting" | "review" | "jumping" | "failed", row, frames: [ms]}`. `id` and `name` are the `pet.json`'s id and display name (the id when it has none); `version` is its sprite version; `sprite` names the sheet `pal_sprite` serves; `pose`, `row` and `frames` are the current animation (see Pal).
+
+**PalChoice:** `{id, name, preview: {sprite, version: 1 | 2} | null}`. `id` and `name` are as in `Pal`. `preview` can name a sheet even when the Pal is not selected or on screen (see Pal).
 
 **Memory:** `{id, type, title, project?, scope?, topicKey?, revisionCount, createdAt, updatedAt, content?, truncated?}`, one Engram observation as the Memory screen shows it. `type` is Engram's type (such as `decision` or `bugfix`), `scope` its scope (such as `project` or `personal`); `project`, `scope` and `topicKey` are omitted when Engram reports none. `createdAt` and `updatedAt` are Engram's timestamps as it reports them. `content` comes only from `engram_memory`, keeping its first 16 KiB (cut at a UTF-8 boundary); `title` keeps its first 512 bytes. `truncated: true` appears when either was cut.
 
@@ -644,10 +762,12 @@ A text over 16 KiB is cut and its item gets `truncated: true`, as does an item w
 | --- | --- |
 | `bad_request` | Missing or malformed params. |
 | `unknown_method` | The desktop doesn't know the method. |
-| `not_found` | The workspace, tab, agent, terminal, session, job, request, profile, Engram memory, preview, generative UI surface, conversation image or Pal sprite doesn't exist. |
-| `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; a preview's dev server isn't running; or the tab must first be opened on the desktop to repair its saved layout. |
+| `not_found` | The target doesn't exist or isn't available to this method (for example, an ignored file, missing Git worktree/ref, or Pal no longer in the library). |
+| `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; a preview's dev server isn't running; the tab must first be opened on the desktop to repair its saved layout; or the desktop can't currently read, run or fit the requested result (see the method). |
 | `stale_request` | No dialog with that request id is pending for the agent. |
-| `unsupported` | That agent's Gentle Shell doesn't support the action. |
+| `unsupported` | That agent's Gentle Shell doesn't support the action, or Git LFS is unavailable for an `lfs` action. |
+| `git_failed` | A Git action failed or the desktop refused it; it can have partial effects (see Git). |
+| `git_conflict` | A Git action stopped with conflicts; refresh Git status before continuing. |
 | `unauthorized` | Any request before `pair` or `hello` succeeds. |
 | `pairing_refused`, `pairing_expired` | See close code `4002`. |
 | `unsupported_protocol` | See close code `4003`. |
@@ -657,4 +777,5 @@ A text over 16 KiB is cut and its item gets `truncated: true`, as does an item w
 - **Within v1**, the desktop may add methods, events, fields and item kinds. The phone ignores events and fields it doesn't know, and shows an unknown item kind as a placeholder.
 - **Newer methods on an older desktop:** a desktop without `usage_stats`, `new_session`, `get_profiles` or `profile_action` answers them with `unknown_method`; the phone then keeps the usage button, the new-session action and the profiles section and, when used, says to update the desktop. A desktop without the Pal never sends `pal` (and answers `pal_sprite` with `unknown_method`), so the phone keeps its own logo. A desktop without conversation images sends no `images` and answers `transcript_image` with `unknown_method`; the phone then shows an assistant Markdown image as its alt text and says to update the desktop. Older phones ignore `images`. A desktop without generative UI for the phone sends no `ui` and answers `genui_surfaces` and `genui_event` with `unknown_method`; the phone then shows `gentle_ui` items as ordinary tool steps and says to update the desktop. Older phones ignore `ui`.
 - **Terminals on an older desktop:** a desktop without terminals sends no `terminals` and answers the `term_*` methods with `unknown_method`; the phone hides the terminal actions. Older phones ignore `terminals` and never receive terminal events, which only reach attached connections.
+- **File, Pal and Git parity on an older desktop:** `read_file`, `list_pals`, `select_pal` and the `git_*` methods are additive; a desktop without them answers `unknown_method`. Keep the file tree, the live `pal` logo if offered, and the compact `git` feed if offered; say to update the desktop for the viewer, Pal picker or full Git controls. Older phones can still use `list_dir`, the live `pal`/`pal_sprite`, and `snapshot.git`/`patch.git` unchanged.
 - **Removing something or changing its meaning** is a new version: the desktop answers older phones with `unsupported_protocol`, and the phone asks the user to update.

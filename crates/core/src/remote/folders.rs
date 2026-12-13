@@ -38,6 +38,21 @@ pub struct Entry {
     pub kind: Kind,
 }
 
+/// The read-only prefix (or binary notice) returned by `read_file`.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum FilePreview {
+    Text {
+        text: String,
+        size: u64,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
+    Binary {
+        size: u64,
+    },
+}
+
 /// `list_dir`'s result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Folder {

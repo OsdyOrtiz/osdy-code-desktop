@@ -46,7 +46,7 @@ impl Workspace {
                         let _ = this.update_in(cx, |this, window, cx| match result {
                             Ok(path) => {
                                 this.close_worktree_overlay(&view, window, cx);
-                                this.open_tab(PaneKind::Agent, path, prompt, None, window, cx);
+                                this.open_created_worktree(path, prompt, window, cx);
                             }
                             Err(error) => this.worktree_error(&view, error, window, cx),
                         });
@@ -58,6 +58,52 @@ impl Workspace {
         view.focus_handle(cx).focus(window, cx);
         self.overlay = Some((Overlay::Worktree(view), subscription));
         cx.notify();
+    }
+
+    pub(crate) fn open_created_worktree(
+        &mut self,
+        path: PathBuf,
+        prompt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_tab(PaneKind::Agent, path, prompt, None, window, cx);
+    }
+
+    /// Remote removal cannot ask the desktop to stop an agent or discard
+    /// any unsaved work. Check every window before closing any tabs.
+    pub(crate) fn check_remote_worktree_tabs(&self, preview: &WorktreeRemoval, cx: &App) -> bool {
+        let tabs = self.worktree_removal_tabs(preview);
+        !self.worktree_tabs_have_unsaved_editors(&tabs, cx)
+            && tabs
+                .iter()
+                .flat_map(|&(space, index)| self.spaces[space].tabs[index].leaves())
+                .all(|id| self.busy_agent_title(id, cx).is_none())
+    }
+
+    pub(crate) fn close_remote_worktree_tabs(
+        &mut self,
+        preview: &WorktreeRemoval,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_worktree_tabs(self.worktree_removal_tabs(preview), window, cx);
+    }
+
+    fn close_worktree_tabs(
+        &mut self,
+        tabs: Vec<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Close by descending index, as after a normal confirmation.
+        for (space, index) in tabs.into_iter().rev() {
+            if self.spaces[space].tabs[index].is_built() {
+                self.close_tab_now_in_space(space, index, window, cx);
+            } else {
+                self.close_tab_in_space(space, index, window, cx);
+            }
+        }
     }
 
     pub(crate) fn open_remove_worktree(
@@ -267,15 +313,7 @@ impl Workspace {
                     });
                     return false;
                 }
-                // Close by descending index, through the same paths as
-                // a normal tab close after confirmation.
-                for (space, index) in tabs.into_iter().rev() {
-                    if this.spaces[space].tabs[index].is_built() {
-                        this.close_tab_now_in_space(space, index, window, cx);
-                    } else {
-                        this.close_tab_in_space(space, index, window, cx);
-                    }
-                }
+                this.close_worktree_tabs(tabs, window, cx);
                 view.focus_handle(cx).focus(window, cx);
                 true
             }) else {

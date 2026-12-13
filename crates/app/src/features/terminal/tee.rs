@@ -11,6 +11,8 @@ use gentle_core::remote::protocol::TerminalSize;
 use gentle_core::remote::terminals::Feed;
 use polling::{Event, PollMode, Poller};
 
+use super::previews::PreviewScan;
+
 pub(crate) type TerminalFeed = Arc<FairMutex<Feed>>;
 
 #[derive(Default)]
@@ -18,6 +20,7 @@ pub(super) struct Output {
     offset: u64,
     last_output: Option<Instant>,
     listeners: Vec<Listener>,
+    pub(super) previews: PreviewScan,
 }
 
 struct Listener {
@@ -62,9 +65,10 @@ impl Output {
         }
     }
 
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(super) fn bytes(&mut self, bytes: &[u8]) {
         self.offset += bytes.len() as u64;
         self.last_output = Some(Instant::now());
+        self.previews.push(bytes);
         self.publish(|feed| feed.push(bytes));
     }
 

@@ -3,9 +3,11 @@
 
 mod colors;
 mod keys;
+mod previews;
 mod snapshot;
 mod tee;
 
+pub(crate) use previews::PreviewUrls;
 pub(crate) use tee::TerminalFeed;
 
 use std::borrow::Cow;
@@ -152,6 +154,13 @@ impl Geometry {
         (row, col, side)
     }
 }
+
+/// Lets inventory tests feed exact PTY chunks without running a login shell.
+#[cfg(test)]
+pub(crate) struct TestPty;
+
+#[cfg(test)]
+impl Global for TestPty {}
 
 pub struct TerminalView {
     term: Arc<FairMutex<Term<Listener>>>,
@@ -338,14 +347,26 @@ impl TerminalView {
             owner,
             layout: None,
         };
-        let (pty, shell_idle, error) = match spawn_pty(
-            &cwd,
-            term.clone(),
-            listener,
-            geometry.window_size(),
-            output.clone(),
-        ) {
-            Ok((sender, shell_idle)) => (Some(sender), shell_idle, None),
+        let spawn = || {
+            spawn_pty(
+                &cwd,
+                term.clone(),
+                listener,
+                geometry.window_size(),
+                output.clone(),
+            )
+            .map(|(sender, shell_idle)| (Some(sender), shell_idle))
+        };
+        #[cfg(test)]
+        let spawn = || {
+            if cx.has_global::<TestPty>() {
+                Ok((None, None))
+            } else {
+                spawn()
+            }
+        };
+        let (pty, shell_idle, error) = match spawn() {
+            Ok((sender, shell_idle)) => (sender, shell_idle, None),
             Err(err) => (None, None, Some(err.to_string())),
         };
 
@@ -391,8 +412,22 @@ impl TerminalView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn receive_pty_for_test(&self, bytes: &[u8]) {
+        self.output.lock().bytes(bytes);
+    }
+
+    pub(crate) fn preview_urls(&self) -> Vec<(u64, String)> {
+        self.output
+            .lock()
+            .previews
+            .iter()
+            .map(|(order, url)| (order, url.to_owned()))
+            .collect()
+    }
+
     pub(crate) fn remote_id(&self) -> Option<&str> {
-        (!self.exited && self.pty.is_some()).then_some(self.remote_id.as_str())
+        (!self.exited && self.error.is_none()).then_some(self.remote_id.as_str())
     }
 
     pub(crate) fn remote_terminal(&self) -> Option<Terminal> {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use gentle_core::remote::devices::Devices;
-use gentle_core::remote::push::{self, Kind, Ticket};
+use gentle_core::remote::push::{self, Kind, Target, Ticket};
 use serde_json::Value;
 
 use super::{
@@ -48,7 +48,7 @@ fn read_devices(path: &Path) -> Option<Devices> {
 
 pub(super) fn deliver(
     path: &Path,
-    workspace: &str,
+    target: &Target,
     kind: Kind,
     shared: &Shared,
     active: &Weak<()>,
@@ -79,7 +79,7 @@ pub(super) fn deliver(
         if active.strong_count() == 0 {
             break;
         }
-        match send(push::body(token, workspace, kind, device.push_language)) {
+        match send(push::body(token, id, target, kind, device.push_language)) {
             Ok(reply) => match push::ticket(&reply) {
                 Ticket::Accepted => {}
                 Ticket::DeviceNotRegistered => {

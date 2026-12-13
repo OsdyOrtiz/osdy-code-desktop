@@ -83,7 +83,7 @@ pub fn history_mode(
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname:short)",
+            "--format=%(refname:lstrip=2)",
             "refs/heads",
         ],
     )?
@@ -97,9 +97,13 @@ pub fn history_mode(
         Scope::Branch(name) if !branches.contains(name) => Scope::Head,
         other => other.clone(),
     };
+    let local_ref;
     let revs: Vec<&str> = match &scope {
         Scope::Head => vec!["HEAD"],
-        Scope::Branch(name) => vec![name.as_str()],
+        Scope::Branch(name) => {
+            local_ref = format!("refs/heads/{name}");
+            vec![&local_ref]
+        }
         Scope::All => vec!["--all"],
     };
     let limit = format!("-n{limit}");
@@ -150,9 +154,7 @@ pub fn history_mode(
         .unwrap_or((0, 0));
         (name, ahead, behind)
     });
-    let remotes: Vec<String> = git(toplevel, &["remote"])
-        .map(|raw| raw.lines().map(str::to_string).collect())
-        .unwrap_or_default();
+    let remotes = remote_names(toplevel);
     let github = remotes
         .iter()
         .find(|r| *r == "origin")
@@ -187,9 +189,13 @@ pub fn earlier(
     mode: GraphMode,
     stop: Option<&async_channel::Receiver<()>>,
 ) -> Option<Vec<Commit>> {
+    let local_ref;
     let rev = match scope {
         Scope::Head => "HEAD",
-        Scope::Branch(name) => name.as_str(),
+        Scope::Branch(name) => {
+            local_ref = format!("refs/heads/{name}");
+            &local_ref
+        }
         Scope::All => return None,
     };
     let now = git(
@@ -205,6 +211,12 @@ pub fn earlier(
     args.extend_from_slice(mode.walk_args());
     args.extend([skip.as_str(), limit.as_str(), tip, "--"]);
     walk(toplevel, &args, stop).map(|raw| parse_log(&raw))
+}
+
+pub(crate) fn remote_names(toplevel: &Path) -> Vec<String> {
+    git(toplevel, &["remote"])
+        .map(|raw| raw.lines().map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// The command git stopped in, from what its directory holds.

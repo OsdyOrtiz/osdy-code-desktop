@@ -16,6 +16,7 @@ use super::engram;
 use super::folders;
 use super::genui;
 use super::git::Git;
+use super::git_detail;
 use super::images;
 use super::pal::Pal;
 use super::profiles;
@@ -184,11 +185,16 @@ pub enum Method {
         agent_id: String,
         action: profiles::Action,
     },
-    /// Part of the shown Pal's spritesheet; `sprite` is checked by the app
-    /// against the current one.
+    /// Part of a live Pal or catalog preview spritesheet.
     PalSprite {
         sprite: String,
         offset: u64,
+    },
+    ListPals {
+        cursor: Option<usize>,
+    },
+    SelectPal {
+        pal_id: String,
     },
     /// Part of a conversation image; the app checks `source` against the
     /// agent's conversation or folder.
@@ -204,6 +210,11 @@ pub enum Method {
     },
     /// `path` is checked by [`folders::components`].
     ListDir {
+        agent_id: String,
+        path: String,
+    },
+    Git(git_detail::Request),
+    ReadFile {
         agent_id: String,
         path: String,
     },
@@ -580,6 +591,30 @@ impl Method {
                 }
                 Self::PalSprite { sprite, offset }
             }
+            "list_pals" => {
+                let params = if omitted { json!({}) } else { params };
+                let ListPalsParams { cursor } = parse_object_params(params)?;
+                let cursor = cursor
+                    .map(|cursor| {
+                        if cursor.len() <= 1024
+                            && let Ok(offset) = cursor.parse::<usize>()
+                            && offset > 0
+                            && offset.to_string() == cursor
+                        {
+                            return Ok(offset);
+                        }
+                        Err(bad("Invalid Pal catalog cursor"))
+                    })
+                    .transpose()?;
+                Self::ListPals { cursor }
+            }
+            "select_pal" => {
+                let SelectPalParams { pal_id } = parse_object_params(params)?;
+                if !super::pal::catalog_id(&pal_id) {
+                    return Err(bad("palId must be non-empty and at most 512 bytes"));
+                }
+                Self::SelectPal { pal_id }
+            }
             "transcript_image" => {
                 let TranscriptImageParams {
                     agent_id,
@@ -627,6 +662,20 @@ impl Method {
                     ));
                 }
                 Self::ListDir { agent_id, path }
+            }
+            "read_file" => {
+                let ListDirParams { agent_id, path } = parse_object_params(params)?;
+                if !valid_id(&agent_id) {
+                    return Err(bad("agentId must be non-empty and at most 512 bytes"));
+                }
+                if path.len() > 4096 || path.contains('\0') || folders::components(&path).is_none()
+                {
+                    return Err(bad("Invalid file path"));
+                }
+                Self::ReadFile { agent_id, path }
+            }
+            "git_status" | "git_diff" | "git_log" | "git_commit" | "git_refs" | "git_action" => {
+                Self::Git(git_detail::parse(name, params)?)
             }
             "engram_memories" => {
                 let (agent_id, query) =
@@ -919,6 +968,18 @@ struct PalSpriteParams {
 }
 
 #[derive(Deserialize)]
+struct ListPalsParams {
+    #[serde(default, deserialize_with = "present_session_cursor")]
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectPalParams {
+    pal_id: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TranscriptImageParams {
     agent_id: String,
@@ -1052,6 +1113,8 @@ pub enum ErrorCode {
     NotFound,
     NotReady,
     StaleRequest,
+    GitFailed,
+    GitConflict,
     Unsupported,
     Unauthorized,
     PairingRefused,

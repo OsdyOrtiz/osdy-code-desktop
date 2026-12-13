@@ -25,6 +25,7 @@ use super::state::desktop::supervision::Applied as SupervisionApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
 use super::state::{BackendStatus, ModelInfo, Preload};
 use super::{SessionEvent, SessionView, attachments, builtins};
+use crate::features::browser::CanvasNotice;
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
 };
@@ -240,7 +241,14 @@ impl SessionView {
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
         if let Some(canvas) = applied.notice {
+            self.remember_design_preview(&canvas);
             cx.emit(SessionEvent::DesignCanvas(canvas));
+        }
+    }
+
+    pub(super) fn remember_design_preview(&mut self, canvas: &CanvasNotice) {
+        if let CanvasNotice::Open { url, .. } | CanvasNotice::Reopen { url } = canvas {
+            self.previews.remember(url);
         }
     }
 
