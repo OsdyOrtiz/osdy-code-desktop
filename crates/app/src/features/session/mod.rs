@@ -12,6 +12,7 @@ use gpui_kit::*;
 use pi_rpc::UiAnswer;
 use pi_rpc::desktop_rpc::DesktopMethod;
 
+use crate::features::terminal::PreviewUrls;
 use crate::shared::ui;
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::transcript::{NoticeLevel, Transcript};
@@ -169,9 +170,8 @@ pub struct SessionView {
     canvas: Option<PathBuf>,
     /// The browser page this agent was opened beside.
     browser_tab: Option<String>,
-    /// The loopback dev-server URLs this agent printed, oldest first
-    /// (`gentle_core::remote::previews::remember`): the phone's previews.
-    previews: Vec<String>,
+    /// The loopback dev-server URLs this agent printed, for the phone's previews.
+    previews: PreviewUrls,
     manual_grant: std::cell::RefCell<Option<String>>,
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
@@ -437,7 +437,7 @@ impl SessionView {
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
             browser_tab: None,
-            previews: Vec::new(),
+            previews: PreviewUrls::default(),
             manual_grant: Default::default(),
             runs_on: None,
             web_shown: false,
@@ -539,9 +539,9 @@ impl SessionView {
         &self.cwd
     }
 
-    /// The dev servers this agent printed, oldest first.
-    pub fn previews(&self) -> &[String] {
-        &self.previews
+    /// The dev servers this agent printed, with their cross-source print order.
+    pub(crate) fn previews(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.previews.iter()
     }
 
     /// Read the remote transcript without consuming the view's dirty marker.

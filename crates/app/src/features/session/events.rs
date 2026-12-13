@@ -162,14 +162,14 @@ impl SessionView {
                     && let Some(canvas) =
                         tool_design_canvas(details, self.desktop.design_events_ready())
                 {
-                    cx.emit(SessionEvent::DesignCanvas(canvas));
+                    self.report_design_canvas(canvas, cx);
                 }
                 if matches!(
                     event["toolName"].as_str(),
                     Some("bash" | "bash_background" | "monitor")
                 ) && let Some(url) = web::loopback_url(&tool_output(event))
                 {
-                    gentle_core::remote::previews::remember(&mut self.previews, &url);
+                    self.previews.remember(&url);
                     cx.emit(SessionEvent::AgentWeb(url));
                 }
             }
@@ -211,6 +211,15 @@ impl SessionView {
             self.refresh_git(cx);
         } else if effects.files_touched {
             self.refresh_git_soon(cx);
+        }
+    }
+
+    fn report_design_canvas(&mut self, report: DesignReport, cx: &mut Context<Self>) {
+        if let CanvasNotice::Open { url, .. } = &report.canvas {
+            self.previews.remember(url);
+        }
+        if report.show {
+            cx.emit(SessionEvent::DesignCanvas(report.canvas));
         }
     }
 
@@ -273,11 +282,9 @@ impl SessionView {
                 let level = notice_level(notify_type.as_deref());
                 self.hide_codex_usage_loading(cx);
                 match notify_target(&message, self.desktop.design_events_ready()) {
-                    Some(NotifyTarget::Canvas(canvas)) => {
-                        cx.emit(SessionEvent::DesignCanvas(canvas))
-                    }
+                    Some(NotifyTarget::Canvas(report)) => self.report_design_canvas(report, cx),
                     Some(NotifyTarget::Web(url)) => {
-                        gentle_core::remote::previews::remember(&mut self.previews, &url);
+                        self.previews.remember(&url);
                         cx.emit(SessionEvent::AgentWeb(url))
                     }
                     None => {}
@@ -1006,22 +1013,36 @@ pub(in crate::features::session) enum DesktopRoute {
     Channel,
 }
 
+/// A legacy canvas report still feeds previews when structured events own
+/// desktop navigation. It must never fall through to the generic web opener.
+#[derive(Debug, PartialEq, Eq)]
+struct DesignReport {
+    canvas: CanvasNotice,
+    show: bool,
+}
+
+impl DesignReport {
+    fn new(canvas: CanvasNotice, design_events_ready: bool) -> Self {
+        Self {
+            canvas,
+            show: !design_events_ready,
+        }
+    }
+}
+
 /// Where a `notify` message's URL goes.
 #[derive(Debug, PartialEq, Eq)]
 enum NotifyTarget {
-    Canvas(CanvasNotice),
+    Canvas(DesignReport),
     Web(String),
 }
 
-/// The legacy "Design canvas…" text drives the canvas only while the
-/// structured `design_canvas` events are not its source; once they are, the
-/// text would navigate a second time, so it is dropped (and never falls
-/// through to the generic loopback opener). Any other loopback URL still
-/// opens as a web app.
 fn notify_target(message: &str, design_events_ready: bool) -> Option<NotifyTarget> {
     match crate::features::browser::canvas_notice(message) {
-        Some(_) if design_events_ready => None,
-        Some(canvas) => Some(NotifyTarget::Canvas(canvas)),
+        Some(canvas) => Some(NotifyTarget::Canvas(DesignReport::new(
+            canvas,
+            design_events_ready,
+        ))),
         None => web::loopback_url(message).map(NotifyTarget::Web),
     }
 }
@@ -1193,14 +1214,9 @@ fn design_canvas(details: &Value) -> Option<CanvasNotice> {
     }
 }
 
-/// A `gentle_design` result drives the canvas only while the structured
-/// `design_canvas` events are not its source; once they are, it would
-/// navigate a second time.
-fn tool_design_canvas(details: &Value, design_events_ready: bool) -> Option<CanvasNotice> {
-    if design_events_ready {
-        return None;
-    }
-    design_canvas(details)
+fn tool_design_canvas(details: &Value, design_events_ready: bool) -> Option<DesignReport> {
+    let canvas = design_canvas(details)?;
+    Some(DesignReport::new(canvas, design_events_ready))
 }
 
 /// An extension `notify` type as a notice level; unknown types are info.
@@ -1228,9 +1244,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        DesktopRoute, GIT_REFRESH_INTERVAL, NotifyTarget, design_canvas, git_refresh_wait,
-        notice_level, notify_target, queued_count, route_desktop_widget, tool_design_canvas,
-        tool_output,
+        DesignReport, DesktopRoute, GIT_REFRESH_INTERVAL, NotifyTarget, design_canvas,
+        git_refresh_wait, notice_level, notify_target, queued_count, route_desktop_widget,
+        tool_design_canvas, tool_output,
     };
     use crate::features::browser::CanvasNotice;
     use crate::features::session::state::TurnActivity;
@@ -1305,21 +1321,19 @@ mod tests {
         let opened = json!({"url": "http://127.0.0.1:4100/tok/d/landing/"});
         let stopped = json!({"stopped": true});
 
-        // An old Shell, or a channel not ready yet: the result drives the
-        // canvas. Predicates, so a failure never prints the canvas URL.
-        assert!(matches!(
-            tool_design_canvas(&opened, false),
-            Some(CanvasNotice::Open { url, refreshed: false })
-                if url == "http://127.0.0.1:4100/tok/d/landing/"
-        ));
-        assert!(matches!(
-            tool_design_canvas(&stopped, false),
-            Some(CanvasNotice::Stopped)
-        ));
-
-        // Design events are the source: the result would navigate twice.
-        assert!(tool_design_canvas(&opened, true).is_none());
-        assert!(tool_design_canvas(&stopped, true).is_none());
+        for ready in [false, true] {
+            // Once design events are ready, keep the URL but don't navigate twice.
+            // Predicates, so a failure never prints the canvas URL.
+            assert!(matches!(
+                tool_design_canvas(&opened, ready),
+                Some(DesignReport { canvas: CanvasNotice::Open { url, refreshed: false }, show })
+                    if url == "http://127.0.0.1:4100/tok/d/landing/" && show != ready
+            ));
+            assert!(matches!(
+                tool_design_canvas(&stopped, ready),
+                Some(DesignReport { canvas: CanvasNotice::Stopped, show }) if show != ready
+            ));
+        }
     }
 
     #[test]
@@ -1327,25 +1341,22 @@ mod tests {
         let url = "http://127.0.0.1:4100/tok/d/landing/";
         let opened = format!("Design canvas: {url}");
 
-        // An old Shell, or a channel not ready yet: the legacy text navigates.
-        // Predicates, so a failure never prints the canvas URL.
-        assert!(matches!(
-            notify_target(&opened, false),
-            Some(NotifyTarget::Canvas(CanvasNotice::Open { url: shown, refreshed: false }))
-                if shown == url
-        ));
-        assert!(matches!(
-            notify_target("Design canvas stopped.", false),
-            Some(NotifyTarget::Canvas(CanvasNotice::Stopped))
-        ));
-
-        // Design events are the source: the text neither navigates the canvas
-        // nor falls through to the generic loopback opener.
-        assert!(notify_target(&opened, true).is_none());
-        assert!(notify_target("Design canvas stopped.", true).is_none());
-
-        // Other loopback URLs keep opening as web apps either way.
         for ready in [false, true] {
+            // Design text keeps its URL without opening a second canvas or a generic tab.
+            // Predicates, so a failure never prints the canvas URL.
+            assert!(matches!(
+                notify_target(&opened, ready),
+                Some(NotifyTarget::Canvas(DesignReport {
+                    canvas: CanvasNotice::Open { url: shown, refreshed: false }, show,
+                })) if shown == url && show != ready
+            ));
+            assert!(matches!(
+                notify_target("Design canvas stopped.", ready),
+                Some(NotifyTarget::Canvas(DesignReport { canvas: CanvasNotice::Stopped, show }))
+                    if show != ready
+            ));
+
+            // Other loopback URLs keep opening as web apps either way.
             assert_eq!(
                 notify_target("Dev server on http://localhost:5173/", ready),
                 Some(NotifyTarget::Web("http://localhost:5173/".into()))

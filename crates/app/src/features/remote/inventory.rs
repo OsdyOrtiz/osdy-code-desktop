@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gentle_core::pets::PetPackage;
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
 use gentle_core::remote::pal::{self, Pal};
-use gentle_core::remote::previews::Origin;
+use gentle_core::remote::previews::{self, Origin};
 use gentle_core::remote::protocol::{Agents, ErrorCode, Event, Method, Resumed, Session, Sessions};
 use gentle_core::remote::{sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
@@ -20,6 +20,7 @@ use crate::features::session::SessionView;
 use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
 
+use super::preview::Previews;
 use super::server::{EngramOp, InventoryAsk, InventoryOp, InventoryReply, PalSprite, Shared, lock};
 
 fn windows(cx: &App) -> Vec<AnyWindowHandle> {
@@ -197,39 +198,66 @@ fn genui_event(ask: InventoryAsk, cx: &mut App) {
     });
 }
 
-/// The dev-server URLs the agent printed (`list_previews`, `open_preview`).
-fn agent_previews(agent_id: &str, cx: &App) -> Option<Vec<String>> {
+/// Merge the agent's output and the live panes of its workspace, using
+/// inventory membership rather than cwd (two workspaces can share a root).
+fn agent_previews(agent_id: &str, agents: &Agents, cx: &App) -> Option<Vec<String>> {
+    let owner = agents.workspaces.iter().find(|workspace| {
+        workspace
+            .tabs
+            .iter()
+            .any(|tab| tab.agents.iter().any(|agent| agent.id == agent_id))
+    })?;
+    previews_in_workspace(agent_id, owner, cx)
+}
+
+fn previews_in_workspace(
+    agent_id: &str,
+    owner: &gentle_core::remote::protocol::Workspace,
+    cx: &App,
+) -> Option<Vec<String>> {
     windows(cx).into_iter().find_map(|handle| {
         handle
             .read::<Root, _, _>(cx, |root, cx| {
                 let workspace = workspace(root.read(cx))?;
-                let session = workspace.read(cx).remote_session(agent_id)?.read(cx);
-                Some(session.previews().to_vec())
+                let workspace = workspace.read(cx);
+                let session = workspace.remote_session(agent_id)?.read(cx);
+                let mut printed = session
+                    .previews()
+                    .map(|(order, url)| (order, url.to_owned()))
+                    .collect::<Vec<_>>();
+                for terminal in owner.tabs.iter().flat_map(|tab| &tab.terminals) {
+                    if let Some((_, pane)) = workspace.remote_terminal(&terminal.id, cx) {
+                        printed.extend(pane.read(cx).preview_urls());
+                    }
+                }
+                printed.sort_unstable_by_key(|(order, _)| *order);
+                let mut urls = Vec::new();
+                for (_, url) in printed {
+                    previews::remember(&mut urls, &url);
+                }
+                Some(urls)
             })
             .ok()
             .flatten()
     })
 }
 
-/// Stops the preview proxies of origins that left every agent's previews,
-/// so none keeps serving a port that another program may take.
-fn retire_previews(agents: &Agents, cx: &App) {
-    let Some(server) = cx
-        .try_global::<super::Bridge>()
-        .and_then(|bridge| bridge.server.as_ref())
-    else {
-        return;
-    };
+/// Stops the proxy once its origin is no longer listed by any agent.
+fn retain_previews(proxies: &Previews, agents: &Agents, cx: &App) {
     let live = agents
         .workspaces
         .iter()
-        .flat_map(|workspace| &workspace.tabs)
-        .flat_map(|tab| &tab.agents)
-        .filter_map(|agent| agent_previews(&agent.id, cx))
+        .flat_map(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| &tab.agents)
+                .filter_map(|agent| previews_in_workspace(&agent.id, workspace, cx))
+        })
         .flatten()
         .filter_map(|url| Origin::parse(&url))
         .collect();
-    server.previews().retain(live);
+    proxies.retain(live);
 }
 
 fn files(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
@@ -1049,10 +1077,12 @@ pub(super) async fn answer(
                 InventoryOp::Usage { .. } => return usage(ask, shared.clone(), cx),
                 InventoryOp::Profiles { .. } => return profiles(ask, shared.clone(), cx),
                 InventoryOp::Engram { .. } => return engram(ask, shared.clone(), cx),
-                InventoryOp::Previews { ref agent_id } => match agent_previews(agent_id, cx) {
-                    Some(urls) => InventoryReply::Previews(urls),
-                    None => no_agent(agent_id),
-                },
+                InventoryOp::Previews { ref agent_id } => {
+                    match agent_previews(agent_id, &list(cx), cx) {
+                        Some(urls) => InventoryReply::Previews(urls),
+                        None => no_agent(agent_id),
+                    }
+                }
                 InventoryOp::TranscriptImage {
                     ref agent_id,
                     ref image,
@@ -1097,7 +1127,12 @@ pub(super) async fn watch(cx: &mut AsyncApp, shared: Arc<Shared>) {
         // Chrome events do not cover every backend or transcript change.
         cx.update(|cx| {
             let agents = list(cx);
-            retire_previews(&agents, cx);
+            if let Some(server) = cx
+                .try_global::<super::Bridge>()
+                .and_then(|bridge| bridge.server.as_ref())
+            {
+                retain_previews(server.previews(), &agents, cx);
+            }
             if let Some(Event::AgentsChanged { workspaces }) = inventory.observe(agents) {
                 shared.publish_inventory(workspaces);
             }
@@ -1364,6 +1399,289 @@ mod tests {
             ]}));
             assert!(refreshed["data"].get("review").is_none());
         });
+    }
+
+    fn preview_workspace(cx: &mut gpui::TestAppContext, root: PathBuf) {
+        use crate::features::terminal::TestPty;
+        use crate::features::workspace::with_remote_test_workspace;
+        use gentle_core::remote::protocol::TerminalSize;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(TestPty);
+        });
+        with_remote_test_workspace(cx, root.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let spaces = workspace.remote_workspaces(scope, cx);
+            for i in [0, 1, 1] {
+                workspace
+                    .resume_remote_tab(&spaces[i].id, root.join("unused.jsonl"), window, cx)
+                    .unwrap();
+            }
+            workspace
+                .open_remote_terminal(
+                    &spaces[1].id,
+                    TerminalSize { cols: 80, rows: 24 },
+                    window,
+                    cx,
+                )
+                .unwrap();
+        });
+    }
+
+    fn listed_previews(agent: &str, cx: &App) -> gentle_core::remote::previews::Previews {
+        previews::list(&agent_previews(agent, &list(cx), cx).unwrap())
+    }
+
+    fn assert_previews(agent: &str, urls: &[&str], cx: &App) {
+        use gentle_core::remote::previews::Preview;
+        let expected = urls
+            .iter()
+            .map(|url| Preview {
+                id: Origin::parse(url).unwrap().id(),
+                url: (*url).to_owned(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(listed_previews(agent, cx).previews, expected);
+    }
+
+    fn print_in_terminal(terminal_id: &str, bytes: &[u8], cx: &App) {
+        let handle = windows(cx)[0];
+        handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                let workspace = workspace(root.read(cx)).unwrap();
+                let (_, terminal) = workspace.read(cx).remote_terminal(terminal_id, cx).unwrap();
+                terminal.read(cx).receive_pty_for_test(bytes);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn terminal_previews_are_listed_across_tabs_only_in_their_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gentle_core::remote::protocol::TerminalMethod;
+
+        let dir = FixtureFolder::new("terminal-previews");
+        preview_workspace(cx, dir.join("missing-cwd"));
+        cx.update(|cx| {
+            let agents = list(cx);
+            let other = &agents.workspaces[0].tabs[0].agents[0].id;
+            let same = &agents.workspaces[1].tabs;
+            let first = &same[0].agents[0].id;
+            let second = &same[1].agents[0].id;
+            let term = &same[2].terminals[0].id;
+            print_in_terminal(
+                term,
+                b"https://localhost:5173/ http://example.com:5173/\r\n",
+                cx,
+            );
+            print_in_terminal(term, b"\x1b]2;title http://localhost:5173/\x1b", cx);
+            print_in_terminal(term, b"\\\r\n", cx);
+            let oversized = format!("http://localhost:5173/{}\r\n", "x".repeat(8192));
+            print_in_terminal(term, oversized.as_bytes(), cx);
+            for agent in [other, first, second] {
+                assert_previews(agent, &[], cx);
+            }
+            print_in_terminal(term, b"Local: http://localhost:5173/\r\n", cx);
+            assert_previews(first, &["http://localhost:5173/"], cx);
+            assert_previews(second, &["http://localhost:5173/"], cx);
+            // These workspaces have the same root; only their IDs distinguish them.
+            assert_previews(other, &[], cx);
+
+            // An actual proxy stays at the same address while the pane lists it.
+            let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", upstream.local_addr().unwrap());
+            let origin = Origin::parse(&url).unwrap();
+            print_in_terminal(term, format!("{url}\r\n").as_bytes(), cx);
+            let proxies = Previews::new(std::net::Ipv4Addr::LOCALHOST.into(), Default::default());
+            retain_previews(&proxies, &list(cx), cx);
+            let first_open = proxies.open(&origin, "/").unwrap();
+            retain_previews(&proxies, &list(cx), cx);
+            let next_open = proxies.open(&origin, "/").unwrap();
+            assert_eq!(first_open.split('/').nth(2), next_open.split('/').nth(2));
+            let pending = proxies.begin_open();
+
+            assert!(matches!(
+                terminal(
+                    TerminalMethod::Close {
+                        terminal_id: term.clone()
+                    },
+                    "close",
+                    None,
+                    cx
+                ),
+                InventoryReply::Done
+            ));
+            for agent in [other, first, second] {
+                assert_previews(agent, &[], cx);
+            }
+            retain_previews(&proxies, &list(cx), cx);
+            assert_eq!(
+                pending.open(&origin, "/"),
+                Err((
+                    ErrorCode::NotReady,
+                    "The preview is no longer available".into()
+                ))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_previews_merge_with_agent_output_by_recency(cx: &mut gpui::TestAppContext) {
+        use pi_rpc::Incoming;
+
+        let dir = FixtureFolder::new("merged-previews");
+        preview_workspace(cx, dir.join("missing-cwd"));
+        cx.update(|cx| {
+            let agents = list(cx);
+            let tabs = &agents.workspaces[1].tabs;
+            let agent = &tabs[0].agents[0].id;
+            let other_agent = &tabs[1].agents[0].id;
+            let term = &tabs[2].terminals[0].id;
+            let print_in_agent = |url: &str, cx: &mut App| {
+                let (handle, session) = agent_session(agent, cx).unwrap();
+                handle
+                    .update(cx, |_, window, cx| {
+                        session.update(cx, |session, cx| {
+                            session.receive_for_test(
+                                vec![Incoming::Event(json!({
+                                    "type": "tool_execution_end", "toolName": "bash",
+                                    "result": {"content": [{"type": "text", "text": url}]},
+                                }))],
+                                window,
+                                cx,
+                            );
+                        })
+                    })
+                    .unwrap();
+            };
+
+            let agent_first = "http://localhost:5173/agent";
+            let distinct = "http://localhost:3000/";
+            let terminal_url = "http://localhost:5173/";
+            print_in_agent(agent_first, cx);
+            print_in_agent(distinct, cx);
+            assert_previews(agent, &[distinct, agent_first], cx);
+
+            // Split both a color escape and the URL across reads.
+            print_in_terminal(term, b"Local: \x1b[32", cx);
+            print_in_terminal(term, b"mhttp://local", cx);
+            assert_previews(agent, &[distinct, agent_first], cx);
+            print_in_terminal(term, b"host:5173/\x1b[0m\r\n", cx);
+            assert_previews(agent, &[terminal_url, distinct], cx);
+            assert_previews(other_agent, &[terminal_url], cx);
+
+            let agent_latest = "http://LOCALHOST:5173/again";
+            print_in_agent(agent_latest, cx);
+            assert_previews(agent, &[agent_latest, distinct], cx);
+            assert_previews(other_agent, &[terminal_url], cx);
+
+            // The limit applies to the merged list, not to each source separately.
+            let newer = (6000..6015)
+                .map(|port| format!("http://localhost:{port}/"))
+                .collect::<Vec<_>>();
+            print_in_terminal(term, newer.join(",").as_bytes(), cx);
+            print_in_terminal(term, b"\r\n", cx);
+            let expected = newer
+                .iter()
+                .rev()
+                .map(String::as_str)
+                .chain([agent_latest])
+                .collect::<Vec<_>>();
+            assert_previews(agent, &expected, cx);
+            assert!(matches!(
+                terminal(
+                    gentle_core::remote::protocol::TerminalMethod::Close {
+                        terminal_id: term.clone()
+                    },
+                    "close",
+                    None,
+                    cx
+                ),
+                InventoryReply::Done
+            ));
+            assert_previews(agent, &[agent_latest, distinct], cx);
+            assert_previews(other_agent, &[], cx);
+        });
+    }
+
+    fn assert_canvas_preview(cx: &mut gpui::TestAppContext, url: &str, incoming: pi_rpc::Incoming) {
+        use crate::features::browser::CanvasNotice;
+        use crate::features::session::SessionEvent;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = FixtureFolder::new("canvas-preview");
+        preview_workspace(cx, dir.join("missing-cwd"));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (agent, other, _subscription) = cx.update(|cx| {
+            let agents = list(cx);
+            let tabs = &agents.workspaces[1].tabs;
+            let agent = tabs[0].agents[0].id.clone();
+            let other = tabs[1].agents[0].id.clone();
+            let (handle, session) = agent_session(&agent, cx).unwrap();
+            let seen = seen.clone();
+            let subscription = cx.subscribe(&session, move |_, event: &SessionEvent, _| {
+                if let SessionEvent::DesignCanvas(canvas) = event {
+                    seen.borrow_mut().push(canvas.clone());
+                }
+            });
+            handle
+                .update(cx, |_, window, cx| {
+                    session.update(cx, |session, cx| {
+                        session.receive_for_test(vec![incoming], window, cx);
+                    });
+                })
+                .unwrap();
+            (agent, other, subscription)
+        });
+        assert_eq!(
+            *seen.borrow(),
+            [CanvasNotice::Open {
+                url: url.into(),
+                refreshed: false
+            }]
+        );
+        cx.update(|cx| {
+            assert_previews(&agent, &[url], cx);
+            assert_previews(&other, &[], cx);
+        });
+    }
+
+    #[gpui::test]
+    fn canvas_previews_include_a_design_tool_result(cx: &mut gpui::TestAppContext) {
+        let url = "http://127.0.0.1:4100/test-canvas/d/landing/";
+        assert_canvas_preview(
+            cx,
+            url,
+            pi_rpc::Incoming::Event(json!({
+                "type": "tool_execution_end", "toolName": "gentle_design",
+                "result": { "details": { "url": url } },
+            })),
+        );
+    }
+
+    #[gpui::test]
+    fn canvas_previews_include_a_canvas_notification(cx: &mut gpui::TestAppContext) {
+        let url = "http://127.0.0.1:4101/test-canvas/d/landing/";
+        assert_canvas_preview(
+            cx,
+            url,
+            pi_rpc::Incoming::Ui(pi_rpc::UiRequest {
+                id: "design".into(),
+                timeout: None,
+                method: pi_rpc::UiMethod::Notify {
+                    message: format!("Design canvas: {url}"),
+                    notify_type: None,
+                },
+            }),
+        );
     }
 
     #[gpui::test]
