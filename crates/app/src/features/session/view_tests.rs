@@ -421,6 +421,37 @@ fn the_activity_tab_reads_a_thread_the_widget_did_not_publish(cx: &mut TestAppCo
     });
 }
 
+#[gpui::test]
+fn remote_subagent_activity_answers_only_for_this_sessions_listed_helpers(cx: &mut TestAppContext) {
+    use crate::features::remote::InventoryReply;
+    use gentle_core::remote::protocol::ErrorCode;
+
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    let ask = |id: &str, view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        let (reply, replies) = std::sync::mpsc::channel();
+        view.update(cx, |view, cx| {
+            view.remote_subagent_activity(id.into(), reply, cx)
+        });
+        match replies.try_recv() {
+            Ok(InventoryReply::Error(code, message)) => Some((code, message)),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        ask("task-elsewhere", &view, cx),
+        Some((ErrorCode::NotFound, "No subagent task-elsewhere".into()))
+    );
+    // Listed, but this tab has no live backend: fail closed, read nothing.
+    assert_eq!(
+        ask("agent-1", &view, cx),
+        Some((ErrorCode::NotReady, "Subagent activity is not ready".into()))
+    );
+    view.update(cx, |view, _| {
+        assert!(view.desktop.session().pending().is_none());
+        assert!(view.desktop.output().thread().is_none());
+    });
+}
+
 /// The agent's own `subagent_run` / `subagent_continue` call through the
 /// transcript's real event path, as the installed gentle-agents extension
 /// ends it: `result.details.gentleAgents` names the task the call started,

@@ -1401,6 +1401,23 @@ pub(in crate::features::session) mod desktop {
             self.output.read_remote_job(&mut self.session, id, reply)
         }
 
+        pub(in crate::features::session) fn remote_subagent_activity(
+            &mut self,
+            id: String,
+            reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        ) -> Result<output::Applied, gentle_core::remote::protocol::ErrorCode> {
+            use gentle_core::remote::protocol::ErrorCode;
+
+            // No extension: this backend never offers `get_subagent_thread`.
+            if self.step == Step::Unavailable && self.missing_extension {
+                return Err(ErrorCode::Unsupported);
+            }
+            if self.step != Step::Ready || self.pending_resync {
+                return Err(ErrorCode::NotReady);
+            }
+            self.output.read_remote_thread(&mut self.session, id, reply)
+        }
+
         /// [`Self::output_apply_decoded`] for the raw request.
         #[cfg(test)]
         pub(in crate::features::session) fn output_apply(
@@ -4555,6 +4572,29 @@ mod tests {
         let with_extension = desktop.ready(true);
         assert!(with_extension.sends.is_empty());
         assert!(with_extension.report.is_none());
+    }
+
+    #[test]
+    fn remote_subagent_activity_is_unsupported_without_the_extension_and_waits_while_probing() {
+        use gentle_core::remote::protocol::ErrorCode;
+
+        let (reply, replies) = std::sync::mpsc::channel();
+        let mut missing = Desktop::new();
+        let _ = missing.ready(false);
+        assert!(matches!(
+            missing.remote_subagent_activity("task-2".into(), reply.clone()),
+            Err(ErrorCode::Unsupported)
+        ));
+        assert!(missing.session().pending().is_none());
+
+        // Still probing: not ready yet, nothing sent.
+        let mut probing = Desktop::new();
+        let _ = probing.ready(true);
+        assert!(matches!(
+            probing.remote_subagent_activity("task-2".into(), reply),
+            Err(ErrorCode::NotReady)
+        ));
+        assert!(replies.try_recv().is_err());
     }
 
     #[test]

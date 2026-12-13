@@ -103,6 +103,11 @@ pub enum Method {
         agent_id: String,
         job_id: String,
     },
+    /// One redacted read of a listed subagent's tool steps.
+    GetSubagentActivity {
+        agent_id: String,
+        subagent_id: String,
+    },
     /// `attachments`: finished upload ids, distinct, at most
     /// [`uploads::MAX_PENDING`]; empty when the phone sent none.
     Prompt {
@@ -424,6 +429,21 @@ impl Method {
                     ));
                 }
                 Self::CancelJob { agent_id, job_id }
+            }
+            "get_subagent_activity" => {
+                let SubagentActivityParams {
+                    agent_id,
+                    subagent_id,
+                } = parse_object_params(params)?;
+                if !valid_id(&agent_id) || !valid_id(&subagent_id) {
+                    return Err(bad(
+                        "agentId and subagentId must be non-empty and at most 512 bytes",
+                    ));
+                }
+                Self::GetSubagentActivity {
+                    agent_id,
+                    subagent_id,
+                }
             }
             "prompt" => {
                 let PromptParams {
@@ -913,6 +933,13 @@ struct AgentParams {
 struct JobOutputParams {
     agent_id: String,
     job_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubagentActivityParams {
+    agent_id: String,
+    subagent_id: String,
 }
 
 #[derive(Deserialize)]
@@ -2087,6 +2114,13 @@ mod tests {
                 },
             ),
             (
+                json!({"id": "1", "method": "get_subagent_activity", "params": {"agentId": "a1", "subagentId": "task-2", "extra": 1}}),
+                Method::GetSubagentActivity {
+                    agent_id: "a1".into(),
+                    subagent_id: "task-2".into(),
+                },
+            ),
+            (
                 json!({"id": "1", "method": "list_previews", "params": {"agentId": "a1", "extra": 1}}),
                 Method::ListPreviews {
                     agent_id: "a1".into(),
@@ -2928,6 +2962,26 @@ mod tests {
             assert_eq!(rejected.code, ErrorCode::BadRequest);
         }
         let request = json!({"id":"j","method":"get_job_output","params":{"agentId":"a1","jobId":"é".repeat(256)}});
+        assert!(Request::parse(&request.to_string()).is_ok());
+    }
+
+    #[test]
+    fn subagent_activity_rejects_bad_params() {
+        for params in [
+            json!({"agentId": "a1"}),
+            json!({"subagentId": "task-2"}),
+            json!({"agentId": "a1", "subagentId": 2}),
+            json!({"agentId": "", "subagentId": "task-2"}),
+            json!({"agentId": "a1", "subagentId": ""}),
+            json!({"agentId": "a1", "subagentId": "t".repeat(513)}),
+            json!(["a1", "task-2"]),
+        ] {
+            let request = json!({"id": "s", "method": "get_subagent_activity", "params": params});
+            let rejected = Request::parse(&request.to_string()).unwrap_err();
+            assert_eq!(rejected.id.as_deref(), Some("s"), "{params}");
+            assert_eq!(rejected.code, ErrorCode::BadRequest, "{params}");
+        }
+        let request = json!({"id":"s","method":"get_subagent_activity","params":{"agentId":"a1","subagentId":"é".repeat(256)}});
         assert!(Request::parse(&request.to_string()).is_ok());
     }
 

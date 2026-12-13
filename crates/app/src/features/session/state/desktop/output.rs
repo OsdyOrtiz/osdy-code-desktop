@@ -11,7 +11,10 @@
 use std::sync::mpsc;
 
 use gentle_core::activity::{Thread, ThreadItem};
-use gentle_core::remote::{activity::JobOutput as RemoteJobOutput, protocol::ErrorCode};
+use gentle_core::remote::{
+    activity::{JobOutput as RemoteJobOutput, SubagentActivity as RemoteSubagentActivity},
+    protocol::ErrorCode,
+};
 use pi_rpc::desktop_rpc::{
     Capabilities, DesktopErrorCode, DesktopJob, DesktopMethod, DesktopRecord, DesktopResponse,
     DesktopRpcError, DesktopSession, JobOutput, SubagentThread, ThreadItem as RpcThreadItem,
@@ -78,6 +81,10 @@ enum InFlight {
     Thread {
         id: String,
         since: Option<u64>,
+    },
+    RemoteThread {
+        id: String,
+        reply: mpsc::Sender<InventoryReply>,
     },
 }
 
@@ -197,6 +204,25 @@ impl Output {
         Ok(self.send(request))
     }
 
+    /// One-shot phone read of a helper's thread, redacted to its tool steps
+    /// when it lands. Like [`Self::read_remote_job`], it never opens or
+    /// changes the desktop's thread watch.
+    pub(in crate::features::session) fn read_remote_thread(
+        &mut self,
+        session: &mut DesktopSession,
+        id: String,
+        reply: mpsc::Sender<InventoryReply>,
+    ) -> Result<Applied, ErrorCode> {
+        if !self.thread_supported() {
+            return Err(ErrorCode::Unsupported);
+        }
+        let request = session
+            .issue_get_subagent_thread(&id, None)
+            .map_err(|_| ErrorCode::NotReady)?;
+        self.in_flight = Some(InFlight::RemoteThread { id, reply });
+        Ok(self.send(request))
+    }
+
     /// Send the owed read, if the shared slot is free. The job's poll goes
     /// first: it is the one on a clock.
     pub(in crate::features::session) fn pump(&mut self, session: &mut DesktopSession) -> Applied {
@@ -278,6 +304,33 @@ impl Output {
                 }
                 (Some(DesktopMethod::GetSubagentThread), Some(InFlight::Thread { id, since })) => {
                     self.apply_thread(&id, since, response)
+                }
+                (
+                    Some(DesktopMethod::GetSubagentThread),
+                    Some(InFlight::RemoteThread { id, reply }),
+                ) => {
+                    let result = match response.subagent_thread() {
+                        // Only the asked helper's steps, never another's.
+                        Ok(read) if read.id == id => {
+                            let truncated = read.truncated;
+                            InventoryReply::SubagentActivity(RemoteSubagentActivity::from_thread(
+                                &id,
+                                &thread_from_rpc(read),
+                                truncated,
+                            ))
+                        }
+                        Err(error)
+                            if failure(&error, DesktopErrorCode::AgentsUnavailable)
+                                == Failure::Gone =>
+                        {
+                            InventoryReply::Error(ErrorCode::NotFound, format!("No subagent {id}"))
+                        }
+                        _ => InventoryReply::Error(
+                            ErrorCode::NotReady,
+                            "Subagent activity is not ready".into(),
+                        ),
+                    };
+                    let _ = reply.send(result);
                 }
                 _ => {}
             }
@@ -546,6 +599,152 @@ mod tests {
             params(&output.pump(&mut session).sends[0]),
             json!({"id":"job-on-desktop"})
         );
+    }
+
+    fn remote_activity(replies: &std::sync::mpsc::Receiver<super::InventoryReply>) -> Value {
+        use super::InventoryReply;
+        match replies.try_recv() {
+            Ok(InventoryReply::SubagentActivity(read)) => serde_json::to_value(read).unwrap(),
+            Ok(InventoryReply::Error(code, message)) => json!({"error": code, "message": message}),
+            Ok(_) => panic!("unexpected reply"),
+            Err(error) => json!({"closed": error.to_string()}),
+        }
+    }
+
+    #[test]
+    fn remote_subagent_activity_redacts_the_thread_without_changing_the_watch() {
+        use super::mpsc;
+
+        let (mut output, mut session) = ready(&["get_subagent_thread"]);
+        output.watch_thread("agent-on-desktop");
+        let (answer, replies) = mpsc::channel();
+        let applied = output
+            .read_remote_thread(&mut session, "task-2".into(), answer.clone())
+            .unwrap();
+        // A one-shot full window: never `sinceVersion`.
+        assert_eq!(params(&applied.sends[0]), json!({"id": "task-2"}));
+        assert!(matches!(
+            output.read_remote_thread(&mut session, "other".into(), answer.clone()),
+            Err(super::ErrorCode::NotReady)
+        ));
+        let id = applied.sends[0].request.request_id();
+        output.apply(
+            &mut session,
+            &ok(
+                id,
+                json!({
+                    "id": "task-2", "version": 4, "dropped": 0, "truncated": false,
+                    "items": [
+                        {"kind": "text", "text": "PRIVATE-SENTINEL-text"},
+                        {"kind": "thinking", "text": "PRIVATE-SENTINEL-thinking"},
+                        {"kind": "note", "text": "PRIVATE-SENTINEL-note"},
+                        {"kind": "tool", "name": "read", "args": "{\"path\":\"PRIVATE-SENTINEL-args\"}",
+                         "running": false, "isError": false, "output": "PRIVATE-SENTINEL-output"},
+                        {"kind": "tool", "name": "PRIVATE-SENTINEL-name", "args": "{}",
+                         "running": true, "isError": false, "output": ""},
+                        {"kind": "tool", "name": "bash", "args": "{}",
+                         "running": false, "isError": true, "output": "PRIVATE-SENTINEL-error"},
+                    ],
+                }),
+            ),
+        );
+        let read = remote_activity(&replies);
+        assert_eq!(
+            read,
+            json!({"subagentId": "task-2", "tools": [
+                {"kind": "read", "state": "done"},
+                {"kind": "other", "state": "running"},
+                {"kind": "command", "state": "error"},
+            ]})
+        );
+        assert!(!read.to_string().contains("PRIVATE-SENTINEL"));
+        // The desktop's own watch is untouched and its read still goes out.
+        assert!(output.thread().unwrap().thread.is_none());
+        assert_eq!(
+            params(&output.pump(&mut session).sends[0]),
+            json!({"id": "agent-on-desktop"})
+        );
+    }
+
+    #[test]
+    fn remote_subagent_activity_fails_closed() {
+        use super::{ErrorCode, mpsc};
+
+        let (mut output, mut session) = ready(&[]);
+        let (answer, replies) = mpsc::channel();
+        assert!(matches!(
+            output.read_remote_thread(&mut session, "task-2".into(), answer.clone()),
+            Err(ErrorCode::Unsupported)
+        ));
+        assert!(session.pending().is_none());
+
+        let (mut output, mut session) = ready(&["get_subagent_thread"]);
+        let ask = |output: &mut Output, session: &mut DesktopSession| {
+            output
+                .read_remote_thread(session, "task-2".into(), answer.clone())
+                .unwrap()
+                .sends
+                .remove(0)
+        };
+        let thread = |id: &str| {
+            json!({"id": id, "version": 1, "dropped": 0, "truncated": false, "items": [
+                {"kind": "tool", "name": "read", "args": "PRIVATE-SENTINEL", "running": false,
+                 "isError": false, "output": ""},
+            ]})
+        };
+
+        // Another helper's answer is never passed on.
+        let send = ask(&mut output, &mut session);
+        output.apply(
+            &mut session,
+            &ok(send.request.request_id(), thread("task-3")),
+        );
+        assert_eq!(
+            remote_activity(&replies),
+            json!({"error": "not_ready", "message": "Subagent activity is not ready"})
+        );
+
+        let send = ask(&mut output, &mut session);
+        output.apply(&mut session, &error(send.request.request_id(), "not_found"));
+        assert_eq!(
+            remote_activity(&replies),
+            json!({"error": "not_found", "message": "No subagent task-2"})
+        );
+
+        let send = ask(&mut output, &mut session);
+        output.apply(
+            &mut session,
+            &error(send.request.request_id(), "agents_unavailable"),
+        );
+        assert_eq!(
+            remote_activity(&replies),
+            json!({"error": "not_ready", "message": "Subagent activity is not ready"})
+        );
+
+        // A timeout drops the read: the phone gets no steps.
+        let send = ask(&mut output, &mut session);
+        output.expire(&mut session, send.generation);
+        assert!(session.pending().is_none());
+        output.apply(
+            &mut session,
+            &ok(send.request.request_id(), thread("task-2")),
+        );
+        assert!(replies.try_recv().is_err());
+
+        // A conversation change drops it too; a late answer is not delivered.
+        let send = ask(&mut output, &mut session);
+        output.reset();
+        session.reset();
+        output.apply(
+            &mut session,
+            &ok(send.request.request_id(), thread("task-2")),
+        );
+        assert!(replies.try_recv().is_err());
+        drop(answer);
+        assert!(matches!(
+            replies.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]

@@ -3,12 +3,14 @@
 use serde::Serialize;
 
 use super::wire::{head_slice, tail};
+use crate::activity::{Thread, ThreadItem};
 use crate::tools::TodoTask;
-use crate::transcript::Item;
+use crate::transcript::{Item, steps::StepKind};
 
 const LIST_LIMIT: usize = 32;
 pub(super) const FIELD_LIMIT: usize = 512;
 const OUTPUT_LINES: usize = 20;
+const SUBAGENT_TOOLS: usize = 40;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Activity {
@@ -127,6 +129,99 @@ impl Activity {
             jobs,
             todos,
             truncated,
+        }
+    }
+}
+
+impl Activity {
+    /// Whether `id` is one of the subagents this activity lists.
+    pub fn lists_subagent(&self, id: &str) -> bool {
+        self.subagents.iter().any(|row| row.id == id)
+    }
+}
+
+/// A subagent's tool steps for the phone, reduced to category and state.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentActivity {
+    subagent_id: String,
+    tools: Vec<SubagentTool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SubagentTool {
+    kind: ToolKind,
+    state: ToolState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ToolKind {
+    Read,
+    Search,
+    Edit,
+    Command,
+    Delegate,
+    Web,
+    Other,
+}
+
+impl ToolKind {
+    /// The desktop's own step category ([`StepKind`]), never the name.
+    fn of(name: &str) -> Self {
+        match StepKind::of(name) {
+            StepKind::Read => Self::Read,
+            StepKind::Search => Self::Search,
+            StepKind::Edit => Self::Edit,
+            StepKind::Command => Self::Command,
+            StepKind::Delegate => Self::Delegate,
+            StepKind::Web => Self::Web,
+            StepKind::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ToolState {
+    Running,
+    Done,
+    Error,
+}
+
+impl SubagentActivity {
+    /// Keep only `thread`'s tool steps, the last [`SUBAGENT_TOOLS`], each as
+    /// the desktop's step category and its state: no name, argument, output
+    /// or text leaves. `truncated`: the source held more than it sent.
+    pub fn from_thread(subagent_id: &str, thread: &Thread, truncated: bool) -> Self {
+        let mut tools: Vec<SubagentTool> = thread
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ThreadItem::Tool {
+                    name,
+                    running,
+                    is_error,
+                    ..
+                } => Some(SubagentTool {
+                    kind: ToolKind::of(name),
+                    state: match (running, is_error) {
+                        (true, _) => ToolState::Running,
+                        (false, true) => ToolState::Error,
+                        (false, false) => ToolState::Done,
+                    },
+                }),
+                _ => None,
+            })
+            .collect();
+        let cut = tools.len().saturating_sub(SUBAGENT_TOOLS);
+        tools.drain(..cut);
+        Self {
+            subagent_id: subagent_id.to_owned(),
+            tools,
+            truncated: truncated || thread.dropped > 0 || cut > 0,
         }
     }
 }
@@ -352,6 +447,16 @@ mod tests {
         assert_eq!(to_value(Activity::bounded([], [], &[], true)).unwrap(), cut);
     }
 
+    fn tool(name: &str, running: bool, is_error: bool) -> ThreadItem {
+        ThreadItem::Tool {
+            name: name.into(),
+            args: "{\"path\":\"PRIVATE-SENTINEL-args\"}".into(),
+            running,
+            is_error,
+            output: Some("PRIVATE-SENTINEL-output".into()),
+        }
+    }
+
     #[test]
     fn a_subagent_label_keeps_its_first_512_bytes_and_marks_the_cut() {
         let row = |label: &str| Subagent {
@@ -464,6 +569,87 @@ mod tests {
             run(json!("Same"), bound("task-a")),
         ]);
         assert_eq!(again.get("task-a").map(String::as_str), Some("Same"));
+    }
+
+    #[test]
+    fn subagent_activity_keeps_only_tool_categories_and_states() {
+        let thread = Thread {
+            dropped: 0,
+            items: vec![
+                ThreadItem::Text {
+                    text: "PRIVATE-SENTINEL-text".into(),
+                },
+                ThreadItem::Thinking {
+                    text: "PRIVATE-SENTINEL-thinking".into(),
+                },
+                ThreadItem::Note {
+                    text: "PRIVATE-SENTINEL-note".into(),
+                },
+                ThreadItem::Other,
+                tool("read", false, false),
+                tool("grep", false, false),
+                tool("edit", false, true),
+                tool("bash", true, false),
+                tool("subagent_run", false, false),
+                tool("web_fetch", false, false),
+                tool("PRIVATE-SENTINEL-name", true, true),
+            ],
+        };
+        let value = to_value(SubagentActivity::from_thread("task-2", &thread, false)).unwrap();
+        assert_eq!(
+            value,
+            json!({"subagentId":"task-2","tools":[
+                {"kind":"read","state":"done"},
+                {"kind":"search","state":"done"},
+                {"kind":"edit","state":"error"},
+                {"kind":"command","state":"running"},
+                {"kind":"delegate","state":"done"},
+                {"kind":"web","state":"done"},
+                {"kind":"other","state":"running"},
+            ]})
+        );
+        assert!(!value.to_string().contains("PRIVATE-SENTINEL"));
+    }
+
+    #[test]
+    fn subagent_activity_keeps_the_last_40_tools_and_marks_every_cut() {
+        let items = (0..41)
+            .map(|n| tool(if n == 0 { "read" } else { "bash" }, false, false))
+            .collect();
+        let thread = Thread { dropped: 0, items };
+        let value = to_value(SubagentActivity::from_thread("t", &thread, false)).unwrap();
+        let tools = value["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 40);
+        assert!(tools.iter().all(|t| t["kind"] == "command"));
+        assert_eq!(value["truncated"], true);
+
+        let one = |dropped, truncated| {
+            let thread = Thread {
+                dropped,
+                items: vec![tool("read", false, false)],
+            };
+            to_value(SubagentActivity::from_thread("t", &thread, truncated)).unwrap()
+        };
+        assert_eq!(one(0, false).get("truncated"), None);
+        assert_eq!(one(3, false)["truncated"], true);
+        assert_eq!(one(0, true)["truncated"], true);
+    }
+
+    #[test]
+    fn activity_lists_only_its_own_subagents() {
+        let row = |id: &str| Subagent {
+            id: id.into(),
+            name: "worker".into(),
+            label: None,
+            status: "running".into(),
+            model: None,
+            last_step: None,
+            elapsed_ms: None,
+        };
+        let activity = Activity::bounded([row("task-2"), row("")], [], &[], false);
+        assert!(activity.lists_subagent("task-2"));
+        assert!(!activity.lists_subagent("task-3"));
+        assert!(!activity.lists_subagent(""));
     }
 
     #[test]

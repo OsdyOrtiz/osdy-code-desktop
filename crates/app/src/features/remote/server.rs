@@ -242,6 +242,7 @@ pub enum InventoryReply {
     ReviewConfirm(protocol::ReviewConfirm),
     ReviewSet(protocol::ReviewSet),
     JobOutput(gentle_core::remote::activity::JobOutput),
+    SubagentActivity(gentle_core::remote::activity::SubagentActivity),
     Folder(gentle_core::remote::folders::Folder),
     FilePreview(crate::features::files::CheckedPreview),
     PalCatalog(pal::Catalog),
@@ -1282,6 +1283,7 @@ fn answer(
             | Method::StartTab { .. }
             | Method::Subscribe { .. }
             | Method::GetJobOutput { .. }
+            | Method::GetSubagentActivity { .. }
             | Method::CancelJob { .. }
             | Method::Prompt { .. }
             | Method::Stop { .. }
@@ -1506,6 +1508,7 @@ fn inventory_frame(
         InventoryReply::ReviewConfirm(confirm) => protocol::result(request_id, &confirm),
         InventoryReply::ReviewSet(set) => protocol::result(request_id, &set),
         InventoryReply::JobOutput(output) => protocol::result(request_id, &output),
+        InventoryReply::SubagentActivity(read) => protocol::result(request_id, &read),
         InventoryReply::Folder(folder) => {
             let result = protocol::result(request_id, &folder);
             if result.len() > MAX_FRAME {
@@ -5136,6 +5139,36 @@ mod tests {
                             InventoryReply::Error(ErrorCode::NotFound, format!("No job {job_id}"))
                         }
                     }
+                    InventoryOp::Control(Method::GetSubagentActivity {
+                        agent_id,
+                        subagent_id,
+                    }) => {
+                        assert_eq!(agent_id, "a1");
+                        if subagent_id == "task-2" {
+                            use gentle_core::activity::{Thread, ThreadItem};
+                            InventoryReply::SubagentActivity(
+                                gentle_core::remote::activity::SubagentActivity::from_thread(
+                                    &subagent_id,
+                                    &Thread {
+                                        dropped: 0,
+                                        items: vec![ThreadItem::Tool {
+                                            name: "read".into(),
+                                            args: "PRIVATE-SENTINEL".into(),
+                                            running: true,
+                                            is_error: false,
+                                            output: None,
+                                        }],
+                                    },
+                                    false,
+                                ),
+                            )
+                        } else {
+                            InventoryReply::Error(
+                                ErrorCode::NotFound,
+                                format!("No subagent {subagent_id}"),
+                            )
+                        }
+                    }
                     InventoryOp::Control(Method::GetJobOutput { agent_id, job_id }) => {
                         assert_eq!(agent_id, "a1");
                         if job_id == "job-1" {
@@ -5275,6 +5308,37 @@ mod tests {
         assert_eq!(
             reply(&mut phone),
             json!({"id":"j","error":{"code":"not_found","message":"No job missing"}})
+        );
+        assert_no_transcript(&mut phone);
+    }
+
+    #[test]
+    fn subagent_activity_needs_authentication_and_answers_without_subscribing() {
+        let (_dir, server, mut phone, _) = following_phone();
+        let mut guest = connect(&server);
+        let request = |subagent_id| {
+            json!({"id":"a","method":"get_subagent_activity","params":{
+                "agentId":"a1","subagentId":subagent_id,
+            }})
+        };
+        send(&mut guest, request("task-2"));
+        assert_eq!(
+            reply(&mut guest),
+            json!({"id":"a","error":{
+                "code":"unauthorized","message":"Say hello with a paired device's token first",
+            }})
+        );
+        send(&mut phone, request("task-2"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"a","result":{
+                "subagentId":"task-2","tools":[{"kind":"read","state":"running"}],
+            }})
+        );
+        send(&mut phone, request("task-3"));
+        assert_eq!(
+            reply(&mut phone),
+            json!({"id":"a","error":{"code":"not_found","message":"No subagent task-3"}})
         );
         assert_no_transcript(&mut phone);
     }
