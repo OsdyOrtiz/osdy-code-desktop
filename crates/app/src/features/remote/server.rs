@@ -2241,6 +2241,35 @@ mod tests {
         drop(unauthed);
     }
 
+    fn push_routing_ids(
+        cx: &mut gpui::TestAppContext,
+        dir: &Path,
+        tokens: &[&str],
+    ) -> (Value, Vec<Value>) {
+        // Serve the real UI inventory without waking the GPUI test scheduler
+        // from the socket thread, as in install_bridge.
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(dir, tx);
+        let mut observer = authenticate(&server);
+        let inventory = request_inventory(
+            &mut observer,
+            &requests,
+            cx.update(|cx| super::super::inventory::list(cx)),
+        );
+        assert_eq!(inventory["id"], "l");
+        let devices = tokens
+            .iter()
+            .map(|token| {
+                let mut phone = connect(&server);
+                send(&mut phone, hello(token));
+                let device = reply(&mut phone)["result"]["device"]["id"].clone();
+                assert!(device.is_string());
+                device
+            })
+            .collect();
+        (inventory["result"]["workspaces"].clone(), devices)
+    }
+
     #[gpui::test]
     fn session_pushes_are_content_free_and_skip_connected_or_unregistered_phones(
         cx: &mut gpui::TestAppContext,
@@ -2353,15 +2382,30 @@ mod tests {
                 .unwrap();
         });
         cx.run_until_parked();
+        let (workspaces, devices) = push_routing_ids(cx, &dir, &["expired", "away", "english"]);
+        let [expired, away, english] = devices.as_slice() else {
+            unreachable!();
+        };
+        let owner = &workspaces[1];
+        assert_eq!(owner["name"], "Saved");
+        let workspace = &owner["id"];
+        let agent = &owner["tabs"][0]["agents"][0]["id"];
+        assert!(workspace.is_string() && agent.is_string());
+
         let mut actual = lock(&sent).clone();
         actual.sort_by_key(Value::to_string);
-        let mut expected = vec![
-            json!({"to":"away-token","title":"Saved","body":"te necesita","data":{"kind":"needs_you"}}),
-            json!({"to":"expired-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
-            json!({"to":"english-token","title":"Saved","body":"needs you","data":{"kind":"needs_you"}}),
-            json!({"to":"away-token","title":"Saved","body":"terminó","data":{"kind":"finished"}}),
-            json!({"to":"english-token","title":"Saved","body":"finished","data":{"kind":"finished"}}),
-        ];
+        let mut expected = [
+            ("away-token", "te necesita", "needs_you", away),
+            ("expired-token", "needs you", "needs_you", expired),
+            ("english-token", "needs you", "needs_you", english),
+            ("away-token", "terminó", "finished", away),
+            ("english-token", "finished", "finished", english),
+        ]
+        .map(|(to, body, kind, device)| {
+            json!({"to":to,"title":"Saved","body":body,"data":{
+                "kind":kind,"device":device,"workspaceId":workspace,"agentId":agent
+            }})
+        });
         expected.sort_by_key(Value::to_string);
         assert_eq!(actual, expected);
         initial["devices"][1]
@@ -2400,7 +2444,7 @@ mod tests {
         during_first_post: impl Fn(&Path, &Server, &Shared) + Send + Sync + 'static,
     ) {
         use super::super::push;
-        use gentle_core::remote::push::Kind;
+        use gentle_core::remote::push::{Kind, Target};
 
         let dir = FixtureFolder::new(name);
         let path = push_batch_store(&dir);
@@ -2419,7 +2463,12 @@ mod tests {
                 Ok(json!({"data":{"status":"ok","id":"ticket"}}))
             })
         };
-        push::deliver(&path, "Work", Kind::Finished, &shared, &active, &send);
+        let target = Target {
+            workspace_name: "Work".into(),
+            workspace_id: "w1".into(),
+            agent_id: None,
+        };
+        push::deliver(&path, &target, Kind::Finished, &shared, &active, &send);
         assert_eq!(*lock(&sent), ["first-token"]);
     }
 
@@ -2461,7 +2510,7 @@ mod tests {
     #[gpui::test]
     fn turning_off_during_an_earlier_post_skips_the_next_phone(cx: &mut gpui::TestAppContext) {
         use super::super::{Bridge, apply, push};
-        use gentle_core::remote::push::Kind;
+        use gentle_core::remote::push::{Kind, Target};
 
         let dir = FixtureFolder::new("off-during-push");
         let path = push_batch_store(&dir);
@@ -2493,8 +2542,14 @@ mod tests {
             cx.set_global(bridge);
             delivery
         });
+        let target = Target {
+            workspace_name: "Work".into(),
+            workspace_id: "w1".into(),
+            agent_id: None,
+        };
         std::thread::scope(|scope| {
-            scope.spawn(|| push::deliver(&path, "Work", Kind::Finished, &shared, &active, &sender));
+            scope
+                .spawn(|| push::deliver(&path, &target, Kind::Finished, &shared, &active, &sender));
             posting.recv_timeout(Duration::from_secs(5)).unwrap();
             cx.update(|cx| apply(false, cx));
             resume.send(()).unwrap();
@@ -2538,11 +2593,6 @@ mod tests {
         });
         with_remote_test_workspace(cx, dir.to_path_buf(), vec![], |workspace, window, cx| {
             let agent = workspace.remote_test_floating_agent(1, window, cx);
-            let scope = window.window_handle().window_id().as_u64();
-            let saved = &workspace.remote_workspaces(scope, cx)[1];
-            assert_eq!(saved.name, "Saved");
-            assert_eq!(saved.tabs.len(), 1);
-            assert!(saved.tabs[0].agents.is_empty());
             agent.update(cx, |agent, cx| {
                 agent.receive_for_test(
                     vec![pi_rpc::Incoming::Event(
@@ -2554,10 +2604,17 @@ mod tests {
             });
         });
         cx.run_until_parked();
+        let (workspaces, devices) = push_routing_ids(cx, &dir, &["secret"]);
+        let owner = &workspaces[1];
+        assert_eq!(owner["name"], "Saved");
+        assert_eq!(owner["tabs"][0]["agents"], json!([]));
+        assert!(owner["id"].is_string());
         assert_eq!(
             *lock(&sent),
             [
-                json!({"to":"away-token","title":"Saved","body":"finished","data":{"kind":"finished"}})
+                json!({"to":"away-token","title":"Saved","body":"finished","data":{
+                    "kind":"finished","device":devices[0],"workspaceId":owner["id"]
+                }})
             ]
         );
     }

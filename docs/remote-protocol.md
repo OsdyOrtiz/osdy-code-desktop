@@ -546,7 +546,16 @@ The phone uses the desktop's terminal panes: it opens a new one (a terminal tab 
 
 ## Push notifications
 
-With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, the body uses the recipient's registered language (“needs you” or “finished” in English, “te necesita” or “terminó” in Spanish), and `data.kind` is the event kind. No conversation text, dialog text, or agent output goes to Expo. Browser and canvas floating agents can trigger pushes without appearing in `list_agents`. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
+With remote access enabled, each paired phone with an Expo token and no open authenticated connection gets one push when a dialog arrives (`needs_you`, including desktop-only dialogs) or a turn settles without being aborted (`finished`). The title is the owning workspace's name, and the body uses the recipient's registered language (“needs you” or “finished” in English, “te necesita” or “terminó” in Spanish).
+
+Push `data` contains only the event kind and opaque routing IDs:
+
+- `kind`: `needs_you` or `finished`.
+- `device`: the recipient phone's paired device ID, the `device.id` returned by `pair` or `hello` on this desktop.
+- `workspaceId`: the owning workspace's `id` from `list_agents`.
+- `agentId`: the triggering agent's `id` from `list_agents`, present only if the agent is listed. Floating browser and canvas agents omit it.
+
+No conversation text, dialog text, or agent output goes to Expo. The desktop checks eligibility again before each Expo request, skipping a phone if it connected, was revoked or its token changed, and stops sending if remote access is turned off. If Expo reports `DeviceNotRegistered`, the desktop clears the rejected token.
 
 ## Events
 

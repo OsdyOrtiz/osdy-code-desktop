@@ -10,7 +10,7 @@ use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
 use gentle_core::remote::pal::{self, Pal};
 use gentle_core::remote::previews::{self, Origin};
 use gentle_core::remote::protocol::{Agents, ErrorCode, Event, Method, Resumed, Session, Sessions};
-use gentle_core::remote::{sessions, subscription::Conversation, wire};
+use gentle_core::remote::{push::Target, sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
 
@@ -54,13 +54,13 @@ pub(super) fn list(cx: &App) -> Agents {
     Agents { workspaces }
 }
 
-pub(super) fn notification_workspace(agent: gpui_kit::EntityId, cx: &App) -> Option<String> {
+pub(super) fn notification_target(agent: gpui_kit::EntityId, cx: &App) -> Option<Target> {
     windows(cx).into_iter().find_map(|handle| {
         handle
             .read::<Root, _, _>(cx, |root, cx| {
                 workspace(root.read(cx))?
                     .read(cx)
-                    .notification_workspace(agent, cx)
+                    .notification_target(agent, cx)
             })
             .ok()
             .flatten()

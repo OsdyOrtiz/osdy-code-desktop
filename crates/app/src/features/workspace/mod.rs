@@ -51,7 +51,9 @@ use crate::shared::pane::{
 use crate::shared::ui;
 use gentle_core::background::{Background, Light};
 use gentle_core::commands::Screen;
-use gentle_core::remote::{inventory::tab_id, protocol as remote_protocol};
+use gentle_core::remote::{
+    inventory::tab_id, protocol as remote_protocol, push::Target as PushTarget,
+};
 
 mod actions;
 mod badge;
@@ -1021,11 +1023,11 @@ impl Workspace {
 
     /// Pushes name the owner of an agent, even if that agent is not part
     /// of the remote inventory (for example, one floating in a browser).
-    pub(crate) fn notification_workspace(
+    pub(crate) fn notification_target(
         &self,
         agent: gpui_kit::EntityId,
         cx: &App,
-    ) -> Option<String> {
+    ) -> Option<PushTarget> {
         self.spaces
             .iter()
             .find(|space| {
@@ -1036,7 +1038,16 @@ impl Workspace {
                     })
                 })
             })
-            .map(|space| space.name.clone())
+            .map(|space| PushTarget {
+                workspace_name: space.name.clone(),
+                workspace_id: Self::remote_workspace_id(space),
+                agent_id: space
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| self.tab_agents(tab))
+                    .find(|session| session.entity_id() == agent)
+                    .map(Self::remote_agent_id),
+            })
     }
 
     pub(crate) fn remote_session(&self, agent_id: &str) -> Option<&Entity<SessionView>> {

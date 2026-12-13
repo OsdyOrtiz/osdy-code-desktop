@@ -13,6 +13,12 @@ pub enum Kind {
     Finished,
 }
 
+pub struct Target {
+    pub workspace_name: String,
+    pub workspace_id: String,
+    pub agent_id: Option<String>,
+}
+
 pub fn recipients<'a>(
     devices: &'a Devices,
     connected: &'a HashSet<String>,
@@ -25,12 +31,22 @@ pub fn recipients<'a>(
     })
 }
 
-pub fn body(token: &str, workspace: &str, kind: Kind, language: Option<Language>) -> Value {
+pub fn body(
+    token: &str,
+    device_id: &str,
+    target: &Target,
+    kind: Kind,
+    language: Option<Language>,
+) -> Value {
     let (kind, label) = match kind {
         Kind::NeedsYou => ("needs_you", "needs you"),
         Kind::Finished => ("finished", "finished"),
     };
-    json!({"to": token, "title": workspace, "body": tr(language.unwrap_or_default(), label), "data": {"kind": kind}})
+    let mut data = json!({"kind": kind, "device": device_id, "workspaceId": target.workspace_id});
+    if let Some(agent_id) = &target.agent_id {
+        data["agentId"] = json!(agent_id);
+    }
+    json!({"to": token, "title": target.workspace_name, "body": tr(language.unwrap_or_default(), label), "data": data})
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,19 +86,28 @@ mod tests {
     }
 
     #[test]
-    fn both_notifications_contain_only_the_workspace_and_kind() {
+    fn both_notifications_contain_only_the_workspace_label_kind_and_routing_ids() {
+        let target = Target {
+            workspace_name: "Working copy".into(),
+            workspace_id: "w1".into(),
+            agent_id: Some("a1".into()),
+        };
         for (language, needs_you, finished) in [
             (None, "needs you", "finished"),
             (Some(Language::English), "needs you", "finished"),
             (Some(Language::Spanish), "te necesita", "terminó"),
         ] {
             assert_eq!(
-                body("token-one", "Working copy", Kind::NeedsYou, language),
-                json!({"to":"token-one","title":"Working copy","body":needs_you,"data":{"kind":"needs_you"}})
+                body("token-one", "d1", &target, Kind::NeedsYou, language),
+                json!({"to":"token-one","title":"Working copy","body":needs_you,"data":{
+                    "kind":"needs_you","device":"d1","workspaceId":"w1","agentId":"a1"
+                }})
             );
             assert_eq!(
-                body("token-one", "Working copy", Kind::Finished, language),
-                json!({"to":"token-one","title":"Working copy","body":finished,"data":{"kind":"finished"}})
+                body("token-one", "d1", &target, Kind::Finished, language),
+                json!({"to":"token-one","title":"Working copy","body":finished,"data":{
+                    "kind":"finished","device":"d1","workspaceId":"w1","agentId":"a1"
+                }})
             );
         }
     }

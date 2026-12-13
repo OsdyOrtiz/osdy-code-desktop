@@ -65,14 +65,14 @@ pub(crate) fn publish_push(agent: gpui_kit::EntityId, kind: Kind, cx: &mut App) 
         let Some(path) = bridge.devices.clone() else {
             return;
         };
-        let Some(workspace) = inventory::notification_workspace(agent, cx) else {
+        let Some(target) = inventory::notification_target(agent, cx) else {
             return;
         };
         let shared = bridge.shared.clone();
         let send = bridge.push_sender.clone();
         cx.background_executor()
             .spawn(async move {
-                push::deliver(&path, &workspace, kind, &shared, &active, &send);
+                push::deliver(&path, &target, kind, &shared, &active, &send);
             })
             .detach();
     });
