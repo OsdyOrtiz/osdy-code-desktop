@@ -10,15 +10,8 @@ export interface PiRuntimeAuthBinding {
 }
 
 const BUNDLED_HOST_CLASSES = { runtime: "_ModelRuntime", store: "_AuthStorage" } as const;
-const HOST_CLASSES = {
-	"0.99.1": { runtime: "ModelRuntime", store: "AuthStorage" },
-	"1.6.0": BUNDLED_HOST_CLASSES,
-	"1.6.1": BUNDLED_HOST_CLASSES,
-	"1.7.0": BUNDLED_HOST_CLASSES,
-	"1.8.0": BUNDLED_HOST_CLASSES,
-	"1.9.0": BUNDLED_HOST_CLASSES,
-} as const;
-type HostClasses = (typeof HOST_CLASSES)[keyof typeof HOST_CLASSES];
+const SOURCE_HOST_CLASSES = { runtime: "ModelRuntime", store: "AuthStorage" } as const;
+type HostClasses = typeof SOURCE_HOST_CLASSES | typeof BUNDLED_HOST_CLASSES;
 const AUTH_TIMEOUT_MS = 1_500;
 const CODEX_PROVIDER = "openai-codex";
 
@@ -47,10 +40,16 @@ interface AuthInspection {
 	backendPath: PathCheck;
 }
 
+function isSdkVersion(value: unknown): value is string {
+	return typeof value === "string" && value.length <= 14 && /^(?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2}$/.test(value);
+}
+
 function hostClasses(version: unknown): HostClasses | undefined {
-	if (typeof version === "string" && Object.hasOwn(HOST_CLASSES, version)) {
-		return HOST_CLASSES[version as keyof typeof HOST_CLASSES];
-	}
+	if (version === "0.99.1") return SOURCE_HOST_CLASSES;
+	if (!isSdkVersion(version)) return;
+	// Version selects a candidate fingerprint; inspectBinding still checks the session owner.
+	const [major, minor] = version.split(".");
+	if (major === "1" && Number(minor) >= 6) return BUNDLED_HOST_CLASSES;
 }
 
 function isExpectedAuthPath(path: string): boolean {
@@ -137,9 +136,7 @@ export function describePiRuntimeAuth(sdk: unknown, context: unknown, expectedPa
 	try {
 		if (sdk !== undefined) {
 			const value = isInspectable(sdk) ? ownData(sdk, "VERSION") : undefined;
-			if (typeof value === "string" && value.length <= 14 && /^(?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,3})){2}$/.test(value)) {
-				version = value;
-			}
+			if (isSdkVersion(value)) version = value;
 			const classes = hostClasses(value);
 			metadata.stage = AUTH_STAGE.VERSION;
 			if (classes) {

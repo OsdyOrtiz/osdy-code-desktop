@@ -130,7 +130,7 @@ test("auth status only prints bounded numeric SDK versions, never an unsupported
 	for (const VERSION of [undefined, 123, "0.99.1\n", "0.99.1 private", "v0.99.1", "00.99.1", "12345.1.2", "0.99.1-beta", { toString() { assert.fail("version was coerced"); } }]) {
 		assert.equal(status({ VERSION }, suspect, unexpectedPath), `osdy-auth/v1 sdk=unknown stage=sdk-version ${suffix}`);
 	}
-	assert.equal(status({ VERSION: "1.6.99" }, suspect, unexpectedPath), `osdy-auth/v1 sdk=1.6.99 stage=sdk-version ${suffix}`);
+	assert.equal(status({ VERSION: "2.0.0" }, suspect, unexpectedPath), `osdy-auth/v1 sdk=2.0.0 stage=sdk-version ${suffix}`);
 	assert.equal(status({ VERSION: version }, suspect, () => { throw new Error("private directory error"); }),
 		`osdy-auth/v1 sdk=0.99.1 stage=inspection-exception ${suffix}`);
 	assert.equal(resolvePiRuntimeAuth(version, ctx, path)?.backend, backend);
@@ -177,8 +177,8 @@ test("preserves the exact Pi 1.6.0 and 0.99.1 fingerprints", () => {
 	assert.equal(resolvePiRuntimeAuth("0.99.1", ctx, path), undefined);
 });
 
-for (const VERSION of ["1.6.1", "1.7.0", "1.8.0", "1.9.0"]) {
-	test(`recognizes the exact Pi ${VERSION} bundle without relaxing store and backend checks`, () => {
+for (const VERSION of ["1.6.1", "1.6.2", "1.6.99", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.10.1", "1.11.0", "1.9999.9999"]) {
+	test(`recognizes the stable Pi ${VERSION} bundle without relaxing store and backend checks`, () => {
 		const { ctx, backend, store } = bundledFixture();
 		const sdk = { VERSION };
 		const snapshot = JSON.stringify({ [provider]: oauth, anthropic: { type: "oauth", access: "unrelated" } });
@@ -205,7 +205,7 @@ for (const VERSION of ["1.6.1", "1.7.0", "1.8.0", "1.9.0"]) {
 	});
 }
 
-test("rejects adjacent unknown Pi 1.9.1 and 1.10.0 bundles", () => {
+test("rejects Pi outside stable 1.x >= 1.6.0 before inspecting the bundled owner", () => {
 	const { ctx, backend, store } = bundledFixture();
 	let inspections = 0;
 	let locks = 0;
@@ -213,24 +213,30 @@ test("rejects adjacent unknown Pi 1.9.1 and 1.10.0 bundles", () => {
 	const snapshot = backend.current = JSON.stringify({ [provider]: oauth });
 	const context = { get modelRegistry() { inspections++; return ctx.modelRegistry; } };
 	const unexpectedPath = () => assert.fail("unsupported SDK must not resolve the agent path");
-	for (const VERSION of ["1.9.1", "1.10.0"]) {
+	for (const VERSION of ["1.5.99", "1.0.0", "0.99.2", "2.0.0", "2.10.1"]) {
 		assert.equal(runtimeAuth.describePiRuntimeAuth({ VERSION }, context, unexpectedPath),
 			`osdy-auth/v1 sdk=${VERSION} stage=sdk-version storePath=unchecked backendPath=unchecked`);
 		assert.equal(resolvePiRuntimeAuth(VERSION, context, path), undefined);
 	}
+	for (const VERSION of ["1.10", "1.10.0.0", "01.10.0", "1.010.0", "1.10000.0", "1.10.0-rc.1", "1.10.0-beta", "1.10.0+build", "v1.10.0", " 1.10.0", "1.10.0\n"]) {
+		assert.equal(runtimeAuth.describePiRuntimeAuth({ VERSION }, context, unexpectedPath),
+			"osdy-auth/v1 sdk=unknown stage=sdk-version storePath=unchecked backendPath=unchecked");
+		assert.equal(resolvePiRuntimeAuth(VERSION, context, path), undefined);
+	}
+	assert.equal(runtimeAuth.describePiRuntimeAuth(Object.create({ VERSION: "1.10.0" }), context, unexpectedPath),
+		"osdy-auth/v1 sdk=unknown stage=sdk-version storePath=unchecked backendPath=unchecked");
 	assert.equal(inspections, 0);
 	assert.equal(locks, 0);
 	assert.equal(store.reads, 0);
 	assert.equal(backend.current, snapshot);
 });
 
-test("rejects Pi 1.6.2 and inherited version keys before inspecting the bundled owner", () => {
+test("rejects inherited version keys before inspecting the bundled owner", () => {
 	const { ctx } = bundledFixture();
 	const unexpectedPath = () => assert.fail("unsupported SDK must not resolve the agent path");
-	for (const VERSION of ["1.6.2", "constructor", "toString", "__proto__"]) {
-		const sdk = VERSION === "1.6.2" ? VERSION : "unknown";
+	for (const VERSION of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
 		assert.equal(runtimeAuth.describePiRuntimeAuth({ VERSION }, ctx, unexpectedPath),
-			`osdy-auth/v1 sdk=${sdk} stage=sdk-version storePath=unchecked backendPath=unchecked`);
+			"osdy-auth/v1 sdk=unknown stage=sdk-version storePath=unchecked backendPath=unchecked");
 		assert.equal(resolvePiRuntimeAuth(VERSION, ctx, path), undefined);
 	}
 });
