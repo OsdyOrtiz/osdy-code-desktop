@@ -2624,6 +2624,7 @@ mod tests {
             id: "w1".into(),
             name: name.into(),
             root: "/project".into(),
+            badge: None,
             tabs: vec![protocol::Tab {
                 id: "tab1".into(),
                 title: "Saved".into(),

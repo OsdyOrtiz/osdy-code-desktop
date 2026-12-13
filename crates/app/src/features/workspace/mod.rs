@@ -975,6 +975,7 @@ impl Workspace {
                 id: Self::remote_workspace_id(space),
                 name: space.name.clone(),
                 root: space.root.to_string_lossy().into_owned(),
+                badge: badge::remote_badge(space.badge),
                 tabs: space
                     .tabs
                     .iter()

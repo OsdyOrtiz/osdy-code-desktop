@@ -703,7 +703,9 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 
 **ImageRef:** `{id, mime, size}`, an image of a `user` or `tool` item: `id` is the SHA-256 of its bytes (lowercase hex), `mime` its type detected from the bytes, `size` its byte count; `transcript_image` downloads it (see Images).
 
-**Workspace:** `{id, name, root, tabs: [Tab]}`
+**Workspace:** `{id, name, root, badge?: Badge, tabs: [Tab]}`
+
+**Badge:** `{color?: string, icon?: string}`, what the person chose in the desktop's workspace badge picker. `color` is the chosen theme color as the desktop's current theme draws it, `#RRGGBB` in uppercase hex; it changes when the desktop's theme does. `icon` is the chosen icon's snake_case name (such as `folder`, `rocket`, `map_pin` or `graduation_cap`); a phone that doesn't know a name shows its default. Each attribute appears only when the person set it: an absent `color` means the desktop picks one from the name, and an absent `icon` means it shows the initials, so the phone keeps its own default for that attribute. `badge` is omitted when neither is set, as on older desktops.
 
 **Tab:** `{id, title, started: bool, agents: [Agent], terminals?: [Terminal]}`. A tab split into several agent panes has several agents. A tab restored but not opened has `started: false` and no agents. `terminals` lists the tab's terminal panes, omitted when it has none.
 
