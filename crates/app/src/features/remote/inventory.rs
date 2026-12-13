@@ -1,11 +1,13 @@
 //! GPUI side of inventory and live transcripts. Connection threads never
 //! hold GUI entities; tabs and agents are resolved by runtime id on GPUI.
 
+use std::borrow::Cow;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use gentle_core::pets::PetPackage;
+use gentle_core::pets::{PetLocation, PetPackage};
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
 use gentle_core::remote::pal::{self, Pal};
 use gentle_core::remote::previews::{self, Origin};
@@ -20,6 +22,7 @@ use crate::features::session::SessionView;
 use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
 
+use super::folders::{open_without_following_leaf, opened_path};
 use super::preview::Previews;
 use super::server::{EngramOp, InventoryAsk, InventoryOp, InventoryReply, PalSprite, Shared, lock};
 
@@ -329,7 +332,7 @@ fn read_pal_library(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
                         if !pal::catalog_id(&package.manifest.id) {
                             return None;
                         }
-                        let sprite = PalSprite::new(pets::sprite_file(package).ok()?);
+                        let sprite = PalSprite::new(sprite_file(package).ok()?);
                         (sprite.hash == *hash && pets::valid_preview_atlas(package, &sprite.bytes))
                             .then_some(sprite)
                     }))
@@ -341,6 +344,48 @@ fn read_pal_library(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
             }
         })
         .detach();
+}
+
+/// The phone reads cached package entries, so check the current target and
+/// the opened file before reading any bytes.
+fn sprite_file(package: &PetPackage) -> io::Result<Cow<'static, [u8]>> {
+    let bytes = match &package.location {
+        PetLocation::Builtin(files) => Cow::Borrowed(files.spritesheet),
+        PetLocation::Imported(dir) | PetLocation::Codex(dir) => {
+            let outside = || io::Error::other("the spritesheet is outside its package");
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err(outside());
+            }
+            let root = dir.canonicalize()?;
+            let target = root
+                .join(&package.manifest.spritesheet_path)
+                .canonicalize()?;
+            if !target.starts_with(&root) {
+                return Err(outside());
+            }
+            let file = open_without_following_leaf(&target)?;
+            if opened_path(&file)? != target
+                || !dir.symlink_metadata()?.is_dir()
+                || dir.canonicalize()? != root
+            {
+                return Err(outside());
+            }
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("the spritesheet is not a regular file"));
+            }
+            let mut bytes = Vec::new();
+            file.take(pal::MAX_SPRITE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            Cow::Owned(bytes)
+        }
+    };
+    if bytes.len() as u64 > pal::MAX_SPRITE_BYTES {
+        return Err(io::Error::other(format!(
+            "the spritesheet is over {} bytes",
+            pal::MAX_SPRITE_BYTES
+        )));
+    }
+    Ok(bytes)
 }
 
 fn pal_page(
@@ -368,7 +413,7 @@ fn pal_page(
         let name = &manifest.display_name;
         let end = name.floor_char_boundary(512);
         truncated |= end < name.len();
-        let preview = pets::sprite_file(package).ok().and_then(|bytes| {
+        let preview = sprite_file(package).ok().and_then(|bytes| {
             pets::valid_preview_atlas(package, &bytes)
                 .then(|| pal::Preview::new(PalSprite::new(bytes).hash, manifest.version))
         });
@@ -1167,7 +1212,7 @@ impl PalWatch {
             self.sprite = cx
                 .background_executor()
                 .spawn(async move {
-                    match pets::sprite_file(&package) {
+                    match sprite_file(&package) {
                         Ok(bytes) => Some(Arc::new(PalSprite::new(bytes))),
                         Err(error) => {
                             eprintln!(
@@ -1534,6 +1579,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn terminal_preview_does_not_wait_for_a_newline(cx: &mut gpui::TestAppContext) {
+        let dir = FixtureFolder::new("terminal-preview-no-newline");
+        preview_workspace(cx, dir.join("missing-cwd"));
+        cx.update(|cx| {
+            let agents = list(cx);
+            let tabs = &agents.workspaces[1].tabs;
+            let agent = &tabs[0].agents[0].id;
+            let term = &tabs[2].terminals[0].id;
+            print_in_terminal(term, b"http://localhost:5173/", cx);
+            assert_previews(agent, &["http://localhost:5173/"], cx);
+            print_in_terminal(term, b"canvas", cx);
+            assert_previews(agent, &["http://localhost:5173/canvas"], cx);
+
+            print_in_terminal(term, b" http://localhost:30", cx);
+            assert_previews(
+                agent,
+                &["http://localhost:30", "http://localhost:5173/canvas"],
+                cx,
+            );
+            print_in_terminal(term, b"00/", cx);
+            assert_previews(
+                agent,
+                &["http://localhost:3000/", "http://localhost:5173/canvas"],
+                cx,
+            );
+        });
+    }
+
+    #[gpui::test]
     fn terminal_previews_merge_with_agent_output_by_recency(cx: &mut gpui::TestAppContext) {
         use pi_rpc::Incoming;
 
@@ -1574,12 +1648,14 @@ mod tests {
             print_in_terminal(term, b"Local: \x1b[32", cx);
             print_in_terminal(term, b"mhttp://local", cx);
             assert_previews(agent, &[distinct, agent_first], cx);
-            print_in_terminal(term, b"host:5173/\x1b[0m\r\n", cx);
+            print_in_terminal(term, b"host:5173/\x1b[0m", cx);
             assert_previews(agent, &[terminal_url, distinct], cx);
             assert_previews(other_agent, &[terminal_url], cx);
 
             let agent_latest = "http://LOCALHOST:5173/again";
             print_in_agent(agent_latest, cx);
+            // Completing the unchanged terminal token doesn't make it newer.
+            print_in_terminal(term, b"\r\n", cx);
             assert_previews(agent, &[agent_latest, distinct], cx);
             assert_previews(other_agent, &[terminal_url], cx);
 
@@ -1613,6 +1689,14 @@ mod tests {
     }
 
     fn assert_canvas_preview(cx: &mut gpui::TestAppContext, url: &str, incoming: pi_rpc::Incoming) {
+        assert_canvas_notices(cx, url, |_| vec![incoming]);
+    }
+
+    fn assert_canvas_notices(
+        cx: &mut gpui::TestAppContext,
+        url: &str,
+        records: impl FnOnce(&mut SessionView) -> Vec<pi_rpc::Incoming>,
+    ) {
         use crate::features::browser::CanvasNotice;
         use crate::features::session::SessionEvent;
         use std::cell::RefCell;
@@ -1636,7 +1720,8 @@ mod tests {
             handle
                 .update(cx, |_, window, cx| {
                     session.update(cx, |session, cx| {
-                        session.receive_for_test(vec![incoming], window, cx);
+                        let incoming = records(session);
+                        session.receive_for_test(incoming, window, cx);
                     });
                 })
                 .unwrap();
@@ -1683,6 +1768,40 @@ mod tests {
                 },
             }),
         );
+    }
+
+    #[gpui::test]
+    fn canvas_previews_include_an_advertised_design_canvas_event(cx: &mut gpui::TestAppContext) {
+        use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+        use pi_rpc::{Incoming, UiMethod, UiRequest};
+
+        let url = "http://localhost:4102/test-canvas/d/landing/";
+        let widget = |record: serde_json::Value| {
+            Incoming::Ui(UiRequest {
+                id: "design".into(),
+                timeout: None,
+                method: UiMethod::SetWidget {
+                    key: WIDGET_KEY.into(),
+                    lines: Some(vec![record.to_string()]),
+                    placement: None,
+                },
+            })
+        };
+        assert_canvas_notices(cx, url, |session| {
+            let request = session.expect_desktop_capabilities_for_test();
+            vec![
+                widget(json!({
+                    "schema": SCHEMA, "kind": "response", "requestId": request, "ok": true,
+                    "data": {"schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                        "methods": ["capabilities", "get_design_canvas"], "events": ["design_canvas"]},
+                })),
+                widget(json!({
+                    "schema": SCHEMA, "kind": "event", "seq": 1, "event": "design_canvas",
+                    "data": {"transition": "open", "running": true, "slug": "landing",
+                        "url": url, "connectedClients": 0, "designs": []},
+                })),
+            ]
+        });
     }
 
     #[gpui::test]

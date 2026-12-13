@@ -421,7 +421,6 @@ impl TerminalView {
         self.output
             .lock()
             .previews
-            .urls
             .iter()
             .map(|(order, url)| (order, url.to_owned()))
             .collect()

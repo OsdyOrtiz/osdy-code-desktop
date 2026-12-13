@@ -1320,32 +1320,9 @@ fn validate_remote(top: &Path, name: &str, url: &str) -> Result<(), Failure> {
             "That remote already exists",
         ));
     }
-    // `--get-url` expands insteadOf without connecting. An unsaved remote
-    // cannot use `remote get-url --push`; check Git's effective push rule
-    // against the supplied URL (longest matching prefix, first on a tie).
-    let unavailable = || not_ready("Could not check the remote URL");
-    let config = format!("remote.{name}.url={url}");
-    let fetch = git::git(top, &["-c", &config, "ls-remote", "--get-url", "--", name])
-        .ok_or_else(unavailable)?;
-    if !wire::remote_url(fetch.strip_suffix('\n').unwrap_or(&fetch)) {
-        return Err(invalid());
-    }
-    let rules = git::config_matches(top, r"^url\..*\.pushinsteadof$").ok_or_else(unavailable)?;
-    let mut push = None;
-    for record in rules.split_terminator('\0') {
-        let (key, prefix) = record.split_once('\n').ok_or_else(unavailable)?;
-        let base = key
-            .strip_prefix("url.")
-            .and_then(|s| s.strip_suffix(".pushinsteadof"))
-            .ok_or_else(unavailable)?;
-        if !prefix.is_empty()
-            && let Some(suffix) = url.strip_prefix(prefix)
-            && push.as_ref().is_none_or(|(len, _)| prefix.len() > *len)
-        {
-            push = Some((prefix.len(), format!("{base}{suffix}")));
-        }
-    }
-    if push.is_some_and(|(_, destination)| !wire::remote_url(&destination)) {
+    let effective = git::effective_remote_urls(top, name, url)
+        .ok_or_else(|| not_ready("Could not check the remote URL"))?;
+    if !effective.iter().all(|url| wire::remote_url(url)) {
         return Err(invalid());
     }
     Ok(())

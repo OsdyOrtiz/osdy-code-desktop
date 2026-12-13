@@ -4714,6 +4714,96 @@ mod tests {
         assert_eq!(patch["data"]["items"], json!([]));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn git_worktree_root_preserves_trailing_whitespace() {
+        let fixture = FixtureFolder::new("git-root-whitespace");
+        let root = fixture.join("project ");
+        std::fs::create_dir(&root).unwrap();
+        assert!(
+            pi_rpc::command("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            crate::features::git::toplevel(&root).and_then(|path| path.canonicalize().ok()),
+            Some(root.canonicalize().unwrap())
+        );
+    }
+
+    #[gpui::test]
+    fn git_wire_rejects_empty_push_rewrite_without_editing_config(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-empty-push-rewrite");
+        repo.setup();
+        let config = repo.root.join(".git/config");
+        for key in [
+            "url.file:///nonexistent/.pushInsteadOf",
+            "url.file:///nonexistent/.insteadOf",
+        ] {
+            repo.git(&["config", key, ""]);
+            let before = std::fs::read(&config).unwrap();
+            assert_eq!(
+                (repo.ask(
+                    cx,
+                    "git_action",
+                    json!({"op":"add_remote","name":"other","url":"https://example.invalid/repo"}),
+                ), std::fs::read(&config).unwrap() == before),
+                (json!({"id":"r","error":{"code":"bad_request","message":"Remote URLs must use HTTPS or SSH without embedded credentials"}}), true)
+            );
+            repo.git(&["config", "--unset", key]);
+        }
+    }
+
+    fn assert_file_methods_hide(cx: &mut gpui::TestAppContext, repo: &mut GitPhone, dir: &str) {
+        let path = format!("{dir}/config");
+        assert_eq!(
+            (
+                repo.ask(cx, "read_file", json!({"path":path})),
+                repo.ask(cx, "list_dir", json!({"path":dir})),
+                repo.ask(cx, "list_dir", json!({"path":path})),
+            ),
+            (
+                json!({"id":"r","error":{"code":"not_found","message":format!("No file \"{path}\"")}}),
+                json!({"id":"r","error":{"code":"not_found","message":format!("No folder \"{dir}\"")}}),
+                json!({"id":"r","error":{"code":"not_found","message":format!("No folder \"{path}\"")}}),
+            )
+        );
+    }
+
+    #[gpui::test]
+    fn file_methods_hide_case_variants_of_git_metadata(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "file-variant-metadata");
+        repo.setup();
+        for dir in [".GIT", ".Git"] {
+            std::fs::create_dir_all(repo.root.join("nested").join(dir)).unwrap();
+            repo.write(&format!("nested/{dir}/config"), "fixture");
+        }
+        for dir in [".GIT", ".Git"] {
+            assert_file_methods_hide(cx, &mut repo, dir);
+        }
+        repo.write("nested/visible", "fixture");
+        assert_eq!(
+            repo.result(cx, "list_dir", json!({"path":""})),
+            json!({"entries":[{"name":"visible","kind":"file"}]})
+        );
+    }
+
+    #[gpui::test]
+    fn file_methods_hide_the_actual_git_directory(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "file-actual-metadata");
+        std::fs::create_dir_all(repo.root.join("nested")).unwrap();
+        repo.git(&["-C", "nested", "init", "--separate-git-dir", "metadata"]);
+        assert_file_methods_hide(cx, &mut repo, "metadata");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("metadata", repo.root.join("nested/alias")).unwrap();
+            assert_file_methods_hide(cx, &mut repo, "alias");
+        }
+    }
+
     #[gpui::test]
     fn git_wire_remote_rewrites_and_nonforced_worktree_removal(cx: &mut gpui::TestAppContext) {
         let mut repo = GitPhone::new(cx, "git-remote-worktree-wire");
@@ -4924,6 +5014,24 @@ mod tests {
             json!({"id":"r","result":{"data":data,"offset":1,"total":bytes.len(),"mime":"image/png"}})
         );
         response_error(request(cx, sprite(&hash, bytes.len())), "bad_request");
+        #[cfg(unix)]
+        {
+            let atlas = dir.join("source/atlas.png");
+            let outside = dir.join("outside.png");
+            fs::rename(&atlas, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &atlas).unwrap();
+            assert_eq!(
+                (
+                    request(cx, sprite(&hash, 0)),
+                    request(cx, list())["result"]["pals"][1]["preview"].clone(),
+                ),
+                (
+                    json!({"id":"r","error":{"code":"not_found","message":"Unknown or stale sprite; use the latest pal event's"}}),
+                    Value::Null,
+                )
+            );
+            fs::rename(&outside, &atlas).unwrap();
+        }
         assert_eq!(
             request(cx, select("second-pet")),
             json!({"id":"r","result":{"selectedId":"second-pet"}})

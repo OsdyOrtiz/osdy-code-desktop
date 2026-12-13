@@ -16,12 +16,14 @@ pub(crate) struct PreviewUrls {
 
 impl PreviewUrls {
     pub(crate) fn remember(&mut self, url: &str) {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+        self.remember_at(url, next_order());
+    }
+
+    fn remember_at(&mut self, url: &str, order: u64) {
         let Some(origin) = Origin::parse(url) else {
             return;
         };
-        self.order
-            .insert(origin, NEXT.fetch_add(1, Ordering::Relaxed));
+        self.order.insert(origin, order);
         previews::remember(&mut self.urls, url);
         if self.order.len() > self.urls.len() {
             self.order.retain(|origin, _| {
@@ -39,11 +41,17 @@ impl PreviewUrls {
     }
 }
 
+fn next_order() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Tokenize printable PTY output across reads without storing whole lines or
-/// control strings. Use the agent's detector on each completed token.
+/// control strings. Keep the trailing token provisional until delimited.
 #[derive(Default)]
 pub(super) struct PreviewScan {
-    pub(super) urls: PreviewUrls,
+    urls: PreviewUrls,
+    pending: PreviewUrls,
     token: Vec<u8>,
     oversized: bool,
     escape: Escape,
@@ -82,6 +90,30 @@ impl PreviewScan {
                 _ => Text,
             };
         }
+        self.scan_token();
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.urls.iter().chain(self.pending.iter())
+    }
+
+    fn scan_token(&mut self) {
+        let previous = std::mem::take(&mut self.pending);
+        if !self.oversized
+            && let Ok(text) = std::str::from_utf8(&self.token)
+        {
+            for word in text.split_whitespace() {
+                if let Some(url) = web::loopback_url(word) {
+                    // An unchanged token (including a delimiter arriving in the
+                    // next read) must not become newer than another source.
+                    let order = previous
+                        .iter()
+                        .find_map(|(order, seen)| (seen == url).then_some(order))
+                        .unwrap_or_else(next_order);
+                    self.pending.remember_at(&url, order);
+                }
+            }
+        }
     }
 
     fn push_text(&mut self, byte: u8) {
@@ -93,14 +125,9 @@ impl PreviewScan {
                 b' ' | b'"' | b'\'' | b'`' | b'<' | b'>' | b'(' | b')' | b'{' | b'}' | b',' | b';'
             )
         {
-            if !self.oversized
-                && let Ok(text) = std::str::from_utf8(&self.token)
-            {
-                for word in text.split_whitespace() {
-                    if let Some(url) = web::loopback_url(word) {
-                        self.urls.remember(&url);
-                    }
-                }
+            self.scan_token();
+            for (order, url) in std::mem::take(&mut self.pending).iter() {
+                self.urls.remember_at(url, order);
             }
             self.token.clear();
             self.oversized = false;

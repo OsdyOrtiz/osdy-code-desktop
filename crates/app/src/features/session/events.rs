@@ -215,9 +215,7 @@ impl SessionView {
     }
 
     fn report_design_canvas(&mut self, report: DesignReport, cx: &mut Context<Self>) {
-        if let CanvasNotice::Open { url, .. } = &report.canvas {
-            self.previews.remember(url);
-        }
+        self.remember_design_preview(&report.canvas);
         if report.show {
             cx.emit(SessionEvent::DesignCanvas(report.canvas));
         }

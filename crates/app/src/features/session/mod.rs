@@ -606,6 +606,13 @@ impl SessionView {
     }
 
     #[cfg(test)]
+    pub(crate) fn expect_desktop_capabilities_for_test(&mut self) -> String {
+        let probe = self.desktop.ready(true).sends.remove(0);
+        let _ = self.desktop.outer(probe.generation, true);
+        probe.request.request_id().to_string()
+    }
+
+    #[cfg(test)]
     pub(crate) fn receive_for_test(
         &mut self,
         batch: Vec<pi_rpc::Incoming>,

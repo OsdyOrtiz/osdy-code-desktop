@@ -73,11 +73,18 @@ pub(crate) fn git(cwd: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Read only the config keys the caller needs. Git's status 1, with no
-/// diagnostic, means the expression matched no keys.
-pub(crate) fn config_matches(cwd: &Path, pattern: &str) -> Option<String> {
+/// Read the rewrite rules as seen with the proposed URL in place (including
+/// conditional includes). Status 1 without a diagnostic means no matches.
+fn url_rewrites(cwd: &Path, name: &str, url: &str) -> Option<String> {
     let output = git_command(cwd, &[])
-        .args(["config", "--null", "--get-regexp", pattern])
+        .args([
+            "-c",
+            &format!("remote.{name}.url={url}"),
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^url\..*\.(insteadof|pushinsteadof)$",
+        ])
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -116,21 +123,105 @@ fn walk(cwd: &Path, args: &[&str], stop: Option<&async_channel::Receiver<()>>) -
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn rev_parse_path(cwd: &Path, args: &[&str]) -> Option<PathBuf> {
+    let output = git(cwd, args)?;
+    let path = output.strip_suffix('\n')?;
+    (!path.is_empty()).then(|| crate::features::backend::host_path(cwd, path))
+}
+
 /// The repository's top level for any path inside it.
 pub fn toplevel(cwd: &Path) -> Option<PathBuf> {
-    let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
-    let top = top.trim();
-    (!top.is_empty()).then(|| crate::features::backend::host_path(cwd, top))
+    rev_parse_path(cwd, &["rev-parse", "--show-toplevel"])
+}
+
+pub(crate) fn absolute_git_dir(cwd: &Path) -> Option<PathBuf> {
+    rev_parse_path(cwd, &["rev-parse", "--absolute-git-dir"])
 }
 
 /// Shared mutation identity of a main and its linked worktrees.
 pub(crate) fn common_dir(toplevel: &Path) -> Option<PathBuf> {
-    let path = git(
+    let host = rev_parse_path(
         toplevel,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    let host = crate::features::backend::host_path(toplevel, path.trim_end_matches(['\r', '\n']));
     Some(host.canonicalize().unwrap_or(host))
+}
+
+/// Ask the same Git backend what both transports would use. `get-url`
+/// requires a repository-local remote, so put only the proposed URL and the
+/// applicable rewrite config in a temporary bare repository.
+pub(crate) fn effective_remote_urls(top: &Path, name: &str, url: &str) -> Option<[String; 2]> {
+    let rules = url_rewrites(top, name, url)?;
+    if rules.is_empty() {
+        return Some([url.to_owned(), url.to_owned()]);
+    }
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).ok()?;
+    let dir = std::env::temp_dir().join(format!(
+        "osdy-remote-url-{:032x}",
+        u128::from_ne_bytes(nonce)
+    ));
+    std::fs::create_dir(&dir).ok()?;
+    let dir = Scratch(dir);
+    let there = |path: &Path| crate::features::backend::there(top, path);
+    let git_dir = there(&dir.0);
+    let git_dir_arg = format!("--git-dir={git_dir}");
+    let config = there(&dir.0.join("config"));
+    let global = there(&dir.0.join("no-global-config"));
+    let objects = there(&dir.0.join("objects"));
+    // Feed each rule as an ordered Git config entry. Writing them with
+    // `git config --add` can group keys by subsection and change tie order.
+    let mut overrides = Vec::new();
+    for (index, rule) in rules.split_terminator('\0').enumerate() {
+        let (key, value) = rule.split_once('\n')?;
+        overrides.push((format!("GIT_CONFIG_KEY_{index}"), key));
+        overrides.push((format!("GIT_CONFIG_VALUE_{index}"), value));
+    }
+    let count = (overrides.len() / 2).to_string();
+    let mut env = vec![
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", &global),
+        ("GIT_CONFIG_COUNT", count.as_str()),
+        ("GIT_CONFIG_PARAMETERS", ""),
+        ("GIT_COMMON_DIR", &git_dir),
+        ("GIT_OBJECT_DIRECTORY", &objects),
+    ];
+    env.extend(overrides.iter().map(|(key, value)| (key.as_str(), *value)));
+    let run = |args: &[&str]| {
+        let mut command = git_command(top, &env);
+        let output = command
+            .arg(&git_dir_arg)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output.status.success().then_some(output.stdout)
+    };
+    run(&["init", "--bare", "--template="])?;
+    run(&[
+        "config",
+        "--file",
+        &config,
+        "--add",
+        "remote.check.url",
+        url,
+    ])?;
+    let read = |args: &[&str]| {
+        let output = String::from_utf8(run(args)?).ok()?;
+        Some(output.strip_suffix('\n')?.to_owned())
+    };
+    Some([
+        read(&["remote", "get-url", "--", "check"])?,
+        read(&["remote", "get-url", "--push", "--", "check"])?,
+    ])
 }
 
 /// The checkout folder name, only when `cwd` is inside a linked worktree.

@@ -9,6 +9,7 @@ use gentle_core::remote::folders::{self, Entry, Folder, Kind};
 use gentle_core::remote::protocol::ErrorCode;
 
 use crate::features::files::{FileView, list_dir};
+use crate::features::git;
 
 use super::server::InventoryReply;
 
@@ -23,22 +24,35 @@ pub(super) fn list(root: &Path, path: &str) -> InventoryReply {
     let Ok(root) = root.canonicalize() else {
         return not_found();
     };
+    if names.iter().any(|name| git_component(name)) {
+        return not_found();
+    }
+    let git_dirs = git_dirs(&root);
     let mut dir = root.clone();
+    if !visible(&root, &dir, &git_dirs) {
+        return not_found();
+    }
     for name in names {
         if !listed(&dir, true, |display, _| display == name) {
             return not_found();
         }
         dir.push(name);
+        if canonical_inside(&root, &dir, &git_dirs).is_none() {
+            return not_found();
+        }
     }
-    let Some(dir) = canonical_inside(&root, &dir) else {
+    let Some(dir) = canonical_inside(&root, &dir, &git_dirs) else {
         return not_found();
     };
-    InventoryReply::Folder(Folder::bounded(list_dir(&dir, false).into_iter().map(
-        |entry| Entry {
-            name: entry.name,
-            kind: if entry.is_dir { Kind::Dir } else { Kind::File },
-        },
-    )))
+    InventoryReply::Folder(Folder::bounded(
+        list_dir(&dir, false)
+            .into_iter()
+            .filter(|entry| !git_component(&entry.name) && visible(&root, &entry.path, &git_dirs))
+            .map(|entry| Entry {
+                name: entry.name,
+                kind: if entry.is_dir { Kind::Dir } else { Kind::File },
+            }),
+    ))
 }
 
 fn listed(dir: &Path, is_dir: bool, matches: impl Fn(&str, &Path) -> bool) -> bool {
@@ -47,9 +61,41 @@ fn listed(dir: &Path, is_dir: bool, matches: impl Fn(&str, &Path) -> bool) -> bo
         .any(|entry| entry.is_dir == is_dir && matches(&entry.name, &entry.path))
 }
 
-fn canonical_inside(root: &Path, path: &Path) -> Option<PathBuf> {
+fn git_component(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
+fn git_dirs(cwd: &Path) -> Vec<PathBuf> {
+    [git::absolute_git_dir(cwd), git::common_dir(cwd)]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect()
+}
+
+fn visible(root: &Path, path: &Path, git_dirs: &[PathBuf]) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        !relative
+            .components()
+            .any(|part| part.as_os_str().to_str().is_some_and(git_component))
+    }) && !git_dirs.iter().any(|git_dir| path.starts_with(git_dir))
+}
+
+fn canonical_inside(root: &Path, path: &Path, git_dirs: &[PathBuf]) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
-    path.starts_with(root).then_some(path)
+    visible(root, &path, git_dirs).then_some(path)
+}
+
+pub(super) fn open_without_following_leaf(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A replaced leaf must not be followed or block on a named pipe.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 pub(super) fn read(root: &Path, path: &str) -> InventoryReply {
@@ -65,19 +111,16 @@ pub(super) fn read(root: &Path, path: &str) -> InventoryReply {
     let Ok(root) = cwd.canonicalize() else {
         return not_found();
     };
-    let Some(target) = file_target(&cwd, &root, &names) else {
+    if names.iter().any(|name| git_component(name)) {
+        return not_found();
+    }
+    let git_dirs = git_dirs(&root);
+    let target_now = || file_target(&cwd, &root, &names, &git_dirs);
+    let Some(target) = target_now() else {
         return not_found();
     };
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // A replaced leaf must not be followed or block on a named pipe.
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let Ok(file) = options.open(&target) else {
-        return if file_target(&cwd, &root, &names).as_ref() == Some(&target) {
+    let Ok(file) = open_without_following_leaf(&target) else {
+        return if target_now().as_ref() == Some(&target) {
             unreadable()
         } else {
             not_found()
@@ -92,7 +135,7 @@ pub(super) fn read(root: &Path, path: &str) -> InventoryReply {
     let Ok(opened) = opened_path(&file) else {
         return unreadable();
     };
-    if opened != target || file_target(&cwd, &root, &names).as_ref() != Some(&target) {
+    if opened != target || target_now().as_ref() != Some(&target) {
         return not_found();
     }
     match FileView::read_prefix(file, meta.len()) {
@@ -101,7 +144,10 @@ pub(super) fn read(root: &Path, path: &str) -> InventoryReply {
     }
 }
 
-fn file_target(cwd: &Path, root: &Path, names: &[&str]) -> Option<PathBuf> {
+fn file_target(cwd: &Path, root: &Path, names: &[&str], git_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if !visible(root, root, git_dirs) {
+        return None;
+    }
     let mut lexical = root.to_path_buf();
     let mut resolved = lexical.clone();
     let mut links = 40;
@@ -118,10 +164,13 @@ fn file_target(cwd: &Path, root: &Path, names: &[&str]) -> Option<PathBuf> {
         }
         lexical.push(name);
         resolved = resolve_target(cwd, root, resolved, Path::new(name), is_dir, &mut links)?;
+        if !visible(root, &resolved, git_dirs) {
+            return None;
+        }
     }
     // The filesystem must agree with the walk's resolved target, including
     // path semantics such as a link target ending in a directory separator.
-    let actual = canonical_inside(root, &lexical)?;
+    let actual = canonical_inside(root, &lexical, git_dirs)?;
     (actual == resolved && fs::metadata(&lexical).ok()?.is_file()).then_some(actual)
 }
 
@@ -146,7 +195,7 @@ fn resolve_target(
             _ => return None,
         };
         let entry = dir.join(name);
-        if !listed(&dir, want_dir, |_, child| child == entry) {
+        if git_component(name) || !listed(&dir, want_dir, |_, child| child == entry) {
             return None;
         }
         let kind = fs::symlink_metadata(&entry).ok()?.file_type();
@@ -173,13 +222,13 @@ fn resolve_target(
 
 // Verify the object we will read, not just the name passed to open.
 #[cfg(target_os = "linux")]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd as _;
     fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 #[cfg(target_os = "macos")]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _};
 
@@ -193,7 +242,7 @@ fn opened_path(file: &File) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::{
         ffi::OsStringExt as _,
