@@ -540,6 +540,7 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
         | Method::SetReviewMode { agent_id, .. }
         | Method::ConfirmReviewMode { agent_id, .. }
         | Method::GetJobOutput { agent_id, .. }
+        | Method::GetSubagentActivity { agent_id, .. }
         | Method::CancelJob { agent_id, .. } => agent_id,
         _ => unreachable!("only agent control methods are dispatched here"),
     };
@@ -552,6 +553,10 @@ fn control(method: Method, answer: std::sync::mpsc::Sender<InventoryReply>, cx: 
             let reply = match method {
                 Method::GetJobOutput { job_id, .. } => {
                     session.remote_job_output(job_id, answer, cx);
+                    return;
+                }
+                Method::GetSubagentActivity { subagent_id, .. } => {
+                    session.remote_subagent_activity(subagent_id, answer, cx);
                     return;
                 }
                 Method::SetPermissionMode { mode, .. } => {

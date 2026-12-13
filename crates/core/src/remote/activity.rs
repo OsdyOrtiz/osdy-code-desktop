@@ -3,11 +3,14 @@
 use serde::Serialize;
 
 use super::wire::{head_slice, tail};
+use crate::activity::{Thread, ThreadItem};
 use crate::tools::TodoTask;
+use crate::transcript::{Item, steps::StepKind};
 
 const LIST_LIMIT: usize = 32;
 pub(super) const FIELD_LIMIT: usize = 512;
 const OUTPUT_LINES: usize = 20;
+const SUBAGENT_TOOLS: usize = 40;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Activity {
@@ -23,6 +26,9 @@ pub struct Activity {
 pub struct Subagent {
     pub id: String,
     pub name: String,
+    /// The helper's short task title, never its prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -82,7 +88,10 @@ impl Activity {
             }
             bound_text(&mut row.name, cut);
             bound_text(&mut row.status, cut);
-            for text in [&mut row.model, &mut row.last_step].into_iter().flatten() {
+            for text in [&mut row.label, &mut row.model, &mut row.last_step]
+                .into_iter()
+                .flatten()
+            {
                 bound_text(text, cut);
             }
             Some(row)
@@ -122,6 +131,150 @@ impl Activity {
             truncated,
         }
     }
+}
+
+impl Activity {
+    /// Whether `id` is one of the subagents this activity lists.
+    pub fn lists_subagent(&self, id: &str) -> bool {
+        self.subagents.iter().any(|row| row.id == id)
+    }
+}
+
+/// A subagent's tool steps for the phone, reduced to category and state.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentActivity {
+    subagent_id: String,
+    tools: Vec<SubagentTool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SubagentTool {
+    kind: ToolKind,
+    state: ToolState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ToolKind {
+    Read,
+    Search,
+    Edit,
+    Command,
+    Delegate,
+    Web,
+    Other,
+}
+
+impl ToolKind {
+    /// The desktop's own step category ([`StepKind`]), never the name.
+    fn of(name: &str) -> Self {
+        match StepKind::of(name) {
+            StepKind::Read => Self::Read,
+            StepKind::Search => Self::Search,
+            StepKind::Edit => Self::Edit,
+            StepKind::Command => Self::Command,
+            StepKind::Delegate => Self::Delegate,
+            StepKind::Web => Self::Web,
+            StepKind::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ToolState {
+    Running,
+    Done,
+    Error,
+}
+
+impl SubagentActivity {
+    /// Keep only `thread`'s tool steps, the last [`SUBAGENT_TOOLS`], each as
+    /// the desktop's step category and its state: no name, argument, output
+    /// or text leaves. `truncated`: the source held more than it sent.
+    pub fn from_thread(subagent_id: &str, thread: &Thread, truncated: bool) -> Self {
+        let mut tools: Vec<SubagentTool> = thread
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ThreadItem::Tool {
+                    name,
+                    running,
+                    is_error,
+                    ..
+                } => Some(SubagentTool {
+                    kind: ToolKind::of(name),
+                    state: match (running, is_error) {
+                        (true, _) => ToolState::Running,
+                        (false, true) => ToolState::Error,
+                        (false, false) => ToolState::Done,
+                    },
+                }),
+                _ => None,
+            })
+            .collect();
+        let cut = tools.len().saturating_sub(SUBAGENT_TOOLS);
+        tools.drain(..cut);
+        Self {
+            subagent_id: subagent_id.to_owned(),
+            tools,
+            truncated: truncated || thread.dropped > 0 || cut > 0,
+        }
+    }
+}
+
+/// The titles the agent itself gave its helpers, by task id, in one pass
+/// over the conversation: the explicit `label` argument of each of its
+/// successful `subagent_run` / `subagent_continue` calls, bound to the task
+/// that call's own result names (`details.gentleAgents.taskId`; a
+/// continuation's `task_id` argument is its predecessor and binds nothing).
+/// Gentle Shell's own task label falls back to the prompt's first sentence,
+/// so it is never used. A bound call without a usable label, or calls that
+/// disagree, leave the task without one.
+pub fn explicit_labels(items: &[Item]) -> std::collections::HashMap<String, String> {
+    use crate::transcript::ToolStatus;
+
+    let mut bound: std::collections::HashMap<&str, Option<&str>> = Default::default();
+    for item in items {
+        let Item::Tool {
+            name,
+            args,
+            status: ToolStatus::Done,
+            details,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if !matches!(name.as_str(), "subagent_run" | "subagent_continue") {
+            continue;
+        }
+        let Some(task_id) = details["gentleAgents"]["taskId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let label = args["label"]
+            .as_str()
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        bound
+            .entry(task_id)
+            .and_modify(|seen| {
+                if *seen != label {
+                    *seen = None;
+                }
+            })
+            .or_insert(label);
+    }
+    bound
+        .into_iter()
+        .filter_map(|(id, label)| Some((id.to_owned(), label?.to_owned())))
+        .collect()
 }
 
 fn bounded_list<T, U>(
@@ -191,6 +344,7 @@ mod tests {
         let agent = |id: &str, elapsed_ms: Option<u64>| Subagent {
             id: id.into(),
             name: "reviewer".into(),
+            label: elapsed_ms.map(|_| "Review the login flow".into()),
             status: "running".into(),
             model: elapsed_ms.map(|_| "model".into()),
             last_step: Some("running".into()),
@@ -237,7 +391,7 @@ mod tests {
             json!({
                 "subagents": [
                     {"id":"a","name":"reviewer","status":"running","lastStep":"running"},
-                    {"id":"b","name":"reviewer","status":"running","model":"model","lastStep":"running","elapsedMs":42},
+                    {"id":"b","name":"reviewer","label":"Review the login flow","status":"running","model":"model","lastStep":"running","elapsedMs":42},
                 ],
                 "jobs": [
                     {"id":"j1","label":"cargo test","status":"running","startedAt":1234},
@@ -291,6 +445,211 @@ mod tests {
             cut
         );
         assert_eq!(to_value(Activity::bounded([], [], &[], true)).unwrap(), cut);
+    }
+
+    fn tool(name: &str, running: bool, is_error: bool) -> ThreadItem {
+        ThreadItem::Tool {
+            name: name.into(),
+            args: "{\"path\":\"PRIVATE-SENTINEL-args\"}".into(),
+            running,
+            is_error,
+            output: Some("PRIVATE-SENTINEL-output".into()),
+        }
+    }
+
+    #[test]
+    fn a_subagent_label_keeps_its_first_512_bytes_and_marks_the_cut() {
+        let row = |label: &str| Subagent {
+            id: "task-2".into(),
+            name: "worker".into(),
+            label: Some(label.into()),
+            status: "running".into(),
+            model: None,
+            last_step: None,
+            elapsed_ms: None,
+        };
+        let fits = to_value(Activity::bounded([row(&"a".repeat(512))], [], &[], false)).unwrap();
+        assert_eq!(fits["subagents"][0]["label"], "a".repeat(512));
+        assert_eq!(fits.get("truncated"), None);
+        let cut = to_value(Activity::bounded(
+            [row(&("a".repeat(511) + "é"))],
+            [],
+            &[],
+            false,
+        ))
+        .unwrap();
+        assert_eq!(cut["subagents"][0]["label"], "a".repeat(511));
+        assert_eq!(cut["subagents"][0]["name"], "worker");
+        assert_eq!(cut["truncated"], true);
+    }
+
+    fn run(label: serde_json::Value, details: serde_json::Value) -> Item {
+        Item::Tool {
+            call_id: "call".into(),
+            name: "subagent_run".into(),
+            args: json!({"agent": "explore", "task": "PRIVATE-SENTINEL-prompt", "label": label}),
+            status: crate::transcript::ToolStatus::Done,
+            output: "Started explore as task".into(),
+            images: Vec::new(),
+            details,
+            duration_ms: None,
+        }
+    }
+
+    fn continued(from: &str, label: &str, details: serde_json::Value) -> Item {
+        Item::Tool {
+            call_id: "cont".into(),
+            name: "subagent_continue".into(),
+            args: json!({"task_id": from, "prompt": "PRIVATE-SENTINEL-prompt", "label": label}),
+            status: crate::transcript::ToolStatus::Done,
+            output: "Started explore as task".into(),
+            images: Vec::new(),
+            details,
+            duration_ms: None,
+        }
+    }
+
+    fn bound(task_id: &str) -> serde_json::Value {
+        // The installed producer's `taskDetails`: its own `label` is the
+        // prompt's first sentence when the call gave none.
+        json!({"gentleAgents": {"taskId": task_id, "agent": "explore", "status": "running",
+            "label": "PRIVATE-SENTINEL-prompt"}})
+    }
+
+    #[test]
+    fn explicit_labels_come_only_from_the_agents_own_bound_run_calls() {
+        let mut items = vec![
+            run(json!("  Map the auth module "), bound("task-a")),
+            // No explicit label: the result's derived label is not used.
+            run(serde_json::Value::Null, bound("task-b")),
+            run(json!("   "), bound("task-c")),
+            run(json!(42), bound("task-d")),
+            // Conflicting calls bound to one task.
+            run(json!("First"), bound("task-e")),
+            run(json!("Second"), bound("task-e")),
+            // Malformed or missing results bind nothing.
+            run(json!("Orphan"), serde_json::Value::Null),
+            run(json!("Numeric"), json!({"gentleAgents": {"taskId": 7}})),
+            run(json!("Blank id"), json!({"gentleAgents": {"taskId": ""}})),
+        ];
+        // Another tool's details never bind a label.
+        items.push(Item::Tool {
+            call_id: "s".into(),
+            name: "subagent_status".into(),
+            args: json!({"task_id": "task-f", "label": "Status"}),
+            status: crate::transcript::ToolStatus::Done,
+            output: String::new(),
+            images: Vec::new(),
+            details: bound("task-f"),
+            duration_ms: None,
+        });
+        // A continuation labels the NEW task its own result names, never
+        // its predecessor.
+        items.push(continued("task-a", "Follow up on auth", bound("task-g")));
+        // A failed call binds nothing, even with a result.
+        let mut failed = run(json!("Failed run"), bound("task-h"));
+        if let Item::Tool { status, .. } = &mut failed {
+            *status = crate::transcript::ToolStatus::Failed;
+        }
+        items.push(failed);
+        let labels = explicit_labels(&items);
+        assert_eq!(
+            labels,
+            [
+                ("task-a".to_string(), "Map the auth module".to_string()),
+                ("task-g".to_string(), "Follow up on auth".to_string()),
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(!format!("{labels:?}").contains("PRIVATE-SENTINEL"));
+        // The same label twice is no conflict.
+        let again = explicit_labels(&[
+            run(json!("Same"), bound("task-a")),
+            run(json!("Same"), bound("task-a")),
+        ]);
+        assert_eq!(again.get("task-a").map(String::as_str), Some("Same"));
+    }
+
+    #[test]
+    fn subagent_activity_keeps_only_tool_categories_and_states() {
+        let thread = Thread {
+            dropped: 0,
+            items: vec![
+                ThreadItem::Text {
+                    text: "PRIVATE-SENTINEL-text".into(),
+                },
+                ThreadItem::Thinking {
+                    text: "PRIVATE-SENTINEL-thinking".into(),
+                },
+                ThreadItem::Note {
+                    text: "PRIVATE-SENTINEL-note".into(),
+                },
+                ThreadItem::Other,
+                tool("read", false, false),
+                tool("grep", false, false),
+                tool("edit", false, true),
+                tool("bash", true, false),
+                tool("subagent_run", false, false),
+                tool("web_fetch", false, false),
+                tool("PRIVATE-SENTINEL-name", true, true),
+            ],
+        };
+        let value = to_value(SubagentActivity::from_thread("task-2", &thread, false)).unwrap();
+        assert_eq!(
+            value,
+            json!({"subagentId":"task-2","tools":[
+                {"kind":"read","state":"done"},
+                {"kind":"search","state":"done"},
+                {"kind":"edit","state":"error"},
+                {"kind":"command","state":"running"},
+                {"kind":"delegate","state":"done"},
+                {"kind":"web","state":"done"},
+                {"kind":"other","state":"running"},
+            ]})
+        );
+        assert!(!value.to_string().contains("PRIVATE-SENTINEL"));
+    }
+
+    #[test]
+    fn subagent_activity_keeps_the_last_40_tools_and_marks_every_cut() {
+        let items = (0..41)
+            .map(|n| tool(if n == 0 { "read" } else { "bash" }, false, false))
+            .collect();
+        let thread = Thread { dropped: 0, items };
+        let value = to_value(SubagentActivity::from_thread("t", &thread, false)).unwrap();
+        let tools = value["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 40);
+        assert!(tools.iter().all(|t| t["kind"] == "command"));
+        assert_eq!(value["truncated"], true);
+
+        let one = |dropped, truncated| {
+            let thread = Thread {
+                dropped,
+                items: vec![tool("read", false, false)],
+            };
+            to_value(SubagentActivity::from_thread("t", &thread, truncated)).unwrap()
+        };
+        assert_eq!(one(0, false).get("truncated"), None);
+        assert_eq!(one(3, false)["truncated"], true);
+        assert_eq!(one(0, true)["truncated"], true);
+    }
+
+    #[test]
+    fn activity_lists_only_its_own_subagents() {
+        let row = |id: &str| Subagent {
+            id: id.into(),
+            name: "worker".into(),
+            label: None,
+            status: "running".into(),
+            model: None,
+            last_step: None,
+            elapsed_ms: None,
+        };
+        let activity = Activity::bounded([row("task-2"), row("")], [], &[], false);
+        assert!(activity.lists_subagent("task-2"));
+        assert!(!activity.lists_subagent("task-3"));
+        assert!(!activity.lists_subagent(""));
     }
 
     #[test]

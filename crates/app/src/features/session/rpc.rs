@@ -340,6 +340,42 @@ impl SessionView {
         }
     }
 
+    /// One redacted read of a helper this session's remote activity lists;
+    /// any other id is not this session's to read.
+    pub(crate) fn remote_subagent_activity(
+        &mut self,
+        id: String,
+        reply: std::sync::mpsc::Sender<crate::features::remote::InventoryReply>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::InventoryReply;
+        use gentle_core::remote::protocol::ErrorCode;
+
+        if !self.remote_activity().lists_subagent(&id) {
+            let _ = reply.send(InventoryReply::Error(
+                ErrorCode::NotFound,
+                format!("No subagent {id}"),
+            ));
+            return;
+        }
+        let read = if self.remote_ready() {
+            self.desktop.remote_subagent_activity(id, reply.clone())
+        } else {
+            Err(ErrorCode::NotReady)
+        };
+        match read {
+            Ok(applied) => self.apply_output(applied, cx),
+            Err(code) => {
+                let message = if code == ErrorCode::Unsupported {
+                    "This agent does not offer subagent activity"
+                } else {
+                    "Subagent activity is not ready"
+                };
+                let _ = reply.send(InventoryReply::Error(code, message.into()));
+            }
+        }
+    }
+
     /// Send an owed job output or thread read once the channel is free.
     pub(super) fn sync_output(&mut self, cx: &mut Context<Self>) {
         let applied = self.desktop.output_pump();

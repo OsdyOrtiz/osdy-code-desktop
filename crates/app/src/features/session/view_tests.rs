@@ -422,6 +422,164 @@ fn the_activity_tab_reads_a_thread_the_widget_did_not_publish(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn remote_subagent_activity_answers_only_for_this_sessions_listed_helpers(cx: &mut TestAppContext) {
+    use crate::features::remote::InventoryReply;
+    use gentle_core::remote::protocol::ErrorCode;
+
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    let ask = |id: &str, view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        let (reply, replies) = std::sync::mpsc::channel();
+        view.update(cx, |view, cx| {
+            view.remote_subagent_activity(id.into(), reply, cx)
+        });
+        match replies.try_recv() {
+            Ok(InventoryReply::Error(code, message)) => Some((code, message)),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        ask("task-elsewhere", &view, cx),
+        Some((ErrorCode::NotFound, "No subagent task-elsewhere".into()))
+    );
+    // Listed, but this tab has no live backend: fail closed, read nothing.
+    assert_eq!(
+        ask("agent-1", &view, cx),
+        Some((ErrorCode::NotReady, "Subagent activity is not ready".into()))
+    );
+    view.update(cx, |view, _| {
+        assert!(view.desktop.session().pending().is_none());
+        assert!(view.desktop.output().thread().is_none());
+    });
+}
+
+/// The agent's own `subagent_run` / `subagent_continue` call through the
+/// transcript's real event path, as the installed gentle-agents extension
+/// ends it: `result.details.gentleAgents` names the task the call started,
+/// and its `label` is the prompt's first sentence when the call gave none.
+fn helper_call(view: &mut SessionView, name: &str, args: Value, task_id: &str) {
+    let call = format!("call-{name}-{task_id}");
+    view.transcript.apply(&json!({
+        "type": "tool_execution_start", "toolCallId": call, "toolName": name, "args": args,
+    }));
+    view.transcript.apply(&json!({
+        "type": "tool_execution_end", "toolCallId": call, "toolName": name, "isError": false,
+        "result": {
+            "content": [{"type": "text", "text": format!("Started as task {task_id}")}],
+            "details": {"gentleAgents": {"taskId": task_id, "agent": "worker",
+                "status": "running", "label": "PRIVATE-SENTINEL-prompt first sentence"}},
+        },
+    }));
+}
+
+fn remote_subagents(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Value {
+    view.read_with(cx, |view, _| {
+        serde_json::to_value(view.remote_activity()).unwrap()["subagents"].clone()
+    })
+}
+
+#[gpui::test]
+fn remote_activity_never_sends_a_widget_title_alone(cx: &mut TestAppContext) {
+    // The widget's label is Gentle Shell's: the prompt's first sentence (cut
+    // or not) when the agent gave none, so it is never sent by itself.
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.activity.agents = gentle_core::activity::parse(&[json!({
+            "schema": gentle_core::activity::SCHEMA,
+            "summary": {"running": 3},
+            "tasks": [
+                {"summary": {"id": "task-a", "agent": "explore", "status": "running",
+                    "label": "PRIVATE-SENTINEL-prompt first sentence",
+                    "prompt": "PRIVATE-SENTINEL-prompt first sentence. More."}},
+                {"summary": {"id": "task-b", "agent": "worker", "status": "running",
+                    "label": "PRIVATE-SENTINEL-prompt cut…", "prompt": "PRIVATE-SENTINEL-prompt cut off here"}},
+                {"summary": {"id": "task-c", "agent": "worker", "status": "running",
+                    "prompt": "PRIVATE-SENTINEL-prompt"}},
+            ],
+        })
+        .to_string()]);
+    });
+    let rows = remote_subagents(&view, cx);
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0]["name"], "explore");
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.get("label").is_none())
+    );
+    assert!(!rows.to_string().contains("PRIVATE-SENTINEL"));
+}
+
+#[gpui::test]
+fn remote_activity_sends_the_label_the_agents_own_call_bound_to_the_helper(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open(&[], cx);
+    assert_eq!(remote_subagents(&view, cx)[0].get("label"), None);
+    view.update(cx, |view, _| {
+        view.activity.agents = gentle_core::activity::parse(&[json!({
+            "schema": gentle_core::activity::SCHEMA,
+            "summary": {"running": 1},
+            "tasks": [{"summary": {"id": "agent-1", "agent": "worker", "status": "running",
+                "label": "PRIVATE-SENTINEL-prompt first sentence"}}],
+        })
+        .to_string()]);
+        // Bound to another helper, or without an explicit label: nothing.
+        helper_call(
+            view,
+            "subagent_run",
+            json!({"agent": "worker", "task": "PRIVATE-SENTINEL-prompt", "label": "Other work"}),
+            "agent-2",
+        );
+        helper_call(
+            view,
+            "subagent_run",
+            json!({"agent": "worker", "task": "PRIVATE-SENTINEL-prompt"}),
+            "agent-1",
+        );
+    });
+    assert_eq!(remote_subagents(&view, cx)[0].get("label"), None);
+
+    // A blank explicit label says nothing either.
+    view.update(cx, |view, _| {
+        view.transcript.items.clear();
+        helper_call(
+            view,
+            "subagent_run",
+            json!({"agent": "worker", "task": "PRIVATE-SENTINEL-prompt", "label": "   "}),
+            "agent-1",
+        );
+    });
+    assert_eq!(remote_subagents(&view, cx)[0].get("label"), None);
+
+    // A continuation of agent-1 that started agent-1-next: its label names
+    // the new task, never agent-1.
+    view.update(cx, |view, _| {
+        view.transcript.items.clear();
+        helper_call(
+            view,
+            "subagent_continue",
+            json!({"task_id": "agent-1", "prompt": "PRIVATE-SENTINEL-prompt", "label": "Not mine"}),
+            "agent-1-next",
+        );
+    });
+    assert_eq!(remote_subagents(&view, cx)[0].get("label"), None);
+
+    view.update(cx, |view, _| {
+        helper_call(
+            view,
+            "subagent_run",
+            json!({"agent": "worker", "task": "PRIVATE-SENTINEL-prompt", "label": " Write the parser "}),
+            "agent-1",
+        );
+    });
+    let rows = remote_subagents(&view, cx);
+    assert_eq!(rows[0]["label"], "Write the parser");
+    assert_eq!(rows[0]["name"], "worker");
+    assert!(!rows.to_string().contains("PRIVATE-SENTINEL"));
+}
+
+#[gpui::test]
 fn a_helper_in_the_agents_chip_opens_its_activity(cx: &mut TestAppContext) {
     let (view, cx) = open(&[], cx);
     view.update(cx, |_, cx| cx.notify());
