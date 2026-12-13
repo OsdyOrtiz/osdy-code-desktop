@@ -16,6 +16,7 @@ use super::engram;
 use super::folders;
 use super::genui;
 use super::git::Git;
+use super::git_detail;
 use super::images;
 use super::pal::Pal;
 use super::profiles;
@@ -212,6 +213,7 @@ pub enum Method {
         agent_id: String,
         path: String,
     },
+    Git(git_detail::Request),
     ReadFile {
         agent_id: String,
         path: String,
@@ -672,6 +674,9 @@ impl Method {
                 }
                 Self::ReadFile { agent_id, path }
             }
+            "git_status" | "git_diff" | "git_log" | "git_commit" | "git_refs" | "git_action" => {
+                Self::Git(git_detail::parse(name, params)?)
+            }
             "engram_memories" => {
                 let (agent_id, query) =
                     engram::parse_memories(params).map_err(|message| bad(&message))?;
@@ -1108,6 +1113,8 @@ pub enum ErrorCode {
     NotFound,
     NotReady,
     StaleRequest,
+    GitFailed,
+    GitConflict,
     Unsupported,
     Unauthorized,
     PairingRefused,

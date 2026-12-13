@@ -179,6 +179,10 @@ pub enum InventoryOp {
         agent_id: String,
         path: String,
     },
+    Git {
+        request: gentle_core::remote::git_detail::Request,
+        request_id: String,
+    },
     ListPals(Option<usize>),
     SelectPal(String),
     CatalogSprite(String),
@@ -239,7 +243,7 @@ pub enum InventoryReply {
     ReviewSet(protocol::ReviewSet),
     JobOutput(gentle_core::remote::activity::JobOutput),
     Folder(gentle_core::remote::folders::Folder),
-    FilePreview(gentle_core::remote::folders::FilePreview),
+    FilePreview(crate::features::files::CheckedPreview),
     PalCatalog(pal::Catalog),
     PalSelected(String),
     CatalogSprite(Option<PalSprite>),
@@ -264,6 +268,7 @@ pub enum InventoryReply {
     /// The surface accepted edits left, or the extension's reason for
     /// refusing them.
     GenuiOutcome(Result<gentle_core::genui::Snapshot, String>),
+    Git(Result<serde_json::Value, super::git::Failure>),
     Following {
         agent_id: String,
         transcript: TranscriptSlot,
@@ -1211,9 +1216,18 @@ fn answer(
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
             (inventory_frame(&request.id, reply, follows), None)
         }
-        (true, Method::GenuiEvent { agent_id, event }) => {
-            // The extension's answer can take seconds: don't hold the socket.
-            let op = InventoryOp::GenuiEvent { agent_id, event };
+        (true, method @ (Method::GenuiEvent { .. } | Method::Git(_))) => {
+            // The extension's answer and Git commands can take time: don't hold the socket.
+            let op = match method {
+                Method::GenuiEvent { agent_id, event } => {
+                    InventoryOp::GenuiEvent { agent_id, event }
+                }
+                Method::Git(request_data) => InventoryOp::Git {
+                    request: request_data,
+                    request_id: request.id.clone(),
+                },
+                _ => unreachable!(),
+            };
             let device = device.as_deref().unwrap();
             let Some((reply, deadline)) = queue_inventory(op, device, &identity.shared, stop)
             else {
@@ -1544,7 +1558,7 @@ fn inventory_frame(
                 result
             }
         }
-        InventoryReply::FilePreview(preview) => protocol::result(request_id, &preview),
+        InventoryReply::FilePreview(checked) => protocol::result(request_id, &checked.preview),
         InventoryReply::PalCatalog(catalog) => protocol::result(request_id, &catalog),
         InventoryReply::PalSelected(id) => protocol::result(request_id, &json!({"selectedId": id})),
         InventoryReply::CatalogSprite(_) => unreachable!("only pal_sprite asks for the sheet"),
@@ -1561,6 +1575,10 @@ fn inventory_frame(
         }
         InventoryReply::GenuiOutcome(outcome) => {
             gentle_core::remote::genui::outcome_frame(request_id, outcome)
+        }
+        InventoryReply::Git(Ok(value)) => bounded(request_id, &value, "Git results"),
+        InventoryReply::Git(Err(failure)) => {
+            protocol::error(id, failure.code, &failure.message, failure.data)
         }
         InventoryReply::Error(code, message) => protocol::error(id, code, &message, None),
         InventoryReply::Image(_) | InventoryReply::AgentFolder(_) => {
@@ -4014,19 +4032,6 @@ mod tests {
             ),
             json!({"id":"r","result":{"entries":(0..500).map(|i| json!({"name":format!("a{i:03}"),"kind":"file"})).collect::<Vec<_>>(),"truncated":true}})
         );
-        for method in [
-            "git_status",
-            "git_diff",
-            "git_log",
-            "git_commit",
-            "git_refs",
-            "git_action",
-        ] {
-            response_error(
-                request(cx, json!({"id":"r","method":method})),
-                "unknown_method",
-            );
-        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::ffi::OsStrExt as _;
@@ -4061,6 +4066,699 @@ mod tests {
         }
         assert_eq!(fs::read(root.join("src/hello.txt")).unwrap(), b"hello\n");
         assert_eq!(fs::read(root.join(".git/hidden")).unwrap(), b"fixture\n");
+    }
+
+    struct GitPhone {
+        phone: Client,
+        requests: async_channel::Receiver<InventoryAsk>,
+        bridge: super::super::Bridge,
+        _server: Server,
+        dir: FixtureFolder,
+        root: PathBuf,
+        agent: String,
+    }
+
+    impl GitPhone {
+        fn new(cx: &mut gpui::TestAppContext, name: &str) -> Self {
+            use crate::features::workspace::with_remote_test_workspace;
+
+            let dir = folder(name);
+            let root = dir.join("project");
+            let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+            let (server, _, _, _) = start_with_inventory(&dir, tx);
+            let bridge = cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::shared::themes::init(cx);
+                crate::features::browser::init(cx);
+                crate::features::hydration::init(cx);
+                crate::features::active_break::init(cx);
+                cx.set_reduce_motion(true);
+                super::super::Bridge::with_push_sender(cx, None, Arc::new(|_| unreachable!()))
+            });
+            let (agent_tx, agent_rx) = mpsc::channel();
+            let cwd = root.join("nested");
+            with_remote_test_workspace(cx, cwd.clone(), vec![], move |workspace, window, cx| {
+                let scope = window.window_handle().window_id().as_u64();
+                let owner = &workspace.remote_workspaces(scope, cx)[1];
+                let started = workspace
+                    .resume_remote_tab(&owner.id, cwd.join("unused.jsonl"), window, cx)
+                    .unwrap();
+                agent_tx.send(started.agent_ids[0].clone()).unwrap();
+            });
+            let agent = agent_rx.try_recv().unwrap();
+            let phone = authenticate(&server);
+            Self {
+                phone,
+                requests,
+                bridge,
+                _server: server,
+                dir,
+                root,
+                agent,
+            }
+        }
+
+        fn setup(&self) {
+            std::fs::create_dir_all(self.root.join("nested")).unwrap();
+            self.git(&["init", "--initial-branch=main"]);
+            self.git(&["config", "user.name", "Fixture"]);
+            self.git(&["config", "user.email", "fixture@example.invalid"]);
+            self.git(&["config", "commit.gpgsign", "false"]);
+            self.git(&["config", "tag.gpgsign", "false"]);
+            self.git(&["config", "core.hooksPath", ".git/no-hooks"]);
+            // Stash's clean step must not remove the nested agent cwd.
+            self.write(".git/info/exclude", "/nested/keep\n");
+            self.write("nested/keep", "");
+        }
+
+        fn write(&self, name: &str, body: &str) {
+            std::fs::write(self.root.join(name), body).unwrap();
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .current_dir(&self.root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+
+        fn ask(&mut self, cx: &mut gpui::TestAppContext, method: &str, mut params: Value) -> Value {
+            if params.get("agentId").is_none() {
+                params["agentId"] = json!(self.agent);
+            }
+            request_through_app(
+                cx,
+                &mut self.phone,
+                &self.requests,
+                &self.bridge.shared,
+                json!({"id":"r","method":method,"params":params}),
+            )
+        }
+
+        fn result(&mut self, cx: &mut gpui::TestAppContext, method: &str, params: Value) -> Value {
+            let frame = self.ask(cx, method, params);
+            assert_eq!(frame["id"], "r", "{frame}");
+            assert!(frame.to_string().len() <= MAX_FRAME);
+            assert!(frame.get("error").is_none(), "{method}: {frame}");
+            frame["result"].clone()
+        }
+
+        fn action(&mut self, cx: &mut gpui::TestAppContext, params: Value) {
+            assert_eq!(self.result(cx, "git_action", params), json!({}));
+        }
+    }
+
+    #[gpui::test]
+    fn git_wire_reads_page_and_validate_selectors(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-reads-wire");
+        response_error(
+            repo.ask(cx, "git_status", json!({"agentId":"missing"})),
+            "not_found",
+        );
+        response_error(repo.ask(cx, "git_status", json!({})), "not_found");
+        repo.setup();
+        let unborn = repo.result(cx, "git_status", json!({}));
+        assert_eq!(
+            unborn["head"],
+            json!({"branch":"main","oid":null,"upstream":null,"ahead":0,"behind":0,"dirty":false})
+        );
+        assert_eq!(unborn["entries"], json!([]));
+        assert_eq!(unborn["inProgress"], Value::Null);
+        assert!(unborn["lfs"].is_boolean());
+        assert_eq!(
+            repo.result(cx, "git_log", json!({})),
+            json!({"scope":"head","total":0,"commits":[]})
+        );
+        response_error(repo.ask(cx, "git_commit", json!({})), "not_found");
+        repo.write("a.txt", "old\n");
+        repo.write("b.txt", "old\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "root"]);
+        let root = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["branch", "spare"]);
+        repo.write("a.txt", "index\n");
+        repo.git(&["add", "a.txt"]);
+        repo.write("a.txt", "worktree\n");
+        repo.write("b.txt", "other\n");
+        let page = repo.result(cx, "git_status", json!({"limit":1,"extra":true}));
+        assert_eq!(
+            page["entries"],
+            json!([{"path":"a.txt","kind":"tracked","index":"M","worktree":"M","staged":{"added":1,"removed":1},"unstaged":{"added":1,"removed":1}}])
+        );
+        let cursor = &page["nextCursor"];
+        assert_eq!(
+            repo.result(cx, "git_status", json!({"cursor":cursor}))["entries"][0]["path"],
+            "b.txt"
+        );
+        response_error(
+            repo.ask(cx, "git_refs", json!({"kind":"branches","cursor":cursor})),
+            "bad_request",
+        );
+        repo.write(".git/info/attributes", "a.txt diff=blocked\n");
+        repo.git(&["config", "diff.blocked.textconv", "this-should-not-run"]);
+        for (mode, removed, added) in [
+            ("head", "old", "worktree"),
+            ("staged", "old", "index"),
+            ("unstaged", "index", "worktree"),
+            ("commit", "/dev/null", "old"),
+        ] {
+            let mut params = json!({"path":"a.txt","mode":mode});
+            if mode == "commit" {
+                params["commit"] = json!(root);
+            }
+            let diff = repo.result(cx, "git_diff", params);
+            assert_eq!(diff["kind"], "text");
+            let patch = diff["patch"].as_str().unwrap();
+            let removed = if mode == "commit" {
+                "--- /dev/null\n".into()
+            } else {
+                format!("-{removed}\n")
+            };
+            assert!(patch.contains(&removed), "{patch}");
+            assert!(patch.ends_with(&format!("+{added}\n")), "{patch}");
+        }
+        let page = repo.result(cx, "git_commit", json!({"limit":1}));
+        assert_eq!(page["hash"], root);
+        assert_eq!(page["message"], "root");
+        assert_eq!(
+            page["files"],
+            json!([{"path":"a.txt","status":"A","added":1,"removed":0}])
+        );
+        let cursor = &page["nextCursor"];
+        let tail = repo.result(cx, "git_commit", json!({"cursor":cursor}));
+        assert_eq!(tail["files"][0]["path"], "b.txt");
+        assert!(tail.get("nextCursor").is_none());
+        repo.git(&["commit", "-m", "second"]);
+        response_error(
+            repo.ask(cx, "git_commit", json!({"cursor":cursor})),
+            "bad_request",
+        );
+        let log = repo.result(cx, "git_log", json!({"limit":1,"mode":"first_parent"}));
+        assert_eq!(log["total"], 2);
+        assert_eq!(log["commits"][0]["subject"], "second");
+        let log = repo.result(
+            cx,
+            "git_log",
+            json!({"cursor":log["nextCursor"],"mode":"first_parent"}),
+        );
+        assert_eq!(log["commits"][0]["hash"], root);
+        assert!(log.get("nextCursor").is_none());
+        let refs = repo.result(cx, "git_refs", json!({"kind":"branches","limit":1}));
+        let tail = repo.result(
+            cx,
+            "git_refs",
+            json!({"kind":"branches","cursor":refs["nextCursor"]}),
+        );
+        let mut branches = [&refs["entries"][0]["name"], &tail["entries"][0]["name"]];
+        branches.sort_by_key(|name| name.as_str());
+        assert_eq!(branches, [&json!("main"), &json!("spare")]);
+        let before = repo.result(cx, "git_status", json!({}));
+        for (method, params) in [
+            ("git_action", json!({"op":"stage","paths":["../a.txt"]})),
+            ("git_action", json!({"op":"switch_branch","branch":"-f"})),
+            ("git_action", json!({"op":"not_an_op"})),
+            ("git_diff", json!({"path":".git/config","mode":"head"})),
+            ("git_status", json!({"limit":101})),
+        ] {
+            response_error(repo.ask(cx, method, params), "bad_request");
+        }
+        assert_eq!(repo.result(cx, "git_status", json!({})), before);
+        repo.write("large.txt", &"payload\n".repeat(25_000));
+        let large = repo.result(cx, "git_diff", json!({"path":"large.txt","mode":"head"}));
+        let patch = large["patch"].as_str().unwrap();
+        assert!(patch.contains("@@ -0,0 +1,25000 @@\n"));
+        assert!(patch.ends_with("+payload\n"));
+        assert!(patch.len() <= 128 * 1024);
+        assert_eq!(large["truncated"], true);
+        repo.write("binary.txt", "one\0two");
+        assert_eq!(
+            repo.result(
+                cx,
+                "git_diff",
+                json!({"path":"binary.txt","mode":"unstaged"})
+            ),
+            json!({"kind":"binary"})
+        );
+        repo.write("literal[1]", "literal\n");
+        repo.write("literal1", "other\n");
+        let literal = repo.result(cx, "git_diff", json!({"path":"literal[1]","mode":"head"}));
+        assert!(literal["patch"].as_str().unwrap().contains("+literal\n"));
+        assert!(!literal["patch"].as_str().unwrap().contains("+other\n"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.root.join("b.txt"), repo.root.join("link")).unwrap();
+            let diff = repo.result(cx, "git_diff", json!({"path":"link","mode":"head"}));
+            assert!(!diff["patch"].as_str().unwrap().contains("+other\n"));
+        }
+    }
+
+    #[gpui::test]
+    fn git_wire_mutates_changes_branches_and_stashes(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-changes-wire");
+        repo.setup();
+        repo.write("a", "root\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["entries"][0]["index"],
+            "A"
+        );
+        repo.action(cx, json!({"op":"unstage","paths":["a"]}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["entries"][0]["kind"],
+            "untracked"
+        );
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"commit","summary":"root"}));
+        let root = repo.result(cx, "git_commit", json!({}))["hash"].clone();
+        repo.write("a", "dirty\n");
+        repo.write("extra", "untracked\n");
+        repo.action(cx, json!({"op":"stage_tracked"}));
+        let status = repo.result(cx, "git_status", json!({}));
+        assert_eq!(status["entries"][0]["index"], "M");
+        assert_eq!(status["entries"][1]["kind"], "untracked");
+        repo.action(cx, json!({"op":"unstage_all"}));
+        repo.action(cx, json!({"op":"discard","path":"a","side":"unstaged"}));
+        repo.action(cx, json!({"op":"discard","path":"extra","side":"unstaged"}));
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "root\n"
+        );
+        assert!(!repo.root.join("extra").exists());
+        repo.action(cx, json!({"op":"create_branch","name":"spare","at":root}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["branch"],
+            "spare"
+        );
+        repo.action(cx, json!({"op":"switch_branch","branch":"main"}));
+        repo.action(cx, json!({"op":"delete_branch","branch":"spare"}));
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"branches"}))["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        repo.write("a", "first\n");
+        repo.action(cx, json!({"op":"stash_push","message":"first"}));
+        let first = repo.result(cx, "git_refs", json!({"kind":"stashes"}))["entries"][0].clone();
+        repo.write("a", "second\n");
+        repo.action(cx, json!({"op":"stash_push","message":"second"}));
+        let before = repo.result(cx, "git_refs", json!({"kind":"stashes"}));
+        let stale = repo.ask(
+            cx,
+            "git_action",
+            json!({"op":"stash_drop","name":first["name"],"hash":first["hash"]}),
+        );
+        response_error(stale, "not_found");
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"stashes"})),
+            before
+        );
+        let second = &before["entries"][0];
+        let first = &before["entries"][1];
+        repo.action(
+            cx,
+            json!({"op":"stash_apply","name":first["name"],"hash":first["hash"]}),
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "first\n"
+        );
+        repo.action(cx, json!({"op":"discard","path":"a","side":"unstaged"}));
+        repo.action(
+            cx,
+            json!({"op":"stash_drop","name":first["name"],"hash":first["hash"]}),
+        );
+        repo.action(
+            cx,
+            json!({"op":"stash_pop","name":second["name"],"hash":second["hash"]}),
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "second\n"
+        );
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"stashes"}))["entries"],
+            json!([])
+        );
+        let bare = repo.dir.join("origin.git");
+        repo.git(&["init", "--bare", bare.to_str().unwrap()]);
+        repo.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"commit_push","summary":"published"}));
+        let published = repo.result(cx, "git_commit", json!({}));
+        assert_eq!(published["message"], "published");
+        assert_eq!(
+            published["hash"],
+            repo.git(&[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/main"
+            ])
+        );
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["upstream"],
+            "origin/main"
+        );
+        repo.write("a", "again\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"commit","summary":"another commit"}));
+        repo.action(cx, json!({"op":"push"}));
+        assert_eq!(
+            repo.git(&["rev-parse", "HEAD"]),
+            repo.git(&[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/main"
+            ])
+        );
+        repo.git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            repo.dir.join("missing.git").to_str().unwrap(),
+        ]);
+        repo.write("a", "stays committed\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        let failed = repo.ask(
+            cx,
+            "git_action",
+            json!({"op":"commit_push","summary":"retained"}),
+        );
+        assert_eq!(failed["error"]["code"], "git_failed");
+        assert_eq!(failed["error"]["data"], json!({"completed":"commit"}));
+        assert_eq!(
+            repo.result(cx, "git_commit", json!({}))["message"],
+            "retained"
+        );
+    }
+
+    #[gpui::test]
+    fn git_wire_history_network_and_conflict_actions(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-history-wire");
+        repo.setup();
+        repo.write("a", "root\n");
+        repo.git(&["add", "a"]);
+        repo.git(&["commit", "-m", "root"]);
+        let root = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["switch", "-c", "feature"]);
+        repo.write("a", "feature\n");
+        repo.git(&["commit", "-am", "feature", "-m", "body"]);
+        let feature = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["switch", "main"]);
+        repo.write("a", "main\n");
+        repo.git(&["commit", "-am", "main"]);
+        let main = repo.git(&["rev-parse", "HEAD"]);
+        let conflict = |repo: &mut GitPhone, cx: &mut gpui::TestAppContext| {
+            let response = repo.ask(
+                cx,
+                "git_action",
+                json!({"op":"cherry_pick","commit":feature}),
+            );
+            assert_eq!(response["id"], "r");
+            assert_eq!(response["error"]["code"], "git_conflict", "{response}");
+            assert!(!response["error"]["message"].as_str().unwrap().is_empty());
+            assert_eq!(
+                response["error"]["data"],
+                json!({"inProgress":"cherry_pick","hasConflicts":true})
+            );
+        };
+        conflict(&mut repo, cx);
+        repo.action(cx, json!({"op":"abort","operation":"cherry_pick"}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["oid"],
+            main
+        );
+        conflict(&mut repo, cx);
+        repo.write("a", "resolved\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"continue","operation":"cherry_pick"}));
+        assert_eq!(
+            repo.result(cx, "git_commit", json!({}))["message"],
+            "feature\n\nbody"
+        );
+        repo.action(cx, json!({"op":"reword","subject":"resolved"}));
+        let reworded = repo.result(cx, "git_commit", json!({}));
+        assert_eq!(reworded["message"], "resolved\n\nbody");
+        repo.action(cx, json!({"op":"revert","commit":reworded["hash"]}));
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "main\n"
+        );
+        repo.action(
+            cx,
+            json!({"op":"reset","commit":root,"mode":"keep_changes"}),
+        );
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["entries"][0]["worktree"],
+            "M"
+        );
+        repo.action(
+            cx,
+            json!({"op":"reset","commit":root,"mode":"discard_changes"}),
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.root.join("a")).unwrap(),
+            "root\n"
+        );
+        let bare = repo.dir.join("origin.git");
+        repo.git(&["init", "--bare", bare.to_str().unwrap()]);
+        repo.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        repo.git(&["push", "-u", "origin", "main"]);
+        repo.git(&["push", "origin", "feature:main"]);
+        repo.action(cx, json!({"op":"fetch"}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["behind"],
+            1
+        );
+        repo.action(cx, json!({"op":"pull","mode":"ff_only"}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["oid"],
+            feature
+        );
+        repo.action(
+            cx,
+            json!({"op":"create_tag","name":"v1","at":root,"message":"release"}),
+        );
+        repo.action(cx, json!({"op":"push_tag","tag":"v1"}));
+        repo.action(cx, json!({"op":"delete_tag","tag":"v1"}));
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"tags"}))["entries"],
+            json!([])
+        );
+        assert_eq!(
+            repo.git(&[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "v1^{commit}"
+            ]),
+            root
+        );
+        repo.git(&["push", "origin", "feature:refs/heads/tracking"]);
+        repo.action(cx, json!({"op":"fetch"}));
+        repo.action(
+            cx,
+            json!({"op":"checkout_remote","branch":"origin/tracking"}),
+        );
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["upstream"],
+            "origin/tracking"
+        );
+        repo.action(cx, json!({"op":"checkout_detached","commit":root}));
+        assert_eq!(
+            repo.result(cx, "git_status", json!({}))["head"]["branch"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn git_wire_needs_pairing_and_waits_without_blocking_the_socket() {
+        let dir = folder("git-wait-wire");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let mut guest = connect(&server);
+        for method in [
+            "git_status",
+            "git_diff",
+            "git_log",
+            "git_commit",
+            "git_refs",
+            "git_action",
+        ] {
+            send(&mut guest, json!({"id":"r","method":method}));
+            response_error(reply(&mut guest), "unauthorized");
+        }
+        let mut phone = authenticate(&server);
+        send(
+            &mut phone,
+            json!({"id":"fetch","method":"git_action","params":{"agentId":"a1","op":"fetch"}}),
+        );
+        let fetch = next_ask(&requests);
+        assert!(matches!(fetch.op, InventoryOp::Git { .. }));
+        assert!(fetch.begin_scan());
+        send(&mut phone, follow_request("other", "unsubscribe", "a1"));
+        assert_eq!(reply(&mut phone), json!({"id":"other","result":{}}));
+        fetch
+            .answer
+            .send(InventoryReply::Git(Ok(json!({}))))
+            .unwrap();
+        assert_eq!(reply(&mut phone), json!({"id":"fetch","result":{}}));
+    }
+
+    #[gpui::test]
+    fn git_wire_mutation_refreshes_the_existing_subscription(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-patch-wire");
+        repo.setup();
+        repo.write("a", "root\n");
+        repo.action(cx, json!({"op":"stage","paths":["a"]}));
+        repo.action(cx, json!({"op":"commit","summary":"root"}));
+        let commit = repo.result(cx, "git_commit", json!({}))["hash"].clone();
+        assert_eq!(repo.result(cx, "subscribe", json!({})), json!({}));
+        let snapshot = reply(&mut repo.phone);
+        assert_eq!(snapshot["event"], "snapshot");
+        assert_eq!(
+            snapshot["data"]["git"],
+            json!({"branch":"main","changes":[]})
+        );
+        let shared = repo.bridge.shared.clone();
+        let _watch = cx.update(|cx| {
+            cx.spawn(async move |cx| super::super::inventory::watch(cx, shared).await)
+        });
+        repo.action(
+            cx,
+            json!({"op":"create_branch","name":"updated","at":commit}),
+        );
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(gentle_core::remote::inventory::INVENTORY_INTERVAL);
+        cx.run_until_parked();
+        let patch = reply(&mut repo.phone);
+        assert_eq!(patch["event"], "patch");
+        assert_eq!(
+            patch["data"]["git"],
+            json!({"branch":"updated","changes":[]})
+        );
+        assert_eq!(patch["data"]["items"], json!([]));
+    }
+
+    #[gpui::test]
+    fn git_wire_remote_rewrites_and_nonforced_worktree_removal(cx: &mut gpui::TestAppContext) {
+        let mut repo = GitPhone::new(cx, "git-remote-worktree-wire");
+        repo.setup();
+        repo.write("a", "root\n");
+        repo.git(&["add", "a"]);
+        repo.git(&["commit", "-m", "root"]);
+        for url in [
+            "/tmp/another",
+            "ext::command",
+            "https://secret@example.invalid/repo",
+            "ssh://git:secret@example.invalid/repo",
+            "C:/local/repo",
+            "https://example.invalid/repo?token=secret",
+        ] {
+            response_error(
+                repo.ask(
+                    cx,
+                    "git_action",
+                    json!({"op":"add_remote","name":"other","url":url}),
+                ),
+                "bad_request",
+            );
+        }
+        repo.git(&[
+            "config",
+            "url.file:///nonexistent/.insteadOf",
+            "https://rewritten.invalid/",
+        ]);
+        repo.git(&[
+            "config",
+            "url.file:///nonexistent/.pushInsteadOf",
+            "https://push-rewritten.invalid/",
+        ]);
+        for url in [
+            "https://rewritten.invalid/repo",
+            "https://push-rewritten.invalid/repo",
+        ] {
+            response_error(
+                repo.ask(
+                    cx,
+                    "git_action",
+                    json!({"op":"add_remote","name":"other","url":url}),
+                ),
+                "bad_request",
+            );
+        }
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"remotes"}))["entries"],
+            json!([])
+        );
+        repo.action(
+            cx,
+            json!({"op":"add_remote","name":"other","url":"ssh://git@example.invalid/repo"}),
+        );
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"remotes"}))["entries"],
+            json!([{"name":"other"}])
+        );
+        let linked = repo.dir.join("linked");
+        repo.git(&["worktree", "add", "-b", "linked", linked.to_str().unwrap()]);
+        let worktrees = repo.result(cx, "git_refs", json!({"kind":"worktrees"}));
+        let path = &worktrees["entries"][1]["path"];
+        assert_eq!(worktrees["entries"][1]["branch"], "linked");
+        std::fs::write(linked.join("a"), "uncommitted\n").unwrap();
+        response_error(
+            repo.ask(
+                cx,
+                "git_action",
+                json!({"op":"remove_worktree","path":path,"deleteBranch":"linked"}),
+            ),
+            "git_failed",
+        );
+        assert_eq!(
+            std::fs::read_to_string(linked.join("a")).unwrap(),
+            "uncommitted\n"
+        );
+        std::fs::write(linked.join("a"), "root\n").unwrap();
+        repo.action(
+            cx,
+            json!({"op":"remove_worktree","path":path,"deleteBranch":"linked"}),
+        );
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"worktrees"}))["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            repo.result(cx, "git_refs", json!({"kind":"branches"}))["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let prune = repo.result(cx, "git_refs", json!({"kind":"worktree_prune"}));
+        assert_eq!(prune, json!({"kind":"worktree_prune","entries":[]}));
+        repo.action(
+            cx,
+            json!({"op":"prune_worktrees","entries":prune["entries"]}),
+        );
     }
 
     #[gpui::test]

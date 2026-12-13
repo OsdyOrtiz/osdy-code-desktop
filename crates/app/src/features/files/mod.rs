@@ -12,6 +12,7 @@ mod refs;
 mod tree;
 mod viewer;
 
+pub(crate) use changes::generate_message;
 pub use changes::{ChangesEvent, ChangesView};
 pub(crate) use listing::list_dir;
 pub use mermaid::{
@@ -21,6 +22,7 @@ pub use mermaid::{
     renderer as diagram_renderer,
 };
 pub use tree::{FileTreeEvent, FileTreeView, REVEAL};
+pub(crate) use viewer::{CheckedPreview, PatchComparison, file_patch, untracked_patch};
 pub use viewer::{EmbeddedImages, FileView, offline_image};
 
 use std::path::{Path, PathBuf};

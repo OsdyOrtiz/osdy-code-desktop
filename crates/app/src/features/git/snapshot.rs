@@ -73,7 +73,9 @@ fn count_lines(path: &Path) -> Option<u64> {
 
 fn count_lines_in(cache: &FileCache<Option<u64>>, path: &Path) -> Option<u64> {
     const LIMIT: u64 = 4 * 1024 * 1024;
-    let meta = std::fs::metadata(path).ok()?;
+    // A Git link is not the target file. In particular a remote refresh
+    // must not make the compact count read an untracked link outside Git.
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > LIMIT {
         return None;
     }

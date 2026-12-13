@@ -10,6 +10,7 @@ pub mod engram;
 pub mod folders;
 pub mod genui;
 pub mod git;
+pub mod git_detail;
 pub mod images;
 pub mod inventory;
 pub mod pairing;

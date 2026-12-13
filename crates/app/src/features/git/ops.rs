@@ -110,7 +110,7 @@ pub fn reword_head(toplevel: &Path, message: &str) -> GitResult<()> {
 
 /// A commit's full message.
 pub fn message(toplevel: &Path, hash: &str) -> Option<String> {
-    git(toplevel, &["log", "-1", "--format=%B", hash]).map(|m| m.trim_end().to_string())
+    git(toplevel, &["log", "-1", "--format=%B", hash, "--"]).map(|m| m.trim_end().to_string())
 }
 
 /// The files `hash` changed against its first parent.

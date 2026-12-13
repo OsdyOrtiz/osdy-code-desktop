@@ -85,17 +85,21 @@ fn parse_track(track: &str) -> (u32, u32, bool) {
 pub struct Stash {
     /// `stash@{0}`: what apply/pop/drop take.
     pub name: String,
+    pub hash: String,
     /// The branch it was made on, when git recorded one.
     pub branch: Option<String>,
     pub message: String,
 }
 
-/// Parse `git stash list --format=%gd%x00%gs`: `stash@{0}\0On main: msg`
-/// or `stash@{1}\0WIP on main: abc1234 subject`.
+/// The stash selector and object id are from the same reflog record.
+pub const STASH_FORMAT: &str = "--format=%gd%x00%H%x00%gs";
+
+/// Parse `git stash list` with [`STASH_FORMAT`].
 pub fn parse_stashes(raw: &str) -> Vec<Stash> {
     raw.lines()
         .filter_map(|line| {
-            let (name, subject) = line.split_once('\0')?;
+            let (name, rest) = line.split_once('\0')?;
+            let (hash, subject) = rest.split_once('\0')?;
             let (branch, message) = subject
                 .strip_prefix("WIP on ")
                 .or_else(|| subject.strip_prefix("On "))
@@ -103,6 +107,7 @@ pub fn parse_stashes(raw: &str) -> Vec<Stash> {
                 .map_or((None, subject), |(b, m)| (Some(b.to_string()), m));
             Some(Stash {
                 name: name.to_string(),
+                hash: hash.to_string(),
                 branch,
                 message: message.to_string(),
             })
@@ -369,10 +374,11 @@ mod tests {
 
     #[test]
     fn stash_list_messages_and_branches() {
-        let raw = "stash@{0}\0On main: half-done refactor\nstash@{1}\0WIP on feature/x: abc1234 feat: thing\nstash@{2}\0autostash\n";
+        let raw = "stash@{0}\0hash0\0On main: half-done refactor\nstash@{1}\0hash1\0WIP on feature/x: abc1234 feat: thing\nstash@{2}\0hash2\0autostash\n";
         let stashes = parse_stashes(raw);
         assert_eq!(stashes.len(), 3);
         assert_eq!(stashes[0].name, "stash@{0}");
+        assert_eq!(stashes[0].hash, "hash0");
         assert_eq!(stashes[0].branch.as_deref(), Some("main"));
         assert_eq!(stashes[0].message, "half-done refactor");
         assert_eq!(stashes[1].branch.as_deref(), Some("feature/x"));

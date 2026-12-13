@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use gentle_core::git::refs::{
-    HeadInfo, REF_FORMAT, RefKind, RefsSnapshot, Worktree, WorktreeStatus, mark_current_worktree,
-    parse_left_right, parse_refs, parse_stashes, parse_submodules, parse_worktree_prune,
-    parse_worktrees, worktree_path,
+    HeadInfo, REF_FORMAT, RefKind, RefsSnapshot, STASH_FORMAT, Stash, Worktree, WorktreeStatus,
+    mark_current_worktree, parse_left_right, parse_refs, parse_stashes, parse_submodules,
+    parse_worktree_prune, parse_worktrees, worktree_path,
 };
 use gentle_core::git::status::parse_status_v2;
 
@@ -96,9 +96,7 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
         commits,
         dirty: !status.entries.is_empty(),
     };
-    let stashes = git(toplevel, &["stash", "list", "--format=%gd%x00%gs"])
-        .map(|raw| parse_stashes(&raw))
-        .unwrap_or_default();
+    let stashes = stashes(toplevel);
     let mut worktrees = list_worktrees(toplevel);
     mark_current_worktree(&mut worktrees, toplevel);
     for tree in &mut worktrees {
@@ -125,7 +123,13 @@ pub fn refs_snapshot(toplevel: &Path) -> Option<RefsSnapshot> {
     })
 }
 
-fn list_worktrees(cwd: &Path) -> Vec<Worktree> {
+pub(crate) fn stashes(toplevel: &Path) -> Vec<Stash> {
+    git(toplevel, &["stash", "list", STASH_FORMAT])
+        .map(|raw| parse_stashes(&raw))
+        .unwrap_or_default()
+}
+
+pub(crate) fn list_worktrees(cwd: &Path) -> Vec<Worktree> {
     let mut trees = git(cwd, &["worktree", "list", "--porcelain"])
         .map(|raw| parse_worktrees(&raw))
         .unwrap_or_default();
@@ -309,7 +313,11 @@ pub fn remove_worktree(
             &backend::there(main, &preview.roots[preview.index]),
         ],
     )?;
-    Ok(delete.and_then(|branch| run(main, &["branch", "-d", "--", branch]).err()))
+    Ok(delete.and_then(|branch| delete_branch(main, branch).err()))
+}
+
+pub(crate) fn delete_branch(toplevel: &Path, branch: &str) -> GitResult<()> {
+    run(toplevel, &["branch", "-d", "--", branch]).map(drop)
 }
 
 /// List exactly what Git would prune without modifying the repository.

@@ -20,6 +20,7 @@ pub mod ops;
 mod refs;
 mod snapshot;
 
+pub(crate) use changes::default_remote;
 pub use changes::{
     commit, discard, last_commit_message, push, stage, stage_tracked, staged_diff, stash_count,
     stash_push, unstage, unstage_all, work_tree,
@@ -33,11 +34,13 @@ pub use gentle_core::git::status::{
 pub(in crate::features) use log::tests::branched_repo;
 pub use log::{History, Scope, earlier, history, history_mode};
 pub(in crate::features) use log::{graph_mode_from, save_graph_mode_to};
+pub(crate) use log::{in_progress, remote_names};
 pub use refs::{
     DIRTY_WORKTREE, StashAction, WorktreeRemoval, add_worktree, checkout_remote,
     default_worktree_path, linked_worktree_label, preview_prune_worktrees, prune_worktrees,
     refs_snapshot, remove_worktree, stash, worktree_removal,
 };
+pub(crate) use refs::{delete_branch, list_worktrees, stashes};
 pub use snapshot::snapshot;
 
 fn git_command(cwd: &Path, env: &[(&str, &str)]) -> std::process::Command {
@@ -58,7 +61,7 @@ fn git_command(cwd: &Path, env: &[(&str, &str)]) -> std::process::Command {
     command
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     let mut command = git_command(cwd, &[]);
     command
         .args(args)
@@ -68,6 +71,21 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Read only the config keys the caller needs. Git's status 1, with no
+/// diagnostic, means the expression matched no keys.
+pub(crate) fn config_matches(cwd: &Path, pattern: &str) -> Option<String> {
+    let output = git_command(cwd, &[])
+        .args(["config", "--null", "--get-regexp", pattern])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if output.status.success() || (output.status.code() == Some(1) && output.stderr.is_empty()) {
+        String::from_utf8(output.stdout).ok()
+    } else {
+        None
+    }
 }
 
 /// Stop an in-flight history walk if its dock is hidden.
@@ -103,6 +121,16 @@ pub fn toplevel(cwd: &Path) -> Option<PathBuf> {
     let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
     let top = top.trim();
     (!top.is_empty()).then(|| crate::features::backend::host_path(cwd, top))
+}
+
+/// Shared mutation identity of a main and its linked worktrees.
+pub(crate) fn common_dir(toplevel: &Path) -> Option<PathBuf> {
+    let path = git(
+        toplevel,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let host = crate::features::backend::host_path(toplevel, path.trim_end_matches(['\r', '\n']));
+    Some(host.canonicalize().unwrap_or(host))
 }
 
 /// The checkout folder name, only when `cwd` is inside a linked worktree.

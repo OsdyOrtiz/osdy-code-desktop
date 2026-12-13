@@ -23,14 +23,14 @@ use crate::features::workspace::Workspace;
 use super::preview::Previews;
 use super::server::{EngramOp, InventoryAsk, InventoryOp, InventoryReply, PalSprite, Shared, lock};
 
-fn windows(cx: &App) -> Vec<AnyWindowHandle> {
+pub(super) fn windows(cx: &App) -> Vec<AnyWindowHandle> {
     let mut windows = cx.windows();
     // GPUI's window iteration order isn't part of the inventory.
     windows.sort_unstable_by_key(|handle| handle.window_id().as_u64());
     windows
 }
 
-fn workspace(root: &Root) -> Option<gpui_kit::Entity<Workspace>> {
+pub(super) fn workspace(root: &Root) -> Option<gpui_kit::Entity<Workspace>> {
     root.view().clone().downcast().ok()
 }
 
@@ -452,7 +452,7 @@ fn start_tab(id: &str, cx: &mut App) -> InventoryReply {
     InventoryReply::Error(ErrorCode::NotFound, format!("No tab {id}"))
 }
 
-fn agent_session(
+pub(super) fn agent_session(
     agent_id: &str,
     cx: &App,
 ) -> Option<(AnyWindowHandle, gpui_kit::Entity<SessionView>)> {
@@ -1092,6 +1092,7 @@ pub(super) async fn answer(
                     ref id,
                 } => genui_surfaces(agent_id, id.as_deref(), cx),
                 InventoryOp::GenuiEvent { .. } => return genui_event(ask, cx),
+                InventoryOp::Git { .. } => return super::git::handle(ask, shared.clone(), cx),
                 InventoryOp::AgentFolder { ref agent_id } => match agent_cwd(agent_id, cx) {
                     Some(cwd) => InventoryReply::AgentFolder(cwd),
                     None => no_agent(agent_id),

@@ -206,28 +206,33 @@ enum Banner {
     SaveFailed(Text),
 }
 
+/// The checked handle stays with the preview so Git can count lines on
+/// the same file, without reopening an untrusted path.
+pub(crate) struct CheckedPreview {
+    pub preview: gentle_core::remote::folders::FilePreview,
+    pub file: std::fs::File,
+}
+
 impl FileView {
     /// Read a remote preview from a handle already checked by the caller.
-    pub(crate) fn read_prefix(
-        file: std::fs::File,
-        size: u64,
-    ) -> io::Result<gentle_core::remote::folders::FilePreview> {
+    pub(crate) fn read_prefix(mut file: std::fs::File, size: u64) -> io::Result<CheckedPreview> {
         use gentle_core::remote::folders::FilePreview;
         use std::io::Read as _;
 
         const CAP: usize = 128 * 1024;
         let mut bytes = Vec::new();
-        file.take((CAP + 1) as u64).read_to_end(&mut bytes)?;
+        (&mut file).take((CAP + 1) as u64).read_to_end(&mut bytes)?;
         let truncated = bytes.len() > CAP;
         bytes.truncate(CAP);
-        Ok(match decode_text(bytes, truncated) {
+        let preview = match decode_text(bytes, truncated) {
             Some(text) => FilePreview::Text {
                 text,
                 size,
                 truncated,
             },
             None => FilePreview::Binary { size },
-        })
+        };
+        Ok(CheckedPreview { preview, file })
     }
 
     /// Show `path` in an editor with syntax highlighting and line numbers.
@@ -1955,12 +1960,12 @@ fn load_commit_patch(
     asked: bool,
 ) -> Result<String, Notice> {
     let target = crate::features::backend::there(root, abs);
-    let mut args = match parent {
-        Some(parent) => vec!["diff", "--no-color", "--no-ext-diff", parent, commit],
-        None => vec!["show", "--format=", "--no-color", "--no-ext-diff", commit],
-    };
-    args.extend(["--", target.as_ref()]);
-    let Some(patch) = git(root, &args) else {
+    let Some(patch) = file_patch(
+        root,
+        &target,
+        None,
+        PatchComparison::Commit { commit, parent },
+    ) else {
         return Err(Notice::new(
             IconName::GitBranch,
             "Commit not found",
@@ -1971,25 +1976,68 @@ fn load_commit_patch(
     Ok(patch)
 }
 
+pub(crate) enum PatchComparison<'a> {
+    Head,
+    Staged,
+    Unstaged,
+    Commit {
+        commit: &'a str,
+        parent: Option<&'a str>,
+    },
+}
+
+/// The same literal, plain-text Git patch for both viewers. A rename uses
+/// both paths so Git can keep it as one comparison.
+pub(crate) fn file_patch(
+    root: &Path,
+    path: &str,
+    old_path: Option<&str>,
+    comparison: PatchComparison<'_>,
+) -> Option<String> {
+    let run = |command: &str, extra: &[&str]| {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "--no-optional-locks",
+            "-c",
+            "diff.autoRefreshIndex=false",
+            command,
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
+        if old_path.is_some() {
+            args.push("-M");
+        }
+        args.extend_from_slice(extra);
+        args.extend(["--", path]);
+        args.extend(old_path.filter(|old| *old != path));
+        git(root, &args)
+    };
+    match comparison {
+        PatchComparison::Head => run("diff", &["HEAD"]).or_else(|| {
+            run("diff", &["--cached"])
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| run("diff", &[]))
+        }),
+        PatchComparison::Staged => run("diff", &["--cached"]),
+        PatchComparison::Unstaged => run("diff", &[]),
+        PatchComparison::Commit {
+            commit,
+            parent: Some(parent),
+        } => run("diff", &[parent, commit]),
+        PatchComparison::Commit {
+            commit,
+            parent: None,
+        } => run("show", &["--root", "--format=", commit]),
+    }
+}
+
 /// The unified diff for one file: staged and unstaged changes against HEAD,
 /// or the whole file as added when it is untracked; `asked` loads it past
 /// the soft size limit.
 fn load_patch(root: &Path, abs: &Path, rel: &str, asked: bool) -> Result<String, Notice> {
-    // The path as git reads it where the repository's agents run.
     let target = crate::features::backend::there(root, abs);
-    let diff = |extra: &[&str]| {
-        let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
-        args.extend_from_slice(extra);
-        args.extend(["--", target.as_ref()]);
-        git(root, &args)
-    };
-    // A repository without commits has no HEAD: staged, else unstaged.
-    let tracked = diff(&["HEAD"]).or_else(|| {
-        diff(&["--cached"])
-            .filter(|p| !p.trim().is_empty())
-            .or_else(|| diff(&[]))
-    });
-    let Some(patch) = tracked else {
+    let Some(patch) = file_patch(root, &target, None, PatchComparison::Head) else {
         return Err(Notice::new(
             IconName::GitBranch,
             "Not a git repository",
@@ -2003,6 +2051,7 @@ fn load_patch(root: &Path, abs: &Path, rel: &str, asked: bool) -> Result<String,
     let untracked = git(
         root,
         &[
+            "--literal-pathspecs",
             "status",
             "--porcelain=v1",
             "-z",
@@ -2022,26 +2071,30 @@ fn load_patch(root: &Path, abs: &Path, rel: &str, asked: bool) -> Result<String,
     // Its patch is the file plus a byte a line: the file's size decides.
     patch_fits(fs::metadata(abs).map_or(0, |m| m.len()), asked)?;
     let (text, _) = read_text(abs, true)?;
-    Ok(untracked_patch(rel, &text))
+    Ok(untracked_patch(rel, &text, "100644", None))
 }
 
 /// A git-style patch adding `text` as the new file `path`.
-fn untracked_patch(path: &str, text: &str) -> String {
+pub(crate) fn untracked_patch(
+    path: &str,
+    text: &str,
+    mode: &str,
+    full_lines: Option<u64>,
+) -> String {
     let mut patch = format!(
-        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+        "diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n"
     );
     if text.is_empty() {
         return patch;
     }
-    let lines: Vec<&str> = text.lines().collect();
-    patch.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
-    for line in &lines {
+    let lines = full_lines.unwrap_or_else(|| text.split_terminator('\n').count() as u64);
+    patch.push_str(&format!("@@ -0,0 +1,{lines} @@\n"));
+    for line in text.split_inclusive('\n') {
         patch.push('+');
         patch.push_str(line);
-        patch.push('\n');
     }
-    if !text.ends_with('\n') {
-        patch.push_str("\\ No newline at end of file\n");
+    if full_lines.is_none() && !text.ends_with('\n') {
+        patch.push_str("\n\\ No newline at end of file\n");
     }
     patch
 }
@@ -2176,7 +2229,7 @@ index 3b18e51..a1c2d3e 100644
 
     #[test]
     fn untracked_file_is_all_added() {
-        let patch = untracked_patch("notes/todo.md", "# Todo\n- one\n- two");
+        let patch = untracked_patch("notes/todo.md", "# Todo\n- one\n- two", "100644", None);
         assert!(patch.contains("@@ -0,0 +1,3 @@\n+# Todo\n+- one\n+- two\n\\ No newline"));
         let file = parse_patch(&patch).expect("parses");
         assert_eq!(file.path().as_ref(), "notes/todo.md");
@@ -2187,7 +2240,7 @@ index 3b18e51..a1c2d3e 100644
     #[test]
     fn empty_and_binary_patches_are_notices() {
         assert!(parse_patch("").is_err());
-        assert!(parse_patch(&untracked_patch("empty.txt", "")).is_err());
+        assert!(parse_patch(&untracked_patch("empty.txt", "", "100644", None)).is_err());
         let binary = "diff --git a/logo.png b/logo.png
 index 1111111..2222222 100644
 Binary files a/logo.png and b/logo.png differ
