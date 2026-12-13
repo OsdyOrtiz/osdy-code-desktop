@@ -4009,7 +4009,9 @@ mod tests {
         }
         fs::write(root.join("src/hello.txt"), "hello\n").unwrap();
         fs::write(root.join("empty"), "").unwrap();
-        fs::write(root.join("nul"), b"a\0b").unwrap();
+        // Windows reserves `nul` as a device name.
+        let nul_file = if cfg!(windows) { "contains-nul" } else { "nul" };
+        fs::write(root.join(nul_file), b"a\0b").unwrap();
         fs::write(root.join("invalid"), [b'a', 0xc3]).unwrap();
         let cap = 128 * 1024;
         let text = "x".repeat(cap - 1);
@@ -4030,7 +4032,7 @@ mod tests {
                 json!({"kind":"text","text":"hello\n","size":6}),
             ),
             ("empty", json!({"kind":"text","text":"","size":0})),
-            ("nul", json!({"kind":"binary","size":3})),
+            (nul_file, json!({"kind":"binary","size":3})),
             ("invalid", json!({"kind":"binary","size":2})),
             (
                 "cut",
@@ -4178,6 +4180,8 @@ mod tests {
         fn setup(&self) {
             std::fs::create_dir_all(self.root.join("nested")).unwrap();
             self.git(&["init", "--initial-branch=main"]);
+            // Keep checkout bytes identical to the LF fixtures on every runner.
+            self.git(&["config", "core.autocrlf", "false"]);
             self.git(&["config", "user.name", "Fixture"]);
             self.git(&["config", "user.email", "fixture@example.invalid"]);
             self.git(&["config", "commit.gpgsign", "false"]);
