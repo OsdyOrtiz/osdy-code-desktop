@@ -837,9 +837,13 @@ impl SessionView {
         };
 
         let now = now_ms();
+        // Only the titles the agent's own calls gave, read once per sample:
+        // the widget's label can be the prompt's first sentence.
+        let mut labels = gentle_core::remote::activity::explicit_labels(&self.transcript.items);
         let helpers = self.helpers().into_iter().map(|helper| Subagent {
             id: helper.id().to_owned(),
             name: helper.agent().to_owned(),
+            label: labels.remove(helper.id()),
             status: helper.status().to_owned(),
             model: helper.model().map(str::to_owned),
             last_step: helper.last_step(),
