@@ -387,11 +387,7 @@ impl Studio {
                                                     )
                                                 }),
                                         )
-                                        .on_click(move |_, _, cx| {
-                                            change_settings(cx, |settings| {
-                                                settings.pet = Some(id.clone())
-                                            })
-                                        })
+                                        .on_click(move |_, _, cx| select(&id, cx))
                                 })),
                         )
                         .when(!stacked, |viewport| {
@@ -892,6 +888,10 @@ pub(super) fn confirm_delete(
                 )),
         )
     });
+}
+
+pub(crate) fn select(id: &str, cx: &mut App) {
+    change_settings(cx, |settings| settings.pet = Some(id.to_owned()));
 }
 
 fn change_settings(cx: &mut App, update: impl FnOnce(&mut Settings)) {

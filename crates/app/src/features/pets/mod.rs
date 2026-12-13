@@ -41,7 +41,7 @@ pub(crate) use desktop::{close as close_desktop, is_window as is_desktop_window,
 pub(crate) use activity::signals;
 pub(crate) use activity::{forget, report};
 pub use overlay::{PetOverlay, Turn};
-pub(crate) use screen::Studio;
+pub(crate) use screen::{Studio, select};
 
 /// Key of the app's `settings.json`.
 const KEY: &str = "pets";
@@ -101,6 +101,18 @@ pub(crate) fn sprite_file(package: &PetPackage) -> Result<Cow<'static, [u8]>, St
         return Err(format!("the spritesheet is over {MAX_SPRITE_BYTES} bytes"));
     }
     Ok(bytes)
+}
+
+/// Validate the same bytes that will be offered for a catalog preview; a
+/// package can have changed since the library checked its atlas header.
+pub(crate) fn valid_preview_atlas(package: &PetPackage, bytes: &[u8]) -> bool {
+    let (width, height) = package.manifest.version.atlas_size();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    let mut reader = image::ImageReader::new(Cursor::new(bytes));
+    reader.limits(limits);
+    read_atlas(reader).is_ok_and(|atlas| atlas.dimensions() == (width, height))
 }
 
 pub struct Pets {
@@ -284,6 +296,26 @@ pub(crate) fn add_test_package(path: &Path, cx: &mut App) {
         .unwrap();
     let package = pets::load_package(&dir, pets::PetSource::Codex).unwrap();
     cx.update_global::<Pets, _>(|pets, _| pets.packages.push(package));
+}
+
+#[cfg(test)]
+pub(crate) fn add_remote_catalog_fixtures(cx: &mut App) {
+    cx.update_global::<Pets, _>(|pets, _| {
+        let missing = pets.packages[0].clone();
+        let mut omitted = missing.clone();
+        omitted.manifest.id = "x".repeat(513);
+        pets.packages.push(omitted);
+        for index in 0..50 {
+            let mut row = missing.clone();
+            row.manifest.id = format!("extra-{index:02}");
+            row.manifest.display_name = if index == 0 {
+                format!("{}xé", "é".repeat(255))
+            } else {
+                row.manifest.id.clone()
+            };
+            pets.packages.push(row);
+        }
+    });
 }
 
 /// Pets are off when the app's setup didn't run (views built in tests).

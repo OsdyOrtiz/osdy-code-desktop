@@ -207,6 +207,29 @@ enum Banner {
 }
 
 impl FileView {
+    /// Read a remote preview from a handle already checked by the caller.
+    pub(crate) fn read_prefix(
+        file: std::fs::File,
+        size: u64,
+    ) -> io::Result<gentle_core::remote::folders::FilePreview> {
+        use gentle_core::remote::folders::FilePreview;
+        use std::io::Read as _;
+
+        const CAP: usize = 128 * 1024;
+        let mut bytes = Vec::new();
+        file.take((CAP + 1) as u64).read_to_end(&mut bytes)?;
+        let truncated = bytes.len() > CAP;
+        bytes.truncate(CAP);
+        Ok(match decode_text(bytes, truncated) {
+            Some(text) => FilePreview::Text {
+                text,
+                size,
+                truncated,
+            },
+            None => FilePreview::Binary { size },
+        })
+    }
+
     /// Show `path` in an editor with syntax highlighting and line numbers.
     /// ⌘S saves it; outside writes reload a clean buffer and ask before
     /// replacing unsaved edits. Markdown opens in the mode last picked this
@@ -1570,12 +1593,27 @@ fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
             "This file isn't text. Open it with its default app instead.",
         )
     };
+    decode_text(bytes, false)
+        .map(|text| (text, size))
+        .ok_or_else(binary)
+}
+
+/// The viewer's binary check; a bounded preview may end partway through a
+/// character, whereas an incomplete character at EOF is invalid text.
+fn decode_text(bytes: Vec<u8>, prefix: bool) -> Option<String> {
     if looks_binary(&bytes) {
-        return Err(binary());
+        return None;
     }
-    String::from_utf8(bytes)
-        .map(|t| (t, size))
-        .map_err(|_| binary())
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) if prefix && error.utf8_error().error_len().is_none() => {
+            let end = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(end);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 /// A NUL byte in the first 8 KB, as git decides.

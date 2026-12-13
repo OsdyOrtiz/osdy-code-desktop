@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use gentle_core::pets::PetPackage;
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
-use gentle_core::remote::pal::Pal;
+use gentle_core::remote::pal::{self, Pal};
 use gentle_core::remote::previews::Origin;
 use gentle_core::remote::protocol::{Agents, ErrorCode, Event, Method, Resumed, Session, Sessions};
 use gentle_core::remote::{sessions, subscription::Conversation, wire};
@@ -231,15 +232,13 @@ fn retire_previews(agents: &Agents, cx: &App) {
     server.previews().retain(live);
 }
 
-fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
-    let InventoryOp::ListDir { agent_id, .. } = &ask.op else {
-        unreachable!("only folder listings are dispatched here")
+fn files(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
+    let (InventoryOp::ListDir { agent_id, .. } | InventoryOp::ReadFile { agent_id, .. }) = &ask.op
+    else {
+        unreachable!("only file tree requests are dispatched here")
     };
     let Some(cwd) = agent_cwd(agent_id, cx) else {
-        let _ = ask.answer.send(InventoryReply::Error(
-            ErrorCode::NotFound,
-            format!("No agent {agent_id}"),
-        ));
+        let _ = ask.answer.send(no_agent(agent_id));
         return;
     };
     if !ask.begin_scan() {
@@ -247,15 +246,116 @@ fn list_dir(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
     }
     cx.background_executor()
         .spawn(async move {
-            let InventoryOp::ListDir { path, .. } = &ask.op else {
-                unreachable!()
+            let reply = match &ask.op {
+                InventoryOp::ListDir { path, .. } => super::folders::list(&cwd, path),
+                InventoryOp::ReadFile { path, .. } => super::folders::read(&cwd, path),
+                _ => unreachable!(),
             };
-            let reply = super::folders::list(&cwd, path);
             if ask.is_current(&shared) {
                 let _ = ask.answer.send(reply);
             }
         })
         .detach();
+}
+
+fn pal_unavailable() -> InventoryReply {
+    InventoryReply::Error(
+        ErrorCode::NotReady,
+        "The desktop Pal library is unavailable".into(),
+    )
+}
+
+fn select_pal(id: &str, cx: &mut App) -> InventoryReply {
+    if !cx.has_global::<pets::Pets>() {
+        return pal_unavailable();
+    }
+    if !pets::packages(cx)
+        .iter()
+        .any(|package| package.manifest.id == id)
+    {
+        return InventoryReply::Error(ErrorCode::NotFound, format!("No Pal {id}"));
+    }
+    pets::select(id, cx);
+    InventoryReply::PalSelected(id.to_owned())
+}
+
+fn read_pal_library(ask: InventoryAsk, shared: Arc<Shared>, cx: &App) {
+    if !cx.has_global::<pets::Pets>() {
+        let _ = ask.answer.send(pal_unavailable());
+        return;
+    }
+    let packages = pets::packages(cx);
+    let selected = pets::settings(cx)
+        .pick(packages)
+        .map(|p| p.manifest.id.clone());
+    let packages = packages.to_vec();
+    if !ask.begin_scan() {
+        return;
+    }
+    cx.background_executor()
+        .spawn(async move {
+            let reply = match &ask.op {
+                InventoryOp::ListPals(cursor) => pal_page(*cursor, selected, &packages),
+                InventoryOp::CatalogSprite(hash) => {
+                    InventoryReply::CatalogSprite(packages.iter().find_map(|package| {
+                        if !pal::catalog_id(&package.manifest.id) {
+                            return None;
+                        }
+                        let sprite = PalSprite::new(pets::sprite_file(package).ok()?);
+                        (sprite.hash == *hash && pets::valid_preview_atlas(package, &sprite.bytes))
+                            .then_some(sprite)
+                    }))
+                }
+                _ => unreachable!(),
+            };
+            if ask.is_current(&shared) {
+                let _ = ask.answer.send(reply);
+            }
+        })
+        .detach();
+}
+
+fn pal_page(
+    cursor: Option<usize>,
+    selected: Option<String>,
+    packages: &[PetPackage],
+) -> InventoryReply {
+    if cursor.is_some_and(|offset| offset >= packages.len()) {
+        return InventoryReply::Error(ErrorCode::BadRequest, "Invalid Pal catalog cursor".into());
+    }
+    let mut truncated = selected.as_ref().is_some_and(|id| !pal::catalog_id(id));
+    let selected_id = selected.filter(|id| pal::catalog_id(id));
+    let mut pals = Vec::new();
+    let mut next_cursor = None;
+    for (index, package) in packages.iter().enumerate().skip(cursor.unwrap_or(0)) {
+        let manifest = &package.manifest;
+        if !pal::catalog_id(&manifest.id) {
+            truncated = true;
+            continue;
+        }
+        if pals.len() == 50 {
+            next_cursor = Some(index.to_string());
+            break;
+        }
+        let name = &manifest.display_name;
+        let end = name.floor_char_boundary(512);
+        truncated |= end < name.len();
+        let preview = pets::sprite_file(package).ok().and_then(|bytes| {
+            pets::valid_preview_atlas(package, &bytes)
+                .then(|| pal::Preview::new(PalSprite::new(bytes).hash, manifest.version))
+        });
+        pals.push(pal::Choice {
+            id: manifest.id.clone(),
+            name: name[..end].to_owned(),
+            preview,
+        });
+    }
+    InventoryReply::PalCatalog(pal::Catalog {
+        pals,
+        selected_id,
+        next_cursor,
+        truncated,
+    })
 }
 
 /// `engram_*`: the Memory screen's reads and Sync for the agent's folder,
@@ -937,7 +1037,13 @@ pub(super) async fn answer(
                 InventoryOp::ListSessions { .. } | InventoryOp::ResumeSession { .. } => {
                     return history(ask, shared.clone(), cx);
                 }
-                InventoryOp::ListDir { .. } => return list_dir(ask, shared.clone(), cx),
+                InventoryOp::ListDir { .. } | InventoryOp::ReadFile { .. } => {
+                    return files(ask, shared.clone(), cx);
+                }
+                InventoryOp::ListPals(_) | InventoryOp::CatalogSprite(_) => {
+                    return read_pal_library(ask, shared.clone(), cx);
+                }
+                InventoryOp::SelectPal(ref id) => select_pal(id, cx),
                 InventoryOp::NewSession { ref workspace_id } => new_session(workspace_id, cx),
                 InventoryOp::CloseSession { ref tab_id } => close_session(tab_id, cx),
                 InventoryOp::Usage { .. } => return usage(ask, shared.clone(), cx),

@@ -33,10 +33,7 @@ impl Pal {
         Self {
             id: manifest.id.clone(),
             name: manifest.display_name.clone(),
-            version: match manifest.version {
-                SpriteVersion::V1 => 1,
-                SpriteVersion::V2 => 2,
-            },
+            version: sprite_version(manifest.version),
             sprite,
             pose: match pose {
                 PetState::Idle => "idle",
@@ -53,6 +50,51 @@ impl Pal {
             frames: pose.durations(),
         }
     }
+}
+
+fn sprite_version(version: SpriteVersion) -> u32 {
+    match version {
+        SpriteVersion::V1 => 1,
+        SpriteVersion::V2 => 2,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Preview {
+    sprite: String,
+    version: u32,
+}
+
+impl Preview {
+    pub fn new(sprite: String, version: SpriteVersion) -> Self {
+        Self {
+            sprite,
+            version: sprite_version(version),
+        }
+    }
+}
+
+/// Whether a library id can be listed or selected without shortening it.
+pub fn catalog_id(id: &str) -> bool {
+    super::activity::valid_id(id)
+}
+
+#[derive(Debug, Serialize)]
+pub struct Choice {
+    pub id: String,
+    pub name: String,
+    pub preview: Option<Preview>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Catalog {
+    pub pals: Vec<Choice>,
+    pub selected_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// `pal_sprite`'s result.

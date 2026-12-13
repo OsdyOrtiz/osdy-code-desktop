@@ -72,8 +72,7 @@ pub struct Shared {
     pub latest_inventory: Mutex<Option<Arc<String>>>,
     /// The latest `pal` event, broadcast the same way.
     pub latest_pal: Mutex<Option<Arc<String>>>,
-    /// The spritesheet of the Pal in [`Self::latest_pal`], the only one
-    /// `pal_sprite` serves.
+    /// The live sheet in [`Self::latest_pal`]; catalog previews are separate.
     pub pal_sprite: Mutex<Option<Arc<PalSprite>>>,
     /// The UI updates only agents with a live connection holding their slot.
     pub transcripts: Mutex<HashMap<String, Weak<Transcript>>>,
@@ -176,6 +175,13 @@ pub enum InventoryOp {
         agent_id: String,
         path: String,
     },
+    ReadFile {
+        agent_id: String,
+        path: String,
+    },
+    ListPals(Option<usize>),
+    SelectPal(String),
+    CatalogSprite(String),
     /// `engram_memories`, `engram_memory`, `engram_sync` or `engram_unignore`.
     Engram {
         agent_id: String,
@@ -233,6 +239,10 @@ pub enum InventoryReply {
     ReviewSet(protocol::ReviewSet),
     JobOutput(gentle_core::remote::activity::JobOutput),
     Folder(gentle_core::remote::folders::Folder),
+    FilePreview(gentle_core::remote::folders::FilePreview),
+    PalCatalog(pal::Catalog),
+    PalSelected(String),
+    CatalogSprite(Option<PalSprite>),
     Agents(protocol::Agents),
     Listening(DialogListener),
     Started(protocol::Started),
@@ -1082,10 +1092,23 @@ fn answer(
             };
             (frame, None)
         }
-        (true, Method::PalSprite { sprite, offset }) => (
-            pal_sprite(&request.id, &identity.shared, &sprite, offset),
-            None,
-        ),
+        (true, Method::PalSprite { sprite, offset }) => {
+            let current = lock(&identity.shared.pal_sprite).clone();
+            let current = current.filter(|current| current.hash == sprite);
+            let catalog = current.is_none().then(|| {
+                ask_inventory(
+                    InventoryOp::CatalogSprite(sprite),
+                    device.as_deref().unwrap(),
+                    &identity.shared,
+                    stop,
+                )
+            });
+            let sheet = current.as_deref().or(match &catalog {
+                Some(InventoryReply::CatalogSprite(sheet)) => sheet.as_ref(),
+                _ => None,
+            });
+            (pal_sprite(&request.id, sheet, offset), None)
+        }
         (
             true,
             Method::TranscriptImage {
@@ -1265,6 +1288,9 @@ fn answer(
             | Method::GetProfiles { .. }
             | Method::ProfileAction { .. }
             | Method::ListDir { .. }
+            | Method::ReadFile { .. }
+            | Method::ListPals { .. }
+            | Method::SelectPal { .. }
             | Method::EngramMemories { .. }
             | Method::EngramMemory { .. }
             | Method::EngramSync { .. }
@@ -1369,6 +1395,9 @@ fn answer(
                     return Some(Answered::Later);
                 }
                 Method::ListDir { agent_id, path } => InventoryOp::ListDir { agent_id, path },
+                Method::ReadFile { agent_id, path } => InventoryOp::ReadFile { agent_id, path },
+                Method::ListPals { cursor } => InventoryOp::ListPals(cursor),
+                Method::SelectPal { pal_id } => InventoryOp::SelectPal(pal_id),
                 method => InventoryOp::Control(method),
             };
             let reply = ask_inventory(op, device.as_deref().unwrap(), &identity.shared, stop);
@@ -1515,6 +1544,10 @@ fn inventory_frame(
                 result
             }
         }
+        InventoryReply::FilePreview(preview) => protocol::result(request_id, &preview),
+        InventoryReply::PalCatalog(catalog) => protocol::result(request_id, &catalog),
+        InventoryReply::PalSelected(id) => protocol::result(request_id, &json!({"selectedId": id})),
+        InventoryReply::CatalogSprite(_) => unreachable!("only pal_sprite asks for the sheet"),
         InventoryReply::Profiles(profiles) => bounded(request_id, &profiles, "profiles"),
         InventoryReply::ProfileDone(done) => bounded(request_id, &done, "profiles"),
         InventoryReply::Engram(result) => bounded(request_id, &result, "memories"),
@@ -1565,10 +1598,9 @@ fn bounded(request_id: &str, result: &impl serde::Serialize, what: &str) -> Stri
     }
 }
 
-/// `pal_sprite`'s response: part of the current Pal's sheet.
-fn pal_sprite(request_id: &str, shared: &Shared, sprite: &str, offset: u64) -> String {
-    let current = lock(&shared.pal_sprite).clone();
-    let Some(current) = current.filter(|current| current.hash == sprite) else {
+/// `pal_sprite`'s response: part of a live or catalog sheet.
+fn pal_sprite(request_id: &str, sprite: Option<&PalSprite>, offset: u64) -> String {
+    let Some(sprite) = sprite else {
         return protocol::error(
             Some(request_id),
             ErrorCode::NotFound,
@@ -1576,7 +1608,7 @@ fn pal_sprite(request_id: &str, shared: &Shared, sprite: &str, offset: u64) -> S
             None,
         );
     };
-    chunk_frame(request_id, &current.bytes, current.mime, offset, "sprite's")
+    chunk_frame(request_id, &sprite.bytes, sprite.mime, offset, "sprite's")
 }
 
 /// A `{data, offset, total, mime}` response with `bytes` from `offset`
@@ -3806,6 +3838,372 @@ mod tests {
         shared.publish_pal(None);
         assert_eq!(reply(&mut phone)["data"]["pal"], Value::Null);
         assert_eq!(ask(&mut phone, "gone", &hash, 0)["error"], stale);
+    }
+
+    // Relay socket requests on the test thread; GPUI's deterministic executor
+    // cannot be woken directly by a real socket worker.
+    fn request_through_app(
+        cx: &mut gpui::TestAppContext,
+        phone: &mut Client,
+        requests: &async_channel::Receiver<InventoryAsk>,
+        ui: &Arc<Shared>,
+        frame: Value,
+    ) -> Value {
+        std::thread::scope(|scope| {
+            let (send_reply, got_reply) = mpsc::channel();
+            scope.spawn(move || {
+                send(phone, frame);
+                send_reply.send(reply(phone)).unwrap();
+            });
+            loop {
+                if let Ok(ask) = requests.try_recv() {
+                    cx.update(|_| ui.inventory.try_send(ask).unwrap());
+                    cx.run_until_parked();
+                }
+                match got_reply.recv_timeout(Duration::from_millis(1)) {
+                    Ok(frame) => break frame,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(error) => panic!("request failed: {error}"),
+                }
+            }
+        })
+    }
+
+    fn response_error(frame: Value, code: &str) {
+        let message = frame["error"]["message"].as_str().unwrap_or_default();
+        assert_eq!(frame["id"], "r");
+        assert_eq!(frame["error"]["code"], code, "{frame}");
+        assert!(!message.is_empty());
+        assert_eq!(
+            frame,
+            json!({"id":"r","error":{"code":code,"message":message}})
+        );
+    }
+
+    #[gpui::test]
+    fn file_preview_requests_obey_tree_visibility_and_bound_utf8(cx: &mut gpui::TestAppContext) {
+        use crate::features::workspace::with_remote_test_workspace;
+        use std::fs;
+
+        let dir = folder("file-preview-wire");
+        let root = dir.join("project");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let bridge = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            super::super::Bridge::with_push_sender(cx, None, Arc::new(|_| unreachable!()))
+        });
+        let (agent_tx, agent_rx) = mpsc::channel();
+        let cwd = root.clone();
+        with_remote_test_workspace(cx, cwd.clone(), vec![], move |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let owner = &workspace.remote_workspaces(scope, cx)[1];
+            let started = workspace
+                .resume_remote_tab(&owner.id, cwd.join("unused.jsonl"), window, cx)
+                .unwrap();
+            agent_tx.send(started.agent_ids[0].clone()).unwrap();
+        });
+        let agent = agent_rx.try_recv().unwrap();
+        let file = |params| json!({"id":"r","method":"read_file","params":params});
+        let read = |path: &str| file(json!({"agentId":agent,"path":path,"extra":true}));
+        let mut guest = connect(&server);
+        send(&mut guest, read("empty"));
+        response_error(reply(&mut guest), "unauthorized");
+        let mut phone = authenticate(&server);
+        let mut request = |cx: &mut gpui::TestAppContext, frame| {
+            request_through_app(cx, &mut phone, &requests, &bridge.shared, frame)
+        };
+        // Restore a tab whose folder is absent so a real backend never starts.
+        response_error(request(cx, read("empty")), "not_found");
+        for name in ["project/src", "project/.git", "project/ignored", "outside"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        fs::write(root.join(".gitignore"), "ignored/\n*.log\nname-�\n").unwrap();
+        for path in [
+            "project/.git/hidden",
+            "project/ignored/hidden",
+            "project/src/debug.log",
+            "outside/sample",
+        ] {
+            fs::write(dir.join(path), "fixture\n").unwrap();
+        }
+        fs::write(root.join("src/hello.txt"), "hello\n").unwrap();
+        fs::write(root.join("empty"), "").unwrap();
+        fs::write(root.join("nul"), b"a\0b").unwrap();
+        fs::write(root.join("invalid"), [b'a', 0xc3]).unwrap();
+        let cap = 128 * 1024;
+        let text = "x".repeat(cap - 1);
+        fs::write(root.join("cut"), format!("{text}é!")).unwrap();
+        fs::write(root.join("escaped"), "\u{1}".repeat(cap + 1)).unwrap();
+        let mut exact = vec![b'x'; cap];
+        exact[8192] = 0;
+        fs::write(root.join("exact"), &exact).unwrap();
+        let exact_text = String::from_utf8(exact.clone()).unwrap();
+        exact.push(0xff);
+        fs::write(root.join("binary-after-cut"), exact).unwrap();
+        for i in 0..500 {
+            fs::write(root.join(format!("src/a{i:03}")), "").unwrap();
+        }
+        for (path, expected) in [
+            (
+                "src/hello.txt",
+                json!({"kind":"text","text":"hello\n","size":6}),
+            ),
+            ("empty", json!({"kind":"text","text":"","size":0})),
+            ("nul", json!({"kind":"binary","size":3})),
+            ("invalid", json!({"kind":"binary","size":2})),
+            (
+                "cut",
+                json!({"kind":"text","text":text,"size":cap+2,"truncated":true}),
+            ),
+            (
+                "escaped",
+                json!({"kind":"text","text":"\u{1}".repeat(cap),"size":cap+1,"truncated":true}),
+            ),
+            ("exact", json!({"kind":"text","text":exact_text,"size":cap})),
+            (
+                "binary-after-cut",
+                json!({"kind":"text","text":exact_text,"size":cap+1,"truncated":true}),
+            ),
+        ] {
+            let frame = request(cx, read(path));
+            assert!(frame.to_string().len() <= MAX_FRAME);
+            assert_eq!(frame, json!({"id":"r","result":expected}), "{path}");
+        }
+        for path in [
+            "..",
+            "src/../empty",
+            "/etc",
+            "src/",
+            "x\0y",
+            &"é".repeat(2049),
+        ] {
+            response_error(request(cx, read(path)), "bad_request");
+        }
+        for params in [
+            json!([agent, "empty"]),
+            json!({"agentId":agent}),
+            json!({"agentId":"","path":"empty"}),
+            json!({"agentId":"é".repeat(257),"path":"empty"}),
+        ] {
+            response_error(request(cx, file(params)), "bad_request");
+        }
+        for path in [
+            "",
+            "src",
+            "gone",
+            ".git/hidden",
+            "ignored/hidden",
+            "src/debug.log",
+        ] {
+            response_error(request(cx, read(path)), "not_found");
+        }
+        assert_eq!(
+            request(cx, file(json!({"agentId":"missing","path":"empty"}))),
+            json!({"id":"r","error":{"code":"not_found","message":"No agent missing"}})
+        );
+        assert_eq!(
+            request(
+                cx,
+                json!({"id":"r","method":"list_dir","params":{"agentId":agent,"path":"src"}})
+            ),
+            json!({"id":"r","result":{"entries":(0..500).map(|i| json!({"name":format!("a{i:03}"),"kind":"file"})).collect::<Vec<_>>(),"truncated":true}})
+        );
+        for method in [
+            "git_status",
+            "git_diff",
+            "git_log",
+            "git_commit",
+            "git_refs",
+            "git_action",
+        ] {
+            response_error(
+                request(cx, json!({"id":"r","method":method})),
+                "unknown_method",
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            // A display name does not make differently encoded entries equal.
+            let raw = std::ffi::OsStr::from_bytes(b"name-\xff");
+            fs::write(root.join(raw), "different name").unwrap();
+            fs::write(root.join("name-�"), "ignored fixture").unwrap();
+            response_error(request(cx, read("name-�")), "not_found");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("src"), root.join("link")).unwrap();
+            symlink(root.join("gone"), root.join("dangling")).unwrap();
+            symlink("empty/", root.join("dangling-directory")).unwrap();
+            symlink(dir.join("outside"), root.join("outside")).unwrap();
+            symlink(root.join(".git/hidden"), root.join("hidden-link")).unwrap();
+            symlink(root.join("ignored"), root.join("ignored-link")).unwrap();
+            for path in [
+                "dangling",
+                "dangling-directory",
+                "outside/sample",
+                "hidden-link",
+                "ignored-link/hidden",
+            ] {
+                response_error(request(cx, read(path)), "not_found");
+            }
+            assert_eq!(
+                request(cx, read("link/hello.txt")),
+                json!({"id":"r","result":{"kind":"text","text":"hello\n","size":6}})
+            );
+        }
+        assert_eq!(fs::read(root.join("src/hello.txt")).unwrap(), b"hello\n");
+        assert_eq!(fs::read(root.join(".git/hidden")).unwrap(), b"fixture\n");
+    }
+
+    #[gpui::test]
+    fn pal_catalog_requests_page_select_and_serve_previews_with_the_live_pal_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::features::pets;
+        use base64::Engine as _;
+        use gentle_core::pets::{PetSize, Place};
+        use std::fs;
+
+        let dir = folder("pal-catalog-wire");
+        let store = dir.join("settings.json");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let bridge = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            super::super::Bridge::with_push_sender(cx, None, Arc::new(|_| unreachable!()))
+        });
+        let list = || json!({"id":"r","method":"list_pals"});
+        let select =
+            |id: &str| json!({"id":"r","method":"select_pal","params":{"palId":id,"extra":0}});
+        let sprite = |hash: &str, offset| json!({"id":"r","method":"pal_sprite","params":{"sprite":hash,"offset":offset}});
+        let mut guest = connect(&server);
+        for frame in [list(), select("second-pet"), sprite("x", 0)] {
+            send(&mut guest, frame);
+            response_error(reply(&mut guest), "unauthorized");
+        }
+        let mut phone = authenticate(&server);
+        let mut request = |cx: &mut gpui::TestAppContext, frame| {
+            request_through_app(cx, &mut phone, &requests, &bridge.shared, frame)
+        };
+        response_error(request(cx, list()), "not_ready");
+        response_error(request(cx, select("second-pet")), "not_ready");
+        let original = cx.update(|cx| {
+            pets::install_test_pet(store.clone(), cx);
+            pets::add_test_package(&dir, cx);
+            pets::add_remote_catalog_fixtures(cx);
+            let mut settings = pets::settings(cx).clone();
+            settings.enabled = false;
+            settings.pet = None;
+            settings.place = Place::Desktop;
+            settings.size = PetSize::LARGE;
+            settings.position = Some((12., 34.));
+            pets::set(settings.clone(), cx);
+            settings
+        });
+        cx.run_until_parked();
+        let first = request(cx, list());
+        assert_eq!(first["id"], "r");
+        assert_eq!(first["result"]["selectedId"], "test-pet");
+        assert_eq!(first["result"]["truncated"], true);
+        let rows = first["result"]["pals"].as_array().unwrap();
+        assert_eq!(rows.len(), 50);
+        assert_eq!(
+            rows[0],
+            json!({"id":"test-pet","name":"test-pet","preview":null})
+        );
+        let bytes = fs::read(dir.join("source/atlas.png")).unwrap();
+        let hash = sha256_hex(&bytes);
+        assert_eq!(
+            rows[1],
+            json!({"id":"second-pet","name":"Second Pet","preview":{"sprite":hash,"version":1}})
+        );
+        assert_eq!(
+            rows[2],
+            json!({"id":"extra-00","name":"é".repeat(255) + "x","preview":null})
+        );
+        assert_eq!(rows[49]["id"], "extra-47");
+        let cursor = first["result"]["nextCursor"].as_str().unwrap();
+        let page = |cursor: Value| json!({"id":"r","method":"list_pals","params":{"cursor":cursor,"extra":true}});
+        assert_eq!(
+            request(cx, page(json!(cursor))),
+            json!({"id":"r","result":{"selectedId":"test-pet","pals":[
+                {"id":"extra-48","name":"extra-48","preview":null}, {"id":"extra-49","name":"extra-49","preview":null}
+            ]}})
+        );
+        for cursor in [
+            Value::Null,
+            json!(1),
+            json!("bad"),
+            json!("999"),
+            json!("x".repeat(1025)),
+        ] {
+            response_error(request(cx, page(cursor)), "bad_request");
+        }
+        for frame in [
+            select(""),
+            select(&"x".repeat(513)),
+            json!({"id":"r","method":"list_pals","params":null}),
+            json!({"id":"r","method":"select_pal","params":["second-pet"]}),
+            json!({"id":"r","method":"select_pal","params":{}}),
+            sprite("", 0),
+        ] {
+            response_error(request(cx, frame), "bad_request");
+        }
+        let stored = fs::read(&store).unwrap();
+        response_error(request(cx, select("absent")), "not_found");
+        assert_eq!(cx.update(|cx| pets::settings(cx).clone()), original);
+        assert_eq!(fs::read(&store).unwrap(), stored);
+        let data = base64::engine::general_purpose::STANDARD
+            .encode(&bytes[1..bytes.len().min(1 + pal::CHUNK_SIZE)]);
+        assert_eq!(
+            request(cx, sprite(&hash, 1)),
+            json!({"id":"r","result":{"data":data,"offset":1,"total":bytes.len(),"mime":"image/png"}})
+        );
+        response_error(request(cx, sprite(&hash, bytes.len())), "bad_request");
+        assert_eq!(
+            request(cx, select("second-pet")),
+            json!({"id":"r","result":{"selectedId":"second-pet"}})
+        );
+        let mut selected = original;
+        selected.pet = Some("second-pet".into());
+        assert_eq!(cx.update(|cx| pets::settings(cx).clone()), selected);
+        assert_eq!(request(cx, list())["result"]["selectedId"], "second-pet");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&store).unwrap()).unwrap()["pets"],
+            selected.to_json()
+        );
+        fs::write(&store, "{}").unwrap();
+        assert_eq!(
+            request(cx, select("second-pet")),
+            json!({"id":"r","result":{"selectedId":"second-pet"}})
+        );
+        assert_eq!(fs::read(&store).unwrap(), b"{}");
+        let atlas = dir.join("source/atlas.png");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&atlas)
+            .unwrap()
+            .set_len(pal::MAX_SPRITE_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            request(cx, list())["result"]["pals"][1]["preview"],
+            Value::Null
+        );
+        fs::write(atlas, b"no longer an atlas").unwrap();
+        response_error(request(cx, sprite(&hash, 0)), "not_found");
+        assert_eq!(
+            request(cx, list())["result"]["pals"][1]["preview"],
+            Value::Null
+        );
     }
 
     fn follow_request(id: &str, method: &str, agent: &str) -> Value {
