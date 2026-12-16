@@ -180,16 +180,8 @@ pub(crate) fn forward_to_session(
             thinking,
         } => {
             let (profile, model, thinking) = (profile.clone(), model.clone(), thinking.clone());
-            let note = t("Profile “{profile}” applied to this session's orchestrator; helpers keep the routing this session started with.").replace("{profile}", &profile);
             session.update(cx, |s, cx| {
-                s.note(note, cx);
-                s.set_session_profile(Some(profile), cx);
-                if let Some((provider, id)) = model {
-                    s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
-                }
-                if let Some(level) = thinking {
-                    s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
-                }
+                s.use_profile_on_orchestrator(profile, model, thinking, cx)
             });
         }
     }

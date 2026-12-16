@@ -380,6 +380,7 @@ impl SessionView {
                     .update(cx, |this, cx| {
                         this.interrupt_key(&event.keystroke, window, cx)
                             || this.model_picker_key(&event.keystroke, window, cx)
+                            || this.profile_picker_key(&event.keystroke, window, cx)
                             || this.path_menu_key(&event.keystroke, window, cx)
                             || this.history_key(&event.keystroke, window, cx)
                             || this.slash_menu_key(&event.keystroke, window, cx)

@@ -285,6 +285,11 @@ impl ConfigFailure {
         self.text().render_in(gentle_core::i18n::Language::English)
     }
 
+    /// [`Self::text`] in the app's language, for screens outside Profiles.
+    pub(crate) fn localized(&self) -> String {
+        self.text().render()
+    }
+
     pub(super) fn text(&self) -> super::ProfileText {
         use super::profile_msg;
         match self {

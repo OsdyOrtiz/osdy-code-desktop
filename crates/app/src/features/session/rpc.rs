@@ -271,6 +271,7 @@ impl SessionView {
         // settled or rolled back.
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
+        self.take_profile_outcomes(cx);
         cx.notify();
     }
 
@@ -553,6 +554,30 @@ impl SessionView {
     pub(crate) fn set_session_profile(&mut self, profile: Option<String>, cx: &mut Context<Self>) {
         self.desktop.set_session_profile(profile);
         cx.notify();
+    }
+
+    /// Use a saved profile in this session without `apply_profile` (an
+    /// older Shell): bind it here and switch the orchestrator to its model;
+    /// helpers keep the routing the session started with.
+    pub(crate) fn use_profile_on_orchestrator(
+        &mut self,
+        profile: String,
+        model: Option<(String, String)>,
+        thinking: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let note = t("Profile “{profile}” applied to this session's orchestrator; helpers keep the routing this session started with.").replace("{profile}", &profile);
+        self.note(note, cx);
+        self.set_session_profile(Some(profile), cx);
+        if let Some((provider, id)) = model {
+            self.send_command(
+                json!({"type": "set_model", "provider": provider, "modelId": id}),
+                cx,
+            );
+        }
+        if let Some(level) = thinking {
+            self.send_command(json!({"type": "set_thinking_level", "level": level}), cx);
+        }
     }
 
     /// Whether this tab's Gentle Shell clears the session binding itself
