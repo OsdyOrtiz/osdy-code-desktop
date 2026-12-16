@@ -3801,4 +3801,48 @@ pub(super) mod tests {
             },
         );
     }
+
+    #[gpui::test]
+    fn clicking_the_plan_limits_chip_opens_usage_directly(cx: &mut TestAppContext) {
+        use pi_rpc::{Incoming, UiMethod, UiRequest};
+
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        let cx = &mut workspace_visual(cx, &workspace);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        workspace.update_in(cx, |ws, window, cx| {
+            let (pane, session) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(pane, window, cx);
+            session.update(cx, |session, cx| {
+                session.receive_for_test(
+                    vec![Incoming::Ui(UiRequest {
+                        id: "plan-limits-test".into(),
+                        timeout: None,
+                        method: UiMethod::Notify {
+                            message: "Claude rate limit warning: 85% used (five_hour)".into(),
+                            notify_type: Some("warning".into()),
+                        },
+                    })],
+                    window,
+                    cx,
+                );
+            });
+        });
+
+        // A narrow composer hides the legacy limit chips, so the gauge shows.
+        draw_workspace_row(cx, 320.);
+        cx.run_until_parked();
+        // A second draw once the pane's width is measured.
+        draw_workspace_row(cx, 320.);
+        let gauge = cx
+            .debug_bounds("plan-limits-chip")
+            .expect("the narrow composer shows the gauge");
+        cx.simulate_click(gauge.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+
+        // The click opens Usage & stats, with no plan-limits card in between.
+        assert!(workspace.read_with(cx, |ws, _| {
+            matches!(ws.overlay.as_ref(), Some((Overlay::Usage(_), _)))
+        }));
+        assert!(cx.debug_bounds("plan-see-all").is_none());
+    }
 }

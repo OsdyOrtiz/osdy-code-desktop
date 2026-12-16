@@ -682,7 +682,7 @@ pub(super) type ChipHeaderAction =
 
 /// The slots of a chip card's header, shared by every chip popover: the
 /// trigger's id, icon and color, its label, the card's title, and either a
-/// count in `ui::mono()` or a header action where the count would sit.
+/// count in `ui::mono()`.
 /// The ring's fill as shown, and whether it is still falling after a
 /// compaction (see [`context_ring`]).
 type RingFill = (f32, bool);
@@ -694,7 +694,6 @@ pub(super) struct ChipPopoverOptions {
     label: SharedString,
     title: SharedString,
     count: SharedString,
-    action: Option<ChipHeaderAction>,
     title_action: Option<ChipHeaderAction>,
     mono: bool,
     ring: Option<(
@@ -721,7 +720,6 @@ impl ChipPopoverOptions {
             label: label.into(),
             title: "".into(),
             count: "".into(),
-            action: None,
             title_action: None,
             mono: false,
             ring: None,
@@ -737,12 +735,6 @@ impl ChipPopoverOptions {
     /// A right-side count in `ui::mono()` ("2/3", "3.4k of 200k").
     pub(super) fn count(mut self, count: impl Into<SharedString>) -> Self {
         self.count = count.into();
-        self
-    }
-
-    /// A right-side control instead of the count (see [`ChipHeaderAction`]).
-    pub(super) fn action(mut self, action: ChipHeaderAction) -> Self {
-        self.action = Some(action);
         self
     }
 
@@ -780,7 +772,7 @@ impl ChipPopoverOptions {
 }
 
 /// A status chip over the composer that opens a card above it: icon, title,
-/// optional count or header action, and the rows `body` builds when the card
+/// optional count, and the rows `body` builds when the card
 /// opens. Every chip (todos, jobs, widgets, usage) shares this look.
 pub(super) fn chip_popover(
     options: ChipPopoverOptions,
@@ -793,7 +785,6 @@ pub(super) fn chip_popover(
         label,
         title,
         count,
-        action,
         title_action,
         mono,
         ring,
@@ -907,8 +898,7 @@ pub(super) fn chip_popover(
                                             .text_color(ui::muted())
                                             .child(count.clone()),
                                     )
-                                })
-                                .when_some(action.as_ref(), |d, build| d.child(build(window, cx))),
+                                }),
                         )
                         .child(
                             v_flex()

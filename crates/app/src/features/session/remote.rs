@@ -115,7 +115,7 @@ impl SessionView {
     }
 
     /// `account_usage`: one account's `/osdy-usage <name>`, as the picker's
-    /// usage button, or every account's, as the plan-limits Refresh button.
+    /// usage button, or every account's (`--all`).
     pub(crate) fn remote_account_usage(
         &mut self,
         name: Option<&str>,
