@@ -95,6 +95,7 @@ impl Workspace {
         let needs_agent = matches!(
             action,
             PaletteAction::Agents
+                | PaletteAction::SessionProfile
                 | PaletteAction::NewSession
                 | PaletteAction::Command(_)
                 | PaletteAction::Screen(_)
@@ -107,6 +108,11 @@ impl Workspace {
             PaletteAction::Providers => self.open_providers(window, cx),
             PaletteAction::Sessions => self.open_sessions(window, cx),
             PaletteAction::Profiles => self.open_profiles(window, cx),
+            PaletteAction::SessionProfile => {
+                if let Some(tab) = &tab {
+                    tab.update(cx, |session, cx| session.open_profile_picker(window, cx));
+                }
+            }
             PaletteAction::Usage => self.open_usage(window, cx),
             PaletteAction::OsdyPal => self.open_osdy_pal(window, cx),
             PaletteAction::WhatsNew => self.open_whats_new(window, cx),

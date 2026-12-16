@@ -33,6 +33,8 @@ pub(crate) use sources::walk_files;
 pub enum PaletteAction {
     Providers,
     Profiles,
+    /// Open the active agent's session profile picker.
+    SessionProfile,
     Sessions,
     Usage,
     OsdyPal,

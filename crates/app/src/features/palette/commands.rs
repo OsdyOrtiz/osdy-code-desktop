@@ -40,6 +40,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
             PaletteAction::Profiles,
         ),
         row(
+            IconName::Route,
+            "Change session profile…",
+            t("Switch the routing profile this session uses"),
+            PaletteAction::SessionProfile,
+        ),
+        row(
             IconName::RotateCcwClock,
             "Sessions",
             t("Resume a previous conversation"),
