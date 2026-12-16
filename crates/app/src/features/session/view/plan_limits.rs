@@ -241,6 +241,7 @@ impl SessionView {
             .unwrap_or_default();
         Some(
             Button::new("plan-limits-chip")
+                .debug_selector(|| "plan-limits-chip".into())
                 .ghost()
                 .xsmall()
                 .text_color(color)
