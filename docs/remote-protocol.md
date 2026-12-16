@@ -651,7 +651,7 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 - `models` lists the models the desktop's model picker offers, in its order (the selected model first), at most 200. `model` is the selected one, `null` when the agent hasn't reported it. Model ids and providers are never cut: a model whose id or provider is over 512 UTF-8 bytes is left out (and `model` is `null` if it is the selected one).
 - `thinkingLevels` and `thinkingLevel` appear only when the selected model thinks, as the desktop shows the effort control only then. `thinkingLevels` lists the levels the model accepts, lowest to highest (at most 16), for example `off`, `minimal`, `low`, `medium`, `high`, plus `xhigh` or `max` for models that support them. `thinkingLevel` is the selected level.
 - `context` appears when the desktop shows the context ring. `compacting` is `true` while a compaction (by `compact`, the desktop, or the agent itself) runs.
-- `plan` appears when the selected model's provider reports subscription windows, as the desktop's plan-limits chip shows them. Legacy limit notices aren't included.
+- `plan` appears when the selected model's provider reports subscription windows, the same windows the desktop's Usage screen shows for that provider. Legacy limit notices aren't included.
 - Display text (model names, the plan name and window labels) keeps its first 512 UTF-8 bytes. `truncated` appears if a list or field was cut or an entry was left out.
 
 | Type | Fields |

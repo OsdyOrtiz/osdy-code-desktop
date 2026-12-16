@@ -694,7 +694,7 @@ The composer’s plan-limits gauge next to Effort shows the current model provid
 
 Clicking the gauge runs `/osdy-usage --all --run <id>` in that tab unless a batch finished less than 60 seconds ago, and never starts another batch while one is live. The v1 feed’s optional top-level `usageRun` is the last completed bulk run ID, published after all lookups settle. Both IDs use 1–32 ASCII letters, digits or hyphens (`[A-Za-z0-9-]`); the desktop ignores malformed `usageRun` values. Named lookups leave `usageRun` unchanged.
 
-Only a matching `usageRun` or the 120-second fallback ends a batch and starts the 60-second debounce. Quota changes and tab notices can clear the spinner early; otherwise it clears at 30 seconds independently of the batch lock. The exact extension-command check still prevents a chat fallback.
+Only a matching `usageRun` or the 120-second fallback ends a batch and starts the 60-second debounce. The desktop no longer draws a spinner for the batch; its loading flag still clears on quota changes and tab notices, or at 30 seconds, independently of the batch lock. The exact extension-command check still prevents a chat fallback.
 
 ### MCP status widget
 
