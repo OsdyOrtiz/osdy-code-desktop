@@ -1,14 +1,15 @@
 //! The composer's plan-limits chip: the current model's subscription
 //! windows ("Plan usage limits · plus", one row per window with its reset
 //! clock), just after the effort picker, sharing the Usage screen's data.
+//! The chip itself shows the headline percent and opens the Usage screen.
 
 use crate::shared::i18n::t;
 use std::collections::BTreeMap;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::popover::{Popover, PopoverState};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use gentle_core::codex_accounts::Feed;
@@ -18,8 +19,6 @@ use gentle_core::usage::subscription::{
 };
 use pi_rpc::desktop_rpc::{ProviderUsage as RpcProviderUsage, UsageStatus};
 
-use super::activity::{ChipHeaderAction, ChipPopoverOptions, chip_popover};
-use super::codex_usage::accounts_section;
 use super::live::RateLimit;
 use crate::features::session::SessionView;
 use crate::features::usage::{local_offset_secs, now_ms, rpc_provider_to_core, updated_ago};
@@ -209,12 +208,12 @@ impl SessionView {
     /// 80/95 thresholds. While it has nothing to show and the session has a
     /// model, it asks for the subscription usage itself — outside the render
     /// pass, at most once per [`PLAN_SEED_EVERY`] (seeding is idempotent,
-    /// like the Usage screen's).
+    /// like the Usage screen's). Clicking it opens Usage & stats.
     pub(super) fn render_plan_limits_chip(
         &self,
         legacy_chips_shown: bool,
         cx: &mut Context<Self>,
-    ) -> Option<Popover> {
+    ) -> Option<Button> {
         let snapshot = self.subscription_snapshot();
         let current = self.models.current.as_ref().map(|m| m.provider.clone());
         let feed = self.codex_account_feed();
@@ -234,146 +233,30 @@ impl SessionView {
             self.ask_plan_usage(cx);
         }
         let chip = chip?;
-        let loading = self.extension.codex_all_usage.pending();
-        let live = self.extension.codex_all_usage.live();
         let weak = cx.entity().downgrade();
-        let percent = chip.percent;
-        let color = percent.map_or_else(ui::muted, row_color);
-        let title: SharedString = match &chip.plan {
-            Some(plan) => t("Plan usage limits · {plan}")
-                .replace("{plan}", plan)
-                .into(),
-            None => t("Plan usage limits").into(),
-        };
-        let rows = chip.rows;
-        let fallback = chip.fallback_line.map(t);
-        let status_line = chip.status_line;
-        let weak_accounts = weak.clone();
-        let body = move |_: &mut Window, _: &mut Context<PopoverState>| {
-            let mut items: Vec<AnyElement> = rows
-                .iter()
-                .map(|row| {
-                    let color = row_color(row.percent);
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(ui::muted())
-                                        .child(row.label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(ui::faint())
-                                        .child(row.reset.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(ui::code_rems(12.))
-                                        .font_family(ui::mono())
-                                        .text_color(color)
-                                        .child(format!("{}%", row.percent)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(ui::well())
-                                .border_1()
-                                .border_color(ui::border())
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative((row.percent as f32 / 100.0).min(1.0)))
-                                        .rounded_full()
-                                        .bg(color),
-                                ),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-            if let Some(line) = fallback {
-                items.push(
-                    div()
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(line)
-                        .into_any_element(),
-                );
-            }
-            if let Some(line) = status_line.clone() {
-                items.push(
-                    div()
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(line)
-                        .into_any_element(),
-                );
-            }
-            if let Some(feed) = &accounts {
-                items.push(accounts_section(feed, loading, live, weak_accounts.clone()));
-            }
-            items
-        };
-        let weak_open = weak.clone();
-        let weak_see_all = weak.clone();
-        let see_all: ChipHeaderAction = Box::new(
-            move |_window: &mut Window, cx: &mut Context<PopoverState>| {
-                // Header, right side: "See all →" opens Usage & stats and
-                // closes the card (text only, no icon).
-                let weak = weak_see_all.clone();
-                Button::new("plan-see-all")
-                    .ghost()
-                    .xsmall()
-                    .label(t("See all →"))
-                    .on_click(cx.listener(move |state, _, window, cx| {
-                        state.dismiss(window, cx);
-                        let _ = weak.update(cx, |_, cx| {
-                            cx.emit(crate::features::session::SessionEvent::OpenScreen(
-                                gentle_core::commands::Screen::Usage,
-                            ))
-                        });
-                    }))
-                    .into_any_element()
-            },
-        );
+        let color = chip.percent.map_or_else(ui::muted, row_color);
+        let label = chip
+            .percent
+            .map(|percent| format!("{percent}%"))
+            .unwrap_or_default();
         Some(
-            chip_popover(
-                ChipPopoverOptions::new(
-                    "plan-limits",
-                    IconName::Gauge,
-                    color,
-                    percent
-                        .map(|percent| format!("{percent}%"))
-                        .unwrap_or_default(),
-                )
-                .title(title)
-                .action(see_all),
-                body,
-            )
-            .on_open_change(move |open, _, cx| {
-                if *open {
-                    let _ = weak_open.update(cx, |this, cx| {
+            Button::new("plan-limits-chip")
+                .ghost()
+                .xsmall()
+                .text_color(color)
+                .icon(Icon::new(IconName::Gauge))
+                .when(!label.is_empty(), |b| b.label(label))
+                .on_click(move |_, _, cx| {
+                    // The chip opens Usage & stats straight away; the screen
+                    // shows every window and account the old card listed.
+                    let _ = weak.update(cx, |this, cx| {
                         this.subscription_seed(cx);
                         this.refresh_codex_usage(false, None, cx);
+                        cx.emit(crate::features::session::SessionEvent::OpenScreen(
+                            gentle_core::commands::Screen::Usage,
+                        ));
                     });
-                }
-            }),
+                }),
         )
     }
 
