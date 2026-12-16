@@ -298,6 +298,9 @@ pub struct SessionView {
     _subscriptions: Vec<Subscription>,
     /// View-only state: live timers, the prompt in flight, picker highlights.
     live: view::Live,
+    /// The picker owns its tickets even when a conversation replaces `live`.
+    profiles: view::ProfileList,
+    profile_picker_focus: FocusHandle,
     model_search: Entity<InputState>,
     model_search_language: gentle_core::i18n::Language,
     composer_language: gentle_core::i18n::Language,
@@ -345,6 +348,7 @@ impl SessionView {
                 .submit_on_enter(true)
         });
         let dialog_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8));
+        let profile_picker_focus = cx.focus_handle();
         let model_search =
             cx.new(|cx| InputState::new(window, cx).placeholder(t("Search models…")));
         let id = cx.entity_id();
@@ -369,6 +373,9 @@ impl SessionView {
                 if let InputEvent::Change = event {
                     this.model_query_changed(cx);
                 }
+            }),
+            cx.on_focus_out(&profile_picker_focus, window, |this, _, window, cx| {
+                this.set_profile_picker(false, window, cx);
             }),
             // Ctrl+C must beat Copy (Ctrl+C off macOS) unless text is
             // selected, and every other key drops its pending first press.
@@ -500,6 +507,8 @@ impl SessionView {
             _preload: Task::ready(()),
             _subscriptions: subscriptions,
             live: view::Live::default(),
+            profiles: view::ProfileList::default(),
+            profile_picker_focus,
             model_search,
             model_search_language: crate::shared::i18n::language(),
             composer_language: crate::shared::i18n::language(),

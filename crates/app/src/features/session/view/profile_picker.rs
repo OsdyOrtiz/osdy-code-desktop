@@ -85,21 +85,39 @@ fn notes_text(notes: &[ProfileNote]) -> String {
 }
 
 impl SessionView {
+    #[cfg(test)]
+    pub(in crate::features::session) fn profile_picker_state_for_test(
+        &self,
+    ) -> (bool, bool, bool, Option<&str>) {
+        let list = &self.profiles;
+        (
+            self.live.profile_picker,
+            list.loading,
+            list.read.is_some(),
+            list.error.as_deref(),
+        )
+    }
+
     /// Open the picker (the chip, or the palette's Change session profile).
     pub(crate) fn open_profile_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_profile_picker(true, window, cx);
     }
 
-    fn set_profile_picker(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::features::session) fn set_profile_picker(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.live.profile_picker == open {
             return;
         }
         self.live.profile_picker = open;
         if open {
             self.load_profiles(cx);
-            self.live.profile_cursor =
-                current_row(&self.live.profiles.names, self.session_profile());
-        } else {
+            self.live.profile_cursor = current_row(&self.profiles.names, self.session_profile());
+            self.profile_picker_focus.focus(window, cx);
+        } else if self.profile_picker_focus.contains_focused(window, cx) {
             self.focus_composer(window, cx);
         }
         cx.notify();
@@ -108,20 +126,20 @@ impl SessionView {
     /// Read the saved profiles again on every open: Profiles or the
     /// terminal may have changed them since.
     fn load_profiles(&mut self, cx: &mut Context<Self>) {
-        if self.live.profiles.read.is_some() || self.live.profiles.loading {
+        if self.profiles.read.is_some() || self.profiles.loading {
             return;
         }
-        self.live.profiles.error = None;
+        self.profiles.error = None;
         match self.config_support() {
             ConfigSupport::Rpc => match self.config_get(ConfigStore::Profiles, cx) {
                 Ok(ticket) => {
-                    self.live.profiles.read = Some(ticket);
-                    self.live.profiles.loading = true;
+                    self.profiles.read = Some(ticket);
+                    self.profiles.loading = true;
                 }
-                Err(failure) => self.live.profiles.error = Some(failure.localized()),
+                Err(failure) => self.profiles.error = Some(failure.localized()),
             },
             ConfigSupport::Legacy => {
-                self.live.profiles.loading = true;
+                self.profiles.loading = true;
                 cx.spawn(async move |this, cx| {
                     let text = cx
                         .background_executor()
@@ -135,17 +153,17 @@ impl SessionView {
                 .detach();
             }
             ConfigSupport::NotReady => {
-                self.live.profiles.error = Some(t("Gentle Shell is still starting.").into())
+                self.profiles.error = Some(t("Gentle Shell is still starting.").into())
             }
             ConfigSupport::Unavailable => {
-                self.live.profiles.error =
+                self.profiles.error =
                     Some(t("This tab cannot reach Gentle Shell's profiles.").into())
             }
         }
     }
 
     fn profiles_file_read(&mut self, text: std::io::Result<String>, cx: &mut Context<Self>) {
-        let list = &mut self.live.profiles;
+        let list = &mut self.profiles;
         list.loading = false;
         match text {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => list.forget(),
@@ -159,7 +177,7 @@ impl SessionView {
     }
 
     fn profiles_store_read(&mut self, outcome: ConfigOutcome, cx: &mut Context<Self>) {
-        let list = &mut self.live.profiles;
+        let list = &mut self.profiles;
         list.loading = false;
         match outcome {
             ConfigOutcome::Read(state) => match (state.status, state.value) {
@@ -177,29 +195,29 @@ impl SessionView {
     }
 
     fn profiles_landed(&mut self, cx: &mut Context<Self>) {
-        self.live.profile_cursor = current_row(&self.live.profiles.names, self.session_profile());
+        self.live.profile_cursor = current_row(&self.profiles.names, self.session_profile());
         cx.notify();
     }
 
     /// Take the answers to the picker's own tickets; the rest stay for the
     /// Profiles screen.
     pub(in crate::features::session) fn take_profile_outcomes(&mut self, cx: &mut Context<Self>) {
-        if let Some(ticket) = self.live.profiles.read
+        if let Some(ticket) = self.profiles.read
             && let Some(outcome) = self.desktop.take_config_outcome(ticket)
         {
-            self.live.profiles.read = None;
+            self.profiles.read = None;
             self.profiles_store_read(outcome, cx);
         }
-        if let Some((ticket, _)) = &self.live.profiles.apply
+        if let Some((ticket, _)) = &self.profiles.apply
             && let Some(outcome) = self.desktop.take_config_outcome(*ticket)
-            && let Some((_, name)) = self.live.profiles.apply.take()
+            && let Some((_, name)) = self.profiles.apply.take()
         {
             self.profile_applied(name, outcome, cx);
         }
-        if let Some(ticket) = self.live.profiles.clear
+        if let Some(ticket) = self.profiles.clear
             && let Some(outcome) = self.desktop.take_config_outcome(ticket)
         {
-            self.live.profiles.clear = None;
+            self.profiles.clear = None;
             self.profile_cleared(outcome, cx);
         }
     }
@@ -222,13 +240,13 @@ impl SessionView {
     }
 
     fn use_session_profile(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.live.profiles.apply.is_some() {
+        if self.profiles.apply.is_some() {
             return;
         }
         if self.profile_apply_supported() {
             let request = ProfileApply::new(name.clone(), ProfileApplyMode::Session);
             match self.config_apply_profile(request, cx) {
-                Ok(ticket) => self.live.profiles.apply = Some((ticket, name)),
+                Ok(ticket) => self.profiles.apply = Some((ticket, name)),
                 Err(failure) => self.profile_notice(
                     NoticeLevel::Warning,
                     t("“{profile}” was not applied: {error}")
@@ -239,13 +257,7 @@ impl SessionView {
             }
             return;
         }
-        let Some(routing) = self
-            .live
-            .profiles
-            .file
-            .as_ref()
-            .and_then(|file| file.get(&name))
-        else {
+        let Some(routing) = self.profiles.file.as_ref().and_then(|file| file.get(&name)) else {
             return;
         };
         let orchestrator = routing.orchestrator();
@@ -312,12 +324,12 @@ impl SessionView {
     }
 
     fn clear_session_profile(&mut self, cx: &mut Context<Self>) {
-        if self.live.profiles.clear.is_some() {
+        if self.profiles.clear.is_some() {
             return;
         }
         if self.binding_clear_supported() {
             match self.clear_profile_binding(cx) {
-                Ok(ticket) => self.live.profiles.clear = Some(ticket),
+                Ok(ticket) => self.profiles.clear = Some(ticket),
                 Err(failure) => self.profile_notice(
                     NoticeLevel::Warning,
                     t("The session binding was not cleared: {error}")
@@ -366,21 +378,21 @@ impl SessionView {
         cx.notify();
     }
 
-    /// ↑/↓/Enter/Esc while the picker is open, ahead of the composer.
+    /// ↑/↓/Enter/Esc while the picker owns focus, ahead of the composer.
     pub(in crate::features::session) fn profile_picker_key(
         &mut self,
         keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.live.profile_picker {
+        if !self.live.profile_picker || !self.profile_picker_focus.contains_focused(window, cx) {
             return false;
         }
         let m = &keystroke.modifiers;
         if m.platform || m.control || m.alt {
             return false;
         }
-        let rows = rows(&self.live.profiles.names);
+        let rows = rows(&self.profiles.names);
         let n = rows.len();
         let cursor = self.live.profile_cursor.min(n - 1);
         match keystroke.key.as_str() {
@@ -429,7 +441,7 @@ impl SessionView {
             )
             .dropdown_caret(true);
 
-        let list = &self.live.profiles;
+        let list = &self.profiles;
         let rows = rows(&list.names);
         let cursor = self.live.profile_cursor.min(rows.len() - 1);
         let status = if list.loading {
@@ -442,24 +454,30 @@ impl SessionView {
             None
         };
         let content_weak = weak.clone();
+        let focus = self.profile_picker_focus.clone();
 
         Popover::new("profile-picker")
             .anchor(Anchor::BottomLeft)
             .trigger(trigger)
             .open(self.live.profile_picker)
+            .track_focus(&focus)
             .on_open_change(move |open, window, cx| {
                 let _ = weak.update(cx, |this, cx| this.set_profile_picker(*open, window, cx));
             })
             .w(rems(260. / 16.))
             .appearance(false)
             .content(move |_, _, cx| {
-                let mut list = v_flex().p(rems(6. / 16.)).child(
-                    h_flex()
-                        .px_3()
-                        .pt_1()
-                        .pb_1()
-                        .child(ui::section_label(t("Session profile"))),
-                );
+                let mut list = v_flex()
+                    .id("profile-picker-list")
+                    .track_focus(&focus)
+                    .p(rems(6. / 16.))
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .pt_1()
+                            .pb_1()
+                            .child(ui::section_label(t("Session profile"))),
+                    );
                 for (i, row) in rows.iter().enumerate() {
                     if *row == Row::Manage
                         && let Some(status) = &status

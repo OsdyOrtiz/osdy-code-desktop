@@ -32,11 +32,9 @@ pub(in crate::features::session) struct Live {
     pub(super) model_cursor: usize,
     pub(super) model_query: String,
     pub(super) model_scroll: ScrollHandle,
-    /// The session profile picker: open, its highlight, and the saved
-    /// profiles it lists with its requests in flight.
+    /// The session profile picker and its highlight.
     pub(super) profile_picker: bool,
     pub(super) profile_cursor: usize,
-    pub(in crate::features::session) profiles: super::profile_picker::ProfileList,
     /// The `/` menu's keyboard highlight, for the composer text it was moved
     /// on (other text starts at the top), its scroll, and the text Esc
     /// dismissed it for.

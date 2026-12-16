@@ -58,6 +58,7 @@ use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
 pub(super) use paths::PathLookup;
+pub(super) use profile_picker::ProfileList;
 pub(super) use quote::Quoting;
 pub(super) use transcript_list::TranscriptList;
 use transcript_list::{GroupRow, HeaderKey, Prepared, Row, Tail};

@@ -630,19 +630,21 @@ impl SessionView {
         self.send_desktop(applied.sends, cx);
     }
 
-    /// Reset the Gentle Desktop channel when the conversation changes on the
-    /// same backend (new/open session). It forgets the old session's pending
-    /// request and event baseline (without rewinding request ids) and returns
-    /// the channel to Idle, so the `refresh_state` that follows re-probes
-    /// capabilities and the supervision lists re-seed exactly once behind it.
-    /// The permission slice keeps its confirmed mode; its capabilities are
-    /// refreshed by the same re-probe. The subscription and design slices are
-    /// reset with the channel; the design canvas re-seeds once behind the new
-    /// probe.
-    pub(super) fn reset_desktop_channel(&mut self) {
+    /// Reset the Gentle Desktop channel when the conversation or the backend
+    /// changes. It forgets the old session's pending request and event
+    /// baseline (without rewinding request ids) and returns the channel to
+    /// Idle, so the `refresh_state` that follows re-probes capabilities and
+    /// the supervision lists re-seed exactly once behind it. The permission
+    /// slice keeps its confirmed mode; its capabilities are refreshed by the
+    /// same re-probe. The subscription and design slices are reset with the
+    /// channel; the design canvas re-seeds once behind the new probe. The
+    /// profile picker takes its own `Dropped` tickets; the Profiles screen
+    /// keeps the rest.
+    pub(super) fn reset_desktop_channel(&mut self, cx: &mut Context<Self>) {
         self.remote_mode_reply = None;
         self.remote_review.wait = None;
         self.desktop.reset();
+        self.take_profile_outcomes(cx);
     }
 
     /// Cancel one running background job over `cancel_job`. There is no job
@@ -1353,7 +1355,7 @@ impl SessionView {
                 && data["cancelled"] != true
             {
                 this.reset_conversation();
-                this.reset_desktop_channel();
+                this.reset_desktop_channel(cx);
                 this.refresh_state(cx);
                 this.refresh_git(cx);
             } else {
@@ -1381,7 +1383,7 @@ impl SessionView {
             if switched {
                 this.reset_conversation();
                 this.session_file = Some(path);
-                this.reset_desktop_channel();
+                this.reset_desktop_channel(cx);
                 this.refresh_state(cx);
             } else {
                 this.conversation = before;

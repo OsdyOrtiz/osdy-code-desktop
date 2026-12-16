@@ -320,6 +320,105 @@ fn open_with_jobs<'a>(
     (view, cx)
 }
 
+fn expect_profile_read_dropped(
+    cx: &mut TestAppContext,
+    end: impl FnOnce(&mut SessionView, &mut Window, &mut Context<SessionView>),
+    stays_open: bool,
+) {
+    use crate::features::profiles::{ConfigFailure, ConfigOutcome};
+    use pi_rpc::desktop_rpc::ConfigStore;
+
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        let probe = view.desktop.ready(true).sends.remove(0);
+        // Negotiate config support but leave the initial snapshot outstanding:
+        // both reads queue without needing an actual process to keep them pending.
+        view.desktop.ui(&response(
+            probe.request.request_id(),
+            json!({
+                "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                "methods": ["capabilities", "get_snapshot", "get_config", "set_config"],
+                "events": [],
+            }),
+        ));
+        view.open_profile_picker(window, cx);
+        assert_eq!(
+            view.profile_picker_state_for_test(),
+            (true, true, true, None)
+        );
+        let screen_ticket = view.config_get(ConfigStore::Profiles, cx).unwrap();
+
+        end(view, window, cx);
+
+        assert_eq!(
+            view.take_config_outcomes(),
+            [(screen_ticket, ConfigOutcome::Failed(ConfigFailure::Dropped))],
+            "only the Profiles screen's own ticket belongs to it",
+        );
+        assert_eq!(
+            view.profile_picker_state_for_test(),
+            (
+                stays_open,
+                false,
+                false,
+                Some(ConfigFailure::Dropped.localized().as_str())
+            ),
+        );
+    });
+}
+
+#[gpui::test]
+fn backend_exit_drops_only_the_profile_pickers_own_read(cx: &mut TestAppContext) {
+    expect_profile_read_dropped(
+        cx,
+        |view, window, cx| {
+            view.handle_batch(vec![pi_rpc::Incoming::Exited(None)], window, cx);
+        },
+        true,
+    );
+}
+
+#[gpui::test]
+fn conversation_replacement_keeps_the_profile_pickers_ticket_until_it_is_dropped(
+    cx: &mut TestAppContext,
+) {
+    expect_profile_read_dropped(
+        cx,
+        |view, _, cx| {
+            view.reset_conversation();
+            view.reset_desktop_channel(cx);
+        },
+        false,
+    );
+}
+
+#[gpui::test]
+fn profile_picker_releases_keys_and_closes_when_focus_moves_to_the_composer(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = tab(cx);
+    // GPUI only delivers focus-path changes for active windows.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| view.open_profile_picker(window, cx));
+    cx.run_until_parked();
+
+    let down = gpui_kit::Keystroke::parse("down").unwrap();
+    let handled_after_focus_left = view.update_in(cx, |view, window, cx| {
+        assert!(view.profile_picker_key(&down, window, cx));
+        view.focus_composer(window, cx);
+        view.profile_picker_key(&down, window, cx)
+    });
+    cx.run_until_parked();
+
+    let open = view.read_with(cx, |view, _| view.profile_picker_state_for_test().0);
+    assert_eq!(
+        (handled_after_focus_left, open),
+        (false, false),
+        "the picker must give up keys immediately and dismiss on focus loss",
+    );
+}
+
 fn drawn(cx: &mut VisualTestContext, selector: &'static str) -> bool {
     cx.run_until_parked();
     cx.debug_bounds(selector).is_some()
