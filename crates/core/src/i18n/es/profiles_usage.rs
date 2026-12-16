@@ -19,6 +19,33 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Could not run the Codex account command in this tab." => {
             "No se pudo ejecutar el comando de cuentas de Codex en esta pestaña."
         }
+        // Session profile chip and its palette command.
+        "Session profile" => "Perfil de la sesión",
+        "Session profile: {profile}. Click to switch it" => {
+            "Perfil de la sesión: {profile}. Haz clic para cambiarlo"
+        }
+        "No session profile: default routing. Click to choose one" => {
+            "Sin perfil de sesión: asignación predeterminada. Haz clic para elegir uno"
+        }
+        "No saved profiles yet." => "Todavía no hay perfiles guardados.",
+        "Manage profiles…" => "Administrar perfiles…",
+        "Change session profile…" => "Cambiar perfil de la sesión…",
+        "Switch the routing profile this session uses" => {
+            "Cambia el perfil de modelos que usa esta sesión"
+        }
+        "Gentle Shell is still starting." => "Gentle Shell todavía está iniciando.",
+        "This tab cannot reach Gentle Shell's profiles." => {
+            "Esta pestaña no puede acceder a los perfiles de Gentle Shell."
+        }
+        "profiles.json is not valid." => "profiles.json no es válido.",
+        "“{profile}” was not applied: {error}" => "No se aplicó “{profile}”: {error}",
+        "Gentle Shell asks to confirm “{profile}”: confirm it in Profiles with Use in this session." => {
+            "Gentle Shell pide confirmar “{profile}”: confírmalo en Perfiles con Usar en esta sesión."
+        }
+        "Using profile “{profile}” in this session." => {
+            "Usando el perfil “{profile}” en esta sesión."
+        }
+        "Gentle Shell did not apply “{profile}”." => "Gentle Shell no aplicó “{profile}”.",
         // Profiles.
         "Loading profiles…" => "Cargando perfiles…",
         "Retry" => "Reintentar",

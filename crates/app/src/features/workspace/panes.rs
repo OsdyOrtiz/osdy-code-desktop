@@ -1759,6 +1759,25 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[gpui::test]
+    fn palette_profile_picker_reveals_the_agent_from_a_terminal_tab(cx: &mut TestAppContext) {
+        use crate::features::palette::PaletteAction;
+
+        let root = std::env::temp_dir();
+        let missing = root.join(format!("gs-profile-picker-missing-{}", std::process::id()));
+        assert!(!missing.exists());
+        let space = Space::new("profile picker".into(), root.clone());
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_tab(PaneKind::Agent, missing, None, None, window, cx);
+            let agent = ws.visible_session().expect("the agent tab is shown");
+            ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
+            assert!(ws.visible_session().is_none());
+            assert!(ws.active_session().as_ref() == Some(&agent));
+            ws.run_palette_action(PaletteAction::SessionProfile, window, cx);
+            assert!(ws.visible_session().as_ref() == Some(&agent));
+        });
+    }
+
     /// The phone can't see edits not yet saved on the desktop: a remote
     /// close keeps such a tab, and asks nothing on the desktop.
     #[gpui::test]

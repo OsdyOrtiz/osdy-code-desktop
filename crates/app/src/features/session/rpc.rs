@@ -271,6 +271,7 @@ impl SessionView {
         // settled or rolled back.
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
+        self.take_profile_outcomes(cx);
         cx.notify();
     }
 
@@ -555,6 +556,30 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Use a saved profile in this session without `apply_profile` (an
+    /// older Shell): bind it here and switch the orchestrator to its model;
+    /// helpers keep the routing the session started with.
+    pub(crate) fn use_profile_on_orchestrator(
+        &mut self,
+        profile: String,
+        model: Option<(String, String)>,
+        thinking: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let note = t("Profile “{profile}” applied to this session's orchestrator; helpers keep the routing this session started with.").replace("{profile}", &profile);
+        self.note(note, cx);
+        self.set_session_profile(Some(profile), cx);
+        if let Some((provider, id)) = model {
+            self.send_command(
+                json!({"type": "set_model", "provider": provider, "modelId": id}),
+                cx,
+            );
+        }
+        if let Some(level) = thinking {
+            self.send_command(json!({"type": "set_thinking_level", "level": level}), cx);
+        }
+    }
+
     /// Whether this tab's Gentle Shell clears the session binding itself
     /// (`clear_profile_binding`); otherwise the Profiles screen sends
     /// `/gentle:profiles clear` as before.
@@ -605,19 +630,21 @@ impl SessionView {
         self.send_desktop(applied.sends, cx);
     }
 
-    /// Reset the Gentle Desktop channel when the conversation changes on the
-    /// same backend (new/open session). It forgets the old session's pending
-    /// request and event baseline (without rewinding request ids) and returns
-    /// the channel to Idle, so the `refresh_state` that follows re-probes
-    /// capabilities and the supervision lists re-seed exactly once behind it.
-    /// The permission slice keeps its confirmed mode; its capabilities are
-    /// refreshed by the same re-probe. The subscription and design slices are
-    /// reset with the channel; the design canvas re-seeds once behind the new
-    /// probe.
-    pub(super) fn reset_desktop_channel(&mut self) {
+    /// Reset the Gentle Desktop channel when the conversation or the backend
+    /// changes. It forgets the old session's pending request and event
+    /// baseline (without rewinding request ids) and returns the channel to
+    /// Idle, so the `refresh_state` that follows re-probes capabilities and
+    /// the supervision lists re-seed exactly once behind it. The permission
+    /// slice keeps its confirmed mode; its capabilities are refreshed by the
+    /// same re-probe. The subscription and design slices are reset with the
+    /// channel; the design canvas re-seeds once behind the new probe. The
+    /// profile picker takes its own `Dropped` tickets; the Profiles screen
+    /// keeps the rest.
+    pub(super) fn reset_desktop_channel(&mut self, cx: &mut Context<Self>) {
         self.remote_mode_reply = None;
         self.remote_review.wait = None;
         self.desktop.reset();
+        self.take_profile_outcomes(cx);
     }
 
     /// Cancel one running background job over `cancel_job`. There is no job
@@ -1328,7 +1355,7 @@ impl SessionView {
                 && data["cancelled"] != true
             {
                 this.reset_conversation();
-                this.reset_desktop_channel();
+                this.reset_desktop_channel(cx);
                 this.refresh_state(cx);
                 this.refresh_git(cx);
             } else {
@@ -1356,7 +1383,7 @@ impl SessionView {
             if switched {
                 this.reset_conversation();
                 this.session_file = Some(path);
-                this.reset_desktop_channel();
+                this.reset_desktop_channel(cx);
                 this.refresh_state(cx);
             } else {
                 this.conversation = before;

@@ -70,7 +70,7 @@ impl SessionView {
         if applied.switched {
             self.conversation += 1;
             self.reset_conversation();
-            self.reset_desktop_channel();
+            self.reset_desktop_channel(cx);
             self.refresh_state(cx);
         }
         self.send_desktop(applied.sends, cx);

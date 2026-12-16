@@ -1227,6 +1227,15 @@ pub(in crate::features::session) mod desktop {
             self.config.take_outcomes()
         }
 
+        /// The answer to one ticket, if it arrived, leaving the others for
+        /// whoever asked them (the Profiles screen takes the rest).
+        pub(in crate::features::session) fn take_config_outcome(
+            &mut self,
+            ticket: ConfigTicket,
+        ) -> Option<ConfigOutcome> {
+            self.config.take_outcome(ticket)
+        }
+
         /// The stores that changed (or may have) since the last call.
         pub(in crate::features::session) fn take_config_changes(&mut self) -> Vec<ConfigChange> {
             self.config.take_changes()
@@ -4127,6 +4136,14 @@ pub(in crate::features::session) mod desktop {
                 std::mem::take(&mut self.outcomes)
             }
 
+            pub(in crate::features::session) fn take_outcome(
+                &mut self,
+                ticket: ConfigTicket,
+            ) -> Option<ConfigOutcome> {
+                let index = self.outcomes.iter().position(|(t, _)| *t == ticket)?;
+                Some(self.outcomes.remove(index).1)
+            }
+
             pub(in crate::features::session) fn take_changes(&mut self) -> Vec<ConfigChange> {
                 std::mem::take(&mut self.changes)
             }
@@ -4389,7 +4406,7 @@ mod tests {
     use super::{ExtensionUi, ModelInfo, TodoIsland};
     use crate::features::browser::CanvasNotice;
     use crate::features::profiles::{
-        ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ProfileApply,
+        ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
     };
     use gentle_core::tools::TodoTask;
 
@@ -8210,6 +8227,36 @@ mod tests {
         let mut quiet = config_ready();
         let _ = quiet.config_apply(&event(2, "profile_applied"));
         assert!(quiet.take_config_changes().is_empty());
+    }
+
+    #[test]
+    fn taking_one_ticket_leaves_the_other_answers_queued() {
+        let mut desktop = apply_ready();
+        let apply = |desktop: &mut Desktop, profile: &str| {
+            let ticket = desktop
+                .config_apply_profile(ProfileApply::new(profile, ProfileApplyMode::Session))
+                .unwrap();
+            let _ = answer_apply(desktop, |id| {
+                config_response_lines(
+                    id,
+                    json!({"profile": profile, "mode": "session", "status": "applied", "notes": []}),
+                )
+            });
+            ticket
+        };
+        let screen = apply(&mut desktop, "deep");
+        let chip = apply(&mut desktop, "fast");
+        assert!(matches!(
+            desktop.take_config_outcome(chip),
+            Some(ConfigOutcome::Applied(_))
+        ));
+        assert_eq!(desktop.take_config_outcome(chip), None);
+        let rest: Vec<ConfigTicket> = desktop
+            .take_config_outcomes()
+            .into_iter()
+            .map(|(ticket, _)| ticket)
+            .collect();
+        assert_eq!(rest, [screen]);
     }
 
     #[test]

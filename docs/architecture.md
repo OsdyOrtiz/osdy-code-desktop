@@ -153,6 +153,7 @@ session/
     ├── activity.rs           # activity line and status chips (jobs, widgets, usage, helpers, limits)
     ├── slash_menu.rs         # `/` command menu and its keyboard handling
     ├── model_picker.rs       # model picker, search and keyboard handling
+    ├── profile_picker.rs     # session profile chip: bound profile, switch, clear, manage
     ├── effort.rs             # effort control (thinking level) and its slider
     ├── permissions.rs        # permission mode chip and picker
     ├── dialogs.rs            # extension dialogs and their keyboard handling

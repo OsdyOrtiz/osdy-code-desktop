@@ -841,12 +841,17 @@ impl SessionView {
             .tooltip(t("Attach files or images (or paste / drop them)"))
             .disabled(!ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
-        // The model, effort and plan chips every style keeps together.
+        // The profile, model, effort and plan chips every style keeps together.
         let controls = h_flex()
             .min_w_0()
             .flex_shrink(1.)
             .gap_1p5()
             .items_center()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(self.render_profile_picker(narrow, cx)),
+            )
             .child(
                 div()
                     .min_w_0()

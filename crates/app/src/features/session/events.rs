@@ -70,10 +70,8 @@ impl SessionView {
                 self.transcript.interrupt();
                 self.live.pending = None;
                 self.close_dialogs(cx.entity_id(), cx);
-                self.remote_mode_reply = None;
-                self.remote_review.wait = None;
                 // Nothing the dead backend said or numbered applies any more.
-                self.desktop.reset();
+                self.reset_desktop_channel(cx);
                 self.permission.reset(self.desktop.session());
                 self.set_model_default(None, cx);
             }
