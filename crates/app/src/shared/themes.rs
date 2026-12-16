@@ -1016,14 +1016,16 @@ impl Glass {
 }
 
 /// The resolved active theme; [`DEFAULT_THEME`] until [`init`] runs.
-static ACTIVE: LazyLock<RwLock<Resolved>> = LazyLock::new(|| {
+static ACTIVE: LazyLock<RwLock<Resolved>> = LazyLock::new(|| RwLock::new(initial_theme()));
+
+fn initial_theme() -> Resolved {
     let default = example_themes()
         .into_iter()
         .chain(builtin_themes())
         .find(|t| t.name == DEFAULT_THEME)
         .expect("the default theme is embedded");
-    RwLock::new(Resolved::new(&default, Glass::DEFAULT))
-});
+    Resolved::new(&default, Glass::DEFAULT)
+}
 
 /// Read the active UI palette.
 pub fn palette<R>(read: impl FnOnce(&ui::Palette) -> R) -> R {
@@ -1920,7 +1922,8 @@ mod tests {
     #[test]
     fn the_theme_before_init_is_the_default() {
         // Mapache Neon Tokyo's background, untouched by contrast (the terminal keeps it).
-        let bg = ACTIVE.read().unwrap_or_else(|e| e.into_inner()).term.bg;
+        // Exercise the initializer without reading the global that other tests change.
+        let bg = initial_theme().term.bg;
         assert_eq!(bg, 0x15112b);
         assert_eq!(DEFAULT_THEME, "Mapache Neon Tokyo");
     }
