@@ -33,7 +33,40 @@ impl Running {
         if self.is_empty() {
             return None;
         }
-        let stops: Vec<String> = [
+        let stops = self.stops(language);
+        let mut sentences = Vec::new();
+        if !stops.is_empty() {
+            sentences.push(
+                tr(language, "Quitting stops {items}.").replace("{items}", &join(language, &stops)),
+            );
+        }
+        if self.unsaved > 0 {
+            let template = if self.unsaved == 1 {
+                "Unsaved edits in {count} file are lost."
+            } else {
+                "Unsaved edits in {count} files are lost."
+            };
+            sentences.push(tr(language, template).replace("{count}", &self.unsaved.to_string()));
+        }
+        if self.agents_working + self.agents_waiting + self.subagents + self.jobs > 0 {
+            sentences.push(tr(language, "Conversations stay on disk.").to_string());
+        }
+        Some(sentences.join(" "))
+    }
+    /// The question before an agent tab switches to another session (or
+    /// starts a new one); none when nothing runs in the tab. Whether the
+    /// switch stops the work is Gentle Shell's call, hence "may".
+    pub fn switch_warning(&self, language: Language) -> Option<String> {
+        let stops = self.stops(language);
+        (!stops.is_empty()).then(|| {
+            tr(language, "Switching sessions may stop {items}.")
+                .replace("{items}", &join(language, &stops))
+        })
+    }
+
+    /// What would stop, one counted phrase each.
+    fn stops(&self, language: Language) -> Vec<String> {
+        [
             (
                 self.agents_working,
                 "{count} agent at work",
@@ -61,25 +94,7 @@ impl Running {
         .map(|(n, one, many)| {
             tr(language, if n == 1 { one } else { many }).replace("{count}", &n.to_string())
         })
-        .collect();
-        let mut sentences = Vec::new();
-        if !stops.is_empty() {
-            sentences.push(
-                tr(language, "Quitting stops {items}.").replace("{items}", &join(language, &stops)),
-            );
-        }
-        if self.unsaved > 0 {
-            let template = if self.unsaved == 1 {
-                "Unsaved edits in {count} file are lost."
-            } else {
-                "Unsaved edits in {count} files are lost."
-            };
-            sentences.push(tr(language, template).replace("{count}", &self.unsaved.to_string()));
-        }
-        if self.agents_working + self.agents_waiting + self.subagents + self.jobs > 0 {
-            sentences.push(tr(language, "Conversations stay on disk.").to_string());
-        }
-        Some(sentences.join(" "))
+        .collect()
     }
 }
 
@@ -155,6 +170,37 @@ mod tests {
                  2 tareas en segundo plano y 2 comandos en ejecución en terminales. \
                  Se perderán los cambios sin guardar en 2 archivos. Las conversaciones se conservan en el disco."
             )
+        );
+    }
+
+    #[test]
+    fn switching_sessions_warns_only_when_the_tab_runs_something() {
+        for language in Language::ALL {
+            assert_eq!(Running::default().switch_warning(language), None);
+        }
+        let running = Running {
+            agents_working: 1,
+            jobs: 2,
+            subagents: 1,
+            ..Running::default()
+        };
+        assert_eq!(
+            running.switch_warning(Language::English).as_deref(),
+            Some("Switching sessions may stop 1 agent at work, 1 subagent and 2 background jobs.")
+        );
+        assert_eq!(
+            running.switch_warning(Language::Spanish).as_deref(),
+            Some(
+                "Cambiar de sesión puede detener 1 agente en marcha, 1 subagente y 2 tareas en segundo plano."
+            )
+        );
+        let waiting = Running {
+            agents_waiting: 1,
+            ..Running::default()
+        };
+        assert_eq!(
+            waiting.switch_warning(Language::English).as_deref(),
+            Some("Switching sessions may stop 1 agent waiting for your answer.")
         );
     }
 

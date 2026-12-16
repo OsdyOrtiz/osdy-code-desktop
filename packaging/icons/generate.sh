@@ -8,10 +8,13 @@ here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# The mascot SVG, rasterized once, is what the squircle template wraps.
+# The mascot without its background square, rasterized once; silhouette.swift
+# fills the raccoon's mask with the old background color and enlarges the
+# raccoon to fill a transparent canvas (3% margin per side).
 root="$(cd "$here/../.." && pwd)"
-swift "$here/render.swift" "$root/assets/mascot/osdy-code-mapache-ambar.svg" "$work/mascot.png" 1024
-python3 "$here/generate.py" "$work/mascot.png"
+sed '/<rect id="background"/d' "$root/assets/mascot/osdy-code-mapache-ambar.svg" > "$work/mascot.svg"
+swift "$here/render.swift" "$work/mascot.svg" "$work/mascot.png" 1024
+swift "$here/silhouette.swift" "$work/mascot.png" "$work/icon.png" 0.03
 
 # One render pass for every size anything needs.
 sizes=(16 24 32 48 64 128 256 512 1024)
@@ -19,7 +22,7 @@ args=()
 for size in "${sizes[@]}"; do
   args+=("$work/$size.png" "$size")
 done
-swift "$here/render.swift" "$here/icon.svg" "${args[@]}"
+swift "$here/render.swift" "$work/icon.png" "${args[@]}"
 
 cp "$work/1024.png" "$here/icon-1024.png"
 cp "$work/512.png" "$here/icon-512.png"

@@ -266,8 +266,10 @@ impl SessionView {
             return false;
         };
         match gentle_core::commands::pi_builtin(&command) {
-            PiBuiltin::NewSession => self.replace_session(json!({"type": "new_session"}), cx),
-            PiBuiltin::Clone => self.replace_session(json!({"type": "clone"}), cx),
+            PiBuiltin::NewSession => {
+                self.replace_session_asking(json!({"type": "new_session"}), cx)
+            }
+            PiBuiltin::Clone => self.replace_session_asking(json!({"type": "clone"}), cx),
             PiBuiltin::Elsewhere { terminal } => {
                 let name = name.to_string();
                 let key = if terminal {

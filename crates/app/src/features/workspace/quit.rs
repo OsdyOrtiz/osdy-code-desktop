@@ -42,15 +42,11 @@ impl Workspace {
                     })
             });
             if let Some(agent) = agent {
-                let agent = agent.read(cx);
-                if agent.needs_you() {
-                    running.agents_waiting += 1;
-                } else if agent.is_running() || agent.is_running_shell() {
-                    running.agents_working += 1;
-                }
-                let resources = agent.resources();
-                running.subagents += resources.agents_running;
-                running.jobs += resources.jobs_running;
+                let tab = agent.read(cx).running_work();
+                running.agents_waiting += tab.agents_waiting;
+                running.agents_working += tab.agents_working;
+                running.subagents += tab.subagents;
+                running.jobs += tab.jobs;
             }
         }
         running

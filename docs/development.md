@@ -375,7 +375,7 @@ Source: [`assets/mascot/osdy-code-mapache-ambar.svg`](../assets/mascot/osdy-code
 packaging/icons/generate.sh
 ```
 
-It runs `generate.py` to embed the raccoon in a squircle with a drop shadow and top sheen (`icon.svg`), then `render.swift` to rasterize the icon at several sizes. `iconutil` and `ico.py` package the macOS (`AppIcon.icns`) and Windows (`icon.ico`) variants. The script also writes `icon-1024.png` and `icon-512.png`. CI never runs it: commit the results. `icon-512.png` is embedded in the binary with `include_bytes!`, so an icon change requires a rebuild.
+The icon has no background: the script drops the artwork's background square, rasterizes the raccoon with `render.swift`, and `silhouette.swift` fills the raccoon's mask (which the background used to show through) with the old background color, then crops and enlarges the raccoon to fill a transparent canvas with a 3% margin. `render.swift` then rasterizes that icon at several sizes. `iconutil` and `ico.py` package the macOS (`AppIcon.icns`) and Windows (`icon.ico`) variants. The script also writes `icon-1024.png` and `icon-512.png`. CI never runs it: commit the results. `icon-512.png` is embedded in the binary with `include_bytes!`, so an icon change requires a rebuild.
 
 ## Troubleshooting
 

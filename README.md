@@ -188,7 +188,7 @@ Categories: All, Commands, Workspaces, Files, Branches. Includes every Gentle Sh
 
 ### Sessions (⌘⇧O) — Pick up any conversation
 
-Resume previous conversations for this project or any project; sessions from another project open in a new tab. ⌘N starts a new session. With a Gentle Shell newer than 4.8 (its `main`), the active agent tab's Shell lists them itself (`list_sessions`, 50 at a time with **Load older sessions**) and opens one by id in that tab (`switch_session`); 4.8 and older keep reading the session files.
+Resume previous conversations for this project or any project; sessions from another project open in a new tab. ⌘N starts a new session. When the tab is doing something (a turn or `!command`, a question waiting for your answer, subagents or background jobs), switching to another session, starting a new one, `/new` and `/clone` ask first and say what may stop; **Cancel** keeps the session, **Switch anyway** switches. An idle tab switches at once. With a Gentle Shell newer than 4.8 (its `main`), the active agent tab's Shell lists them itself (`list_sessions`, 50 at a time with **Load older sessions**) and opens one by id in that tab (`switch_session`); 4.8 and older keep reading the session files.
 
 ---
 

@@ -1,10 +1,10 @@
-// Rasterizes SVGs (the mascot artwork and the icon wrapper) with AppKit.
-// Usage: swift render.swift <in.svg> <out.png> <size> [<out.png> <size>]...
+// Rasterizes an image (the mascot SVG, then the finished icon PNG) with AppKit.
+// Usage: swift render.swift <in.svg|png> <out.png> <size> [<out.png> <size>]...
 import AppKit
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard args.count >= 3, args.count % 2 == 1 else {
-    FileHandle.standardError.write("usage: render.swift <in.svg> <out.png> <size> [<out.png> <size>]...\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: render.swift <in.svg|png> <out.png> <size> [<out.png> <size>]...\n".data(using: .utf8)!)
     exit(2)
 }
 guard let image = NSImage(contentsOfFile: args[0]) else {

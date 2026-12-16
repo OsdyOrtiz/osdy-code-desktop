@@ -318,6 +318,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{count} command running in a terminal" => "{count} comando en ejecución en un terminal",
         "{count} commands running in terminals" => "{count} comandos en ejecución en terminales",
         "Quitting stops {items}." => "Salir detiene {items}.",
+        "Switching sessions may stop {items}." => "Cambiar de sesión puede detener {items}.",
+        "Switch session?" => "¿Cambiar de sesión?",
+        "Switch anyway" => "Cambiar de todos modos",
         "Unsaved edits in {count} file are lost." => {
             "Se perderán los cambios sin guardar en {count} archivo."
         }

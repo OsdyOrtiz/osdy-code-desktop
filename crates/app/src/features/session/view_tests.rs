@@ -7517,3 +7517,82 @@ fn compaction_core_paints_with_a_todo_island(cx: &mut TestAppContext) {
         }));
     });
 }
+
+/// A tab inside the kit's `Root`, which dialogs need.
+fn tab_in_root(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let session = Rc::new(RefCell::new(None));
+    let slot = session.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let view = session.borrow_mut().take().unwrap();
+    (view, cx)
+}
+
+/// Changing session while work runs in the tab asks first and changes
+/// nothing until confirmed; an idle tab changes at once.
+#[gpui::test]
+fn changing_session_while_work_runs_asks_first(cx: &mut TestAppContext) {
+    let (view, cx) = tab_in_root(cx);
+    let conversation =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.conversation());
+    let dialog = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
+
+    let idle = conversation(cx);
+    view.update_in(cx, |view, window, cx| view.new_session(window, cx));
+    cx.run_until_parked();
+    assert_ne!(conversation(cx), idle, "an idle tab switches at once");
+    assert!(!dialog(cx));
+
+    report_sleep_job(&view, cx);
+    assert_eq!(view.read_with(cx, |view, _| view.running_work().jobs), 1);
+    let busy = conversation(cx);
+    view.update_in(cx, |view, window, cx| view.new_session(window, cx));
+    cx.run_until_parked();
+    assert_eq!(conversation(cx), busy, "a busy tab waits for the answer");
+    assert!(dialog(cx), "it asks before switching");
+}
+
+/// The question opens in the tab's own window, even when another window
+/// (one without the kit's root, like the desktop pet) is the active one.
+#[gpui::test]
+fn changing_session_while_work_runs_asks_in_the_session_window(cx: &mut TestAppContext) {
+    struct BareWindow;
+    impl Render for BareWindow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    let (view, cx) = tab_in_root(cx);
+    report_sleep_job(&view, cx);
+    let before = view.read_with(cx, |view, _| view.conversation());
+    let other = cx
+        .update(|_, cx| {
+            cx.open_window(gpui_kit::WindowOptions::default(), |_, cx| {
+                cx.new(|_| BareWindow)
+            })
+        })
+        .unwrap();
+    cx.update(|_, cx| {
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        assert_eq!(cx.active_window(), Some(other.into()));
+    });
+
+    view.update_in(cx, |view, window, cx| view.new_session(window, cx));
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(view.read_with(cx, |view, _| view.conversation()), before);
+}

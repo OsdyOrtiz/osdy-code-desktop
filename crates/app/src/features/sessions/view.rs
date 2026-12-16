@@ -431,6 +431,35 @@ impl SessionsView {
         ) else {
             return self.open_from_file(entry.clone(), cx);
         };
+        // Switching replaces what the tab is doing: ask first when it is busy.
+        let this = cx.entity().downgrade();
+        let retry = entry.clone();
+        let target = session.clone();
+        let asked = session.update(cx, |session, cx| {
+            session.ask_before_session_change(cx, move |_, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.switch_entry(&retry, scope, target.clone(), cx)
+                });
+            })
+        });
+        if asked {
+            return;
+        }
+        self.switch_entry(entry, scope, session, cx);
+    }
+
+    /// `switch_session` by id in the agent tab; another project's session
+    /// (refused) opens from its file instead.
+    fn switch_entry(
+        &mut self,
+        entry: &SessionEntry,
+        scope: Option<SessionsScope>,
+        session: Entity<SessionView>,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.pending, Some(Pending::Switch { .. })) {
+            return;
+        }
         let request = ReadRequest::SwitchSession {
             id: entry.id.clone(),
             scope,

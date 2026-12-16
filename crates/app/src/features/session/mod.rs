@@ -32,6 +32,7 @@ mod remote;
 mod rpc;
 mod state;
 mod submit;
+mod switching;
 mod view;
 #[cfg(test)]
 mod view_tests;

@@ -1338,8 +1338,20 @@ impl SessionView {
 
     /// RPC `new_session`: a fresh conversation on the same backend. A fresh
     /// session also re-reads defaults such as the permission mode.
+    /// Asks first while work runs in the tab.
     pub fn new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.replace_session(json!({"type": "new_session"}), cx);
+        self.replace_session_asking(json!({"type": "new_session"}), cx);
+    }
+
+    /// `replace_session`, asking first while work runs in the tab.
+    pub(super) fn replace_session_asking(&mut self, command: Value, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let retry = command.clone();
+        if !self.ask_before_session_change(cx, move |_, cx| {
+            let _ = this.update(cx, |this, cx| this.replace_session(retry.clone(), cx));
+        }) {
+            self.replace_session(command, cx);
+        }
     }
 
     /// `new_session` or `clone` (`/new`, `/clone` from the session feed's

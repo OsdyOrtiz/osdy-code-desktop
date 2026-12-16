@@ -450,7 +450,17 @@ impl Workspace {
                     let path = path.clone();
                     if Some(cwd) == this.active_cwd(cx).as_ref() {
                         if let Some(tab) = this.active_session() {
-                            tab.update(cx, |s, cx| s.open_session(path, cx));
+                            let weak = tab.downgrade();
+                            let retry = path.clone();
+                            let asked = tab.update(cx, |s, cx| {
+                                s.ask_before_session_change(cx, move |_, cx| {
+                                    let _ =
+                                        weak.update(cx, |s, cx| s.open_session(retry.clone(), cx));
+                                })
+                            });
+                            if !asked {
+                                tab.update(cx, |s, cx| s.open_session(path, cx));
+                            }
                         }
                     } else {
                         this.open_tab(PaneKind::Agent, cwd.clone(), None, Some(path), window, cx);
