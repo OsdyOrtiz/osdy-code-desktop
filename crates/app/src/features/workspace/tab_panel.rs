@@ -1086,6 +1086,7 @@ pub(super) mod tests {
                     cx.new(|cx| Workspace {
                         choosing_workspace: false,
                         spaces,
+                        groups: Vec::new(),
                         current,
                         panes: HashMap::new(),
                         agent_worktrees: HashMap::new(),
@@ -2269,7 +2270,11 @@ pub(super) mod tests {
     struct TestNavigator(gpui_kit::Entity<Workspace>);
 
     impl gpui_kit::Render for TestNavigator {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
             self.0.update(cx, |ws, cx| {
                 let layout = ws.sidebar_layout(1600., 1., 0., cx);
                 gpui_kit::div()
@@ -2277,6 +2282,8 @@ pub(super) mod tests {
                     .w(gpui_kit::rems(layout.tabs.width / 16.))
                     .h(gpui_kit::px(400.))
                     .child(ws.render_tab_sidebar(layout.tabs_compact, cx))
+                    .children(ws.render_context_menu(cx))
+                    .children(ws.render_badge_picker(window, cx))
             })
         }
     }
@@ -2348,6 +2355,171 @@ pub(super) mod tests {
             .unwrap_or_else(|| panic!("missing navigator element {id}"));
         cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn workspace_groups_hide_siblings_but_keep_the_current_workspace_and_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton};
+
+        let (workspace, mut visual) = test_navigator(
+            cx,
+            vec![
+                space_with("A", &[1]),
+                space_with("B", &[2]),
+                space_with("C", &[3]),
+            ],
+            false,
+        );
+        let cx = &mut visual;
+        let before = workspace.read_with(cx, |ws, cx| ws.snapshot(cx));
+        click_navigator_element(cx, "sidebar-new-group");
+        cx.simulate_input("Client work");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let group = "workspace-group-1";
+        for row in ["workspace-select-0", "workspace-select-1"] {
+            let from = cx.debug_bounds(row).unwrap().center();
+            let to = cx.debug_bounds(group).unwrap().center();
+            let modifiers = Modifiers::none();
+            cx.simulate_mouse_down(from, MouseButton::Left, modifiers);
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), modifiers);
+            cx.run_until_parked();
+            cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
+            cx.run_until_parked();
+        }
+        click_navigator_element(cx, group);
+        assert!(cx.debug_bounds("sidebar-tab-0-0").is_some());
+        assert!(cx.debug_bounds("workspace-select-1").is_none());
+        assert!(cx.debug_bounds("sidebar-tab-1-0").is_none());
+        assert!(cx.debug_bounds("sidebar-tab-2-0").is_some());
+        let after = workspace.read_with(cx, |ws, cx| ws.snapshot(cx));
+        let saved = serde_json::to_value(&after).unwrap();
+        let remote_id = after.groups[0]
+            .remote_id
+            .expect("a created group has a wire identity");
+        assert_eq!(
+            saved["groups"],
+            serde_json::json!([{"id":1,"name":"Client work","collapsed":true,"remote_id":remote_id}])
+        );
+        assert_eq!(saved["workspaces"][0]["group"], 1);
+        assert_eq!(saved["workspaces"][1]["group"], 1);
+        assert!(saved["workspaces"][2].get("group").is_none());
+        assert_eq!(after.current, before.current);
+        for (before, after) in before.workspaces.iter().zip(&after.workspaces) {
+            assert_eq!(after.root, before.root);
+            assert_eq!(after.tabs, before.tabs);
+            assert_eq!(after.active_tab, before.active_tab);
+        }
+
+        click_navigator_element(cx, "workspace-sidebar-compact-toggle");
+        assert!(cx.debug_bounds("compact-workspace-1").is_some());
+        assert!(cx.debug_bounds("compact-tab-2").is_some());
+        click_navigator_element(cx, "workspace-sidebar-compact-toggle");
+        assert!(cx.debug_bounds("workspace-select-1").is_none());
+        click_navigator_element(cx, group);
+        assert!(cx.debug_bounds("sidebar-tab-1-0").is_some());
+    }
+
+    fn select_navigator_menu_item(
+        cx: &mut gpui_kit::VisualTestContext,
+        row: &'static str,
+        keys: &str,
+    ) {
+        let at = cx.debug_bounds(row).unwrap().center();
+        let modifiers = gpui_kit::Modifiers::none();
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, modifiers);
+        cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, modifiers);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn workspace_groups_menus_move_rename_customize_and_ungroup_without_closing(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::workspaces::{Badge, BadgeColor, BadgeIcon};
+
+        let (workspace, mut visual) = test_navigator(
+            cx,
+            vec![space_with("A", &[1]), space_with("B", &[2])],
+            false,
+        );
+        let cx = &mut visual;
+        let snapshot = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| ws.snapshot(cx))
+        };
+        let before = snapshot(cx);
+        click_navigator_element(cx, "sidebar-new-group");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        let group = "workspace-group-1";
+        select_navigator_menu_item(cx, group, "down enter"); // Rename
+        cx.simulate_input("Projects");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(snapshot(cx).groups[0].name, "Projects");
+        select_navigator_menu_item(cx, group, "down down enter"); // Badge
+        click_navigator_element(cx, "badge-icon-Rocket");
+        click_navigator_element(cx, "badge-color-Teal");
+        assert_eq!(
+            snapshot(cx).groups[0].badge,
+            Badge {
+                icon: Some(BadgeIcon::Rocket),
+                color: Some(BadgeColor::Teal)
+            }
+        );
+        click_navigator_element(cx, "workspace-sidebar-search"); // dismiss picker
+
+        for row in ["workspace-select-0", "workspace-select-1"] {
+            select_navigator_menu_item(cx, row, "down down down enter"); // Move to group…
+            cx.simulate_keystrokes("down down enter"); // Projects
+            cx.run_until_parked();
+        }
+        let member_ids = snapshot(cx)
+            .workspaces
+            .iter()
+            .map(|w| w.group)
+            .collect::<Vec<_>>();
+        assert_eq!(member_ids, [Some(1), Some(1)]);
+
+        select_navigator_menu_item(cx, "workspace-select-1", "down down down enter");
+        cx.simulate_keystrokes("down enter"); // Ungrouped
+        cx.run_until_parked();
+        let member_ids = snapshot(cx)
+            .workspaces
+            .iter()
+            .map(|w| w.group)
+            .collect::<Vec<_>>();
+        assert_eq!(member_ids, [Some(1), None]);
+
+        click_navigator_element(cx, group); // also delete while collapsed
+        select_navigator_menu_item(cx, group, "down down down enter"); // Delete group
+        assert!(cx.debug_bounds(group).is_none());
+        assert!(cx.debug_bounds("sidebar-tab-0-0").is_some());
+        assert!(cx.debug_bounds("sidebar-tab-1-0").is_some());
+        assert_eq!(snapshot(cx), before);
+    }
+
+    #[gpui::test]
+    fn workspace_sidebar_rename_and_badge_keep_targeting_the_workspace(cx: &mut TestAppContext) {
+        use crate::features::workspaces::BadgeIcon;
+
+        let (workspace, mut visual) = test_navigator(cx, vec![space_with("A", &[1])], false);
+        let cx = &mut visual;
+        select_navigator_menu_item(cx, "workspace-select-0", "down enter");
+        cx.simulate_input("Main");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        select_navigator_menu_item(cx, "workspace-select-0", "down down enter");
+        click_navigator_element(cx, "badge-icon-Rocket");
+        let saved = workspace.read_with(cx, |ws, cx| ws.snapshot(cx));
+        assert_eq!(saved.workspaces[0].name, "Main");
+        assert_eq!(saved.workspaces[0].badge.icon, Some(BadgeIcon::Rocket));
+        assert!(saved.groups.is_empty());
     }
 
     #[gpui::test]

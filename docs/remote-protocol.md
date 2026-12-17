@@ -73,7 +73,7 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 
 | Method | Params | Result | Errors |
 | --- | --- | --- | --- |
-| `list_agents` | — | `{workspaces: [Workspace]}` | `not_ready` |
+| `list_agents` | — | `Agents`: `{workspaces: [Workspace], groups: [WorkspaceGroup]}` | `not_ready` |
 | `start_tab` | `tabId` | `{agentIds: [string]}`. Builds an existing restored tab, so its agents start; does not create tabs. | `not_found`, `not_ready` |
 | `subscribe` | `agentId` | `{}`, then a `snapshot` event | `not_found`, `not_ready` |
 | `unsubscribe` | `agentId` | `{}` | — |
@@ -96,6 +96,10 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `resume_session` | `workspaceId`, `sessionId` | `{tabId, agentIds: [string]}`. Resumes a saved conversation from that workspace folder. Reuses its tab if already open (starting it if restored but unbuilt); otherwise adds an agent tab to the requested workspace. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the resumed tab becomes its only tab. | `not_found`, `not_ready` |
 | `new_session` | `workspaceId` | `{tabId, agentIds: [string]}`. Opens a new agent tab in the workspace's folder, as the desktop's New Tab does, and starts its agent with a new conversation. The selected workspace and any existing tab selection are unchanged. In a workspace with no tabs, the new tab becomes its only tab. | `bad_request`, `not_found`, `not_ready` |
 | `close_session` | `tabId` (a `Tab.id`) | `{}` once the tab is closed, as the desktop closes a tab from its workspace tab list (see below) | `bad_request`, `not_found`, `not_ready` |
+| `create_workspace_group` | `workspaceId: string`, `name: string`, `badge?` (see Workspace groups) | `{groupId: string}`; creates a group in that workspace's window and moves the workspace into it | `bad_request`, `not_found`, `not_ready` |
+| `update_workspace_group` | `groupId: string`, `name?: string`, `badge?` (at least one of `name` and `badge`) | `{}` | `bad_request`, `not_found`, `not_ready` |
+| `delete_workspace_group` | `groupId: string` | `{}`; leaves any members open and ungrouped | `bad_request`, `not_found`, `not_ready` |
+| `move_workspace_to_group` | `workspaceId: string`, `groupId: string \| null` (required; `null` ungroups) | `{}` | `bad_request`, `not_found`, `not_ready` |
 | `get_profiles` | `agentId` | `Profiles`: the agent's model profiles as the desktop's Profiles screen (`/gentle:profiles`) shows them for that agent's tab (see Model profiles) | `bad_request`, `not_found`, `not_ready` |
 | `profile_action` | `agentId`, `op`, and that operation's params (see Model profiles) | `{state: Profiles, message?, confirm?: {text, token}, export?: {fileName, text}}` | `bad_request`, `not_found`, `not_ready` |
 | `pal_sprite` | `sprite` (a current `Pal.sprite` or a catalog `preview.sprite`), `offset` (bytes already received, below the sheet's size) | `{data, offset, total, mime}`: up to 524288 bytes of a Pal's spritesheet from `offset`, base64 in `data` (see Pal) | `bad_request`, `not_found` |
@@ -239,6 +243,16 @@ The tab closes through the desktop's own close: its agents stop, it goes on the 
 ```
 
 The phone asks for biometrics before sending `set_permission_mode` with `yolo` or `super-yolo`. The desktop requests the live mode change and saves it as the default when supported, like its permission picker. Unlike the picker, a phone request never falls back to changing the default and restarting the agent.
+
+### Workspace groups
+
+The four group requests require authentication but not a subscription. Params must be objects. Names are trimmed, must not be empty, and duplicates in the same window are made unique just as on the desktop (for example, `Work`, `Work 2`). `badge`, when present, must be an object: `{icon?: string | null, color?: string | null}`. `icon` accepts the desktop's `BadgeIcon` snake_case names. `color` accepts a theme key (`accent`, `info`, `teal`, `success`, `champagne`, `warning`, `danger`, `purple`), not the rendered hex color. An unknown key value is `bad_request`. An absent attribute leaves it unchanged; a `null` attribute clears it. On create, absent or cleared attributes start unset.
+
+A workspace can join only a group in its own window. A cross-window move returns `bad_request` with `A workspace can only join a group in its own window`; an unknown workspace or group is `not_found`. Moving or deleting a group never moves folders or closes workspaces, tabs or agents. Changes go through the normal desktop save and appear in the next `agents_changed` when the inventory changes. If the desktop cannot apply a change because its workspace window is not ready, the response is `not_ready`.
+
+`groups` is always present on a supporting desktop, even when `[]`. It includes empty groups, in the desktop's group order within each window, with windows in the same order as the workspace inventory. A group's `id` is opaque. New groups each get a random 128-bit ID persisted with the group in `workspaces.json`, independent of the owner window's runtime handle or the local numeric group ID. Groups saved before remote support are in the original primary layout and use that layout's reserved namespace plus their saved numeric ID. IDs stay the same across restore, rename, badge and membership changes.
+
+`collapsed` is the desktop's state, sent as the phone's initial default. The phone can collapse or expand independently and stores that choice locally per desktop and group ID. Group requests never write desktop collapse state.
 
 ### Model profiles
 
@@ -569,7 +583,7 @@ No conversation text, dialog text, or agent output goes to Expo. The desktop che
 
 | Event | Data | When |
 | --- | --- | --- |
-| `agents_changed` | `{workspaces: [Workspace]}` | Tabs open or close, or a title, light, mode, state or pending dialog changes. At most twice a second. |
+| `agents_changed` | `Agents`: `{workspaces: [Workspace], groups: [WorkspaceGroup]}` | Tabs open or close, a title, light, mode, state or pending dialog changes, or a group is created, renamed, restyled, deleted, collapsed/expanded, or gains/loses a member. Empty groups count too. At most twice a second. |
 | `snapshot` | `{agentId, epoch, omitted, items: [Item], activity?: Activity, git?: Git, composer?: Composer, accounts?: Accounts, review?: Review}` | After `subscribe`, and when the conversation is replaced (new `epoch`). `omitted` counts the earlier items left out (a snapshot holds the last 200). |
 | `patch` | `{agentId, epoch, from, items: [Item], running, activity?: Activity, git?: Git, composer?: Composer, accounts?: Accounts \| null, review?: Review \| null}` | Replace the items from index `from` onward with `items`. `from` counts from the conversation's first item, including those a snapshot left out; a change that starts before the items the phone holds comes as a new `snapshot` instead. Ignore a patch whose `epoch` isn't the current one. A change to `running`, `activity`, `git`, `composer`, `accounts` or `review` alone sends a patch with an empty suffix starting after the last item. At most 10 patches per second per agent per connection; intermediate changes may be combined, but the latest state is sent. |
 | `dialog_opened` | `{agentId, dialog: Dialog}` | A dialog or approval arrives, sent to every authenticated connection regardless of transcript subscriptions. |
@@ -713,7 +727,11 @@ Phase 4 adds `accounts` and `review` the same way, but each only while the deskt
 
 **ImageRef:** `{id, mime, size}`, an image of a `user` or `tool` item: `id` is the SHA-256 of its bytes (lowercase hex), `mime` its type detected from the bytes, `size` its byte count; `transcript_image` downloads it (see Images).
 
-**Workspace:** `{id, name, root, badge?: Badge, tabs: [Tab]}`
+**Agents:** `{workspaces: [Workspace], groups: [WorkspaceGroup]}`, the full inventory. On supporting desktops `groups` is present even when there are no groups.
+
+**Workspace:** `{id, name, root, badge?: Badge, group?: string, tabs: [Tab]}`. `group` is the owning `WorkspaceGroup.id`; absent means ungrouped.
+
+**WorkspaceGroup:** `{id: string, name: string, badge?: Badge, collapsed: boolean}`.
 
 **Badge:** `{color?: string, icon?: string}`, what the person chose in the desktop's workspace badge picker. `color` is the chosen theme color as the desktop's current theme draws it, `#RRGGBB` in uppercase hex; it changes when the desktop's theme does. `icon` is the chosen icon's snake_case name (such as `folder`, `rocket`, `map_pin` or `graduation_cap`); a phone that doesn't know a name shows its default. Each attribute appears only when the person set it: an absent `color` means the desktop picks one from the name, and an absent `icon` means it shows the initials, so the phone keeps its own default for that attribute. `badge` is omitted when neither is set, as on older desktops.
 
@@ -772,7 +790,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`, as does an item w
 
 | Code | Meaning |
 | --- | --- |
-| `bad_request` | Missing or malformed params. |
+| `bad_request` | Missing or malformed params, unknown group badge values, or an attempt to move a workspace to another window's group. |
 | `unknown_method` | The desktop doesn't know the method. |
 | `not_found` | The target doesn't exist or isn't available to this method (for example, an ignored file, missing Git worktree/ref, or Pal no longer in the library). |
 | `not_ready` | The agent is still starting, unavailable, or couldn't receive the command; the desktop didn't answer a request in time; a preview's dev server isn't running; the tab must first be opened on the desktop to repair its saved layout; or the desktop can't currently read, run or fit the requested result (see the method). |
@@ -788,6 +806,7 @@ A text over 16 KiB is cut and its item gets `truncated: true`, as does an item w
 
 - **Within v1**, the desktop may add methods, events, fields and item kinds. The phone ignores events and fields it doesn't know, and shows an unknown item kind as a placeholder.
 - **Newer methods on an older desktop:** a desktop without `usage_stats`, `new_session`, `get_profiles` or `profile_action` answers them with `unknown_method`; the phone then keeps the usage button, the new-session action and the profiles section and, when used, says to update the desktop. A desktop without the Pal never sends `pal` (and answers `pal_sprite` with `unknown_method`), so the phone keeps its own logo. A desktop without conversation images sends no `images` and answers `transcript_image` with `unknown_method`; the phone then shows an assistant Markdown image as its alt text and says to update the desktop. Older phones ignore `images`. A desktop without generative UI for the phone sends no `ui` and answers `genui_surfaces` and `genui_event` with `unknown_method`; the phone then shows `gentle_ui` items as ordinary tool steps and says to update the desktop. Older phones ignore `ui`.
+- **Workspace groups on an older desktop:** the desktop omits `groups` and answers the four group methods with `unknown_method`. The phone shows the flat workspace list, hides every group action, and does not send the group methods. Older phones ignore `groups` and `Workspace.group`.
 - **Subagent activity on an older desktop:** a desktop without it answers `get_subagent_activity` with `unknown_method`; the phone keeps the subagent row from `activity` and says to update the desktop for its steps.
 - **Terminals on an older desktop:** a desktop without terminals sends no `terminals` and answers the `term_*` methods with `unknown_method`; the phone hides the terminal actions. Older phones ignore `terminals` and never receive terminal events, which only reach attached connections.
 - **File, Pal and Git parity on an older desktop:** `read_file`, `list_pals`, `select_pal` and the `git_*` methods are additive; a desktop without them answers `unknown_method`. Keep the file tree, the live `pal` logo if offered, and the compact `git` feed if offered; say to update the desktop for the viewer, Pal picker or full Git controls. Older phones can still use `list_dir`, the live `pal`/`pal_sprite`, and `snapshot.git`/`patch.git` unchanged.

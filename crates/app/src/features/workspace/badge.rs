@@ -19,9 +19,13 @@ pub(super) struct Mark {
 
 impl Mark {
     pub fn of(space: &Space) -> Self {
+        Self::new(&space.name, space.badge)
+    }
+
+    pub fn new(name: &str, badge: Badge) -> Self {
         Self {
-            name: space.name.clone().into(),
-            badge: space.badge,
+            name: name.to_owned().into(),
+            badge,
         }
     }
 
@@ -122,17 +126,23 @@ pub(super) fn workspace_avatar(mark: &Mark, scale: f32) -> Div {
         .child(mark.glyph(10.5 * scale, 1, color))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BadgeTarget {
+    Workspace(usize),
+    Group(u64),
+}
+
 impl Workspace {
-    /// Open the badge picker for workspace `index` at `position`.
+    /// Open the same badge picker for a workspace or a group.
     pub(super) fn open_badge_picker(
         &mut self,
-        index: usize,
+        target: BadgeTarget,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_menu(window, cx);
-        self.badge_picker = Some((index, position));
+        self.badge_picker = Some((target, position));
         crate::features::browser::popover_open("workspace-badge", true, window, cx);
         cx.notify();
     }
@@ -144,14 +154,34 @@ impl Workspace {
         }
     }
 
-    fn set_space_badge(&mut self, index: usize, badge: Badge, cx: &mut Context<Self>) {
-        let Some(space) = self.spaces.get_mut(index) else {
-            return;
+    fn set_badge(&mut self, target: BadgeTarget, badge: Badge, cx: &mut Context<Self>) {
+        let slot = match target {
+            BadgeTarget::Workspace(index) => {
+                self.spaces.get_mut(index).map(|space| &mut space.badge)
+            }
+            BadgeTarget::Group(id) => self
+                .groups
+                .iter_mut()
+                .find(|group| group.id == id)
+                .map(|group| &mut group.badge),
         };
-        if space.badge != badge {
-            space.badge = badge;
+        if let Some(slot) = slot
+            && *slot != badge
+        {
+            *slot = badge;
             self.schedule_save(cx);
             cx.notify();
+        }
+    }
+
+    pub(crate) fn patch_workspace_group_badge(
+        &mut self,
+        id: u64,
+        patch: workspaces::BadgePatch,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(group) = self.groups.iter().find(|group| group.id == id) {
+            self.set_badge(BadgeTarget::Group(id), patch.apply(group.badge), cx);
         }
     }
 
@@ -162,13 +192,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (index, position) = self.badge_picker?;
-        let Some(space) = self.spaces.get(index) else {
+        let (target, position) = self.badge_picker?;
+        let mark = match target {
+            BadgeTarget::Workspace(index) => self.spaces.get(index).map(Mark::of),
+            BadgeTarget::Group(id) => self
+                .groups
+                .iter()
+                .find(|group| group.id == id)
+                .map(|group| Mark::new(&group.name, group.badge)),
+        };
+        let Some(mark) = mark else {
             self.close_badge_picker(window, cx);
             return None;
         };
-        let mark = Mark::of(space);
-        let badge = space.badge;
+        let badge = mark.badge;
         let hue = mark.hue();
         let cell = |id: ElementId, selected: bool, tip: SharedString| {
             div()
@@ -198,8 +235,8 @@ impl Workspace {
                 crate::shared::i18n::t("Initials").into(),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_space_badge(
-                    index,
+                this.set_badge(
+                    target,
                     Badge {
                         icon: None,
                         ..badge
@@ -228,12 +265,13 @@ impl Workspace {
                     selected,
                     crate::shared::i18n::t(icon.label()).into(),
                 )
+                .debug_selector(move || format!("badge-icon-{}", icon.label()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let badge = Badge {
                         icon: Some(icon),
                         ..badge
                     };
-                    this.set_space_badge(index, badge, cx)
+                    this.set_badge(target, badge, cx)
                 }))
                 .child(Icon::new(icon.icon()).small().text_color(if selected {
                     hue
@@ -272,8 +310,8 @@ impl Workspace {
                 crate::shared::i18n::t("From the name").into(),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_space_badge(
-                    index,
+                this.set_badge(
+                    target,
                     Badge {
                         color: None,
                         ..badge
@@ -290,12 +328,13 @@ impl Workspace {
                     badge.color == Some(color),
                     crate::shared::i18n::t(color.label()).into(),
                 )
+                .debug_selector(move || format!("badge-color-{}", color.label()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let badge = Badge {
                         color: Some(color),
                         ..badge
                     };
-                    this.set_space_badge(index, badge, cx)
+                    this.set_badge(target, badge, cx)
                 })),
             );
         }
@@ -348,7 +387,7 @@ impl Workspace {
                                 .xsmall()
                                 .label(crate::shared::i18n::t("Reset"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_space_badge(index, Badge::default(), cx)
+                                    this.set_badge(target, Badge::default(), cx)
                                 })),
                         )
                     }),

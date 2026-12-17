@@ -4,9 +4,11 @@
 //!
 //! This module holds the serialized model; `store` reads and writes the file.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gpui_kit::assets::IconName;
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +70,59 @@ pub struct SavedWorkspace {
     /// Older layouts show all workspaces expanded by default.
     #[serde(default = "shown")]
     pub sidebar_expanded: bool,
+    /// Desktop navigator grouping, unrelated to the workspace's folder.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_none"
+    )]
+    pub group: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGroup {
+    pub id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Badge::is_default")]
+    pub badge: Badge,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
+    /// Independent of the window-local `id`, which is allowed to be reused.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_none"
+    )]
+    pub remote_id: Option<[u8; 16]>,
+}
+
+impl WorkspaceGroup {
+    pub fn wire_id(&self) -> String {
+        match self.remote_id {
+            Some(id) => format!("g.{}", URL_SAFE_NO_PAD.encode(id)),
+            // Old groups only exist in the original, single saved layout.
+            None => format!("g.primary.{}", self.id),
+        }
+    }
+}
+
+/// Read group metadata independently of the workspace list. A malformed
+/// record must not discard adjacent groups, let alone workspaces and tabs.
+fn read_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WorkspaceGroup>, D::Error> {
+    let Some(records) = known_or_none::<_, Vec<serde_json::Value>>(d)? else {
+        return Ok(Vec::new());
+    };
+    let mut seen = HashSet::new();
+    let mut remote_ids = HashSet::new();
+    Ok(records
+        .into_iter()
+        .filter_map(|record| WorkspaceGroup::deserialize(record).ok())
+        .filter(|group| group.id != 0 && !group.name.trim().is_empty() && seen.insert(group.id))
+        .map(|mut group| {
+            group.remote_id = group.remote_id.filter(|id| remote_ids.insert(*id));
+            group
+        })
+        .collect())
 }
 
 /// How a workspace's badge looks: an icon in place of its initials, and a
@@ -91,6 +146,43 @@ pub struct Badge {
 impl Badge {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+pub(crate) struct BadgePatch {
+    icon: Option<Option<BadgeIcon>>,
+    color: Option<Option<BadgeColor>>,
+}
+
+impl TryFrom<gentle_core::remote::protocol::GroupBadgePatch> for BadgePatch {
+    type Error = &'static str;
+
+    fn try_from(
+        patch: gentle_core::remote::protocol::GroupBadgePatch,
+    ) -> Result<Self, Self::Error> {
+        fn parse<T: serde::de::DeserializeOwned>(
+            attr: Option<Option<String>>,
+        ) -> Result<Option<Option<T>>, serde_json::Error> {
+            attr.map(|value| {
+                value
+                    .map(|value| T::deserialize(serde_json::Value::String(value)))
+                    .transpose()
+            })
+            .transpose()
+        }
+        Ok(Self {
+            icon: parse(patch.icon).map_err(|_| "Unknown badge icon")?,
+            color: parse(patch.color).map_err(|_| "Unknown badge color")?,
+        })
+    }
+}
+
+impl BadgePatch {
+    pub fn apply(self, badge: Badge) -> Badge {
+        Badge {
+            icon: self.icon.unwrap_or(badge.icon),
+            color: self.color.unwrap_or(badge.color),
+        }
     }
 }
 
@@ -448,6 +540,8 @@ pub struct SavedState {
     pub current: usize,
     #[serde(default)]
     pub workspaces: Vec<SavedWorkspace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<WorkspaceGroup>,
     /// The files sidebar (⌘B) was showing.
     #[serde(default = "shown")]
     pub sidebar: bool,
@@ -479,6 +573,8 @@ struct SavedStateOnDisk {
     current: usize,
     #[serde(default)]
     workspaces: Vec<SavedWorkspace>,
+    #[serde(default, deserialize_with = "read_groups")]
+    groups: Vec<WorkspaceGroup>,
     #[serde(default = "shown")]
     sidebar: bool,
     #[serde(default)]
@@ -494,11 +590,18 @@ struct SavedStateOnDisk {
 }
 
 impl From<SavedStateOnDisk> for SavedState {
-    fn from(state: SavedStateOnDisk) -> Self {
+    fn from(mut state: SavedStateOnDisk) -> Self {
+        for workspace in &mut state.workspaces {
+            workspace.group = gentle_core::workspaces::workspace_group_membership(
+                workspace.group,
+                state.groups.iter().map(|group| group.id),
+            );
+        }
         Self {
             version: state.version,
             current: state.current,
             workspaces: state.workspaces,
+            groups: state.groups,
             sidebar: state.sidebar,
             tab_layout: state.tab_layout,
             tabs_sidebar_width: state
@@ -528,6 +631,7 @@ impl Default for SavedState {
             version: 0,
             current: 0,
             workspaces: Vec::new(),
+            groups: Vec::new(),
             sidebar: true,
             tab_layout: TabLayout::Vertical,
             tabs_sidebar_width: default_sidebar_width(),

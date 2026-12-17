@@ -40,7 +40,7 @@ use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::whats_new::{self, WhatsNewView};
 use crate::features::workspaces::{
-    self, Badge, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
+    self, Badge, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout, WorkspaceGroup,
 };
 use crate::features::worktrees::WorktreeView;
 use crate::shared::i18n::t;
@@ -365,6 +365,8 @@ struct Space {
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
     sidebar_expanded: bool,
+    /// Membership in a desktop sidebar group.
+    group: Option<u64>,
 }
 
 impl Space {
@@ -380,6 +382,7 @@ impl Space {
             previous: None,
             badge: Badge::default(),
             sidebar_expanded: true,
+            group: None,
         }
     }
 }
@@ -498,6 +501,7 @@ pub struct Workspace {
     /// Saved spaces remain available while no workspace is selected.
     choosing_workspace: bool,
     spaces: Vec<Space>,
+    groups: Vec<WorkspaceGroup>,
     current: usize,
     panes: HashMap<PaneId, Pane>,
     /// Per-cwd path and tab label; `None` while the background lookup runs.
@@ -519,13 +523,12 @@ pub struct Workspace {
     tabs_sidebar_width: f32,
     /// Width of the right Files sidebar (px at 100 % interface size).
     files_sidebar_width: f32,
-    /// The workspace whose badge picker is open, and where it opened.
-    badge_picker: Option<(usize, Point<Pixels>)>,
+    /// The badge being edited, and where the picker opened.
+    badge_picker: Option<(badge::BadgeTarget, Point<Pixels>)>,
     /// A right-click context menu owned by the workspace so its open state
     /// can suppress tooltips and hide native web views under it.
     open_menu: Option<OpenMenu>,
-    /// Inline rename of a workspace, with the place it started (chip, header
-    /// or sidebar row) so the text field draws there.
+    /// Inline rename of a workspace or group, drawn where it started.
     workspace_rename: Option<WorkspaceRename>,
     tab_selection: Option<TabSelection>,
     tab_search: Entity<InputState>,
@@ -642,6 +645,7 @@ impl Workspace {
                 space.last_active = w.last_active;
                 space.badge = w.badge;
                 space.sidebar_expanded = w.sidebar_expanded;
+                space.group = w.group;
                 space
             })
             .collect();
@@ -714,6 +718,7 @@ impl Workspace {
             choosing_workspace: false,
             current: saved.current.min(spaces.len().saturating_sub(1)),
             spaces,
+            groups: saved.groups,
             panes: HashMap::new(),
             agent_worktrees: HashMap::new(),
             next_id: 0,
@@ -913,7 +918,7 @@ impl Workspace {
         format!("w{}", space.remote_id)
     }
 
-    fn remote_space_index(&self, id: &str) -> Option<usize> {
+    pub(crate) fn remote_space_index(&self, id: &str) -> Option<usize> {
         self.spaces
             .iter()
             .position(|space| Self::remote_workspace_id(space) == id)
@@ -964,6 +969,31 @@ impl Workspace {
         open
     }
 
+    pub(crate) fn remote_groups_ready(&self) -> bool {
+        // The workspace save path is available only after selecting a folder.
+        self.current_space().is_some()
+    }
+
+    pub(crate) fn remote_group_local_id(&self, wire_id: &str) -> Option<u64> {
+        self.groups
+            .iter()
+            .find(|group| group.wire_id() == wire_id)
+            .map(|group| group.id)
+    }
+
+    pub(crate) fn remote_groups(
+        &self,
+    ) -> impl Iterator<Item = remote_protocol::WorkspaceGroup> + '_ {
+        self.groups
+            .iter()
+            .map(|group| remote_protocol::WorkspaceGroup {
+                id: group.wire_id(),
+                name: group.name.clone(),
+                badge: badge::remote_badge(group.badge),
+                collapsed: group.collapsed,
+            })
+    }
+
     pub(crate) fn remote_workspaces(
         &self,
         window_id: u64,
@@ -976,6 +1006,10 @@ impl Workspace {
                 name: space.name.clone(),
                 root: space.root.to_string_lossy().into_owned(),
                 badge: badge::remote_badge(space.badge),
+                group: space
+                    .group
+                    .and_then(|id| self.groups.iter().find(|group| group.id == id))
+                    .map(WorkspaceGroup::wire_id),
                 tabs: space
                     .tabs
                     .iter()

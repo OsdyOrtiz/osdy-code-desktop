@@ -1807,6 +1807,7 @@ pub(super) mod tests {
                 let workspace = cx.new(|cx| Workspace {
                     choosing_workspace: false,
                     spaces: vec![Space::new("Pages".into(), root)],
+                    groups: Vec::new(),
                     current: 0,
                     panes: HashMap::new(),
                     agent_worktrees: HashMap::new(),

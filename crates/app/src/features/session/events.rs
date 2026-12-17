@@ -68,6 +68,9 @@ impl SessionView {
                 self.backend.restart_pending = false;
                 self.usage.compacting = false;
                 self.transcript.interrupt();
+                if !self.held.is_empty() {
+                    self.held.pause();
+                }
                 self.live.pending = None;
                 self.close_dialogs(cx.entity_id(), cx);
                 // Nothing the dead backend said or numbered applies any more.
@@ -79,6 +82,7 @@ impl SessionView {
     }
 
     fn handle_event(&mut self, event: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let was_running = self.transcript.running;
         let answering = self.transcript.streaming_item();
         let effects = self.transcript.apply(event);
         if let Some(ix) = answering
@@ -207,6 +211,15 @@ impl SessionView {
         if effects.settled {
             // Always once at turn end, whatever the tool calls scheduled.
             self.refresh_git(cx);
+            if event["aborted"] == true {
+                self.held.pause();
+            }
+            // The old process is about to be replaced; don't send it another turn.
+            if !self.backend.restart_pending
+                && let Some(entry) = self.held.turn_ended(was_running)
+            {
+                self.dispatch_held(entry, cx);
+            }
         } else if effects.files_touched {
             self.refresh_git_soon(cx);
         }

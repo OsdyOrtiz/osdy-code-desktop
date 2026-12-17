@@ -536,6 +536,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{count}y ago" => "hace {count} años",
         "Could not start the shell: {error}" => "No se pudo iniciar la terminal: {error}",
         "Process exited" => "El proceso terminó",
+        // Workspace groups.
+        "New group" => "Nuevo grupo",
+        "Group actions" => "Acciones del grupo",
+        "Delete group" => "Eliminar grupo",
+        "Move to group…" => "Mover a grupo…",
+        "Ungrouped" => "Sin grupo",
         _ => return None,
     })
 }

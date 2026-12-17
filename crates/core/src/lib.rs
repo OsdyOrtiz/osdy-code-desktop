@@ -31,6 +31,7 @@ pub mod genui;
 pub mod git;
 pub mod glass;
 pub mod header_layout;
+pub mod held_queue;
 pub mod hydration;
 pub mod i18n;
 pub mod ides;

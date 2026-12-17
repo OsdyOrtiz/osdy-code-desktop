@@ -1,8 +1,118 @@
 //! Named workspaces: create, switch, rename, delete, branch switching.
 
+use super::menu::RenameTarget;
 use super::*;
+use gentle_core::workspaces::{
+    next_workspace_group_id, ungroup_workspaces, workspace_group_membership,
+};
 
 impl Workspace {
+    pub(super) fn create_workspace_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(group) = self.add_workspace_group(t("Group"), Badge::default(), cx) {
+            let id = group.id;
+            self.start_group_rename(id, window, cx);
+        }
+    }
+
+    fn add_workspace_group(
+        &mut self,
+        name: &str,
+        badge: Badge,
+        cx: &mut Context<Self>,
+    ) -> Option<&WorkspaceGroup> {
+        let mut remote_id = [0; 16];
+        if let Err(err) = getrandom::fill(&mut remote_id) {
+            eprintln!("gentle-shell-gpui: could not allocate a workspace group id: {err}");
+            return None;
+        }
+        let id = next_workspace_group_id(self.groups.iter().map(|group| group.id));
+        let name = self.unique_group_name(id, name);
+        self.groups.push(WorkspaceGroup {
+            id,
+            name,
+            badge,
+            collapsed: false,
+            remote_id: Some(remote_id),
+        });
+        self.schedule_save(cx);
+        cx.notify();
+        self.groups.last()
+    }
+
+    pub(crate) fn create_remote_workspace_group(
+        &mut self,
+        index: usize,
+        name: &str,
+        badge: Badge,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let group = self.add_workspace_group(name, badge, cx)?;
+        let (id, wire_id) = (group.id, group.wire_id());
+        self.set_workspace_group(index, Some(id), cx);
+        Some(wire_id)
+    }
+
+    fn unique_group_name(&self, id: u64, name: &str) -> String {
+        workspaces::unique_name(
+            self.groups
+                .iter()
+                .filter(|group| group.id != id)
+                .map(|group| group.name.as_str()),
+            name,
+        )
+    }
+
+    pub(crate) fn rename_workspace_group(&mut self, id: u64, name: &str, cx: &mut Context<Self>) {
+        let name = self.unique_group_name(id, name);
+        if let Some(group) = self.groups.iter_mut().find(|group| group.id == id)
+            && group.name != name
+        {
+            group.name = name;
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_workspace_group(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(group) = self.groups.iter_mut().find(|group| group.id == id) {
+            group.collapsed = !group.collapsed;
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_workspace_group(
+        &mut self,
+        index: usize,
+        group: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if workspace_group_membership(group, self.groups.iter().map(|g| g.id)) == group
+            && let Some(space) = self.spaces.get_mut(index)
+            && space.group != group
+        {
+            space.group = group;
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn delete_workspace_group(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_popups(window, cx);
+        if self.renaming_group(id) {
+            self.finish_workspace_rename(false, window, cx);
+        }
+        self.groups.retain(|group| group.id != id);
+        ungroup_workspaces(id, self.spaces.iter_mut().map(|space| &mut space.group));
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     pub(super) fn current_space(&self) -> Option<&Space> {
         if self.choosing_workspace {
             return None;
@@ -324,7 +434,9 @@ impl Workspace {
 
         self.current = remap.get(self.current).copied().unwrap_or(0);
         self.workspace_rename = self.workspace_rename.take().and_then(|mut rename| {
-            rename.index = *remap.get(rename.index)?;
+            if let RenameTarget::Workspace(index, source) = rename.target {
+                rename.target = RenameTarget::Workspace(*remap.get(index)?, source);
+            }
             Some(rename)
         });
         self.closed

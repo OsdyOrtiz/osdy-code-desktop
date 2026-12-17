@@ -77,8 +77,8 @@ impl Workspace {
                         .map(|dot| div().absolute().top(px(2.)).right(px(2.)).child(dot)),
                 );
             list = list.child(row);
-            // The compact rail deliberately ignores the expanded sidebar's
-            // folding state. Every workspace exposes every session.
+            // The rail stays flat: it ignores both workspace groups and the
+            // expanded sidebar's folds. Every workspace exposes every session.
             let mut number = 0;
             for tab in self.sidebar_tabs(index) {
                 if tab.panes > 1 {

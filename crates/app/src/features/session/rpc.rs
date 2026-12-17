@@ -23,13 +23,14 @@ use super::state::desktop::review::Applied as ReviewApplied;
 use super::state::desktop::subscription::Applied as SubscriptionApplied;
 use super::state::desktop::supervision::Applied as SupervisionApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
-use super::state::{BackendStatus, ModelInfo, Preload};
+use super::state::{BackendStatus, HeldAttachments, ModelInfo, Preload};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::browser::CanvasNotice;
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
 };
 use gentle_core::codex_accounts::{self, USAGE_COMMAND, lists_extension_command};
+use gentle_core::held_queue::HeldMessage;
 use gentle_core::transcript::{Item, NoticeLevel};
 use gentle_core::transcript_markdown;
 
@@ -1326,6 +1327,9 @@ impl SessionView {
             });
         }
         if self.busy() {
+            // Stop still clears Pi's own queue. Desktop drafts stay visible
+            // but cannot run as a side effect of the abort settling.
+            self.held.pause();
             self.live.stopping = self.turn_since();
             cx.notify();
             // Pi's Esc: drop queued messages first so abort does not resume them.
@@ -1591,6 +1595,45 @@ impl SessionView {
             this.prompt_replied(capture, result, cx);
         });
         Ok(())
+    }
+
+    /// Write one held prompt as an idle send. A refusal keeps it and its
+    /// attachments at the front of the queue without automatically retrying.
+    pub(super) fn dispatch_held(
+        &mut self,
+        entry: HeldMessage<HeldAttachments>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(process) = self.process() else {
+            self.held.restore_front(entry);
+            return;
+        };
+        let images = &entry.attachments.images;
+        if !images.is_empty()
+            && let Some(model) = self.no_image_model()
+        {
+            let warning = super::submit::image_warning(model);
+            self.held.restore_front(entry);
+            self.toast(Notification::warning(warning), cx);
+            return;
+        }
+        let message = self.prompt_message(&entry.text, &entry.attachments.files);
+        let command = attachments::prompt_command(&message, images, false);
+        match process.try_request(command) {
+            Ok(response) => {
+                let capture = self.track_prompt(&message, images, false, cx);
+                self.await_request(&process, response, cx, move |this, result, cx| {
+                    if result.is_err() {
+                        this.held.restore_front(entry);
+                    }
+                    this.prompt_replied(capture, result, cx);
+                });
+            }
+            Err(error) => {
+                self.held.restore_front(entry);
+                self.report(Err(error));
+            }
+        }
     }
 
     /// RPC `prompt`, or `steer` mid-turn, with `images`.

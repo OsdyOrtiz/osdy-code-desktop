@@ -181,6 +181,8 @@ pub struct SessionView {
     /// workspace says so): its web views may show.
     web_shown: bool,
     composer: Entity<TextareaState>,
+    held: gentle_core::held_queue::HeldQueue<state::HeldAttachments>,
+    held_edit: Option<(usize, Entity<TextareaState>)>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
     /// When the composer last took the keyboard: its pulse plays for
@@ -359,8 +361,12 @@ impl SessionView {
             // GPUI keeps decoded images until told to drop them.
             this.image_cache.release_all(cx);
             this.close_dialogs(id, cx);
-            for attachment in this.attachments.drain(..) {
-                attachment.image.remove_asset(cx);
+            for attachment in this.attachments.iter().chain(
+                this.held
+                    .iter()
+                    .flat_map(|message| &message.attachments.images),
+            ) {
+                attachment.image.clone().remove_asset(cx);
             }
         })
         .detach();
@@ -451,6 +457,8 @@ impl SessionView {
             runs_on: None,
             web_shown: false,
             composer,
+            held: Default::default(),
+            held_edit: None,
             composer_focused: false,
             composer_pulse: None,
             typing_particles: Vec::new(),
