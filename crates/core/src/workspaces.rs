@@ -1,8 +1,8 @@
 //! Pure rules for named workspaces: picking a name nobody else uses,
-//! multi-selecting tabs, reordering workspaces, and what closing a
-//! workspace's last tab does.
+//! group membership and sidebar order, multi-selecting tabs, reordering
+//! workspaces, and what closing a workspace's last tab does.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -25,6 +25,60 @@ pub fn unique_name<'a>(taken: impl IntoIterator<Item = &'a str> + Clone, base: &
         .map(|n| format!("{base} {n}"))
         .find(|name| free(name))
         .expect("an unused name")
+}
+
+/// A new group gets an unused positive id, even if a saved id is very large.
+pub fn next_workspace_group_id(ids: impl IntoIterator<Item = u64>) -> u64 {
+    let ids: HashSet<_> = ids.into_iter().collect();
+    (1..)
+        .find(|id| !ids.contains(id))
+        .expect("an unused group id")
+}
+
+/// A workspace with no matching group belongs in the ungrouped list.
+pub fn workspace_group_membership(
+    group: Option<u64>,
+    mut ids: impl Iterator<Item = u64>,
+) -> Option<u64> {
+    group.filter(|id| *id != 0 && ids.any(|known| known == *id))
+}
+
+/// Deleting a group clears only the memberships that pointed to it.
+pub fn ungroup_workspaces<'a>(id: u64, groups: impl IntoIterator<Item = &'a mut Option<u64>>) {
+    for group in groups {
+        if *group == Some(id) {
+            *group = None;
+        }
+    }
+}
+
+/// Workspace indexes for the ungrouped list and each group in saved order.
+/// Every workspace keeps its order relative to the others in its section.
+pub fn workspace_group_rows(
+    ids: impl IntoIterator<Item = u64>,
+    memberships: impl IntoIterator<Item = Option<u64>>,
+) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut positions = HashMap::new();
+    let mut grouped = Vec::new();
+    for id in ids {
+        positions.entry(id).or_insert(grouped.len());
+        grouped.push(Vec::new());
+    }
+    let mut ungrouped = Vec::new();
+    for (index, group) in memberships.into_iter().enumerate() {
+        if let Some(position) = group.and_then(|id| positions.get(&id)) {
+            grouped[*position].push(index);
+        } else {
+            ungrouped.push(index);
+        }
+    }
+    (ungrouped, grouped)
+}
+
+/// Folding is presentation only: the current workspace remains selectable,
+/// and search can temporarily show matches without changing saved state.
+pub fn show_workspace_group_member(collapsed: bool, current: bool, searching: bool) -> bool {
+    !collapsed || current || searching
 }
 
 /// Result of applying a tab click to a multi-selection.
@@ -361,6 +415,38 @@ impl SidebarSlide {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_groups_keep_section_order_and_ungrouped_rows() {
+        assert_eq!(
+            workspace_group_rows([9, 3, 7], [None, Some(3), Some(9), Some(99), Some(3)]),
+            (vec![0, 3], vec![vec![2], vec![1, 4], vec![]]),
+        );
+    }
+
+    #[test]
+    fn workspace_groups_resolve_moves_and_clear_only_deleted_memberships() {
+        let ids = [1, u64::MAX, 3];
+        assert_eq!(next_workspace_group_id(ids), 2);
+        assert_eq!(
+            workspace_group_membership(Some(3), ids.into_iter()),
+            Some(3)
+        );
+        assert_eq!(workspace_group_membership(Some(2), ids.into_iter()), None);
+        assert_eq!(workspace_group_membership(None, ids.into_iter()), None);
+
+        let mut memberships = [Some(1), None, Some(3), Some(1)];
+        ungroup_workspaces(1, &mut memberships);
+        assert_eq!(memberships, [None, None, Some(3), None]);
+    }
+
+    #[test]
+    fn workspace_groups_collapse_hides_only_non_current_members_outside_search() {
+        assert!(show_workspace_group_member(false, false, false));
+        assert!(!show_workspace_group_member(true, false, false));
+        assert!(show_workspace_group_member(true, true, false));
+        assert!(show_workspace_group_member(true, false, true));
+    }
 
     #[test]
     fn new_workspaces_open_an_agent_unless_turned_off() {

@@ -4,6 +4,7 @@
 //!
 //! This module holds the serialized model; `store` reads and writes the file.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -68,6 +69,37 @@ pub struct SavedWorkspace {
     /// Older layouts show all workspaces expanded by default.
     #[serde(default = "shown")]
     pub sidebar_expanded: bool,
+    /// Desktop navigator grouping, unrelated to the workspace's folder.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_none"
+    )]
+    pub group: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGroup {
+    pub id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Badge::is_default")]
+    pub badge: Badge,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
+}
+
+/// Read group metadata independently of the workspace list. A malformed
+/// record must not discard adjacent groups, let alone workspaces and tabs.
+fn read_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WorkspaceGroup>, D::Error> {
+    let Some(records) = known_or_none::<_, Vec<serde_json::Value>>(d)? else {
+        return Ok(Vec::new());
+    };
+    let mut seen = HashSet::new();
+    Ok(records
+        .into_iter()
+        .filter_map(|record| WorkspaceGroup::deserialize(record).ok())
+        .filter(|group| group.id != 0 && !group.name.trim().is_empty() && seen.insert(group.id))
+        .collect())
 }
 
 /// How a workspace's badge looks: an icon in place of its initials, and a
@@ -448,6 +480,8 @@ pub struct SavedState {
     pub current: usize,
     #[serde(default)]
     pub workspaces: Vec<SavedWorkspace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<WorkspaceGroup>,
     /// The files sidebar (⌘B) was showing.
     #[serde(default = "shown")]
     pub sidebar: bool,
@@ -479,6 +513,8 @@ struct SavedStateOnDisk {
     current: usize,
     #[serde(default)]
     workspaces: Vec<SavedWorkspace>,
+    #[serde(default, deserialize_with = "read_groups")]
+    groups: Vec<WorkspaceGroup>,
     #[serde(default = "shown")]
     sidebar: bool,
     #[serde(default)]
@@ -494,11 +530,18 @@ struct SavedStateOnDisk {
 }
 
 impl From<SavedStateOnDisk> for SavedState {
-    fn from(state: SavedStateOnDisk) -> Self {
+    fn from(mut state: SavedStateOnDisk) -> Self {
+        for workspace in &mut state.workspaces {
+            workspace.group = gentle_core::workspaces::workspace_group_membership(
+                workspace.group,
+                state.groups.iter().map(|group| group.id),
+            );
+        }
         Self {
             version: state.version,
             current: state.current,
             workspaces: state.workspaces,
+            groups: state.groups,
             sidebar: state.sidebar,
             tab_layout: state.tab_layout,
             tabs_sidebar_width: state
@@ -528,6 +571,7 @@ impl Default for SavedState {
             version: 0,
             current: 0,
             workspaces: Vec::new(),
+            groups: Vec::new(),
             sidebar: true,
             tab_layout: TabLayout::Vertical,
             tabs_sidebar_width: default_sidebar_width(),

@@ -1,15 +1,30 @@
-//! Accordion: every workspace is a group that opens in place, several at
-//! once, with its tabs on an indent guide; the shown tab carries the accent
-//! marker. The current workspace and its tabs sit on a `surface` card, its
-//! indent guide in petal. A tab of another workspace opens it. While
-//! searching, every workspace with a match opens.
+//! Expanded navigator: workspace groups contain the same workspace rows
+//! and tab accordions as the ungrouped section. Both levels fold independently.
 
+use super::super::badge::workspace_avatar;
 use super::parts::INDENT;
 use super::*;
+use gentle_core::workspaces::{show_workspace_group_member, workspace_group_rows};
 
 impl Workspace {
     pub(in super::super) fn render_accordion_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let searching = self.searching(cx);
+        let query = self.tab_search.read(cx).value().trim().to_lowercase();
+        let searching = !query.is_empty();
+        let spaces = self.sidebar_spaces();
+        let (ungrouped, grouped) = workspace_group_rows(
+            self.groups.iter().map(|group| group.id),
+            self.spaces.iter().map(|space| space.group),
+        );
+        let mut matches = 0;
+        let mut row = |index, cx: &mut Context<Self>| {
+            let space: &SpaceEntry = &spaces[index];
+            let tabs = self.visible_tabs(index, cx);
+            if searching && tabs.is_empty() && !space.name.to_lowercase().contains(&query) {
+                return None;
+            }
+            matches += 1;
+            Some(self.accordion_space(space, &tabs, searching, cx))
+        };
         let mut list = v_flex()
             .id("accordion-list")
             .flex_1()
@@ -18,51 +33,26 @@ impl Workspace {
             .px_2()
             .pb_2()
             .gap_px()
-            .child(self.workspace_section(cx));
-        let query = self.tab_search.read(cx).value().trim().to_lowercase();
-        let mut matches = 0;
-        for space in self.sidebar_spaces() {
-            let tabs = self.visible_tabs(space.index, cx);
-            if searching && tabs.is_empty() && !space.name.to_lowercase().contains(&query) {
-                continue;
-            }
-            matches += 1;
-            let open = searching || self.sidebar_space_open(space.index);
-            // The current workspace's group is a card, so it reads apart
-            // from the rest by surface, not by lines.
-            let group = v_flex()
-                .flex_none()
-                .gap_px()
-                .rounded_lg()
-                .when(space.current, |d| d.my_0p5().pb_1().bg(ui::surface()))
-                .child(self.space_row(&space, Some(open), "accordion-space", cx));
-            if !open {
-                list = list.child(group);
-                continue;
-            }
-            // The indent guide: a tree's, under the workspace's chevron;
-            // in petal for the current workspace, like its shown tab.
-            let mut guide = v_flex()
-                .flex_none()
-                .ml(rems(10. / 16.))
-                .pl(rems(4. / 16.))
-                .border_l_1()
-                .border_color(if space.current {
-                    ui::petal().opacity(0.55)
-                } else {
-                    ui::border().opacity(0.6)
+            .child(self.workspace_section(cx))
+            .children(ungrouped.into_iter().filter_map(|index| row(index, cx)));
+        for (group, members) in self.groups.iter().zip(grouped) {
+            let rows: Vec<_> = members
+                .into_iter()
+                .filter(|&index| {
+                    show_workspace_group_member(group.collapsed, spaces[index].current, searching)
                 })
-                .gap_px();
-            if tabs.is_empty() {
-                guide = guide.child(Self::quiet_row(t("No sessions yet"), INDENT - 14.));
+                .filter_map(|index| row(index, cx))
+                .collect();
+            if searching && rows.is_empty() && !self.renaming_group(group.id) {
+                continue;
             }
-            for tab in &tabs {
-                guide = guide.child(self.tab_row(tab, INDENT - 14., cx));
-                if tab.panes > 1 {
-                    guide = guide.children(self.split_sidebar_rows(tab, cx));
-                }
-            }
-            list = list.child(group.child(guide));
+            list = list.child(
+                v_flex()
+                    .flex_none()
+                    .mt_1()
+                    .child(self.workspace_group_header(group, cx))
+                    .child(v_flex().ml_2().gap_px().children(rows)),
+            );
         }
         if searching && matches == 0 {
             list = list.child(Self::quiet_row(t("No matching workspaces or sessions"), 0.));
@@ -75,5 +65,137 @@ impl Workspace {
             .child(self.global_activity_row())
             .child(self.new_tab_tiles(("sidebar-add-agent", "sidebar-add-terminal"), cx))
             .into_any_element()
+    }
+
+    fn accordion_space(
+        &self,
+        space: &SpaceEntry,
+        tabs: &[TabEntry],
+        searching: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = searching || self.sidebar_space_open(space.index);
+        // The shown workspace keeps its surface card and its tab indent guide.
+        let workspace = v_flex()
+            .flex_none()
+            .gap_px()
+            .rounded_lg()
+            .when(space.current, |d| d.my_0p5().pb_1().bg(ui::surface()))
+            .child(self.space_row(space, Some(open), "accordion-space", cx));
+        if !open {
+            return workspace;
+        }
+        let mut guide = v_flex()
+            .flex_none()
+            .ml(rems(10. / 16.))
+            .pl(rems(4. / 16.))
+            .border_l_1()
+            .border_color(if space.current {
+                ui::petal().opacity(0.55)
+            } else {
+                ui::border().opacity(0.6)
+            })
+            .gap_px();
+        if tabs.is_empty() {
+            guide = guide.child(Self::quiet_row(t("No sessions yet"), INDENT - 14.));
+        }
+        for tab in tabs {
+            guide = guide.child(self.tab_row(tab, INDENT - 14., cx));
+            if tab.panes > 1 {
+                guide = guide.children(self.split_sidebar_rows(tab, cx));
+            }
+        }
+        workspace.child(guide)
+    }
+
+    fn workspace_group_header(
+        &self,
+        group: &WorkspaceGroup,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = group.id;
+        let renaming = self.renaming_group(id);
+        let mark = Mark::new(&group.name, group.badge);
+        h_flex()
+            .id(ElementId::NamedInteger("workspace-group".into(), id))
+            .px_1()
+            .gap_1()
+            .rounded_md()
+            .bg(ui::surface())
+            .hover(|d| d.bg(ui::surface_hover()))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_workspace_group_menu(id, event.position, window, cx);
+                }),
+            )
+            .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
+            .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, _, cx| {
+                this.set_workspace_group(drag.index, Some(id), cx);
+            }))
+            .child(
+                h_flex()
+                    .id("workspace-group-toggle")
+                    .debug_selector(move || format!("workspace-group-{id}"))
+                    .h(rems(28. / 16.))
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .when(!renaming, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_workspace_group(id, cx);
+                            }))
+                    })
+                    .child(
+                        Icon::new(if group.collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall()
+                        .text_color(ui::faint()),
+                    )
+                    .child(workspace_avatar(&mark, 1.))
+                    .map(|d| {
+                        if renaming {
+                            d.child(self.workspace_rename_input(cx))
+                        } else {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(group.name.clone()),
+                            )
+                        }
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("workspace-group-actions")
+                    .flex_none()
+                    .size(rems(22. / 16.))
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(ui::raised()))
+                    .when(!self.popups_open(), |d| {
+                        d.tooltip(|window, cx| Tooltip::new(t("Group actions")).build(window, cx))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_workspace_group_menu(id, event.position, window, cx);
+                        }),
+                    )
+                    .child(
+                        Icon::new(IconName::Ellipsis)
+                            .xsmall()
+                            .text_color(ui::muted()),
+                    ),
+            )
     }
 }

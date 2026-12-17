@@ -1,7 +1,7 @@
-//! Right-click context menus and inline workspace rename owned by the
-//! workspace, so their open state can suppress tooltips and hide native web
-//! views under them.
+//! Context menus and inline workspaces/groups rename owned by the window,
+//! so open menus can suppress tooltips and hide native web views under them.
 
+use super::badge::BadgeTarget;
 use super::tab_panel::{MultiTabMenu, TabMenu};
 use super::*;
 
@@ -24,10 +24,15 @@ pub(super) enum WorkspaceMenuSource {
     SidebarRow,
 }
 
-/// The inline rename field of a workspace being renamed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenameTarget {
+    Workspace(usize, WorkspaceMenuSource),
+    Group(u64),
+}
+
+/// One inline rename field shared by workspaces and groups.
 pub(super) struct WorkspaceRename {
-    pub index: usize,
-    pub source: WorkspaceMenuSource,
+    pub target: RenameTarget,
     pub input: Entity<InputState>,
     pub _subscription: Subscription,
 }
@@ -167,12 +172,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let can_delete = self.spaces.len() >= 2;
+        let has_groups = !self.groups.is_empty();
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
             "workspace-menu",
             position,
-            move |menu, window, cx| {
-                Self::build_workspace_menu(menu, weak, index, source, can_delete, window, cx)
+            move |menu, window, _| {
+                Self::build_workspace_menu(
+                    menu, weak, index, source, can_delete, has_groups, window,
+                )
             },
             window,
             cx,
@@ -185,8 +193,8 @@ impl Workspace {
         index: usize,
         source: WorkspaceMenuSource,
         can_delete: bool,
+        has_groups: bool,
         window: &Window,
-        _cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         let rename = weak.clone();
         let badge = weak.clone();
@@ -196,8 +204,9 @@ impl Workspace {
         let browser = weak.clone();
         let tower = weak.clone();
         let new_space = weak.clone();
-        let delete = weak;
-        menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()))
+        let delete = weak.clone();
+        let mut menu = menu
+            .min_w(rems(220. / 16.).to_pixels(window.rem_size()))
             .item(
                 PopupMenuItem::new(crate::shared::i18n::t("Rename"))
                     .icon(Icon::new(IconName::Pencil))
@@ -214,12 +223,30 @@ impl Workspace {
                         let _ = badge.update(cx, |this, cx| {
                             // Open the picker where the menu was.
                             if let Some(position) = this.open_menu.as_ref().map(|m| m.position) {
-                                this.open_badge_picker(index, position, window, cx)
+                                this.open_badge_picker(
+                                    BadgeTarget::Workspace(index),
+                                    position,
+                                    window,
+                                    cx,
+                                )
                             }
                         });
                     }),
-            )
-            .separator()
+            );
+        if has_groups {
+            menu = menu.item(
+                PopupMenuItem::new(t("Move to group…"))
+                    .icon(Icon::new(IconName::Layers))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(position) = this.open_menu.as_ref().map(|m| m.position) {
+                                this.open_move_group_menu(index, position, window, cx);
+                            }
+                        });
+                    }),
+            );
+        }
+        menu.separator()
             .item(
                 PopupMenuItem::new(crate::shared::i18n::t("New agent tab"))
                     .icon(Icon::new(IconName::Bot))
@@ -299,6 +326,105 @@ impl Workspace {
                         });
                     }),
             )
+    }
+
+    fn open_move_group_menu(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.spaces.get(index) else {
+            return;
+        };
+        let selected = space.group;
+        let choices = std::iter::once((None, t("Ungrouped").to_string()))
+            .chain(
+                self.groups
+                    .iter()
+                    .map(|group| (Some(group.id), group.name.clone())),
+            )
+            .collect::<Vec<_>>();
+        let weak = cx.entity().downgrade();
+        self.open_owned_menu(
+            "workspace-move-group-menu",
+            position,
+            move |menu, window, _| {
+                choices.into_iter().fold(
+                    menu.min_w(rems(160. / 16.).to_pixels(window.rem_size())),
+                    |menu, (group, label)| {
+                        let weak = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(group == selected)
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.close_menu(window, cx);
+                                        this.set_workspace_group(index, group, cx);
+                                    });
+                                }),
+                        )
+                    },
+                )
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_workspace_group_menu(
+        &mut self,
+        id: u64,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delete = cx.entity().downgrade();
+        let rename = delete.clone();
+        let badge = delete.clone();
+        self.open_owned_menu(
+            "workspace-group-menu",
+            position,
+            move |menu, window, _| {
+                menu.min_w(rems(160. / 16.).to_pixels(window.rem_size()))
+                    .item(
+                        PopupMenuItem::new(t("Rename"))
+                            .icon(Icon::new(IconName::Pencil))
+                            .on_click(move |_, window, cx| {
+                                let _ = rename.update(cx, |this, cx| {
+                                    this.start_group_rename(id, window, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t("Badge…"))
+                            .icon(Icon::new(IconName::Palette))
+                            .on_click(move |_, window, cx| {
+                                let _ = badge.update(cx, |this, cx| {
+                                    this.open_badge_picker(
+                                        BadgeTarget::Group(id),
+                                        position,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t("Delete group"))
+                            .icon(Icon::new(IconName::Trash))
+                            .on_click(move |_, window, cx| {
+                                let _ = delete.update(cx, |this, cx| {
+                                    this.delete_workspace_group(id, window, cx);
+                                });
+                            }),
+                    )
+            },
+            window,
+            cx,
+        );
     }
 
     /// Right-click on a tab: on one of a 2+ selection, Pin/Unpin and Close
@@ -413,6 +539,34 @@ impl Workspace {
         let Some(name) = self.spaces.get(index).map(|s| s.name.clone()) else {
             return;
         };
+        self.start_inline_rename(RenameTarget::Workspace(index, source), name, window, cx);
+    }
+
+    pub(super) fn start_group_rename(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self
+            .groups
+            .iter()
+            .find(|group| group.id == id)
+            .map(|g| g.name.clone())
+        else {
+            return;
+        };
+        self.close_popups(window, cx);
+        self.start_inline_rename(RenameTarget::Group(id), name, window, cx);
+    }
+
+    fn start_inline_rename(
+        &mut self,
+        target: RenameTarget,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_workspace_rename(false, window, cx);
         let len = name.len();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
@@ -431,8 +585,7 @@ impl Workspace {
             state.set_selected_range(0..len, cx);
         });
         self.workspace_rename = Some(WorkspaceRename {
-            index,
-            source,
+            target,
             input,
             _subscription: subscription,
         });
@@ -448,8 +601,7 @@ impl Workspace {
         self.finish_workspace_rename(false, window, cx);
     }
 
-    /// Close the workspace rename field; with `commit`, a non-empty name is
-    /// applied via `rename_workspace` (which keeps it unique).
+    /// Close the inline rename field, applying a non-empty name on commit.
     pub(super) fn finish_workspace_rename(
         &mut self,
         commit: bool,
@@ -466,7 +618,10 @@ impl Workspace {
             self.focus_active(window, cx);
         }
         if commit && !name.is_empty() {
-            self.rename_workspace(rename.index, name, cx);
+            match rename.target {
+                RenameTarget::Workspace(index, _) => self.rename_workspace(index, name, cx),
+                RenameTarget::Group(id) => self.rename_workspace_group(id, &name, cx),
+            }
         }
     }
 
@@ -482,7 +637,13 @@ impl Workspace {
     pub(super) fn renaming_workspace(&self, index: usize, source: WorkspaceMenuSource) -> bool {
         self.workspace_rename
             .as_ref()
-            .is_some_and(|r| r.index == index && r.source == source)
+            .is_some_and(|r| r.target == RenameTarget::Workspace(index, source))
+    }
+
+    pub(super) fn renaming_group(&self, id: u64) -> bool {
+        self.workspace_rename
+            .as_ref()
+            .is_some_and(|r| r.target == RenameTarget::Group(id))
     }
 
     /// Render the owned context menu, if any, deferred and anchored like the

@@ -63,6 +63,7 @@ fn sample() -> SavedState {
                 last_active: 10,
                 badge: Badge::default(),
                 sidebar_expanded: true,
+                group: None,
             },
             SavedWorkspace {
                 name: "project".into(),
@@ -85,12 +86,14 @@ fn sample() -> SavedState {
                 active_tab: 0,
                 last_active: 20,
                 sidebar_expanded: false,
+                group: None,
                 badge: Badge {
                     icon: Some(BadgeIcon::Rocket),
                     color: Some(BadgeColor::Teal),
                 },
             },
         ],
+        groups: Vec::new(),
         sidebar: false,
         tab_layout: TabLayout::Vertical,
         tabs_sidebar_width: 300.,
@@ -240,6 +243,107 @@ fn file_round_trip() {
     std::fs::write(&path, "not json").unwrap();
     assert_eq!(load_from(&path), None);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn workspace_groups_fixture() -> serde_json::Value {
+    // The v1 shape from before groups: don't generate this input with the
+    // serializer under test. Keep a pinned agent and a focused split pane.
+    serde_json::from_str(r#"{
+        "version":1, "current":1,
+        "workspaces":[
+            {"name":"Default", "root":"/tmp", "tabs":[
+                {"layout":{"leaf":{"kind":"agent","cwd":"/tmp/project","session":"/tmp/sessions/a.jsonl"}},"pinned":true,"focused":0}
+            ],"active_tab":0,"last_active":10,"sidebar_expanded":true},
+            {"name":"project", "root":"/tmp/project", "tabs":[
+                {"layout":{"split":{"axis":"horizontal","ratio":0.4,
+                    "first":{"leaf":{"kind":"agent","cwd":"/tmp/project","session":"/tmp/sessions/a.jsonl"}},
+                    "second":{"split":{"axis":"vertical","ratio":0.5,
+                        "first":{"leaf":{"kind":"terminal","cwd":"/tmp/project"}},
+                        "second":{"leaf":{"kind":"file","cwd":"/tmp/project","path":"/tmp/project/README.md"}}
+                    }}
+                }},"pinned":false,"focused":2}
+            ],"active_tab":0,"last_active":20,"badge":{"icon":"rocket","color":"teal"},"sidebar_expanded":false}
+        ],
+        "sidebar":false,"tab_layout":"vertical","sidebar_width":300.0,"files_sidebar_width":350.0,
+        "sidebar_compact":true,"files_sidebar_compact":true
+    }"#).unwrap()
+}
+
+fn workspace_groups_file(label: &str, input: &serde_json::Value) -> serde_json::Value {
+    let dir = std::env::temp_dir().join(format!("gentle-ws-groups-{label}-{}", std::process::id()));
+    let path = dir.join("workspaces.json");
+    let bytes = serde_json::to_vec(input).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let result = (|| {
+        std::fs::write(&path, &bytes).ok()?;
+        let loaded = load_from(&path)?;
+        let unchanged_on_load = std::fs::read(&path).ok()? == bytes;
+        save_to(&path, &loaded).ok()?;
+        let written = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        Some((unchanged_on_load, written, load_from(&path) == Some(loaded)))
+    })();
+    let backed_up = dir.join("workspaces.json.unreadable").exists();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (unchanged_on_load, written, reloads) = result.expect("workspace list loads and saves");
+    assert!(
+        unchanged_on_load,
+        "loading must not touch the original file"
+    );
+    assert!(
+        !backed_up,
+        "valid workspace data must not be treated as unreadable"
+    );
+    assert!(reloads, "the saved file restores the same model");
+    written
+}
+
+#[test]
+fn workspace_groups_keep_a_v1_file_without_groups_identical() {
+    let legacy = workspace_groups_fixture();
+    assert_eq!(legacy["version"], 1);
+    assert!(legacy.get("groups").is_none());
+    assert!(
+        legacy["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w.get("group").is_none())
+    );
+    assert_eq!(workspace_groups_file("legacy", &legacy), legacy);
+}
+
+#[test]
+fn workspace_groups_round_trip_order_membership_badge_and_collapsed_state() {
+    let mut grouped = workspace_groups_fixture();
+    grouped["groups"] = serde_json::json!([
+        {"id": 7, "name": "Work", "badge": {"icon": "rocket", "color": "teal"}, "collapsed": true},
+        {"id": 2, "name": "Side projects"}
+    ]);
+    grouped["workspaces"][1]["group"] = 7.into();
+    assert_eq!(workspace_groups_file("round-trip", &grouped), grouped);
+}
+
+#[test]
+fn workspace_groups_drop_missing_and_invalid_refs_without_losing_workspace_data() {
+    let legacy = workspace_groups_fixture();
+    let mut invalid = legacy.clone();
+    invalid["groups"] = serde_json::json!([
+        {"id": 7, "name": "Work"},
+        {"id": 7, "name": "Duplicate"},
+        {"id": 0, "name": "Invalid id"},
+        {"id": 4, "name": ""},
+        {"id": 5, "name": []},
+        null
+    ]);
+    invalid["workspaces"][0]["group"] = 42.into();
+    invalid["workspaces"][1]["group"] = serde_json::json!({"id": 7});
+    let mut expected = legacy.clone();
+    expected["groups"] = serde_json::json!([{"id": 7, "name": "Work"}]);
+    assert_eq!(workspace_groups_file("invalid", &invalid), expected);
+
+    invalid["groups"] = serde_json::json!({"id": 7, "name": "Work"});
+    invalid["workspaces"][1]["group"] = 7.into();
+    assert_eq!(workspace_groups_file("invalid-list", &invalid), legacy);
 }
 
 /// A newer build saved a pane kind this one doesn't know (as the History

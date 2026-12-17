@@ -123,6 +123,7 @@ impl Workspace {
                     last_active: space.last_active,
                     badge: space.badge,
                     sidebar_expanded: space.sidebar_expanded,
+                    group: space.group,
                 }
             })
             .collect();
@@ -130,6 +131,7 @@ impl Workspace {
             version: workspaces::VERSION,
             current: self.current,
             workspaces,
+            groups: self.groups.clone(),
             sidebar: self.sidebar_visible,
             tab_layout: self.tab_layout,
             tabs_sidebar_width: self.tabs_sidebar_width,

@@ -1,6 +1,6 @@
-//! The left sidebar for vertical tabs: every workspace a group that opens
-//! in place with its tabs (`accordion`), built from the shared pieces in
-//! `parts`. It acts through the same operations as the horizontal strip.
+//! The left sidebar for vertical tabs. The accordion folds tabs under each
+//! workspace, with optional named groups above the workspaces. It acts through
+//! the same workspace and tab operations as the horizontal strip.
 
 use super::badge::Mark;
 use super::tab_panel::TabMenu;
