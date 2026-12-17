@@ -335,6 +335,8 @@ There is no Hidden setting for tabs. A legacy hidden preference restores its sav
 
 In the expanded vertical navigator, clicking an inactive workspace’s name switches to it and opens its tab group. Clicking the active workspace’s name toggles its group. The chevron toggles the group without switching workspaces. The navigator remembers each group’s open or closed state; search still reveals matching groups temporarily, and the compact rail ignores that state.
 
+Workspaces can also be gathered into named **workspace groups** (the navigator's **New group**). A group header folds its member workspaces' rows; this fold is separate from a workspace's own tab fold and is only rendering: collapsing never stops agents or closes tabs. The header's **Group actions** menu offers **Rename** (inline, like a workspace), **Badge…** (the workspace badge picker) and **Delete group**, which ungroups its members and closes nothing. A workspace moves in or out through its menu's **Move to group…** (a group or **Ungrouped**) or by dropping it on a group header; its folder never moves. The selected workspace stays visible inside a collapsed group, search reveals matching members temporarily, and the compact rail stays a flat list so every workspace remains reachable. Ungrouped workspaces render as before.
+
 ### Workspace chooser
 
 When startup has no workspace to show, the body asks **Select a workspace**. The primary **Open folder…** button opens the native directory picker. Saved workspaces with existing folders appear as selectable name-and-path rows. No tab navigator or Files sidebar appears until a workspace is selected; first-run Welcome still takes precedence.
@@ -408,6 +410,10 @@ While files are dragged over an agent tab — from Finder or from the sidebar's 
 - The live layer is covered: the composer's orbit and the conversation's indicators don't show through it (`.child(self.live_slots.cover())`).
 - GPUI has no drag-leave hook: `SessionView::drop_over` follows every `on_drag_move` of a file drag (its bounds against the pointer), and the veil is only drawn while `cx.has_active_drag()` as well, so a drop, a release elsewhere, `FileDropEvent::Ended` and a drag that leaves the tab all take it down.
 - `files::FileDrag` is the payload a tree row carries (its path, name and whether it is a folder); the tab takes it with the same `attach_paths` route, so a folder writes its path into the prompt at the caret (as the prompt names attached files: relative inside the tab's folder, else absolute) and a duplicate keeps one card.
+
+### Held messages
+
+A plain message sent while the agent works is held on the desktop instead of steering the running turn (`features/session/view/held_queue.rs`, rules in gentle-core `held_queue`). The held messages sit in order above the composer, labelled **Held on desktop · not sent** (or **Queue paused · not sent**), so they never read as transcript messages the agent has received. Each row shows its text and attachment count with **Edit** and **Remove**; **Edit** opens **Edit queued message** with **Save edit** and **Cancel** (**Close** once the message has left). When the turn ends, only the first held message is sent, as a normal prompt; the rest stay editable until the next turn ends. Stop, an aborted turn, a restart or a new conversation pause the queue without dropping it, and **Resume queue** sends the first one when the agent is idle. `!` commands, `/` commands and the phone's prompts keep their immediate behavior, and Pi's own queued count stays in the activity line.
 
 ### Session status chips
 
