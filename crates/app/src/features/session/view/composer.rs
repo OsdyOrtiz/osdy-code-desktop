@@ -789,15 +789,14 @@ impl SessionView {
         hint_elapsed: Option<Duration>,
         cx: &mut Context<Self>,
     ) -> (AnyElement, Option<AnyElement>) {
-        let empty = self.composer.read(cx).value().trim().is_empty()
-            && self.attachments.is_empty()
-            && self.files.is_empty();
-        let busy = self.busy();
+        let input = self.composer.read(cx).value();
+        let typed = input.trim();
+        let empty = typed.is_empty() && self.attachments.is_empty() && self.files.is_empty();
         let ready = self.backend.is_ready();
         let style = crate::features::session::input_style::style(cx);
         let stop_now = self.stoppable() && empty;
-        let send_tip = if busy {
-            t("Steer the running agent")
+        let send_tip = if self.transcript.running && !typed.starts_with(['!', '/']) {
+            t("Queue for the next turn")
         } else {
             t("Send")
         };
@@ -1139,6 +1138,7 @@ impl SessionView {
             .children(self.render_dialog(cx))
             .children(self.render_review_confirm(cx))
             .child(self.render_activity(rem_size, cx))
+            .children(self.render_held_queue(cx))
             .child({
                 // Shake moves the whole composer.
                 let shake = self.shake_offset(cx);
