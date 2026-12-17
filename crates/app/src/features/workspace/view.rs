@@ -1168,6 +1168,7 @@ mod tests {
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Workspace {
                         choosing_workspace: false,
+                        groups: Vec::new(),
                         spaces: vec![
                             Space::new("A".into(), std::env::temp_dir()),
                             Space::new("B".into(), std::env::temp_dir()),

@@ -84,11 +84,7 @@ impl Workspace {
         tabs
     }
 
-    pub(super) fn searching(&self, cx: &App) -> bool {
-        !self.tab_search.read(cx).value().trim().is_empty()
-    }
-
-    /// A direct workspace creation action, next to the list it affects.
+    /// Creation actions next to the workspace list they affect.
     pub(super) fn workspace_section(&self, cx: &mut Context<Self>) -> Div {
         h_flex()
             .px_2()
@@ -97,14 +93,29 @@ impl Workspace {
             .justify_between()
             .child(ui::section_label(t("Workspaces")))
             .child(
-                Button::new("sidebar-new-workspace")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::FolderPlus))
-                    .tooltip(t("New workspace"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.pick_workspace_folder(None, window, cx);
-                    })),
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div().debug_selector(|| "sidebar-new-group".into()).child(
+                            Button::new("sidebar-new-group")
+                                .ghost()
+                                .xsmall()
+                                .label(t("New group"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.create_workspace_group(window, cx)
+                                })),
+                        ),
+                    )
+                    .child(
+                        Button::new("sidebar-new-workspace")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::FolderPlus))
+                            .tooltip(t("New workspace"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_workspace_folder(None, window, cx);
+                            })),
+                    ),
             )
     }
 
