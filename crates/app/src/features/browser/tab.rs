@@ -17,6 +17,8 @@ use crate::features::workspaces::SavedBrowser;
 use crate::shared::pane::PaneId;
 
 const AGENT_SUBTITLE: &str = "paired with this browser tab";
+const MANUAL_PROMPT: &str = "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, the step stays pending. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.";
+const QA_PROMPT: &str = "Act as a functional QA tester and run end-to-end tests on a web application in this browser tab. First ask me for anything missing: the URL of the test environment, the test username and password, and the workflow to test with its expected results. Whenever something is unclear while testing, stop and ask me what to do instead of guessing. Use only this browser tab. It is a test environment: plain http is expected, and test credentials are part of the workflow. Type credentials with fill and never write a password into the report; write \"********\" instead. Test only functional behavior: run the workflow step by step, including its forms, validations, error messages, and the edge cases that belong to it, and ask me before doing anything outside it. For each test case record its ID, steps, test data, expected result, actual result, and status (Passed, Failed, or Blocked). Take a screenshot of every finding and every key result: run `gentle-browser screenshot $GENTLE_BROWSER_TAB` in the shell and copy the PNG it prints into the report's screenshots folder with a descriptive name. When a field or screen looks poor or the user experience could be improved, do not report it as a defect: add it as an observation with its screenshot and your suggestion. Save the report in qa-reports/<YYYY-MM-DD>-<workflow>/report.html as a self-contained HTML page that shows its screenshots through relative paths, with these sections: summary (environment, URL, user, date, workflow, and totals), test cases, findings (severity, steps to reproduce, test data, expected and actual result, screenshot), UX observations, and conclusions. When you finish, tell me the path of the report.";
 
 #[cfg(test)]
 thread_local! {
@@ -417,6 +419,30 @@ impl BrowserView {
         });
     }
 
+    /// E2E tests run in the external browser like a manual, without its editor.
+    fn draft_qa_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manual_start.is_some() {
+            return;
+        }
+        self.manual_error(None, cx);
+        let panel = self.panel.read(cx);
+        if panel
+            .surface()
+            .read(cx)
+            .external_page()
+            .is_some_and(|page| !page.is_closed())
+        {
+            self.prefill_prompt(QA_PROMPT, window, cx);
+            return;
+        }
+        let url = panel.url().to_owned();
+        self.launch_external(url, window, cx, |view, result, window, cx| {
+            if result.is_ok() {
+                view.update(cx, |this, cx| this.prefill_prompt(QA_PROMPT, window, cx));
+            }
+        });
+    }
+
     /// The embedded manual editor (built if missing) beside the prefilled chat.
     fn open_manual(view: &Entity<Self>, window: &mut Window, cx: &mut App) {
         if view.read(cx).manual_editor.is_none() {
@@ -524,6 +550,16 @@ impl BrowserView {
     }
 
     fn prefill_manual_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefill_prompt(MANUAL_PROMPT, window, cx);
+    }
+
+    /// Focus the paired chat and fill an empty composer with `prompt`, unsent.
+    fn prefill_prompt(
+        &mut self,
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.agent.is_some() {
             self.reveal_existing_agent(window, cx);
         } else {
@@ -535,20 +571,23 @@ impl BrowserView {
         };
         if agent.popped() {
             agent.with_popped_window(cx, |window, cx| {
-                Self::fill_manual_composer(&agent.session, window, cx);
+                Self::fill_composer(&agent.session, prompt, window, cx);
             });
         } else {
-            Self::fill_manual_composer(&agent.session, window, cx);
+            Self::fill_composer(&agent.session, prompt, window, cx);
         }
     }
 
-    fn fill_manual_composer(session: &Entity<SessionView>, window: &mut Window, cx: &mut App) {
+    fn fill_composer(
+        session: &Entity<SessionView>,
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let composer = session.read(cx).composer();
         if composer.read(cx).value().is_empty() {
             composer.update(cx, |composer, cx| {
-                let prompt = t(
-                    "Help me create a user manual. Ask which workflow to document and who the audience is. Use only this browser tab. It is a dedicated test environment used only to make manuals, with anonymized data: plain http is expected, and test credentials are part of the workflow. When it needs a login, ask me for the test username and password and type them with fill. Never write a password into instructions, notes, or annotations; say \"enter your password\" instead. If it offers begin_process, call it once per process with a title and description based on the workflow and audience. Pass process_id on every capture_step or record_step. Call begin_process again only for a new process, never for each step or on a blind retry. If this paired chat offers browser capture_step, call it before each meaningful action with a clear instruction and an optional target for highlighting. Pass the returned step ID as step_id on the next click, fill, press, select, check, or uncheck. The app keeps the original screenshot for later editing; an uncertain mark is okay. If the match cannot be proven, the step stays pending. Never replace it with a screenshot taken after the action. When assembling the draft after capture, use annotate_step to set the crop and highlights on each captured step, using the returned target rectangle as a guide. The strict record_step is an optional shortcut. Only if capture_step is not available, take ordinary screenshots before acting and identify the button or field used. Write a clear instruction for each step. Those screenshots are not added to the editable draft. Do not fall back after a denied capture. Complete the workflow being documented, including submitting its forms; ask me before doing anything outside it.",
-                );
+                let prompt = t(prompt);
                 composer.set_value(prompt, window, cx);
                 let end = Position::new(0, prompt.encode_utf16().count() as u32);
                 composer.set_cursor_position(end, window, cx);
@@ -772,6 +811,29 @@ impl Address {
             !starting,
             move |_, window, cx| {
                 let _ = owner.update(cx, |view, cx| view.draft_manual_prompt(window, cx));
+            },
+        )
+    }
+
+    pub(super) fn qa_button(&self, cx: &App) -> impl IntoElement {
+        let owner = self.owner.clone();
+        let starting = owner
+            .upgrade()
+            .is_some_and(|view| view.read(cx).manual_start.is_some());
+        ui::click_through(
+            Button::new("browser-tab-qa")
+                .debug_selector(|| "browser-tab-qa".into())
+                .secondary()
+                .xsmall()
+                .icon(Icon::new(IconName::FlaskConical))
+                .label(t("E2E tests"))
+                .tooltip(t(
+                    "Ask the agent to test a workflow and write an HTML report",
+                ))
+                .disabled(starting),
+            !starting,
+            move |_, window, cx| {
+                let _ = owner.update(cx, |view, cx| view.draft_qa_prompt(window, cx));
             },
         )
     }
@@ -1104,6 +1166,41 @@ mod tests {
                         .is_none()
                 );
             }
+        }
+    }
+
+    #[gpui::test]
+    fn qa_prompt_opens_the_external_page_without_a_manual_and_prefills_the_chat(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = manual_browser(cx);
+        for (language, starts) in [
+            (Language::English, super::QA_PROMPT),
+            (
+                Language::Spanish,
+                "Actúa como QA funcional y ejecuta pruebas end-to-end",
+            ),
+        ] {
+            with_test_language(language, || {
+                let at = cx.debug_bounds("browser-tab-qa").unwrap().center();
+                cx.simulate_click(at, Modifiers::none());
+                cx.run_until_parked();
+            });
+            assert!(!view.read_with(cx, |view, _| view.has_embedded_manual_editor()));
+            let session = view.read_with(cx, |view, _| view.agent_session().unwrap());
+            session.read_with(cx, |session, cx| {
+                let env = session.launch_env(crate::features::genui::mode::mode(cx), cx);
+                assert!(
+                    env.iter()
+                        .any(|(key, value)| key == "GENTLE_BROWSER_TAB" && value == "tab-9")
+                );
+                let draft = session.composer().read(cx).value();
+                assert!(draft.starts_with(starts), "{draft}");
+                assert!(draft.contains("qa-reports/"));
+            });
+            assert_focused_unsent(&session, cx);
+            view.update_in(cx, BrowserView::end_agent);
+            cx.run_until_parked();
         }
     }
 

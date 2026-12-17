@@ -1083,6 +1083,7 @@ impl BrowserPanel {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(tab.map(|address| address.agent_button(cx)))
                     .children(tab.map(|address| address.manual_button(cx)))
+                    .children(tab.map(|address| address.qa_button(cx)))
                     .when(!external, |row| {
                         row.children(tab.map(tab::Address::edit_manual_button))
                     })
