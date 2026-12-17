@@ -27,11 +27,20 @@ swift "$here/render.swift" "$work/icon.png" "${args[@]}"
 cp "$work/1024.png" "$here/icon-1024.png"
 cp "$work/512.png" "$here/icon-512.png"
 
+# macOS 26+ puts any icon that does not fill the rounded square on a gray
+# plate, so the .icns carries the raccoon on a plate of its own.
+swift "$here/plate.swift" "$work/icon.png" "$work/mac.png" 0.8
+mac_args=()
+for size in 16 32 64 128 256 512 1024; do
+  mac_args+=("$work/mac-$size.png" "$size")
+done
+swift "$here/render.swift" "$work/mac.png" "${mac_args[@]}"
+
 iconset="$work/AppIcon.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
-  cp "$work/$size.png" "$iconset/icon_${size}x${size}.png"
-  cp "$work/$((size * 2)).png" "$iconset/icon_${size}x${size}@2x.png"
+  cp "$work/mac-$size.png" "$iconset/icon_${size}x${size}.png"
+  cp "$work/mac-$((size * 2)).png" "$iconset/icon_${size}x${size}@2x.png"
 done
 iconutil --convert icns --output "$here/AppIcon.icns" "$iconset"
 
