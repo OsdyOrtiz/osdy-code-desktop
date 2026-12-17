@@ -682,6 +682,20 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "stopping…" => "deteniendo…",
         "waiting for {provider}…" => "esperando a {provider}…",
         "working…" => "trabajando…",
+        // Messages held on the desktop while the agent works.
+        "Held on desktop · not sent" => "Retenido en el escritorio · sin enviar",
+        "Queue paused · not sent" => "Cola en pausa · sin enviar",
+        "Resume queue" => "Reanudar cola",
+        "Edit queued message" => "Editar mensaje en cola",
+        "Save edit" => "Guardar cambios",
+        "Queue for the next turn" => "Poner en cola para el próximo turno",
+        "Attachments: {count}" => "Adjuntos: {count}",
+        "Enter a message or remove it from the queue." => {
+            "Escribe un mensaje o quítalo de la cola."
+        }
+        "This message left the queue. Your edit was not sent." => {
+            "Este mensaje ya salió de la cola. Tu cambio no se envió."
+        }
         _ => return None,
     })
 }
@@ -707,6 +721,41 @@ mod tests {
         for (english, spanish) in [
             ("Copy answer", "Copiar respuesta"),
             ("Document this project", "Documentar este proyecto"),
+        ] {
+            assert_eq!(tr(Language::Spanish, english), spanish);
+            assert_eq!(tr(Language::English, english), english);
+        }
+    }
+
+    #[test]
+    fn held_messages_and_workspace_groups_read_in_spanish() {
+        for (english, spanish) in [
+            (
+                "Held on desktop · not sent",
+                "Retenido en el escritorio · sin enviar",
+            ),
+            ("Queue paused · not sent", "Cola en pausa · sin enviar"),
+            ("Resume queue", "Reanudar cola"),
+            ("Edit queued message", "Editar mensaje en cola"),
+            ("Save edit", "Guardar cambios"),
+            (
+                "Queue for the next turn",
+                "Poner en cola para el próximo turno",
+            ),
+            ("Attachments: {count}", "Adjuntos: {count}"),
+            (
+                "Enter a message or remove it from the queue.",
+                "Escribe un mensaje o quítalo de la cola.",
+            ),
+            (
+                "This message left the queue. Your edit was not sent.",
+                "Este mensaje ya salió de la cola. Tu cambio no se envió.",
+            ),
+            ("New group", "Nuevo grupo"),
+            ("Group actions", "Acciones del grupo"),
+            ("Delete group", "Eliminar grupo"),
+            ("Move to group…", "Mover a grupo…"),
+            ("Ungrouped", "Sin grupo"),
         ] {
             assert_eq!(tr(Language::Spanish, english), spanish);
             assert_eq!(tr(Language::English, english), english);
