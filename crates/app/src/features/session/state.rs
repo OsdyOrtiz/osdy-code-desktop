@@ -370,6 +370,12 @@ impl ExtensionUi {
     }
 }
 
+/// The original attachments of a desktop prompt, kept separately from its editable text.
+pub(super) struct HeldAttachments {
+    pub(super) images: Vec<super::attachments::Attachment>,
+    pub(super) files: Vec<super::attachments::AttachedFile>,
+}
+
 /// What the agent is doing besides the conversation: its phase, queued
 /// messages, background jobs and helpers.
 #[derive(Default)]

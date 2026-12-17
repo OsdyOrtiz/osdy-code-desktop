@@ -417,6 +417,9 @@ impl SessionView {
         crate::shared::agent_chat::set_working(cx.entity_id(), false, cx);
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
+        if !self.held.is_empty() {
+            self.held.pause();
+        }
         self.backend.startup = crate::features::diagnostics::StartupClock::start();
         self.models.loaded = false;
         let retaining =
@@ -708,6 +711,10 @@ impl SessionView {
 
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
+        // Let the user decide whether these drafts belong in the new chat.
+        if !self.held.is_empty() {
+            self.held.pause();
+        }
         self.session_file = None;
         self.transcript = Transcript::default();
         self.localized_notices.clear();

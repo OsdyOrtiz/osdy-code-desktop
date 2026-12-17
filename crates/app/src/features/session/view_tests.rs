@@ -5203,6 +5203,78 @@ fn commands(backend: &Backend, kind: &str) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn desktop_prompts_wait_in_order_without_steering(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let turn = |kind, cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch(
+                vec![pi_rpc::Incoming::Event(json!({"type": kind}))],
+                window,
+                cx,
+            );
+        });
+    };
+    let image = Attachment::from_bytes("photo.png", PNG.to_vec()).unwrap();
+
+    turn("agent_start", cx);
+    view.update(cx, |view, _| view.attachments.push(image.clone()));
+    type_text(&view, cx, "first");
+    press_enter(&view, cx);
+    type_text(&view, cx, "second");
+    press_enter(&view, cx);
+    backend.settle(&view, cx, |_| true);
+    let during_turn = commands(&backend, "prompt");
+    let held_visible = drawn(cx, "held-queue");
+    let draft_cleared = composer_text(&view, cx).is_empty();
+
+    turn("agent_settled", cx);
+    turn("agent_settled", cx);
+    backend.settle(&view, cx, |_| true);
+    let after_one_turn = commands(&backend, "prompt");
+    let second_visible = drawn(cx, "held-queue");
+
+    turn("agent_start", cx);
+    turn("agent_settled", cx);
+    backend.settle(&view, cx, |_| true);
+    let after_two_turns = commands(&backend, "prompt");
+    let queue_gone = !drawn(cx, "held-queue");
+
+    turn("agent_start", cx);
+    type_text(&view, cx, "keep after Stop");
+    press_enter(&view, cx);
+    view.update(cx, |view, cx| view.stop(cx));
+    turn("agent_settled", cx);
+    backend.settle(&view, cx, |_| true);
+    let after_stop = commands(&backend, "prompt");
+    let retained = drawn(cx, "held-queue");
+    let stopped_pi = (
+        commands(&backend, "clear_queue").len(),
+        commands(&backend, "abort").len(),
+    );
+    backend.stop(&view, cx);
+
+    assert!(
+        during_turn.is_empty(),
+        "desktop sent while running: {during_turn:?}"
+    );
+    assert!(held_visible && draft_cleared);
+    assert_eq!(after_one_turn.len(), 1);
+    assert_eq!(after_one_turn[0]["message"], "first");
+    assert_eq!(after_one_turn[0]["images"], json!([image.payload()]));
+    assert!(after_one_turn[0].get("streamingBehavior").is_none());
+    assert!(second_visible);
+    assert_eq!(after_two_turns.len(), 2);
+    assert_eq!(after_two_turns[1]["message"], "second");
+    assert!(after_two_turns[1].get("streamingBehavior").is_none());
+    assert!(queue_gone);
+    assert_eq!(after_stop, after_two_turns);
+    assert!(retained);
+    assert_eq!(stopped_pi, (1, 1));
+}
+
 /// A phone's prompt goes out as the composer's would: its images in
 /// `images`, its files named in the `Attached files:` block; without
 /// attachments it is the plain text it always was.

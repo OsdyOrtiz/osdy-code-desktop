@@ -166,9 +166,14 @@ impl SessionView {
 
         let images = std::mem::take(&mut self.attachments);
         let files = std::mem::take(&mut self.files);
-        // What the prompt says: the text, then where the agent reads the files.
-        let message = self.prompt_message(&text, &files);
-        self.send_prompt_with(message, images, cx);
+        if self.transcript.running && !text.trim_start().starts_with('/') {
+            self.held
+                .push(text, super::state::HeldAttachments { images, files });
+        } else {
+            // What the prompt says: the text, then where the agent reads the files.
+            let message = self.prompt_message(&text, &files);
+            self.send_prompt_with(message, images, cx);
+        }
         cx.notify();
     }
 

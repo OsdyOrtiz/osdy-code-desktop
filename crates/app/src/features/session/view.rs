@@ -38,6 +38,7 @@ mod codex_usage;
 mod composer;
 mod dialogs;
 mod effort;
+mod held_queue;
 mod live;
 mod model_picker;
 mod path_menu;
