@@ -11,16 +11,19 @@ use gentle_core::pets::{PetLocation, PetPackage};
 use gentle_core::remote::inventory::{INVENTORY_INTERVAL, Inventory};
 use gentle_core::remote::pal::{self, Pal};
 use gentle_core::remote::previews::{self, Origin};
-use gentle_core::remote::protocol::{Agents, ErrorCode, Event, Method, Resumed, Session, Sessions};
+use gentle_core::remote::protocol::{
+    Agents, ErrorCode, Event, Method, Resumed, Session, Sessions, WorkspaceGroupMethod,
+};
 use gentle_core::remote::{push::Target, sessions, subscription::Conversation, wire};
 use gentle_core::sessions::SessionSummary;
-use gpui_kit::{AnyWindowHandle, App, AsyncApp, base::Root};
+use gpui_kit::{AnyWindowHandle, App, AsyncApp, Context, Window, base::Root};
 
 use crate::features::pets;
 use crate::features::profiles::RemoteReply;
 use crate::features::session::SessionView;
 use crate::features::sessions::{Scope, discovery};
 use crate::features::workspace::Workspace;
+use crate::features::workspaces::BadgePatch;
 
 use super::folders::{open_without_following_leaf, opened_path};
 use super::preview::Previews;
@@ -38,23 +41,19 @@ pub(super) fn workspace(root: &Root) -> Option<gpui_kit::Entity<Workspace>> {
 }
 
 pub(super) fn list(cx: &App) -> Agents {
-    let workspaces = windows(cx)
-        .into_iter()
-        .filter_map(|handle| {
-            handle
-                .read::<Root, _, _>(cx, |root, cx| {
-                    Some(
-                        workspace(root.read(cx))?
-                            .read(cx)
-                            .remote_workspaces(handle.window_id().as_u64(), cx),
-                    )
-                })
-                .ok()
-                .flatten()
-        })
-        .flatten()
-        .collect();
-    Agents { workspaces }
+    let mut agents = Agents::default();
+    for handle in windows(cx) {
+        let _ = handle.read::<Root, _, _>(cx, |root, cx| {
+            if let Some(entity) = workspace(root.read(cx)) {
+                let workspace = entity.read(cx);
+                agents
+                    .workspaces
+                    .extend(workspace.remote_workspaces(handle.window_id().as_u64(), cx));
+                agents.groups.extend(workspace.remote_groups());
+            }
+        });
+    }
+    agents
 }
 
 pub(super) fn notification_target(agent: gpui_kit::EntityId, cx: &App) -> Option<Target> {
@@ -849,6 +848,138 @@ fn close_session(id: &str, cx: &mut App) -> InventoryReply {
     InventoryReply::Error(ErrorCode::NotFound, format!("No tab {id}"))
 }
 
+fn group_target<T>(
+    id: &str,
+    cx: &App,
+    lookup: impl Fn(&Workspace, &str) -> Option<T>,
+) -> Option<(AnyWindowHandle, T)> {
+    windows(cx).into_iter().find_map(|handle| {
+        handle
+            .read::<Root, _, _>(cx, |root, cx| {
+                let entity = workspace(root.read(cx))?;
+                Some((handle, lookup(entity.read(cx), id)?))
+            })
+            .ok()
+            .flatten()
+    })
+}
+
+fn edit_group_window(
+    handle: AnyWindowHandle,
+    cx: &mut App,
+    edit: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> InventoryReply,
+) -> InventoryReply {
+    handle
+        .update(cx, |root, window, cx| {
+            let entity = workspace(root.downcast::<Root>().ok()?.read(cx))?;
+            entity.update(cx, |workspace, cx| {
+                workspace
+                    .remote_groups_ready()
+                    .then(|| edit(workspace, window, cx))
+            })
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            InventoryReply::Error(
+                ErrorCode::NotReady,
+                "The workspace window is not ready".into(),
+            )
+        })
+}
+
+fn workspace_group(method: WorkspaceGroupMethod, cx: &mut App) -> InventoryReply {
+    let bad_badge = |message: &str| InventoryReply::Error(ErrorCode::BadRequest, message.into());
+    let no_group = |id: &str| InventoryReply::Error(ErrorCode::NotFound, format!("No group {id}"));
+    match method {
+        WorkspaceGroupMethod::Create {
+            workspace_id,
+            name,
+            badge,
+        } => {
+            let badge = match BadgePatch::try_from(badge) {
+                Ok(patch) => patch.apply(Default::default()),
+                Err(message) => return bad_badge(message),
+            };
+            let Some((handle, index)) =
+                group_target(&workspace_id, cx, Workspace::remote_space_index)
+            else {
+                return no_workspace(&workspace_id);
+            };
+            edit_group_window(handle, cx, |workspace, _, cx| {
+                match workspace.create_remote_workspace_group(index, &name, badge, cx) {
+                    Some(id) => InventoryReply::GroupCreated(id),
+                    None => InventoryReply::Error(
+                        ErrorCode::NotReady,
+                        "Could not allocate a workspace group id".into(),
+                    ),
+                }
+            })
+        }
+        WorkspaceGroupMethod::Update {
+            group_id,
+            name,
+            badge,
+        } => {
+            let patch = match BadgePatch::try_from(badge) {
+                Ok(patch) => patch,
+                Err(message) => return bad_badge(message),
+            };
+            let Some((handle, id)) = group_target(&group_id, cx, Workspace::remote_group_local_id)
+            else {
+                return no_group(&group_id);
+            };
+            edit_group_window(handle, cx, |workspace, _, cx| {
+                if let Some(name) = name {
+                    workspace.rename_workspace_group(id, &name, cx);
+                }
+                workspace.patch_workspace_group_badge(id, patch, cx);
+                InventoryReply::Done
+            })
+        }
+        WorkspaceGroupMethod::Delete { group_id } => {
+            let Some((handle, id)) = group_target(&group_id, cx, Workspace::remote_group_local_id)
+            else {
+                return no_group(&group_id);
+            };
+            edit_group_window(handle, cx, |workspace, window, cx| {
+                workspace.delete_workspace_group(id, window, cx);
+                InventoryReply::Done
+            })
+        }
+        WorkspaceGroupMethod::Move {
+            workspace_id,
+            group_id,
+        } => {
+            let Some((handle, index)) =
+                group_target(&workspace_id, cx, Workspace::remote_space_index)
+            else {
+                return no_workspace(&workspace_id);
+            };
+            let group = if let Some(group_id) = group_id {
+                let Some((owner, id)) =
+                    group_target(&group_id, cx, Workspace::remote_group_local_id)
+                else {
+                    return no_group(&group_id);
+                };
+                if owner != handle {
+                    return InventoryReply::Error(
+                        ErrorCode::BadRequest,
+                        "A workspace can only join a group in its own window".into(),
+                    );
+                }
+                Some(id)
+            } else {
+                None
+            };
+            edit_group_window(handle, cx, |workspace, _, cx| {
+                workspace.set_workspace_group(index, group, cx);
+                InventoryReply::Done
+            })
+        }
+    }
+}
+
 /// The Usage screen's data, read through the agent that screen would use in
 /// the desktop's active window (else its first one).
 fn usage(ask: InventoryAsk, shared: Arc<Shared>, cx: &mut App) {
@@ -1124,6 +1255,7 @@ pub(super) async fn answer(
                 InventoryOp::SelectPal(ref id) => select_pal(id, cx),
                 InventoryOp::NewSession { ref workspace_id } => new_session(workspace_id, cx),
                 InventoryOp::CloseSession { ref tab_id } => close_session(tab_id, cx),
+                InventoryOp::WorkspaceGroup(method) => workspace_group(method, cx),
                 InventoryOp::Usage { .. } => return usage(ask, shared.clone(), cx),
                 InventoryOp::Profiles { .. } => return profiles(ask, shared.clone(), cx),
                 InventoryOp::Engram { .. } => return engram(ask, shared.clone(), cx),
@@ -1184,8 +1316,8 @@ pub(super) async fn watch(cx: &mut AsyncApp, shared: Arc<Shared>) {
             {
                 retain_previews(server.previews(), &agents, cx);
             }
-            if let Some(Event::AgentsChanged { workspaces }) = inventory.observe(agents) {
-                shared.publish_inventory(workspaces);
+            if let Some(Event::AgentsChanged(agents)) = inventory.observe(agents) {
+                shared.publish_inventory(agents);
             }
             refresh_transcripts(cx, &shared);
         });

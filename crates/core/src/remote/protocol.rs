@@ -180,6 +180,7 @@ pub enum Method {
     CloseSession {
         tab_id: String,
     },
+    WorkspaceGroup(WorkspaceGroupMethod),
     /// The agent's model profiles, as the desktop's Profiles screen shows
     /// them.
     GetProfiles {
@@ -377,6 +378,37 @@ impl Request {
             method,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceGroupMethod {
+    Create {
+        workspace_id: String,
+        name: String,
+        badge: GroupBadgePatch,
+    },
+    Update {
+        group_id: String,
+        name: Option<String>,
+        badge: GroupBadgePatch,
+    },
+    Delete {
+        group_id: String,
+    },
+    Move {
+        workspace_id: String,
+        group_id: Option<String>,
+    },
+}
+
+/// Omitted attributes leave the saved badge alone; explicit null clears them.
+/// The desktop validates the strings against its saved badge enums.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GroupBadgePatch {
+    #[serde(default, deserialize_with = "present")]
+    pub icon: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub color: Option<Option<String>>,
 }
 
 impl Method {
@@ -593,6 +625,47 @@ impl Method {
             "new_session" => Self::NewSession {
                 workspace_id: parse_object_params::<NewSessionParams>(params)?.workspace_id,
             },
+            "create_workspace_group" => {
+                let CreateGroupParams {
+                    workspace_id,
+                    name,
+                    badge,
+                } = parse_object_params(params)?;
+                Self::WorkspaceGroup(WorkspaceGroupMethod::Create {
+                    workspace_id,
+                    name: group_name(name)?,
+                    badge: badge_patch(badge)?,
+                })
+            }
+            "update_workspace_group" => {
+                let UpdateGroupParams {
+                    group_id,
+                    name,
+                    badge,
+                } = parse_object_params(params)?;
+                if name.is_none() && badge.is_none() {
+                    return Err(bad("Supply name or badge"));
+                }
+                Self::WorkspaceGroup(WorkspaceGroupMethod::Update {
+                    group_id,
+                    name: name.map(group_name).transpose()?,
+                    badge: badge_patch(badge)?,
+                })
+            }
+            "delete_workspace_group" => {
+                let GroupParams { group_id } = parse_object_params(params)?;
+                Self::WorkspaceGroup(WorkspaceGroupMethod::Delete { group_id })
+            }
+            "move_workspace_to_group" => {
+                let MoveGroupParams {
+                    workspace_id,
+                    group_id,
+                } = parse_object_params(params)?;
+                Self::WorkspaceGroup(WorkspaceGroupMethod::Move {
+                    workspace_id,
+                    group_id,
+                })
+            }
             "close_session" => Self::CloseSession {
                 tab_id: parse_object_params::<TabParams>(params)?.tab_id,
             },
@@ -1111,6 +1184,61 @@ struct NewSessionParams {
     workspace_id: String,
 }
 
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+fn group_name(name: String) -> Result<String, (ErrorCode, String)> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(bad("name must not be empty"));
+    }
+    Ok(name.to_owned())
+}
+
+fn badge_patch(badge: Option<Value>) -> Result<GroupBadgePatch, (ErrorCode, String)> {
+    match badge {
+        Some(badge) if badge.is_object() => parse_params(badge),
+        Some(_) => Err(bad("badge must be an object")),
+        None => Ok(GroupBadgePatch::default()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateGroupParams {
+    workspace_id: String,
+    name: String,
+    #[serde(default, deserialize_with = "present")]
+    badge: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateGroupParams {
+    group_id: String,
+    #[serde(default, deserialize_with = "present")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    badge: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupParams {
+    group_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveGroupParams {
+    workspace_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    group_id: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct UsageStatsParams {
     // Present means a string: `null` is not omission.
@@ -1198,9 +1326,10 @@ pub struct Welcome {
 }
 
 /// `list_agents`' result.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Agents {
     pub workspaces: Vec<Workspace>,
+    pub groups: Vec<WorkspaceGroup>,
 }
 
 /// `start_tab`'s result.
@@ -1310,9 +1439,7 @@ pub struct TerminalAttached {
     rename_all_fields = "camelCase"
 )]
 pub enum Event {
-    AgentsChanged {
-        workspaces: Vec<Workspace>,
-    },
+    AgentsChanged(Agents),
     Snapshot {
         agent_id: String,
         epoch: u64,
@@ -1395,7 +1522,18 @@ pub struct Workspace {
     /// Omitted when the person set neither attribute.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub badge: Option<Badge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub tabs: Vec<Tab>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<Badge>,
+    pub collapsed: bool,
 }
 
 /// A workspace badge's attributes the person set: `color` as `#RRGGBB`,
@@ -2317,6 +2455,125 @@ mod tests {
     }
 
     #[test]
+    fn workspace_group_methods_accept_the_documented_objects() {
+        for (method, params) in [
+            (
+                "create_workspace_group",
+                json!({"workspaceId": "w1", "name": "  Work "}),
+            ),
+            (
+                "create_workspace_group",
+                json!({"workspaceId": "w1", "name": "Work", "badge": {"icon": "map_pin", "color": null}}),
+            ),
+            (
+                "update_workspace_group",
+                json!({"groupId": "g1", "name": "Office"}),
+            ),
+            (
+                "update_workspace_group",
+                json!({"groupId": "g1", "badge": {"icon": null}}),
+            ),
+            (
+                "update_workspace_group",
+                json!({"groupId": "g1", "badge": {}}),
+            ),
+            ("delete_workspace_group", json!({"groupId": "g1"})),
+            (
+                "move_workspace_to_group",
+                json!({"workspaceId": "w1", "groupId": "g1"}),
+            ),
+            (
+                "move_workspace_to_group",
+                json!({"workspaceId": "w1", "groupId": null}),
+            ),
+        ] {
+            assert_eq!(
+                parse(json!({"id": "g", "method": method, "params": params}))
+                    .unwrap()
+                    .id,
+                "g"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_group_methods_keep_badge_clear_distinct_from_omission() {
+        let params = json!({"groupId": "g1", "name": "  Team  ", "badge": {"icon": null}});
+        assert_eq!(
+            parse(json!({"id": "g", "method": "update_workspace_group", "params": params}))
+                .unwrap()
+                .method,
+            Method::WorkspaceGroup(WorkspaceGroupMethod::Update {
+                group_id: "g1".into(),
+                name: Some("Team".into()),
+                badge: GroupBadgePatch {
+                    icon: Some(None),
+                    color: None
+                },
+            })
+        );
+        assert_eq!(
+            parse(json!({"id": "g", "method": "move_workspace_to_group", "params": {"workspaceId": "w1", "groupId": null}})).unwrap().method,
+            Method::WorkspaceGroup(WorkspaceGroupMethod::Move { workspace_id: "w1".into(), group_id: None })
+        );
+    }
+
+    #[test]
+    fn workspace_group_methods_reject_missing_malformed_and_empty_fields() {
+        for (method, params) in [
+            ("create_workspace_group", json!({"name": "Work"})),
+            (
+                "create_workspace_group",
+                json!({"workspaceId": 1, "name": "Work"}),
+            ),
+            ("create_workspace_group", json!({"workspaceId": "w1"})),
+            (
+                "create_workspace_group",
+                json!({"workspaceId": "w1", "name": " \t "}),
+            ),
+            (
+                "create_workspace_group",
+                json!({"workspaceId": "w1", "name": "Work", "badge": null}),
+            ),
+            ("update_workspace_group", json!({"name": "Work"})),
+            ("update_workspace_group", json!({"groupId": "g1"})),
+            (
+                "update_workspace_group",
+                json!({"groupId": "g1", "name": " \t "}),
+            ),
+            (
+                "update_workspace_group",
+                json!({"groupId": "g1", "name": null, "badge": {}}),
+            ),
+            (
+                "update_workspace_group",
+                json!({"groupId": "g1", "badge": []}),
+            ),
+            (
+                "update_workspace_group",
+                json!({"groupId": "g1", "badge": {"icon": 1}}),
+            ),
+            (
+                "update_workspace_group",
+                json!({"groupId": "g1", "badge": {"color": false}}),
+            ),
+            ("delete_workspace_group", json!({})),
+            ("delete_workspace_group", json!({"groupId": null})),
+            ("delete_workspace_group", json!(["g1"])),
+            ("move_workspace_to_group", json!({"groupId": null})),
+            ("move_workspace_to_group", json!({"workspaceId": "w1"})),
+            (
+                "move_workspace_to_group",
+                json!({"workspaceId": "w1", "groupId": true}),
+            ),
+        ] {
+            let error = parse(json!({"id": "g", "method": method, "params": params})).unwrap_err();
+            assert_eq!(error.id.as_deref(), Some("g"), "{method} {params}");
+            assert_eq!(error.code, ErrorCode::BadRequest, "{method} {params}");
+        }
+    }
+
+    #[test]
     fn profile_methods_reject_malformed_params() {
         for (method, params) in [
             ("get_profiles", json!({})),
@@ -2834,12 +3091,14 @@ mod tests {
             timeout_ms: Some(30_000),
             truncated: false,
         };
-        let event = Event::AgentsChanged {
+        let event = Event::AgentsChanged(Agents {
+            groups: vec![],
             workspaces: vec![Workspace {
                 id: "w1".into(),
                 name: "osdy".into(),
                 root: "/Users/osdy/project".into(),
                 badge: None,
+                group: None,
                 tabs: vec![
                     Tab {
                         id: "t1".into(),
@@ -2861,10 +3120,10 @@ mod tests {
                     },
                 ],
             }],
-        };
+        });
         assert_eq!(
             frame_value(event.frame()),
-            json!({"event": "agents_changed", "data": {"workspaces": [{
+            json!({"event": "agents_changed", "data": {"groups": [], "workspaces": [{
                 "id": "w1", "name": "osdy", "root": "/Users/osdy/project",
                 "tabs": [
                     {"id": "t1", "title": "Login", "started": true, "agents": [{

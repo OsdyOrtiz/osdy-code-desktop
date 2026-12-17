@@ -316,11 +316,15 @@ fn workspace_groups_keep_a_v1_file_without_groups_identical() {
 fn workspace_groups_round_trip_order_membership_badge_and_collapsed_state() {
     let mut grouped = workspace_groups_fixture();
     grouped["groups"] = serde_json::json!([
-        {"id": 7, "name": "Work", "badge": {"icon": "rocket", "color": "teal"}, "collapsed": true},
+        {"id": 7, "name": "Work", "badge": {"icon": "rocket", "color": "teal"}, "collapsed": true, "remote_id": ([42u8; 16])},
         {"id": 2, "name": "Side projects"}
     ]);
     grouped["workspaces"][1]["group"] = 7.into();
-    assert_eq!(workspace_groups_file("round-trip", &grouped), grouped);
+    let saved = workspace_groups_file("round-trip", &grouped);
+    assert_eq!(saved, grouped);
+    let state: SavedState = serde_json::from_value(saved).unwrap();
+    assert_eq!(state.groups[0].wire_id(), "g.KioqKioqKioqKioqKioqKg");
+    assert_eq!(state.groups[1].wire_id(), "g.primary.2");
 }
 
 #[test]

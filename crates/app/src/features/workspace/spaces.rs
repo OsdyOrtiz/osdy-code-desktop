@@ -8,16 +8,48 @@ use gentle_core::workspaces::{
 
 impl Workspace {
     pub(super) fn create_workspace_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(group) = self.add_workspace_group(t("Group"), Badge::default(), cx) {
+            let id = group.id;
+            self.start_group_rename(id, window, cx);
+        }
+    }
+
+    fn add_workspace_group(
+        &mut self,
+        name: &str,
+        badge: Badge,
+        cx: &mut Context<Self>,
+    ) -> Option<&WorkspaceGroup> {
+        let mut remote_id = [0; 16];
+        if let Err(err) = getrandom::fill(&mut remote_id) {
+            eprintln!("gentle-shell-gpui: could not allocate a workspace group id: {err}");
+            return None;
+        }
         let id = next_workspace_group_id(self.groups.iter().map(|group| group.id));
-        let name = self.unique_group_name(id, t("Group"));
+        let name = self.unique_group_name(id, name);
         self.groups.push(WorkspaceGroup {
             id,
             name,
-            badge: Badge::default(),
+            badge,
             collapsed: false,
+            remote_id: Some(remote_id),
         });
         self.schedule_save(cx);
-        self.start_group_rename(id, window, cx);
+        cx.notify();
+        self.groups.last()
+    }
+
+    pub(crate) fn create_remote_workspace_group(
+        &mut self,
+        index: usize,
+        name: &str,
+        badge: Badge,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let group = self.add_workspace_group(name, badge, cx)?;
+        let (id, wire_id) = (group.id, group.wire_id());
+        self.set_workspace_group(index, Some(id), cx);
+        Some(wire_id)
     }
 
     fn unique_group_name(&self, id: u64, name: &str) -> String {
@@ -30,7 +62,7 @@ impl Workspace {
         )
     }
 
-    pub(super) fn rename_workspace_group(&mut self, id: u64, name: &str, cx: &mut Context<Self>) {
+    pub(crate) fn rename_workspace_group(&mut self, id: u64, name: &str, cx: &mut Context<Self>) {
         let name = self.unique_group_name(id, name);
         if let Some(group) = self.groups.iter_mut().find(|group| group.id == id)
             && group.name != name
@@ -49,7 +81,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn set_workspace_group(
+    pub(crate) fn set_workspace_group(
         &mut self,
         index: usize,
         group: Option<u64>,
@@ -65,7 +97,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn delete_workspace_group(
+    pub(crate) fn delete_workspace_group(
         &mut self,
         id: u64,
         window: &mut Window,

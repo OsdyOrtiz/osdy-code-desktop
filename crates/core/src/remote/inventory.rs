@@ -11,11 +11,11 @@ pub fn reply_frame(id: &str, agents: Agents) -> Option<String> {
     )
 }
 
-pub fn change_frame(workspaces: Vec<Workspace>) -> Option<String> {
+pub fn change_frame(agents: Agents) -> Option<String> {
     fit(
-        Event::AgentsChanged { workspaces },
+        Event::AgentsChanged(agents),
         |event| match event {
-            Event::AgentsChanged { workspaces } => workspaces,
+            Event::AgentsChanged(agents) => &mut agents.workspaces,
             _ => unreachable!("only inventory events use inventory fitting"),
         },
         Event::frame,
@@ -65,9 +65,10 @@ impl Inventory {
         if self.0.as_ref() == Some(&agents) {
             return None;
         }
-        let event = self.0.as_ref().map(|_| Event::AgentsChanged {
-            workspaces: agents.workspaces.clone(),
-        });
+        let event = self
+            .0
+            .as_ref()
+            .map(|_| Event::AgentsChanged(agents.clone()));
         self.0 = Some(agents);
         event
     }
@@ -82,7 +83,9 @@ pub fn tab_id(window: u64, tab: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::protocol::{Agent, AgentState, Badge, Dialog, DialogKind, Tab};
+    use crate::remote::protocol::{
+        Agent, AgentState, Badge, Dialog, DialogKind, Tab, WorkspaceGroup,
+    };
     use serde_json::Value;
 
     fn with_dialogs(options: Vec<String>) -> Agents {
@@ -121,10 +124,7 @@ mod tests {
     }
 
     fn frames(agents: Agents, id: &str) -> [Option<String>; 2] {
-        [
-            reply_frame(id, agents.clone()),
-            change_frame(agents.workspaces),
-        ]
+        [reply_frame(id, agents.clone()), change_frame(agents)]
     }
 
     fn assert_fitted(agents: Agents, count: usize, empty: bool) {
@@ -190,12 +190,7 @@ mod tests {
         let agents = with_dialogs(vec!["Yes".into(), "No".into()]);
         let expected = [
             Some(protocol::result("r", &agents)),
-            Some(
-                Event::AgentsChanged {
-                    workspaces: agents.workspaces.clone(),
-                }
-                .frame(),
-            ),
+            Some(Event::AgentsChanged(agents.clone()).frame()),
         ];
         assert_eq!(frames(agents, "r"), expected);
     }
@@ -207,8 +202,10 @@ mod tests {
                 name: name.into(),
                 root: "/project".into(),
                 badge: None,
+                group: None,
                 tabs: vec![],
             }],
+            groups: vec![],
         }
     }
 
@@ -247,14 +244,15 @@ mod tests {
         assert_eq!(seen.observe(before.clone()), None);
         let mut after = before.clone();
         after.workspaces[0].badge = badge(Some("#445566"), Some("rocket"));
-        let Some(Event::AgentsChanged { workspaces }) = seen.observe(after.clone()) else {
+        let Some(Event::AgentsChanged(Agents { workspaces, .. })) = seen.observe(after.clone())
+        else {
             panic!("a color change must produce an event");
         };
         assert_eq!(workspaces[0].badge, badge(Some("#445566"), Some("rocket")));
         assert_eq!(workspaces[1], before.workspaces[1]);
         let mut icon = after.clone();
         icon.workspaces[0].badge = badge(Some("#445566"), Some("bug"));
-        let Some(Event::AgentsChanged { workspaces }) = seen.observe(icon) else {
+        let Some(Event::AgentsChanged(Agents { workspaces, .. })) = seen.observe(icon) else {
             panic!("an icon change must produce an event");
         };
         assert_eq!(workspaces[0].badge, badge(Some("#445566"), Some("bug")));
@@ -279,11 +277,89 @@ mod tests {
         assert_eq!(seen.observe(before), None);
         assert_eq!(
             seen.observe(after.clone()),
-            Some(Event::AgentsChanged {
-                workspaces: after.workspaces.clone()
-            })
+            Some(Event::AgentsChanged(after.clone()))
         );
         assert_eq!(seen.observe(after), None);
+    }
+
+    #[test]
+    fn workspace_group_inventory_always_includes_the_groups_array() {
+        for (key, frame) in ["result", "data"]
+            .into_iter()
+            .zip(frames(inventory("Work"), "r"))
+        {
+            let json: Value = serde_json::from_str(&frame.unwrap()).unwrap();
+            assert_eq!(json[key]["groups"], serde_json::json!([]));
+            assert!(json[key]["workspaces"][0].get("group").is_none());
+        }
+    }
+
+    #[test]
+    fn workspace_group_inventory_lists_empty_groups_and_optional_membership() {
+        let mut agents = inventory("Work");
+        agents.groups = vec![
+            WorkspaceGroup {
+                id: "empty".into(),
+                name: "Empty".into(),
+                badge: None,
+                collapsed: true,
+            },
+            WorkspaceGroup {
+                id: "group".into(),
+                name: "Projects".into(),
+                badge: badge(Some("#A1B2C3"), Some("map_pin")),
+                collapsed: false,
+            },
+        ];
+        agents.workspaces[0].group = Some("group".into());
+        for (key, frame) in ["result", "data"].into_iter().zip(frames(agents, "r")) {
+            let json: Value = serde_json::from_str(&frame.unwrap()).unwrap();
+            assert_eq!(
+                json[key]["groups"],
+                serde_json::json!([
+                    {"id":"empty","name":"Empty","collapsed":true},
+                    {"id":"group","name":"Projects","badge":{"icon":"map_pin","color":"#A1B2C3"},"collapsed":false}
+                ])
+            );
+            assert_eq!(json[key]["workspaces"][0]["group"], "group");
+        }
+    }
+
+    #[test]
+    fn workspace_group_changes_alone_produce_inventory_events() {
+        let mut current = inventory("Work");
+        let mut seen = Inventory::default();
+        assert_eq!(seen.observe(current.clone()), None);
+        let mut group = WorkspaceGroup {
+            id: "group".into(),
+            name: "Projects".into(),
+            badge: None,
+            collapsed: false,
+        };
+        let mut changed = |current: &Agents| {
+            assert_eq!(
+                seen.observe(current.clone()),
+                Some(Event::AgentsChanged(current.clone()))
+            );
+            assert_eq!(seen.observe(current.clone()), None);
+        };
+        current.groups.push(group.clone());
+        changed(&current);
+        group.name = "Renamed".into();
+        current.groups[0] = group.clone();
+        changed(&current);
+        group.badge = badge(Some("#112233"), Some("leaf"));
+        current.groups[0] = group.clone();
+        changed(&current);
+        group.collapsed = true;
+        current.groups[0] = group;
+        changed(&current);
+        current.workspaces[0].group = Some("group".into());
+        changed(&current);
+        current.workspaces[0].group = None;
+        changed(&current);
+        current.groups.clear();
+        changed(&current);
     }
 
     #[test]

@@ -174,6 +174,17 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn patch_workspace_group_badge(
+        &mut self,
+        id: u64,
+        patch: workspaces::BadgePatch,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(group) = self.groups.iter().find(|group| group.id == id) {
+            self.set_badge(BadgeTarget::Group(id), patch.apply(group.badge), cx);
+        }
+    }
+
     /// The picker: the badge's preview, an icon grid (initials first) and the
     /// theme's colors (the name's own first). Changes apply at once.
     pub(super) fn render_badge_picker(

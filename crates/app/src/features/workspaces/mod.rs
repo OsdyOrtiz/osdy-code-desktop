@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gpui_kit::assets::IconName;
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +87,23 @@ pub struct WorkspaceGroup {
     pub badge: Badge,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collapsed: bool,
+    /// Independent of the window-local `id`, which is allowed to be reused.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_none"
+    )]
+    pub remote_id: Option<[u8; 16]>,
+}
+
+impl WorkspaceGroup {
+    pub fn wire_id(&self) -> String {
+        match self.remote_id {
+            Some(id) => format!("g.{}", URL_SAFE_NO_PAD.encode(id)),
+            // Old groups only exist in the original, single saved layout.
+            None => format!("g.primary.{}", self.id),
+        }
+    }
 }
 
 /// Read group metadata independently of the workspace list. A malformed
@@ -95,10 +113,15 @@ fn read_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WorkspaceGr
         return Ok(Vec::new());
     };
     let mut seen = HashSet::new();
+    let mut remote_ids = HashSet::new();
     Ok(records
         .into_iter()
         .filter_map(|record| WorkspaceGroup::deserialize(record).ok())
         .filter(|group| group.id != 0 && !group.name.trim().is_empty() && seen.insert(group.id))
+        .map(|mut group| {
+            group.remote_id = group.remote_id.filter(|id| remote_ids.insert(*id));
+            group
+        })
         .collect())
 }
 
@@ -123,6 +146,43 @@ pub struct Badge {
 impl Badge {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+pub(crate) struct BadgePatch {
+    icon: Option<Option<BadgeIcon>>,
+    color: Option<Option<BadgeColor>>,
+}
+
+impl TryFrom<gentle_core::remote::protocol::GroupBadgePatch> for BadgePatch {
+    type Error = &'static str;
+
+    fn try_from(
+        patch: gentle_core::remote::protocol::GroupBadgePatch,
+    ) -> Result<Self, Self::Error> {
+        fn parse<T: serde::de::DeserializeOwned>(
+            attr: Option<Option<String>>,
+        ) -> Result<Option<Option<T>>, serde_json::Error> {
+            attr.map(|value| {
+                value
+                    .map(|value| T::deserialize(serde_json::Value::String(value)))
+                    .transpose()
+            })
+            .transpose()
+        }
+        Ok(Self {
+            icon: parse(patch.icon).map_err(|_| "Unknown badge icon")?,
+            color: parse(patch.color).map_err(|_| "Unknown badge color")?,
+        })
+    }
+}
+
+impl BadgePatch {
+    pub fn apply(self, badge: Badge) -> Badge {
+        Badge {
+            icon: self.icon.unwrap_or(badge.icon),
+            color: self.color.unwrap_or(badge.color),
+        }
     }
 }
 

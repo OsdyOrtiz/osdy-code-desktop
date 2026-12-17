@@ -2396,9 +2396,12 @@ pub(super) mod tests {
         assert!(cx.debug_bounds("sidebar-tab-2-0").is_some());
         let after = workspace.read_with(cx, |ws, cx| ws.snapshot(cx));
         let saved = serde_json::to_value(&after).unwrap();
+        let remote_id = after.groups[0]
+            .remote_id
+            .expect("a created group has a wire identity");
         assert_eq!(
             saved["groups"],
-            serde_json::json!([{"id":1,"name":"Client work","collapsed":true}])
+            serde_json::json!([{"id":1,"name":"Client work","collapsed":true,"remote_id":remote_id}])
         );
         assert_eq!(saved["workspaces"][0]["group"], 1);
         assert_eq!(saved["workspaces"][1]["group"], 1);

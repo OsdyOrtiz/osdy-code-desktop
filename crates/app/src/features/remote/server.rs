@@ -162,6 +162,7 @@ pub enum InventoryOp {
     CloseSession {
         tab_id: String,
     },
+    WorkspaceGroup(protocol::WorkspaceGroupMethod),
     Usage {
         range: gentle_core::usage::stats::StatsRange,
         refresh: bool,
@@ -253,6 +254,7 @@ pub enum InventoryReply {
     Started(protocol::Started),
     Sessions(protocol::Sessions),
     Resumed(protocol::Resumed),
+    GroupCreated(String),
     Usage(Box<gentle_core::remote::usage::UsageReport>),
     Profiles(Box<gentle_core::remote::profiles::Profiles>),
     ProfileDone(Box<gentle_core::remote::profiles::ActionDone>),
@@ -392,8 +394,8 @@ impl Shared {
             })
     }
 
-    pub(super) fn publish_inventory(&self, workspaces: Vec<protocol::Workspace>) {
-        let frame = change_frame(workspaces);
+    pub(super) fn publish_inventory(&self, agents: protocol::Agents) {
+        let frame = change_frame(agents);
         *lock(&self.latest_inventory) = frame.map(Arc::new);
     }
 
@@ -1300,6 +1302,7 @@ fn answer(
             | Method::ResumeSession { .. }
             | Method::NewSession { .. }
             | Method::CloseSession { .. }
+            | Method::WorkspaceGroup(_)
             | Method::UsageStats { .. }
             | Method::GetProfiles { .. }
             | Method::ProfileAction { .. }
@@ -1355,6 +1358,7 @@ fn answer(
                 },
                 Method::NewSession { workspace_id } => InventoryOp::NewSession { workspace_id },
                 Method::CloseSession { tab_id } => InventoryOp::CloseSession { tab_id },
+                Method::WorkspaceGroup(method) => InventoryOp::WorkspaceGroup(method),
                 method @ (Method::UsageStats { .. }
                 | Method::GetProfiles { .. }
                 | Method::ProfileAction { .. }
@@ -1548,6 +1552,7 @@ fn inventory_frame(
             }
         }
         InventoryReply::Resumed(resumed) => protocol::result(request_id, &resumed),
+        InventoryReply::GroupCreated(id) => protocol::result(request_id, &json!({"groupId": id})),
         InventoryReply::Usage(report) => {
             let result = protocol::result(request_id, &report);
             if result.len() > MAX_FRAME {
@@ -2628,6 +2633,7 @@ mod tests {
             name: name.into(),
             root: "/project".into(),
             badge: None,
+            group: None,
             tabs: vec![protocol::Tab {
                 id: "tab1".into(),
                 title: "Saved".into(),
@@ -2828,6 +2834,7 @@ mod tests {
                 ask.answer
                     .send(InventoryReply::Agents(protocol::Agents {
                         workspaces: workspaces("Work"),
+                        groups: vec![],
                     }))
                     .unwrap();
             });
@@ -2836,7 +2843,7 @@ mod tests {
             rx.close();
             assert_eq!(
                 result,
-                json!({"id": "l", "result": {"workspaces": workspaces("Work")}})
+                json!({"id": "l", "result": {"workspaces": workspaces("Work"), "groups": []}})
             );
         });
     }
@@ -2875,7 +2882,10 @@ mod tests {
                 })
                 .collect(),
         });
-        protocol::Agents { workspaces }
+        protocol::Agents {
+            workspaces,
+            groups: vec![],
+        }
     }
 
     fn request_inventory(
@@ -2915,7 +2925,7 @@ mod tests {
         let mut client = authenticate(&server);
 
         client.set_config(|config| config.max_frame_size = Some(MAX_FRAME));
-        shared.publish_inventory(oversized_inventory(true).workspaces);
+        shared.publish_inventory(oversized_inventory(true));
         // A first request can arrive while the server is between checking
         // for updates and reading. The next one must not be preceded by an event.
         for id in ["u1", "u2"] {
@@ -2923,7 +2933,7 @@ mod tests {
             assert_eq!(reply(&mut client), json!({"id":id,"result":{}}));
         }
 
-        shared.publish_inventory(oversized_inventory(false).workspaces);
+        shared.publish_inventory(oversized_inventory(false));
         let fitted = reply(&mut client);
         assert_eq!(fitted["event"], "agents_changed");
         assert_fitted_dialogs(&fitted["data"]);
@@ -3801,10 +3811,12 @@ mod tests {
         let mut first = authenticate(&server);
         let mut second = authenticate(&server);
         let mut guest = connect(&server);
-        let event = |name| protocol::Event::AgentsChanged {
+        let inventory = |name| protocol::Agents {
             workspaces: workspaces(name),
+            groups: vec![],
         };
-        let publish = |name| shared.publish_inventory(workspaces(name));
+        let event = |name| protocol::Event::AgentsChanged(inventory(name));
+        let publish = |name| shared.publish_inventory(inventory(name));
         publish("First");
         for phone in [&mut first, &mut second] {
             assert_eq!(reply(phone), json!(event("First")));
@@ -3957,6 +3969,182 @@ mod tests {
             frame,
             json!({"id":"r","error":{"code":code,"message":message}})
         );
+    }
+
+    #[gpui::test]
+    fn workspace_groups_over_the_wire(cx: &mut gpui::TestAppContext) {
+        use crate::features::workspace::with_remote_test_workspace;
+        use crate::features::workspaces::{SavedPane, SavedTab};
+        use crate::shared::pane::{PaneKind, PaneTree};
+
+        let dir = folder("workspace-groups-wire");
+        let root = dir.join("missing-project");
+        let (tx, requests) = async_channel::bounded(INVENTORY_QUEUE);
+        let (server, _, _, _) = start_with_inventory(&dir, tx);
+        let bridge = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            super::super::Bridge::with_push_sender(cx, None, Arc::new(|_| unreachable!()))
+        });
+        let agent = SavedTab {
+            layout: PaneTree::Leaf(SavedPane {
+                kind: PaneKind::Agent,
+                cwd: root.clone(),
+                path: None,
+                session: None,
+                browser: None,
+            }),
+            pinned: false,
+            focused: 0,
+        };
+        with_remote_test_workspace(cx, root.clone(), vec![agent], |workspace, window, cx| {
+            let scope = window.window_handle().window_id().as_u64();
+            let tab = &workspace.remote_workspaces(scope, cx)[1].tabs[0];
+            workspace.start_remote_tab(&tab.id, window, cx).unwrap();
+        });
+        with_remote_test_workspace(cx, root, vec![], |_, _, _| {});
+
+        let frame = |method, params| json!({"id":"r", "method":method, "params":params});
+        let list = frame("list_agents", json!({}));
+        let create = |workspace: &Value, name, badge| {
+            frame(
+                "create_workspace_group",
+                json!({"workspaceId":workspace,"name":name,"badge":badge}),
+            )
+        };
+        let update = |group: &Value, badge| {
+            frame(
+                "update_workspace_group",
+                json!({"groupId":group,"badge":badge}),
+            )
+        };
+        let remove = |group: &Value| frame("delete_workspace_group", json!({"groupId":group}));
+        let move_to = |workspace: &Value, group: &Value| {
+            frame(
+                "move_workspace_to_group",
+                json!({"workspaceId":workspace,"groupId":group}),
+            )
+        };
+        let mut guest = connect(&server);
+        send(&mut guest, create(&json!("w1"), "Work", json!({})));
+        response_error(reply(&mut guest), "unauthorized");
+        let mut phone = authenticate(&server);
+        let mut ask = |cx: &mut gpui::TestAppContext, frame| {
+            request_through_app(cx, &mut phone, &requests, &bridge.shared, frame)
+        };
+        let before = ask(cx, list.clone());
+        // Check routing before checking the new inventory fields, so the red run catches the missing methods.
+        response_error(
+            ask(cx, create(&json!("missing"), "Work", json!({}))),
+            "not_found",
+        );
+        assert_eq!(before["result"]["groups"], json!([]));
+        let spaces = before["result"]["workspaces"].as_array().unwrap();
+        let (member, other, foreign) = (&spaces[1]["id"], &spaces[0]["id"], &spaces[3]["id"]);
+        assert_eq!(spaces[1]["tabs"][0]["agents"].as_array().unwrap().len(), 1);
+        response_error(
+            ask(cx, create(member, "Work", json!({"icon":"spaceship"}))),
+            "bad_request",
+        );
+        response_error(
+            ask(cx, create(member, "Work", json!({"color":"#00AA00"}))),
+            "bad_request",
+        );
+        assert_eq!(ask(cx, list.clone()), before);
+
+        let made = ask(
+            cx,
+            create(member, "  Work  ", json!({"icon":"map_pin","color":"teal"})),
+        );
+        let group = &made["result"]["groupId"];
+        assert!(group.is_string(), "{made}");
+        assert_eq!(made, json!({"id":"r","result":{"groupId":group}}));
+        let created = ask(cx, list.clone());
+        let color = created["result"]["groups"][0]["badge"]["color"]
+            .as_str()
+            .unwrap();
+        assert!(
+            color.starts_with('#')
+                && color.len() == 7
+                && color[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        );
+        assert_eq!(
+            created["result"]["groups"],
+            json!([{"id":group,"name":"Work","collapsed":false,"badge":{"icon":"map_pin","color":color}}])
+        );
+        assert_eq!(created["result"]["workspaces"][1]["group"], *group);
+        let duplicate = ask(cx, create(other, "work", json!({})));
+        let second = &duplicate["result"]["groupId"];
+        assert!(second.is_string());
+        let remote = ask(cx, create(foreign, "Work", json!({})));
+        let foreign_group = &remote["result"]["groupId"];
+        assert!(foreign_group.is_string());
+        assert_ne!(group, foreign_group);
+
+        let ok = json!({"id":"r","result":{}});
+        assert_eq!(
+            ask(
+                cx,
+                frame(
+                    "update_workspace_group",
+                    json!({"groupId":group,"name":" work 2 ","badge":{"icon":null},"collapsed":true})
+                )
+            ),
+            ok
+        );
+        let changed = ask(cx, list.clone());
+        assert_eq!(
+            changed["result"]["groups"],
+            json!([
+                {"id":group,"name":"work 2 2","badge":{"color":color},"collapsed":false},
+                {"id":second,"name":"work 2","collapsed":false},
+                {"id":foreign_group,"name":"Work","collapsed":false}
+            ])
+        );
+        response_error(
+            ask(
+                cx,
+                update(group, json!({"icon":"not_an_icon","color":null})),
+            ),
+            "bad_request",
+        );
+        response_error(
+            ask(cx, update(&json!("missing"), json!({"color":null}))),
+            "not_found",
+        );
+        response_error(ask(cx, remove(&json!("missing"))), "not_found");
+        response_error(ask(cx, move_to(member, &json!("missing"))), "not_found");
+        response_error(ask(cx, move_to(&json!("missing"), group)), "not_found");
+        assert_eq!(
+            ask(cx, move_to(member, foreign_group)),
+            json!({"id":"r","error":{"code":"bad_request","message":"A workspace can only join a group in its own window"}})
+        );
+        assert_eq!(ask(cx, list.clone()), changed);
+        assert_eq!(ask(cx, update(group, json!({"color":null}))), ok);
+        assert_eq!(ask(cx, move_to(other, group)), ok);
+        let moved = ask(cx, list.clone());
+        assert_eq!(
+            moved["result"]["groups"][0],
+            json!({"id":group,"name":"work 2 2","collapsed":false})
+        );
+        assert_eq!(moved["result"]["workspaces"][0]["group"], *group);
+        assert_eq!(
+            moved["result"]["groups"][1],
+            json!({"id":second,"name":"work 2","collapsed":false})
+        );
+        assert_eq!(ask(cx, move_to(other, &Value::Null)), ok);
+        assert_eq!(ask(cx, remove(group)), ok);
+        let mut expected = before;
+        expected["result"]["groups"] = json!([
+            {"id":second,"name":"work 2","collapsed":false},
+            {"id":foreign_group,"name":"Work","collapsed":false}
+        ]);
+        expected["result"]["workspaces"][3]["group"] = foreign_group.clone();
+        assert_eq!(ask(cx, list), expected);
     }
 
     #[gpui::test]

@@ -918,7 +918,7 @@ impl Workspace {
         format!("w{}", space.remote_id)
     }
 
-    fn remote_space_index(&self, id: &str) -> Option<usize> {
+    pub(crate) fn remote_space_index(&self, id: &str) -> Option<usize> {
         self.spaces
             .iter()
             .position(|space| Self::remote_workspace_id(space) == id)
@@ -969,6 +969,31 @@ impl Workspace {
         open
     }
 
+    pub(crate) fn remote_groups_ready(&self) -> bool {
+        // The workspace save path is available only after selecting a folder.
+        self.current_space().is_some()
+    }
+
+    pub(crate) fn remote_group_local_id(&self, wire_id: &str) -> Option<u64> {
+        self.groups
+            .iter()
+            .find(|group| group.wire_id() == wire_id)
+            .map(|group| group.id)
+    }
+
+    pub(crate) fn remote_groups(
+        &self,
+    ) -> impl Iterator<Item = remote_protocol::WorkspaceGroup> + '_ {
+        self.groups
+            .iter()
+            .map(|group| remote_protocol::WorkspaceGroup {
+                id: group.wire_id(),
+                name: group.name.clone(),
+                badge: badge::remote_badge(group.badge),
+                collapsed: group.collapsed,
+            })
+    }
+
     pub(crate) fn remote_workspaces(
         &self,
         window_id: u64,
@@ -981,6 +1006,10 @@ impl Workspace {
                 name: space.name.clone(),
                 root: space.root.to_string_lossy().into_owned(),
                 badge: badge::remote_badge(space.badge),
+                group: space
+                    .group
+                    .and_then(|id| self.groups.iter().find(|group| group.id == id))
+                    .map(WorkspaceGroup::wire_id),
                 tabs: space
                     .tabs
                     .iter()
