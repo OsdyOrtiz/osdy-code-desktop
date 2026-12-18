@@ -2655,6 +2655,77 @@ pub(super) mod tests {
         assert_eq!(tabs, [vec![1, 2], vec![]]);
     }
 
+    /// A workspace drag released where the expanded list no longer is (the
+    /// navigator compacted mid-drag) leaves no drop zones for a later tab drag.
+    #[gpui::test]
+    fn a_workspace_drag_ended_in_the_compact_rail_leaves_no_drop_zones(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+
+        let (workspace, mut visual) = test_navigator(
+            cx,
+            vec![space_with("A", &[1]), space_with("B", &[2])],
+            false,
+        );
+        let cx = &mut visual;
+        let modifiers = Modifiers::none();
+        let start = cx.debug_bounds("workspace-select-0").unwrap().center();
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(
+            point(start.x + px(6.), start.y),
+            Some(MouseButton::Left),
+            modifiers,
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("workspace-drop-into-1").is_some());
+        workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx));
+        cx.run_until_parked();
+        let rail = cx.debug_bounds("compact-workspace-0").unwrap().center();
+        cx.simulate_mouse_move(rail, Some(MouseButton::Left), modifiers);
+        cx.simulate_mouse_up(rail, MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        workspace.update(cx, |ws, cx| ws.set_sidebar_compact(false, cx));
+        cx.run_until_parked();
+
+        let tab = cx.debug_bounds("sidebar-tab-1-0").unwrap().center();
+        cx.simulate_mouse_down(tab, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(
+            point(tab.x + px(6.), tab.y),
+            Some(MouseButton::Left),
+            modifiers,
+        );
+        cx.run_until_parked();
+        for id in [
+            "workspace-drop-into-0",
+            "workspace-drop-before-0",
+            "workspace-drop-after-0",
+            "workspace-drop-into-1",
+            "workspace-drop-before-1",
+            "workspace-drop-after-1",
+            "workspace-ungroup-drop",
+        ] {
+            assert!(
+                cx.debug_bounds(id).is_none(),
+                "stale workspace drop zone {id} while a tab drags"
+            );
+        }
+        let row = cx.debug_bounds("workspace-select-0").unwrap();
+        let end = point(row.center().x, row.top() + px(3.));
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), modifiers);
+        cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+        cx.run_until_parked();
+
+        let (tabs, groups) = workspace.read_with(cx, |ws, _| {
+            let tabs = ws
+                .spaces
+                .iter()
+                .map(|space| space.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            (tabs, ws.groups.len())
+        });
+        assert_eq!(tabs, [vec![1, 2], vec![]]);
+        assert_eq!(groups, 0);
+    }
+
     #[gpui::test]
     fn workspace_sidebar_rename_and_badge_keep_targeting_the_workspace(cx: &mut TestAppContext) {
         use crate::features::workspaces::BadgeIcon;

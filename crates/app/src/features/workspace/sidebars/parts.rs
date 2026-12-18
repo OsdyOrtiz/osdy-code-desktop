@@ -523,11 +523,12 @@ impl Workspace {
                 {
                     let workspace = cx.entity().downgrade();
                     move |drag, _, _, cx| {
+                        let chip = cx.new(|_| DragChip(drag.name.clone()));
                         let _ = workspace.update(cx, |this, cx| {
-                            this.dragged_workspace = Some(drag.index);
+                            this.dragged_workspace = Some((drag.index, chip.downgrade()));
                             cx.notify();
                         });
-                        cx.new(|_| DragChip(drag.name.clone()))
+                        chip
                     }
                 },
             )

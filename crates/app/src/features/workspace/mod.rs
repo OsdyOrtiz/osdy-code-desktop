@@ -531,9 +531,10 @@ pub struct Workspace {
     open_menu: Option<OpenMenu>,
     /// Inline rename of a workspace or group, drawn where it started.
     workspace_rename: Option<WorkspaceRename>,
-    /// The workspace row being dragged, so the sidebar can show its drop
-    /// zones; only meaningful while a drag is active.
-    dragged_workspace: Option<usize>,
+    /// The workspace row being dragged and its drag chip, so the sidebar can
+    /// show its drop zones. GPUI releases the chip when that drag ends,
+    /// wherever it is released, so a dead chip means no workspace drags.
+    dragged_workspace: Option<(usize, WeakEntity<DragChip>)>,
     tab_selection: Option<TabSelection>,
     tab_search: Entity<InputState>,
     tab_search_language: gentle_core::i18n::Language,

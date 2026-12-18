@@ -100,14 +100,8 @@ impl Workspace {
 
     /// The workspace row being dragged, while a drag is under way.
     pub(super) fn dragging_workspace(&self, cx: &App) -> Option<usize> {
-        self.dragged_workspace.filter(|_| cx.has_active_drag())
-    }
-
-    /// Forget the dragged row once the mouse is released, wherever it is.
-    pub(super) fn end_workspace_drag(&mut self, cx: &mut Context<Self>) {
-        if self.dragged_workspace.take().is_some() {
-            cx.notify();
-        }
+        let (index, chip) = self.dragged_workspace.as_ref()?;
+        (cx.has_active_drag() && chip.upgrade().is_some()).then_some(*index)
     }
 
     /// Drop workspace `from` on workspace `target`'s `zone`: the center

@@ -73,12 +73,6 @@ impl Workspace {
         v_flex()
             .size_full()
             .pt_2()
-            // Every release ends a workspace drag, dropped or not.
-            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.end_workspace_drag(cx)))
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.end_workspace_drag(cx)),
-            )
             .child(self.sidebar_search(cx))
             .child(list)
             .children(self.ungroup_drop_zone(cx))
