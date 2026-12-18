@@ -136,10 +136,10 @@ pub fn workspace_drop(
     }
 }
 
-/// Folding is presentation only: the current workspace remains selectable,
-/// and search can temporarily show matches without changing saved state.
-pub fn show_workspace_group_member(collapsed: bool, current: bool, searching: bool) -> bool {
-    !collapsed || current || searching
+/// Folding hides even the current workspace without changing selection.
+/// Search temporarily reveals matches without changing the saved fold.
+pub fn show_workspace_group_member(collapsed: bool, _current: bool, searching: bool) -> bool {
+    !collapsed || searching
 }
 
 /// Result of applying a tab click to a multi-selection.
@@ -551,10 +551,10 @@ mod tests {
     }
 
     #[test]
-    fn workspace_groups_collapse_hides_only_non_current_members_outside_search() {
+    fn workspace_groups_collapse_hides_all_members_outside_search() {
         assert!(show_workspace_group_member(false, false, false));
         assert!(!show_workspace_group_member(true, false, false));
-        assert!(show_workspace_group_member(true, true, false));
+        assert!(!show_workspace_group_member(true, true, false));
         assert!(show_workspace_group_member(true, false, true));
     }
 

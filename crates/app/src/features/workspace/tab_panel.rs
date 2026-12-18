@@ -2359,7 +2359,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn workspace_groups_hide_siblings_but_keep_the_current_workspace_and_tabs(
+    fn workspace_groups_fold_all_rows_without_closing_the_current_workspace(
         cx: &mut TestAppContext,
     ) {
         use gpui_kit::{Modifiers, MouseButton};
@@ -2391,7 +2391,8 @@ pub(super) mod tests {
             cx.run_until_parked();
         }
         click_navigator_element(cx, group);
-        assert!(cx.debug_bounds("sidebar-tab-0-0").is_some());
+        assert!(cx.debug_bounds("workspace-select-0").is_none());
+        assert!(cx.debug_bounds("sidebar-tab-0-0").is_none());
         assert!(cx.debug_bounds("workspace-select-1").is_none());
         assert!(cx.debug_bounds("sidebar-tab-1-0").is_none());
         assert!(cx.debug_bounds("sidebar-tab-2-0").is_some());
@@ -2420,6 +2421,8 @@ pub(super) mod tests {
         click_navigator_element(cx, "workspace-sidebar-compact-toggle");
         assert!(cx.debug_bounds("workspace-select-1").is_none());
         click_navigator_element(cx, group);
+        assert!(cx.debug_bounds("workspace-select-0").is_some());
+        assert!(cx.debug_bounds("sidebar-tab-0-0").is_some());
         assert!(cx.debug_bounds("sidebar-tab-1-0").is_some());
     }
 
@@ -2497,7 +2500,16 @@ pub(super) mod tests {
             .collect::<Vec<_>>();
         assert_eq!(member_ids, [Some(1), None]);
 
-        click_navigator_element(cx, group); // also delete while collapsed
+        // A group with just the active workspace must visibly fold on chevron clicks.
+        let arrow = cx.debug_bounds(group).unwrap();
+        let at = gpui_kit::point(arrow.left() + gpui_kit::px(6.), arrow.center().y);
+        for visible in [false, true, false] {
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("workspace-select-0").is_some(), visible);
+            assert_eq!(cx.debug_bounds("sidebar-tab-0-0").is_some(), visible);
+            assert_eq!(snapshot(cx).current, before.current);
+        }
         select_navigator_menu_item(cx, group, "down down down enter"); // Delete group
         assert!(cx.debug_bounds(group).is_none());
         assert!(cx.debug_bounds("sidebar-tab-0-0").is_some());
