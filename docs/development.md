@@ -351,7 +351,7 @@ Therefore: renaming an asset, changing the `SHA256SUMS` format or the binary nam
 ### macOS
 
 - `packaging/macos/Info.plist` uses `io.github.osdyortiz.osdy-code-desktop` so macOS treats the fork as a separate app with its own permissions and saved state. `bundle.sh` substitutes `@VERSION@` and `@MIN_MACOS@` and builds `Osdy Code.app`. `GENTLE_BIN=<path>` packages an already built binary.
-- Outside a `.app` (`cargo run`), `platform/icons.rs` (`set_dock_icon`) sets the Dock icon at runtime from `icon-512.png`; inside the bundle it uses `AppIcon.icns`.
+- Outside a `.app` (`cargo run`), `platform/icons.rs` (`set_dock_icon`) sets the Dock icon at runtime from the same `AppIcon.icns` used by the bundle.
 - Ad hoc signing, not notarized: Gatekeeper blocks the first launch (README). `bundle.sh` clears xattrs before signing because they would break the seal.
 
 ### Windows
@@ -375,7 +375,7 @@ Source: [`assets/mascot/osdy-code-mapache-ambar.svg`](../assets/mascot/osdy-code
 packaging/icons/generate.sh
 ```
 
-The icon has no background: the script drops the artwork's background square, rasterizes the raccoon with `render.swift`, and `silhouette.swift` fills the raccoon's mask (which the background used to show through) with the old background color, then crops and enlarges the raccoon to fill a transparent canvas with a 3% margin. `render.swift` then rasterizes that icon at several sizes. `ico.py` packages the transparent icon for Windows (`icon.ico`). macOS is the exception: since macOS 26 the system shrinks any icon that does not fill the rounded square onto a gray plate, so `plate.swift` puts the raccoon (80% of the plate) on a rounded square of its own in the artwork's background color, on Apple's grid (824 px plate on a 1024 px canvas, 185.4 px corners), and `iconutil` packages that as `AppIcon.icns`. The script also writes `icon-1024.png` and `icon-512.png`. CI never runs it: commit the results. `icon-512.png` is embedded in the binary with `include_bytes!`, so an icon change requires a rebuild.
+The icon has no background: the script drops the artwork's background square, rasterizes the raccoon with `render.swift`, and `silhouette.swift` fills the raccoon's mask (which the background used to show through) with the old background color, then crops and enlarges the raccoon to fill a transparent canvas with a 3% margin. `render.swift` then rasterizes that icon at several sizes. `ico.py` packages the transparent icon for Windows (`icon.ico`). macOS is the exception: since macOS 26 the system shrinks any icon that does not fill the rounded square onto a gray plate, so `plate.swift` puts the raccoon (94% of the plate width after the transparent margins) on a rounded square of its own in the artwork's background color, on Apple's grid (824 px plate on a 1024 px canvas, 185.4 px corners), and `iconutil` packages that as `AppIcon.icns`. The script also writes `icon-1024.png` and `icon-512.png`. CI never runs it: commit the results. The standalone macOS binary embeds the same `AppIcon.icns` as the bundle; Linux embeds `icon-512.png`. Rebuild after changing either asset.
 
 ## Troubleshooting
 

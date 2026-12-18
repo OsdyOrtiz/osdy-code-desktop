@@ -29,7 +29,7 @@ cp "$work/512.png" "$here/icon-512.png"
 
 # macOS 26+ puts any icon that does not fill the rounded square on a gray
 # plate, so the .icns carries the raccoon on a plate of its own.
-swift "$here/plate.swift" "$work/icon.png" "$work/mac.png" 0.8
+swift "$here/plate.swift" "$work/icon.png" "$work/mac.png" 1.0
 mac_args=()
 for size in 16 32 64 128 256 512 1024; do
   mac_args+=("$work/mac-$size.png" "$size")

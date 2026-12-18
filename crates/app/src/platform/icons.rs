@@ -18,7 +18,7 @@ pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 
 /// macOS only reads `AppIcon.icns` for an app launched as a `.app` bundle;
 /// a bare binary (`cargo run`, `target/release/…`) would show the generic
-/// "exec" icon in the Dock, so set the rose at runtime too.
+/// "exec" icon in the Dock, so use the same artwork at runtime too.
 #[cfg(target_os = "macos")]
 pub fn set_dock_icon() {
     use objc2::{AllocAnyThread as _, MainThreadMarker};
@@ -31,9 +31,8 @@ pub fn set_dock_icon() {
     let Some(mtm) = MainThreadMarker::new().filter(|_| !bundled) else {
         return;
     };
-    // 512 px is the largest the Dock draws (256 pt at 2x).
-    let png = include_bytes!("../../../../packaging/icons/icon-512.png");
-    let data = NSData::with_bytes(png);
+    let icon = include_bytes!("../../../../packaging/icons/AppIcon.icns");
+    let data = NSData::with_bytes(icon);
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
         let app = NSApplication::sharedApplication(mtm);
         unsafe { app.setApplicationIconImage(Some(&image)) };
