@@ -441,7 +441,8 @@ struct TabDrag {
 }
 
 /// Dragged by a workspace row in the vertical sidebar: dropped on another
-/// workspace row it reorders the workspaces.
+/// workspace row's edge it reorders the workspaces, on its center it groups
+/// them; dropped on a group header or the outside zone it changes group.
 #[derive(Clone)]
 struct WorkspaceDrag {
     index: usize,
@@ -530,6 +531,9 @@ pub struct Workspace {
     open_menu: Option<OpenMenu>,
     /// Inline rename of a workspace or group, drawn where it started.
     workspace_rename: Option<WorkspaceRename>,
+    /// The workspace row being dragged, so the sidebar can show its drop
+    /// zones; only meaningful while a drag is active.
+    dragged_workspace: Option<usize>,
     tab_selection: Option<TabSelection>,
     tab_search: Entity<InputState>,
     tab_search_language: gentle_core::i18n::Language,
@@ -740,6 +744,7 @@ impl Workspace {
             badge_picker: None,
             open_menu: None,
             workspace_rename: None,
+            dragged_workspace: None,
             tab_selection: None,
             tab_search,
             tab_search_language: crate::shared::i18n::language(),

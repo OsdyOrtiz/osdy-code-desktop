@@ -542,6 +542,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Delete group" => "Eliminar grupo",
         "Move to group…" => "Mover a grupo…",
         "Ungrouped" => "Sin grupo",
+        "Drop here to remove from group" => "Suelta aquí para sacarlo del grupo",
         _ => return None,
     })
 }

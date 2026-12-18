@@ -1191,6 +1191,7 @@ mod tests {
                         badge_picker: None,
                         open_menu: None,
                         workspace_rename: None,
+                        dragged_workspace: None,
                         tab_selection: None,
                         tab_search: cx.new(|cx| InputState::new(window, cx)),
                         tab_search_language: crate::shared::i18n::language(),

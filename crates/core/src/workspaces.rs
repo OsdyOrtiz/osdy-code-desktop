@@ -75,6 +75,67 @@ pub fn workspace_group_rows(
     (ungrouped, grouped)
 }
 
+/// Where a dragged workspace row is released on another workspace row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceDropZone {
+    /// The row's top edge: insert above it.
+    Before,
+    /// The row's center: group with it.
+    Into,
+    /// The row's bottom edge: insert below it.
+    After,
+}
+
+/// What dropping a workspace row on another one does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceDrop {
+    /// Nothing changes.
+    Keep,
+    /// The dragged workspace joins this group.
+    Join(u64),
+    /// Both workspaces gather into a new group.
+    Gather,
+    /// The dragged workspace moves to index `to` and into the target's
+    /// section: its group, or the ungrouped list for `None`.
+    Move { to: usize, group: Option<u64> },
+}
+
+/// Dropping workspace `from` on workspace `target`'s `zone`: the center
+/// groups the two, the edges reorder. `from_group` and `target_group` are
+/// their current (valid) memberships.
+pub fn workspace_drop(
+    from: usize,
+    target: usize,
+    zone: WorkspaceDropZone,
+    from_group: Option<u64>,
+    target_group: Option<u64>,
+) -> WorkspaceDrop {
+    if from == target {
+        return WorkspaceDrop::Keep;
+    }
+    let to = match zone {
+        WorkspaceDropZone::Into => {
+            return match target_group {
+                Some(group) if from_group == Some(group) => WorkspaceDrop::Keep,
+                Some(group) => WorkspaceDrop::Join(group),
+                None => WorkspaceDrop::Gather,
+            };
+        }
+        WorkspaceDropZone::Before if from < target => target - 1,
+        WorkspaceDropZone::Before => target,
+        WorkspaceDropZone::After if from < target => target,
+        WorkspaceDropZone::After => target + 1,
+    };
+    if to == from && from_group == target_group {
+        WorkspaceDrop::Keep
+    } else {
+        WorkspaceDrop::Move {
+            to,
+            group: target_group,
+        }
+    }
+}
+
 /// Folding is presentation only: the current workspace remains selectable,
 /// and search can temporarily show matches without changing saved state.
 pub fn show_workspace_group_member(collapsed: bool, current: bool, searching: bool) -> bool {
@@ -438,6 +499,55 @@ mod tests {
         let mut memberships = [Some(1), None, Some(3), Some(1)];
         ungroup_workspaces(1, &mut memberships);
         assert_eq!(memberships, [None, None, Some(3), None]);
+    }
+
+    #[test]
+    fn workspace_drop_on_a_row_center_groups_and_on_its_edges_reorders() {
+        use WorkspaceDropZone::{After, Before, Into};
+        // The center gathers two ungrouped rows, or joins the target's group.
+        assert_eq!(
+            workspace_drop(0, 1, Into, None, None),
+            WorkspaceDrop::Gather
+        );
+        assert_eq!(
+            workspace_drop(2, 0, Into, Some(5), None),
+            WorkspaceDrop::Gather
+        );
+        assert_eq!(
+            workspace_drop(0, 1, Into, None, Some(7)),
+            WorkspaceDrop::Join(7)
+        );
+        assert_eq!(
+            workspace_drop(0, 1, Into, Some(3), Some(7)),
+            WorkspaceDrop::Join(7)
+        );
+        assert_eq!(
+            workspace_drop(0, 1, Into, Some(7), Some(7)),
+            WorkspaceDrop::Keep
+        );
+        for zone in [Before, Into, After] {
+            assert_eq!(workspace_drop(2, 2, zone, None, None), WorkspaceDrop::Keep);
+        }
+        // The edges insert before or after the target and take its section.
+        let moved = |to, group| WorkspaceDrop::Move { to, group };
+        assert_eq!(workspace_drop(0, 2, Before, None, None), moved(1, None));
+        assert_eq!(
+            workspace_drop(0, 2, After, None, Some(4)),
+            moved(2, Some(4))
+        );
+        assert_eq!(workspace_drop(3, 1, Before, Some(4), None), moved(1, None));
+        assert_eq!(workspace_drop(3, 1, After, None, None), moved(2, None));
+        // Already in place and in the same section: nothing to do.
+        assert_eq!(
+            workspace_drop(1, 2, Before, Some(4), Some(4)),
+            WorkspaceDrop::Keep
+        );
+        assert_eq!(workspace_drop(2, 1, After, None, None), WorkspaceDrop::Keep);
+        // In place but in another section: only the section changes.
+        assert_eq!(
+            workspace_drop(1, 2, Before, None, Some(4)),
+            moved(1, Some(4))
+        );
     }
 
     #[test]

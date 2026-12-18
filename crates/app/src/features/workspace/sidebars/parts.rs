@@ -5,6 +5,7 @@
 use super::super::badge::workspace_avatar;
 use super::super::menu::WorkspaceMenuSource;
 use super::*;
+use gentle_core::workspaces::WorkspaceDropZone;
 
 /// A row, as tall as a Files tree row.
 pub(super) const ROW: f32 = 26.;
@@ -14,6 +15,9 @@ const SPACE_SCALE: f32 = 1.1;
 /// A tab row's indent under its workspace row: the chevron and its gap, so
 /// the tab's icon lines up with the workspace's badge.
 pub(super) const INDENT: f32 = 22.;
+/// The share of a workspace row's height, at its top and at its bottom,
+/// where a dropped workspace reorders instead of grouping.
+const EDGE: f32 = 0.3;
 
 impl Workspace {
     /// Toggle the navigator between its expanded panel and compact rail.
@@ -100,7 +104,8 @@ impl Workspace {
                             Button::new("sidebar-new-group")
                                 .ghost()
                                 .xsmall()
-                                .label(t("New group"))
+                                .icon(Icon::new(IconName::Group))
+                                .tooltip(t("New group"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.create_workspace_group(window, cx)
                                 })),
@@ -365,7 +370,7 @@ impl Workspace {
     /// folds, its badge, name, activity dot and tab count. A right-click
     /// opens its menu. The chevron only toggles the group; the name toggles
     /// the current group or switches to another workspace and opens it.
-    /// Dragging a row reorders workspaces.
+    /// Dragging a row onto another reorders (edges) or groups (center).
     pub(super) fn space_row(
         &self,
         space: &SpaceEntry,
@@ -507,21 +512,66 @@ impl Workspace {
                     )
                     .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted())),
             )
+            .when(self.dragging_workspace(cx).is_some(), |d| {
+                d.children(Self::workspace_drop_zones(index, cx))
+            })
             .on_drag(
                 WorkspaceDrag {
                     index,
                     name: name.clone(),
                 },
-                |drag, _, _, cx| cx.new(|_| DragChip(drag.name.clone())),
+                {
+                    let workspace = cx.entity().downgrade();
+                    move |drag, _, _, cx| {
+                        let _ = workspace.update(cx, |this, cx| {
+                            this.dragged_workspace = Some(drag.index);
+                            cx.notify();
+                        });
+                        cx.new(|_| DragChip(drag.name.clone()))
+                    }
+                },
             )
             .drag_over::<TabDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| {
                 this.move_tab_to_workspace(drag.tab, index, window, cx);
             }))
-            .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
-            .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
-                this.move_workspace(drag.index, index, window, cx);
-            }))
+    }
+
+    /// While a workspace drags, its targets over workspace row `index`: the
+    /// top and bottom edges show an insertion line and reorder, the center
+    /// tints the row and groups. The edges sit above the center and block it.
+    fn workspace_drop_zones(index: usize, cx: &mut Context<Self>) -> [Div; 3] {
+        let zone = |zone: WorkspaceDropZone, name: &'static str| {
+            div()
+                .debug_selector(move || format!("workspace-drop-{name}-{index}"))
+                .absolute()
+                .left_0()
+                .right_0()
+                .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
+                    this.drop_workspace(drag.index, index, zone, window, cx);
+                }))
+        };
+        [
+            zone(WorkspaceDropZone::Into, "into")
+                .top_0()
+                .bottom_0()
+                .rounded_md()
+                .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18))),
+            zone(WorkspaceDropZone::Before, "before")
+                .top_0()
+                .h(relative(EDGE))
+                .occlude()
+                .drag_over::<WorkspaceDrag>(|style, _, _, _| {
+                    style.border_t_2().border_color(ui::petal())
+                }),
+            zone(WorkspaceDropZone::After, "after")
+                .bottom_0()
+                .h(relative(EDGE))
+                .occlude()
+                .drag_over::<WorkspaceDrag>(|style, _, _, _| {
+                    style.border_b_2().border_color(ui::petal())
+                }),
+        ]
     }
 }
 

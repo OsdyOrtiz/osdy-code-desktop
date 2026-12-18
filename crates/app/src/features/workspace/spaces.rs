@@ -3,7 +3,8 @@
 use super::menu::RenameTarget;
 use super::*;
 use gentle_core::workspaces::{
-    next_workspace_group_id, ungroup_workspaces, workspace_group_membership,
+    WorkspaceDrop, WorkspaceDropZone, next_workspace_group_id, ungroup_workspaces, workspace_drop,
+    workspace_group_membership,
 };
 
 impl Workspace {
@@ -94,6 +95,58 @@ impl Workspace {
             space.group = group;
             self.schedule_save(cx);
             cx.notify();
+        }
+    }
+
+    /// The workspace row being dragged, while a drag is under way.
+    pub(super) fn dragging_workspace(&self, cx: &App) -> Option<usize> {
+        self.dragged_workspace.filter(|_| cx.has_active_drag())
+    }
+
+    /// Forget the dragged row once the mouse is released, wherever it is.
+    pub(super) fn end_workspace_drag(&mut self, cx: &mut Context<Self>) {
+        if self.dragged_workspace.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Drop workspace `from` on workspace `target`'s `zone`: the center
+    /// groups them (a new group starts its inline rename), the edges reorder
+    /// and move `from` into the target's section.
+    pub(super) fn drop_workspace(
+        &mut self,
+        from: usize,
+        target: usize,
+        zone: WorkspaceDropZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let group = |index: usize| {
+            self.spaces.get(index).map(|space| {
+                workspace_group_membership(space.group, self.groups.iter().map(|g| g.id))
+            })
+        };
+        let (Some(from_group), Some(target_group)) = (group(from), group(target)) else {
+            return;
+        };
+        match workspace_drop(from, target, zone, from_group, target_group) {
+            WorkspaceDrop::Keep => {}
+            WorkspaceDrop::Join(id) => self.set_workspace_group(from, Some(id), cx),
+            WorkspaceDrop::Gather => {
+                let Some(id) = self
+                    .add_workspace_group(t("Group"), Badge::default(), cx)
+                    .map(|group| group.id)
+                else {
+                    return;
+                };
+                self.set_workspace_group(target, Some(id), cx);
+                self.set_workspace_group(from, Some(id), cx);
+                self.start_group_rename(id, window, cx);
+            }
+            WorkspaceDrop::Move { to, group } => {
+                self.set_workspace_group(from, group, cx);
+                self.move_workspace(from, to, window, cx);
+            }
         }
     }
 

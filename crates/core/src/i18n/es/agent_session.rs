@@ -756,6 +756,10 @@ mod tests {
             ("Delete group", "Eliminar grupo"),
             ("Move to group…", "Mover a grupo…"),
             ("Ungrouped", "Sin grupo"),
+            (
+                "Drop here to remove from group",
+                "Suelta aquí para sacarlo del grupo",
+            ),
         ] {
             assert_eq!(tr(Language::Spanish, english), spanish);
             assert_eq!(tr(Language::English, english), english);

@@ -1105,6 +1105,7 @@ pub(super) mod tests {
                         badge_picker: None,
                         open_menu: None,
                         workspace_rename: None,
+                        dragged_workspace: None,
                         tab_selection: None,
                         tab_search: cx.new(|cx| InputState::new(window, cx)),
                         tab_search_language: crate::shared::i18n::language(),
@@ -2502,6 +2503,156 @@ pub(super) mod tests {
         assert!(cx.debug_bounds("sidebar-tab-0-0").is_some());
         assert!(cx.debug_bounds("sidebar-tab-1-0").is_some());
         assert_eq!(snapshot(cx), before);
+    }
+
+    /// Press on `from`, start the drag, then release on the element `to`
+    /// names (looked up once the drag is under way, since some drop zones
+    /// only appear while a workspace drags).
+    fn drag_navigator_element(
+        cx: &mut gpui_kit::VisualTestContext,
+        from: &'static str,
+        to: &'static str,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+        let start = cx.debug_bounds(from).unwrap().center();
+        let modifiers = Modifiers::none();
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(
+            point(start.x + px(6.), start.y),
+            Some(MouseButton::Left),
+            modifiers,
+        );
+        cx.run_until_parked();
+        let end = cx
+            .debug_bounds(to)
+            .unwrap_or_else(|| panic!("missing drop target {to}"))
+            .center();
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), modifiers);
+        cx.run_until_parked();
+        cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn workspace_drag_center_groups_edges_reorder_and_the_outside_zone_ungroups(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+
+        let (workspace, mut visual) = test_navigator(
+            cx,
+            vec![
+                space_with("A", &[1]),
+                space_with("B", &[2]),
+                space_with("C", &[3]),
+            ],
+            false,
+        );
+        let cx = &mut visual;
+        let snapshot = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| ws.snapshot(cx))
+        };
+        let layout = |cx: &mut gpui_kit::VisualTestContext| {
+            snapshot(cx)
+                .workspaces
+                .iter()
+                .map(|w| (w.name.clone(), w.group))
+                .collect::<Vec<_>>()
+        };
+        let named = |pairs: &[(&str, Option<u64>)]| {
+            pairs
+                .iter()
+                .map(|(name, group)| (name.to_string(), *group))
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(cx);
+        let zone = "workspace-ungroup-drop";
+        assert!(cx.debug_bounds(zone).is_none());
+
+        // Center: C gathers with A into a new group, named inline.
+        drag_navigator_element(cx, "workspace-select-2", "workspace-drop-into-0");
+        cx.simulate_input("Pair");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(snapshot(cx).groups[0].name, "Pair");
+        assert_eq!(
+            layout(cx),
+            named(&[("A", Some(1)), ("B", None), ("C", Some(1))])
+        );
+        assert!(cx.debug_bounds("workspace-group-1").is_some());
+
+        // Center on a grouped row: B joins its group; on itself: nothing.
+        drag_navigator_element(cx, "workspace-select-1", "workspace-drop-into-2");
+        assert_eq!(
+            layout(cx),
+            named(&[("A", Some(1)), ("B", Some(1)), ("C", Some(1))])
+        );
+        drag_navigator_element(cx, "workspace-select-1", "workspace-drop-into-1");
+        assert_eq!(
+            layout(cx),
+            named(&[("A", Some(1)), ("B", Some(1)), ("C", Some(1))])
+        );
+
+        // The outside zone appears only while a grouped workspace drags,
+        // and dropping there takes it out of its group.
+        drag_navigator_element(cx, "workspace-select-0", zone);
+        assert_eq!(
+            layout(cx),
+            named(&[("A", None), ("B", Some(1)), ("C", Some(1))])
+        );
+        assert!(cx.debug_bounds(zone).is_none());
+        let start = cx.debug_bounds("workspace-select-0").unwrap().center();
+        let modifiers = Modifiers::none();
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        let nudge = point(start.x + px(6.), start.y);
+        cx.simulate_mouse_move(nudge, Some(MouseButton::Left), modifiers);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(zone).is_none(),
+            "an ungrouped workspace has no group to leave"
+        );
+        cx.simulate_mouse_up(nudge, MouseButton::Left, modifiers);
+        cx.run_until_parked();
+
+        // Edges: C moves above A and, being dropped among the ungrouped
+        // rows, leaves its group; then C moves below B and into B's group.
+        drag_navigator_element(cx, "workspace-select-2", "workspace-drop-before-0");
+        assert_eq!(
+            layout(cx),
+            named(&[("C", None), ("A", None), ("B", Some(1))])
+        );
+        drag_navigator_element(cx, "workspace-select-0", "workspace-drop-after-2");
+        assert_eq!(
+            layout(cx),
+            named(&[("A", None), ("B", Some(1)), ("C", Some(1))])
+        );
+
+        // Grouping and reordering never close or move tabs.
+        let after = snapshot(cx);
+        for (before, after) in before.workspaces.iter().zip(&after.workspaces) {
+            assert_eq!(after.name, before.name);
+            assert_eq!(after.root, before.root);
+            assert_eq!(after.tabs, before.tabs);
+        }
+        assert_eq!(after.current, before.current);
+    }
+
+    #[gpui::test]
+    fn workspace_rows_still_take_dropped_tabs(cx: &mut TestAppContext) {
+        let (workspace, mut visual) = test_navigator(
+            cx,
+            vec![space_with("A", &[1]), space_with("B", &[2])],
+            false,
+        );
+        let cx = &mut visual;
+        drag_navigator_element(cx, "sidebar-tab-1-0", "workspace-select-0");
+        let tabs = workspace.read_with(cx, |ws, _| {
+            ws.spaces
+                .iter()
+                .map(|space| space.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(tabs, [vec![1, 2], vec![]]);
     }
 
     #[gpui::test]
