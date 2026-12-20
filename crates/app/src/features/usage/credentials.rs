@@ -316,7 +316,9 @@ pub(super) fn resolve_config_value(config: &str, env: &HashMap<String, String>) 
 
 /// Run a `!command` key and read its stdout, giving up after `timeout` in
 /// total — also when the command exits but something it started in the
-/// background keeps its stdout open.
+/// background keeps its stdout open. On macOS and Linux the command runs in
+/// its own process group, which is ended on timeout so nothing it started
+/// keeps the reader thread alive.
 fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
     use std::io::Read as _;
     use std::process::Stdio;
@@ -328,6 +330,8 @@ fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
     let mut cmd = pi_rpc::command("sh");
     #[cfg(not(windows))]
     cmd.args(["-c", command]);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -349,19 +353,34 @@ fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
                 std::thread::sleep(Duration::from_millis(25))
             }
             _ => {
+                end_group(&child);
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
         }
     };
-    let text = output
-        .recv_timeout(timeout.saturating_sub(started.elapsed()))
-        .ok()?;
+    let Ok(text) = output.recv_timeout(timeout.saturating_sub(started.elapsed())) else {
+        // Something the command started still holds its stdout open, so
+        // the group (whose id stays reserved while it has members) exists.
+        end_group(&child);
+        return None;
+    };
     if !status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&text).trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// End the key command's process group (see [`run_key_command`]).
+fn end_group(child: &std::process::Child) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    // SAFETY: the group was created for this command by `process_group(0)`.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = child;
 }
 
 pub(super) fn read_auth(path: &Path) -> Result<Map<String, Value>, super::UsageText> {
@@ -498,6 +517,14 @@ mod tests {
             None
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+
+        // The timeout ends what the command left running.
+        let marker = std::env::temp_dir().join(format!("osdy-key-group-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let command = format!("(sleep 2; touch '{}') & echo key", marker.display());
+        assert_eq!(run_key_command(&command, Duration::from_secs(1)), None);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "the background child was ended");
         assert_eq!(run_key_command("exit 1", Duration::from_secs(5)), None);
     }
 }
