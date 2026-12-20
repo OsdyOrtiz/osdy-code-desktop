@@ -1242,10 +1242,12 @@ mod tests {
             view.read_with(cx, |view, _| view.backend.is_ready())
         });
         assert!(started, "the tab never started once setup was done");
+        // The fake logs its start once it runs, a moment after the spawn.
+        let starts = || log(&dir).iter().filter(|line| *line == "rpc").count();
+        assert!(within(|| starts() > 0), "the backend never ran");
         cx.executor().advance_clock(super::SETUP_POLL * 3);
         cx.run_until_parked();
-        let starts = log(&dir).iter().filter(|line| *line == "rpc").count();
-        assert_eq!(starts, 1, "one backend, started once");
+        assert_eq!(starts(), 1, "one backend, started once");
 
         stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();

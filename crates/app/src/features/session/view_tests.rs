@@ -4993,16 +4993,15 @@ done
         "a post-start crash offers to relaunch and resume"
     );
     click(cx, "agent-relaunch");
+    // The fake writes its arguments a line at a time: wait for all of them.
     wait(cx, "relaunch", &mut |_| {
         args().lines().filter(|arg| *arg == "launch").count() == 2
+            && args()
+                .lines()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair == ["--session", saved.to_str().unwrap()])
     });
-    assert!(
-        args()
-            .lines()
-            .collect::<Vec<_>>()
-            .windows(2)
-            .any(|pair| pair == ["--session", saved.to_str().unwrap()])
-    );
     assert!(
         drawn(cx, "user-text-0"),
         "the conversation stays drawn while relaunching"
