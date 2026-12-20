@@ -783,36 +783,24 @@ impl Workspace {
             // in (only while it's over this pane, and never over itself).
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
-                    let bounds = event.bounds;
-                    let position = event.event.position;
-                    let hint = (bounds.contains(&position)
-                        && this.can_drop_pane(event.drag(cx).pane, id))
-                    .then(|| {
-                        let x = (position.x - bounds.left()) / bounds.size.width;
-                        let y = (position.y - bounds.top()) / bounds.size.height;
-                        (id, DropZone::at(x, y))
-                    });
-                    match hint {
-                        Some(hint) if this.drop_hint != Some(hint) => {
-                            this.drop_hint = Some(hint);
-                            cx.notify();
-                        }
-                        // Only this pane's own hint is its to clear.
-                        None if this.drop_hint.is_some_and(|(pane, _)| pane == id) => {
-                            this.drop_hint = None;
-                            cx.notify();
-                        }
-                        _ => {}
-                    }
+                    let allowed = this.can_drop_pane(event.drag(cx).pane, id);
+                    this.track_drop_hint(id, allowed, false, event, cx);
                 }),
             )
             .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
-                let zone = this
-                    .drop_hint
-                    .take()
-                    .filter(|(pane, _)| *pane == id)
-                    .map_or(DropZone::Center, |(_, zone)| zone);
+                let zone = this.take_drop_hint(id);
                 this.move_pane(drag.pane, id, zone, window, cx);
+            }))
+            // Dragging a tab here opens a copy of it beside this pane.
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<TabDrag>, _, cx| {
+                    let allowed = this.can_drop_tab(event.drag(cx).tab, id);
+                    this.track_drop_hint(id, allowed, true, event, cx);
+                }),
+            )
+            .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| {
+                let zone = this.take_drop_hint(id);
+                this.drop_tab(drag.tab, id, zone, window, cx);
             }))
             // The pink border alone marks focus: a straight accent line on top
             // can't follow the rounded corners now that panes have no header.
@@ -1116,6 +1104,51 @@ pub(super) fn menu_row(
 
 /// Where a dragged pane would land on the pane under the pointer: that half
 /// for an edge, the whole pane (a swap) in the middle.
+impl Workspace {
+    /// Track which zone of pane `id` a drag is over (only while it's over
+    /// this pane and `allowed`). A drag that `adds` a new pane has no middle:
+    /// there it splits right.
+    fn track_drop_hint<T: 'static>(
+        &mut self,
+        id: PaneId,
+        allowed: bool,
+        adds: bool,
+        event: &DragMoveEvent<T>,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = event.bounds;
+        let position = event.event.position;
+        let hint = (allowed && bounds.contains(&position)).then(|| {
+            let x = (position.x - bounds.left()) / bounds.size.width;
+            let y = (position.y - bounds.top()) / bounds.size.height;
+            match DropZone::at(x, y) {
+                DropZone::Center if adds => (id, DropZone::Right),
+                zone => (id, zone),
+            }
+        });
+        match hint {
+            Some(hint) if self.drop_hint != Some(hint) => {
+                self.drop_hint = Some(hint);
+                cx.notify();
+            }
+            // Only this pane's own hint is its to clear.
+            None if self.drop_hint.is_some_and(|(pane, _)| pane == id) => {
+                self.drop_hint = None;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// The zone a drop on pane `id` landed in (the middle when unknown).
+    fn take_drop_hint(&mut self, id: PaneId) -> DropZone {
+        self.drop_hint
+            .take()
+            .filter(|(pane, _)| *pane == id)
+            .map_or(DropZone::Center, |(_, zone)| zone)
+    }
+}
+
 fn drop_overlay(zone: DropZone) -> impl IntoElement {
     let area = div()
         .absolute()

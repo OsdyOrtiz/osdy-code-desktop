@@ -7456,6 +7456,71 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn dropping_a_tab_on_a_pane_duplicates_its_pane_at_the_zone(cx: &mut TestAppContext) {
+        use crate::features::workspace::{DropZone, PaneFactories, PaneItem, PaneKind, SplitAxis};
+        use crate::shared::pane::PaneTree;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            let factories = PaneFactories {
+                file: Some(std::rc::Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::File,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: std::rc::Rc::new(|_| "File".into()),
+                    unsaved: None,
+                })),
+                ..PaneFactories::get(cx)
+            };
+            cx.set_global(factories);
+            let dir = std::env::temp_dir().join(format!("drag-to-pane-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+            std::fs::write(&a, "a").unwrap();
+            std::fs::write(&b, "b").unwrap();
+            let (source, target) = workspace.update(cx, |w, cx| {
+                w.open_file_in_tab(a.clone(), window, cx);
+                let source = w.space().tabs[w.space().active].id;
+                w.open_file_in_tab(b.clone(), window, cx);
+                (source, w.focused_pane().unwrap())
+            });
+            let tabs = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            let paths = |layout: &PaneTree<crate::features::workspaces::SavedPane>| {
+                layout
+                    .leaves()
+                    .into_iter()
+                    .map(|pane| pane.path.clone().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            // An edge: the duplicate goes on that side; the source tab stays.
+            workspace.update(cx, |w, cx| {
+                w.drop_tab(source, target, DropZone::Left, window, cx)
+            });
+            let saved = tabs(cx);
+            assert_eq!(saved.len(), 2);
+            assert_eq!(paths(&saved[0].layout), vec![a.clone()]);
+            assert_eq!(paths(&saved[1].layout), vec![a.clone(), b.clone()]);
+            assert!(matches!(
+                saved[1].layout,
+                PaneTree::Split {
+                    axis: SplitAxis::Horizontal,
+                    ..
+                }
+            ));
+            // The middle splits to the right of the target.
+            workspace.update(cx, |w, cx| {
+                w.drop_tab(source, target, DropZone::Center, window, cx)
+            });
+            let saved = tabs(cx);
+            assert_eq!(saved.len(), 2);
+            assert_eq!(
+                paths(&saved[1].layout),
+                vec![a.clone(), b.clone(), a.clone()]
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[gpui::test]
     fn chooser_defers_restored_browser_tabs_until_selection(cx: &mut TestAppContext) {
         use crate::features::workspace::{PaneTree, SavedTab, Tab, TabState};
         use serde_json::json;

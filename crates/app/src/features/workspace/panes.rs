@@ -1230,20 +1230,95 @@ impl Workspace {
         let Some(pane) = self.new_pane(kind, target, None, None, window, cx) else {
             return;
         };
+        self.place_beside(pane, focused, axis, false, window, cx);
+    }
+
+    /// Put the new `pane` beside `target` in the shown tab (before it: left
+    /// or above), and focus it; its own tab when `target` has no room.
+    fn place_beside(
+        &mut self,
+        pane: PaneId,
+        target: PaneId,
+        axis: SplitAxis,
+        before: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let room = self
             .pane_sizes(window, cx)
             .into_iter()
-            .find(|(id, ..)| *id == focused)
+            .find(|(id, ..)| *id == target)
             .is_none_or(|(_, w, h)| fits_split(axis, w, h));
         if !room {
             self.push_pane_tab(pane, window, cx);
             return;
         }
         if let Some(tree) = self.tab_mut().and_then(|t| t.built_tree_mut()) {
-            tree.split(&focused, pane, axis);
+            tree.insert(&target, pane, axis, before);
         }
         self.focus_pane(pane, window, cx);
         self.schedule_save(cx);
+    }
+
+    /// The kind of tab `tab_id`'s focused pane, built or still saved.
+    pub(super) fn tab_drop_kind(&self, tab_id: usize) -> Option<PaneKind> {
+        let tab = self.find_tab(tab_id)?;
+        match tab.state.focused() {
+            Some(pane) => self.pane_kind(pane),
+            None => tab.state.saved_focused().map(|saved| saved.kind),
+        }
+    }
+
+    fn find_tab(&self, tab_id: usize) -> Option<&Tab> {
+        self.spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .find(|tab| tab.id == tab_id)
+    }
+
+    /// Whether tab `tab_id` dropped on `target` duplicates its pane there.
+    pub(super) fn can_drop_tab(&self, tab_id: usize, target: PaneId) -> bool {
+        let Some(kind) = self.tab_drop_kind(tab_id) else {
+            return false;
+        };
+        kind != PaneKind::Agent
+            && Self::allows_tiling(self.pane_kind(target))
+            && self.can_tile_current(Some(kind))
+    }
+
+    /// Tab `tab_id` dropped on `target` at `zone`: a copy of its focused pane
+    /// opens on that side (the middle splits right); the tab stays.
+    pub(super) fn drop_tab(
+        &mut self,
+        tab_id: usize,
+        target: PaneId,
+        zone: DropZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_drop_tab(tab_id, target) {
+            return;
+        }
+        let Some(tab) = self.find_tab(tab_id) else {
+            return;
+        };
+        let saved = match tab.state.focused() {
+            Some(pane) => self.saved_pane(pane, cx),
+            None => tab.state.saved_focused().cloned(),
+        };
+        // A canvas's floating agent starts afresh in the copy: two agents
+        // never write one conversation.
+        let Some(saved) = saved.map(|saved| SavedPane {
+            session: None,
+            ..saved
+        }) else {
+            return;
+        };
+        let Some(pane) = self.restore_pane_in_space(self.current, &saved, window, cx) else {
+            return;
+        };
+        let (axis, before) = zone.placement().unwrap_or((SplitAxis::Horizontal, false));
+        self.place_beside(pane, target, axis, before, window, cx);
     }
 
     /// A new pane tiled like Hyprland's dwindle: the focused pane splits
