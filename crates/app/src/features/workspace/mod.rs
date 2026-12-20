@@ -449,6 +449,14 @@ struct WorkspaceDrag {
     name: SharedString,
 }
 
+/// Dragged by a workspace group's header in the vertical sidebar: dropped
+/// on another group's header it takes that group's place.
+#[derive(Clone)]
+struct GroupDrag {
+    index: usize,
+    name: SharedString,
+}
+
 /// A multi-selection of tabs in the shown workspace. Ids are stable while
 /// indices move, so the selection survives pin/reorder/close of non-selected
 /// tabs and is cleared when one of its tabs disappears.

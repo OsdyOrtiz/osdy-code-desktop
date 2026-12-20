@@ -82,6 +82,18 @@ impl Workspace {
         }
     }
 
+    /// Drop group `from` on group `to`'s header: it takes that group's place
+    /// in the sidebar, like a workspace row dropped on another one's edge.
+    pub(super) fn move_workspace_group(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to || from >= self.groups.len() || to >= self.groups.len() {
+            return;
+        }
+        let group = self.groups.remove(from);
+        self.groups.insert(to, group);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_workspace_group(
         &mut self,
         index: usize,
@@ -573,4 +585,35 @@ impl Workspace {
     }
 
     // ── Panes ───────────────────────────────────────────────────────────────
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::features::workspace::stages::tests::with_workspace;
+    use crate::features::workspaces::WorkspaceGroup;
+    use gpui_kit::TestAppContext;
+
+    #[gpui::test]
+    fn dropping_a_group_on_another_takes_its_place(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, _, cx| {
+            workspace.update(cx, |w, cx| {
+                w.groups = (1..=3)
+                    .map(|id| WorkspaceGroup {
+                        id,
+                        name: format!("G{id}"),
+                        badge: Default::default(),
+                        collapsed: false,
+                        remote_id: None,
+                    })
+                    .collect();
+                let ids = |w: &super::Workspace| w.groups.iter().map(|g| g.id).collect::<Vec<_>>();
+                w.move_workspace_group(0, 2, cx);
+                assert_eq!(ids(w), [2, 3, 1]);
+                w.move_workspace_group(2, 0, cx);
+                assert_eq!(ids(w), [1, 2, 3]);
+                w.move_workspace_group(1, 5, cx);
+                assert_eq!(ids(w), [1, 2, 3]);
+            });
+        });
+    }
 }

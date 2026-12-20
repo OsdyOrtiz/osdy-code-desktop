@@ -34,7 +34,7 @@ impl Workspace {
             .gap_px()
             .child(self.workspace_section(cx))
             .children(ungrouped.into_iter().filter_map(|index| row(index, cx)));
-        for (group, members) in self.groups.iter().zip(grouped) {
+        for (position, (group, members)) in self.groups.iter().zip(grouped).enumerate() {
             let count = members.len();
             let rows: Vec<_> = members
                 .into_iter()
@@ -51,7 +51,7 @@ impl Workspace {
                 v_flex()
                     .flex_none()
                     .mt_1()
-                    .child(self.workspace_group_header(group, count, cx))
+                    .child(self.workspace_group_header(position, group, count, cx))
                     .when(!rows.is_empty(), |d| {
                         // Members hang from the group's own color, like tabs
                         // from their workspace.
@@ -156,6 +156,7 @@ impl Workspace {
     /// a semibold name and its member count.
     fn workspace_group_header(
         &self,
+        position: usize,
         group: &WorkspaceGroup,
         count: usize,
         cx: &mut Context<Self>,
@@ -181,6 +182,27 @@ impl Workspace {
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, _, cx| {
                 this.set_workspace_group(drag.index, Some(id), cx);
+            }))
+            .on_drag(
+                GroupDrag {
+                    index: position,
+                    name: group.name.clone().into(),
+                },
+                |drag, _, _, cx| cx.new(|_| DragChip(drag.name.clone())),
+            )
+            // The insertion line shows where the dragged group lands: above
+            // this one when it comes from below, below it when from above.
+            .drag_over::<GroupDrag>(move |style, drag, _, _| {
+                if drag.index > position {
+                    style.border_t_2().border_color(ui::petal())
+                } else if drag.index < position {
+                    style.border_b_2().border_color(ui::petal())
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &GroupDrag, _, cx| {
+                this.move_workspace_group(drag.index, position, cx);
             }))
             .child(
                 h_flex()
