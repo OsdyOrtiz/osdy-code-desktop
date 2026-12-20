@@ -161,7 +161,7 @@ pub(super) fn discover(auth: &Map<String, Value>, now: i64) -> Discovery {
                 None,
             ),
             // The app never refreshes the token: `auth.json` belongs to Gentle Shell.
-            (Some("oauth"), Some(_)) if expires.is_some_and(|at| (at as i64) < now) => card(
+            (Some("oauth"), Some(_)) if expires.is_some_and(|at| (at as i64) <= now) => card(
                 ANTHROPIC_PROVIDER,
                 CardState::SignIn(
                     "The Claude token expired — a chat turn or subagent run with Claude refreshes it."
@@ -434,7 +434,7 @@ mod tests {
             (card.state, fetch.is_some())
         };
         assert!(matches!(
-            claude(json!({ "type": "oauth", "access": "a", "expires": NOW - 1 })),
+            claude(json!({ "type": "oauth", "access": "a", "expires": NOW })),
             (CardState::SignIn(_), false)
         ));
         assert!(matches!(

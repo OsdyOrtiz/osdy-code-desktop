@@ -5,6 +5,8 @@
 //! [`MIN_GAP`]) and on demand. Gentle Shell's subscription RPC only fills in
 //! providers Osdy Usage has no data for.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
@@ -15,7 +17,7 @@ use pi_rpc::desktop_rpc::{
     UsageWindow as RpcUsageWindow,
 };
 
-use super::credentials::{CardState, ProviderCard, discover, read_auth};
+use super::credentials::{CardState, Fetch, ProviderCard, discover, read_auth};
 use super::fetch::run_fetch;
 use super::{UsageEmpty, UsageState, now_ms};
 
@@ -23,12 +25,19 @@ use super::{UsageEmpty, UsageState, now_ms};
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The shortest gap between two automatic reads (a manual one skips it).
 const MIN_GAP: Duration = Duration::from_secs(60);
+/// A read still running after this long is given up on, so a stuck
+/// `!command` key never stops Osdy Usage for good (each request already
+/// gives up after 20 s, each command after 10 s).
+const READ_LIMIT: Duration = Duration::from_secs(2 * 60);
 
 pub struct OsdyUsage {
     usage: UsageState,
     /// When the last read started; `None` before the first.
     last_read: Option<Instant>,
     reading: bool,
+    /// Which account each card's windows belong to ([`account_key`]), so
+    /// another account never inherits them.
+    accounts: HashMap<String, u64>,
     _read: Task<()>,
     _timer: Task<()>,
 }
@@ -47,6 +56,7 @@ pub fn init(cx: &mut App) {
         usage: UsageState::Loading,
         last_read: None,
         reading: false,
+        accounts: HashMap::new(),
         _read: Task::ready(()),
         _timer: timer,
     });
@@ -65,7 +75,11 @@ pub(crate) fn refresh(force: bool, cx: &mut App) {
         return;
     };
     let now = Instant::now();
-    if osdy.reading
+    let running = osdy.reading
+        && osdy
+            .last_read
+            .is_some_and(|last| now.duration_since(last) < READ_LIMIT);
+    if running
         || (!force
             && osdy
                 .last_read
@@ -86,8 +100,14 @@ pub(crate) fn refresh(force: bool, cx: &mut App) {
                 cx.update(|cx| {
                     cx.update_global::<OsdyUsage, _>(|osdy, _| {
                         osdy.reading = false;
-                        if !matches!(osdy.usage, UsageState::Loaded { .. }) {
-                            osdy.usage = UsageState::Failed(error);
+                        match &mut osdy.usage {
+                            // The windows shown are no longer fresh.
+                            UsageState::Loaded { cards, .. } => {
+                                for card in cards {
+                                    card.state = aged(&card.state);
+                                }
+                            }
+                            usage => *usage = UsageState::Failed(error),
                         }
                     })
                 });
@@ -96,9 +116,11 @@ pub(crate) fn refresh(force: bool, cx: &mut App) {
         };
         let mut pending = Vec::new();
         let mut cards = Vec::new();
+        let mut accounts = HashMap::new();
         for (card, fetch) in discovery.cards {
             if let Some(fetch) = fetch {
                 let id = card.id.clone();
+                accounts.insert(id.clone(), account_key(&fetch));
                 pending.push((
                     id,
                     cx.background_executor()
@@ -110,10 +132,13 @@ pub(crate) fn refresh(force: bool, cx: &mut App) {
         cx.update(|cx| {
             cx.update_global::<OsdyUsage, _>(|osdy, _| {
                 let previous = std::mem::replace(&mut osdy.usage, UsageState::Loading);
+                let previous_accounts = std::mem::replace(&mut osdy.accounts, accounts);
                 osdy.usage = UsageState::Loaded {
                     cards: cards
                         .into_iter()
-                        .map(|card| starting(previous_state(&previous, &card.id), card))
+                        .map(|card| {
+                            starting_for(&previous, &previous_accounts, &osdy.accounts, card)
+                        })
                         .collect(),
                     others: discovery.others,
                     empty: UsageEmpty::SignedIn,
@@ -141,6 +166,19 @@ pub(crate) fn refresh(force: bool, cx: &mut App) {
     });
 }
 
+/// The account a read is for, as an opaque in-memory key: Codex's account
+/// id (stable across token renewals), else a hash of the credential. Never
+/// stored, logged or shown.
+fn account_key(fetch: &Fetch) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match fetch {
+        Fetch::Codex { account_id, .. } => ("codex", account_id).hash(&mut hasher),
+        Fetch::Claude { token } => ("claude", token).hash(&mut hasher),
+        Fetch::Nan { key, .. } => ("nan", key).hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
 fn previous_state<'a>(usage: &'a UsageState, id: &str) -> Option<&'a CardState> {
     match usage {
         UsageState::Loaded { cards, .. } => cards.iter().find(|c| c.id == id).map(|c| &c.state),
@@ -156,6 +194,20 @@ fn last_good(state: &CardState) -> Option<&ProviderUsage> {
         | CardState::Stale(Some(usage)) => Some(usage),
         _ => None,
     }
+}
+
+/// A card about to be read, kept only from the same account's last read.
+fn starting_for(
+    previous: &UsageState,
+    previous_accounts: &HashMap<String, u64>,
+    accounts: &HashMap<String, u64>,
+    card: ProviderCard,
+) -> ProviderCard {
+    let same = previous_accounts
+        .get(&card.id)
+        .is_some_and(|key| accounts.get(&card.id) == Some(key));
+    let kept = same.then(|| previous_state(previous, &card.id)).flatten();
+    starting(kept, card)
 }
 
 /// A card about to be read: it keeps its last good windows, marked as updating.
@@ -176,6 +228,14 @@ fn settled(current: &CardState, next: CardState) -> CardState {
     }
 }
 
+/// A card whose read could not run: its windows, if any, turn stale.
+fn aged(state: &CardState) -> CardState {
+    match last_good(state) {
+        Some(usage) => CardState::Stale(Some(usage.clone())),
+        None => state.clone(),
+    }
+}
+
 /// Two providers that bill the same subscription share a key.
 fn subscription_key(id: &str) -> String {
     provider_alias(id).map_or_else(|| id.to_string(), str::to_string)
@@ -185,25 +245,27 @@ fn subscription_key(id: &str) -> String {
 /// has no windows here and Gentle Shell reports it; providers only Gentle
 /// Shell knows follow.
 pub(super) fn merge_cards(osdy: Vec<ProviderCard>, rpc: Vec<ProviderCard>) -> Vec<ProviderCard> {
-    let mut rpc: Vec<Option<ProviderCard>> = rpc.into_iter().map(Some).collect();
-    let mut cards: Vec<ProviderCard> = osdy
-        .into_iter()
-        .map(|card| {
-            let key = subscription_key(&card.id);
-            let shell = rpc
-                .iter_mut()
-                .find(|c| c.as_ref().is_some_and(|c| subscription_key(&c.id) == key));
-            match shell {
-                Some(shell) if last_good(&card.state).is_none() => shell.take().unwrap_or(card),
-                Some(shell) => {
-                    shell.take();
-                    card
-                }
-                None => card,
+    let mut rpc = rpc;
+    let mut cards = Vec::new();
+    for card in osdy {
+        let key = subscription_key(&card.id);
+        let (same, rest): (Vec<ProviderCard>, Vec<ProviderCard>) = rpc
+            .into_iter()
+            .partition(|shell| subscription_key(&shell.id) == key);
+        rpc = rest;
+        if last_good(&card.state).is_none() {
+            let shell: Vec<ProviderCard> = same
+                .into_iter()
+                .filter(|shell| last_good(&shell.state).is_some())
+                .collect();
+            if !shell.is_empty() {
+                cards.extend(shell);
+                continue;
             }
-        })
-        .collect();
-    cards.extend(rpc.into_iter().flatten());
+        }
+        cards.push(card);
+    }
+    cards.extend(rpc);
     cards
 }
 
@@ -389,20 +451,100 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_auth_file_marks_the_windows_stale() {
+        use super::aged;
+        assert_eq!(
+            aged(&CardState::Ready(usage("anthropic", 40.0))),
+            CardState::Stale(Some(usage("anthropic", 40.0)))
+        );
+        assert!(matches!(
+            aged(&CardState::SignIn("expired".into())),
+            CardState::SignIn(_)
+        ));
+    }
+
+    #[test]
+    fn another_account_never_inherits_the_windows() {
+        use super::{Fetch, account_key};
+        let claude = |token: &str| Fetch::Claude {
+            token: token.into(),
+        };
+        assert_eq!(account_key(&claude("a")), account_key(&claude("a")));
+        assert_ne!(account_key(&claude("a")), account_key(&claude("b")));
+        // Codex keys on the account, not the (renewed) token.
+        let codex = |token: &str, account: &str| Fetch::Codex {
+            token: token.into(),
+            account_id: account.into(),
+        };
+        assert_eq!(
+            account_key(&codex("old", "acct_1")),
+            account_key(&codex("renewed", "acct_1"))
+        );
+        assert_ne!(
+            account_key(&codex("t", "acct_1")),
+            account_key(&codex("t", "acct_2"))
+        );
+
+        // A new Claude sign-in starts empty; the same one keeps its windows.
+        use super::starting_for;
+        use std::collections::HashMap;
+        let previous = UsageState::Loaded {
+            cards: vec![card(
+                "anthropic",
+                CardState::Ready(usage("anthropic", 40.0)),
+            )],
+            others: Vec::new(),
+            empty: UsageEmpty::SignedIn,
+        };
+        let keys =
+            |token: &str| HashMap::from([("anthropic".to_string(), account_key(&claude(token)))]);
+        let switched = starting_for(
+            &previous,
+            &keys("a"),
+            &keys("b"),
+            card("anthropic", CardState::Loading),
+        );
+        assert_eq!(switched.state, CardState::Loading);
+        assert!(matches!(
+            super::settled(&switched.state, CardState::Failed("x".into())),
+            CardState::Failed(_)
+        ));
+        let same = starting_for(
+            &previous,
+            &keys("a"),
+            &keys("a"),
+            card("anthropic", CardState::Loading),
+        );
+        assert_eq!(
+            same.state,
+            CardState::Pending(Some(usage("anthropic", 40.0)))
+        );
+    }
+
+    #[test]
     fn osdy_cards_win_and_shell_fills_the_rest() {
         let osdy = vec![
             card("anthropic", CardState::Ready(usage("anthropic", 40.0))),
             card("openai-codex", CardState::SignIn("expired".into())),
+            card("nan", CardState::SignIn("rejected".into())),
         ];
         let shell = vec![
             card("claude", CardState::Ready(usage("claude", 90.0))),
+            card(
+                "claude-bridge",
+                CardState::Ready(usage("claude-bridge", 91.0)),
+            ),
             card("codex", CardState::Ready(usage("codex", 10.0))),
+            card("nan", CardState::Unavailable),
             card("copilot", CardState::Unavailable),
         ];
         let merged = merge_cards(osdy, shell);
         let ids: Vec<&str> = merged.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["anthropic", "codex", "copilot"]);
+        // Every Shell card of a subscription Osdy Usage has windows for goes;
+        // a Shell card without windows never hides Osdy Usage's message.
+        assert_eq!(ids, ["anthropic", "codex", "nan", "copilot"]);
         assert_eq!(merged[0].state, CardState::Ready(usage("anthropic", 40.0)));
+        assert!(matches!(merged[2].state, CardState::SignIn(_)));
     }
 
     #[test]
