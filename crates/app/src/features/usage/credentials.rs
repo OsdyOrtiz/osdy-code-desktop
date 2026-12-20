@@ -49,6 +49,9 @@ pub(super) enum Fetch {
         token: String,
         account_id: String,
     },
+    Claude {
+        token: String,
+    },
     Nan {
         key: String,
         env: HashMap<String, String>,
@@ -145,15 +148,42 @@ pub(super) fn discover(auth: &Map<String, Value>, now: i64) -> Discovery {
             ),
         }
     }
-    if auth.contains_key(ANTHROPIC_PROVIDER) {
-        card(
-            ANTHROPIC_PROVIDER,
-            CardState::Note(
-                "Claude reports its 5h and weekly windows only in response headers, so they are available while chatting in the terminal UI."
-                    .into(),
+    if let Some(cred) = auth.get(ANTHROPIC_PROVIDER).and_then(Value::as_object) {
+        let token = cred
+            .get("access")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty());
+        let expires = cred.get("expires").and_then(Value::as_f64);
+        match (cred.get("type").and_then(Value::as_str), token) {
+            (Some("oauth"), None) => card(
+                ANTHROPIC_PROVIDER,
+                CardState::SignIn("No access token stored — sign in again.".into()),
+                None,
             ),
-            None,
-        );
+            // The app never refreshes the token: `auth.json` belongs to Gentle Shell.
+            (Some("oauth"), Some(_)) if expires.is_some_and(|at| (at as i64) < now) => card(
+                ANTHROPIC_PROVIDER,
+                CardState::SignIn(
+                    "The Claude token expired — a chat turn or subagent run with Claude refreshes it."
+                        .into(),
+                ),
+                None,
+            ),
+            (Some("oauth"), Some(token)) => card(
+                ANTHROPIC_PROVIDER,
+                CardState::Loading,
+                Some(Fetch::Claude {
+                    token: token.to_string(),
+                }),
+            ),
+            _ => card(
+                ANTHROPIC_PROVIDER,
+                CardState::Note(
+                    "API key credential — subscription usage needs a Claude sign-in.".into(),
+                ),
+                None,
+            ),
+        }
     }
     if let Some(cred) = auth.get(NAN_PROVIDER).and_then(Value::as_object) {
         let key = cred
@@ -391,12 +421,30 @@ mod tests {
             !states[1].1 && matches!(states[1].2, CardState::SignIn(_)),
             "expired tokens are not fetched"
         );
-        assert!(matches!(
-            states[2],
-            ("anthropic", false, CardState::Note(_))
-        ));
+        assert!(matches!(states[2], ("anthropic", true, CardState::Loading)));
+        assert!(matches!(&discovery.cards[2].1, Some(Fetch::Claude { token }) if token == "a"));
         assert!(matches!(states[3], ("nan", true, CardState::Loading)));
         assert_eq!(discovery.others, vec!["openrouter".to_string()]);
+
+        // Claude: an expired sign-in or an API key is never fetched.
+        let claude = |cred: serde_json::Value| {
+            let auth = json!({ "anthropic": cred });
+            let mut cards = discover(auth.as_object().unwrap(), NOW).cards;
+            let (card, fetch) = cards.remove(0);
+            (card.state, fetch.is_some())
+        };
+        assert!(matches!(
+            claude(json!({ "type": "oauth", "access": "a", "expires": NOW - 1 })),
+            (CardState::SignIn(_), false)
+        ));
+        assert!(matches!(
+            claude(json!({ "type": "oauth", "access": "" })),
+            (CardState::SignIn(_), false)
+        ));
+        assert!(matches!(
+            claude(json!({ "type": "api_key", "key": "k" })),
+            (CardState::Note(_), false)
+        ));
 
         let env = HashMap::from([("NAN_KEY".to_string(), "secret".to_string())]);
         assert_eq!(

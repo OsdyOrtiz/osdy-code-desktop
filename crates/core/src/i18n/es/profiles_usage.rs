@@ -669,8 +669,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The token carries no ChatGPT account id — sign in again." => {
             "El token no contiene un ID de cuenta de ChatGPT. Vuelve a iniciar sesión."
         }
-        "Claude reports its 5h and weekly windows only in response headers, so they are available while chatting in the terminal UI." => {
-            "Claude solo informa sus períodos de 5 horas y semanales en los encabezados de respuesta, así que están disponibles al conversar en la terminal."
+        "API key credential — subscription usage needs a Claude sign-in." => {
+            "Credencial de API key: para ver el uso de la suscripción, inicia sesión en Claude."
+        }
+        "The Claude token expired — a chat turn or subagent run with Claude refreshes it." => {
+            "El token de Claude venció. Un mensaje de chat o un subagente con Claude lo renueva."
+        }
+        "Claude reported no rate-limit windows for this plan." => {
+            "Claude no informó períodos con límites de uso para este plan."
+        }
+        "Claude rejected the stored token — sign in again." => {
+            "Claude rechazó el token guardado. Vuelve a iniciar sesión."
         }
         "No NaN API key stored." => "No hay una API key de NaN guardada.",
         "{detail} is not a JSON object." => "{detail} no es un objeto JSON.",
