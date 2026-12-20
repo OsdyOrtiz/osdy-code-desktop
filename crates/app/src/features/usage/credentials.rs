@@ -389,20 +389,20 @@ fn read_until(
     }
     let mut text = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
+    // The deadline bounds the whole read, also a helper that never stops
+    // writing.
+    while std::time::Instant::now() < deadline {
         match stdout.read(&mut chunk) {
             Ok(0) => return Some(text),
             Ok(read) => text.extend_from_slice(&chunk[..read]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    && std::time::Instant::now() < deadline =>
-            {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25))
             }
             Err(_) => return None,
         }
     }
+    None
 }
 
 /// Elsewhere a reader thread waits for the pipe; the caller stops waiting at
@@ -593,6 +593,11 @@ mod tests {
             assert_eq!(run_key_command(&command, Duration::from_secs(1)), None);
             std::thread::sleep(Duration::from_secs(3));
             assert!(!late.exists(), "the pipe was closed on timeout");
+
+            // A helper that never stops writing is cut off at the deadline.
+            let started = Instant::now();
+            assert_eq!(run_key_command("yes", Duration::from_secs(1)), None);
+            assert!(started.elapsed() < Duration::from_secs(3));
         }
         assert_eq!(run_key_command("exit 1", Duration::from_secs(5)), None);
     }
