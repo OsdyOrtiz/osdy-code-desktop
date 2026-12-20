@@ -317,8 +317,9 @@ pub(super) fn resolve_config_value(config: &str, env: &HashMap<String, String>) 
 /// Run a `!command` key and read its stdout, giving up after `timeout` in
 /// total — also when the command exits but something it started in the
 /// background keeps its stdout open. On macOS and Linux the command runs in
-/// its own process group, which is ended on timeout so nothing it started
-/// keeps the reader thread alive.
+/// its own process group, which is ended on timeout so what it started
+/// there does not keep the reader thread alive (a helper that leaves the
+/// group, or any helper on Windows, can until it closes its output).
 fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
     use std::io::Read as _;
     use std::process::Stdio;
@@ -346,6 +347,26 @@ fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
         let _ = sender.send(text);
     });
     let started = std::time::Instant::now();
+    // Read to the end first and reap the command only after: until it is
+    // reaped its id stays reserved, so ending its group never reaches
+    // another process.
+    let give_up = |child: &mut std::process::Child| {
+        end_group(child);
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let text = loop {
+        match output.try_recv() {
+            Ok(text) => break text,
+            Err(std::sync::mpsc::TryRecvError::Empty) if started.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            _ => {
+                give_up(&mut child);
+                return None;
+            }
+        }
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -353,18 +374,10 @@ fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
                 std::thread::sleep(Duration::from_millis(25))
             }
             _ => {
-                end_group(&child);
-                let _ = child.kill();
-                let _ = child.wait();
+                give_up(&mut child);
                 return None;
             }
         }
-    };
-    let Ok(text) = output.recv_timeout(timeout.saturating_sub(started.elapsed())) else {
-        // Something the command started still holds its stdout open, so
-        // the group (whose id stays reserved while it has members) exists.
-        end_group(&child);
-        return None;
     };
     if !status.success() {
         return None;
@@ -375,7 +388,8 @@ fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
 /// End the key command's process group (see [`run_key_command`]).
 fn end_group(child: &std::process::Child) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    // SAFETY: the group was created for this command by `process_group(0)`.
+    // SAFETY: the group was created for this command by `process_group(0)`
+    // and its leader is not reaped yet, so the id is still this group's.
     unsafe {
         libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
     }
