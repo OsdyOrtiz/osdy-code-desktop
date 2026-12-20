@@ -28,13 +28,13 @@ use crate::features::session::{
 
 mod credentials;
 mod fetch;
+pub(crate) mod osdy;
 mod remote;
 mod shell_stats;
 mod stats;
 mod view;
 
-use credentials::{CardState, ProviderCard, discover, read_auth};
-use fetch::run_fetch;
+use credentials::{CardState, ProviderCard};
 use stats::{MAX_SESSION_BYTES, StatsData, forget_sessions, load_sessions};
 
 pub(crate) use remote::report as remote_report;
@@ -76,7 +76,7 @@ enum StatsColumn {
     Share,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum UsageState {
     Loading,
     Failed(UsageText),
@@ -126,7 +126,7 @@ impl UsageText {
 /// What the Subscription tab shows when there are no provider cards.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UsageEmpty {
-    /// Legacy path: no provider is signed in (`auth.json` has nothing).
+    /// Osdy Usage: no provider is signed in (`auth.json` has nothing).
     SignedIn,
     /// RPC path: the server reported no subscription usage/providers yet.
     Reported,
@@ -187,8 +187,8 @@ struct ShellStats {
     offset: Option<i64>,
 }
 
-/// Where the Subscription tab gets its data: the session's subscription RPC
-/// slice, or the legacy `auth.json` + provider API path.
+/// Whether the Subscription tab adds the session's subscription RPC report to
+/// Osdy Usage (`Rpc`), or shows Osdy Usage alone (`Legacy`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UsageMode {
     Rpc,
@@ -339,7 +339,8 @@ pub struct UsageView {
     /// Local stats from Gentle Shell, when that is their source.
     shell_stats: ShellStats,
     _session_sub: Option<Subscription>,
-    _usage_task: Task<()>,
+    /// Re-renders the Subscription tab whenever Osdy Usage changes.
+    _osdy_sub: Option<Subscription>,
     _stats_task: Task<()>,
     /// Set when the view drops, so a load still running frees what it read.
     closed: Arc<AtomicBool>,
@@ -363,6 +364,8 @@ impl UsageView {
         if let Some(session) = &session {
             this._session_sub = Some(cx.observe(session, |this, _, cx| this.session_changed(cx)));
         }
+        this._osdy_sub =
+            Some(cx.observe_global::<osdy::OsdyUsage>(|this, cx| this.apply_usage(cx)));
         this.refresh_usage(cx);
         this
     }
@@ -384,7 +387,7 @@ impl UsageView {
                 offset: None,
             },
             _session_sub: None,
-            _usage_task: Task::ready(()),
+            _osdy_sub: None,
             _stats_task: Task::ready(()),
             closed: Arc::default(),
         }
@@ -406,38 +409,35 @@ impl UsageView {
     }
 
     /// The Subscription tab opened (or a session's capabilities just became
-    /// known): decide RPC vs legacy, then load once.
+    /// known): read Osdy Usage (throttled) and, when the session's Shell
+    /// offers it, seed its report once.
     fn refresh_usage(&mut self, cx: &mut Context<Self>) {
         self.mode = self.usage_mode(cx);
-        if self.mode == UsageMode::Rpc {
-            if let Some(session) = self.session.clone() {
-                session.update(cx, |session, cx| session.subscription_seed(cx));
-            }
-            self.apply_rpc_snapshot(cx);
-        } else {
-            self.refresh_usage_legacy(cx);
+        osdy::refresh(false, cx);
+        if self.mode == UsageMode::Rpc
+            && let Some(session) = self.session.clone()
+        {
+            session.update(cx, |session, cx| session.subscription_seed(cx));
         }
+        self.apply_usage(cx);
     }
 
-    /// The refresh button: RPC refreshes over `refresh_subscription_usage`;
-    /// the legacy path re-fetches directly.
+    /// The refresh button: Osdy Usage reads every provider again at once, and
+    /// the Shell refreshes its report over `refresh_subscription_usage`.
     fn reload_usage(&mut self, cx: &mut Context<Self>) {
         self.mode = self.usage_mode(cx);
-        if self.mode == UsageMode::Rpc {
-            if let Some(session) = self.session.clone() {
-                session.update(cx, |session, cx| session.subscription_refresh(cx));
-            }
-            self.apply_rpc_snapshot(cx);
-        } else {
-            self.refresh_usage_legacy(cx);
+        osdy::refresh(true, cx);
+        if self.mode == UsageMode::Rpc
+            && let Some(session) = self.session.clone()
+        {
+            session.update(cx, |session, cx| session.subscription_refresh(cx));
         }
+        self.apply_usage(cx);
     }
 
-    /// The owning session's subscription slice changed: re-read the RPC
-    /// snapshot. A server `unsupported_method` switches to the legacy path at
-    /// once (running its refresh exactly once); every other RPC error stays on
-    /// the RPC path. The legacy path never runs from here once it is active,
-    /// so a turn never re-reads `auth.json`.
+    /// The owning session's subscription slice changed: re-read its report.
+    /// A server `unsupported_method` leaves Osdy Usage alone for good; every
+    /// other RPC error stays on the RPC path.
     fn session_changed(&mut self, cx: &mut Context<Self>) {
         self.shell_stats_changed(cx);
         let legacy = match &self.session {
@@ -447,7 +447,7 @@ impl UsageView {
         match usage_action(self.mode, legacy) {
             UsageAction::SwitchLegacy => {
                 self.mode = UsageMode::Legacy;
-                self.refresh_usage_legacy(cx);
+                self.apply_usage(cx);
             }
             UsageAction::Rpc => {
                 self.mode = UsageMode::Rpc;
@@ -455,94 +455,30 @@ impl UsageView {
                     // Capabilities may just have arrived; seed is idempotent.
                     session.update(cx, |session, cx| session.subscription_seed(cx));
                 }
-                self.apply_rpc_snapshot(cx);
+                self.apply_usage(cx);
             }
             UsageAction::StayLegacy => {}
         }
     }
 
-    /// Render the session's subscription snapshot into `self.usage`. When the
-    /// RPC path has providers, they win (last good data); a whole-request
-    /// failure only replaces the cards when there is nothing else to show.
-    fn apply_rpc_snapshot(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = &self.session else {
-            return;
+    /// Render Osdy Usage merged with the session's Shell report into
+    /// `self.usage`: Osdy Usage's windows win, the Shell fills in the rest.
+    fn apply_usage(&mut self, cx: &mut Context<Self>) {
+        let rpc = match (&self.session, self.mode) {
+            (Some(session), UsageMode::Rpc) => {
+                let snapshot = session.read(cx).subscription_snapshot();
+                Some(rpc_usage_state(
+                    snapshot.not_ready,
+                    snapshot.pending,
+                    &snapshot.providers,
+                    snapshot.error.clone(),
+                    now_ms(),
+                ))
+            }
+            _ => None,
         };
-        let snapshot = session.read(cx).subscription_snapshot();
-        self.usage = rpc_usage_state(
-            snapshot.not_ready,
-            snapshot.pending,
-            &snapshot.providers,
-            snapshot.error.clone(),
-            now_ms(),
-        );
+        self.usage = osdy::combined(osdy::usage(cx), rpc);
         cx.notify();
-    }
-
-    /// The legacy `auth.json` + provider API path, unchanged from before. It
-    /// runs only when there is no agent session, or its capabilities are known
-    /// not to offer the subscription methods.
-    fn refresh_usage_legacy(&mut self, cx: &mut Context<Self>) {
-        self.usage = UsageState::Loading;
-        cx.notify();
-        let auth_path = pi_rpc::resolve_homes().agent.join("auth.json");
-        self._usage_task = cx.spawn(async move |this, cx| {
-            let now = now_ms();
-            let discovery = cx
-                .background_executor()
-                .spawn(async move { read_auth(&auth_path).map(|auth| discover(&auth, now)) })
-                .await;
-            let discovery = match discovery {
-                Ok(discovery) => discovery,
-                Err(error) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.usage = UsageState::Failed(error);
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-            let mut pending = Vec::new();
-            let mut cards = Vec::new();
-            for (card, fetch) in discovery.cards {
-                if let Some(fetch) = fetch {
-                    let id = card.id.clone();
-                    pending.push((
-                        id,
-                        cx.background_executor()
-                            .spawn(async move { run_fetch(fetch, now) }),
-                    ));
-                }
-                cards.push(card);
-            }
-            if this
-                .update(cx, |this, cx| {
-                    this.usage = UsageState::Loaded {
-                        cards,
-                        others: discovery.others,
-                        empty: UsageEmpty::SignedIn,
-                    };
-                    cx.notify();
-                })
-                .is_err()
-            {
-                return;
-            }
-            for (id, task) in pending {
-                let state = task.await;
-                let updated = this.update(cx, |this, cx| {
-                    if let UsageState::Loaded { cards, .. } = &mut this.usage
-                        && let Some(card) = cards.iter_mut().find(|c| c.id == id)
-                    {
-                        card.state = state;
-                    }
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    return;
-                }
-            }
-        });
     }
 
     /// Load Local stats afresh (first shown, or the refresh button): from

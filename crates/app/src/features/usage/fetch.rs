@@ -2,13 +2,16 @@
 
 use std::time::Duration;
 
-use gentle_core::usage::subscription::{group_usage_limits, parse_codex_usage, parse_nan_quota};
+use gentle_core::usage::subscription::{
+    group_usage_limits, parse_claude_usage, parse_codex_usage, parse_nan_quota,
+};
 use serde_json::Value;
 
 use super::UsageText;
 use super::credentials::{CardState, Fetch, resolve_config_value};
 
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const NAN_QUOTA_URL: &str = "https://cloud-api.nan.builders/api/usage/quota";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -70,6 +73,34 @@ pub(super) fn run_fetch(fetch: Fetch, now: i64) -> CardState {
                 }
                 Ok((401 | 403, None)) => {
                     CardState::SignIn("ChatGPT rejected the stored token — sign in again.".into())
+                }
+                Ok((status, None)) => CardState::Failed(UsageText::HttpStatus(
+                    "Usage request failed (HTTP {detail}).",
+                    status,
+                )),
+                Err(error) => CardState::Failed(error),
+            }
+        }
+        Fetch::Claude { token } => {
+            let bearer = format!("Bearer {token}");
+            let headers = [
+                ("Authorization", bearer.as_str()),
+                ("anthropic-beta", "oauth-2025-04-20"),
+                ("Accept", "application/json"),
+            ];
+            match get_json(&agent, CLAUDE_USAGE_URL, &headers) {
+                Ok((_, Some(json))) => {
+                    let usage = parse_claude_usage(&json, now);
+                    if usage.limits.is_empty() {
+                        CardState::Note(
+                            "Claude reported no rate-limit windows for this plan.".into(),
+                        )
+                    } else {
+                        CardState::Ready(usage)
+                    }
+                }
+                Ok((401 | 403, None)) => {
+                    CardState::SignIn("Claude rejected the stored token — sign in again.".into())
                 }
                 Ok((status, None)) => CardState::Failed(UsageText::HttpStatus(
                     "Usage request failed (HTTP {detail}).",

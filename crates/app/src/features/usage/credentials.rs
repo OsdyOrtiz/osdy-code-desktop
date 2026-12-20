@@ -49,6 +49,9 @@ pub(super) enum Fetch {
         token: String,
         account_id: String,
     },
+    Claude {
+        token: String,
+    },
     Nan {
         key: String,
         env: HashMap<String, String>,
@@ -145,15 +148,42 @@ pub(super) fn discover(auth: &Map<String, Value>, now: i64) -> Discovery {
             ),
         }
     }
-    if auth.contains_key(ANTHROPIC_PROVIDER) {
-        card(
-            ANTHROPIC_PROVIDER,
-            CardState::Note(
-                "Claude reports its 5h and weekly windows only in response headers, so they are available while chatting in the terminal UI."
-                    .into(),
+    if let Some(cred) = auth.get(ANTHROPIC_PROVIDER).and_then(Value::as_object) {
+        let token = cred
+            .get("access")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty());
+        let expires = cred.get("expires").and_then(Value::as_f64);
+        match (cred.get("type").and_then(Value::as_str), token) {
+            (Some("oauth"), None) => card(
+                ANTHROPIC_PROVIDER,
+                CardState::SignIn("No access token stored — sign in again.".into()),
+                None,
             ),
-            None,
-        );
+            // The app never refreshes the token: `auth.json` belongs to Gentle Shell.
+            (Some("oauth"), Some(_)) if expires.is_some_and(|at| (at as i64) <= now) => card(
+                ANTHROPIC_PROVIDER,
+                CardState::SignIn(
+                    "The Claude token expired — a chat turn or subagent run with Claude refreshes it."
+                        .into(),
+                ),
+                None,
+            ),
+            (Some("oauth"), Some(token)) => card(
+                ANTHROPIC_PROVIDER,
+                CardState::Loading,
+                Some(Fetch::Claude {
+                    token: token.to_string(),
+                }),
+            ),
+            _ => card(
+                ANTHROPIC_PROVIDER,
+                CardState::Note(
+                    "API key credential — subscription usage needs a Claude sign-in.".into(),
+                ),
+                None,
+            ),
+        }
     }
     if let Some(cred) = auth.get(NAN_PROVIDER).and_then(Value::as_object) {
         let key = cred
@@ -278,9 +308,18 @@ fn resolve_template(config: &str, env: &HashMap<String, String>) -> Option<Strin
 
 /// `!command` runs through the shell (stdout, trimmed); anything else is a template.
 pub(super) fn resolve_config_value(config: &str, env: &HashMap<String, String>) -> Option<String> {
-    let Some(command) = config.strip_prefix('!') else {
-        return resolve_template(config, env).filter(|v| !v.is_empty());
-    };
+    match config.strip_prefix('!') {
+        Some(command) => run_key_command(command, COMMAND_TIMEOUT),
+        None => resolve_template(config, env).filter(|v| !v.is_empty()),
+    }
+}
+
+/// Run a `!command` key and read its stdout, giving up after `timeout` in
+/// total — also when the command exits but something it started in the
+/// background keeps its stdout open. On macOS and Linux the command runs in
+/// its own process group, ended on timeout, and its output is read without
+/// a thread ([`read_until`]).
+fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
     use std::process::Stdio;
     #[cfg(windows)]
     let mut cmd = pi_rpc::command("cmd");
@@ -290,31 +329,111 @@ pub(super) fn resolve_config_value(config: &str, env: &HashMap<String, String>) 
     let mut cmd = pi_rpc::command("sh");
     #[cfg(not(windows))]
     cmd.args(["-c", command]);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let stdout = child.stdout.take()?;
     let started = std::time::Instant::now();
-    loop {
+    // Read to the end first and reap the command only after: until it is
+    // reaped its id stays reserved, so ending its group never reaches
+    // another process.
+    let give_up = |child: &mut std::process::Child| {
+        end_group(child);
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(text) = read_until(stdout, started + timeout) else {
+        give_up(&mut child);
+        return None;
+    };
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < COMMAND_TIMEOUT => {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(25))
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                give_up(&mut child);
                 return None;
             }
         }
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
+    };
+    if !status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string()).filter(|v| !v.is_empty())
+    Some(String::from_utf8_lossy(&text).trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Read a key command's stdout to the end, or `None` once `deadline`
+/// passes. On macOS and Linux the pipe is read without blocking, so giving up
+/// closes it and leaves nothing behind, whoever still holds its other end.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_until(
+    mut stdout: std::process::ChildStdout,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fd` is the open pipe `stdout` owns for this whole function.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return None;
+        }
+    }
+    let mut text = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // The deadline bounds the whole read, also a helper that never stops
+    // writing.
+    while std::time::Instant::now() < deadline {
+        match stdout.read(&mut chunk) {
+            Ok(0) => return Some(text),
+            Ok(read) => text.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Elsewhere a reader thread waits for the pipe; the caller stops waiting at
+/// `deadline`, though the thread lasts while something holds the pipe open.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_until(
+    mut stdout: std::process::ChildStdout,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let (sender, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.read_to_end(&mut text);
+        let _ = sender.send(text);
+    });
+    output
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .ok()
+}
+
+/// End the key command's process group (see [`run_key_command`]).
+fn end_group(child: &std::process::Child) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    // SAFETY: the group was created for this command by `process_group(0)`
+    // and its leader is not reaped yet, so the id is still this group's.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = child;
 }
 
 pub(super) fn read_auth(path: &Path) -> Result<Map<String, Value>, super::UsageText> {
@@ -391,12 +510,30 @@ mod tests {
             !states[1].1 && matches!(states[1].2, CardState::SignIn(_)),
             "expired tokens are not fetched"
         );
-        assert!(matches!(
-            states[2],
-            ("anthropic", false, CardState::Note(_))
-        ));
+        assert!(matches!(states[2], ("anthropic", true, CardState::Loading)));
+        assert!(matches!(&discovery.cards[2].1, Some(Fetch::Claude { token }) if token == "a"));
         assert!(matches!(states[3], ("nan", true, CardState::Loading)));
         assert_eq!(discovery.others, vec!["openrouter".to_string()]);
+
+        // Claude: an expired sign-in or an API key is never fetched.
+        let claude = |cred: serde_json::Value| {
+            let auth = json!({ "anthropic": cred });
+            let mut cards = discover(auth.as_object().unwrap(), NOW).cards;
+            let (card, fetch) = cards.remove(0);
+            (card.state, fetch.is_some())
+        };
+        assert!(matches!(
+            claude(json!({ "type": "oauth", "access": "a", "expires": NOW })),
+            (CardState::SignIn(_), false)
+        ));
+        assert!(matches!(
+            claude(json!({ "type": "oauth", "access": "" })),
+            (CardState::SignIn(_), false)
+        ));
+        assert!(matches!(
+            claude(json!({ "type": "api_key", "key": "k" })),
+            (CardState::Note(_), false)
+        ));
 
         let env = HashMap::from([("NAN_KEY".to_string(), "secret".to_string())]);
         assert_eq!(
@@ -415,5 +552,53 @@ mod tests {
             resolve_config_value("plain", &env).as_deref(),
             Some("plain")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_command_never_waits_past_its_timeout() {
+        use super::run_key_command;
+        use std::time::{Duration, Instant};
+        assert_eq!(
+            run_key_command("echo key", Duration::from_secs(5)).as_deref(),
+            Some("key")
+        );
+        // The command exits, but a background child keeps its stdout open.
+        let started = Instant::now();
+        assert_eq!(
+            run_key_command("sleep 30 & echo key", Duration::from_secs(1)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // The timeout ends what the command left running.
+        let marker = std::env::temp_dir().join(format!("osdy-key-group-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let command = format!("(sleep 2; touch '{}') & echo key", marker.display());
+        assert_eq!(run_key_command(&command, Duration::from_secs(1)), None);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "the background child was ended");
+
+        // A helper in its own session outlives the group; giving up still
+        // closes the pipe, so its late write fails.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let late =
+                std::env::temp_dir().join(format!("osdy-key-session-{}", std::process::id()));
+            let _ = std::fs::remove_file(&late);
+            let command = format!(
+                "perl -e 'use POSIX; if (fork() == 0) {{ POSIX::setsid(); $| = 1; sleep 2; open(F, \">{}\") if print \"x\"; exit }}'; echo key",
+                late.display()
+            );
+            assert_eq!(run_key_command(&command, Duration::from_secs(1)), None);
+            std::thread::sleep(Duration::from_secs(3));
+            assert!(!late.exists(), "the pipe was closed on timeout");
+
+            // A helper that never stops writing is cut off at the deadline.
+            let started = Instant::now();
+            assert_eq!(run_key_command("yes", Duration::from_secs(1)), None);
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+        assert_eq!(run_key_command("exit 1", Duration::from_secs(5)), None);
     }
 }

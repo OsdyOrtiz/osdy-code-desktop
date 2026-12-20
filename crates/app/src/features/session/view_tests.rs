@@ -95,12 +95,12 @@ fn the_phone_sees_the_composer_bar(cx: &mut TestAppContext) {
         images: true,
     };
     let (view, cx) = tab(cx);
-    view.update(cx, |view, _| {
+    view.update(cx, |view, cx| {
         view.usage.context_test_ready = false;
         view.usage.context_stats_received = false;
         // No model and no context ring yet.
         assert_eq!(
-            serde_json::to_value(view.remote_composer()).unwrap(),
+            serde_json::to_value(view.remote_composer(cx)).unwrap(),
             json!({"models": [], "model": null, "compacting": false})
         );
         view.usage.context_test_ready = true;
@@ -119,7 +119,7 @@ fn the_phone_sees_the_composer_bar(cx: &mut TestAppContext) {
         view.usage.context_estimated = true;
         view.usage.compacting = true;
         assert_eq!(
-            serde_json::to_value(view.remote_composer()).unwrap(),
+            serde_json::to_value(view.remote_composer(cx)).unwrap(),
             json!({
                 // The picker's order: the current model first.
                 "models": [
@@ -139,7 +139,7 @@ fn the_phone_sees_the_composer_bar(cx: &mut TestAppContext) {
         view.usage.context_window = Some(200_000);
         view.usage.context_tokens = None;
         view.usage.context_estimated = false;
-        let composer = serde_json::to_value(view.remote_composer()).unwrap();
+        let composer = serde_json::to_value(view.remote_composer(cx)).unwrap();
         assert_eq!(composer.get("thinkingLevels"), None);
         assert_eq!(composer.get("thinkingLevel"), None);
         assert_eq!(
