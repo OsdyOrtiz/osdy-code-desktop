@@ -25,10 +25,6 @@ use super::{UsageEmpty, UsageState, now_ms};
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The shortest gap between two automatic reads (a manual one skips it).
 const MIN_GAP: Duration = Duration::from_secs(60);
-/// A read still running after this long is given up on, so a stuck
-/// `!command` key never stops Osdy Usage for good (each request already
-/// gives up after 20 s, each command after 10 s).
-const READ_LIMIT: Duration = Duration::from_secs(2 * 60);
 
 pub struct OsdyUsage {
     usage: UsageState,
@@ -75,11 +71,7 @@ pub(crate) fn refresh(force: bool, cx: &mut App) {
         return;
     };
     let now = Instant::now();
-    let running = osdy.reading
-        && osdy
-            .last_read
-            .is_some_and(|last| now.duration_since(last) < READ_LIMIT);
-    if running
+    if osdy.reading
         || (!force
             && osdy
                 .last_read
@@ -174,7 +166,13 @@ fn account_key(fetch: &Fetch) -> u64 {
     match fetch {
         Fetch::Codex { account_id, .. } => ("codex", account_id).hash(&mut hasher),
         Fetch::Claude { token } => ("claude", token).hash(&mut hasher),
-        Fetch::Nan { key, .. } => ("nan", key).hash(&mut hasher),
+        Fetch::Nan { key, env } => {
+            ("nan", key).hash(&mut hasher);
+            // A `$VAR` key resolves through its stored env.
+            let mut env: Vec<_> = env.iter().collect();
+            env.sort();
+            env.hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -194,6 +192,7 @@ fn last_good(state: &CardState) -> Option<&ProviderUsage> {
         | CardState::Stale(Some(usage)) => Some(usage),
         _ => None,
     }
+    .filter(|usage| usage.limits.iter().any(|limit| !limit.windows.is_empty()))
 }
 
 /// A card about to be read, kept only from the same account's last read.
@@ -485,6 +484,14 @@ mod tests {
             account_key(&codex("t", "acct_2"))
         );
 
+        // A NaN `$VAR` key is another account when its stored value changes.
+        let nan = |value: &str| Fetch::Nan {
+            key: "$NAN_KEY".into(),
+            env: std::collections::HashMap::from([("NAN_KEY".into(), value.into())]),
+        };
+        assert_ne!(account_key(&nan("k1")), account_key(&nan("k2")));
+        assert_eq!(account_key(&nan("k1")), account_key(&nan("k1")));
+
         // A new Claude sign-in starts empty; the same one keeps its windows.
         use super::starting_for;
         use std::collections::HashMap;
@@ -545,6 +552,22 @@ mod tests {
         assert_eq!(ids, ["anthropic", "codex", "nan", "copilot"]);
         assert_eq!(merged[0].state, CardState::Ready(usage("anthropic", 40.0)));
         assert!(matches!(merged[2].state, CardState::SignIn(_)));
+
+        // A Shell card that is ready but reports no windows hides nothing.
+        let empty = ProviderUsage {
+            limits: vec![UsageLimit {
+                name: "claude".into(),
+                windows: Vec::new(),
+                limit_reached: false,
+            }],
+            ..usage("claude", 0.0)
+        };
+        let merged = merge_cards(
+            vec![card("anthropic", CardState::SignIn("expired".into()))],
+            vec![card("claude", CardState::Ready(empty))],
+        );
+        assert_eq!(merged.len(), 1);
+        assert!(matches!(merged[0].state, CardState::SignIn(_)));
     }
 
     #[test]

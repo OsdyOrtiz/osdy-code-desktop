@@ -308,9 +308,17 @@ fn resolve_template(config: &str, env: &HashMap<String, String>) -> Option<Strin
 
 /// `!command` runs through the shell (stdout, trimmed); anything else is a template.
 pub(super) fn resolve_config_value(config: &str, env: &HashMap<String, String>) -> Option<String> {
-    let Some(command) = config.strip_prefix('!') else {
-        return resolve_template(config, env).filter(|v| !v.is_empty());
-    };
+    match config.strip_prefix('!') {
+        Some(command) => run_key_command(command, COMMAND_TIMEOUT),
+        None => resolve_template(config, env).filter(|v| !v.is_empty()),
+    }
+}
+
+/// Run a `!command` key and read its stdout, giving up after `timeout` in
+/// total — also when the command exits but something it started in the
+/// background keeps its stdout open.
+fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
+    use std::io::Read as _;
     use std::process::Stdio;
     #[cfg(windows)]
     let mut cmd = pi_rpc::command("cmd");
@@ -326,11 +334,18 @@ pub(super) fn resolve_config_value(config: &str, env: &HashMap<String, String>) 
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.read_to_end(&mut text);
+        let _ = sender.send(text);
+    });
     let started = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < COMMAND_TIMEOUT => {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(25))
             }
             _ => {
@@ -339,12 +354,14 @@ pub(super) fn resolve_config_value(config: &str, env: &HashMap<String, String>) 
                 return None;
             }
         }
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
+    };
+    let text = output
+        .recv_timeout(timeout.saturating_sub(started.elapsed()))
+        .ok()?;
+    if !status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string()).filter(|v| !v.is_empty())
+    Some(String::from_utf8_lossy(&text).trim().to_string()).filter(|v| !v.is_empty())
 }
 
 pub(super) fn read_auth(path: &Path) -> Result<Map<String, Value>, super::UsageText> {
@@ -368,7 +385,7 @@ pub(super) fn read_auth(path: &Path) -> Result<Map<String, Value>, super::UsageT
 
 #[cfg(test)]
 mod tests {
-    use super::{CardState, Fetch, discover, resolve_config_value};
+    use super::{CardState, Fetch, discover, resolve_config_value, run_key_command};
     use gentle_core::usage::subscription::account_id_from_token;
     use serde_json::json;
     use std::collections::HashMap;
@@ -463,5 +480,23 @@ mod tests {
             resolve_config_value("plain", &env).as_deref(),
             Some("plain")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_command_never_waits_past_its_timeout() {
+        use std::time::{Duration, Instant};
+        assert_eq!(
+            run_key_command("echo key", Duration::from_secs(5)).as_deref(),
+            Some("key")
+        );
+        // The command exits, but a background child keeps its stdout open.
+        let started = Instant::now();
+        assert_eq!(
+            run_key_command("sleep 30 & echo key", Duration::from_secs(1)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(run_key_command("exit 1", Duration::from_secs(5)), None);
     }
 }
