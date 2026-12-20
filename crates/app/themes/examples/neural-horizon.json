@@ -1,0 +1,72 @@
+{
+  "name": "Neural Horizon",
+  "bg": "#000000",
+  "text": "#c0caf5",
+  "accent": "#7aa2f7",
+  "vars": {
+    "black": "#090b13",
+    "red": "#f7768e",
+    "green": "#9ece6a",
+    "yellow": "#e0af68",
+    "blue": "#7aa2f7",
+    "magenta": "#bb9af7",
+    "cyan": "#7dcfff",
+    "white": "#c0caf5",
+    "brightBlack": "#616e95",
+    "brightRed": "#ff91a7",
+    "brightGreen": "#b9ed80",
+    "brightYellow": "#ffce85",
+    "brightBlue": "#99baff",
+    "brightMagenta": "#d4baff",
+    "brightCyan": "#a2eaff",
+    "brightWhite": "#e7edff"
+  },
+  "colors": {
+    "text": "white",
+    "accent": "blue",
+    "borderAccent": "magenta",
+    "border": "#273454",
+    "borderMuted": "#121625",
+    "muted": "#929dc9",
+    "dim": "#69759f",
+    "success": "green",
+    "error": "red",
+    "warning": "#e99877",
+    "selectedBg": "#192443",
+    "userMessageBg": "#101524",
+    "customMessageBg": "#0c0916",
+    "toolPendingBg": "#080a12",
+    "toolSuccessBg": "#071311",
+    "toolErrorBg": "#190911",
+    "toolTitle": "cyan",
+    "mdHeading": "magenta",
+    "mdLink": "cyan",
+    "mdCode": "#ff9e64",
+    "toolDiffAdded": "green",
+    "toolDiffRemoved": "red",
+    "toolDiffContext": "#929dc9",
+    "syntaxComment": "#7986ae",
+    "syntaxKeyword": "magenta",
+    "syntaxFunction": "blue",
+    "syntaxVariable": "white",
+    "syntaxString": "green",
+    "syntaxNumber": "#ff9e64",
+    "syntaxType": "#2ac3de",
+    "syntaxOperator": "cyan",
+    "syntaxPunctuation": "#a9b1d6"
+  },
+  "export": {
+    "pageBg": "#000000",
+    "cardBg": "#101524",
+    "infoBg": "#0b1020"
+  },
+  "background": {
+    "scene": "neural-horizon",
+    "sky": [
+      "#000000",
+      "#000000"
+    ],
+    "speed": 1,
+    "veil": 0.48
+  }
+}

@@ -28,6 +28,20 @@ use scene::{STRIDE, Scene, Setup};
 /// The scenes the app ships, adapted from claude-desktop-themes (MIT, see
 /// `themes/scenes/LICENSE`) plus the app's own.
 const SCENES: &[(&str, &str)] = &[
+    (
+        "neural-horizon",
+        concat!(
+            include_str!("../../../themes/scenes/osdy-night.js"),
+            "SCENES['neural-horizon'] = osdyNight(true);"
+        ),
+    ),
+    (
+        "oled-tokyo-night",
+        concat!(
+            include_str!("../../../themes/scenes/osdy-night.js"),
+            "SCENES['oled-tokyo-night'] = osdyNight(false);"
+        ),
+    ),
     ("aurora", include_str!("../../../themes/scenes/aurora.js")),
     ("petals", include_str!("../../../themes/scenes/petals.js")),
     (

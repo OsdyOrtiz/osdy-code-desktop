@@ -551,6 +551,8 @@ pub(crate) fn test_catalog() -> Vec<Theme> {
 const EXAMPLES: &[&str] = &[
     // The default theme ([`DEFAULT_THEME`]): pixel-art Tokyo at night.
     include_str!("../../themes/examples/mapache-neon-tokyo.json"),
+    include_str!("../../themes/examples/neural-horizon.json"),
+    include_str!("../../themes/examples/oled-tokyo-night.json"),
     include_str!("../../themes/examples/aurora.json"),
     include_str!("../../themes/examples/petals.json"),
     include_str!("../../themes/examples/moonlit.json"),
@@ -2263,6 +2265,22 @@ mod tests {
         assert_eq!(theme.background.unwrap().scene.unwrap().name, "koi-pond");
         // Pi themes keep Pi's format only.
         assert_ne!(parse_pi_theme(text, Source::Pi, None).unwrap().bg, 0x11332d);
+    }
+
+    #[test]
+    fn animated_oled_themes_are_available_without_user_files() {
+        let catalog = load_catalog(vec![], vec![]);
+        for (name, scene) in [
+            ("Neural Horizon", "neural-horizon"),
+            ("OLED Tokyo Night", "oled-tokyo-night"),
+        ] {
+            let theme = catalog
+                .iter()
+                .find(|theme| theme.name == name)
+                .unwrap_or_else(|| panic!("missing bundled theme: {name}"));
+            let backdrop = theme.background.as_ref().expect("missing backdrop");
+            assert_eq!(backdrop.scene.as_ref().unwrap().name, scene);
+        }
     }
 
     #[test]
