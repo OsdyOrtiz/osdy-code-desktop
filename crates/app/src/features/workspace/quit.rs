@@ -3,6 +3,8 @@
 //! for an answer, subagents, background jobs, commands running in
 //! terminals, unsaved files. Otherwise the app quits at once, as before.
 
+use std::collections::HashSet;
+
 use crate::features::terminal::TerminalView;
 use crate::shared::i18n::{language, t};
 use gentle_core::quit::Running;
@@ -18,7 +20,8 @@ impl Workspace {
     /// What quitting now would interrupt or lose, in every workspace.
     fn running_work(&self, cx: &App) -> Running {
         let mut running = Running::default();
-        for (id, pane) in &self.panes {
+        let mut seen_agents = HashSet::new();
+        for (&id, pane) in &self.panes {
             if pane
                 .item
                 .unsaved
@@ -32,16 +35,9 @@ impl Workspace {
             {
                 running.terminals += 1;
             }
-            // A canvas's or browser's agent floats in it instead of being the pane's.
-            let agent = pane.session.clone().or_else(|| {
-                self.canvas_view(*id)
-                    .and_then(|canvas| canvas.read(cx).agent_session())
-                    .or_else(|| {
-                        self.browser_view(*id)
-                            .and_then(|browser| browser.read(cx).agent_session())
-                    })
-            });
-            if let Some(agent) = agent {
+            if let Some(agent) = self.closing_agent(id, cx)
+                && seen_agents.insert(agent.entity_id())
+            {
                 let tab = agent.read(cx).running_work();
                 running.agents_waiting += tab.agents_waiting;
                 running.agents_working += tab.agents_working;
@@ -88,5 +84,49 @@ impl Workspace {
                 .on_close(|_, _, cx| cx.set_global(Asking(false)))
         });
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{TestAppContext, component::WindowExt as _};
+
+    use super::{DropZone, Running, language};
+    use crate::features::workspace::stages::tests::{mirror_test_agent, with_workspace};
+
+    #[gpui::test]
+    fn agent_mirror_quit_counts_each_working_agent_once(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| {
+                let source = mirror_test_agent(w, None, window, cx);
+                let tab = w.tab().unwrap().id;
+                let target = mirror_test_agent(w, None, window, cx);
+                w.drop_tab(tab, target, DropZone::Center, window, cx);
+                let mirror = w.focused_pane().unwrap();
+                assert_ne!(mirror, target);
+                let session = w.panes[&source].session.as_ref().unwrap();
+                assert_eq!(w.panes[&mirror].session.as_ref(), Some(session));
+                session.update(cx, |session, cx| {
+                    session.receive_for_test(
+                        vec![pi_rpc::Incoming::Event(
+                            serde_json::json!({"type": "agent_start"}),
+                        )],
+                        window,
+                        cx,
+                    );
+                });
+                let expected = Running {
+                    agents_working: 1,
+                    ..Running::default()
+                };
+                assert!(!w.may_close(window, cx));
+                assert!(window.has_active_dialog(cx));
+                assert_eq!(
+                    w.running_work(cx).warning(language()),
+                    expected.warning(language())
+                );
+                assert_eq!(w.tab().unwrap().leaves(), [target, mirror]);
+            });
+        });
     }
 }

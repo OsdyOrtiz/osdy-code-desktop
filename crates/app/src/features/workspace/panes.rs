@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use gentle_core::i18n::fill;
 
 use super::*;
+use crate::features::sessions::discovery::same_file;
 use crate::shared::i18n::t;
 
 impl Workspace {
@@ -358,6 +359,11 @@ impl Workspace {
         } else {
             vec![id]
         };
+        let focused_peer = || {
+            self.focused_pane()
+                .filter(|pane| peers.contains(pane))
+                .unwrap_or(id)
+        };
         match event {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
@@ -410,10 +416,7 @@ impl Workspace {
             }
             // A double Ctrl+C closes the shown peer as ⌘W does.
             SessionEvent::CloseRequested if peers.len() > 1 => {
-                let pane = self
-                    .focused_pane()
-                    .filter(|pane| peers.contains(pane))
-                    .unwrap_or(id);
+                let pane = focused_peer();
                 let workspace = cx.entity().downgrade();
                 // Leave event ownership intact until all subscribers have run.
                 window.defer(cx, move |window, cx| {
@@ -423,9 +426,8 @@ impl Workspace {
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
             SessionEvent::NewInWorkspace => {
                 let root = self
-                    .spaces
-                    .iter()
-                    .find(|space| space.tabs.iter().any(|tab| tab.state.contains(&id)))
+                    .pane_location(focused_peer())
+                    .map(|(space, _)| &self.spaces[space])
                     .unwrap_or_else(|| self.space())
                     .root
                     .clone();
@@ -809,7 +811,10 @@ impl Workspace {
             PaneKind::Agent => {
                 if let Some(path) = &saved.session {
                     let matches = |session: &Entity<SessionView>| {
-                        session.read(cx).session_file().as_ref() == Some(path)
+                        session
+                            .read(cx)
+                            .session_file()
+                            .is_some_and(|file| same_file(&file, path))
                     };
                     if tab_panes.any(|id| {
                         self.panes
@@ -1361,7 +1366,7 @@ impl Workspace {
         }
     }
 
-    fn tab_location(&self, tab_id: usize) -> Option<(usize, usize)> {
+    pub(super) fn tab_location(&self, tab_id: usize) -> Option<(usize, usize)> {
         self.spaces.iter().enumerate().find_map(|(space, entry)| {
             let tab = entry.tabs.iter().position(|tab| tab.id == tab_id)?;
             Some((space, tab))
@@ -1614,7 +1619,7 @@ impl Workspace {
     }
 
     /// Agents with no peer outside the entire set of panes being closed.
-    pub(super) fn stopping_agents(
+    fn stopping_agents(
         &self,
         panes: impl IntoIterator<Item = PaneId>,
         cx: &App,

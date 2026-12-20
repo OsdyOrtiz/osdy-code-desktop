@@ -7550,7 +7550,7 @@ pub(super) mod tests {
         }
     }
 
-    fn mirror_test_agent(
+    pub(in crate::features::workspace) fn mirror_test_agent(
         w: &mut Workspace,
         resume: Option<std::path::PathBuf>,
         window: &mut Window,
@@ -7959,6 +7959,153 @@ pub(super) mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds(warning).is_some());
+    }
+
+    #[gpui::test]
+    fn agent_mirror_reopen_after_tab_transfer_never_tiles_two_peers(cx: &mut TestAppContext) {
+        use super::super::PaneKind;
+        let fixture = MirrorFixture::new();
+        let saved = fixture.saved_agent();
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| {
+                w.space_mut().root = saved.cwd.clone();
+                let first = mirror_test_agent(w, saved.session.clone(), window, cx);
+                let tab = w.tab().unwrap().id;
+                w.split_with_kind(PaneKind::Agent, window, cx);
+                let second = w.focused_pane().unwrap();
+                assert_eq!(w.tab().unwrap().leaves(), [first, second]);
+                w.close_pane(first, window, cx);
+                let session = w.panes[&second].session.clone().unwrap();
+                session.update(cx, |view, cx| {
+                    view.resume_when_ready(saved.session.unwrap(), cx)
+                });
+                let destination = w.push_space(Some("Moved".into()), saved.cwd.clone());
+                w.move_tab_to_workspace(tab, destination, window, cx);
+                assert_eq!(w.current, destination);
+                assert_eq!(w.tab().unwrap().id, tab);
+
+                w.reopen_closed(window, cx);
+
+                for tab in w.spaces.iter().flat_map(|space| &space.tabs) {
+                    let mut seen = std::collections::HashSet::new();
+                    assert!(
+                        w.tab_agents(tab)
+                            .all(|agent| seen.insert(agent.entity_id())),
+                        "reopen tiled two panes of one session in tab {}",
+                        tab.id
+                    );
+                }
+                assert!(w.spaces[0].tabs.is_empty());
+                assert_eq!(w.current, destination);
+                assert_eq!(w.tab().unwrap().id, tab);
+                assert_eq!(w.tab().unwrap().leaves(), [second]);
+                assert_eq!(w.tab_agents(w.tab().unwrap()).next(), Some(&session));
+                assert_eq!(w.panes.len(), 1);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn agent_mirror_restore_recognizes_an_alternate_path_to_the_same_file(cx: &mut TestAppContext) {
+        use super::super::PaneTree;
+        let fixture = MirrorFixture::new();
+        std::fs::create_dir(fixture.0.join("sub")).unwrap();
+        let first = fixture.saved_agent();
+        let alternate = super::super::SavedPane {
+            session: Some(fixture.0.join("sub").join("..").join("session.jsonl")),
+            ..first.clone()
+        };
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| {
+                let original_tab = mirror_test_saved_tab(w, PaneTree::Leaf(first));
+                let alternate_tab = mirror_test_saved_tab(w, PaneTree::Leaf(alternate));
+                w.ensure_tab_built(0, 0, window, cx);
+                w.ensure_tab_built(0, 1, window, cx);
+                let tabs = &w.space().tabs;
+                assert_eq!([tabs[0].id, tabs[1].id], [original_tab, alternate_tab]);
+                assert_ne!(tabs[0].leaves(), tabs[1].leaves());
+                let original = w.tab_agents(&tabs[0]).next().unwrap();
+                let alias = w.tab_agents(&tabs[1]).next().unwrap();
+                assert_eq!(original, alias, "path aliases must share a single agent");
+                assert_eq!(w.sessions(), std::slice::from_ref(original));
+                assert_eq!(w.panes.len(), 2);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn agent_mirror_new_in_workspace_uses_the_focused_peers_workspace(cx: &mut TestAppContext) {
+        use super::super::{DropZone, SessionEvent};
+        use gpui_kit::VisualTestContext;
+        let fixture = MirrorFixture::new();
+        // Changing cwd restarts an already-started agent; neither folder exists.
+        let original = fixture.0.join("original-missing");
+        let shown = fixture.0.join("shown-missing");
+        let mut setup = None;
+        with_workspace(cx, |workspace, window, cx| {
+            let session = workspace.update(cx, |w, cx| {
+                w.space_mut().root = original.clone();
+                let source = mirror_test_agent(w, None, window, cx);
+                let tab = w.tab().unwrap().id;
+                let destination = w.push_space(Some("Shown".into()), shown.clone());
+                w.switch_workspace(destination, window, cx);
+                let target = mirror_test_agent(w, None, window, cx);
+                w.drop_tab(tab, target, DropZone::Center, window, cx);
+                let mirror = w.focused_pane().unwrap();
+                assert_ne!(mirror, target);
+                let session = w.panes[&source].session.clone().unwrap();
+                assert_eq!(w.panes[&mirror].session.as_ref(), Some(&session));
+                assert_eq!(session.read(cx).cwd(), &original);
+                session.update(cx, |_, cx| cx.emit(SessionEvent::NewInWorkspace));
+                session
+            });
+            setup = Some((workspace.clone(), session, window.window_handle()));
+        });
+        let (_workspace, session, window) = setup.unwrap();
+        let cx = VisualTestContext::from_window(window, cx);
+        cx.run_until_parked();
+        session.read_with(&cx, |session, _| assert_eq!(session.cwd(), &shown));
+    }
+
+    #[gpui::test]
+    fn agent_mirror_delete_workspace_warns_for_an_agent_waiting_for_an_answer(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{VisualTestContext, component::WindowExt as _};
+        let mut setup = None;
+        with_workspace(cx, |workspace, window, cx| {
+            window.replace_root(cx, |window, cx| {
+                let view = cx.new(|_| Invisible);
+                gpui_kit::base::Root::new(view, window, cx)
+            });
+            let session = workspace.update(cx, |w, cx| {
+                let pane = mirror_test_agent(w, None, window, cx);
+                w.push_space(Some("Keep".into()), w.space().root.clone());
+                w.panes[&pane].session.clone().unwrap()
+            });
+            setup = Some((workspace.clone(), session, window.window_handle()));
+        });
+        let (workspace, session, window) = setup.unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        pet_ask_question(&session, &mut cx);
+        workspace.update_in(&mut cx, |w, window, cx| {
+            assert!(session.read(cx).needs_you());
+            assert!(
+                !session.read(cx).busy(),
+                "a waiting-only agent must also be protected"
+            );
+            w.confirm_delete_workspace(0, window, cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        cx.run_until_parked();
+        let warning = crate::shared::i18n::t("1 agent is working and will stop.");
+        assert!(cx.debug_bounds(warning).is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        workspace.read_with(&cx, |w, _| {
+            assert_eq!(w.spaces.len(), 2);
+            assert_eq!(w.sessions(), [session]);
+        });
     }
 
     #[gpui::test]

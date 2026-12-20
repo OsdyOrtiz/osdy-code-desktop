@@ -134,11 +134,13 @@ impl Workspace {
         };
         // Its notice (if still up) would now point at the close before it.
         window.remove_notification::<Closed>(cx);
-        let space = closed.space;
+        // An existing tab may have moved since a pane in it closed.
+        let (space, existing) = self
+            .tab_location(closed.tab)
+            .map_or((closed.space, None), |(space, index)| (space, Some(index)));
         let Some(target) = self.spaces.get(space) else {
             return;
         };
-        let existing = target.tabs.iter().position(|tab| tab.id == closed.tab);
         // Only a built tab can have a close record for part of its layout.
         if existing.is_some_and(|index| !target.tabs[index].is_built()) {
             return;
@@ -151,7 +153,7 @@ impl Workspace {
             .unwrap_or_default();
         let mut reopened = Vec::new();
         let tree = closed.layout.filter_map(&mut |slot| match slot {
-            Slot::Open(id) => self.panes.contains_key(id).then_some(*id),
+            Slot::Open(id) => live.contains(id).then_some(*id),
             Slot::Closed(saved) => {
                 let id = self.restore_pane_in_space(
                     space,
