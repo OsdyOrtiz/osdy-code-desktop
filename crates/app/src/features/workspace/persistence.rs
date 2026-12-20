@@ -1,5 +1,7 @@
 //! Session lookup, layout snapshots and debounced saving.
 
+use std::collections::HashSet;
+
 use super::*;
 
 impl Workspace {
@@ -72,9 +74,12 @@ impl Workspace {
     }
 
     pub(super) fn sessions(&self) -> Vec<Entity<SessionView>> {
+        let mut seen = HashSet::new();
         self.panes
             .values()
-            .filter_map(|p| p.session.clone())
+            .filter_map(|p| p.session.as_ref())
+            .filter(|session| seen.insert(session.entity_id()))
+            .cloned()
             .collect()
     }
 

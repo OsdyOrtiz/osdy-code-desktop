@@ -791,11 +791,11 @@ impl Workspace {
                 let zone = this.take_drop_hint(id);
                 this.move_pane(drag.pane, id, zone, window, cx);
             }))
-            // Dragging a tab here opens a copy of it beside this pane.
+            // A dropped tab opens a copy (or an agent mirror) beside this pane.
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<TabDrag>, _, cx| {
                     let tab = event.drag(cx).tab;
-                    let allowed = this.can_drop_tab(tab, id);
+                    let allowed = this.can_drop_tab(tab, id, cx);
                     // A browser opens as a tab: the whole pane is its zone.
                     let whole = this.tab_drop_kind(tab) == Some(PaneKind::Browser);
                     let zone = move |zone| match zone {

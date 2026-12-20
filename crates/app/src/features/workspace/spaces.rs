@@ -365,11 +365,10 @@ impl Workspace {
         }
         let name = space.name.clone();
         let title = t("Delete workspace “{name}”?").replace("{name}", &name);
-        let busy = space
-            .tabs
-            .iter()
-            .flat_map(Tab::leaves)
-            .filter_map(|id| self.closing_agent(id, cx))
+        let closing = space.tabs.iter().flat_map(Tab::leaves);
+        let busy = self
+            .stopping_agents(closing, cx)
+            .into_iter()
             .filter(|agent| agent.read(cx).busy())
             .count();
         let tabs = space.tabs.len();

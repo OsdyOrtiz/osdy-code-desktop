@@ -146,11 +146,20 @@ impl Workspace {
 
         // Every successful restore is kept in the layout or attached beside
         // the surviving tab's focus. If none succeeds, there is nothing to show.
+        let live = existing
+            .map(|index| target.tabs[index].leaves())
+            .unwrap_or_default();
         let mut reopened = Vec::new();
         let tree = closed.layout.filter_map(&mut |slot| match slot {
             Slot::Open(id) => self.panes.contains_key(id).then_some(*id),
             Slot::Closed(saved) => {
-                let id = self.restore_pane_in_space(space, saved, window, cx)?;
+                let id = self.restore_pane_in_space(
+                    space,
+                    saved,
+                    live.iter().chain(&reopened).copied(),
+                    window,
+                    cx,
+                )?;
                 reopened.push(id);
                 Some(id)
             }

@@ -1,5 +1,7 @@
 //! Pane creation, preview placement, focus, splits, closing and swapping.
 
+use std::collections::HashSet;
+
 use gentle_core::i18n::fill;
 
 use super::*;
@@ -241,8 +243,32 @@ impl Workspace {
         if let Some(path) = resume.clone() {
             session.update(cx, |s, cx| s.resume_when_ready(path, cx));
         }
+        self.insert_agent_pane(session, cwd, resume, window, cx)
+    }
+
+    fn mirror_agent_pane(
+        &mut self,
+        session: Entity<SessionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        let view = session.read(cx);
+        let (cwd, file) = (view.cwd().clone(), view.session_file());
+        self.insert_agent_pane(session, cwd, file, window, cx)
+    }
+
+    fn insert_agent_pane(
+        &mut self,
+        session: Entity<SessionView>,
+        cwd: PathBuf,
+        session_file: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
         let id = self.alloc_id();
-        let focus = session.read(cx).composer().read(cx).focus_handle(cx);
+        let view = session.read(cx);
+        let conversation = view.conversation();
+        let focus = view.composer().read(cx).focus_handle(cx);
         let title = {
             let session = session.clone();
             Rc::new(move |cx: &App| SharedString::from(session.read(cx).title()))
@@ -265,8 +291,8 @@ impl Workspace {
             session: Some(session),
             cwd,
             path: None,
-            session_file: resume,
-            conversation: 0,
+            session_file,
+            conversation,
             unseen_completion: None,
             title: SharedString::default(),
             running: false,
@@ -302,6 +328,12 @@ impl Workspace {
         }
     }
 
+    fn session_peers(&self, session: &Entity<SessionView>) -> impl Iterator<Item = PaneId> {
+        self.panes
+            .iter()
+            .filter_map(move |(&id, pane)| (pane.session.as_ref() == Some(session)).then_some(id))
+    }
+
     /// What an agent asks of the window: pane `id` shows it (its own pane, or
     /// the canvas or browser it floats in).
     pub(super) fn on_session_event(
@@ -312,40 +344,47 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(pane) = self.panes.get(&id) else {
+            return;
+        };
+        let own_session = pane.session.as_ref() == Some(session);
+        let peers = if own_session {
+            let peers: Vec<_> = self.session_peers(session).collect();
+            // Every pane subscribes; the oldest surviving one handles the event.
+            if peers.iter().min() != Some(&id) {
+                return;
+            }
+            peers
+        } else {
+            vec![id]
+        };
         match event {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
             SessionEvent::ChromeChanged => {
-                let (file, conversation, cwd) = {
-                    let session = session.read(cx);
-                    (
-                        session.session_file(),
-                        session.conversation(),
-                        session.cwd(),
-                    )
-                };
-                let Some(pane) = self.panes.get_mut(&id) else {
-                    return;
-                };
-                // A new conversation in the pane sets apart the notices of
-                // the last one.
-                let cwd_changed = pane.cwd != *cwd;
-                let previous_completion = pane.unseen_completion;
-                if pane.session.as_ref() == Some(session) {
-                    // An alert may already have marked the new conversation.
-                    pane.unseen_completion =
-                        previous_completion.filter(|&generation| generation == conversation);
+                let view = session.read(cx);
+                let (file, conversation, cwd) =
+                    (view.session_file(), view.conversation(), view.cwd().clone());
+                let (mut changed, mut file_changed, mut cwd_changed) = (false, false, false);
+                for peer in &peers {
+                    let pane = self.panes.get_mut(peer).unwrap();
+                    let previous_completion = pane.unseen_completion;
+                    if own_session {
+                        // An alert may already have marked the new conversation.
+                        pane.unseen_completion =
+                            previous_completion.filter(|&generation| generation == conversation);
+                    }
+                    changed |= pane.sync_chrome(cx)
+                        || pane.conversation != conversation
+                        || pane.cwd != cwd
+                        || pane.unseen_completion != previous_completion;
+                    file_changed |= pane.session_file != file;
+                    cwd_changed |= pane.cwd != cwd;
+                    pane.conversation = conversation;
+                    pane.session_file.clone_from(&file);
+                    pane.cwd.clone_from(&cwd);
                 }
-                let changed = pane.sync_chrome(cx)
-                    || pane.conversation != conversation
-                    || cwd_changed
-                    || pane.unseen_completion != previous_completion;
-                pane.conversation = conversation;
-                let file_changed = pane.session_file != file;
-                pane.session_file = file;
                 if cwd_changed {
-                    let cwd = cwd.clone();
-                    pane.cwd = cwd.clone();
                     self.resolve_agent_worktree(&cwd, cx);
                 }
                 if file_changed || cwd_changed {
@@ -369,7 +408,18 @@ impl Workspace {
             SessionEvent::OpenCodexAccounts(feed) => {
                 self.open_codex_accounts(id, session, feed.clone(), window, cx);
             }
-            // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
+            // A double Ctrl+C closes the shown peer as ⌘W does.
+            SessionEvent::CloseRequested if peers.len() > 1 => {
+                let pane = self
+                    .focused_pane()
+                    .filter(|pane| peers.contains(pane))
+                    .unwrap_or(id);
+                let workspace = cx.entity().downgrade();
+                // Leave event ownership intact until all subscribers have run.
+                window.defer(cx, move |window, cx| {
+                    let _ = workspace.update(cx, |this, cx| this.close_pane(pane, window, cx));
+                });
+            }
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
             SessionEvent::NewInWorkspace => {
                 let root = self
@@ -433,12 +483,16 @@ impl Workspace {
                     pane: id,
                     conversation: session.read(cx).conversation(),
                 };
-                if *alert == gentle_core::notifications::Alert::TurnEnded
-                    && self.viewed_pane(window) != Some(id)
-                    && let Some(pane) = self.panes.get_mut(&id)
-                    && pane.session.as_ref() == Some(session)
+                if own_session
+                    && *alert == gentle_core::notifications::Alert::TurnEnded
+                    && !self
+                        .viewed_pane(window)
+                        .is_some_and(|pane| peers.contains(&pane))
                 {
-                    pane.unseen_completion = Some(origin.conversation);
+                    for peer in &peers {
+                        self.panes.get_mut(peer).unwrap().unseen_completion =
+                            Some(origin.conversation);
+                    }
                 }
                 let level = match alert {
                     gentle_core::notifications::Alert::ContextHigh => {
@@ -717,6 +771,7 @@ impl Workspace {
         &mut self,
         space: usize,
         saved: &SavedPane,
+        mut tab_panes: impl Iterator<Item = PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
@@ -752,6 +807,29 @@ impl Workspace {
         };
         let id = match saved.kind {
             PaneKind::Agent => {
+                if let Some(path) = &saved.session {
+                    let matches = |session: &Entity<SessionView>| {
+                        session.read(cx).session_file().as_ref() == Some(path)
+                    };
+                    if tab_panes.any(|id| {
+                        self.panes
+                            .get(&id)
+                            .and_then(|pane| pane.session.as_ref())
+                            .is_some_and(matches)
+                    }) {
+                        // One SessionView cannot render twice in a tab.
+                        return None;
+                    }
+                    if let Some(session) = self
+                        .panes
+                        .values()
+                        .filter_map(|pane| pane.session.as_ref())
+                        .find(|session| matches(session))
+                        .cloned()
+                    {
+                        return Some(self.mirror_agent_pane(session, window, cx));
+                    }
+                }
                 let resume = saved.session.clone().filter(|p| p.exists());
                 // Started once its tab is shown (see `start_shown`).
                 return Some(self.new_agent_pane(
@@ -875,9 +953,15 @@ impl Workspace {
             return;
         };
         let leaves = saved.layout.leaves();
-        let mut built = Vec::new();
+        let mut built: Vec<Option<PaneId>> = Vec::new();
         let tree = saved.layout.filter_map(&mut |pane: &SavedPane| {
-            let id = self.restore_pane_in_space(space_index, pane, window, cx);
+            let id = self.restore_pane_in_space(
+                space_index,
+                pane,
+                built.iter().flatten().copied(),
+                window,
+                cx,
+            );
             built.push(id);
             id
         });
@@ -1155,10 +1239,18 @@ impl Workspace {
     }
 
     pub(super) fn acknowledge_completion(&mut self, window: &Window) {
-        if let Some(id) = self.viewed_pane(window)
-            && let Some(pane) = self.panes.get_mut(&id)
-        {
-            pane.unseen_completion = None;
+        let Some(id) = self.viewed_pane(window) else {
+            return;
+        };
+        let session = self.panes.get(&id).and_then(|pane| pane.session.clone());
+        for (&peer, pane) in &mut self.panes {
+            if peer == id
+                || session
+                    .as_ref()
+                    .is_some_and(|session| pane.session.as_ref() == Some(session))
+            {
+                pane.unseen_completion = None;
+            }
         }
     }
 
@@ -1269,23 +1361,54 @@ impl Workspace {
         }
     }
 
+    fn tab_location(&self, tab_id: usize) -> Option<(usize, usize)> {
+        self.spaces.iter().enumerate().find_map(|(space, entry)| {
+            let tab = entry.tabs.iter().position(|tab| tab.id == tab_id)?;
+            Some((space, tab))
+        })
+    }
+
     fn find_tab(&self, tab_id: usize) -> Option<&Tab> {
-        self.spaces
-            .iter()
-            .flat_map(|space| &space.tabs)
-            .find(|tab| tab.id == tab_id)
+        let (space, index) = self.tab_location(tab_id)?;
+        Some(&self.spaces[space].tabs[index])
+    }
+
+    fn focused_tab_agent(&self, tab: &Tab) -> Option<&Entity<SessionView>> {
+        self.panes.get(&tab.focused()?)?.session.as_ref()
     }
 
     /// Whether tab `tab_id` dropped on `target` duplicates its pane there (a
     /// browser anywhere: its copy opens as a tab).
-    pub(super) fn can_drop_tab(&self, tab_id: usize, target: PaneId) -> bool {
-        match self.tab_drop_kind(tab_id) {
-            None | Some(PaneKind::Agent) => false,
-            Some(PaneKind::Browser) => true,
-            Some(kind) => {
-                Self::allows_tiling(self.pane_kind(target)) && self.can_tile_current(Some(kind))
-            }
+    pub(super) fn can_drop_tab(&self, tab_id: usize, target: PaneId, cx: &App) -> bool {
+        let Some(kind) = self.tab_drop_kind(tab_id) else {
+            return false;
+        };
+        if kind == PaneKind::Browser {
+            return true;
         }
+        if !Self::allows_tiling(self.pane_kind(target)) || !self.can_tile_current(Some(kind)) {
+            return false;
+        }
+        if kind != PaneKind::Agent {
+            return true;
+        }
+        let Some(destination) = self.tab().filter(|tab| tab.state.contains(&target)) else {
+            return false;
+        };
+        let Some(source) = self.find_tab(tab_id) else {
+            return false;
+        };
+        if let Some(session) = self.focused_tab_agent(source) {
+            return !self.tab_agents(destination).any(|peer| peer == session);
+        }
+        // A lazy source is identified by its saved file until it is built.
+        source.state.saved_focused().is_some_and(|saved| {
+            saved.session.as_ref().is_none_or(|path| {
+                !self
+                    .tab_agents(destination)
+                    .any(|peer| peer.read(cx).session_file().as_ref() == Some(path))
+            })
+        })
     }
 
     /// Whether a file from the tree dropped on `target` opens beside it. An
@@ -1328,34 +1451,59 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_drop_tab(tab_id, target) {
+        if !self.can_drop_tab(tab_id, target, cx) {
             return;
         }
-        let Some(tab) = self.find_tab(tab_id) else {
-            return;
+        let kind = self.tab_drop_kind(tab_id);
+        let pane = if kind == Some(PaneKind::Agent) {
+            let Some((space, index)) = self.tab_location(tab_id) else {
+                return;
+            };
+            self.ensure_tab_built(space, index, window, cx);
+            let Some(session) = self
+                .find_tab(tab_id)
+                .and_then(|tab| self.focused_tab_agent(tab))
+                .cloned()
+            else {
+                return;
+            };
+            if !self.can_drop_tab(tab_id, target, cx) {
+                return;
+            }
+            // Preserve identity even for a new agent without a session file.
+            self.mirror_agent_pane(session, window, cx)
+        } else {
+            let Some(tab) = self.find_tab(tab_id) else {
+                return;
+            };
+            let saved = match tab.state.focused() {
+                Some(pane) => self.saved_pane(pane, cx),
+                None => tab.state.saved_focused().cloned(),
+            };
+            // A canvas or browser's floating agent starts afresh in the copy.
+            let Some(saved) = saved.map(|saved| SavedPane {
+                session: None,
+                ..saved
+            }) else {
+                return;
+            };
+            let Some(pane) =
+                self.restore_pane_in_space(self.current, &saved, std::iter::empty(), window, cx)
+            else {
+                return;
+            };
+            pane
         };
-        let saved = match tab.state.focused() {
-            Some(pane) => self.saved_pane(pane, cx),
-            None => tab.state.saved_focused().cloned(),
-        };
-        // A canvas's floating agent starts afresh in the copy: two agents
-        // never write one conversation.
-        let Some(saved) = saved.map(|saved| SavedPane {
-            session: None,
-            ..saved
-        }) else {
-            return;
-        };
-        let Some(pane) = self.restore_pane_in_space(self.current, &saved, window, cx) else {
-            return;
-        };
-        if saved.kind == PaneKind::Browser {
+        if kind == Some(PaneKind::Browser) {
             self.push_pane_tab(pane, window, cx);
             self.schedule_save(cx);
             return;
         }
         let (axis, before) = zone.placement().unwrap_or((SplitAxis::Horizontal, false));
         self.place_beside(pane, target, axis, before, window, cx);
+        if kind == Some(PaneKind::Agent) {
+            self.start_shown(window, cx);
+        }
     }
 
     /// A new pane tiled like Hyprland's dwindle: the focused pane splits
@@ -1459,29 +1607,50 @@ impl Workspace {
             .collect()
     }
 
-    /// The session that would stop if the pane closed, including an agent
-    /// hosted inside a canvas or browser tab.
+    /// The pane's agent, including one hosted inside a canvas or browser.
     pub(super) fn closing_agent(&self, id: PaneId, cx: &App) -> Option<Entity<SessionView>> {
         let pane = self.panes.get(&id)?;
         pane.session.clone().or_else(|| pane.floating_agent(cx))
     }
 
-    /// Use the composer's live state, not the tab's cached status light:
-    /// even a prompt that hasn't reached the backend yet needs protecting.
+    /// Agents with no peer outside the entire set of panes being closed.
+    pub(super) fn stopping_agents(
+        &self,
+        panes: impl IntoIterator<Item = PaneId>,
+        cx: &App,
+    ) -> Vec<Entity<SessionView>> {
+        let closing: Vec<_> = panes.into_iter().collect();
+        let mut seen = HashSet::new();
+        closing
+            .iter()
+            .filter_map(|&id| self.closing_agent(id, cx))
+            .filter(|agent| {
+                seen.insert(agent.entity_id())
+                    && self
+                        .session_peers(agent)
+                        .all(|peer| closing.contains(&peer))
+            })
+            .collect()
+    }
+
     pub(super) fn busy_titles(
         &self,
         panes: impl IntoIterator<Item = PaneId>,
         cx: &App,
     ) -> Vec<SharedString> {
-        panes
+        self.stopping_agents(panes, cx)
             .into_iter()
-            .filter_map(|id| self.busy_agent_title(id, cx))
+            .filter_map(|agent| Self::busy_title(agent.read(cx)))
             .collect()
     }
 
     pub(super) fn busy_agent_title(&self, id: PaneId, cx: &App) -> Option<SharedString> {
-        let agent = self.closing_agent(id, cx)?;
-        let agent = agent.read(cx);
+        Self::busy_title(self.closing_agent(id, cx)?.read(cx))
+    }
+
+    /// Use the live state: even a prompt the backend hasn't picked up yet
+    /// needs protecting.
+    fn busy_title(agent: &SessionView) -> Option<SharedString> {
         (agent.busy() || agent.needs_you()).then(|| SharedString::from(agent.title()))
     }
 
@@ -1581,7 +1750,7 @@ impl Workspace {
         {
             tab.state.set_focused(next);
         }
-        // Dropping a session drops its PiProcess, which shuts the backend down.
+        // Only the last owner dropping the session shuts its backend down.
         self.panes.remove(&pane);
         if active {
             self.focus_active(window, cx);
@@ -1606,14 +1775,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self.spaces.iter().enumerate().find_map(|(space, entry)| {
-            entry
-                .tabs
-                .iter()
-                .position(|tab| tab.id == id)
-                .map(|index| (space, index))
-        });
-        if let Some((space, index)) = target {
+        if let Some((space, index)) = self.tab_location(id) {
             self.close_tab_in_space(space, index, window, cx);
         }
     }
@@ -1860,7 +2022,7 @@ mod tests {
         let space = Space::new("shop".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
             let id = workspace
-                .restore_pane_in_space(0, &saved, window, cx)
+                .restore_pane_in_space(0, &saved, std::iter::empty(), window, cx)
                 .unwrap();
             assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
             let session = workspace.panes[&id].session.clone().unwrap();
