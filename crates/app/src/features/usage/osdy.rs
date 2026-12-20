@@ -33,7 +33,7 @@ pub struct OsdyUsage {
     reading: bool,
     /// Which account each card's windows belong to ([`account_key`]), so
     /// another account never inherits them.
-    accounts: HashMap<String, u64>,
+    accounts: HashMap<String, Option<u64>>,
     _read: Task<()>,
     _timer: Task<()>,
 }
@@ -160,8 +160,12 @@ pub(crate) fn refresh(force: bool, cx: &mut App) {
 
 /// The account a read is for, as an opaque in-memory key: Codex's account
 /// id (stable across token renewals), else a hash of the credential. Never
-/// stored, logged or shown.
-fn account_key(fetch: &Fetch) -> u64 {
+/// stored, logged or shown. `None` when only the read itself can tell (a
+/// `!command` key): such a card never keeps earlier windows.
+fn account_key(fetch: &Fetch) -> Option<u64> {
+    if matches!(fetch, Fetch::Nan { key, .. } if key.starts_with('!')) {
+        return None;
+    }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     match fetch {
         Fetch::Codex { account_id, .. } => ("codex", account_id).hash(&mut hasher),
@@ -174,7 +178,7 @@ fn account_key(fetch: &Fetch) -> u64 {
             env.hash(&mut hasher);
         }
     }
-    hasher.finish()
+    Some(hasher.finish())
 }
 
 fn previous_state<'a>(usage: &'a UsageState, id: &str) -> Option<&'a CardState> {
@@ -198,13 +202,15 @@ fn last_good(state: &CardState) -> Option<&ProviderUsage> {
 /// A card about to be read, kept only from the same account's last read.
 fn starting_for(
     previous: &UsageState,
-    previous_accounts: &HashMap<String, u64>,
-    accounts: &HashMap<String, u64>,
+    previous_accounts: &HashMap<String, Option<u64>>,
+    accounts: &HashMap<String, Option<u64>>,
     card: ProviderCard,
 ) -> ProviderCard {
     let same = previous_accounts
         .get(&card.id)
-        .is_some_and(|key| accounts.get(&card.id) == Some(key));
+        .copied()
+        .flatten()
+        .is_some_and(|key| accounts.get(&card.id).copied().flatten() == Some(key));
     let kept = same.then(|| previous_state(previous, &card.id)).flatten();
     starting(kept, card)
 }
@@ -491,6 +497,12 @@ mod tests {
         };
         assert_ne!(account_key(&nan("k1")), account_key(&nan("k2")));
         assert_eq!(account_key(&nan("k1")), account_key(&nan("k1")));
+        // A `!command` key is only known once it runs: never kept.
+        let command = Fetch::Nan {
+            key: "!print-key".into(),
+            env: std::collections::HashMap::new(),
+        };
+        assert_eq!(account_key(&command), None);
 
         // A new Claude sign-in starts empty; the same one keeps its windows.
         use super::starting_for;

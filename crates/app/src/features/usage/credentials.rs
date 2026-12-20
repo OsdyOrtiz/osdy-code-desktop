@@ -385,7 +385,7 @@ pub(super) fn read_auth(path: &Path) -> Result<Map<String, Value>, super::UsageT
 
 #[cfg(test)]
 mod tests {
-    use super::{CardState, Fetch, discover, resolve_config_value, run_key_command};
+    use super::{CardState, Fetch, discover, resolve_config_value};
     use gentle_core::usage::subscription::account_id_from_token;
     use serde_json::json;
     use std::collections::HashMap;
@@ -485,6 +485,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_key_command_never_waits_past_its_timeout() {
+        use super::run_key_command;
         use std::time::{Duration, Instant};
         assert_eq!(
             run_key_command("echo key", Duration::from_secs(5)).as_deref(),
