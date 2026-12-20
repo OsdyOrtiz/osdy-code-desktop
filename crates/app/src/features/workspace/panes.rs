@@ -1276,18 +1276,21 @@ impl Workspace {
             .find(|tab| tab.id == tab_id)
     }
 
-    /// Whether tab `tab_id` dropped on `target` duplicates its pane there.
+    /// Whether tab `tab_id` dropped on `target` duplicates its pane there (a
+    /// browser anywhere: its copy opens as a tab).
     pub(super) fn can_drop_tab(&self, tab_id: usize, target: PaneId) -> bool {
-        let Some(kind) = self.tab_drop_kind(tab_id) else {
-            return false;
-        };
-        kind != PaneKind::Agent
-            && Self::allows_tiling(self.pane_kind(target))
-            && self.can_tile_current(Some(kind))
+        match self.tab_drop_kind(tab_id) {
+            None | Some(PaneKind::Agent) => false,
+            Some(PaneKind::Browser) => true,
+            Some(kind) => {
+                Self::allows_tiling(self.pane_kind(target)) && self.can_tile_current(Some(kind))
+            }
+        }
     }
 
     /// Tab `tab_id` dropped on `target` at `zone`: a copy of its focused pane
-    /// opens on that side (the middle splits right); the tab stays.
+    /// opens on that side (the middle splits right); the tab stays. A
+    /// browser never tiles: its copy opens as a tab with the same page.
     pub(super) fn drop_tab(
         &mut self,
         tab_id: usize,
@@ -1317,6 +1320,11 @@ impl Workspace {
         let Some(pane) = self.restore_pane_in_space(self.current, &saved, window, cx) else {
             return;
         };
+        if saved.kind == PaneKind::Browser {
+            self.push_pane_tab(pane, window, cx);
+            self.schedule_save(cx);
+            return;
+        }
         let (axis, before) = zone.placement().unwrap_or((SplitAxis::Horizontal, false));
         self.place_beside(pane, target, axis, before, window, cx);
     }

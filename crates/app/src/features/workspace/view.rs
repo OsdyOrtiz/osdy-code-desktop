@@ -784,7 +784,7 @@ impl Workspace {
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
                     let allowed = this.can_drop_pane(event.drag(cx).pane, id);
-                    this.track_drop_hint(id, allowed, false, event, cx);
+                    this.track_drop_hint(id, allowed, |zone| zone, event, cx);
                 }),
             )
             .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
@@ -794,8 +794,16 @@ impl Workspace {
             // Dragging a tab here opens a copy of it beside this pane.
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<TabDrag>, _, cx| {
-                    let allowed = this.can_drop_tab(event.drag(cx).tab, id);
-                    this.track_drop_hint(id, allowed, true, event, cx);
+                    let tab = event.drag(cx).tab;
+                    let allowed = this.can_drop_tab(tab, id);
+                    // A browser opens as a tab: the whole pane is its zone.
+                    let whole = this.tab_drop_kind(tab) == Some(PaneKind::Browser);
+                    let zone = move |zone| match zone {
+                        _ if whole => DropZone::Center,
+                        DropZone::Center => DropZone::Right,
+                        zone => zone,
+                    };
+                    this.track_drop_hint(id, allowed, zone, event, cx);
                 }),
             )
             .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| {
@@ -1106,13 +1114,13 @@ pub(super) fn menu_row(
 /// for an edge, the whole pane (a swap) in the middle.
 impl Workspace {
     /// Track which zone of pane `id` a drag is over (only while it's over
-    /// this pane and `allowed`). A drag that `adds` a new pane has no middle:
-    /// there it splits right.
+    /// this pane and `allowed`), as the drag reads it (`zone`: a new pane
+    /// has no middle, it splits right there).
     fn track_drop_hint<T: 'static>(
         &mut self,
         id: PaneId,
         allowed: bool,
-        adds: bool,
+        zone: impl Fn(DropZone) -> DropZone,
         event: &DragMoveEvent<T>,
         cx: &mut Context<Self>,
     ) {
@@ -1121,10 +1129,7 @@ impl Workspace {
         let hint = (allowed && bounds.contains(&position)).then(|| {
             let x = (position.x - bounds.left()) / bounds.size.width;
             let y = (position.y - bounds.top()) / bounds.size.height;
-            match DropZone::at(x, y) {
-                DropZone::Center if adds => (id, DropZone::Right),
-                zone => (id, zone),
-            }
+            (id, zone(DropZone::at(x, y)))
         });
         match hint {
             Some(hint) if self.drop_hint != Some(hint) => {

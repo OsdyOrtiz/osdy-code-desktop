@@ -7521,6 +7521,51 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn dropping_a_browser_tab_on_a_pane_opens_a_tab_with_its_page(cx: &mut TestAppContext) {
+        use crate::features::workspace::{DropZone, PaneFactories, PaneItem, PaneKind};
+        with_workspace(cx, |workspace, window, cx| {
+            crate::app::integration::register(cx);
+            let factories = PaneFactories {
+                file: Some(std::rc::Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::File,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: std::rc::Rc::new(|_| "File".into()),
+                    unsaved: None,
+                })),
+                ..PaneFactories::get(cx)
+            };
+            cx.set_global(factories);
+            let file =
+                std::env::temp_dir().join(format!("drag-browser-{}.txt", std::process::id()));
+            std::fs::write(&file, "a").unwrap();
+            let (browser, target) = workspace.update(cx, |w, cx| {
+                w.open_browser_tab(window, cx);
+                let browser = w.space().tabs[w.space().active].id;
+                w.open_file_in_tab(file.clone(), window, cx);
+                (browser, w.focused_pane().unwrap())
+            });
+            let tabs = |cx: &App| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone();
+            let before = tabs(cx);
+            for zone in [DropZone::Left, DropZone::Center] {
+                workspace.update(cx, |w, cx| w.drop_tab(browser, target, zone, window, cx));
+            }
+            let after = tabs(cx);
+            // The file's tab keeps its single pane; each drop is a new tab
+            // showing the same page, and the dragged tab stays.
+            assert_eq!(after.len(), 4);
+            assert_eq!(after[..2], before[..]);
+            for copy in &after[2..] {
+                let panes = copy.layout.leaves();
+                assert_eq!(panes.len(), 1);
+                assert_eq!(panes[0].kind, PaneKind::Browser);
+                assert_eq!(panes[0].browser, before[0].layout.leaves()[0].browser);
+            }
+            let _ = std::fs::remove_file(&file);
+        });
+    }
+
+    #[gpui::test]
     fn chooser_defers_restored_browser_tabs_until_selection(cx: &mut TestAppContext) {
         use crate::features::workspace::{PaneTree, SavedTab, Tab, TabState};
         use serde_json::json;
