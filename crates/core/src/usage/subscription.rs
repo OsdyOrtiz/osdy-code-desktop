@@ -302,6 +302,53 @@ pub fn parse_codex_usage(payload: &Value, now: i64) -> ProviderUsage {
     }
 }
 
+fn parse_claude_window(raw: Option<&Value>, seconds: i64) -> Option<UsageWindow> {
+    let raw = raw?.as_object()?;
+    let used = finite(raw.get("utilization"))?;
+    Some(UsageWindow {
+        label: window_label(seconds),
+        used_percent: used,
+        window_seconds: seconds as f64,
+        reset_at: raw
+            .get("resets_at")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_ms),
+        used: None,
+        budget: None,
+    })
+}
+
+fn claude_limit(name: &str, windows: Vec<UsageWindow>) -> Option<UsageLimit> {
+    (!windows.is_empty()).then(|| UsageLimit {
+        name: name.to_string(),
+        limit_reached: windows.iter().any(|w| w.used_percent >= 100.0),
+        windows,
+    })
+}
+
+/// The Claude OAuth usage payload (`/api/oauth/usage`): the 5-hour session
+/// and weekly windows, then each per-model weekly window. `utilization` is a
+/// percentage; null or unreadable windows are left out.
+pub fn parse_claude_usage(payload: &Value, now: i64) -> ProviderUsage {
+    let main: Vec<UsageWindow> = [("five_hour", 5 * HOUR), ("seven_day", WEEK)]
+        .into_iter()
+        .filter_map(|(key, seconds)| parse_claude_window(payload.get(key), seconds))
+        .collect();
+    let mut limits: Vec<UsageLimit> = claude_limit("claude", main).into_iter().collect();
+    for (key, name) in [("seven_day_opus", "opus"), ("seven_day_sonnet", "sonnet")] {
+        let windows = parse_claude_window(payload.get(key), WEEK)
+            .into_iter()
+            .collect();
+        limits.extend(claude_limit(name, windows));
+    }
+    ProviderUsage {
+        provider: ANTHROPIC_PROVIDER.into(),
+        plan: None,
+        limits,
+        fetched_at: now,
+    }
+}
+
 fn quota_timestamp(value: Option<&Value>) -> Option<i64> {
     match value? {
         Value::Number(n) => n
@@ -498,8 +545,8 @@ pub fn account_id_from_token(token: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LimitTone, UsageLimit, UsageWindow, group_usage_limits, limit_tone, parse_codex_usage,
-        parse_nan_quota, provider_alias, reset_clock_label, window_display_label,
+        LimitTone, UsageLimit, UsageWindow, group_usage_limits, limit_tone, parse_claude_usage,
+        parse_codex_usage, parse_nan_quota, provider_alias, reset_clock_label, window_display_label,
         windows_by_length, windows_most_used,
     };
     use crate::usage::time::{DAY, HOUR, MINUTE, WEEK, days_from_civil, parse_iso_ms};
@@ -795,5 +842,49 @@ mod tests {
         // Grouping: kimi (100%) family before glm (25%).
         let grouped = group_usage_limits(&usage.limits);
         assert_eq!(grouped[0].name, "kimi-k2");
+    }
+
+    #[test]
+    fn claude_usage_parses_session_weekly_and_model_windows() {
+        let now = 1_762_400_000_000;
+        let payload = json!({
+            "five_hour": { "utilization": 42.0, "resets_at": "2025-11-06T04:59:59.943648+00:00" },
+            "seven_day": { "utilization": 100, "resets_at": "2025-11-10T12:00:00Z" },
+            "seven_day_oauth_apps": null,
+            "seven_day_opus": { "utilization": 7.5, "resets_at": null },
+            "seven_day_sonnet": { "utilization": "n/a", "resets_at": null },
+            "extra_usage": { "is_enabled": false }
+        });
+        let usage = parse_claude_usage(&payload, now);
+        assert_eq!(usage.provider, "anthropic");
+        assert_eq!(usage.plan, None);
+        assert_eq!(usage.fetched_at, now);
+        assert_eq!(usage.limits.len(), 2, "unreadable and null windows are skipped");
+
+        let main = &usage.limits[0];
+        assert_eq!(main.name, "claude");
+        assert!(main.limit_reached, "a full window reaches the limit");
+        assert_eq!(main.windows.len(), 2);
+        assert_eq!(main.windows[0].label, "5h");
+        assert_eq!(main.windows[0].used_percent, 42.0);
+        assert_eq!(main.windows[0].window_seconds, (5 * HOUR) as f64);
+        assert_eq!(
+            main.windows[0].reset_at,
+            parse_iso_ms("2025-11-06T04:59:59.943Z")
+        );
+        assert_eq!(main.windows[1].label, "week");
+        assert_eq!(main.windows[1].window_seconds, WEEK as f64);
+        assert_eq!(main.windows[1].reset_at, parse_iso_ms("2025-11-10T12:00:00Z"));
+
+        let opus = &usage.limits[1];
+        assert_eq!(opus.name, "opus");
+        assert!(!opus.limit_reached);
+        assert_eq!(opus.windows.len(), 1);
+        assert_eq!(opus.windows[0].label, "week");
+        assert_eq!(opus.windows[0].used_percent, 7.5);
+        assert_eq!(opus.windows[0].reset_at, None);
+
+        let empty = parse_claude_usage(&json!({ "error": "x" }), now);
+        assert!(empty.limits.is_empty());
     }
 }
