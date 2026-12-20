@@ -1409,9 +1409,9 @@ impl Workspace {
         // A lazy source is identified by its saved file until it is built.
         source.state.saved_focused().is_some_and(|saved| {
             saved.session.as_ref().is_none_or(|path| {
-                !self
-                    .tab_agents(destination)
-                    .any(|peer| peer.read(cx).session_file().as_ref() == Some(path))
+                !self.tab_agents(destination).any(|peer| {
+                    (peer.read(cx).session_file()).is_some_and(|file| same_file(&file, path))
+                })
             })
         })
     }

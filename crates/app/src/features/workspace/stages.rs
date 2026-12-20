@@ -8005,6 +8005,37 @@ pub(super) mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    fn agent_mirror_symlink_alias_refuses_tiling_and_reuses_the_agent(cx: &mut TestAppContext) {
+        use super::super::{DropZone, PaneTree, SavedPane};
+
+        let fixture = MirrorFixture::new();
+        let saved = fixture.saved_agent();
+        let link = fixture.0.join("alias.jsonl");
+        std::os::unix::fs::symlink(saved.session.as_ref().unwrap(), &link).unwrap();
+        let alias = SavedPane {
+            session: Some(link),
+            ..saved.clone()
+        };
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| {
+                let target = mirror_test_agent(w, saved.session, window, cx);
+                let agent = w.active_session().unwrap();
+                let source = mirror_test_saved_tab(w, PaneTree::Leaf(alias));
+
+                // No drop hint for the same agent under another name.
+                assert!(!w.can_drop_tab(source, target, cx));
+                w.drop_tab(source, target, DropZone::Center, window, cx);
+                assert_eq!(w.tab().unwrap().leaves(), [target]);
+
+                w.ensure_tab_built(0, 1, window, cx);
+                assert_eq!(w.tab_agents(&w.space().tabs[1]).next(), Some(&agent));
+                assert_eq!(w.sessions(), [agent]);
+            });
+        });
+    }
+
     #[gpui::test]
     fn agent_mirror_restore_recognizes_an_alternate_path_to_the_same_file(cx: &mut TestAppContext) {
         use super::super::PaneTree;
