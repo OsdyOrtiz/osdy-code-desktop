@@ -1288,6 +1288,35 @@ impl Workspace {
         }
     }
 
+    /// Whether a file from the tree dropped on `target` opens beside it. An
+    /// agent takes it into its prompt instead.
+    pub(super) fn can_drop_file(&self, target: PaneId) -> bool {
+        let kind = self.pane_kind(target);
+        kind.is_some_and(|kind| kind != PaneKind::Agent)
+            && Self::allows_tiling(kind)
+            && self.can_tile_current(Some(PaneKind::File))
+    }
+
+    /// File `path` dropped on `target` at `zone`: it opens on that side (the
+    /// middle splits right). A folder opens nothing.
+    pub(super) fn drop_file(
+        &mut self,
+        path: PathBuf,
+        target: PaneId,
+        zone: DropZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.is_file() || !self.can_drop_file(target) {
+            return;
+        }
+        let Some(pane) = self.new_factory_pane(PaneKind::File, path, window, cx) else {
+            return;
+        };
+        let (axis, before) = zone.placement().unwrap_or((SplitAxis::Horizontal, false));
+        self.place_beside(pane, target, axis, before, window, cx);
+    }
+
     /// Tab `tab_id` dropped on `target` at `zone`: a copy of its focused pane
     /// opens on that side (the middle splits right); the tab stays. A
     /// browser never tiles: its copy opens as a tab with the same page.

@@ -810,6 +810,24 @@ impl Workspace {
                 let zone = this.take_drop_hint(id);
                 this.drop_tab(drag.tab, id, zone, window, cx);
             }))
+            // A file from the tree opens beside this pane (an agent's own
+            // drop target takes it into the prompt first).
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<crate::features::files::FileDrag>, _, cx| {
+                    let allowed = !event.drag(cx).is_dir && this.can_drop_file(id);
+                    let zone = |zone| match zone {
+                        DropZone::Center => DropZone::Right,
+                        zone => zone,
+                    };
+                    this.track_drop_hint(id, allowed, zone, event, cx);
+                },
+            ))
+            .on_drop(cx.listener(
+                move |this, drag: &crate::features::files::FileDrag, window, cx| {
+                    let zone = this.take_drop_hint(id);
+                    this.drop_file(drag.path.clone(), id, zone, window, cx);
+                },
+            ))
             // The pink border alone marks focus: a straight accent line on top
             // can't follow the rounded corners now that panes have no header.
             // Cached: a notify elsewhere (another pane, the chrome) reuses this
