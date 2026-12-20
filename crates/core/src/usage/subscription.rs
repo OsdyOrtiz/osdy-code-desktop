@@ -546,8 +546,8 @@ pub fn account_id_from_token(token: &str) -> Option<String> {
 mod tests {
     use super::{
         LimitTone, UsageLimit, UsageWindow, group_usage_limits, limit_tone, parse_claude_usage,
-        parse_codex_usage, parse_nan_quota, provider_alias, reset_clock_label, window_display_label,
-        windows_by_length, windows_most_used,
+        parse_codex_usage, parse_nan_quota, provider_alias, reset_clock_label,
+        window_display_label, windows_by_length, windows_most_used,
     };
     use crate::usage::time::{DAY, HOUR, MINUTE, WEEK, days_from_civil, parse_iso_ms};
     use serde_json::Value;
@@ -859,7 +859,11 @@ mod tests {
         assert_eq!(usage.provider, "anthropic");
         assert_eq!(usage.plan, None);
         assert_eq!(usage.fetched_at, now);
-        assert_eq!(usage.limits.len(), 2, "unreadable and null windows are skipped");
+        assert_eq!(
+            usage.limits.len(),
+            2,
+            "unreadable and null windows are skipped"
+        );
 
         let main = &usage.limits[0];
         assert_eq!(main.name, "claude");
@@ -874,7 +878,10 @@ mod tests {
         );
         assert_eq!(main.windows[1].label, "week");
         assert_eq!(main.windows[1].window_seconds, WEEK as f64);
-        assert_eq!(main.windows[1].reset_at, parse_iso_ms("2025-11-10T12:00:00Z"));
+        assert_eq!(
+            main.windows[1].reset_at,
+            parse_iso_ms("2025-11-10T12:00:00Z")
+        );
 
         let opus = &usage.limits[1];
         assert_eq!(opus.name, "opus");

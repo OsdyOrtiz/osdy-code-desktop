@@ -82,7 +82,7 @@ pub(super) fn transcript(agent_id: &str, cx: &App) -> Option<Conversation> {
                     running,
                     activity: session.remote_activity(),
                     git: session.remote_git(),
-                    composer: session.remote_composer(),
+                    composer: session.remote_composer(cx),
                     accounts: session.remote_accounts(),
                     review: session.remote_review(),
                 })

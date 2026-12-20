@@ -180,6 +180,9 @@ impl SessionView {
                     .desktop
                     .subscription_refresh_automatically(Instant::now());
                 self.send_desktop(applied.sends, cx);
+                // A turn (or a subagent inside it) may have spent any
+                // provider's quota: Osdy Usage reads again, throttled.
+                crate::features::usage::osdy::refresh(false, cx);
             }
             Some("message_end") if event["message"]["role"] == "custom" => {
                 self.activity.custom_message_ended(event);

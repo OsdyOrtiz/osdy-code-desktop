@@ -21,7 +21,7 @@ use pi_rpc::desktop_rpc::{ProviderUsage as RpcProviderUsage, UsageStatus};
 
 use super::live::RateLimit;
 use crate::features::session::SessionView;
-use crate::features::usage::{local_offset_secs, now_ms, rpc_provider_to_core, updated_ago};
+use crate::features::usage::{local_offset_secs, now_ms, osdy, rpc_provider_to_core, updated_ago};
 use crate::shared::ui;
 
 /// An older Shell keeps its windows out of Desktop RPC: the popover says so
@@ -177,13 +177,15 @@ impl SessionView {
     /// structured windows, never the legacy notices' fallback.
     pub(super) fn remote_plan(
         &self,
+        cx: &App,
     ) -> Option<(
         Option<String>,
         Vec<gentle_core::remote::composer::PlanWindow>,
     )> {
         let snapshot = self.subscription_snapshot();
+        let providers = osdy::chip_providers(&snapshot.providers, cx);
         let chip = plan_chip(
-            &snapshot.providers,
+            &providers,
             snapshot.legacy,
             true,
             &self.extension.rate_limits,
@@ -217,8 +219,9 @@ impl SessionView {
         let snapshot = self.subscription_snapshot();
         let current = self.models.current.as_ref().map(|m| m.provider.clone());
         let feed = self.codex_account_feed();
+        let providers = osdy::chip_providers(&snapshot.providers, cx);
         let chip = plan_chip(
-            &snapshot.providers,
+            &providers,
             snapshot.legacy,
             legacy_chips_shown,
             &self.extension.rate_limits,
@@ -250,6 +253,7 @@ impl SessionView {
                 .on_click(move |_, _, cx| {
                     // The chip opens Usage & stats straight away; the screen
                     // shows every window and account the old card listed.
+                    osdy::refresh(true, cx);
                     let _ = weak.update(cx, |this, cx| {
                         this.subscription_seed(cx);
                         this.refresh_codex_usage(false, None, cx);

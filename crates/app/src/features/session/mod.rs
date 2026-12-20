@@ -417,6 +417,8 @@ impl SessionView {
             // Configuration › Appearance › Input style changed: draw in it.
             input_style::follow(cx),
             cx.observe_global::<crate::shared::agent_chat::Preferences>(|_, cx| cx.notify()),
+            // The plan-limits chip reads Osdy Usage.
+            cx.observe_global::<crate::features::usage::osdy::OsdyUsage>(|_, cx| cx.notify()),
             // Back from a terminal or another app: the branch may have changed.
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active()

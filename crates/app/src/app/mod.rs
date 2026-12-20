@@ -47,6 +47,7 @@ pub fn run(
         crate::platform::icons::set_dock_icon();
         app_update::init(cx);
         crate::features::hydration::init(cx);
+        crate::features::usage::osdy::init(cx);
         crate::features::active_break::init(cx);
         crate::features::pets::init(cx);
         crate::features::pets::hatch::init(cx);
