@@ -317,11 +317,9 @@ pub(super) fn resolve_config_value(config: &str, env: &HashMap<String, String>) 
 /// Run a `!command` key and read its stdout, giving up after `timeout` in
 /// total — also when the command exits but something it started in the
 /// background keeps its stdout open. On macOS and Linux the command runs in
-/// its own process group, which is ended on timeout so what it started
-/// there does not keep the reader thread alive (a helper that leaves the
-/// group, or any helper on Windows, can until it closes its output).
+/// its own process group, ended on timeout, and its output is read without
+/// a thread ([`read_until`]).
 fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
-    use std::io::Read as _;
     use std::process::Stdio;
     #[cfg(windows)]
     let mut cmd = pi_rpc::command("cmd");
@@ -339,13 +337,7 @@ fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (sender, output) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stdout.read_to_end(&mut text);
-        let _ = sender.send(text);
-    });
+    let stdout = child.stdout.take()?;
     let started = std::time::Instant::now();
     // Read to the end first and reap the command only after: until it is
     // reaped its id stays reserved, so ending its group never reaches
@@ -355,17 +347,9 @@ fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
         let _ = child.kill();
         let _ = child.wait();
     };
-    let text = loop {
-        match output.try_recv() {
-            Ok(text) => break text,
-            Err(std::sync::mpsc::TryRecvError::Empty) if started.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(25))
-            }
-            _ => {
-                give_up(&mut child);
-                return None;
-            }
-        }
+    let Some(text) = read_until(stdout, started + timeout) else {
+        give_up(&mut child);
+        return None;
     };
     let status = loop {
         match child.try_wait() {
@@ -383,6 +367,61 @@ fn run_key_command(command: &str, timeout: Duration) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&text).trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Read a key command's stdout to the end, or `None` once `deadline`
+/// passes. On macOS and Linux the pipe is read without blocking, so giving up
+/// closes it and leaves nothing behind, whoever still holds its other end.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_until(
+    mut stdout: std::process::ChildStdout,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fd` is the open pipe `stdout` owns for this whole function.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return None;
+        }
+    }
+    let mut text = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => return Some(text),
+            Ok(read) => text.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Elsewhere a reader thread waits for the pipe; the caller stops waiting at
+/// `deadline`, though the thread lasts while something holds the pipe open.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_until(
+    mut stdout: std::process::ChildStdout,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let (sender, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.read_to_end(&mut text);
+        let _ = sender.send(text);
+    });
+    output
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .ok()
 }
 
 /// End the key command's process group (see [`run_key_command`]).
@@ -539,6 +578,22 @@ mod tests {
         assert_eq!(run_key_command(&command, Duration::from_secs(1)), None);
         std::thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "the background child was ended");
+
+        // A helper in its own session outlives the group; giving up still
+        // closes the pipe, so its late write fails.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let late =
+                std::env::temp_dir().join(format!("osdy-key-session-{}", std::process::id()));
+            let _ = std::fs::remove_file(&late);
+            let command = format!(
+                "perl -e 'use POSIX; if (fork() == 0) {{ POSIX::setsid(); $| = 1; sleep 2; open(F, \">{}\") if print \"x\"; exit }}'; echo key",
+                late.display()
+            );
+            assert_eq!(run_key_command(&command, Duration::from_secs(1)), None);
+            std::thread::sleep(Duration::from_secs(3));
+            assert!(!late.exists(), "the pipe was closed on timeout");
+        }
         assert_eq!(run_key_command("exit 1", Duration::from_secs(5)), None);
     }
 }
