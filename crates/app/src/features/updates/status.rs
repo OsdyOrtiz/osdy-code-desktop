@@ -146,11 +146,20 @@ fn not_checked(offline: bool, checked_at: Option<&str>) -> String {
     .to_string()
 }
 
-/// `2026-11-17T12:00:00.000Z` as `2026-11-17 12:00 UTC`; anything else as
-/// Gentle Shell sent it.
+/// `2026-11-17T12:00:00.000Z` as `2026-11-17 12:00 UTC` (Spanish:
+/// `17/11/2026 12:00 UTC`); anything else as Gentle Shell sent it.
 fn checked_at_label(at: &str) -> String {
     match (at.get(..10), at.get(10..11), at.get(11..16)) {
-        (Some(date), Some("T"), Some(time)) if at.ends_with('Z') => format!("{date} {time} UTC"),
+        (Some(date), Some("T"), Some(time)) if at.ends_with('Z') => {
+            let parts = (date.get(..4), date.get(5..7), date.get(8..));
+            let date = match (crate::shared::i18n::language(), parts) {
+                (gentle_core::i18n::Language::Spanish, (Some(year), Some(month), Some(day))) => {
+                    format!("{day}/{month}/{year}")
+                }
+                _ => date.to_string(),
+            };
+            format!("{date} {time} UTC")
+        }
         _ => at.to_string(),
     }
 }
@@ -451,6 +460,18 @@ mod tests {
             "2026-11-17 12:00 UTC"
         );
         assert_eq!(checked_at_label("yesterday"), "yesterday");
+        // A date Gentle Shell sent that is not a real day still reads as before.
+        assert_eq!(
+            checked_at_label("2026-02-29T12:00:00.000Z"),
+            "2026-02-29 12:00 UTC"
+        );
+        crate::shared::i18n::with_test_language(gentle_core::i18n::Language::Spanish, || {
+            assert_eq!(
+                checked_at_label("2026-11-17T12:00:00.000Z"),
+                "17/11/2026 12:00 UTC"
+            );
+            assert_eq!(checked_at_label("yesterday"), "yesterday");
+        });
     }
 
     #[test]

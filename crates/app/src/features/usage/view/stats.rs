@@ -191,7 +191,12 @@ impl UsageView {
                     .gap_2()
                     .flex_wrap()
                     .child(tile(0, "Tokens", format_tokens(totals.total), ui::fg()))
-                    .child(tile(1, "Cost", format_cost(totals.cost), ui::champagne()))
+                    .child(tile(
+                        1,
+                        "Cost",
+                        format_cost(language(), totals.cost),
+                        ui::champagne(),
+                    ))
                     .child(tile(2, "Sessions", summary.sessions.to_string(), ui::fg()))
                     .child(tile(3, "Messages", summary.messages.to_string(), ui::fg()))
                     .child(tile(
@@ -293,7 +298,7 @@ impl UsageView {
                             .replace("{day}", &day_label_in(language, day.day))
                             .replace("{count}", &format_tokens(day.tokens));
                         if day_cost {
-                            tip.push_str(&format!(" · {}", format_cost(day.cost)));
+                            tip.push_str(&format!(" · {}", format_cost(language, day.cost)));
                         }
                         div()
                             .id(SharedString::from(format!("usage-day-{}", day.day)))
@@ -330,7 +335,7 @@ impl UsageView {
                                 "{value}",
                                 &match metric {
                                     Metric::Tokens => format_tokens(max as u64),
-                                    Metric::Cost => format_cost(max),
+                                    Metric::Cost => format_cost(language, max),
                                 },
                             )),
                     )
@@ -513,7 +518,7 @@ impl UsageView {
                             )
                             .child(Self::numeric(64., model.messages.to_string()))
                             .child(Self::numeric(64., format_tokens(model.tokens)))
-                            .child(Self::numeric(72., format_cost(model.cost)))
+                            .child(Self::numeric(72., format_cost(language(), model.cost)))
                             .child(Self::numeric(
                                 44.,
                                 format!("{}%", (model.share * 100.0).round() as i64),
@@ -570,7 +575,7 @@ impl UsageView {
                             )
                             .child(Self::numeric(64., provider.messages.to_string()))
                             .child(Self::numeric(64., format_tokens(provider.tokens)))
-                            .child(Self::numeric(72., format_cost(provider.cost)))
+                            .child(Self::numeric(72., format_cost(language(), provider.cost)))
                             .child(Self::numeric(
                                 44.,
                                 format!("{}%", (provider.share * 100.0).round() as i64),
@@ -640,7 +645,7 @@ impl UsageView {
                             .child(Self::numeric(60., project.sessions.to_string()))
                             .child(Self::numeric(64., project.messages.to_string()))
                             .child(Self::numeric(64., format_tokens(project.tokens)))
-                            .child(Self::numeric(72., format_cost(project.cost))),
+                            .child(Self::numeric(72., format_cost(language(), project.cost))),
                     )
                 })),
         )

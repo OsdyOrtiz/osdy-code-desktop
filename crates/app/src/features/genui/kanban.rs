@@ -988,7 +988,10 @@ impl PanelView {
             (Some(s), _) => {
                 let mut parts = vec![s.status.clone()];
                 parts.extend(s.step.clone().filter(|step| *step != s.status));
-                parts.extend(s.cost.filter(|c| *c > 0.).map(|c| format!("${c:.2}")));
+                parts.extend(s.cost.filter(|c| *c > 0.).map(|c| {
+                    let language = crate::shared::i18n::language();
+                    format!("${}", gentle_core::usage::stats::decimal_in(language, c, 2))
+                }));
                 (parts.join(" · "), agent_color(s))
             }
             (None, Some(_)) => ("dispatched".to_string(), ui::info()),

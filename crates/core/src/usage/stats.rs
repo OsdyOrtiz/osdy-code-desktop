@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use super::finite;
 use super::time::{local_day, parse_iso_ms};
+use crate::i18n::Language;
 
 const CHART_DAYS: i64 = 30;
 pub const UNKNOWN: &str = "unknown";
@@ -282,13 +283,41 @@ pub fn aggregate_stats(
     }
 }
 
-pub fn format_cost(cost: f64) -> String {
+pub fn format_cost(language: Language, cost: f64) -> String {
     if cost <= 0.0 {
         "$0".into()
     } else if cost < 0.01 {
-        format!("${cost:.4}")
+        format!("${}", decimal_in(language, cost, 4))
     } else {
-        format!("${cost:.2}")
+        format!("${}", decimal_in(language, cost, 2))
+    }
+}
+
+/// `value` with `decimals` decimals after a point; in Spanish the thousands
+/// are grouped with commas (`1,234.56`), in English they are not (`1234.56`).
+pub fn decimal_in(language: Language, value: f64, decimals: usize) -> String {
+    let text = format!("{value:.decimals$}");
+    if language == Language::English {
+        return text;
+    }
+    let (sign, unsigned) = text
+        .strip_prefix('-')
+        .map_or(("", text.as_str()), |rest| ("-", rest));
+    let (whole, fraction) = unsigned
+        .split_once('.')
+        .map_or((unsigned, None), |(whole, fraction)| {
+            (whole, Some(fraction))
+        });
+    let mut grouped = String::with_capacity(text.len() + whole.len() / 3);
+    for (index, digit) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    match fraction {
+        Some(fraction) => format!("{sign}{grouped}.{fraction}"),
+        None => format!("{sign}{grouped}"),
     }
 }
 
@@ -348,8 +377,34 @@ impl StatsRange {
 
 #[cfg(test)]
 mod tests {
-    use super::{StatsRange, chart_from_days, parse_day_key, today};
+    use super::{StatsRange, chart_from_days, decimal_in, format_cost, parse_day_key, today};
+    use crate::i18n::Language;
     use crate::usage::time::{DAY, days_from_civil};
+
+    #[test]
+    fn spanish_amounts_group_thousands_with_commas_and_keep_the_decimal_point() {
+        assert_eq!(
+            decimal_in(Language::Spanish, 1_234_567.891, 2),
+            "1,234,567.89"
+        );
+        assert_eq!(decimal_in(Language::Spanish, 999.5, 2), "999.50");
+        assert_eq!(decimal_in(Language::Spanish, 1_000.0, 0), "1,000");
+        assert_eq!(decimal_in(Language::Spanish, 999.999, 2), "1,000.00");
+        assert_eq!(decimal_in(Language::Spanish, -1_234.5, 1), "-1,234.5");
+        assert_eq!(
+            decimal_in(Language::English, 1_234_567.891, 2),
+            "1234567.89"
+        );
+        for (cost, es, en) in [
+            (0.0, "$0", "$0"),
+            (0.0034, "$0.0034", "$0.0034"),
+            (12.3, "$12.30", "$12.30"),
+            (1_234.5, "$1,234.50", "$1234.50"),
+        ] {
+            assert_eq!(format_cost(Language::Spanish, cost), es);
+            assert_eq!(format_cost(Language::English, cost), en);
+        }
+    }
 
     #[test]
     fn day_keys_parse_to_epoch_days() {

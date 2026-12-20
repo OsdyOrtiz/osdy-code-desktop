@@ -5,7 +5,7 @@
 //! pull requests, issues and reviews), read from their public profile page.
 
 use crate::i18n::{Language, tr};
-use crate::usage::time::{DAY, civil_from_days, days_from_civil};
+use crate::usage::time::{DAY, civil_from_days, date_in, days_from_civil};
 
 /// Weeks the grid spans: a year, plus the week in progress.
 pub const WEEKS: usize = 53;
@@ -188,7 +188,7 @@ pub fn thousands(n: u32) -> String {
     out
 }
 
-/// "Thu, Nov 20, 2026", for a cell's tooltip.
+/// "Thu, Nov 20, 2026" (Spanish: "vie, 20/11/2026"), for a cell's tooltip.
 fn day_label(language: Language, day: i64) -> String {
     let (year, month, date) = civil_from_days(day);
     tr(language, "{weekday}, {month} {day}, {year}")
@@ -196,6 +196,7 @@ fn day_label(language: Language, day: i64) -> String {
         .replace("{month}", tr(language, MONTHS[month as usize - 1]))
         .replace("{day}", &date.to_string())
         .replace("{year}", &year.to_string())
+        .replace("{date}", &date_in(language, day))
 }
 
 /// "3 commits on Thu, Nov 20, 2026".

@@ -1,7 +1,8 @@
 //! The activity line over the composer: turn timer, phase, current tool and
 //! the session's status chips (jobs, widgets, usage, helpers, rate limits).
 
-use crate::shared::i18n::t;
+use crate::shared::i18n::{language, t};
+use gentle_core::usage::stats::decimal_in;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::popover::{Popover, PopoverState};
@@ -629,7 +630,7 @@ impl SessionView {
         let usage = self.transcript.last_usage;
         let cost = self.usage.cost;
         let (icon, label) = if cost > 0.0 {
-            (IconName::DollarSign, format!("{cost:.2}"))
+            (IconName::DollarSign, decimal_in(language(), cost, 2))
         } else {
             (
                 IconName::ChartPie,
@@ -646,7 +647,12 @@ impl SessionView {
             })
             .unwrap_or_default()
             .into_iter()
-            .chain((cost > 0.0).then(|| (t("Session cost"), format!("${cost:.2}"))))
+            .chain((cost > 0.0).then(|| {
+                (
+                    t("Session cost"),
+                    format!("${}", decimal_in(language(), cost, 2)),
+                )
+            }))
             .collect();
         Some(chip_popover(
             ChipPopoverOptions::new("last-usage", icon, ui::faint(), label)

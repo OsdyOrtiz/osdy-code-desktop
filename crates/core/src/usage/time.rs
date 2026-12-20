@@ -117,6 +117,16 @@ pub(super) fn local_day(ms: i64, offset_secs: i64) -> i64 {
     (ms.div_euclid(1000) + offset_secs).div_euclid(DAY)
 }
 
+/// A full calendar date as the interface shows it: `20/11/2026` in Spanish,
+/// `2026-11-20` in English.
+pub fn date_in(language: Language, day: i64) -> String {
+    let (year, month, day) = civil_from_days(day);
+    match language {
+        Language::English => format!("{year:04}-{month:02}-{day:02}"),
+        Language::Spanish => format!("{day:02}/{month:02}/{year:04}"),
+    }
+}
+
 pub fn day_label(day: i64) -> String {
     day_label_in(Language::English, day)
 }
@@ -133,8 +143,20 @@ pub fn day_label_in(language: Language, day: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_from_days, days_from_civil, parse_iso_ms};
+    use super::{civil_from_days, date_in, days_from_civil, parse_iso_ms};
+    use crate::i18n::Language;
     use crate::usage::subscription::{format_reset, window_label};
+
+    #[test]
+    fn full_dates_read_day_month_year_in_spanish_and_iso_in_english() {
+        let day = days_from_civil(2026, 11, 20);
+        assert_eq!(date_in(Language::Spanish, day), "20/11/2026");
+        assert_eq!(date_in(Language::English, day), "2026-11-20");
+        assert_eq!(
+            date_in(Language::Spanish, days_from_civil(2026, 3, 4)),
+            "04/03/2026"
+        );
+    }
 
     const NOW: i64 = 1_762_400_000_000;
 

@@ -540,7 +540,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Sat" => "sáb",
         "contribution" => "contribución",
         "contributions" => "contribuciones",
-        "{weekday}, {month} {day}, {year}" => "{weekday}, {day} de {month} de {year}",
+        "{weekday}, {month} {day}, {year}" => "{weekday}, {date}",
         "No {unit} on {date}" => "Sin {unit} el {date}",
         "{count} {unit} on {date}" => "{count} {unit} el {date}",
         "{count} {unit} in the last year" => "{count} {unit} en el último año",
@@ -577,7 +577,7 @@ mod tests {
         };
         assert_eq!(
             day_summary(Language::Spanish, &day, Unit::Commits),
-            "Sin commits el vie, 20 de nov de 2026"
+            "Sin commits el vie, 20/11/2026"
         );
         assert_eq!(
             heading(Language::Spanish, 1, WEEKS, Unit::Contributions),

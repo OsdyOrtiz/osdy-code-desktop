@@ -1,6 +1,8 @@
 //! The Agents panel: Gentle Agents subagents for this session, Tern-style.
 
 use crate::shared::i18n::t;
+use gentle_core::i18n::Language;
+use gentle_core::usage::stats::decimal_in;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -232,8 +234,8 @@ fn agent_usage(agent: &DesktopAgent) -> AgentUsage {
 
 /// A billed cost as money; the protocol carries a fractional, non-negative
 /// number.
-fn format_cost(cost: f64) -> String {
-    format!("${cost:.4}")
+fn format_cost(language: Language, cost: f64) -> String {
+    format!("${}", decimal_in(language, cost, 4))
 }
 
 /// A count (turns, tools) neither source carries for this helper.
@@ -1652,7 +1654,10 @@ fn render_agent_detail(row: AgentRow<'_>, now: u64) -> AnyElement {
             ))
             .child(
                 metrics()
-                    .child(metric("Cost", format_cost(agent.usage.cost)))
+                    .child(metric(
+                        "Cost",
+                        format_cost(crate::shared::i18n::language(), agent.usage.cost),
+                    ))
                     .when(helper.has_progress(), |d| {
                         d.child(metric("Time", duration(helper.elapsed_ms(now))))
                             .child(metric("Turns", count(helper.turns())))
@@ -2065,8 +2070,9 @@ mod tests {
 
     #[test]
     fn cost_is_money() {
-        assert_eq!(format_cost(0.0421), "$0.0421");
-        assert_eq!(format_cost(0.0), "$0.0000");
-        assert_eq!(format_cost(1.5), "$1.5000");
+        assert_eq!(format_cost(Language::English, 0.0421), "$0.0421");
+        assert_eq!(format_cost(Language::English, 0.0), "$0.0000");
+        assert_eq!(format_cost(Language::English, 1_234.5), "$1234.5000");
+        assert_eq!(format_cost(Language::Spanish, 1_234.5), "$1,234.5000");
     }
 }

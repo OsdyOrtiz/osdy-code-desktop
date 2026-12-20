@@ -1580,7 +1580,7 @@ impl ManualEditor {
                     |err| -((err.duration().as_secs() / 86400) as i64) - 1,
                     |age| (age.as_secs() / 86400) as i64,
                 );
-                let date = gentle_core::genui::timeline::date_of(day);
+                let date = gentle_core::usage::time::date_in(crate::shared::i18n::language(), day);
                 let title = if draft.title.trim().is_empty() {
                     t("Untitled draft")
                 } else {
