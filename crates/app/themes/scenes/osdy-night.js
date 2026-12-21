@@ -1161,8 +1161,8 @@ function osdyNight(horizon) {
     if (horizon) space(g,w,h,s,t);
     else particles(g,w,h,s,t);
     g.save();
-    g.translate(w-105*s,h-100*s);
-    g.scale(.75*s);
+    g.translate(w-115*s,h-110*s);
+    g.scale(.5*s);
     signature(g,t);
     g.restore();
   }};
