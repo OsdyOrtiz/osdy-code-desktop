@@ -828,14 +828,8 @@ impl Workspace {
                         // One SessionView cannot render twice in a tab.
                         return None;
                     }
-                    if let Some(session) = self
-                        .panes
-                        .values()
-                        .filter_map(|pane| pane.session.as_ref())
-                        .find(|session| matches(session))
-                        .cloned()
-                    {
-                        return Some(self.mirror_agent_pane(session, window, cx));
+                    if let Some((_, session)) = self.live_agent_for_session(path, cx) {
+                        return Some(self.mirror_agent_pane(session.clone(), window, cx));
                     }
                 }
                 let resume = saved.session.clone().filter(|p| p.exists());
@@ -1419,6 +1413,33 @@ impl Workspace {
         })
     }
 
+    fn live_agent_for_session(
+        &self,
+        path: &Path,
+        cx: &App,
+    ) -> Option<(PaneId, &Entity<SessionView>)> {
+        self.panes.iter().find_map(|(&id, pane)| {
+            pane.session
+                .as_ref()
+                .filter(|agent| agent_has_session_file(agent, path, cx))
+                .map(|agent| (id, agent))
+        })
+    }
+
+    fn live_floating_host_for_session(&self, path: &Path, cx: &App) -> Option<PaneId> {
+        self.panes.iter().find_map(|(&id, pane)| {
+            pane.floating_agent(cx)
+                .is_some_and(|agent| agent_has_session_file(&agent, path, cx))
+                .then_some(id)
+        })
+    }
+
+    pub(super) fn live_pane_for_session(&self, path: &Path, cx: &App) -> Option<PaneId> {
+        self.live_agent_for_session(path, cx)
+            .map(|(id, _)| id)
+            .or_else(|| self.live_floating_host_for_session(path, cx))
+    }
+
     pub(super) fn can_drop_session(&self, path: &Path, target: PaneId, cx: &App) -> bool {
         let Some(tab) = self.tab().filter(|tab| tab.state.contains(&target)) else {
             return false;
@@ -1434,10 +1455,7 @@ impl Workspace {
         }
         // Floating agents don't participate in pane mirror lifecycle or event dedup.
         // Don't start a second writer for a conversation one of them holds.
-        !self.panes.values().any(|pane| {
-            pane.floating_agent(cx)
-                .is_some_and(|agent| agent_has_session_file(&agent, path, cx))
-        })
+        self.live_floating_host_for_session(path, cx).is_none()
     }
 
     /// Tile a conversation from history; the usual agent restore path mirrors

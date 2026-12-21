@@ -15,9 +15,10 @@
 //! `SessionManager.list`/`listAll`, and resume with Pi's own `switch_session
 //! {sessionPath}`.
 //!
-//! Either way a session from another project opens in a new tab rooted at its
-//! folder; Gentle Shell's listing names projects, not folders, so that one
-//! file is found by its id.
+//! Either way the workspace reveals a live pane already holding the session
+//! file. Otherwise a session from another project opens in a new tab rooted
+//! at its folder. Gentle Shell's listing carries ids, so the app uses the id
+//! to find the file.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -69,12 +70,17 @@ pub(crate) struct SessionDrag {
 }
 
 pub enum SessionsEvent {
-    /// Resume `path`. When `cwd` is the tab's cwd send RPC
-    /// `switch_session {sessionPath: path}`; otherwise the session belongs to
-    /// another project and should open in a new tab rooted at `cwd`.
+    /// Reveal a live pane for `path`, else open the file in its project.
     Open {
         path: PathBuf,
         cwd: PathBuf,
+        was_current: bool,
+    },
+    /// Try to reveal the resolved file before switching the listing agent by id.
+    OpenShell {
+        path: Option<PathBuf>,
+        entry: SessionEntry,
+        scope: Option<SessionsScope>,
     },
     /// Start a fresh conversation in this tab (RPC `new_session`).
     NewSession,
@@ -153,6 +159,8 @@ impl OpenError {
 }
 
 pub struct SessionsView {
+    #[cfg(test)]
+    test_agent_home: Option<PathBuf>,
     cwd: PathBuf,
     current: Option<PathBuf>,
     scope: Scope,

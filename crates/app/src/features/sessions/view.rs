@@ -177,13 +177,15 @@ impl SessionsView {
         agent: PathBuf,
         cwd: PathBuf,
         entries: Vec<SessionEntry>,
+        session: Option<Entity<SessionView>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::empty(cwd, None, None, window, cx);
+        let mut view = Self::empty(cwd, None, session, window, cx);
+        view.test_agent_home = Some(agent);
         view.source = Source::Shell;
         view.entries = entries;
-        view.resolve_shell_drags(agent, cx);
+        view.resolve_shell_drags(cx);
         view
     }
 
@@ -210,6 +212,8 @@ impl SessionsView {
             subscriptions.push(cx.observe(session, |this, _, cx| this.session_changed(cx)));
         }
         Self {
+            #[cfg(test)]
+            test_agent_home: None,
             cwd,
             current: current_session_file,
             scope: Scope::Project,
@@ -291,9 +295,17 @@ impl SessionsView {
         self.reload_files(cx);
     }
 
+    fn agent_home(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(home) = &self.test_agent_home {
+            return home.clone();
+        }
+        pi_rpc::resolve_homes().agent
+    }
+
     fn reload_files(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
-        let agent = pi_rpc::resolve_homes().agent;
+        let agent = self.agent_home();
         let cwd = self.cwd.clone();
         let scope = self.scope;
         let current = self.current.clone();
@@ -317,7 +329,8 @@ impl SessionsView {
         cx.notify();
     }
 
-    fn resolve_shell_drags(&mut self, agent: PathBuf, cx: &mut Context<Self>) {
+    fn resolve_shell_drags(&mut self, cx: &mut Context<Self>) {
+        let agent = self.agent_home();
         self.shell_drags.clear();
         let cwd = self.cwd.clone();
         self._resolve_drags = Some(cx.spawn(async move |this, cx| {
@@ -386,7 +399,7 @@ impl SessionsView {
                 if scope == self.scope {
                     if !more {
                         self.entries.clear();
-                        self.resolve_shell_drags(pi_rpc::resolve_homes().agent, cx);
+                        self.resolve_shell_drags(cx);
                     }
                     self.entries.extend(list.sessions);
                     self.next_cursor = list.next_cursor;
@@ -492,16 +505,16 @@ impl SessionsView {
 
     pub(super) fn open(&mut self, session: &SessionSummary, cx: &mut Context<Self>) {
         // Not `is_current`: a session found by id may not be listed.
-        if self
+        let was_current = self
             .current
             .as_deref()
-            .is_some_and(|c| same_file(c, &session.path))
-        {
-            cx.emit(SessionsEvent::Close);
-            return;
-        }
+            .is_some_and(|c| same_file(c, &session.path));
         let SessionDrag { path, cwd } = SessionDrag::from_summary(session, &self.cwd);
-        cx.emit(SessionsEvent::Open { path, cwd });
+        cx.emit(SessionsEvent::Open {
+            path,
+            cwd,
+            was_current,
+        });
     }
 
     /// Open a session Gentle Shell listed: `switch_session` by id in the
@@ -515,27 +528,42 @@ impl SessionsView {
             return;
         }
         self.error = None;
-        let (Some(scope), Some(session)) = (
-            switch_scope(self.scope, entry, &self.cwd),
-            self.session.clone(),
-        ) else {
-            return self.open_from_file(entry.clone(), cx);
+        let by_id = self
+            .session
+            .as_ref()
+            .and_then(|_| switch_scope(self.scope, entry, &self.cwd));
+        self.resolve_entry(entry.clone(), by_id, cx);
+    }
+
+    pub(crate) fn open_by_id(
+        &mut self,
+        entry: &SessionEntry,
+        scope: Option<SessionsScope>,
+        reveal_if_open: impl Fn(&mut Window, &mut App) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
         };
+        if matches!(self.pending, Some(Pending::Switch { .. })) {
+            return;
+        }
         // Switching replaces what the tab is doing: ask first when it is busy.
         let this = cx.entity().downgrade();
         let retry = entry.clone();
         let target = session.clone();
         let asked = session.update(cx, |session, cx| {
-            session.ask_before_session_change(cx, move |_, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.switch_entry(&retry, scope, target.clone(), cx)
-                });
+            session.ask_before_session_change(cx, move |window, cx| {
+                if !reveal_if_open(window, cx) {
+                    let _ = this.update(cx, |this, cx| {
+                        this.switch_entry(&retry, scope, target.clone(), cx)
+                    });
+                }
             })
         });
-        if asked {
-            return;
+        if !asked {
+            self.switch_entry(entry, scope, session, cx);
         }
-        self.switch_entry(entry, scope, session, cx);
     }
 
     /// `switch_session` by id in the agent tab; another project's session
@@ -574,16 +602,32 @@ impl SessionsView {
     /// rooted at its folder (or, for this folder, Pi's `switch_session
     /// {sessionPath}`).
     fn open_from_file(&mut self, entry: SessionEntry, cx: &mut Context<Self>) {
-        let agent = pi_rpc::resolve_homes().agent;
-        let id = entry.id;
+        self.resolve_entry(entry, None, cx);
+    }
+
+    /// The same file lookup serves the by-id preflight and the file fallback.
+    /// A miss only prevents file opening; the shell can still switch by id.
+    fn resolve_entry(
+        &mut self,
+        entry: SessionEntry,
+        by_id: Option<Option<SessionsScope>>,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = self.agent_home();
+        let id = entry.id.clone();
         self._load = cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
                 .spawn(async move { find_session(&agent, &id) })
                 .await;
-            let _ = this.update(cx, |this, cx| match found {
-                Some(session) => this.open(&session, cx),
-                None => {
+            let _ = this.update(cx, |this, cx| match (by_id, found) {
+                (Some(scope), found) => cx.emit(SessionsEvent::OpenShell {
+                    path: found.map(|session| session.path),
+                    entry,
+                    scope,
+                }),
+                (None, Some(session)) => this.open(&session, cx),
+                (None, None) => {
                     this.error = Some(OpenError::MissingFile);
                     cx.notify();
                 }

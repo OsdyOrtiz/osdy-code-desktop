@@ -446,7 +446,7 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &SessionsEvent, window, cx| match event {
+            |this, view, event: &SessionsEvent, window, cx| match event {
                 SessionsEvent::Close => this.close_overlay(window, cx),
                 SessionsEvent::NewSession => {
                     this.close_overlay(window, cx);
@@ -454,17 +454,33 @@ impl Workspace {
                         tab.update(cx, |s, cx| s.new_session(window, cx));
                     }
                 }
-                SessionsEvent::Open { path, cwd } => {
+                SessionsEvent::Open {
+                    path,
+                    cwd,
+                    was_current,
+                } => {
+                    if this.reveal_open_session(path, window, cx) {
+                        return;
+                    }
                     this.close_overlay(window, cx);
+                    if *was_current {
+                        return;
+                    }
                     let path = path.clone();
                     if Some(cwd) == this.active_cwd(cx).as_ref() {
                         if let Some(tab) = this.active_session() {
                             let weak = tab.downgrade();
+                            let workspace = cx.entity().downgrade();
                             let retry = path.clone();
                             let asked = tab.update(cx, |s, cx| {
-                                s.ask_before_session_change(cx, move |_, cx| {
-                                    let _ =
-                                        weak.update(cx, |s, cx| s.open_session(retry.clone(), cx));
+                                s.ask_before_session_change(cx, move |window, cx| {
+                                    let _ = workspace.update(cx, |w, cx| {
+                                        if !w.reveal_open_session(&retry, window, cx) {
+                                            let _ = weak.update(cx, |s, cx| {
+                                                s.open_session(retry.clone(), cx)
+                                            });
+                                        }
+                                    });
                                 })
                             });
                             if !asked {
@@ -475,10 +491,51 @@ impl Workspace {
                         this.open_tab(PaneKind::Agent, cwd.clone(), None, Some(path), window, cx);
                     }
                 }
+                SessionsEvent::OpenShell { path, entry, scope } => {
+                    if path
+                        .as_deref()
+                        .is_some_and(|path| this.reveal_open_session(path, window, cx))
+                    {
+                        return;
+                    }
+                    let workspace = cx.entity().downgrade();
+                    let path = path.clone();
+                    view.update(cx, |view, cx| {
+                        view.open_by_id(
+                            entry,
+                            *scope,
+                            move |window, cx| {
+                                // A pane may have opened the file while the confirmation was up.
+                                path.as_deref().is_some_and(|path| {
+                                    workspace
+                                        .update(cx, |w, cx| w.reveal_open_session(path, window, cx))
+                                        .unwrap_or(false)
+                                })
+                            },
+                            cx,
+                        );
+                    });
+                }
             },
         );
         self.overlay = Some((Overlay::Sessions(view), subscription));
         cx.notify();
+    }
+
+    fn reveal_open_session(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pane) = self.live_pane_for_session(path, cx) else {
+            return false;
+        };
+        if matches!(self.overlay, Some((Overlay::Sessions(_), _))) {
+            self.close_overlay(window, cx);
+        }
+        self.reveal_pane(pane, window, cx);
+        true
     }
 
     pub(super) fn open_manual_editor(

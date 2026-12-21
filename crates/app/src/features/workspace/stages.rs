@@ -7594,6 +7594,183 @@ pub(super) mod tests {
         id
     }
 
+    #[derive(Clone, Copy)]
+    enum SessionOverlayOpen {
+        OtherCwd,
+        SameCwd,
+        Alias,
+        NotOpen,
+        ShellId,
+        #[cfg(unix)]
+        Floating,
+    }
+
+    #[gpui::test]
+    fn session_overlay_open_reveals_the_live_pane_from_another_cwd(cx: &mut TestAppContext) {
+        check_session_overlay_open(cx, SessionOverlayOpen::OtherCwd);
+    }
+
+    #[gpui::test]
+    fn session_overlay_open_does_not_switch_an_unrelated_agent_in_the_same_cwd(
+        cx: &mut TestAppContext,
+    ) {
+        check_session_overlay_open(cx, SessionOverlayOpen::SameCwd);
+    }
+
+    #[gpui::test]
+    fn session_overlay_open_recognizes_a_canonical_path_alias(cx: &mut TestAppContext) {
+        check_session_overlay_open(cx, SessionOverlayOpen::Alias);
+    }
+
+    #[gpui::test]
+    fn session_overlay_open_still_opens_a_session_not_held_by_a_live_pane(cx: &mut TestAppContext) {
+        check_session_overlay_open(cx, SessionOverlayOpen::NotOpen);
+    }
+
+    #[gpui::test]
+    fn session_overlay_open_resolves_a_shell_id_and_reveals_the_live_pane(cx: &mut TestAppContext) {
+        check_session_overlay_open(cx, SessionOverlayOpen::ShellId);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn session_overlay_open_reveals_the_floating_agents_host(cx: &mut TestAppContext) {
+        check_session_overlay_open(cx, SessionOverlayOpen::Floating);
+    }
+
+    fn check_session_overlay_open(cx: &mut TestAppContext, case: SessionOverlayOpen) {
+        use gpui_kit::{Modifiers, VisualTestContext};
+        use pi_rpc::desktop_rpc::SessionEntry;
+
+        use super::super::PaneTree;
+        use crate::features::sessions::SessionsView;
+
+        let fixture = MirrorFixture::new();
+        let (file, cwd) = fixture.history_session("open");
+        let (other_file, _) = fixture.history_session("other");
+        let file = if matches!(case, SessionOverlayOpen::ShellId) {
+            let dir = fixture.0.join("sessions").join("project");
+            std::fs::create_dir_all(&dir).unwrap();
+            let named = dir.join("2024-01-01T00-00-00-000Z_open.jsonl");
+            std::fs::copy(file, &named).unwrap();
+            named
+        } else {
+            file
+        };
+        let path = if matches!(case, SessionOverlayOpen::Alias) {
+            std::fs::create_dir(fixture.0.join("sub")).unwrap();
+            fixture
+                .0
+                .join("sub")
+                .join("..")
+                .join(file.file_name().unwrap())
+        } else {
+            file.clone()
+        };
+        let mut setup = None;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            window.replace_root(cx, |window, cx| {
+                gpui_kit::base::Root::new(workspace.clone(), window, cx)
+            });
+            let before = workspace.update(cx, |w, cx| {
+                w.space_mut().root = cwd.clone();
+                let live = match case {
+                    SessionOverlayOpen::NotOpen => None,
+                    #[cfg(unix)]
+                    SessionOverlayOpen::Floating => {
+                        let floating = w.remote_test_floating_agent(0, window, cx);
+                        floating.update(cx, |s, cx| s.resume_when_ready(file.clone(), cx));
+                        Some(w.space().tabs.last().unwrap().leaves()[0])
+                    }
+                    _ => Some(mirror_test_agent(w, Some(file.clone()), window, cx)),
+                };
+                let same_cwd = matches!(
+                    case,
+                    SessionOverlayOpen::SameCwd | SessionOverlayOpen::ShellId
+                );
+                if !same_cwd {
+                    w.space_mut().root = fixture.0.join("unrelated-cwd");
+                }
+                mirror_test_agent(w, Some(other_file.clone()), window, cx);
+                assert_eq!(w.active_cwd(cx).as_ref() == Some(&cwd), same_cwd);
+                let other = w.active_session().unwrap();
+                let conversation = other.read(cx).conversation();
+
+                // An unbuilt tab naming the same file is not a live owner.
+                let mut saved = fixture.saved_agent();
+                saved.session = Some(file.clone());
+                mirror_test_saved_tab(w, PaneTree::Leaf(saved));
+                let view = cx.new(|cx| {
+                    if matches!(case, SessionOverlayOpen::ShellId) {
+                        SessionsView::with_shell_rows_for_test(
+                            fixture.0.clone(),
+                            cwd.clone(),
+                            vec![SessionEntry {
+                                id: "open".into(),
+                                name: None,
+                                modified: 0,
+                                message_count: None,
+                                first_message: String::new(),
+                                project: "project".into(),
+                                current: false,
+                            }],
+                            Some(other.clone()),
+                            window,
+                            cx,
+                        )
+                    } else {
+                        SessionsView::with_file_for_test(
+                            &path,
+                            Some(other_file.clone()),
+                            window,
+                            cx,
+                        )
+                    }
+                });
+                w.show_sessions(view, window, cx);
+                (
+                    live,
+                    other,
+                    conversation,
+                    w.sessions().len(),
+                    w.space().tabs.len(),
+                )
+            });
+            setup = Some((workspace.clone(), window.window_handle(), before));
+        });
+        let (workspace, window, (live, other, conversation, sessions, tabs)) = setup.unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let row = cx.debug_bounds("session-row-0").unwrap().center();
+        cx.simulate_click(row, Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let w = workspace.read(cx);
+            assert!(w.overlay.is_none());
+            assert_eq!(other.read(cx).session_file(), Some(other_file));
+            assert_eq!(other.read(cx).conversation(), conversation);
+            assert!(!w.space().tabs[tabs - 1].is_built());
+            if let Some(pane) = live {
+                assert_eq!(w.sessions().len(), sessions);
+                assert_eq!(w.space().tabs.len(), tabs);
+                assert_eq!(w.focused_pane(), Some(pane));
+                assert!(w.panes[&pane].item.focus.contains_focused(window, cx));
+            } else {
+                assert_eq!(w.sessions().len(), sessions + 1);
+                assert_eq!(w.space().tabs.len(), tabs + 1);
+                let active = w.active_session().unwrap();
+                assert_eq!(active.read(cx).session_file(), Some(file));
+                assert_eq!(active.read(cx).cwd(), &cwd);
+            }
+        });
+    }
+
     #[gpui::test]
     fn history_session_drop_resumes_at_an_edge_and_centers_right(cx: &mut TestAppContext) {
         use super::super::{DropZone, PaneKind, PaneTree, SplitAxis};
@@ -7818,6 +7995,7 @@ pub(super) mod tests {
                             fixture.0.clone(),
                             cwd.clone(),
                             entries.into(),
+                            None,
                             window,
                             cx,
                         )
