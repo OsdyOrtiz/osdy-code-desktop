@@ -316,6 +316,16 @@ Workflow steps:
 2. `build`: restores the `dist-<target>` cache (`save-if: false`), installs libraries on Linux and packages: `packaging/macos/bundle.sh <target> <v>` (with `MACOSX_DEPLOYMENT_TARGET=11.0`, ad hoc signing `codesign --sign -`, zip with `ditto` without `._*`, DMG with a shortcut to `/Applications`), `packaging/linux/package.sh <target> <v>` (binary, `io.github.osdyortiz.osdy-code-desktop.desktop`, `osdy-code-desktop.png`), and on Windows `cargo build --profile dist`, `Compress-Archive` and `ISCC` on `packaging/windows/installer.iss` (installs Inno Setup with `choco` if missing).
 3. `release`: checks that all five assets are present, writes `SHA256SUMS` and, only on `push`, publishes with `gh release create --verify-tag`, title `Osdy Code Desktop <v>`, using `docs/releases/<v>.md` as the body (`--notes-file`; only a prerelease with missing or empty notes falls back to `--generate-notes`). The app's **What's new** window downloads and renders these bodies after an update, so they are what people read. A version with `-` (`0.2.0-rc.1`) is published as `--prerelease`. On `workflow_dispatch` it uploads everything as a `release-dry-run-<v>` artifact without publishing.
 
+### Choosing the version
+
+`X.Y.Z` follows what installed copies and their companions can still rely on, not how much changed:
+
+- **Major (`X`)**: something others already use stops working with the previous version. A remote protocol change that makes Osdy Code Go update (the desktop stops speaking the old `v`, see [`remote-protocol.md`](remote-protocol.md)); saved data an older version can no longer read, or a one-way migration of workspaces, `settings.json` or themes; renamed updater assets (they never change, see below); requiring a Gentle Shell incompatible with installed ones; dropping a platform or a feature people use.
+- **Minor (`Y`)**: new features and behavior that keep every saved file, protocol and asset compatible.
+- **Patch (`Z`)**: fixes only.
+
+A major can also mark a product milestone without a break (as 2.0.0 did); that is an explicit decision, never just a minor number grown large.
+
 ### Cutting a release
 
 1. On an up-to-date `main` (a full clone, not shallow), run `scripts/credits.sh`. It regenerates `CREDITS.md`, the list Configuration › About shows, from the git history. If someone appears without an `@login` (or twice), add a line for their address to `.mailmap` and run it again. If the file changed, commit it on its own (`docs(credits): update contributors`).
