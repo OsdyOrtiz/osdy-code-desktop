@@ -12,6 +12,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::features::workspace::DragChip;
 use crate::shared::i18n::language;
 use crate::shared::ui;
 
@@ -126,6 +127,10 @@ impl SessionsView {
         let opening = matches!(row, Row::Shell(entry) if self.is_opening(entry));
         let text = self.row_text(row, now);
         let target = row.target();
+        let drag = self.row_drag(row);
+        let view = cx.weak_entity();
+        let title = SharedString::from(text.title);
+        let drag_title = title.clone();
         let row = h_flex()
             .id(("session-row", ix))
             .debug_selector(move || format!("session-row-{ix}"))
@@ -138,6 +143,13 @@ impl SessionsView {
             .when(current, |d| d.bg(ui::raised()))
             .when(!current, |d| d.hover(|d| d.bg(ui::surface_hover())))
             .on_click(cx.listener(move |this, _, _, cx| this.open_target(&target, cx)))
+            .when_some(drag, |d, drag| {
+                d.on_drag(drag, move |_, _, _, cx| {
+                    // Release the occluding backdrop only once the gesture is a drag.
+                    let _ = view.update(cx, |_, cx| cx.emit(SessionsEvent::Close));
+                    cx.new(|_| DragChip(drag_title.clone()))
+                })
+            })
             .when(current, |d| {
                 d.child(
                     div()
@@ -195,7 +207,7 @@ impl SessionsView {
                                     .truncate()
                                     .text_sm()
                                     .text_color(if text.titled { ui::fg() } else { ui::faint() })
-                                    .child(text.title),
+                                    .child(title),
                             )
                             .when(current, |d| {
                                 d.child(ui::chip(t("current"), ui::accent()).flex_shrink_0())

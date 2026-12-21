@@ -1,6 +1,7 @@
 //! Browser state and actions: construction, choosing who lists the sessions,
 //! background reload, scope switch, search filtering and opening a session.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 
 use gentle_core::sessions::{SessionSummary, listed_matches, project_name};
@@ -13,7 +14,8 @@ use pi_rpc::desktop_rpc::{
 
 use super::discovery::{find_session, list_sessions, same_file};
 use super::{
-    FILTER_PLACEHOLDER, OpenError, Pending, Scope, SessionsEvent, SessionsView, Source, t,
+    FILTER_PLACEHOLDER, OpenError, Pending, Scope, SessionDrag, SessionsEvent, SessionsView,
+    Source, t,
 };
 use crate::features::session::{
     READ_DECIDE_WAIT, ReadFailure, ReadOutcome, ReadRequest, ReadSupport, SessionView,
@@ -48,6 +50,45 @@ impl Row<'_> {
             Row::Shell(entry) => Target::Shell(Box::new(entry.clone())),
         }
     }
+}
+
+impl SessionDrag {
+    fn from_summary(session: &SessionSummary, cwd: &Path) -> Self {
+        let cwd = if session.cwd.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else {
+            session.cwd.clone()
+        };
+        Self {
+            path: session.path.clone(),
+            cwd,
+        }
+    }
+}
+
+/// Resolve shell IDs from one scan of the same stores used by click-to-open.
+/// In the rare case of a repeated ID, keep that lookup's filename precedence.
+fn shell_drags(agent: &Path, cwd: &Path) -> HashMap<String, SessionDrag> {
+    let mut indexed = HashMap::new();
+    for session in list_sessions(agent, cwd, Scope::All) {
+        match indexed.entry(session.id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(Some(SessionDrag::from_summary(&session, cwd)));
+            }
+            Entry::Occupied(mut entry) => {
+                entry.insert(None);
+            }
+        }
+    }
+    indexed
+        .into_iter()
+        .filter_map(|(id, drag)| {
+            let drag = drag.or_else(|| {
+                find_session(agent, &id).map(|session| SessionDrag::from_summary(&session, cwd))
+            })?;
+            Some((id, drag))
+        })
+        .collect()
 }
 
 /// A session to open, from either source.
@@ -117,6 +158,35 @@ impl SessionsView {
         this
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_file_for_test(
+        path: &Path,
+        current: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session = super::summary::cached_summary(path).expect("the fixture is a session file");
+        let mut view = Self::empty(session.cwd.clone(), current, None, window, cx);
+        view.current_rows = current_rows(view.current.as_deref(), std::slice::from_ref(&session));
+        view.sessions.push(session);
+        view
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_shell_rows_for_test(
+        agent: PathBuf,
+        cwd: PathBuf,
+        entries: Vec<SessionEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::empty(cwd, None, None, window, cx);
+        view.source = Source::Shell;
+        view.entries = entries;
+        view.resolve_shell_drags(agent, cx);
+        view
+    }
+
     /// The screen with nothing listed or asked yet.
     pub(super) fn empty(
         cwd: PathBuf,
@@ -148,6 +218,8 @@ impl SessionsView {
             sessions: Vec::new(),
             current_rows: Vec::new(),
             entries: Vec::new(),
+            shell_drags: HashMap::new(),
+            _resolve_drags: None,
             next_cursor: None,
             pending: None,
             error: None,
@@ -213,6 +285,8 @@ impl SessionsView {
         self.source = Source::Files;
         self.pending = None;
         self.entries.clear();
+        self.shell_drags.clear();
+        self._resolve_drags = None;
         self.next_cursor = None;
         self.reload_files(cx);
     }
@@ -241,6 +315,21 @@ impl SessionsView {
             });
         });
         cx.notify();
+    }
+
+    fn resolve_shell_drags(&mut self, agent: PathBuf, cx: &mut Context<Self>) {
+        self.shell_drags.clear();
+        let cwd = self.cwd.clone();
+        self._resolve_drags = Some(cx.spawn(async move |this, cx| {
+            let drags = cx
+                .background_executor()
+                .spawn(async move { shell_drags(&agent, &cwd) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.shell_drags = drags;
+                cx.notify();
+            });
+        }));
     }
 
     /// Ask Gentle Shell for the first page of the scope, or (`more`) the page
@@ -297,6 +386,7 @@ impl SessionsView {
                 if scope == self.scope {
                     if !more {
                         self.entries.clear();
+                        self.resolve_shell_drags(pi_rpc::resolve_homes().agent, cx);
                     }
                     self.entries.extend(list.sessions);
                     self.next_cursor = list.next_cursor;
@@ -379,6 +469,13 @@ impl SessionsView {
         }
     }
 
+    pub(super) fn row_drag(&self, row: Row) -> Option<SessionDrag> {
+        match row {
+            Row::File(session) => Some(SessionDrag::from_summary(session, &self.cwd)),
+            Row::Shell(entry) => self.shell_drags.get(&entry.id).cloned(),
+        }
+    }
+
     /// What Enter in the filter does: open the first visible match.
     pub(super) fn open_first(&mut self, cx: &mut Context<Self>) {
         if let Some(target) = self.visible(cx).first().map(|row| row.target()) {
@@ -403,15 +500,8 @@ impl SessionsView {
             cx.emit(SessionsEvent::Close);
             return;
         }
-        let cwd = if session.cwd.as_os_str().is_empty() {
-            self.cwd.clone()
-        } else {
-            session.cwd.clone()
-        };
-        cx.emit(SessionsEvent::Open {
-            path: session.path.clone(),
-            cwd,
-        });
+        let SessionDrag { path, cwd } = SessionDrag::from_summary(session, &self.cwd);
+        cx.emit(SessionsEvent::Open { path, cwd });
     }
 
     /// Open a session Gentle Shell listed: `switch_session` by id in the

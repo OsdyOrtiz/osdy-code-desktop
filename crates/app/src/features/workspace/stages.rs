@@ -7542,6 +7542,14 @@ pub(super) mod tests {
                 browser: None,
             }
         }
+
+        fn history_session(&self, id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+            let file = self.0.join(format!("{id}.jsonl"));
+            let cwd = self.saved_agent().cwd;
+            let header = serde_json::json!({"type": "session", "version": 3, "id": id, "cwd": cwd});
+            std::fs::write(&file, format!("{header}\n")).unwrap();
+            (file, cwd)
+        }
     }
 
     impl Drop for MirrorFixture {
@@ -7584,6 +7592,311 @@ pub(super) mod tests {
             }),
         });
         id
+    }
+
+    #[gpui::test]
+    fn history_session_drop_resumes_at_an_edge_and_centers_right(cx: &mut TestAppContext) {
+        use super::super::{DropZone, PaneKind, PaneTree, SplitAxis};
+        let fixture = MirrorFixture::new();
+        let (edge_file, cwd) = fixture.history_session("edge");
+        let (center_file, _) = fixture.history_session("center");
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| {
+                let target = mirror_test_agent(w, None, window, cx);
+                let tab = w.tab().unwrap().id;
+                for (path, zone, leaves) in [
+                    (&edge_file, DropZone::Top, vec![Some(&edge_file), None]),
+                    (
+                        &center_file,
+                        DropZone::Center,
+                        vec![Some(&edge_file), None, Some(&center_file)],
+                    ),
+                ] {
+                    assert!(w.can_drop_session(path, target, cx));
+                    w.drop_session(path, &cwd, target, zone, window, cx);
+                    let agent = w.active_session().expect("the new agent is focused");
+                    assert_eq!(agent.read(cx).cwd(), &cwd);
+                    assert_eq!(agent.read(cx).session_file().as_ref(), Some(path));
+                    assert_eq!(w.tab().unwrap().id, tab);
+                    let snapshot = w.snapshot(cx);
+                    let tabs = &snapshot.workspaces[0].tabs;
+                    assert_eq!(tabs.len(), 1);
+                    let layout = &tabs[0].layout;
+                    assert!(
+                        layout
+                            .leaves()
+                            .iter()
+                            .all(|pane| pane.kind == PaneKind::Agent)
+                    );
+                    assert_eq!(
+                        layout
+                            .leaves()
+                            .iter()
+                            .map(|p| p.session.as_ref())
+                            .collect::<Vec<_>>(),
+                        leaves
+                    );
+                    let PaneTree::Split {
+                        axis: SplitAxis::Vertical,
+                        second,
+                        ..
+                    } = layout
+                    else {
+                        panic!("the edge drop splits above the target");
+                    };
+                    if zone == DropZone::Center {
+                        assert!(matches!(
+                            second.as_ref(),
+                            PaneTree::Split {
+                                axis: SplitAxis::Horizontal,
+                                ..
+                            }
+                        ));
+                    }
+                }
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn history_session_drop_mirrors_the_live_agent_and_refuses_it_in_the_same_tab(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::{DropZone, PaneTree};
+        let fixture = MirrorFixture::new();
+        let (file, cwd) = fixture.history_session("live");
+        std::fs::create_dir(fixture.0.join("sub")).unwrap();
+        let alias = fixture
+            .0
+            .join("sub")
+            .join("..")
+            .join(file.file_name().unwrap());
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| {
+                let source = mirror_test_agent(w, Some(file.clone()), window, cx);
+                let source_agent = w.active_session().unwrap();
+                let target = mirror_test_agent(w, None, window, cx);
+                let destination = w.tab().unwrap().id;
+                // A saved-but-unbuilt copy must not be built or start a backend.
+                let mut saved = fixture.saved_agent();
+                saved.session = Some(file.clone());
+                mirror_test_saved_tab(w, PaneTree::Leaf(saved));
+                let before = w.snapshot(cx).workspaces[0].tabs.clone();
+                assert!(w.can_drop_session(&alias, target, cx));
+                w.drop_session(&alias, &cwd, target, DropZone::Left, window, cx);
+                let mirror = w.focused_pane().unwrap();
+                assert_ne!(mirror, source);
+                assert_eq!(w.active_session(), Some(source_agent));
+                assert_eq!(w.sessions().len(), 2);
+                assert_eq!(w.tab().unwrap().id, destination);
+                assert_eq!(w.tab().unwrap().leaves(), [mirror, target]);
+                assert!(!w.space().tabs[2].is_built());
+                let after = w.snapshot(cx).workspaces[0].tabs.clone();
+                assert_eq!(after.len(), before.len());
+                assert_eq!(after[0], before[0]);
+                assert_eq!(after[2], before[2]);
+                assert_eq!(after[1].layout.leaves()[0].session.as_ref(), Some(&file));
+                assert!(!w.can_drop_session(&alias, target, cx));
+                let count = w.panes.len();
+                let next_id = w.next_id;
+                w.drop_session(&alias, &cwd, target, DropZone::Center, window, cx);
+                assert_eq!(w.snapshot(cx).workspaces[0].tabs, after);
+                assert_eq!(w.focused_pane(), Some(mirror));
+                assert_eq!(w.panes.len(), count);
+                assert_eq!(w.next_id, next_id);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn history_session_drop_refuses_a_folder_or_unknown_or_missing_file(cx: &mut TestAppContext) {
+        use super::super::DropZone;
+        let fixture = MirrorFixture::new();
+        let cwd = fixture.saved_agent().cwd;
+        let (missing, unknown) = (
+            fixture.0.join("missing.jsonl"),
+            fixture.0.join("session.jsonl"),
+        );
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| {
+                let target = mirror_test_agent(w, None, window, cx);
+                let before = w.snapshot(cx).workspaces[0].tabs.clone();
+                let count = w.panes.len();
+                let next_id = w.next_id;
+                for path in [&fixture.0, &unknown, &missing] {
+                    assert!(!w.can_drop_session(path, target, cx));
+                    w.drop_session(path, &cwd, target, DropZone::Center, window, cx);
+                    assert_eq!(w.snapshot(cx).workspaces[0].tabs, before);
+                    assert_eq!(w.focused_pane(), Some(target));
+                    assert_eq!(w.panes.len(), count);
+                    assert_eq!(w.next_id, next_id);
+                }
+            });
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn history_session_drop_does_not_start_another_writer_for_a_floating_agent(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::DropZone;
+        let fixture = MirrorFixture::new();
+        let (file, cwd) = fixture.history_session("floating");
+        with_workspace(cx, |workspace, window, cx| {
+            workspace.update(cx, |w, cx| {
+                let floating = w.remote_test_floating_agent(0, window, cx);
+                floating.update(cx, |s, cx| s.resume_when_ready(file.clone(), cx));
+                let target = mirror_test_agent(w, None, window, cx);
+                let before = w.snapshot(cx).workspaces[0].tabs.clone();
+                let next_id = w.next_id;
+                assert!(!w.can_drop_session(&file, target, cx));
+                w.drop_session(&file, &cwd, target, DropZone::Center, window, cx);
+                assert_eq!(w.snapshot(cx).workspaces[0].tabs, before);
+                assert_eq!(w.focused_pane(), Some(target));
+                assert_eq!(floating.read(cx).session_file(), Some(file));
+                assert_eq!(w.next_id, next_id);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn history_session_drag_clears_the_overlay_and_reaches_the_pane(cx: &mut TestAppContext) {
+        check_history_session_drag(cx, false);
+    }
+
+    #[gpui::test]
+    fn history_session_drag_resolves_shell_ids_and_disables_unresolved_rows(
+        cx: &mut TestAppContext,
+    ) {
+        check_history_session_drag(cx, true);
+    }
+
+    fn check_history_session_drag(cx: &mut TestAppContext, shell: bool) {
+        use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point, px};
+        use pi_rpc::desktop_rpc::SessionEntry;
+
+        use super::super::DropZone;
+        use crate::features::sessions::SessionsView;
+
+        let fixture = MirrorFixture::new();
+        let (file, cwd) = fixture.history_session("history");
+        let file = if shell {
+            let dir = fixture.0.join("sessions").join("project");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(&file, dir.join("alternate.jsonl")).unwrap();
+            let named = dir.join("2024-01-01T00-00-00-000Z_history.jsonl");
+            std::fs::copy(&file, &named).unwrap();
+            named
+        } else {
+            file
+        };
+        let mut setup = None;
+        with_workspace(cx, |workspace, window, cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            window.replace_root(cx, |window, cx| {
+                gpui_kit::base::Root::new(workspace.clone(), window, cx)
+            });
+            let target = workspace.update(cx, |w, cx| {
+                let target = mirror_test_agent(w, None, window, cx);
+                let view = cx.new(|cx| {
+                    if shell {
+                        let entries = ["history", "absent"].map(|id| SessionEntry {
+                            id: id.into(),
+                            name: Some(id.into()),
+                            modified: 0,
+                            message_count: None,
+                            first_message: String::new(),
+                            project: "project".into(),
+                            current: false,
+                        });
+                        SessionsView::with_shell_rows_for_test(
+                            fixture.0.clone(),
+                            cwd.clone(),
+                            entries.into(),
+                            window,
+                            cx,
+                        )
+                    } else {
+                        SessionsView::with_file_for_test(&file, None, window, cx)
+                    }
+                });
+                w.show_sessions(view, window, cx);
+                target
+            });
+            setup = Some((workspace.clone(), window.window_handle(), target));
+        });
+        let (workspace, window, target) = setup.unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.run_until_parked();
+        let to = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            point(window.viewport_size().width / 2., px(80.))
+        });
+        let start_drag = |cx: &mut VisualTestContext, row| {
+            let at = cx.debug_bounds(row).expect("the session row").center();
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(
+                at + point(px(20.), px(0.)),
+                Some(MouseButton::Left),
+                Modifiers::none(),
+            );
+        };
+        if shell {
+            start_drag(&mut cx, "session-row-1");
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            cx.update(|_, cx| {
+                let w = workspace.read(cx);
+                assert!(
+                    w.overlay.is_some(),
+                    "an unresolved shell row cannot start a drag"
+                );
+                assert!(!cx.has_active_drag());
+                assert_eq!(w.tab().unwrap().leaves(), [target]);
+            });
+        }
+        start_drag(&mut cx, "session-row-0");
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Sessions must release its backdrop when the drag starts"
+            );
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.update(|_, cx| assert_eq!(workspace.read(cx).drop_hint, Some((target, DropZone::Top))));
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.update(|_, cx| {
+            let w = workspace.read(cx);
+            let agent = w.active_session().unwrap().read(cx);
+            assert_eq!(agent.session_file().as_ref(), Some(&file));
+            assert_eq!(agent.cwd(), &cwd);
+            assert_eq!(w.tab().unwrap().leaves().len(), 2);
+        });
+        if !shell {
+            let before = workspace.update_in(&mut cx, |w, window, cx| {
+                let current = w.active_session().unwrap().read(cx).session_file();
+                let view =
+                    cx.new(|cx| SessionsView::with_file_for_test(&file, current, window, cx));
+                w.show_sessions(view, window, cx);
+                w.snapshot(cx).workspaces[0].tabs.clone()
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let row = cx.debug_bounds("session-row-0").unwrap().center();
+            cx.simulate_click(row, Modifiers::none());
+            cx.update(|_, cx| {
+                let w = workspace.read(cx);
+                assert!(
+                    w.overlay.is_none(),
+                    "clicking the current session still closes Sessions"
+                );
+                assert_eq!(w.snapshot(cx).workspaces[0].tabs, before);
+            });
+        }
     }
 
     #[gpui::test]

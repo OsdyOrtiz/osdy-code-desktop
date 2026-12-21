@@ -5,8 +5,15 @@ use std::collections::HashSet;
 use gentle_core::i18n::fill;
 
 use super::*;
-use crate::features::sessions::discovery::same_file;
+use crate::features::sessions::{discovery::same_file, is_session_file};
 use crate::shared::i18n::t;
+
+fn agent_has_session_file(agent: &Entity<SessionView>, path: &Path, cx: &App) -> bool {
+    agent
+        .read(cx)
+        .session_file()
+        .is_some_and(|file| same_file(&file, path))
+}
 
 impl Workspace {
     /// A browser must occupy its own tab, whether already there or incoming.
@@ -810,12 +817,8 @@ impl Workspace {
         let id = match saved.kind {
             PaneKind::Agent => {
                 if let Some(path) = &saved.session {
-                    let matches = |session: &Entity<SessionView>| {
-                        session
-                            .read(cx)
-                            .session_file()
-                            .is_some_and(|file| same_file(&file, path))
-                    };
+                    let matches =
+                        |session: &Entity<SessionView>| agent_has_session_file(session, path, cx);
                     if tab_panes.any(|id| {
                         self.panes
                             .get(&id)
@@ -1409,11 +1412,67 @@ impl Workspace {
         // A lazy source is identified by its saved file until it is built.
         source.state.saved_focused().is_some_and(|saved| {
             saved.session.as_ref().is_none_or(|path| {
-                !self.tab_agents(destination).any(|peer| {
-                    (peer.read(cx).session_file()).is_some_and(|file| same_file(&file, path))
-                })
+                !self
+                    .tab_agents(destination)
+                    .any(|peer| agent_has_session_file(peer, path, cx))
             })
         })
+    }
+
+    pub(super) fn can_drop_session(&self, path: &Path, target: PaneId, cx: &App) -> bool {
+        let Some(tab) = self.tab().filter(|tab| tab.state.contains(&target)) else {
+            return false;
+        };
+        if !self.can_tile_current(Some(PaneKind::Agent)) || !is_session_file(path) {
+            return false;
+        }
+        if self
+            .tab_agents(tab)
+            .any(|agent| agent_has_session_file(agent, path, cx))
+        {
+            return false;
+        }
+        // Floating agents don't participate in pane mirror lifecycle or event dedup.
+        // Don't start a second writer for a conversation one of them holds.
+        !self.panes.values().any(|pane| {
+            pane.floating_agent(cx)
+                .is_some_and(|agent| agent_has_session_file(&agent, path, cx))
+        })
+    }
+
+    /// Tile a conversation from history; the usual agent restore path mirrors
+    /// a live agent pane instead of opening another writer for its file.
+    pub(super) fn drop_session(
+        &mut self,
+        path: &Path,
+        cwd: &Path,
+        target: PaneId,
+        zone: DropZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_drop_session(path, target, cx) {
+            return;
+        }
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: cwd.to_path_buf(),
+            session: Some(path.to_path_buf()),
+            path: None,
+            browser: None,
+        };
+        let leaves = self
+            .tab()
+            .expect("drop target is in the shown tab")
+            .leaves();
+        let Some(pane) =
+            self.restore_pane_in_space(self.current, &saved, leaves.into_iter(), window, cx)
+        else {
+            return;
+        };
+        let (axis, before) = zone.placement().unwrap_or((SplitAxis::Horizontal, false));
+        self.place_beside(pane, target, axis, before, window, cx);
+        self.start_shown(window, cx);
     }
 
     /// Whether a file from the tree dropped on `target` opens beside it. An

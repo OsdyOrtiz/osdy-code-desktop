@@ -434,6 +434,15 @@ impl Workspace {
         let current = session.as_ref().and_then(|t| t.read(cx).session_file());
         self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| SessionsView::new(cwd, current, session, window, cx));
+        self.show_sessions(view, window, cx);
+    }
+
+    pub(super) fn show_sessions(
+        &mut self,
+        view: Entity<SessionsView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let subscription = cx.subscribe_in(
             &view,
             window,

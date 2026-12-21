@@ -810,6 +810,22 @@ impl Workspace {
                 let zone = this.take_drop_hint(id);
                 this.drop_tab(drag.tab, id, zone, window, cx);
             }))
+            // History rows use the same zones as a copyable agent tab.
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<SessionDrag>, _, cx| {
+                    let allowed = event.bounds.contains(&event.event.position)
+                        && this.can_drop_session(&event.drag(cx).path, id, cx);
+                    let zone = |zone| match zone {
+                        DropZone::Center => DropZone::Right,
+                        zone => zone,
+                    };
+                    this.track_drop_hint(id, allowed, zone, event, cx);
+                }),
+            )
+            .on_drop(cx.listener(move |this, drag: &SessionDrag, window, cx| {
+                let zone = this.take_drop_hint(id);
+                this.drop_session(&drag.path, &drag.cwd, id, zone, window, cx);
+            }))
             // A file from the tree opens beside this pane (an agent's own
             // drop target takes it into the prompt first).
             .on_drag_move(cx.listener(

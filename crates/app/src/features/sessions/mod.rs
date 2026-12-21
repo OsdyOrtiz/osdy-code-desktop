@@ -3,7 +3,8 @@
 //! When the window's active agent tab runs a Gentle Shell that advertises
 //! `list_sessions` and `switch_session` (and its folder is the one browsed),
 //! that Shell lists the sessions (newest first, a page at a time) and opens
-//! one by id in the same tab, so the app reads no session file. Otherwise —
+//! one by id in the same tab. Dragging a row into a pane additionally
+//! requires its session file. Otherwise —
 //! no agent tab, an older Shell, a tab in another folder — the app reads the
 //! files itself:
 //!
@@ -18,6 +19,7 @@
 //! folder; Gentle Shell's listing names projects, not folders, so that one
 //! file is found by its id.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +55,17 @@ pub fn resumed_messages(path: &Path) -> Option<Vec<serde_json::Value>> {
         return None;
     }
     gentle_core::sessions::branch::messages(&String::from_utf8_lossy(&bytes))
+}
+
+pub(crate) fn is_session_file(path: &Path) -> bool {
+    path.is_file() && summary::cached_summary(path).is_some()
+}
+
+/// The conversation and its working directory, resolved before a row can be dragged.
+#[derive(Clone)]
+pub(crate) struct SessionDrag {
+    pub(crate) path: PathBuf,
+    pub(crate) cwd: PathBuf,
 }
 
 pub enum SessionsEvent {
@@ -154,6 +167,9 @@ pub struct SessionsView {
     current_rows: Vec<PathBuf>,
     /// Gentle Shell's pages so far (`Source::Shell`).
     entries: Vec<SessionEntry>,
+    /// The on-disk destinations for shell rows, including older pages.
+    shell_drags: HashMap<String, SessionDrag>,
+    _resolve_drags: Option<Task<()>>,
     /// Where Gentle Shell's next page starts, when there is one.
     next_cursor: Option<String>,
     pending: Option<Pending>,
