@@ -5,15 +5,8 @@ use std::collections::HashSet;
 use gentle_core::i18n::fill;
 
 use super::*;
-use crate::features::sessions::{discovery::same_file, is_session_file};
+use crate::features::sessions::discovery::same_file;
 use crate::shared::i18n::t;
-
-fn agent_has_session_file(agent: &Entity<SessionView>, path: &Path, cx: &App) -> bool {
-    agent
-        .read(cx)
-        .session_file()
-        .is_some_and(|file| same_file(&file, path))
-}
 
 impl Workspace {
     /// A browser must occupy its own tab, whether already there or incoming.
@@ -817,8 +810,12 @@ impl Workspace {
         let id = match saved.kind {
             PaneKind::Agent => {
                 if let Some(path) = &saved.session {
-                    let matches =
-                        |session: &Entity<SessionView>| agent_has_session_file(session, path, cx);
+                    let matches = |session: &Entity<SessionView>| {
+                        session
+                            .read(cx)
+                            .session_file()
+                            .is_some_and(|file| same_file(&file, path))
+                    };
                     if tab_panes.any(|id| {
                         self.panes
                             .get(&id)
@@ -828,8 +825,14 @@ impl Workspace {
                         // One SessionView cannot render twice in a tab.
                         return None;
                     }
-                    if let Some((_, session)) = self.live_agent_for_session(path, cx) {
-                        return Some(self.mirror_agent_pane(session.clone(), window, cx));
+                    if let Some(session) = self
+                        .panes
+                        .values()
+                        .filter_map(|pane| pane.session.as_ref())
+                        .find(|session| matches(session))
+                        .cloned()
+                    {
+                        return Some(self.mirror_agent_pane(session, window, cx));
                     }
                 }
                 let resume = saved.session.clone().filter(|p| p.exists());
@@ -1406,91 +1409,11 @@ impl Workspace {
         // A lazy source is identified by its saved file until it is built.
         source.state.saved_focused().is_some_and(|saved| {
             saved.session.as_ref().is_none_or(|path| {
-                !self
-                    .tab_agents(destination)
-                    .any(|peer| agent_has_session_file(peer, path, cx))
+                !self.tab_agents(destination).any(|peer| {
+                    (peer.read(cx).session_file()).is_some_and(|file| same_file(&file, path))
+                })
             })
         })
-    }
-
-    fn live_agent_for_session(
-        &self,
-        path: &Path,
-        cx: &App,
-    ) -> Option<(PaneId, &Entity<SessionView>)> {
-        self.panes.iter().find_map(|(&id, pane)| {
-            pane.session
-                .as_ref()
-                .filter(|agent| agent_has_session_file(agent, path, cx))
-                .map(|agent| (id, agent))
-        })
-    }
-
-    fn live_floating_host_for_session(&self, path: &Path, cx: &App) -> Option<PaneId> {
-        self.panes.iter().find_map(|(&id, pane)| {
-            pane.floating_agent(cx)
-                .is_some_and(|agent| agent_has_session_file(&agent, path, cx))
-                .then_some(id)
-        })
-    }
-
-    pub(super) fn live_pane_for_session(&self, path: &Path, cx: &App) -> Option<PaneId> {
-        self.live_agent_for_session(path, cx)
-            .map(|(id, _)| id)
-            .or_else(|| self.live_floating_host_for_session(path, cx))
-    }
-
-    pub(super) fn can_drop_session(&self, path: &Path, target: PaneId, cx: &App) -> bool {
-        let Some(tab) = self.tab().filter(|tab| tab.state.contains(&target)) else {
-            return false;
-        };
-        if !self.can_tile_current(Some(PaneKind::Agent)) || !is_session_file(path) {
-            return false;
-        }
-        if self
-            .tab_agents(tab)
-            .any(|agent| agent_has_session_file(agent, path, cx))
-        {
-            return false;
-        }
-        // Floating agents don't participate in pane mirror lifecycle or event dedup.
-        // Don't start a second writer for a conversation one of them holds.
-        self.live_floating_host_for_session(path, cx).is_none()
-    }
-
-    /// Tile a conversation from history; the usual agent restore path mirrors
-    /// a live agent pane instead of opening another writer for its file.
-    pub(super) fn drop_session(
-        &mut self,
-        path: &Path,
-        cwd: &Path,
-        target: PaneId,
-        zone: DropZone,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.can_drop_session(path, target, cx) {
-            return;
-        }
-        let saved = SavedPane {
-            kind: PaneKind::Agent,
-            cwd: cwd.to_path_buf(),
-            session: Some(path.to_path_buf()),
-            path: None,
-            browser: None,
-        };
-        let leaves = self
-            .tab()
-            .expect("drop target is in the shown tab")
-            .leaves();
-        let Some(pane) =
-            self.restore_pane_in_space(self.current, &saved, leaves.into_iter(), window, cx)
-        else {
-            return;
-        };
-        let (axis, before) = zone.placement().unwrap_or((SplitAxis::Horizontal, false));
-        self.place_beside(pane, target, axis, before, window, cx);
-        self.start_shown(window, cx);
     }
 
     /// Whether a file from the tree dropped on `target` opens beside it. An

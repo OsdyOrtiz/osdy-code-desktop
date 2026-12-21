@@ -413,17 +413,16 @@ While files are dragged over an agent tab — from Finder or from the sidebar's 
 
 ### Dropping onto panes
 
-A pane of the shown tab takes four drags, all with the same zone overlay the pane grip uses (`drop_overlay` in `workspace/view.rs`: a half-pane box in `petal` at 12 % with a 60 % border, popping in):
+A pane of the shown tab takes three drags, all with the same zone overlay the pane grip uses (`drop_overlay` in `workspace/view.rs`: a half-pane box in `petal` at 12 % with a 60 % border, popping in):
 
 | Drag | Payload | Drop |
 | --- | --- | --- |
 | The pane grip | `PaneDrag` | Moves the pane to that edge; the middle swaps the two. |
 | A tab from the sidebar or the tab bar | `TabDrag` | Opens a copy of the tab's focused pane at that edge (the middle splits right); the tab stays. An agent is mirrored, not copied: the pane shows the same agent, one process, stopped only when its last pane closes. A browser never tiles: the whole pane is the zone and its page opens in a new tab. |
 | A file from the file tree | `files::FileDrag` | Opens the file at that edge (the middle splits right). Folders are refused. An agent pane keeps its own drop target (above): the file attaches to the prompt. |
-| A row of the Sessions screen | the session's file | The screen closes as the drag starts. The conversation resumes in its folder at that edge (the middle splits right), or mirrors the agent already holding it. Shell rows without a resolved file aren't draggable; drops are refused if a canvas or browser's floating agent holds the conversation. |
 
 - A tab never shows the same agent twice: a drop that would (the tab's own agent, or a conversation the tab already shows) gets no overlay and does nothing. Two panes of one agent draw from one `SessionView`, whose list, scroll and composer state belong to a single place on screen; only the shown tab is drawn, so its mirror in another tab is safe.
-- Agents are matched by canonical session file path (`sessions::discovery::same_file`). Restore and reopen only reuse agents held by ordinary agent panes, not floating agents.
+- Agents are recognized by their session file's canonical path (`sessions::discovery::same_file`), so a restore, a reopen or a tab drop never starts a second process on a file an agent pane already holds (agents floating in a canvas or browser are not reused).
 - When the target has no room for the split (`fits_split`), the new pane opens in its own tab.
 
 ### Held messages

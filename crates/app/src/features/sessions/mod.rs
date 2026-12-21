@@ -3,8 +3,7 @@
 //! When the window's active agent tab runs a Gentle Shell that advertises
 //! `list_sessions` and `switch_session` (and its folder is the one browsed),
 //! that Shell lists the sessions (newest first, a page at a time) and opens
-//! one by id in the same tab. Dragging a row into a pane additionally
-//! requires its session file. Otherwise —
+//! one by id in the same tab, so the app reads no session file. Otherwise —
 //! no agent tab, an older Shell, a tab in another folder — the app reads the
 //! files itself:
 //!
@@ -15,15 +14,12 @@
 //! `SessionManager.list`/`listAll`, and resume with Pi's own `switch_session
 //! {sessionPath}`.
 //!
-//! Either way the workspace reveals a live pane already holding the session
-//! file. Otherwise a session from another project opens in a new tab rooted
-//! at its folder. Gentle Shell's listing carries ids, so the app uses the id
-//! to find the file.
+//! Either way a session from another project opens in a new tab rooted at its
+//! folder; Gentle Shell's listing names projects, not folders, so that one
+//! file is found by its id.
 
-use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use gentle_core::sessions::{MAX_SCAN_BYTES, SessionSummary};
 use gpui_kit::component::input::InputState;
@@ -59,31 +55,13 @@ pub fn resumed_messages(path: &Path) -> Option<Vec<serde_json::Value>> {
     gentle_core::sessions::branch::messages(&String::from_utf8_lossy(&bytes))
 }
 
-pub(crate) fn is_session_file(path: &Path) -> bool {
-    path.is_file() && summary::cached_summary(path).is_some()
-}
-
-/// The conversation and its working directory, resolved before a row can be dragged.
-#[derive(Clone)]
-pub(crate) struct SessionDrag {
-    pub(crate) path: PathBuf,
-    pub(crate) cwd: PathBuf,
-    /// A cached row may start a gesture before its pending-switch redraw.
-    pub(crate) blocked: Cell<bool>,
-}
-
 pub enum SessionsEvent {
-    /// Reveal a live pane for `path`, else open the file in its project.
+    /// Resume `path`. When `cwd` is the tab's cwd send RPC
+    /// `switch_session {sessionPath: path}`; otherwise the session belongs to
+    /// another project and should open in a new tab rooted at `cwd`.
     Open {
         path: PathBuf,
         cwd: PathBuf,
-    },
-    /// Try to reveal the resolved file before switching the listing agent by id.
-    OpenShell {
-        path: Option<PathBuf>,
-        entry: SessionEntry,
-        scope: Option<SessionsScope>,
-        confirmed: bool,
     },
     /// Start a fresh conversation in this tab (RPC `new_session`).
     NewSession,
@@ -162,8 +140,6 @@ impl OpenError {
 }
 
 pub struct SessionsView {
-    #[cfg(test)]
-    test_agent_home: Option<PathBuf>,
     cwd: PathBuf,
     current: Option<PathBuf>,
     scope: Scope,
@@ -178,11 +154,6 @@ pub struct SessionsView {
     current_rows: Vec<PathBuf>,
     /// Gentle Shell's pages so far (`Source::Shell`).
     entries: Vec<SessionEntry>,
-    /// The on-disk destinations for shell rows, including older pages.
-    shell_files: discovery::ShellSessionFiles,
-    _resolve_drags: Option<Task<()>>,
-    /// Holds the drag only for the old frame's pane listeners when Sessions closes.
-    pub(crate) drag_handoff: Rc<RefCell<Option<SessionDrag>>>,
     /// Where Gentle Shell's next page starts, when there is one.
     next_cursor: Option<String>,
     pending: Option<Pending>,

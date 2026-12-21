@@ -32,7 +32,7 @@ use crate::features::profiles::{ProfilesEvent, ProfilesView, forward_to_session}
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, SessionEvent, SessionView};
-use crate::features::sessions::{SessionDrag, SessionsEvent, SessionsView};
+use crate::features::sessions::{SessionsEvent, SessionsView};
 use crate::features::settings::{SettingsEvent, SettingsPage, SettingsView};
 use crate::features::terminal::TerminalView;
 use crate::features::tower::TowerView;
@@ -474,7 +474,7 @@ struct TabRename {
     _subscription: Subscription,
 }
 
-pub(super) struct DragChip(pub(super) SharedString);
+struct DragChip(SharedString);
 
 impl Render for DragChip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

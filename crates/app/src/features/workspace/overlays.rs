@@ -434,19 +434,10 @@ impl Workspace {
         let current = session.as_ref().and_then(|t| t.read(cx).session_file());
         self.prepare_overlay_replacement(window, cx);
         let view = cx.new(|cx| SessionsView::new(cwd, current, session, window, cx));
-        self.show_sessions(view, window, cx);
-    }
-
-    pub(super) fn show_sessions(
-        &mut self,
-        view: Entity<SessionsView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, view, event: &SessionsEvent, window, cx| match event {
+            |this, _, event: &SessionsEvent, window, cx| match event {
                 SessionsEvent::Close => this.close_overlay(window, cx),
                 SessionsEvent::NewSession => {
                     this.close_overlay(window, cx);
@@ -455,25 +446,16 @@ impl Workspace {
                     }
                 }
                 SessionsEvent::Open { path, cwd } => {
-                    if this.reveal_open_session(path, window, cx) {
-                        return;
-                    }
                     this.close_overlay(window, cx);
                     let path = path.clone();
                     if Some(cwd) == this.active_cwd(cx).as_ref() {
                         if let Some(tab) = this.active_session() {
                             let weak = tab.downgrade();
-                            let workspace = cx.entity().downgrade();
                             let retry = path.clone();
                             let asked = tab.update(cx, |s, cx| {
-                                s.ask_before_session_change(cx, move |window, cx| {
-                                    let _ = workspace.update(cx, |w, cx| {
-                                        if !w.reveal_open_session(&retry, window, cx) {
-                                            let _ = weak.update(cx, |s, cx| {
-                                                s.open_session(retry.clone(), cx)
-                                            });
-                                        }
-                                    });
+                                s.ask_before_session_change(cx, move |_, cx| {
+                                    let _ =
+                                        weak.update(cx, |s, cx| s.open_session(retry.clone(), cx));
                                 })
                             });
                             if !asked {
@@ -484,41 +466,10 @@ impl Workspace {
                         this.open_tab(PaneKind::Agent, cwd.clone(), None, Some(path), window, cx);
                     }
                 }
-                SessionsEvent::OpenShell {
-                    path,
-                    entry,
-                    scope,
-                    confirmed,
-                } => {
-                    if !path
-                        .as_deref()
-                        .is_some_and(|path| this.reveal_open_session(path, window, cx))
-                    {
-                        view.update(cx, |view, cx| {
-                            view.open_by_id(entry, *scope, *confirmed, cx)
-                        });
-                    }
-                }
             },
         );
         self.overlay = Some((Overlay::Sessions(view), subscription));
         cx.notify();
-    }
-
-    fn reveal_open_session(
-        &mut self,
-        path: &Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(pane) = self.live_pane_for_session(path, cx) else {
-            return false;
-        };
-        if matches!(self.overlay, Some((Overlay::Sessions(_), _))) {
-            self.close_overlay(window, cx);
-        }
-        self.reveal_pane(pane, window, cx);
-        true
     }
 
     pub(super) fn open_manual_editor(
