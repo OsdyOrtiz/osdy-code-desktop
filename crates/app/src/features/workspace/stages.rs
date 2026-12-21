@@ -7546,9 +7546,34 @@ pub(super) mod tests {
         fn history_session(&self, id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
             let file = self.0.join(format!("{id}.jsonl"));
             let cwd = self.saved_agent().cwd;
-            let header = serde_json::json!({"type": "session", "version": 3, "id": id, "cwd": cwd});
-            std::fs::write(&file, format!("{header}\n")).unwrap();
+            Self::write_session(&file, &cwd, id);
             (file, cwd)
+        }
+
+        fn write_session(file: &std::path::Path, cwd: &std::path::Path, id: &str) {
+            let header = serde_json::json!({"type": "session", "version": 3, "id": id, "cwd": cwd});
+            std::fs::write(file, format!("{header}\n")).unwrap();
+        }
+
+        /// Only the other project's filename advertises the id.
+        fn shell_session_with_duplicate_id(
+            &self,
+            id: &str,
+        ) -> (std::path::PathBuf, std::path::PathBuf) {
+            use gentle_core::sessions::session_dir_name;
+
+            let cwd = self.saved_agent().cwd;
+            let other = self.0.join("other-project");
+            let dir = |cwd: &std::path::Path| {
+                let dir = self.0.join("sessions").join(session_dir_name(cwd));
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            };
+            let local = dir(&cwd).join("renamed.jsonl");
+            Self::write_session(&local, &cwd, id);
+            let foreign = dir(&other).join(format!("2024-01-01T00-00-00-000Z_{id}.jsonl"));
+            Self::write_session(&foreign, &other, id);
+            (local, cwd)
         }
     }
 
@@ -7601,6 +7626,7 @@ pub(super) mod tests {
         Alias,
         NotOpen,
         ShellId,
+        ShellConfirm,
         #[cfg(unix)]
         Floating,
     }
@@ -7632,6 +7658,13 @@ pub(super) mod tests {
         check_session_overlay_open(cx, SessionOverlayOpen::ShellId);
     }
 
+    #[gpui::test]
+    fn session_overlay_open_resolves_the_shell_id_again_after_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        check_session_overlay_open(cx, SessionOverlayOpen::ShellConfirm);
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn session_overlay_open_reveals_the_floating_agents_host(cx: &mut TestAppContext) {
@@ -7639,24 +7672,28 @@ pub(super) mod tests {
     }
 
     fn check_session_overlay_open(cx: &mut TestAppContext, case: SessionOverlayOpen) {
+        use gpui_kit::component::WindowExt as _;
         use gpui_kit::{Modifiers, VisualTestContext};
         use pi_rpc::desktop_rpc::SessionEntry;
+        use std::{cell::RefCell, rc::Rc};
 
         use super::super::PaneTree;
-        use crate::features::sessions::SessionsView;
+        use crate::features::sessions::{SessionsEvent, SessionsView};
 
         let fixture = MirrorFixture::new();
-        let (file, cwd) = fixture.history_session("open");
-        let (other_file, _) = fixture.history_session("other");
-        let file = if matches!(case, SessionOverlayOpen::ShellId) {
-            let dir = fixture.0.join("sessions").join("project");
-            std::fs::create_dir_all(&dir).unwrap();
-            let named = dir.join("2024-01-01T00-00-00-000Z_open.jsonl");
-            std::fs::copy(file, &named).unwrap();
-            named
+        let shell = matches!(
+            case,
+            SessionOverlayOpen::ShellId | SessionOverlayOpen::ShellConfirm
+        );
+        let (file, cwd) = if shell {
+            fixture.shell_session_with_duplicate_id("open")
         } else {
-            file
+            fixture.history_session("open")
         };
+        let after_confirmation = matches!(case, SessionOverlayOpen::ShellConfirm)
+            .then(|| file.with_file_name("2024-01-01T00-00-00-000Z_open.jsonl"));
+        let preflights = Rc::new(RefCell::new(Vec::new()));
+        let (other_file, _) = fixture.history_session("other");
         let path = if matches!(case, SessionOverlayOpen::Alias) {
             std::fs::create_dir(fixture.0.join("sub")).unwrap();
             fixture
@@ -7687,12 +7724,12 @@ pub(super) mod tests {
                         floating.update(cx, |s, cx| s.resume_when_ready(file.clone(), cx));
                         Some(w.space().tabs.last().unwrap().leaves()[0])
                     }
-                    _ => Some(mirror_test_agent(w, Some(file.clone()), window, cx)),
+                    _ => {
+                        let held = after_confirmation.as_ref().unwrap_or(&file);
+                        Some(mirror_test_agent(w, Some(held.clone()), window, cx))
+                    }
                 };
-                let same_cwd = matches!(
-                    case,
-                    SessionOverlayOpen::SameCwd | SessionOverlayOpen::ShellId
-                );
+                let same_cwd = shell || matches!(case, SessionOverlayOpen::SameCwd);
                 if !same_cwd {
                     w.space_mut().root = fixture.0.join("unrelated-cwd");
                 }
@@ -7706,7 +7743,7 @@ pub(super) mod tests {
                 saved.session = Some(file.clone());
                 mirror_test_saved_tab(w, PaneTree::Leaf(saved));
                 let view = cx.new(|cx| {
-                    if matches!(case, SessionOverlayOpen::ShellId) {
+                    if shell {
                         SessionsView::with_shell_rows_for_test(
                             fixture.0.clone(),
                             cwd.clone(),
@@ -7716,7 +7753,7 @@ pub(super) mod tests {
                                 modified: 0,
                                 message_count: None,
                                 first_message: String::new(),
-                                project: "project".into(),
+                                project: gentle_core::sessions::project_name(&cwd),
                                 current: false,
                             }],
                             Some(other.clone()),
@@ -7732,6 +7769,14 @@ pub(super) mod tests {
                         )
                     }
                 });
+                let monitor = after_confirmation.as_ref().map(|_| {
+                    let preflights = preflights.clone();
+                    cx.subscribe(&view, move |_, _, event: &SessionsEvent, _| {
+                        if let SessionsEvent::OpenShell { path, .. } = event {
+                            preflights.borrow_mut().push(path.clone());
+                        }
+                    })
+                });
                 w.show_sessions(view, window, cx);
                 (
                     live,
@@ -7739,17 +7784,39 @@ pub(super) mod tests {
                     conversation,
                     w.sessions().len(),
                     w.space().tabs.len(),
+                    monitor,
                 )
             });
             setup = Some((workspace.clone(), window.window_handle(), before));
         });
-        let (workspace, window, (live, other, conversation, sessions, tabs)) = setup.unwrap();
+        let (workspace, window, (live, other, conversation, sessions, tabs, _monitor)) =
+            setup.unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
+        if after_confirmation.is_some() {
+            pet_event(&other, serde_json::json!({"type": "agent_start"}), &mut cx);
+        }
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let row = cx.debug_bounds("session-row-0").unwrap().center();
         cx.simulate_click(row, Modifiers::none());
         cx.run_until_parked();
+        if let Some(path) = after_confirmation {
+            cx.update(|window, cx| {
+                assert!(window.has_active_dialog(cx));
+                assert!(workspace.read(cx).overlay.is_some());
+                assert_eq!(other.read(cx).conversation(), conversation);
+            });
+            assert_eq!(*preflights.borrow(), [Some(file.clone())]);
+            MirrorFixture::write_session(&path, &cwd, "open");
+            cx.update(|window, cx| {
+                window.dispatch_action(
+                    Box::new(gpui_kit::base::actions::Confirm { secondary: false }),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            assert_eq!(*preflights.borrow(), [Some(file.clone()), Some(path)]);
+        }
         cx.update(|window, cx| {
             let w = workspace.read(cx);
             assert!(w.overlay.is_none());
@@ -7939,34 +8006,36 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn history_session_drag_clears_the_overlay_and_reaches_the_pane(cx: &mut TestAppContext) {
-        check_history_session_drag(cx, false);
+        check_history_session_drag(cx, false, false);
+    }
+
+    #[gpui::test]
+    fn history_session_drag_survives_release_before_redraw(cx: &mut TestAppContext) {
+        check_history_session_drag(cx, false, true);
     }
 
     #[gpui::test]
     fn history_session_drag_resolves_shell_ids_and_disables_unresolved_rows(
         cx: &mut TestAppContext,
     ) {
-        check_history_session_drag(cx, true);
+        check_history_session_drag(cx, true, false);
     }
 
-    fn check_history_session_drag(cx: &mut TestAppContext, shell: bool) {
-        use gpui_kit::{Modifiers, MouseButton, VisualTestContext, point, px};
+    fn check_history_session_drag(cx: &mut TestAppContext, shell: bool, immediate: bool) {
+        use gpui_kit::{
+            InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+            VisualTestContext, point, px,
+        };
         use pi_rpc::desktop_rpc::SessionEntry;
 
-        use super::super::DropZone;
+        use super::super::{DropZone, PaneTree, SplitAxis};
         use crate::features::sessions::SessionsView;
 
         let fixture = MirrorFixture::new();
-        let (file, cwd) = fixture.history_session("history");
-        let file = if shell {
-            let dir = fixture.0.join("sessions").join("project");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::copy(&file, dir.join("alternate.jsonl")).unwrap();
-            let named = dir.join("2024-01-01T00-00-00-000Z_history.jsonl");
-            std::fs::copy(&file, &named).unwrap();
-            named
+        let (file, cwd) = if shell {
+            fixture.shell_session_with_duplicate_id("history")
         } else {
-            file
+            fixture.history_session("history")
         };
         let mut setup = None;
         with_workspace(cx, |workspace, window, cx| {
@@ -7988,7 +8057,7 @@ pub(super) mod tests {
                             modified: 0,
                             message_count: None,
                             first_message: String::new(),
-                            project: "project".into(),
+                            project: gentle_core::sessions::project_name(&cwd),
                             current: false,
                         });
                         SessionsView::with_shell_rows_for_test(
@@ -8015,6 +8084,64 @@ pub(super) mod tests {
             window.draw(cx).clear(cx);
             point(window.viewport_size().width / 2., px(80.))
         });
+        let assert_split = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let w = workspace.read(cx);
+                assert!(w.overlay.is_none());
+                assert!(!cx.has_active_drag());
+                assert_eq!(w.tab().unwrap().leaves().len(), 2);
+                assert!(matches!(
+                    w.tab().unwrap().built_tree(),
+                    Some(PaneTree::Split {
+                        axis: SplitAxis::Vertical,
+                        ..
+                    })
+                ));
+                let agent = w.active_session().unwrap().read(cx);
+                assert_eq!(agent.session_file().as_ref(), Some(&file));
+                assert_eq!(agent.cwd(), &cwd);
+            });
+        };
+        if immediate {
+            let at = cx.debug_bounds("session-row-0").unwrap().center();
+            // VisualTestContext::simulate_* parks between events, allowing a redraw.
+            cx.update(|window, cx| {
+                let modifiers = Modifiers::none();
+                let button = MouseButton::Left;
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position: at,
+                        modifiers,
+                        button,
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: to,
+                        modifiers,
+                        pressed_button: Some(button),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position: to,
+                        modifiers,
+                        button,
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            });
+            assert_split(&mut cx);
+            return;
+        }
         let start_drag = |cx: &mut VisualTestContext, row| {
             let at = cx.debug_bounds(row).expect("the session row").center();
             cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
@@ -8048,32 +8175,39 @@ pub(super) mod tests {
         cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
         cx.update(|_, cx| assert_eq!(workspace.read(cx).drop_hint, Some((target, DropZone::Top))));
         cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
-        cx.update(|_, cx| {
-            let w = workspace.read(cx);
-            let agent = w.active_session().unwrap().read(cx);
-            assert_eq!(agent.session_file().as_ref(), Some(&file));
-            assert_eq!(agent.cwd(), &cwd);
-            assert_eq!(w.tab().unwrap().leaves().len(), 2);
-        });
+        assert_split(&mut cx);
         if !shell {
-            let before = workspace.update_in(&mut cx, |w, window, cx| {
-                let current = w.active_session().unwrap().read(cx).session_file();
-                let view =
-                    cx.new(|cx| SessionsView::with_file_for_test(&file, current, window, cx));
-                w.show_sessions(view, window, cx);
-                w.snapshot(cx).workspaces[0].tabs.clone()
+            let peers = workspace.update_in(&mut cx, |w, window, cx| {
+                let source_tab = w.tab().unwrap().id;
+                let original = w.focused_pane().unwrap();
+                let agent = w.active_session().unwrap();
+                let target = mirror_test_agent(w, None, window, cx);
+                w.drop_tab(source_tab, target, DropZone::Right, window, cx);
+                assert_eq!(w.active_session(), Some(agent));
+                [original, w.focused_pane().unwrap()]
             });
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-            let row = cx.debug_bounds("session-row-0").unwrap().center();
-            cx.simulate_click(row, Modifiers::none());
-            cx.update(|_, cx| {
-                let w = workspace.read(cx);
-                assert!(
-                    w.overlay.is_none(),
-                    "clicking the current session still closes Sessions"
-                );
-                assert_eq!(w.snapshot(cx).workspaces[0].tabs, before);
-            });
+            for shown in peers {
+                let before = workspace.update_in(&mut cx, |w, window, cx| {
+                    w.reveal_pane(shown, window, cx);
+                    let current = w.active_session().unwrap().read(cx).session_file();
+                    let view =
+                        cx.new(|cx| SessionsView::with_file_for_test(&file, current, window, cx));
+                    w.show_sessions(view, window, cx);
+                    w.snapshot(cx).workspaces[0].tabs.clone()
+                });
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let row = cx.debug_bounds("session-row-0").unwrap().center();
+                cx.simulate_click(row, Modifiers::none());
+                cx.update(|_, cx| {
+                    let w = workspace.read(cx);
+                    assert!(
+                        w.overlay.is_none(),
+                        "clicking the current session still closes Sessions"
+                    );
+                    assert_eq!(w.focused_pane(), Some(shown));
+                    assert_eq!(w.snapshot(cx).workspaces[0].tabs, before);
+                });
+            }
         }
     }
 

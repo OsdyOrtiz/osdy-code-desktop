@@ -454,18 +454,11 @@ impl Workspace {
                         tab.update(cx, |s, cx| s.new_session(window, cx));
                     }
                 }
-                SessionsEvent::Open {
-                    path,
-                    cwd,
-                    was_current,
-                } => {
+                SessionsEvent::Open { path, cwd } => {
                     if this.reveal_open_session(path, window, cx) {
                         return;
                     }
                     this.close_overlay(window, cx);
-                    if *was_current {
-                        return;
-                    }
                     let path = path.clone();
                     if Some(cwd) == this.active_cwd(cx).as_ref() {
                         if let Some(tab) = this.active_session() {
@@ -491,30 +484,20 @@ impl Workspace {
                         this.open_tab(PaneKind::Agent, cwd.clone(), None, Some(path), window, cx);
                     }
                 }
-                SessionsEvent::OpenShell { path, entry, scope } => {
-                    if path
+                SessionsEvent::OpenShell {
+                    path,
+                    entry,
+                    scope,
+                    confirmed,
+                } => {
+                    if !path
                         .as_deref()
                         .is_some_and(|path| this.reveal_open_session(path, window, cx))
                     {
-                        return;
+                        view.update(cx, |view, cx| {
+                            view.open_by_id(entry, *scope, *confirmed, cx)
+                        });
                     }
-                    let workspace = cx.entity().downgrade();
-                    let path = path.clone();
-                    view.update(cx, |view, cx| {
-                        view.open_by_id(
-                            entry,
-                            *scope,
-                            move |window, cx| {
-                                // A pane may have opened the file while the confirmation was up.
-                                path.as_deref().is_some_and(|path| {
-                                    workspace
-                                        .update(cx, |w, cx| w.reveal_open_session(path, window, cx))
-                                        .unwrap_or(false)
-                                })
-                            },
-                            cx,
-                        );
-                    });
                 }
             },
         );

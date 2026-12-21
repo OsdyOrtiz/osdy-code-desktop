@@ -6,6 +6,7 @@ use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::kisses;
 use gpui_kit::component::Selectable as _;
+use std::cell::Cell;
 
 /// A finished turn is tab-only, below intervention and working status.
 pub(super) fn completion_check(light: Option<Light>, unseen: bool) -> Option<Div> {
@@ -748,6 +749,13 @@ impl Workspace {
         let tiled = tab.state.len() > 1;
         let focused = tiled && tab.focused() == Some(id);
         let title = pane.title.clone();
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        let drop_bounds = bounds.clone();
+        let handoff = match &self.overlay {
+            Some((Overlay::Sessions(view), _)) => Some(view.read(cx).drag_handoff.clone()),
+            _ => None,
+        };
+        let workspace = cx.weak_entity();
         let body = div()
             .id(("pane", id))
             .relative()
@@ -823,8 +831,10 @@ impl Workspace {
                 }),
             )
             .on_drop(cx.listener(move |this, drag: &SessionDrag, window, cx| {
-                let zone = this.take_drop_hint(id);
-                this.drop_session(&drag.path, &drag.cwd, id, zone, window, cx);
+                this.drop_hint = None;
+                if let Some(zone) = drop_zone_at(drop_bounds.get(), window.mouse_position()) {
+                    this.drop_session(&drag.path, &drag.cwd, id, zone, window, cx);
+                }
             }))
             // A file from the tree opens beside this pane (an agent's own
             // drop target takes it into the prompt first).
@@ -919,6 +929,51 @@ impl Workspace {
                 .flex()
                 .size_full()
                 .child(body)
+                .child(
+                    canvas(
+                        move |rect, _, _| bounds.set(rect),
+                        move |rect, (), window, _| {
+                            let Some(handoff) = handoff else { return };
+                            let visible = rect.intersect(&window.content_mask().bounds);
+                            // Drag creation is in bubble phase, after the first
+                            // drag-move capture pass. If mouse-up hits the old
+                            // backdrop, use the pane's painted bounds directly.
+                            window.on_mouse_event(
+                                move |event: &MouseUpEvent, phase, window, cx| {
+                                    if phase != DispatchPhase::Capture
+                                        || event.button != MouseButton::Left
+                                        || !cx.has_active_drag()
+                                        || handoff.borrow().is_none()
+                                    {
+                                        return;
+                                    }
+                                    if !visible.contains(&event.position) {
+                                        // Let another pane in this frame take it first.
+                                        let handoff = handoff.clone();
+                                        cx.defer(move |_| {
+                                            handoff.take();
+                                        });
+                                        return;
+                                    }
+                                    if let Some(zone) = drop_zone_at(rect, event.position)
+                                        && let Some(drag) = handoff.take()
+                                    {
+                                        cx.stop_active_drag(window);
+                                        let _ = workspace.update(cx, |this, cx| {
+                                            this.drop_hint = None;
+                                            this.drop_session(
+                                                &drag.path, &drag.cwd, id, zone, window, cx,
+                                            );
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .when(tiled, |d| d.child(grip)),
         )
         .into_any_element()
@@ -1158,13 +1213,10 @@ impl Workspace {
         event: &DragMoveEvent<T>,
         cx: &mut Context<Self>,
     ) {
-        let bounds = event.bounds;
-        let position = event.event.position;
-        let hint = (allowed && bounds.contains(&position)).then(|| {
-            let x = (position.x - bounds.left()) / bounds.size.width;
-            let y = (position.y - bounds.top()) / bounds.size.height;
-            (id, zone(DropZone::at(x, y)))
-        });
+        let hint = allowed
+            .then(|| drop_zone_at(event.bounds, event.event.position))
+            .flatten()
+            .map(|at| (id, zone(at)));
         match hint {
             Some(hint) if self.drop_hint != Some(hint) => {
                 self.drop_hint = Some(hint);
@@ -1186,6 +1238,14 @@ impl Workspace {
             .filter(|(pane, _)| *pane == id)
             .map_or(DropZone::Center, |(_, zone)| zone)
     }
+}
+
+fn drop_zone_at(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<DropZone> {
+    bounds.contains(&position).then(|| {
+        let x = (position.x - bounds.left()) / bounds.size.width;
+        let y = (position.y - bounds.top()) / bounds.size.height;
+        DropZone::at(x, y)
+    })
 }
 
 fn drop_overlay(zone: DropZone) -> impl IntoElement {

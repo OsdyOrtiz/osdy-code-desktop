@@ -20,9 +20,10 @@
 //! at its folder. Gentle Shell's listing carries ids, so the app uses the id
 //! to find the file.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gentle_core::sessions::{MAX_SCAN_BYTES, SessionSummary};
 use gpui_kit::component::input::InputState;
@@ -74,13 +75,13 @@ pub enum SessionsEvent {
     Open {
         path: PathBuf,
         cwd: PathBuf,
-        was_current: bool,
     },
     /// Try to reveal the resolved file before switching the listing agent by id.
     OpenShell {
         path: Option<PathBuf>,
         entry: SessionEntry,
         scope: Option<SessionsScope>,
+        confirmed: bool,
     },
     /// Start a fresh conversation in this tab (RPC `new_session`).
     NewSession,
@@ -176,8 +177,10 @@ pub struct SessionsView {
     /// Gentle Shell's pages so far (`Source::Shell`).
     entries: Vec<SessionEntry>,
     /// The on-disk destinations for shell rows, including older pages.
-    shell_drags: HashMap<String, SessionDrag>,
+    shell_files: discovery::ShellSessionFiles,
     _resolve_drags: Option<Task<()>>,
+    /// Holds the drag only for the old frame's pane listeners when Sessions closes.
+    pub(crate) drag_handoff: Rc<RefCell<Option<SessionDrag>>>,
     /// Where Gentle Shell's next page starts, when there is one.
     next_cursor: Option<String>,
     pending: Option<Pending>,

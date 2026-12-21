@@ -1,11 +1,15 @@
 //! Finding session files on disk (per-cwd folders or a flat `sessionDir`) and
 //! summarizing them in parallel, newest first.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gentle_core::sessions::{SessionSummary, file_session_id, session_dir_name, sort_newest_first};
+use gentle_core::sessions::{
+    SessionSummary, file_session_id, project_name, session_dir_name, sort_newest_first,
+};
+use pi_rpc::desktop_rpc::SessionEntry;
 use serde_json::Value;
 
 use super::Scope;
@@ -76,20 +80,71 @@ pub(crate) fn list_sessions(agent_home: &Path, cwd: &Path, scope: Scope) -> Vec<
     sessions
 }
 
-/// The session file with Pi's session `id`, from every project, so a session
-/// Gentle Shell listed for another project can open in a new tab rooted at
-/// its folder (the listing carries ids, not paths). The file name names the
-/// id; headers are read only when no name does. Blocking: call off the UI
-/// thread.
+/// Match an id within its project, preferring a filename that names that id.
+fn index_session(index: &mut HashMap<String, SessionSummary>, session: SessionSummary) {
+    let named = |s: &SessionSummary| file_session_id(&s.path) == Some(s.id.as_str());
+    match index.entry(session.id.clone()) {
+        Entry::Vacant(entry) => {
+            entry.insert(session);
+        }
+        Entry::Occupied(mut entry) if named(&session) && !named(entry.get()) => {
+            entry.insert(session);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
 pub(super) fn find_session(agent_home: &Path, id: &str) -> Option<SessionSummary> {
-    let (files, _) = candidate_files(agent_home, Path::new(""), Scope::All);
-    let named: Vec<PathBuf> = files
-        .iter()
-        .filter(|f| file_session_id(f) == Some(id))
-        .cloned()
-        .collect();
-    let found = |files: &[PathBuf]| read_summaries(files).into_iter().find(|s| s.id == id);
-    found(&named).or_else(|| found(&files))
+    let mut index = HashMap::new();
+    for session in list_sessions(agent_home, Path::new(""), Scope::All) {
+        index_session(&mut index, session);
+    }
+    index.remove(id)
+}
+
+/// Shell rows carry project names and ids, not paths. Keep the precise local
+/// project separate from the named projects, just as switching by id does.
+#[derive(Default)]
+pub(super) struct ShellSessionFiles {
+    local: HashMap<String, SessionSummary>,
+    by_project: HashMap<String, HashMap<String, SessionSummary>>,
+}
+
+impl ShellSessionFiles {
+    /// Blocking: call off the UI thread.
+    pub(super) fn read(agent: &Path, cwd: &Path, scope: Scope) -> Self {
+        let mut files = Self::default();
+        for session in list_sessions(agent, cwd, Scope::Project) {
+            index_session(&mut files.local, session);
+        }
+        if scope == Scope::All {
+            for session in list_sessions(agent, cwd, Scope::All) {
+                let project = files
+                    .by_project
+                    .entry(project_name(&session.cwd))
+                    .or_default();
+                index_session(project, session);
+            }
+        }
+        files
+    }
+
+    pub(super) fn resolve(
+        &self,
+        cwd: &Path,
+        scope: Scope,
+        entry: &SessionEntry,
+    ) -> Option<&SessionSummary> {
+        if scope == Scope::Project {
+            return self.local.get(&entry.id);
+        }
+        // "All" still tries this exact folder first when the names agree.
+        (entry.project == project_name(cwd))
+            .then(|| self.local.get(&entry.id))
+            .flatten()
+            .or_else(|| self.by_project.get(&entry.project)?.get(&entry.id))
+    }
 }
 
 /// Parse `files` on a few threads; unreadable or non-session files are dropped.

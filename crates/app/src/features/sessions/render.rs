@@ -144,8 +144,10 @@ impl SessionsView {
             .when(!current, |d| d.hover(|d| d.bg(ui::surface_hover())))
             .on_click(cx.listener(move |this, _, _, cx| this.open_target(&target, cx)))
             .when_some(drag, |d, drag| {
-                d.on_drag(drag, move |_, _, _, cx| {
-                    // Release the occluding backdrop only once the gesture is a drag.
+                let handoff = self.drag_handoff.clone();
+                d.on_drag(drag, move |drag, _, _, cx| {
+                    // The old frame still covers the panes until Sessions redraws.
+                    handoff.replace(Some(drag.clone()));
                     let _ = view.update(cx, |_, cx| cx.emit(SessionsEvent::Close));
                     cx.new(|_| DragChip(drag_title.clone()))
                 })

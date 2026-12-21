@@ -1,7 +1,6 @@
 //! Browser state and actions: construction, choosing who lists the sessions,
 //! background reload, scope switch, search filtering and opening a session.
 
-use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 
 use gentle_core::sessions::{SessionSummary, listed_matches, project_name};
@@ -12,7 +11,7 @@ use pi_rpc::desktop_rpc::{
     SessionsScope,
 };
 
-use super::discovery::{find_session, list_sessions, same_file};
+use super::discovery::{ShellSessionFiles, list_sessions, same_file};
 use super::{
     FILTER_PLACEHOLDER, OpenError, Pending, Scope, SessionDrag, SessionsEvent, SessionsView,
     Source, t,
@@ -66,35 +65,18 @@ impl SessionDrag {
     }
 }
 
-/// Resolve shell IDs from one scan of the same stores used by click-to-open.
-/// In the rare case of a repeated ID, keep that lookup's filename precedence.
-fn shell_drags(agent: &Path, cwd: &Path) -> HashMap<String, SessionDrag> {
-    let mut indexed = HashMap::new();
-    for session in list_sessions(agent, cwd, Scope::All) {
-        match indexed.entry(session.id.clone()) {
-            Entry::Vacant(entry) => {
-                entry.insert(Some(SessionDrag::from_summary(&session, cwd)));
-            }
-            Entry::Occupied(mut entry) => {
-                entry.insert(None);
-            }
-        }
-    }
-    indexed
-        .into_iter()
-        .filter_map(|(id, drag)| {
-            let drag = drag.or_else(|| {
-                find_session(agent, &id).map(|session| SessionDrag::from_summary(&session, cwd))
-            })?;
-            Some((id, drag))
-        })
-        .collect()
-}
-
 /// A session to open, from either source.
 pub(super) enum Target {
     File(Box<SessionSummary>),
     Shell(Box<SessionEntry>),
+}
+
+enum ShellOpen {
+    File(Scope),
+    ById {
+        scope: Option<SessionsScope>,
+        confirmed: bool,
+    },
 }
 
 /// Who should list the sessions of `cwd`, given the agent tab (if any):
@@ -222,8 +204,9 @@ impl SessionsView {
             sessions: Vec::new(),
             current_rows: Vec::new(),
             entries: Vec::new(),
-            shell_drags: HashMap::new(),
+            shell_files: ShellSessionFiles::default(),
             _resolve_drags: None,
+            drag_handoff: Default::default(),
             next_cursor: None,
             pending: None,
             error: None,
@@ -289,7 +272,7 @@ impl SessionsView {
         self.source = Source::Files;
         self.pending = None;
         self.entries.clear();
-        self.shell_drags.clear();
+        self.shell_files = ShellSessionFiles::default();
         self._resolve_drags = None;
         self.next_cursor = None;
         self.reload_files(cx);
@@ -331,15 +314,16 @@ impl SessionsView {
 
     fn resolve_shell_drags(&mut self, cx: &mut Context<Self>) {
         let agent = self.agent_home();
-        self.shell_drags.clear();
+        self.shell_files = ShellSessionFiles::default();
         let cwd = self.cwd.clone();
+        let scope = self.scope;
         self._resolve_drags = Some(cx.spawn(async move |this, cx| {
-            let drags = cx
+            let files = cx
                 .background_executor()
-                .spawn(async move { shell_drags(&agent, &cwd) })
+                .spawn(async move { ShellSessionFiles::read(&agent, &cwd, scope) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.shell_drags = drags;
+                this.shell_files = files;
                 cx.notify();
             });
         }));
@@ -417,7 +401,7 @@ impl SessionsView {
             }
             (Some(Pending::Switch { entry, scope, .. }), ReadOutcome::Failed(failure)) => {
                 if opens_elsewhere(&failure, scope) {
-                    self.open_from_file(entry, cx);
+                    self.open_from_file(entry, scope, cx);
                 } else {
                     self.error = Some(OpenError::Request(failure));
                 }
@@ -485,7 +469,10 @@ impl SessionsView {
     pub(super) fn row_drag(&self, row: Row) -> Option<SessionDrag> {
         match row {
             Row::File(session) => Some(SessionDrag::from_summary(session, &self.cwd)),
-            Row::Shell(entry) => self.shell_drags.get(&entry.id).cloned(),
+            Row::Shell(entry) => self
+                .shell_files
+                .resolve(&self.cwd, self.scope, entry)
+                .map(|session| SessionDrag::from_summary(session, &self.cwd)),
         }
     }
 
@@ -505,16 +492,16 @@ impl SessionsView {
 
     pub(super) fn open(&mut self, session: &SessionSummary, cx: &mut Context<Self>) {
         // Not `is_current`: a session found by id may not be listed.
-        let was_current = self
+        if self
             .current
             .as_deref()
-            .is_some_and(|c| same_file(c, &session.path));
+            .is_some_and(|c| same_file(c, &session.path))
+        {
+            cx.emit(SessionsEvent::Close);
+            return;
+        }
         let SessionDrag { path, cwd } = SessionDrag::from_summary(session, &self.cwd);
-        cx.emit(SessionsEvent::Open {
-            path,
-            cwd,
-            was_current,
-        });
+        cx.emit(SessionsEvent::Open { path, cwd });
     }
 
     /// Open a session Gentle Shell listed: `switch_session` by id in the
@@ -528,18 +515,21 @@ impl SessionsView {
             return;
         }
         self.error = None;
-        let by_id = self
-            .session
-            .as_ref()
-            .and_then(|_| switch_scope(self.scope, entry, &self.cwd));
-        self.resolve_entry(entry.clone(), by_id, cx);
+        let open = match switch_scope(self.scope, entry, &self.cwd) {
+            Some(scope) if self.session.is_some() => ShellOpen::ById {
+                scope,
+                confirmed: false,
+            },
+            _ => ShellOpen::File(self.scope),
+        };
+        self.resolve_entry(entry.clone(), open, cx);
     }
 
     pub(crate) fn open_by_id(
         &mut self,
         entry: &SessionEntry,
         scope: Option<SessionsScope>,
-        reveal_if_open: impl Fn(&mut Window, &mut App) -> bool + 'static,
+        confirmed: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.session.clone() else {
@@ -548,22 +538,29 @@ impl SessionsView {
         if matches!(self.pending, Some(Pending::Switch { .. })) {
             return;
         }
-        // Switching replaces what the tab is doing: ask first when it is busy.
-        let this = cx.entity().downgrade();
-        let retry = entry.clone();
-        let target = session.clone();
-        let asked = session.update(cx, |session, cx| {
-            session.ask_before_session_change(cx, move |window, cx| {
-                if !reveal_if_open(window, cx) {
+        if !confirmed {
+            // The scoped file may have changed while the confirmation was up.
+            let this = cx.entity().downgrade();
+            let retry = entry.clone();
+            let asked = session.update(cx, |session, cx| {
+                session.ask_before_session_change(cx, move |_, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        this.switch_entry(&retry, scope, target.clone(), cx)
+                        this.resolve_entry(
+                            retry.clone(),
+                            ShellOpen::ById {
+                                scope,
+                                confirmed: true,
+                            },
+                            cx,
+                        );
                     });
-                }
-            })
-        });
-        if !asked {
-            self.switch_entry(entry, scope, session, cx);
+                })
+            });
+            if asked {
+                return;
+            }
         }
+        self.switch_entry(entry, scope, session, cx);
     }
 
     /// `switch_session` by id in the agent tab; another project's session
@@ -593,7 +590,7 @@ impl SessionsView {
                     scope,
                 });
             }
-            Err(_) => self.open_from_file(entry.clone(), cx),
+            Err(_) => self.open_from_file(entry.clone(), scope, cx),
         }
         cx.notify();
     }
@@ -601,33 +598,49 @@ impl SessionsView {
     /// Find `entry`'s file by its id and open it the files' way: in a new tab
     /// rooted at its folder (or, for this folder, Pi's `switch_session
     /// {sessionPath}`).
-    fn open_from_file(&mut self, entry: SessionEntry, cx: &mut Context<Self>) {
-        self.resolve_entry(entry, None, cx);
-    }
-
-    /// The same file lookup serves the by-id preflight and the file fallback.
-    /// A miss only prevents file opening; the shell can still switch by id.
-    fn resolve_entry(
+    fn open_from_file(
         &mut self,
         entry: SessionEntry,
-        by_id: Option<Option<SessionsScope>>,
+        switch_scope: Option<SessionsScope>,
         cx: &mut Context<Self>,
     ) {
+        // An explicit project switch was the first try from the "All" list.
+        let scope = if switch_scope.is_some() {
+            Scope::All
+        } else {
+            Scope::Project
+        };
+        self.resolve_entry(entry, ShellOpen::File(scope), cx);
+    }
+
+    /// A missing file prevents file opening, but not a project switch by id.
+    fn resolve_entry(&mut self, entry: SessionEntry, open: ShellOpen, cx: &mut Context<Self>) {
         let agent = self.agent_home();
-        let id = entry.id.clone();
+        let cwd = self.cwd.clone();
+        let search = match open {
+            ShellOpen::File(scope) => scope,
+            ShellOpen::ById { .. } => Scope::Project,
+        };
         self._load = cx.spawn(async move |this, cx| {
-            let found = cx
+            let (entry, found) = cx
                 .background_executor()
-                .spawn(async move { find_session(&agent, &id) })
+                .spawn(async move {
+                    let files = ShellSessionFiles::read(&agent, &cwd, search);
+                    let found = files.resolve(&cwd, search, &entry).cloned();
+                    (entry, found)
+                })
                 .await;
-            let _ = this.update(cx, |this, cx| match (by_id, found) {
-                (Some(scope), found) => cx.emit(SessionsEvent::OpenShell {
-                    path: found.map(|session| session.path),
-                    entry,
-                    scope,
-                }),
-                (None, Some(session)) => this.open(&session, cx),
-                (None, None) => {
+            let _ = this.update(cx, |this, cx| match (open, found) {
+                (ShellOpen::ById { scope, confirmed }, found) => {
+                    cx.emit(SessionsEvent::OpenShell {
+                        path: found.map(|session| session.path),
+                        entry,
+                        scope,
+                        confirmed,
+                    })
+                }
+                (ShellOpen::File(_), Some(session)) => this.open(&session, cx),
+                (ShellOpen::File(_), None) => {
                     this.error = Some(OpenError::MissingFile);
                     cx.notify();
                 }
