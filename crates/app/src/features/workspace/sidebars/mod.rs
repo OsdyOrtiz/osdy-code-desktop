@@ -140,12 +140,14 @@ pub(super) struct SpaceEntry {
     pub tabs: usize,
 }
 
+/// The activity dot shared by workspace rows and group headers.
+fn workspace_activity_dot(light: Light) -> Div {
+    ui::light_dot(light, 6.)
+}
+
 impl SpaceEntry {
-    /// The workspace's dot: amber when an agent needs you, the accent while
-    /// one works, purple for subagents and champagne for jobs running in
-    /// background.
     pub fn dot(&self) -> Option<Div> {
-        self.activity.light().map(|light| ui::light_dot(light, 6.))
+        self.activity.light().map(workspace_activity_dot)
     }
 
     /// Name, tab count, activity and what runs in background, for a tooltip.

@@ -1,6 +1,6 @@
 //! Work an agent keeps running besides its own turn (subagents and
-//! background jobs), and the light the window shows for an agent, a tab or
-//! a workspace.
+//! background jobs), and the light the window shows for agents, tabs,
+//! workspaces and workspace groups.
 
 use std::ops::AddAssign;
 
@@ -61,10 +61,8 @@ impl AddAssign for Background {
     }
 }
 
-/// The one light an agent, a tab or a workspace shows: the most urgent
-/// activity wins (a dialog waiting on you, then the agent's own turn, then
-/// subagents, then background jobs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The one activity light: variants are ordered from most to least urgent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Light {
     NeedsYou,
     Working,
@@ -83,6 +81,11 @@ pub enum NavigatorIndicator {
 }
 
 impl Light {
+    /// The most urgent light across a workspace group's members.
+    pub fn most_urgent(lights: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
+        lights.into_iter().flatten().min()
+    }
+
     pub fn navigator_indicator(self, compact: bool, reduce_motion: bool) -> NavigatorIndicator {
         use NavigatorIndicator::*;
         match (self, compact, reduce_motion) {
@@ -225,6 +228,46 @@ mod tests {
         assert_eq!(Light::of(false, false, both), Some(Light::Subagents));
         assert_eq!(Light::of(false, false, jobs), Some(Light::Jobs));
         assert_eq!(Light::of(false, false, Background::default()), None);
+    }
+
+    #[test]
+    fn workspace_group_light_is_absent_when_idle() {
+        assert_eq!(Light::most_urgent([None, None]), None);
+        assert_eq!(Light::most_urgent([]), None);
+    }
+
+    #[test]
+    fn workspace_group_light_shows_running_work() {
+        assert_eq!(
+            Light::most_urgent([None, Some(Light::Working)]),
+            Some(Light::Working)
+        );
+        assert_eq!(
+            Light::most_urgent([Some(Light::Jobs), Some(Light::Working)]),
+            Some(Light::Working)
+        );
+    }
+
+    #[test]
+    fn workspace_group_light_prefers_attention_to_running_work() {
+        for lights in [
+            [Some(Light::Working), Some(Light::NeedsYou)],
+            [Some(Light::NeedsYou), Some(Light::Working)],
+        ] {
+            assert_eq!(Light::most_urgent(lights), Some(Light::NeedsYou));
+        }
+    }
+
+    #[test]
+    fn workspace_group_light_shows_background_work() {
+        assert_eq!(
+            Light::most_urgent([None, Some(Light::Jobs)]),
+            Some(Light::Jobs)
+        );
+        assert_eq!(
+            Light::most_urgent([Some(Light::Jobs), Some(Light::Subagents)]),
+            Some(Light::Subagents)
+        );
     }
 
     #[test]
