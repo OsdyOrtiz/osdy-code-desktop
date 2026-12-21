@@ -7627,6 +7627,7 @@ pub(super) mod tests {
         NotOpen,
         ShellId,
         ShellConfirm,
+        ShellCustomCwd,
         #[cfg(unix)]
         Floating,
     }
@@ -7659,6 +7660,13 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn session_overlay_open_reveals_the_holder_with_a_custom_session_cwd_alias(
+        cx: &mut TestAppContext,
+    ) {
+        check_session_overlay_open(cx, SessionOverlayOpen::ShellCustomCwd);
+    }
+
+    #[gpui::test]
     fn session_overlay_open_resolves_the_shell_id_again_after_confirmation(
         cx: &mut TestAppContext,
     ) {
@@ -7683,12 +7691,27 @@ pub(super) mod tests {
         let fixture = MirrorFixture::new();
         let shell = matches!(
             case,
-            SessionOverlayOpen::ShellId | SessionOverlayOpen::ShellConfirm
+            SessionOverlayOpen::ShellId
+                | SessionOverlayOpen::ShellConfirm
+                | SessionOverlayOpen::ShellCustomCwd
         );
-        let (file, cwd) = if shell {
-            fixture.shell_session_with_duplicate_id("open")
-        } else {
-            fixture.history_session("open")
+        let (file, cwd) = match case {
+            SessionOverlayOpen::ShellCustomCwd => {
+                let cwd = fixture.saved_agent().cwd;
+                let flat = fixture.0.join("flat");
+                std::fs::create_dir_all(cwd.join("sub")).unwrap();
+                std::fs::create_dir(&flat).unwrap();
+                std::fs::write(
+                    fixture.0.join("settings.json"),
+                    serde_json::json!({"sessionDir": &flat}).to_string(),
+                )
+                .unwrap();
+                let file = flat.join("open.jsonl");
+                MirrorFixture::write_session(&file, &cwd.join("sub").join(".."), "open");
+                (file, cwd)
+            }
+            _ if shell => fixture.shell_session_with_duplicate_id("open"),
+            _ => fixture.history_session("open"),
         };
         let after_confirmation = matches!(case, SessionOverlayOpen::ShellConfirm)
             .then(|| file.with_file_name("2024-01-01T00-00-00-000Z_open.jsonl"));
@@ -8006,22 +8029,35 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn history_session_drag_clears_the_overlay_and_reaches_the_pane(cx: &mut TestAppContext) {
-        check_history_session_drag(cx, false, false);
+        check_history_session_drag(cx, false, false, false);
     }
 
     #[gpui::test]
     fn history_session_drag_survives_release_before_redraw(cx: &mut TestAppContext) {
-        check_history_session_drag(cx, false, true);
+        check_history_session_drag(cx, false, true, false);
     }
 
     #[gpui::test]
     fn history_session_drag_resolves_shell_ids_and_disables_unresolved_rows(
         cx: &mut TestAppContext,
     ) {
-        check_history_session_drag(cx, true, false);
+        check_history_session_drag(cx, true, false, false);
     }
 
-    fn check_history_session_drag(cx: &mut TestAppContext, shell: bool, immediate: bool) {
+    #[cfg(unix)]
+    #[gpui::test]
+    fn history_session_drag_does_not_open_a_second_writer_during_a_shell_switch(
+        cx: &mut TestAppContext,
+    ) {
+        check_history_session_drag(cx, true, false, true);
+    }
+
+    fn check_history_session_drag(
+        cx: &mut TestAppContext,
+        shell: bool,
+        immediate: bool,
+        pending: bool,
+    ) {
         use gpui_kit::{
             InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
             VisualTestContext, point, px,
@@ -8032,8 +8068,11 @@ pub(super) mod tests {
         use crate::features::sessions::SessionsView;
 
         let fixture = MirrorFixture::new();
+        // The existing test backend acknowledges prompts containing review_mode
+        // but never returns a Desktop widget result for the queued switch.
+        let id = if pending { "review_mode" } else { "history" };
         let (file, cwd) = if shell {
-            fixture.shell_session_with_duplicate_id("history")
+            fixture.shell_session_with_duplicate_id(id)
         } else {
             fixture.history_session("history")
         };
@@ -8049,9 +8088,10 @@ pub(super) mod tests {
             });
             let target = workspace.update(cx, |w, cx| {
                 let target = mirror_test_agent(w, None, window, cx);
+                let agent = w.active_session().unwrap();
                 let view = cx.new(|cx| {
                     if shell {
-                        let entries = ["history", "absent"].map(|id| SessionEntry {
+                        let entries = [id, "absent"].map(|id| SessionEntry {
                             id: id.into(),
                             name: Some(id.into()),
                             modified: 0,
@@ -8064,7 +8104,7 @@ pub(super) mod tests {
                             fixture.0.clone(),
                             cwd.clone(),
                             entries.into(),
-                            None,
+                            pending.then_some(agent.clone()),
                             window,
                             cx,
                         )
@@ -8072,12 +8112,12 @@ pub(super) mod tests {
                         SessionsView::with_file_for_test(&file, None, window, cx)
                     }
                 });
-                w.show_sessions(view, window, cx);
-                target
+                w.show_sessions(view.clone(), window, cx);
+                (target, agent, view)
             });
             setup = Some((workspace.clone(), window.window_handle(), target));
         });
-        let (workspace, window, target) = setup.unwrap();
+        let (workspace, window, (target, agent, view)) = setup.unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.run_until_parked();
         let to = cx.update(|window, cx| {
@@ -8151,6 +8191,63 @@ pub(super) mod tests {
                 Modifiers::none(),
             );
         };
+        #[cfg(unix)]
+        if pending {
+            use crate::features::session::{ReadSupport, TestBackend};
+            use pi_rpc::desktop_rpc::{DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+            use pi_rpc::{Incoming, UiMethod, UiRequest};
+            use serde_json::{Value, json};
+
+            let backend = TestBackend::start(&agent, &mut cx);
+            agent.update_in(&mut cx, |agent, window, cx| {
+                let probe = agent.expect_desktop_capabilities_for_test();
+                let seq: u64 = probe.strip_prefix("desktop-").unwrap().parse().unwrap();
+                let widget = |id: String, data: Value| Incoming::Ui(UiRequest {
+                    id: "desktop".into(),
+                    timeout: None,
+                    method: UiMethod::SetWidget {
+                        key: WIDGET_KEY.into(),
+                        placement: None,
+                        lines: Some(vec![json!({"schema": SCHEMA, "kind": "response", "requestId": id, "ok": true, "data": data}).to_string()]),
+                    },
+                });
+                agent.receive_for_test(vec![
+                    widget(probe, json!({"schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                        "methods": ["capabilities", "get_snapshot", "switch_session"], "events": []})),
+                    widget(format!("desktop-{}", seq + 1), json!({"schema": SCHEMA, "sequence": 1, "state": {}})),
+                ], window, cx);
+                assert_eq!(agent.read_support(DesktopMethod::SwitchSession), ReadSupport::Rpc);
+            });
+            let before =
+                cx.update(|_, cx| workspace.read(cx).snapshot(cx).workspaces[0].tabs.clone());
+            let row = cx.debug_bounds("session-row-0").unwrap().center();
+            cx.simulate_click(row, Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(view.read(cx).shell_switch_pending_for_test());
+                assert_eq!(agent.read(cx).session_file(), None);
+                window.draw(cx).clear(cx);
+            });
+            start_drag(&mut cx, "session-row-0");
+            let started = cx.update(|_, cx| cx.has_active_drag());
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            let after = cx.update(|_, cx| {
+                let w = workspace.read(cx);
+                (
+                    w.sessions().len(),
+                    w.snapshot(cx).workspaces[0].tabs.clone(),
+                    w.focused_pane(),
+                    cx.has_active_drag(),
+                )
+            });
+            backend.stop(&agent, &mut cx);
+            assert_eq!(after, (1, before, Some(target), false));
+            assert!(!started);
+            return;
+        }
+        #[cfg(not(unix))]
+        let _ = (agent, view);
         if shell {
             start_drag(&mut cx, "session-row-1");
             cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
@@ -8174,7 +8271,12 @@ pub(super) mod tests {
         });
         cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
         cx.update(|_, cx| assert_eq!(workspace.read(cx).drop_hint, Some((target, DropZone::Top))));
-        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        let release = if shell {
+            to
+        } else {
+            cx.update(|window, _| point(to.x, window.viewport_size().height / 2.))
+        };
+        cx.simulate_mouse_up(release, MouseButton::Left, Modifiers::none());
         assert_split(&mut cx);
         if !shell {
             let peers = workspace.update_in(&mut cx, |w, window, cx| {

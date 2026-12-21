@@ -61,6 +61,7 @@ impl SessionDrag {
         Self {
             path: session.path.clone(),
             cwd,
+            blocked: Default::default(),
         }
     }
 }
@@ -169,6 +170,11 @@ impl SessionsView {
         view.entries = entries;
         view.resolve_shell_drags(cx);
         view
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn shell_switch_pending_for_test(&self) -> bool {
+        matches!(self.pending, Some(Pending::Switch { .. }))
     }
 
     /// The screen with nothing listed or asked yet.
@@ -432,7 +438,11 @@ impl SessionsView {
 
     /// Whether a switch to `entry` is in flight.
     pub(super) fn is_opening(&self, entry: &SessionEntry) -> bool {
-        matches!(&self.pending, Some(Pending::Switch { entry: e, .. }) if e.id == entry.id)
+        self.switch_pending_for(&entry.id)
+    }
+
+    pub(super) fn switch_pending_for(&self, id: &str) -> bool {
+        matches!(&self.pending, Some(Pending::Switch { entry, .. }) if entry.id == id)
     }
 
     /// How many sessions are listed (loaded pages, for Gentle Shell).
@@ -469,10 +479,11 @@ impl SessionsView {
     pub(super) fn row_drag(&self, row: Row) -> Option<SessionDrag> {
         match row {
             Row::File(session) => Some(SessionDrag::from_summary(session, &self.cwd)),
-            Row::Shell(entry) => self
+            Row::Shell(entry) if !self.is_opening(entry) => self
                 .shell_files
                 .resolve(&self.cwd, self.scope, entry)
                 .map(|session| SessionDrag::from_summary(session, &self.cwd)),
+            Row::Shell(_) => None,
         }
     }
 
@@ -500,7 +511,7 @@ impl SessionsView {
             cx.emit(SessionsEvent::Close);
             return;
         }
-        let SessionDrag { path, cwd } = SessionDrag::from_summary(session, &self.cwd);
+        let SessionDrag { path, cwd, .. } = SessionDrag::from_summary(session, &self.cwd);
         cx.emit(SessionsEvent::Open { path, cwd });
     }
 

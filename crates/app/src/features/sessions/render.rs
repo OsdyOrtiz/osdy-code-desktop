@@ -145,10 +145,27 @@ impl SessionsView {
             .on_click(cx.listener(move |this, _, _, cx| this.open_target(&target, cx)))
             .when_some(drag, |d, drag| {
                 let handoff = self.drag_handoff.clone();
+                let shell_id = match row {
+                    Row::Shell(entry) => Some(entry.id.clone()),
+                    Row::File(_) => None,
+                };
                 d.on_drag(drag, move |drag, _, _, cx| {
-                    // The old frame still covers the panes until Sessions redraws.
-                    handoff.replace(Some(drag.clone()));
-                    let _ = view.update(cx, |_, cx| cx.emit(SessionsEvent::Close));
+                    // GPUI can start a drag from the old row before it redraws.
+                    let allowed = view
+                        .update(cx, |view, cx| {
+                            if shell_id
+                                .as_deref()
+                                .is_some_and(|id| view.switch_pending_for(id))
+                            {
+                                return false;
+                            }
+                            // The old frame still covers the panes until Sessions redraws.
+                            handoff.replace(Some(drag.clone()));
+                            cx.emit(SessionsEvent::Close);
+                            true
+                        })
+                        .unwrap_or(false);
+                    drag.blocked.set(!allowed);
                     cx.new(|_| DragChip(drag_title.clone()))
                 })
             })

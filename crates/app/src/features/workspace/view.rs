@@ -6,7 +6,6 @@ use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::kisses;
 use gpui_kit::component::Selectable as _;
-use std::cell::Cell;
 
 /// A finished turn is tab-only, below intervention and working status.
 pub(super) fn completion_check(light: Option<Light>, unseen: bool) -> Option<Div> {
@@ -749,8 +748,6 @@ impl Workspace {
         let tiled = tab.state.len() > 1;
         let focused = tiled && tab.focused() == Some(id);
         let title = pane.title.clone();
-        let bounds = Rc::new(Cell::new(Bounds::default()));
-        let drop_bounds = bounds.clone();
         let handoff = match &self.overlay {
             Some((Overlay::Sessions(view), _)) => Some(view.read(cx).drag_handoff.clone()),
             _ => None,
@@ -821,8 +818,10 @@ impl Workspace {
             // History rows use the same zones as a copyable agent tab.
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<SessionDrag>, _, cx| {
-                    let allowed = event.bounds.contains(&event.event.position)
-                        && this.can_drop_session(&event.drag(cx).path, id, cx);
+                    let drag = event.drag(cx);
+                    let allowed = !drag.blocked.get()
+                        && event.bounds.contains(&event.event.position)
+                        && this.can_drop_session(&drag.path, id, cx);
                     let zone = |zone| match zone {
                         DropZone::Center => DropZone::Right,
                         zone => zone,
@@ -831,8 +830,8 @@ impl Workspace {
                 }),
             )
             .on_drop(cx.listener(move |this, drag: &SessionDrag, window, cx| {
-                this.drop_hint = None;
-                if let Some(zone) = drop_zone_at(drop_bounds.get(), window.mouse_position()) {
+                let zone = this.take_drop_hint(id);
+                if !drag.blocked.get() {
                     this.drop_session(&drag.path, &drag.cwd, id, zone, window, cx);
                 }
             }))
@@ -929,51 +928,52 @@ impl Workspace {
                 .flex()
                 .size_full()
                 .child(body)
-                .child(
-                    canvas(
-                        move |rect, _, _| bounds.set(rect),
-                        move |rect, (), window, _| {
-                            let Some(handoff) = handoff else { return };
-                            let visible = rect.intersect(&window.content_mask().bounds);
-                            // Drag creation is in bubble phase, after the first
-                            // drag-move capture pass. If mouse-up hits the old
-                            // backdrop, use the pane's painted bounds directly.
-                            window.on_mouse_event(
-                                move |event: &MouseUpEvent, phase, window, cx| {
-                                    if phase != DispatchPhase::Capture
-                                        || event.button != MouseButton::Left
-                                        || !cx.has_active_drag()
-                                        || handoff.borrow().is_none()
-                                    {
-                                        return;
-                                    }
-                                    if !visible.contains(&event.position) {
-                                        // Let another pane in this frame take it first.
-                                        let handoff = handoff.clone();
-                                        cx.defer(move |_| {
-                                            handoff.take();
-                                        });
-                                        return;
-                                    }
-                                    if let Some(zone) = drop_zone_at(rect, event.position)
-                                        && let Some(drag) = handoff.take()
-                                    {
-                                        cx.stop_active_drag(window);
-                                        let _ = workspace.update(cx, |this, cx| {
-                                            this.drop_hint = None;
-                                            this.drop_session(
-                                                &drag.path, &drag.cwd, id, zone, window, cx,
-                                            );
-                                        });
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            );
-                        },
+                .when_some(handoff, |pane, handoff| {
+                    pane.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |rect, (), window, _| {
+                                let visible = rect.intersect(&window.content_mask().bounds);
+                                // Drag creation is in bubble phase, after the first
+                                // drag-move capture pass. If mouse-up hits the old
+                                // backdrop, use the pane's painted bounds directly.
+                                window.on_mouse_event(
+                                    move |event: &MouseUpEvent, phase, window, cx| {
+                                        if phase != DispatchPhase::Capture
+                                            || event.button != MouseButton::Left
+                                            || !cx.has_active_drag()
+                                            || handoff.borrow().is_none()
+                                        {
+                                            return;
+                                        }
+                                        if !visible.contains(&event.position) {
+                                            // Let another pane in this frame take it first.
+                                            let handoff = handoff.clone();
+                                            cx.defer(move |_| {
+                                                handoff.take();
+                                            });
+                                            return;
+                                        }
+                                        if let Some(zone) = drop_zone_at(rect, event.position)
+                                            && let Some(drag) = handoff.take()
+                                        {
+                                            cx.stop_active_drag(window);
+                                            let _ = workspace.update(cx, |this, cx| {
+                                                this.drop_hint = None;
+                                                this.drop_session(
+                                                    &drag.path, &drag.cwd, id, zone, window, cx,
+                                                );
+                                            });
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
                     )
-                    .absolute()
-                    .inset_0(),
-                )
+                })
                 .when(tiled, |d| d.child(grip)),
         )
         .into_any_element()

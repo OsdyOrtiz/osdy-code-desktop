@@ -20,7 +20,7 @@
 //! at its folder. Gentle Shell's listing carries ids, so the app uses the id
 //! to find the file.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -68,6 +68,8 @@ pub(crate) fn is_session_file(path: &Path) -> bool {
 pub(crate) struct SessionDrag {
     pub(crate) path: PathBuf,
     pub(crate) cwd: PathBuf,
+    /// A cached row may start a gesture before its pending-switch redraw.
+    pub(crate) blocked: Cell<bool>,
 }
 
 pub enum SessionsEvent {

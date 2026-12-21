@@ -274,6 +274,57 @@ fn custom_session_dir_filters_by_header_cwd() {
 }
 
 #[test]
+fn history_session_project_resolution_normalizes_custom_session_cwd() {
+    use super::discovery::ShellSessionFiles;
+
+    let tmp = TempDir::new("shell-cwd-alias");
+    let agent = tmp.0.join("agent");
+    let cwd = tmp.0.join("project");
+    let flat = tmp.0.join("sessions");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::create_dir_all(cwd.join("sub")).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        serde_json::json!({"sessionDir": &flat}).to_string(),
+    )
+    .unwrap();
+    let file = write_session(
+        &flat,
+        "past.jsonl",
+        &[serde_json::json!({
+            "type": "session", "version": 3, "id": "past", "cwd": cwd.join("sub").join("..")
+        })
+        .to_string()],
+    );
+    #[cfg(unix)]
+    {
+        let alias = tmp.0.join("alias");
+        std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+        write_session(
+            &flat,
+            "alias.jsonl",
+            &[serde_json::json!({
+                "type": "session", "version": 3, "id": "alias", "cwd": alias,
+            })
+            .to_string()],
+        );
+    }
+    let files = ShellSessionFiles::read(&agent, &cwd, Scope::Project);
+    assert_eq!(
+        files
+            .resolve(&cwd, Scope::Project, &entry("past", "project", false))
+            .map(|s| s.path.as_path()),
+        Some(file.as_path())
+    );
+    #[cfg(unix)]
+    assert!(
+        files
+            .resolve(&cwd, Scope::Project, &entry("alias", "project", false))
+            .is_none()
+    );
+}
+
+#[test]
 fn a_session_is_found_by_id_in_any_project() {
     let tmp = TempDir::new("find");
     let agent = tmp.0.join("agent");
