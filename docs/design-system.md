@@ -411,6 +411,21 @@ While files are dragged over an agent tab — from Finder or from the sidebar's 
 - GPUI has no drag-leave hook: `SessionView::drop_over` follows every `on_drag_move` of a file drag (its bounds against the pointer), and the veil is only drawn while `cx.has_active_drag()` as well, so a drop, a release elsewhere, `FileDropEvent::Ended` and a drag that leaves the tab all take it down.
 - `files::FileDrag` is the payload a tree row carries (its path, name and whether it is a folder); the tab takes it with the same `attach_paths` route, so a folder writes its path into the prompt at the caret (as the prompt names attached files: relative inside the tab's folder, else absolute) and a duplicate keeps one card.
 
+### Dropping onto panes
+
+A pane of the shown tab takes four drags, all with the same zone overlay the pane grip uses (`drop_overlay` in `workspace/view.rs`: a half-pane box in `petal` at 12 % with a 60 % border, popping in):
+
+| Drag | Payload | Drop |
+| --- | --- | --- |
+| The pane grip | `PaneDrag` | Moves the pane to that edge; the middle swaps the two. |
+| A tab from the sidebar or the tab bar | `TabDrag` | Opens a copy of the tab's focused pane at that edge (the middle splits right); the tab stays. An agent is mirrored, not copied: the pane shows the same agent, one process, stopped only when its last pane closes. A browser never tiles: the whole pane is the zone and its page opens in a new tab. |
+| A file from the file tree | `files::FileDrag` | Opens the file at that edge (the middle splits right). Folders are refused. An agent pane keeps its own drop target (above): the file attaches to the prompt. |
+| A row of the Sessions screen | the session's file | The screen closes as the drag starts; the conversation resumes in its folder at that edge, or mirrors the agent that already has it open. |
+
+- A tab never shows the same agent twice: a drop that would (the tab's own agent, or a conversation the tab already shows) gets no overlay and does nothing. Two panes of one agent draw from one `SessionView`, whose list, scroll and composer state belong to a single place on screen; only the shown tab is drawn, so its mirror in another tab is safe.
+- Agents are recognized by their session file's canonical path (`sessions::discovery::same_file`), so a restore, a reopen or a drop never starts a second process on a file a live pane already holds.
+- When the target has no room for the split (`fits_split`), the new pane opens in its own tab.
+
 ### Held messages
 
 A plain message sent while the agent works is held on the desktop instead of steering the running turn (`features/session/view/held_queue.rs`, rules in gentle-core `held_queue`). The held messages sit in order above the composer, labelled **Held on desktop · not sent** (or **Queue paused · not sent**), so they never read as transcript messages the agent has received. Each row shows its text and attachment count with **Edit** and **Remove**; **Edit** opens **Edit queued message** with **Save edit** and **Cancel** (**Close** once the message has left). When the turn ends, only the first held message is sent, as a normal prompt; the rest stay editable until the next turn ends. Stop, an aborted turn, a restart or a new conversation pause the queue without dropping it, and **Resume queue** sends the first one when the agent is idle. `!` commands, `/` commands and the phone's prompts keep their immediate behavior, and Pi's own queued count stays in the activity line.
