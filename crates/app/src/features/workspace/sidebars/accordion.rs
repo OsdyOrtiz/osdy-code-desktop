@@ -37,7 +37,8 @@ impl Workspace {
         for (position, (group, members)) in self.groups.iter().zip(grouped).enumerate() {
             let count = members.len();
             let rows: Vec<_> = members
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&index| {
                     show_workspace_group_member(group.collapsed, spaces[index].current, searching)
                 })
@@ -46,12 +47,14 @@ impl Workspace {
             if searching && rows.is_empty() && !self.renaming_group(group.id) {
                 continue;
             }
+            // A fold or a search only hides rows; it doesn't change the group's activity.
+            let light = Light::most_urgent(members.into_iter().map(|i| spaces[i].activity.light()));
             let hue = Mark::new(&group.name, group.badge).hue();
             list = list.child(
                 v_flex()
                     .flex_none()
                     .mt_1()
-                    .child(self.workspace_group_header(position, group, count, cx))
+                    .child(self.workspace_group_header(position, group, count, light, cx))
                     .when(!rows.is_empty(), |d| {
                         // Members hang from the group's own color, like tabs
                         // from their workspace.
@@ -153,12 +156,13 @@ impl Workspace {
 
     /// A group's header reads as a container, not a workspace: a bare
     /// group icon in the group's color instead of a workspace's badge tile,
-    /// a semibold name and its member count.
+    /// a semibold name and its member count, with a dot when its members are active.
     fn workspace_group_header(
         &self,
         position: usize,
         group: &WorkspaceGroup,
         count: usize,
+        light: Option<Light>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = group.id;
@@ -251,15 +255,18 @@ impl Workspace {
                                     .text_color(ui::fg())
                                     .child(group.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(ui::mono())
-                                    .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
-                                    .text_color(ui::faint())
-                                    .child(count.to_string()),
-                            )
                         }
+                    })
+                    .children(light.map(workspace_activity_dot))
+                    .when(!renaming, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .font_family(ui::mono())
+                                .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
+                                .text_color(ui::faint())
+                                .child(count.to_string()),
+                        )
                     }),
             )
             .child(
