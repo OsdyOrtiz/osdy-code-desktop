@@ -1159,8 +1159,9 @@ pub(super) mod tests {
     impl WhatsNewScratch {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!(
-                "osdy-whats-new-{}-{}",
+                "osdy-whats-new-{}-{:?}-{}",
                 std::process::id(),
+                std::thread::current().id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
