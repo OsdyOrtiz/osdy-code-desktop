@@ -44,7 +44,8 @@ pub fn preview_sound(value: &str) {
     sound::play(value.to_owned());
 }
 
-/// Pet tones share the alert player, but not notification policy or attention.
+/// Pet and holiday tones share the alert player, but not notification policy or
+/// attention.
 pub(in crate::features) fn play_pet_tone(value: &str, cx: &mut gpui_kit::App) {
     #[cfg(test)]
     if cx.try_global::<TestPetTones>().is_some() {

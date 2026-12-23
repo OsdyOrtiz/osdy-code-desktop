@@ -43,6 +43,34 @@ pub fn should_remember(seen: Option<&str>, installed: &str) -> bool {
     })
 }
 
+/// The app-owned setting recording the last holiday greeting delivered.
+pub const HOLIDAY_SETTINGS_KEY: &str = "holidayGreeting";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holiday {
+    Christmas,
+    NewYear,
+}
+
+/// The greeting for a local calendar date, and the year it celebrates:
+/// December 31 and January 1 are the same New Year.
+pub fn holiday_on((year, month, day): (i64, u32, u32)) -> Option<(Holiday, i64)> {
+    match (month, day) {
+        (12, 24 | 25) => Some((Holiday::Christmas, year)),
+        (12, 31) => Some((Holiday::NewYear, year + 1)),
+        (1, 1) => Some((Holiday::NewYear, year)),
+        _ => None,
+    }
+}
+
+pub fn holiday_setting((holiday, year): (Holiday, i64)) -> Value {
+    let name = match holiday {
+        Holiday::Christmas => "christmas",
+        Holiday::NewYear => "new-year",
+    };
+    json!({ "seen": format!("{name}-{year}") })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseNotes {
     pub version: String,
@@ -158,6 +186,32 @@ mod tests {
         assert!(!should_remember(Some("2.4.0"), "2.4.0"));
         assert!(!should_remember(Some("2.4.1"), "2.4.0"));
         assert!(!should_remember(None, "2.4.0-dev"));
+    }
+
+    #[test]
+    fn holidays_repeat_every_year_and_new_year_spans_midnight() {
+        for year in [2026, 2027] {
+            for day in [24, 25] {
+                assert_eq!(
+                    holiday_on((year, 12, day)),
+                    Some((Holiday::Christmas, year))
+                );
+            }
+            let new_year = Some((Holiday::NewYear, year + 1));
+            assert_eq!(holiday_on((year, 12, 31)), new_year);
+            assert_eq!(holiday_on((year + 1, 1, 1)), new_year);
+            for (month, day) in [(12, 23), (12, 26), (12, 30), (1, 2), (11, 24), (1, 31)] {
+                assert_eq!(holiday_on((year, month, day)), None);
+            }
+        }
+        assert_eq!(
+            holiday_setting((Holiday::Christmas, 2026)),
+            json!({"seen": "christmas-2026"})
+        );
+        assert_eq!(
+            holiday_setting((Holiday::NewYear, 2027)),
+            json!({"seen": "new-year-2027"})
+        );
     }
 
     #[test]
