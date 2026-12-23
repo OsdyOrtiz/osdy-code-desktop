@@ -243,6 +243,10 @@ impl SessionView {
             self.handle_desktop_ui(&request, cx);
             return;
         }
+        if let Some(answer) = self.route_question(&request) {
+            self.respond_dialog(&request.id, answer);
+            return;
+        }
         if request.method.is_dialog() {
             let expiry = request.timeout.map(|timeout| {
                 let id = request.id.clone();
@@ -674,7 +678,8 @@ impl SessionView {
             Some(UiMethod::Input { placeholder, .. }) => (None, placeholder.clone()),
             Some(UiMethod::Editor { prefill, .. }) => (prefill.clone(), None),
             Some(_) => {
-                window.focus(&self.focus_handle, cx);
+                // The rows, or a questionnaire's written answer.
+                self.focus_question(window, cx);
                 return;
             }
             None => {
@@ -683,6 +688,7 @@ impl SessionView {
             }
         };
         self.dialog_input.update(cx, |state, cx| {
+            state.set_submit_on_enter(false, cx);
             state.set_value(text.unwrap_or_default(), window, cx);
             state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
             state.focus(window, cx);
@@ -749,6 +755,7 @@ impl SessionView {
         for dialog in self.extension.dialogs.drain(..) {
             Self::dialog_closed(id, &dialog, cx);
         }
+        self.extension.questions = None;
     }
 
     fn dialog_closed(id: EntityId, dialog: &Dialog, cx: &App) {
@@ -773,13 +780,17 @@ impl SessionView {
         let Some(dialog) = self.remove_dialog(index, cx) else {
             return;
         };
+        self.respond_dialog(&dialog.id, answer);
+        self.refresh_after_dialog(index, window, cx);
+    }
+
+    fn respond_dialog(&mut self, id: &str, answer: UiAnswer) {
         if let Some(process) = self.process()
-            && let Err(error) = process.respond_ui(&dialog.id, answer)
+            && let Err(error) = process.respond_ui(id, answer)
         {
             self.transcript
                 .notice(NoticeLevel::Error, format!("{error:#}"));
         }
-        self.refresh_after_dialog(index, window, cx);
     }
 
     fn refresh_after_dialog(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

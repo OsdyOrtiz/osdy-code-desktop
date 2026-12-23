@@ -53,6 +53,7 @@ pub mod pixel_font;
 pub mod preview;
 pub mod profiles;
 pub mod prompt_history;
+pub mod questionnaire;
 pub mod quit;
 pub mod remote;
 pub mod screen;

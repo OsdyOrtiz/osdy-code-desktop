@@ -49,6 +49,12 @@ impl SessionView {
             return;
         }
         let key = event.keystroke.key.as_str();
+        if self.questionnaire().is_some() {
+            if self.on_question_key(key, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         let cursor = self.dialog_cursor();
         let Some(dialog) = self.extension.dialogs.front() else {
             return;
@@ -91,6 +97,9 @@ impl SessionView {
 
     pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.extension.dialogs.front()?;
+        if let Some(form) = self.questionnaire() {
+            return Some(self.render_questionnaire(&dialog.id, form, cx));
+        }
         let cursor = self.dialog_cursor();
         let (icon, raw_title) = match &dialog.method {
             UiMethod::Select { title, .. } => (IconName::ListTodo, title.as_str()),
@@ -102,37 +111,15 @@ impl SessionView {
         let (title, current) = split_current(raw_title);
         let title = if title.is_empty() { t("Choose") } else { title };
 
-        let header = h_flex()
-            .gap_2p5()
-            .child(
-                div()
-                    .size(rems(28. / 16.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_lg()
-                    .bg(ui::accent().opacity(0.12))
-                    .child(Icon::new(icon).small().text_color(ui::accent())),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(rems(14. / 16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ui::fg())
-                    .child(title.to_string()),
-            )
-            .when_some(current, |this, current| {
-                this.child(
-                    ui::chip(
-                        t("current: {current}").replace("{current}", current),
-                        ui::accent(),
-                    )
-                    .flex_shrink_0(),
+        let header = dialog_header(icon, title).when_some(current, |this, current| {
+            this.child(
+                ui::chip(
+                    t("current: {current}").replace("{current}", current),
+                    ui::accent(),
                 )
-            });
+                .flex_shrink_0(),
+            )
+        });
 
         let mut hints: Vec<(&str, &str, Option<KeyAction>)> = Vec::new();
         let body: AnyElement = match &dialog.method {
@@ -180,31 +167,7 @@ impl SessionView {
                         .to_string();
                     let is_current = current.is_some_and(|c| option_matches(option, c));
                     rows = rows.child(
-                        h_flex()
-                            .id(("option", i))
-                            .relative()
-                            .w_full()
-                            .gap_3()
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .text_size(rems(13. / 16.))
-                            .text_color(ui::fg())
-                            .hover(|s| s.bg(ui::surface_hover()))
-                            .when(selected, |this| {
-                                this.bg(ui::surface_hover()).child(accent_bar())
-                            })
-                            .when_some(checkbox, |this, (checked, _)| {
-                                this.child(checkbox_box(checked))
-                            })
-                            .child(div().flex_1().min_w_0().child(label))
-                            .when(is_current, |this| {
-                                this.child(
-                                    Icon::new(IconName::Check).xsmall().text_color(ui::accent()),
-                                )
-                            })
-                            .when(i < 9, |this| this.child(ui::kbd(format!("{}", i + 1))))
+                        option_row(i, label, checkbox.map(|(on, _)| on), selected, is_current)
                             .on_click(choose),
                     );
                 }
@@ -317,30 +280,36 @@ impl SessionView {
             _ => div().into_any_element(),
         };
 
+        let hints: Vec<Div> = hints
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, what, action))| {
+                let cap = match action {
+                    Some(action) => ui::key_button(("dialog-key", i), key)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.run_dialog_key(&action, window, cx)
+                        }))
+                        .into_any_element(),
+                    None => ui::kbd(key).into_any_element(),
+                };
+                h_flex().gap_1().child(cap).child(what)
+            })
+            .collect();
+        let footer = self.dialog_footer(hints, cx);
+        Some(dialog_card(&dialog.id, header, body, footer))
+    }
+
+    /// The key hints, how many dialogs wait behind this one, and Cancel.
+    pub(super) fn dialog_footer(&self, hints: Vec<Div>, cx: &mut Context<Self>) -> Div {
         let waiting = self.extension.dialogs.len() - 1;
-        let footer = h_flex()
+        h_flex()
             .gap_3()
             .pt_2()
             .border_t_1()
             .border_color(ui::border())
             .text_size(rems(11. / 16.))
             .text_color(ui::faint())
-            .children(
-                hints
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (key, what, action))| {
-                        let cap = match action {
-                            Some(action) => ui::key_button(("dialog-key", i), key)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.run_dialog_key(&action, window, cx)
-                                }))
-                                .into_any_element(),
-                            None => ui::kbd(key).into_any_element(),
-                        };
-                        h_flex().gap_1().child(cap).child(what)
-                    }),
-            )
+            .children(hints)
             .child(div().flex_1())
             .when(waiting > 0, |this| {
                 this.child(ui::chip(
@@ -356,27 +325,7 @@ impl SessionView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.answer_dialog(UiAnswer::Cancelled, window, cx)
                     })),
-            );
-
-        let card = v_flex()
-            .w_full()
-            .gap_3()
-            .p_4()
-            .rounded_2xl()
-            .border_1()
-            .border_color(ui::accent().opacity(0.45))
-            .bg(ui::surface())
-            .shadow_lg()
-            .child(header)
-            .child(body)
-            .child(footer);
-        Some(
-            ui::pop_in(
-                ElementId::Name(format!("dialog-{}", dialog.id).into()),
-                card,
             )
-            .into_any_element(),
-        )
     }
 
     /// A clicked footer key: the same answer its keystroke gives.
@@ -396,6 +345,84 @@ enum KeyAction {
     Answer(UiAnswer),
     /// Submit the input/editor's text, like its submit button.
     SubmitInput,
+}
+
+pub(super) fn dialog_header(icon: IconName, title: &str) -> Div {
+    h_flex()
+        .gap_2p5()
+        .child(
+            div()
+                .size(rems(28. / 16.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_lg()
+                .bg(ui::accent().opacity(0.12))
+                .child(Icon::new(icon).small().text_color(ui::accent())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(rems(14. / 16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::fg())
+                .child(title.to_string()),
+        )
+}
+
+/// An option of a question: its checkbox (multi-select), label, the mark of
+/// the current one and its number key.
+pub(super) fn option_row(
+    i: usize,
+    label: String,
+    checkbox: Option<bool>,
+    selected: bool,
+    is_current: bool,
+) -> Stateful<Div> {
+    h_flex()
+        .id(("option", i))
+        .relative()
+        .w_full()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .cursor_pointer()
+        .text_size(rems(13. / 16.))
+        .text_color(ui::fg())
+        .hover(|s| s.bg(ui::surface_hover()))
+        .when(selected, |this| {
+            this.bg(ui::surface_hover()).child(accent_bar())
+        })
+        .when_some(checkbox, |this, checked| this.child(checkbox_box(checked)))
+        .child(div().flex_1().min_w_0().child(label))
+        .when(is_current, |this| {
+            this.child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+        })
+        .when(i < 9, |this| this.child(ui::kbd(format!("{}", i + 1))))
+}
+
+pub(super) fn dialog_card(
+    id: &str,
+    header: impl IntoElement,
+    body: impl IntoElement,
+    footer: impl IntoElement,
+) -> AnyElement {
+    let card = v_flex()
+        .w_full()
+        .gap_3()
+        .p_4()
+        .rounded_2xl()
+        .border_1()
+        .border_color(ui::accent().opacity(0.45))
+        .bg(ui::surface())
+        .shadow_lg()
+        .child(header)
+        .child(body)
+        .child(footer);
+    ui::pop_in(ElementId::Name(format!("dialog-{id}").into()), card).into_any_element()
 }
 
 /// The selected-row marker of lists and pickers.

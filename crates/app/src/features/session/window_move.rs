@@ -65,11 +65,18 @@ impl SessionView {
             dialog_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.question_typed(cx);
+                }
                 if let InputEvent::PressEnter {
                     secondary,
                     shift: false,
                 } = event
                 {
+                    if this.questionnaire().is_some() {
+                        this.next_question(window, cx);
+                        return;
+                    }
                     let submits = match this.extension.dialogs.front().map(|d| &d.method) {
                         Some(UiMethod::Input { .. }) => true,
                         Some(UiMethod::Editor { .. }) => *secondary,

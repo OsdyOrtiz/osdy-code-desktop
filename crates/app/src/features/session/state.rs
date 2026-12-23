@@ -336,11 +336,20 @@ fn mcp_status_widget_is_never_a_composer_chip() {
     assert!(ExtensionUi::is_widget_chip("unrelated"));
 }
 
+/// The questions of a running `ask_user_question` call.
+pub(super) struct QuestionRun {
+    pub(super) call_id: String,
+    /// The dialog waiting for their answers.
+    pub(super) request: String,
+    pub(super) form: gentle_core::questionnaire::Questionnaire,
+}
+
 /// What extensions put on screen through UI requests.
 #[derive(Default)]
 pub(super) struct ExtensionUi {
     /// Dialogs waiting for an answer; the front one shows.
     pub(super) dialogs: VecDeque<Dialog>,
+    pub(super) questions: Option<QuestionRun>,
     pub(super) statuses: BTreeMap<String, String>,
     pub(super) widgets: BTreeMap<String, Vec<String>>,
     pub(super) codex_usage_registered: bool,

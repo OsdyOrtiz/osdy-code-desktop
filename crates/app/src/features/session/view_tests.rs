@@ -5202,6 +5202,101 @@ fn commands(backend: &Backend, kind: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Two questions: look ahead, answer, go back to change the first, submit.
+/// Nothing reaches Gentle Shell before Submit; then its next dialog is
+/// answered without showing. A later unrelated dialog is a plain one.
+#[cfg(unix)]
+#[gpui::test]
+fn questions_can_be_revisited_before_submitting(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let select = |id: &str, title: &str, options: &[&str], cx: &mut VisualTestContext| {
+        let ask = pi_rpc::Incoming::Ui(UiRequest {
+            id: id.into(),
+            timeout: None,
+            method: UiMethod::Select {
+                title: title.into(),
+                options: options.iter().map(|o| o.to_string()).collect(),
+            },
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch(vec![ask], window, cx)
+        });
+        cx.run_until_parked();
+    };
+    let page = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.questionnaire().map(|form| form.page()))
+    };
+    view.update_in(cx, |view, window, cx| {
+        let start = json!({
+            "type": "tool_execution_start", "toolCallId": "ask", "toolName": "ask_user_question",
+            "args": {"questions": [
+                {"header": "DB", "question": "Which?", "options": [{"label": "Pg"}, {"label": "My"}]},
+                {"header": "OS", "question": "Where?", "options": [{"label": "Mac"}, {"label": "Win"}]},
+            ]},
+        });
+        view.handle_batch(vec![pi_rpc::Incoming::Event(start)], window, cx);
+    });
+    select("q1", "DB: Which?", &["Pg", "My", "Type something."], cx);
+
+    assert_eq!(page(cx), Some(0));
+    click(cx, "question-next");
+    assert_eq!(page(cx), Some(1));
+    click(cx, "question-submit");
+    click(cx, "question-back");
+    assert_eq!(page(cx), Some(0));
+    click(cx, "question-row-0");
+    assert_eq!(page(cx), Some(1));
+    click(cx, "question-row-1");
+    cx.simulate_keystrokes("left");
+    assert_eq!(page(cx), Some(0));
+    click(cx, "question-row-2");
+    cx.simulate_input("SQLite");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(page(cx), Some(1));
+    assert!(commands(&backend, "extension_ui_response").is_empty());
+    click(cx, "question-submit");
+
+    let input = pi_rpc::Incoming::Ui(UiRequest {
+        id: "q1-text".into(),
+        timeout: None,
+        method: UiMethod::Input {
+            title: "DB: Which?".into(),
+            placeholder: None,
+        },
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(vec![input], window, cx)
+    });
+    select("q2", "OS: Where?", &["Mac", "Win", "Type something."], cx);
+    assert!(view.read_with(cx, |view, _| view.extension.dialogs.is_empty()));
+    select("other", "Pick one", &["A", "B"], cx);
+    assert!(
+        view.read_with(cx, |view, _| view.extension.dialogs.len() == 1
+            && view.questionnaire().is_none())
+    );
+
+    backend.settle(&view, cx, |read| {
+        read.iter()
+            .filter(|c| *c == "extension_ui_response")
+            .count()
+            == 3
+    });
+    let sent: Vec<_> = commands(&backend, "extension_ui_response")
+        .into_iter()
+        .map(|c| (c["id"].clone(), c["value"].clone()))
+        .collect();
+    backend.stop(&view, cx);
+    assert_eq!(
+        sent,
+        [
+            (json!("q1"), json!("Type something.")),
+            (json!("q1-text"), json!("SQLite")),
+            (json!("q2"), json!("Win")),
+        ]
+    );
+}
+
 #[cfg(unix)]
 #[gpui::test]
 fn desktop_prompts_wait_in_order_without_steering(cx: &mut TestAppContext) {

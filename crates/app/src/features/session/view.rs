@@ -46,6 +46,7 @@ mod paths;
 mod permissions;
 mod plan_limits;
 mod profile_picker;
+mod questionnaire;
 mod quote;
 mod rail;
 mod review;
