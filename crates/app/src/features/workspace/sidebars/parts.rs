@@ -325,6 +325,9 @@ impl Workspace {
                     .id(SharedString::from(format!(
                         "sidebar-split-{tab_id}-{index}"
                     )))
+                    .group(SharedString::from(format!(
+                        "sidebar-split-{tab_id}-{index}"
+                    )))
                     .h(rems(ROW / 16.))
                     .pl(rems(30. / 16.))
                     .pr_2()
@@ -344,6 +347,35 @@ impl Workspace {
                             .child(title),
                     )
                     .children(tab_status(light, false, cx.reduce_motion(), 6.))
+                    // Only live panes close here; a restored placeholder has
+                    // no pane yet (its tab's × still closes the whole tab).
+                    .children(pane.map(|pane| {
+                        div()
+                            .id(("sidebar-close-pane", pane))
+                            .debug_selector(move || format!("sidebar-close-pane-{pane}"))
+                            .flex_none()
+                            .size(rems(18. / 16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .text_color(ui::faint())
+                            .when(!selected, |d| {
+                                d.invisible().group_hover(
+                                    SharedString::from(format!("sidebar-split-{tab_id}-{index}")),
+                                    |s| s.visible(),
+                                )
+                            })
+                            .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
+                            .tooltip(|window, cx| Tooltip::new(t("Close pane")).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_pane(pane, window, cx);
+                            }))
+                            .child(Icon::new(IconName::X).xsmall())
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(pane) = pane {
                             this.reveal_pane(pane, window, cx);

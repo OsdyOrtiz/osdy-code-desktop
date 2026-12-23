@@ -413,6 +413,10 @@ While files are dragged over an agent tab — from Finder or from the sidebar's 
 - GPUI has no drag-leave hook: `SessionView::drop_over` follows every `on_drag_move` of a file drag (its bounds against the pointer), and the veil is only drawn while `cx.has_active_drag()` as well, so a drop, a release elsewhere, `FileDropEvent::Ended` and a drag that leaves the tab all take it down.
 - `files::FileDrag` is the payload a tree row carries (its path, name and whether it is a folder); the tab takes it with the same `attach_paths` route, so a folder writes its path into the prompt at the caret (as the prompt names attached files: relative inside the tab's folder, else absolute) and a duplicate keeps one card.
 
+### Closing panes
+
+In a split tab, each pane has a close pill at its top-right corner, styled like the grip: `ui::surface` with a `border` edge (`petal` at 45 % on the focused pane), an xsmall `X` in `faint`, and the "Close pane" tooltip. It shows when the grip shows: on the focused pane and on hover. The vertical sidebar's split rows get the same × as tab rows (18 px, visible on the selected row and on hover). Both call `close_pane` for that pane alone, so its safeguards hold: unsaved edits and busy agents ask first, a browser closes as its tab, and closing the last pane closes the tab. The file viewer keeps the × in its own header and gets no pill. Rows for restored tabs that are not open yet have no live pane and no ×; the tab's × closes the whole tab.
+
 ### Dropping onto panes
 
 A pane of the shown tab takes three drags, all with the same zone overlay the pane grip uses (`drop_overlay` in `workspace/view.rs`: a half-pane box in `petal` at 12 % with a 60 % border, popping in):

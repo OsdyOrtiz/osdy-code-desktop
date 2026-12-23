@@ -2143,6 +2143,83 @@ pub(super) mod tests {
         });
     }
 
+    /// A rendered workspace whose only tab splits two idle agents, the second focused.
+    fn rendered_split(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::Entity<Workspace>,
+        &mut gpui_kit::VisualTestContext,
+        super::PaneId,
+        super::PaneId,
+    ) {
+        let (_, workspace) = test_workspace(cx, vec![space_with("A", &[])], 0);
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+        });
+        let (_, cx) = cx
+            .add_window_view(|window, cx| gpui_kit::base::Root::new(workspace.clone(), window, cx));
+        let (first, second) = workspace.update_in(cx, |ws, window, cx| {
+            let (first, _) = deferred_agent(ws, window, cx);
+            let (second, _) = deferred_agent(ws, window, cx);
+            ws.push_pane_tab(first, window, cx);
+            ws.tab_mut().unwrap().state.set_built(
+                PaneTree::Split {
+                    axis: super::super::SplitAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(PaneTree::Leaf(first)),
+                    second: Box::new(PaneTree::Leaf(second)),
+                },
+                second,
+            );
+            ws.focus_pane(second, window, cx);
+            (first, second)
+        });
+        cx.run_until_parked();
+        (workspace, cx, first, second)
+    }
+
+    #[gpui::test]
+    fn pane_close_button_closes_only_its_pane(cx: &mut TestAppContext) {
+        let (workspace, cx, first, second) = rendered_split(cx);
+        let button = cx
+            .debug_bounds(Box::leak(format!("pane-close-{second}").into_boxed_str()))
+            .expect("the focused split pane shows a close button");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.tab().unwrap().leaves(), [first]);
+            assert!(!ws.panes.contains_key(&second));
+            assert_eq!(ws.space().tabs.len(), 1, "the tab stays open");
+        });
+    }
+
+    #[gpui::test]
+    fn sidebar_pane_close_button_closes_only_its_pane(cx: &mut TestAppContext) {
+        let (workspace, cx, first, second) = rendered_split(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.tab_layout = TabLayout::Vertical;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let button = cx
+            .debug_bounds(Box::leak(
+                format!("sidebar-close-pane-{second}").into_boxed_str(),
+            ))
+            .expect("the selected split row shows a close button");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(cx, |ws, _| {
+            assert_eq!(ws.tab().unwrap().leaves(), [first]);
+            assert!(!ws.panes.contains_key(&second));
+            assert_eq!(ws.space().tabs.len(), 1, "the tab stays open");
+        });
+    }
+
     #[gpui::test]
     fn workspace_completion_is_only_cleared_by_viewing_its_own_agent(cx: &mut TestAppContext) {
         use gpui_kit::{Modifiers, point};

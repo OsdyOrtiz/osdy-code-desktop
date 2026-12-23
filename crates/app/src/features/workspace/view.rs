@@ -895,6 +895,46 @@ impl Workspace {
                     )
                     .child(Icon::new(IconName::GripHorizontal).xsmall()),
             );
+        // Close: a pill like the grip, at the top-right corner, shown with it.
+        // The file viewer has its own × in its header.
+        let close = (pane.item.kind != PaneKind::File).then(|| {
+            div()
+                .id(("pane-close", id))
+                .debug_selector(move || format!("pane-close-{id}"))
+                .absolute()
+                .top(rems(-4. / 16.))
+                .right(rems(12. / 16.))
+                .w(rems(22. / 16.))
+                .h(rems(14. / 16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(ui::surface())
+                .border_1()
+                .border_color(if focused {
+                    ui::petal().opacity(0.45)
+                } else {
+                    ui::border()
+                })
+                .text_color(ui::faint())
+                .cursor_pointer()
+                .invisible()
+                .when(focused, |d| d.visible())
+                .group_hover(SharedString::from(format!("pane-wrap-{id}")), |s| {
+                    s.visible()
+                })
+                .hover(|s| s.text_color(ui::fg()).border_color(ui::border_strong()))
+                .tooltip(|window, cx| {
+                    Tooltip::new(crate::shared::i18n::t("Close pane")).build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_pane(id, window, cx);
+                }))
+                .child(Icon::new(IconName::X).xsmall())
+        });
         ui::appear(
             ("pane-in", id),
             div()
@@ -903,7 +943,7 @@ impl Workspace {
                 .flex()
                 .size_full()
                 .child(body)
-                .when(tiled, |d| d.child(grip)),
+                .when(tiled, |d| d.child(grip).children(close)),
         )
         .into_any_element()
     }
