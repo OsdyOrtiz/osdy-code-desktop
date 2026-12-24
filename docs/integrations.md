@@ -40,6 +40,8 @@ Common rule: every child process is created with `pi_rpc::command` (never `std::
 
 The Desktop owns `whatsNew: {"seen": "X.Y.Z"}` in its own `settings.json`. It uses the shared settings writer, not Gentle Shell's configuration, `onboarding.version`, or the updater cache. A new installation records its version silently; an existing profile with no marker sees the installed version once. Closing the overlay records the installed version, including after an offline fetch. A downgrade never rolls back the marker.
 
+On December 24–25 (Christmas) and December 31–January 1 (New Year), by the computer's local date, the overlay opens with a holiday greeting before the notes. Only a version upgrade (a valid older `whatsNew.seen`) delivers it, once per holiday however many upgrades happen. The Desktop records the delivery in `settings.json` as soon as the greeting is presented, as `holidayGreeting: {"seen": "christmas-2026"}` or `{"seen": "new-year-2027"}` (the year that begins). Until that holiday ends, the notes offer **Replay greeting**, also when opened by hand.
+
 The overlay makes background HTTPS GETs to `api.github.com/repos/OsdyOrtiz/osdy-code-desktop/releases`, using `/tags/vX.Y.Z` (or the unprefixed tag) for the installed release, and the paginated list for intermediate stable releases. It never uses `/latest`, reads no token, follows no redirects, and stops on rate limits. The UI renders GitHub's original Markdown with literal HTML and no image loads; only HTTP(S) links can open in the system browser.
 
 ## Launcher: `crates/pi-rpc/src/launch.rs`

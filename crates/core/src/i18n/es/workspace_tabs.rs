@@ -3,6 +3,7 @@
 pub(super) fn lookup(en: &str) -> Option<&'static str> {
     Some(match en {
         "What's new" => "Novedades",
+        "Replay greeting" => "Ver la felicitación otra vez",
         "Help" => "Ayuda",
         "Osdy Code {version}" => "Osdy Code {version}",
         "Read the release notes for Osdy Code Desktop" => {

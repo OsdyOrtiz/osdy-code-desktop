@@ -14,7 +14,10 @@ use crate::shared::{i18n::t, ui};
 use super::{Close, Status, WhatsNewView, network::Error};
 
 impl Render for WhatsNewView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(kind) = self.holiday {
+            return self.render_holiday(kind, window, cx).into_any_element();
+        }
         let body = v_flex().p_4().gap_5().text_color(ui::fg());
         let body = match &self.status {
             Status::Loading => body.child(message(t("Loading release notes…"))),
@@ -54,47 +57,62 @@ impl Render for WhatsNewView {
                 ),
         };
         let (veil, panel) = ui::screen(Some(760.));
-        veil.occlude().child(ui::pop_in(
-            "whats-new-screen",
-            panel
-                .w_full()
-                .max_w(rems(760. / 16.))
-                .h(rems(600. / 16.))
-                .track_focus(&self.focus)
-                .debug_selector(|| "whats-new-screen".into())
-                .child(
-                    ui::screen_header()
-                        .flex_none()
-                        .child(
-                            Icon::new(IconName::Sparkles)
-                                .small()
-                                .text_color(ui::muted()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(t("What's new")),
-                        )
-                        .child(
-                            Button::new("whats-new-close")
-                                .xsmall()
-                                .ghost()
-                                .icon(Icon::new(IconName::X))
-                                .tooltip(t("Close"))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Close))),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("whats-new-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(body),
-                ),
-        ))
+        veil.occlude()
+            .child(ui::pop_in(
+                "whats-new-screen",
+                panel
+                    .w_full()
+                    .max_w(rems(760. / 16.))
+                    .h(rems(600. / 16.))
+                    .track_focus(&self.focus)
+                    .debug_selector(|| "whats-new-screen".into())
+                    .child(
+                        ui::screen_header()
+                            .flex_none()
+                            .child(
+                                Icon::new(IconName::Sparkles)
+                                    .small()
+                                    .text_color(ui::muted()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(t("What's new")),
+                            )
+                            .children(self.replay.map(|kind| {
+                                div().debug_selector(|| "holiday-replay".into()).child(
+                                    Button::new("holiday-replay")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(t("Replay greeting"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.holiday = Some(kind);
+                                            this.opened = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            }))
+                            .child(
+                                Button::new("whats-new-close")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::X))
+                                    .tooltip(t("Close"))
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Close))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("whats-new-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(body),
+                    ),
+            ))
+            .into_any_element()
     }
 }
 
