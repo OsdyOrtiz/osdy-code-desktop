@@ -90,11 +90,11 @@ fn local_date() -> (i64, u32, u32) {
     (now.wYear.into(), now.wMonth.into(), now.wDay.into())
 }
 
-/// The greeting to show now and the one the notes can replay. Only a version
-/// upgrade delivers one, once per holiday; delivery is recorded right away.
+/// Record delivery on presentation, never while the startup offer is queued.
+/// Manual opens only offer a replay of a greeting already delivered.
 fn deliver_holiday(
     path: Option<&Path>,
-    upgraded: bool,
+    automatic: bool,
     today: (i64, u32, u32),
 ) -> (Option<Holiday>, Option<Holiday>) {
     let Some(event) = holiday_on(today) else {
@@ -106,7 +106,7 @@ fn deliver_holiday(
     if seen.as_ref() == Some(&setting) {
         return (None, kind);
     }
-    if !upgraded {
+    if !automatic {
         return (None, None);
     }
     if let Some(path) = path
@@ -119,7 +119,24 @@ fn deliver_holiday(
 
 pub(crate) fn health_checked(cx: &mut App) {
     if cx.has_global::<State>() {
-        cx.global_mut::<State>().health_checked = true;
+        let state = cx.global_mut::<State>();
+        state.health_checked = true;
+        // The installed release can span both holidays. Keep any real upgrade
+        // request intact, including its range of release notes.
+        if state.pending.is_none()
+            && let Some(event) = holiday_on((state.today)())
+            && let Some(path) = &state.path
+            && themes::read_key(path, SETTINGS_KEY)
+                .as_ref()
+                .and_then(seen_version)
+                == Some(state.installed)
+            && themes::read_key(path, HOLIDAY_SETTINGS_KEY) != Some(holiday_setting(event))
+        {
+            state.pending = Some(Request {
+                installed: state.installed,
+                after: None,
+            });
+        }
     }
 }
 
@@ -186,13 +203,13 @@ enum Status {
 impl WhatsNewView {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.global_mut::<State>();
+        let automatic = state.pending.is_some();
         let request = state.pending.take().unwrap_or(Request {
             installed: state.installed,
             after: None,
         });
         let path = state.path.clone();
-        let (holiday, replay) =
-            deliver_holiday(path.as_deref(), request.after.is_some(), (state.today)());
+        let (holiday, replay) = deliver_holiday(path.as_deref(), automatic, (state.today)());
         let mut view = Self {
             request,
             fetch: state.fetch.clone(),
@@ -277,8 +294,8 @@ mod tests {
         }
     }
 
-    /// Opens What's new as a fresh launch would: `after` is the version an
-    /// upgrade came from, `None` a manual open.
+    /// Simulate a launch, then open notes manually if startup has no offer.
+    /// `after` is the previous version, or `None` when there was no upgrade.
     fn launch(
         scratch: &Scratch,
         after: Option<&str>,
@@ -288,6 +305,7 @@ mod tests {
         let handle = cx.update(|cx| {
             inject(scratch.settings(), "2.4.0", after, || Ok(Vec::new()), cx);
             cx.global_mut::<State>().today = today;
+            super::health_checked(cx);
             let (handle, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 let view = cx.new(|cx| WhatsNewView::new(window, cx));
                 cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
@@ -354,9 +372,23 @@ mod tests {
         let mut between = launch(&scratch, Some("2.3.1"), || (2026, 12, 26), cx);
         assert!(between.debug_bounds("whats-new-screen").is_some());
         assert!(between.debug_bounds("holiday-replay").is_none());
-        let mut eve = launch(&scratch, Some("2.3.1"), || (2026, 12, 31), cx);
+        // The same installed version delivers New Year without another upgrade.
+        super::mark_seen(&scratch.settings(), "2.4.0");
+        let mut eve = launch(&scratch, None, || (2026, 12, 31), cx);
         assert!(eve.debug_bounds("holiday-open").is_some());
-        let mut day = launch(&scratch, Some("2.3.1"), || (2027, 1, 1), cx);
+        for today in [|| (2026, 12, 31), || (2027, 1, 1), || (2027, 1, 2)] {
+            cx.update(|cx| {
+                inject(scratch.settings(), "2.4.0", None, || Ok(Vec::new()), cx);
+                cx.global_mut::<State>().today = today;
+                super::health_checked(cx);
+                assert!(!super::auto_pending(cx));
+            });
+        }
+        let mut later = launch(&scratch, None, || (2026, 12, 31), cx);
+        assert!(later.debug_bounds("whats-new-screen").is_some());
+        click("holiday-replay", &mut later);
+        assert!(later.debug_bounds("holiday-open").is_some());
+        let mut day = launch(&scratch, None, || (2027, 1, 1), cx);
         assert!(day.debug_bounds("whats-new-screen").is_some());
         assert!(day.debug_bounds("holiday-replay").is_some());
     }
