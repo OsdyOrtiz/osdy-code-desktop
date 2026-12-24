@@ -30,6 +30,8 @@ pub(crate) struct State {
     path: Option<PathBuf>,
     installed: &'static str,
     pending: Option<Request>,
+    // Unlike release notes, this offer expires if onboarding spans midnight.
+    pending_holiday: Option<(Holiday, i64)>,
     health_checked: bool,
     fetch: Fetch,
     /// The local calendar date (year, month, day).
@@ -60,6 +62,7 @@ pub(crate) fn init(onboarded: bool, cx: &mut App) {
         path,
         installed: CURRENT,
         pending,
+        pending_holiday: None,
         health_checked: false,
         fetch: Arc::new(network::fetch),
         today: local_date,
@@ -132,17 +135,23 @@ pub(crate) fn health_checked(cx: &mut App) {
                 == Some(state.installed)
             && themes::read_key(path, HOLIDAY_SETTINGS_KEY) != Some(holiday_setting(event))
         {
-            state.pending = Some(Request {
-                installed: state.installed,
-                after: None,
-            });
+            state.pending_holiday = Some(event);
         }
+    }
+}
+
+impl State {
+    fn has_offer(&self) -> bool {
+        self.pending.is_some()
+            || self
+                .pending_holiday
+                .is_some_and(|event| holiday_on((self.today)()) == Some(event))
     }
 }
 
 pub(crate) fn auto_pending(cx: &App) -> bool {
     cx.try_global::<State>()
-        .is_some_and(|state| state.health_checked && state.pending.is_some())
+        .is_some_and(|state| state.health_checked && state.has_offer())
 }
 
 fn mark_seen(path: &Path, installed: &str) {
@@ -170,6 +179,7 @@ pub(crate) fn inject(
         path: Some(path),
         installed,
         pending,
+        pending_holiday: None,
         health_checked: true,
         fetch: Arc::new(move |_| fetch().map_err(|()| network::Error::Unreachable)),
         // An ordinary day, whenever the tests run.
@@ -203,7 +213,8 @@ enum Status {
 impl WhatsNewView {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.global_mut::<State>();
-        let automatic = state.pending.is_some();
+        let automatic = state.has_offer();
+        state.pending_holiday = None;
         let request = state.pending.take().unwrap_or(Request {
             installed: state.installed,
             after: None,
@@ -391,5 +402,20 @@ mod tests {
         let mut day = launch(&scratch, None, || (2027, 1, 1), cx);
         assert!(day.debug_bounds("whats-new-screen").is_some());
         assert!(day.debug_bounds("holiday-replay").is_some());
+
+        // Onboarding can defer a same-version offer past the end of Christmas.
+        let before = scratch.read();
+        cx.update(|cx| {
+            inject(scratch.settings(), "2.4.0", None, || Ok(Vec::new()), cx);
+            cx.global_mut::<State>().today = || (2027, 12, 25);
+            super::health_checked(cx);
+            assert!(super::auto_pending(cx));
+            cx.global_mut::<State>().today = || (2027, 12, 26);
+            assert!(
+                !super::auto_pending(cx),
+                "expired holiday must not open notes"
+            );
+        });
+        assert_eq!(scratch.read(), before);
     }
 }
