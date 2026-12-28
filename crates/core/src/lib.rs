@@ -44,6 +44,7 @@ pub mod markdown;
 pub mod mcp_status;
 pub mod music;
 pub mod notifications;
+pub mod office;
 pub mod paw;
 pub mod pet_archive;
 pub mod pet_hatch;
