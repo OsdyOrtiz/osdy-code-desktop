@@ -1,0 +1,35 @@
+:root {
+  --bg: #1b1b1d; --fg: #ececec; --raised: #2a2a2e; --accent: var(--fg);
+  --tint: color-mix(in srgb, var(--fg) 40%, var(--accent));
+  --panel: color-mix(in srgb, var(--bg) 95.5%, var(--tint)); --surface: color-mix(in srgb, var(--bg) 91%, var(--tint));
+  --hover: color-mix(in srgb, var(--bg) 78%, var(--tint)); --well: color-mix(in srgb, var(--bg) 98%, var(--tint));
+  --screen: color-mix(in srgb, var(--bg) 94.5%, var(--tint)); --popover: color-mix(in srgb, var(--bg) 93.5%, var(--tint));
+  --border: color-mix(in srgb, var(--bg) 80%, var(--tint)); --border-strong: color-mix(in srgb, var(--bg) 75%, var(--fg));
+  --muted: color-mix(in srgb, var(--bg) 35%, var(--fg)); --input-border: color-mix(in srgb, var(--bg) 58%, var(--fg));
+  --on-accent: color-mix(in srgb, var(--bg) 92%, var(--accent));
+  --island-shadow: 0 10px 30px 2px rgb(0 0 0 / 15%);
+  --ui: system-ui; --mono: Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--fg); font: .875rem/1.45 var(--ui); overflow: hidden; }
+button, input, select { font: inherit; color: inherit; }
+button { border: 0; background: var(--surface); border-radius: .5rem; min-height: 2.125rem; padding: 0 .75rem; cursor: pointer; }
+button:hover { background: var(--hover); }
+button.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.primary:hover { background: color-mix(in srgb, var(--accent) 88%, var(--bg)); }
+:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+canvas { image-rendering: pixelated; display: block; }
+h1 { font-size: 1rem; margin: 0; font-weight: 600; } h2 { font-size: .875rem; margin: 0; font-weight: 600; }
+.meta { font-size: .75rem; color: var(--muted); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.island { background: var(--popover); border: 1px solid var(--border); border-radius: 1.125rem; box-shadow: var(--island-shadow); }
+.field { flex: 1; min-width: 0; min-height: 2.125rem; padding: 0 .75rem; border: 1px solid var(--input-border); border-radius: .5rem; background: var(--well); }
+select.field { appearance: none; background: var(--well) linear-gradient(45deg, transparent 50%, var(--muted) 50%) right .75rem center / 8px 8px no-repeat; }
+.field::placeholder { color: var(--muted); opacity: 1; }
+.bubble { position: absolute; left: 0; top: 0; max-width: 15rem; padding: .5rem .75rem; background: var(--popover); border: 1px solid var(--border-strong); border-radius: .75rem; font-size: .8125rem; line-height: 1.35; box-shadow: var(--island-shadow); }
+.bubble::after { content: ""; position: absolute; left: 50%; bottom: -5px; width: 8px; height: 8px; margin-left: -4px; background: inherit; border: solid var(--border-strong); border-width: 0 1px 1px 0; transform: rotate(45deg); }
+.bubble.need { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+.tag { position: absolute; left: 0; top: 0; padding: .125rem .5rem; font-size: .75rem; line-height: 1.3; min-height: 0; border-radius: .375rem; background: var(--popover); white-space: nowrap; }
+.tag b { font-weight: 600; } .tag span { color: var(--muted); }
+button.tag { min-height: 1.5rem; } button.tag[aria-pressed=true] { background: var(--fg); color: var(--bg); } button.tag[aria-pressed=true] span { color: inherit; }

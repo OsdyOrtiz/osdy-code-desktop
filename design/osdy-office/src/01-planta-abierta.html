@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Osdy Office · Planta abierta</title>
+<style>/*BASE*/
+main { position: relative; height: 100%; overflow: hidden; }
+#scene { position: absolute; inset: 0; width: 100%; height: 100%; }
+#over { position: absolute; inset: 0; pointer-events: none; } #over button { pointer-events: auto; }
+.hud { position: absolute; top: 1rem; left: 1rem; right: 1rem; display: flex; justify-content: space-between; align-items: flex-start; pointer-events: none; } .hud > * { pointer-events: auto; }
+.bar { position: absolute; left: 50%; bottom: 1rem; transform: translateX(-50%); width: min(56rem, calc(100% - 2rem)); padding: .75rem; display: flex; gap: .75rem; align-items: center; }
+.who { display: flex; gap: .375rem; } .who button { width: 3.25rem; height: 3.25rem; padding: 2px; border-radius: .75rem; display: grid; place-items: center; }
+.who button[aria-pressed=true] { background: var(--hover); outline: 2px solid var(--fg); }
+form { flex: 1; display: flex; gap: .5rem; min-width: 0; align-items: center; }
+@media (max-width: 720px) { .bar { flex-wrap: wrap; } form { flex-basis: 100%; } .hud .meta { display: none; } }
+</style></head><body><main>
+<canvas id="scene" role="img" aria-label="Oficina isométrica: tres jefes al fondo y sus equipos trabajando delante de cada uno"></canvas>
+<div id="over"></div>
+<header class="hud"><div><h1>Osdy Office</h1><div class="meta" id="count" role="status"></div></div><button type="button">Personajes</button></header>
+<section class="bar island" aria-label="Hablar con un agente"><div class="who" id="who"></div>
+<form id="f"><label class="sr" for="msg">Mensaje</label><input id="msg" class="field" autocomplete="off"><button class="primary">Enviar</button></form></section>
+<div class="sr" id="live" aria-live="polite"></div>
+</main><script>/*ENGINE*/</script><script>
+const { Scene, CAST, portrait, still } = Office, $ = s => document.querySelector(s);
+const S = new Scene($('#scene'), { scale: (w, h) => Math.min(4, w / 384, (h - 96) / 262), theme: 'dia', origin: (w, h) => [Math.round(w / 2) - 8, Math.max(62, Math.round((h - 32 - 254) / 2) + 60)] });
+S.addRoom(0, 0, 12, 11, { r: [.8, 4.6, 8.4], l: [1.2, 7.6], art: [['l', 4, '#e8584a'], ['l', 5.6, '#3a8a8c'], ['r', 3.2, '#f0b040'], ['r', 7, '#8a70d0']], h: 52 });
+const LANE = [1.2, 4.9, 8.6], RUG = ['#5868a8', '#b85870', '#4c8c70'], CH = ['#3c4c8c', '#b83c5c', '#3c7c60'];
+const desks = [];
+LANE.forEach((x, k) => {
+  S.put('rug', x - .4, .9, { w: 2.7, d: 2.5, c: RUG[k] });
+  S.put('chair', x + .5, .7, { c: CH[k], depth: x + 1.5 }); S.put('desk', x, 1.9, { front: true, w: 2, c: '#8c5440' });
+  [4.4, 6.9].forEach(y => { desks.push(S.put('desk', x, y, { mug: CH[k] })); S.put('chair', x + .4, y + .85, { back: true, c: CH[k], depth: x + y + 2.4 }); });
+});
+S.put('plant', 0, 0); S.put('plant', 11, 0); S.put('plant', 3.6, 3.9); S.put('shelf', .1, 4.2, { depth: .5 }); S.put('server', 11, 4.6); S.put('server', 11, 5.6);
+S.put('sofa', 5, 9.1); S.put('table', 5.6, 10); S.put('coffee', 1.2, 9.6); S.put('cooler', 3.6, 9.6); S.put('arcade', 9.2, 9.4); S.put('lamp', 8, 9.2); S.put('plant', 11, 10);
+const bosses = [
+  { id: 'osdy', name: 'Osdy', job: 'API de reservas', say: 'Revisando dónde se valida el cupo' },
+  { id: 'lisha', name: 'Lisha', job: 'App móvil', say: '¿Corro la migración en la base de prueba?', need: true },
+  { id: 'bruno', name: 'Bruno', job: 'Documentación', say: 'Listo. Actualicé 4 páginas de la guía' }];
+bosses.forEach((b, k) => { b.a = S.person({ look: CAST[b.id], x: LANE[k] + 1, y: 1.35, pose: b.need ? 'raise-sit' : k === 2 ? 'sit' : 'type', flip: true, lift: .7 }); });
+const team = [];
+function helper(kind, name, lane, row, task, seated) {
+  const seat = [LANE[lane] + .9, row ? 7.95 : 5.45], h = { kind, name, lane, row, task, seat };
+  h.a = S.person({ look: CAST[kind], x: seated ? seat[0] : 4, y: seated ? seat[1] : 10.6, back: true, pose: 'type', lift: .75 }); team.push(h);
+  if (!seated) { h.busy = 'yendo'; S.walk(h.a, [[4, 9], [LANE[lane] - .45, 9], [LANE[lane] - .45, seat[1] + .9], [seat[0], seat[1] + .9], seat], () => { h.busy = ''; draw(); }); }
+  return h;
+}
+helper('explore', 'Explorador', 0, 0, 'busca validaciones', true); helper('worker', 'Worker 1', 0, 1, 'edita reservas.ts', true);
+helper('worker', 'Worker 2', 1, 0, 'arma la pantalla', true); helper('verify', 'Verificador', 1, 1, 'corre 38 tests', true);
+S.person({ look: CAST.explore, x: 3.1, y: 10.5, pose: 'cup' }); S.person({ look: CAST.verify, x: 9.7, y: 10.7, back: true, pose: 'idle' });
+let sel = 0; const over = $('#over'), nodes = [];
+function add(cls, html, anchor, z, tag = 'div') { const e = document.createElement(tag); e.className = cls; if (tag === 'button') e.type = 'button'; e.innerHTML = html; over.append(e); nodes.push({ e, anchor, z }); return e; }
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function draw() {
+  over.replaceChildren(); nodes.length = 0;
+  bosses.forEach((b, k) => {
+    const small = S.scale < 3; if (!small || b.need || k === sel) add('bubble' + (b.need ? ' need' : ''), (b.need ? '<b>Te necesita</b>' + (small && k !== sel ? '' : '<br>') : '') + (small && k !== sel ? '' : esc(b.say)), b.a, b.need ? 62 : 54);
+    const t = add('tag', `<b>${b.name}</b> <span>${b.job}</span>`, { x: LANE[k] + 1, y: 2.9 }, 0, 'button'); t.setAttribute('aria-pressed', k === sel); t.onclick = () => pick(k); b.a.sel = false;
+  });
+  desks.forEach((d, i) => { d.on = team.some(h => !h.busy && h.lane === i >> 1 && h.row === i % 2); });
+  team.forEach(h => add('tag', `<b>${h.name}</b>${S.scale < 3 ? '' : ` <span>${h.busy ? 'va a su lugar' : esc(h.task)}</span>`}`, h.a, -4));
+  $('#who').replaceChildren(...bosses.map((b, k) => { const e = document.createElement('button'); e.type = 'button'; e.setAttribute('aria-pressed', k === sel); e.setAttribute('aria-label', `${b.name}, ${b.job}`); e.append(portrait(CAST[b.id], 2)); e.onclick = () => pick(k); return e; }));
+  $('#msg').placeholder = `Escribile a ${bosses[sel].name}`; $('#count').textContent = `3 agentes · ${team.length} subagentes trabajando · ${bosses.filter(b => b.need).length} te necesita`;
+  place();
+}
+function place() { for (const n of nodes) { const [x, y] = S.css(n.anchor.x, n.anchor.y, n.z); const w = n.e.offsetWidth, h = n.e.offsetHeight; n.e.style.transform = `translate(${Math.round(x - w / 2)}px,${Math.round(n.z > 20 ? y - h - 4 : y)}px)`; } }
+function pick(k) { sel = k; draw(); $('#msg').focus(); }
+S.onframe.push(place);
+$('#f').onsubmit = e => { e.preventDefault(); const v = $('#msg').value.trim(); if (!v) return; $('#msg').value = ''; const b = bosses[sel]; b.need = false; b.a.pose = 'type'; b.say = 'Entendido. Lo reparto con el equipo'; draw(); $('#live').textContent = `${b.name}: ${b.say}`;
+  const free = [0, 1].find(r => !team.some(h => h.lane === sel && h.row === r)); if (free !== undefined) setTimeout(() => { helper('worker', 'Worker 3', sel, free, v.slice(0, 26), false); draw(); }, still ? 0 : 700); };
+new ResizeObserver(draw).observe($('#scene')); draw(); S.run();
+</script></body></html>

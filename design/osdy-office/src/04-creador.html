@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Osdy Office · Creador de personajes</title>
+<style>/*BASE*/
+main { height: 100%; display: grid; grid-template-columns: 15rem minmax(0, 1fr) 27rem; gap: .375rem; padding: .375rem; }
+.panel { background: var(--panel); border-radius: .75rem; padding: 1rem; min-height: 0; overflow: auto; }
+.cast { display: grid; gap: .25rem; align-content: start; } .cast h1 { margin-bottom: .5rem; } .cast button { display: flex; gap: .75rem; align-items: center; text-align: left; padding: .25rem; background: none; min-height: 3.5rem; } .cast button:hover { background: var(--hover); } .cast button[aria-pressed=true] { background: var(--raised); outline: 2px solid var(--fg); outline-offset: -2px; }
+.stage { position: relative; min-width: 0; overflow: hidden; border-radius: .75rem; } #scene { position: absolute; inset: 0; width: 100%; height: 100%; }
+.poses { position: absolute; left: 0; right: 0; bottom: 1rem; display: flex; justify-content: center; gap: .375rem; flex-wrap: wrap; } .poses button[aria-pressed=true] { background: var(--fg); color: var(--bg); }
+.opts { display: flex; flex-direction: column; gap: 1rem; } fieldset { border: 0; padding: 0; margin: 0; } legend, label { font-size: .8125rem; color: var(--muted); padding: 0; margin-bottom: .375rem; display: block; }
+.row { display: flex; flex-wrap: wrap; gap: .375rem; } .row button[aria-pressed=true], .sw[aria-pressed=true] { outline: 2px solid var(--fg); outline-offset: 2px; }
+.sw { width: 2.125rem; padding: 0; border-radius: .5rem; } .look { padding: 2px; min-height: 0; border-radius: .5rem; } .two { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; } .two .field { width: 100%; }
+.end { display: flex; gap: .5rem; margin-top: auto; } .end .primary { flex: 1; }
+@media (max-width: 960px) { body { overflow: auto; } main { height: auto; grid-template-columns: 1fr; } .stage { height: 24rem; } .cast { grid-template-columns: repeat(3, 1fr); } .cast h1 { grid-column: 1 / -1; } }
+</style></head><body><main>
+<nav class="panel cast" id="cast" aria-label="Personajes"></nav>
+<section class="stage" aria-label="Vista previa"><canvas id="scene" role="img" aria-label="Vista previa del personaje"></canvas><div class="poses" id="poses"></div></section>
+<section class="panel opts" id="opts" aria-label="Opciones"></section>
+</main><script>/*ENGINE*/</script><script>
+const { Scene, CAST, SKIN, HAIR, CLOTH, person, still } = Office, $ = s => document.querySelector(s);
+const el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x) e.textContent = x; return e; };
+const crop = (l, s = 2) => { const g = Office.mk(26 * s, 33 * s); g.drawImage(person(l), 4, 0, 26, 33, 0, 0, 26 * s, 33 * s); g.canvas.setAttribute('aria-hidden', 'true'); return g.canvas; };
+const L = [['osdy', 'Osdy', 'Agente 1'], ['lisha', 'Lisha', 'Agente 2'], ['bruno', 'Bruno', 'Agente 3'], ['worker', 'Tomi', 'Worker'], ['verify', 'Vera', 'Verificador'], ['explore', 'Malena', 'Explorador']].map(([id, name, role]) => ({ look: structuredClone(CAST[id]), name, role }));
+const HAIRS = ['corto', 'puntas', 'melena', 'largo', 'coleta', 'rodete', 'rizado', 'rapado'], TOPS = [['remera', 'Remera'], ['camisa', 'Camisa'], ['buzo', 'Buzo'], ['saco', 'Saco'], ['bata', 'Bata'], ['overol', 'Overol'], ['vestido', 'Vestido']], FACES = [['normal', 'Tranquila'], ['sonrisa', 'Sonrisa'], ['serio', 'Seria'], ['pecas', 'Pecas'], ['barba', 'Barba']], ACC = [['anteojos', 'Anteojos'], ['auriculares', 'Auriculares'], ['gorra', 'Gorra']];
+const POSES = [['idle', 'Quieto'], ['walk', 'Caminando'], ['raise', 'Te necesita'], ['cup', 'Descansando'], ['back', 'De espalda']];
+const SKN = ['muy clara', 'clara', 'media', 'morena', 'oscura', 'muy oscura'], HCN = ['negro', 'castaño', 'cobrizo', 'rubio', 'pelirrojo', 'gris', 'rosa', 'azul'], CLN = ['rojo', 'naranja', 'verde', 'turquesa', 'azul', 'violeta', 'blanco', 'gris oscuro'];
+let sel = 1, pose = 'idle';
+const S = new Scene($('#scene'), { scale: (w, h) => Math.min(8, w / 100, h / 156), theme: 'dia', origin: (w, h) => [Math.round(w / 2), Math.round(h / 2) + 8] });
+S.addRoom(-1.5, -1.5, 3, 3, { h: 58, tile: true, art: [['r', 1.1, '#3a8a8c'], ['l', 1.1, '#e8584a']] }); S.put('rug', -.9, -.9, { w: 1.8, d: 1.8, c: '#5868a8' });
+const P = S.person({ look: L[sel].look, x: .15, y: .15 });
+function apply() { P.look = L[sel].look; P.back = pose === 'back'; P.pose = pose === 'back' ? 'idle' : pose; }
+function group(title, items) { const f = el('fieldset'), r = el('div', 'row'); f.append(el('legend', '', title), r); r.append(...items); return f; }
+function btn(txt, on, fn, cls, kid, label) { const e = el('button', cls || '', txt); e.type = 'button'; e.setAttribute('aria-pressed', !!on); if (label) { e.setAttribute('aria-label', label); e.title = label; } if (kid) e.append(kid); e.dataset.k = label || txt; e.onclick = () => { const k = e.dataset.k, g = e.parentElement.previousSibling?.textContent; fn(); draw(); [...document.querySelectorAll('button')].find(b => b.dataset.k === k && b.parentElement.previousSibling?.textContent === g)?.focus(); }; return e; }
+const sw = (c, k, label) => { const l = L[sel].look, e = btn('', l[k] === c, () => { l[k] = c; }, 'sw', null, label); e.style.background = c; return e; };
+function draw() {
+  const c = L[sel], l = c.look; apply();
+  $('#cast').replaceChildren(el('h1', '', 'Personajes'), ...L.map((x, k) => { const d = el('div'); d.append(el('div', '', x.name), el('div', 'meta', x.role)); const e = btn('', k === sel, () => { sel = k; }, '', Office.portrait(x.look, 2), `${x.name}, ${x.role}`); e.append(d); return e; }));
+  $('#poses').replaceChildren(...POSES.map(([k, n]) => btn(n, k === pose, () => { pose = k; })));
+  const two = el('div', 'two'), n = el('div'), nl = el('label', '', 'Nombre'), ni = el('input', 'field'); nl.htmlFor = ni.id = 'nm'; ni.value = c.name; ni.oninput = () => { c.name = ni.value; const i = $('#cast').querySelectorAll('button')[sel]; i.querySelector('div > div').textContent = ni.value; }; n.append(nl, ni);
+  const q = el('div'), ql = el('label', '', 'Representa a'), qs = el('select', 'field'); ql.htmlFor = qs.id = 'rl'; ['Agente 1', 'Agente 2', 'Agente 3', 'Worker', 'Verificador', 'Explorador', 'Otros subagentes'].forEach(r => qs.append(el('option', '', r))); qs.value = c.role; qs.onchange = () => { const o = L.find(x => x.role === qs.value); if (o) o.role = c.role; c.role = qs.value; draw(); $('#rl').focus(); }; q.append(ql, qs); two.append(n, q);
+  const end = el('div', 'end'); end.append(btn('Al azar', false, () => { const p = a => a[Math.floor(Math.random() * a.length)], fem = Math.random() < .5; Object.assign(l, { fem, skin: p(SKIN), hair: p(HAIRS), hairCol: p(HAIR), top: p(TOPS)[0], topCol: p(CLOTH), legCol: p(CLOTH), face: p(FACES.slice(0, fem ? 4 : 5))[0], acc: Math.random() < .4 ? [p(ACC)[0]] : [] }); })); const sv = el('button', 'primary', 'Guardar personaje'); sv.type = 'button'; sv.onclick = () => { sv.textContent = 'Guardado'; }; end.append(sv);
+  $('#opts').replaceChildren(two,
+    group('Cuerpo', [btn('Mujer', l.fem, () => { l.fem = true; if (l.face === 'barba') l.face = 'normal'; }), btn('Hombre', !l.fem, () => { l.fem = false; })]),
+    group('Piel', SKIN.map((s, i) => sw(s, 'skin', 'Piel ' + SKN[i]))),
+    group('Peinado', HAIRS.map(h => btn('', l.hair === h, () => { l.hair = h; }, 'look', crop({ ...l, hair: h, acc: [] }, 1), 'Peinado ' + h))), group('Color de pelo', HAIR.map((s, i) => sw(s, 'hairCol', 'Pelo ' + HCN[i]))),
+    group('Cara', FACES.map(([k, t]) => btn(t, l.face === k, () => { l.face = k; }))), group('Ropa', TOPS.map(([k, t]) => btn(t, l.top === k, () => { l.top = k; }))),
+    group('Color de ropa', CLOTH.map((s, i) => sw(s, 'topCol', 'Ropa ' + CLN[i]))), group('Color de pantalón', CLOTH.map((s, i) => sw(s, 'legCol', 'Pantalón ' + CLN[i]))),
+    group('Accesorios', ACC.map(([k, t]) => btn(t, l.acc.includes(k), () => { l.acc = l.acc.includes(k) ? l.acc.filter(a => a !== k) : [...l.acc, k]; }))), end);
+  if (still) S.draw();
+}
+draw(); S.run();
+</script></body></html>

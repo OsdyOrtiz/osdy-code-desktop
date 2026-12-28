@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Osdy Office · Cara a cara</title>
+<style>/*BASE*/
+main { position: relative; height: 100%; overflow: hidden; }
+#scene { position: absolute; inset: 0; width: 100%; height: 100%; } #over { position: absolute; inset: 0; pointer-events: none; }
+.rail { position: absolute; left: 1rem; top: 1rem; width: 15rem; display: grid; gap: .5rem; } .rail h1 { margin-bottom: .25rem; }
+.rail button { display: flex; gap: .75rem; align-items: center; text-align: left; padding: .375rem; border-radius: .75rem; } .rail button[aria-pressed=true] { background: var(--raised); outline: 2px solid var(--fg); } .rail b { display: block; font-weight: 600; }
+.box { position: absolute; left: 50%; bottom: 1rem; transform: translateX(-50%); width: min(64rem, calc(100% - 2rem)); min-height: 13.5rem; padding: 1rem; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1.25rem; }
+.face { background: var(--surface); border-radius: .75rem; align-self: start; } .say { display: flex; flex-direction: column; gap: .75rem; min-width: 0; }
+.say p { margin: 0; font-size: 1rem; min-height: 3rem; line-height: 1.5; flex: 1; } .opts { display: flex; gap: .5rem; flex-wrap: wrap; } form { display: flex; gap: .5rem; }
+@media (max-width: 720px) { .rail { right: 1rem; width: auto; grid-template-columns: repeat(3, 1fr); } .rail h1 { grid-column: 1 / -1; } .rail .meta { display: none; } .box { grid-template-columns: 1fr; } .face { display: none; } }
+</style></head><body><main>
+<canvas id="scene" role="img" aria-label="Despacho del agente elegido, con su equipo trabajando al lado"></canvas><div id="over"></div>
+<nav class="rail" id="rail" aria-label="Agentes"></nav>
+<section class="box island" aria-label="Conversación"><div id="face"></div><div class="say"><h2 id="name"></h2><p id="text"></p><div class="sr" id="live" aria-live="polite"></div><div class="opts" id="opts"></div>
+<form id="f"><label class="sr" for="msg">Mensaje</label><input id="msg" class="field" autocomplete="off"><button class="primary">Enviar</button></form></div></section>
+</main><script>/*ENGINE*/</script><script>
+const { Scene, CAST, portrait, still } = Office, $ = s => document.querySelector(s);
+const S = new Scene($('#scene'), { scale: (w, h) => Math.min(5, w / 250, (h - 150) / 176), theme: 'bosque', origin: (w, h) => [Math.round(w / 2) + (w > 300 ? 14 : 0), 68] });
+S.addRoom(0, 0, 8, 6, { h: 54, r: [1, 4.8], l: [2], art: [['r', 3.3, '#c86848'], ['l', 4.5, '#5a8c8c']] });
+S.put('rug', .6, 1, { w: 3, d: 2.8, c: '#b86048' }); S.put('chair', 1.5, .8, { c: '#6c4c34', depth: 2.6 }); S.put('desk', 1, 2, { front: true, w: 2.1, c: '#8c5438' });
+S.put('plant', 0, 0); S.put('shelf', .1, 4.4, { depth: 4.9 }); S.put('lamp', 3.4, .3); S.put('board', 5.2, .1, { depth: 5.4 }); S.put('table', 2.6, 4.6); S.put('plant', 7, 4.9);
+const desks = [1.6, 3.7].map(y => { const d = S.put('desk', 5, y); S.put('chair', 5.4, y + .85, { back: true, c: '#5a8c6c', depth: 5 + y + 2.4 }); return d; });
+const B = [
+  { id: 'osdy', name: 'Osdy', job: 'API de reservas', st: 'Trabajando', team: [['explore', 'Explorador'], ['worker', 'Worker']], text: 'Encontré la validación del cupo en dos lugares. El Worker la está unificando y después corremos los tests.' },
+  { id: 'lisha', name: 'Lisha', job: 'App móvil', st: 'Te necesita', need: true, team: [['worker', 'Worker']], text: 'La pantalla de pagos ya está armada. Para probarla necesito la tabla nueva. ¿Corro la migración en la base de prueba?', opts: ['Sí, corréla', 'No, esperá', 'Mostrame el SQL'] },
+  { id: 'bruno', name: 'Bruno', job: 'Documentación', st: 'Terminó', team: [['verify', 'Verificador']], text: 'Listo. Actualicé 4 páginas de la guía y el Verificador está revisando los enlaces.' }];
+let sel = 1, tick, tags = [];
+const el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x) e.textContent = x; return e; };
+function speak(t) { clearInterval(tick); $('#live').textContent = t; let n = still ? t.length : 0; const p = $('#text'); p.setAttribute('aria-hidden', 'true'); p.textContent = t.slice(0, n); if (!still) tick = setInterval(() => { n += 2; p.textContent = t.slice(0, n); if (n >= t.length) clearInterval(tick); }, 28); }
+function draw() {
+  const b = B[sel]; S.actors.length = 0; tags = []; $('#over').replaceChildren();
+  const boss = S.person({ look: CAST[b.id], x: 2.05, y: 1.45, flip: true, pose: b.need ? 'raise-sit' : b.st === 'Terminó' ? 'sit' : 'type', lift: .7 });
+  b.team.forEach((h, i) => { const y = [1.6, 3.7][i], a = S.person({ look: CAST[h[0]], x: 5.9, y: y + 1.05, back: true, pose: 'type', lift: .75 }), t = el('div', 'tag', h[1]); $('#over').append(t); tags.push([t, a]); });
+  desks.forEach((d, i) => { d.on = i < b.team.length; });
+  $('#rail').replaceChildren(el('h1', '', 'Osdy Office'), ...B.map((x, k) => { const e = el('button'), d = el('div'); e.type = 'button'; e.setAttribute('aria-pressed', k === sel); d.append(el('b', '', x.name), el('div', 'meta', `${x.st} · ${x.team.length} en el equipo`)); e.append(portrait(CAST[x.id], 2), d); e.onclick = () => { sel = k; draw(); $('#msg').focus(); }; return e; }));
+  const f = portrait(CAST[b.id], 7); f.className = 'face'; $('#face').replaceChildren(f); $('#name').textContent = `${b.name} · ${b.job}`;
+  $('#opts').replaceChildren(...(b.need ? b.opts : []).map((o, i) => { const e = el('button', i ? '' : 'primary', o); e.type = 'button'; e.onclick = () => say(o); return e; })); $('#msg').placeholder = `Escribile a ${b.name}`;
+  speak(b.text); place(); if (still) S.draw();
+}
+function say(v) { const b = B[sel]; b.need = false; b.st = 'Trabajando'; b.text = v.startsWith('No') ? 'Bien, no toco nada hasta que me digas.' : v.startsWith('Mostrame') ? 'Es una sola tabla: pagos, con reserva, monto y estado. No modifica nada de lo que ya existe.' : 'Dale. Se lo paso al equipo y te aviso cuando termine.'; draw(); }
+function place() { for (const [e, a] of tags) { const [x, y] = S.css(a.x, a.y, -2); e.style.transform = `translate(${Math.round(x - e.offsetWidth / 2)}px,${Math.round(y)}px)`; } }
+S.onframe.push(place); $('#f').onsubmit = e => { e.preventDefault(); const v = $('#msg').value.trim(); if (v) { $('#msg').value = ''; say(v); } };
+draw(); S.run();
+</script></body></html>

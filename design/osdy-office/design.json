@@ -1,0 +1,35 @@
+{
+  "title": "Osdy Office",
+  "brief": "Oficina isométrica en pixel art que reemplaza a Gentle Tower: una oficina por sesión activa, con un jefe (el agente) y hasta 5 puestos para los subagentes que corren en paralelo. Se conversa con los agentes dentro de la escena. Personajes personalizables.",
+  "feature": "odd/tasks/osdy-office.md",
+  "artboards": [
+    {
+      "file": "01-planta-abierta.html",
+      "title": "Planta abierta",
+      "tradeoff": "Todo a la vista en una sola sala, con globos de diálogo; las respuestas largas no entran en un globo",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-tres-despachos.html",
+      "title": "Una oficina por sesión",
+      "tradeoff": "Crece con las sesiones y muestra hasta 5 subagentes en cada una, con chat completo; con muchas oficinas hay que acercarse para ver el detalle",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-cara-a-cara.html",
+      "title": "Cara a cara",
+      "tradeoff": "Conversación tipo juego de rol, con personajes grandes; de los otros dos agentes solo se ve el estado",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "04-creador.html",
+      "title": "Creador de personajes",
+      "tradeoff": "Sirve para cualquiera de las tres; las opciones entran en una sola pantalla",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}
