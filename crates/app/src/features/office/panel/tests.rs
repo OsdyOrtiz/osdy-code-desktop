@@ -1,19 +1,38 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gentle_core::office::world::{CastMember, Role};
+use gentle_core::remote::protocol::ErrorCode;
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Focusable as _, base::Root};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, ScrollDelta, ScrollEvent,
+    Window, base::Root, point, px, size,
+};
 use pi_rpc::{Incoming, LaunchSpec, PiProcess, UiMethod, UiRequest};
 use serde_json::{Value, json};
 
-use super::super::{Characters, CreatorEvent, OfficeSession, OfficeView};
-use super::{ErrorCode, OfficePanel, Reply, SessionView};
+use super::super::{Cast, Characters, CreatorEvent, OfficeSession, OfficeView};
+use super::{OfficePanel, Refusal, Reply, SessionView};
 use crate::features::office::TestDir;
 use crate::features::remote::root_workspace;
 use crate::features::workspace::{remote_test_selection, with_remote_test_workspace};
 
-/// Appends every command it reads to a file, and answers none.
-const LISTENER: &str = r#"while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done"#;
+/// Appends every command it reads to a file, and answers only what replaces
+/// the conversation and says which one it is. A new one has no file until its
+/// first prompt.
+const LISTENER: &str = r#"
+value() { printf '%s' "$line" | sed 's/.*"'"$1"'":"\([^"]*\)".*/\1/'; }
+answer() { printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$(value id)" "$1"; }
+new=0
+file='"sessionFile":"missing/first.jsonl"'
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$1"
+    case "$line" in
+        *'"type":"new_session"'*) new=$((new + 1)); file=''; answer '{}' ;;
+        *'"type":"switch_session"'*) file='"sessionFile":"'"$(value sessionPath)"'"'; answer '{}' ;;
+        *'"type":"prompt"'*) [ -n "$file" ] || file='"sessionFile":"missing/new-'"$new"'.jsonl"' ;;
+        *'"type":"get_state"'*) answer "{$file}" ;;
+    esac
+done"#;
 
 struct Agent {
     view: Entity<SessionView>,
@@ -53,6 +72,35 @@ impl Agent {
             })
         })
         .unwrap();
+    }
+
+    /// Change the conversation with `f` and wait for the backend to say which
+    /// one the agent has now.
+    fn switches(
+        &self,
+        cx: &mut VisualTestContext,
+        f: impl FnOnce(&mut SessionView, &mut Window, &mut Context<SessionView>),
+    ) {
+        TestAppContext::update(cx, |cx| {
+            self.window.update(cx, |_, window, cx| {
+                self.view.update(cx, |v, cx| f(v, window, cx))
+            })
+        })
+        .unwrap();
+        let asked = |read: &[Value]| read.iter().any(|c| c["type"] == "get_state");
+        let mut read = Vec::new();
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            read.extend(self.heard());
+            if asked(&read) {
+                // Its answer comes from the process's reader thread.
+                std::thread::sleep(Duration::from_millis(100));
+                cx.run_until_parked();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the conversation didn't change: {read:?}");
     }
 
     fn waits(&self, cx: &mut VisualTestContext) -> bool {
@@ -203,7 +251,11 @@ fn failure(
     cx: &mut VisualTestContext,
 ) -> Option<ErrorCode> {
     let id = agent.view.entity_id();
-    panel.read_with(cx, |panel, _| panel.drafts[&id].failure)
+    panel.read_with(cx, |panel, _| match panel.drafts[&id].failure {
+        Some(Refusal::Code(code)) => Some(code),
+        Some(Refusal::OtherConversation) => panic!("another conversation"),
+        None => None,
+    })
 }
 
 fn click(selector: &'static str, cx: &mut VisualTestContext) {
@@ -283,6 +335,150 @@ fn a_message_that_cannot_be_sent_stays_written(cx: &mut TestAppContext) {
     assert!(two[0].heard().is_empty());
 }
 
+fn prompts(agent: &Agent) -> Vec<Value> {
+    let heard = agent.heard().into_iter();
+    heard.filter(|c| c["type"] == "prompt").collect()
+}
+
+#[gpui::test]
+fn a_draft_stays_with_its_conversation(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let agents = agents(cx, &dir, "one", 1);
+    let agent = &agents[0];
+    let first = agent
+        .view
+        .read_with(cx, |view, _| view.session_file().unwrap());
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    poll(&office, cx);
+    let panel = panel(&office, cx);
+    write(&panel, agent, "for the first", cx);
+
+    // Drawn for the first conversation, sent when the agent has another.
+    agent.switches(cx, |view, window, cx| view.new_session(window, cx));
+    enter(cx);
+    assert_eq!(prompts(agent), [] as [Value; 0]);
+    assert!(
+        agent
+            .view
+            .read_with(cx, |v, _| v.remote_transcript().0.is_empty())
+    );
+    poll(&office, cx);
+    assert_eq!(draft(&panel, agent, cx), "");
+    let id = agent.view.entity_id();
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.drafts[&id].failure, Some(Refusal::OtherConversation));
+    });
+
+    write(&panel, agent, "for the second", cx);
+    let back = first.clone();
+    agent.switches(cx, |view, _, cx| view.open_session(back, cx));
+    poll(&office, cx);
+    assert_eq!(draft(&panel, agent, cx), "for the first");
+    write(&panel, agent, "", cx);
+    enter(cx);
+    let sent = prompts(agent);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["message"], "for the first");
+}
+
+#[gpui::test]
+fn a_message_is_not_sent_while_the_conversation_is_being_replaced(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let agents = agents(cx, &dir, "one", 1);
+    let agent = &agents[0];
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    poll(&office, cx);
+    let panel = panel(&office, cx);
+    write(&panel, agent, "for the first", cx);
+    // Asked, and not answered yet: the backend reads what follows in the new one.
+    TestAppContext::update(cx, |cx| {
+        agent.window.update(cx, |_, window, cx| {
+            agent
+                .view
+                .update(cx, |view, cx| view.new_session(window, cx))
+        })
+    })
+    .unwrap();
+    cx.update(|window, cx| {
+        let id = agent.view.entity_id();
+        panel.update(cx, |panel, cx| panel.send(id, window, cx));
+    });
+    assert_eq!(prompts(agent), [] as [Value; 0]);
+}
+
+#[gpui::test]
+fn a_message_is_not_sent_while_gentle_shell_switches_the_session(cx: &mut TestAppContext) {
+    use crate::features::session::ReadRequest;
+    use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+
+    init(cx);
+    let dir = TestDir::new();
+    let agents = agents(cx, &dir, "one", 1);
+    let agent = &agents[0];
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    let reply = |mut record: Value, cx: &mut VisualTestContext| {
+        record["schema"] = json!(SCHEMA);
+        record["kind"] = json!("response");
+        let method = UiMethod::SetWidget {
+            key: WIDGET_KEY.into(),
+            lines: Some(vec![record.to_string()]),
+            placement: None,
+        };
+        agent.receive(ask("desktop", method), cx);
+    };
+    let probe = (agent.view).update(cx, |view, _| view.expect_desktop_capabilities_for_test());
+    let methods = ["capabilities", "switch_session"];
+    let data = json!({"schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+        "methods": methods, "events": []});
+    reply(json!({"requestId": probe, "ok": true, "data": data}), cx);
+    // The channel asks for a snapshot before anything else.
+    let asked = prompts(agent)[0]["message"].as_str().unwrap().to_owned();
+    let asked: Value = serde_json::from_str(&asked[asked.find('{').unwrap()..]).unwrap();
+    let id = &asked["requestId"];
+    let data = json!({"schema": SCHEMA, "sequence": 0, "state": {}});
+    reply(json!({"requestId": id, "ok": true, "data": data}), cx);
+    poll(&office, cx);
+    let panel = panel(&office, cx);
+    write(&panel, agent, "for the first", cx);
+    // As the Sessions screen does.
+    let switch = ReadRequest::SwitchSession {
+        id: "other".into(),
+        scope: None,
+    };
+    (agent.view).update(cx, |view, cx| view.read(switch, cx).unwrap());
+    enter(cx);
+    let sent = prompts(agent);
+    let messages: Vec<_> = sent.iter().filter_map(|c| c["message"].as_str()).collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("switch_session"), "{messages:?}");
+    assert_eq!(draft(&panel, agent, cx), "for the first");
+    assert_eq!(failure(&panel, agent, cx), Some(ErrorCode::NotReady));
+}
+
+#[gpui::test]
+fn a_new_conversation_keeps_its_draft_when_it_gets_its_file(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let agents = agents(cx, &dir, "one", 1);
+    let agent = &agents[0];
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    agent.switches(cx, |view, window, cx| view.new_session(window, cx));
+    poll(&office, cx);
+    let panel = panel(&office, cx);
+    assert_eq!(agent.view.read_with(cx, |v, _| v.session_file()), None);
+    write(&panel, agent, "Hello", cx);
+    enter(cx);
+    write(&panel, agent, "and then", cx);
+    agent.switches(cx, |view, _, cx| view.refresh_state_for_test(cx));
+    assert!(agent.view.read_with(cx, |v, _| v.session_file()).is_some());
+    poll(&office, cx);
+    assert_eq!(draft(&panel, agent, cx), "and then");
+    enter(cx);
+    assert_eq!(draft(&panel, agent, cx), "");
+}
+
 #[gpui::test]
 fn an_answer_goes_to_the_drawn_question_or_nowhere(cx: &mut TestAppContext) {
     init(cx);
@@ -318,6 +514,52 @@ fn an_answer_goes_to_the_drawn_question_or_nowhere(cx: &mut TestAppContext) {
         failure(&panel, &agents[0], cx),
         Some(ErrorCode::StaleRequest)
     );
+}
+
+#[gpui::test]
+fn an_identical_question_does_not_take_the_old_ones_answer(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let agents = agents(cx, &dir, "one", 1);
+    let agent = &agents[0];
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    agent.receive(confirm("req", "Continue?"), cx);
+    poll(&office, cx);
+    agent
+        .view
+        .update(cx, |view, cx| view.close_dialogs_for_test(cx));
+    agent.receive(confirm("req", "Continue?"), cx);
+    click("office-yes-0", cx);
+    assert!(agent.heard().is_empty());
+    assert!(agent.waits(cx));
+    let panel = panel(&office, cx);
+    assert_eq!(failure(&panel, agent, cx), Some(ErrorCode::StaleRequest));
+    // The new one is drawn by then.
+    click("office-yes-0", cx);
+    assert_eq!(
+        agent.heard(),
+        [json!({"type": "extension_ui_response", "id": "req", "confirmed": true})]
+    );
+}
+
+#[gpui::test]
+fn a_question_only_its_tab_can_answer_takes_nothing_here(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let agents = agents(cx, &dir, "one", 1);
+    let agent = &agents[0];
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    agent.receive(confirm("long", &"x".repeat(20 * 1024)), cx);
+    poll(&office, cx);
+    let target = office.read_with(cx, |office, _| office.sessions[0].target.clone().unwrap());
+    let refused = TestAppContext::update(cx, |cx| {
+        let question = target.detail(cx).unwrap().question.unwrap();
+        assert_eq!(question.form, None);
+        target.answer(&question, Reply::Cancelled, cx)
+    });
+    assert_eq!(refused, Err(ErrorCode::BadRequest));
+    assert!(agent.heard().is_empty());
+    assert!(agent.waits(cx));
 }
 
 #[gpui::test]
@@ -516,7 +758,7 @@ fn saved_characters_reach_every_window_and_the_boss_only_its_session(cx: &mut Te
     });
     creator.update(cx, |_, cx| {
         cx.emit(CreatorEvent::Saved {
-            characters: Box::new(edited.clone()),
+            characters: Some(Box::new(edited.clone())),
             boss: None,
         })
     });
@@ -533,4 +775,144 @@ fn saved_characters_reach_every_window_and_the_boss_only_its_session(cx: &mut Te
         assert!(office.editing.is_none());
         assert_eq!(boss(office, 1), Some(6));
     });
+}
+
+fn boss(office: &OfficeView, agent: &Agent) -> Option<usize> {
+    let shows = |s: &&OfficeSession| s.target.as_ref().is_some_and(|t| t.agent == agent.view);
+    let session = office.sessions.iter().find(shows).unwrap();
+    office.world.boss(&session.state.id)
+}
+
+/// Give the chosen session boss `new` in the creator.
+fn choose_boss(office: &Entity<OfficeView>, new: &'static str, cx: &mut VisualTestContext) {
+    click("office-characters", cx);
+    click(new, cx);
+    click("creator-use-boss", cx);
+    click("creator-save", cx);
+    assert!(office.read_with(cx, |office, _| office.editing.is_none()));
+}
+
+#[gpui::test]
+fn a_chosen_boss_shows_in_every_windows_office(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let team = agents(cx, &dir, "one", 2);
+    let other = cx.add_window(OfficeView::new);
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    let other = other.root(cx).unwrap();
+    poll(&office, cx);
+    choose(&office, &team[1], cx);
+    choose_boss(&office, "creator-boss-6", cx);
+    // The session first appears there after the choice.
+    poll(&other, cx);
+    let bosses = |office: &Entity<OfficeView>, cx: &mut VisualTestContext| {
+        office.read_with(cx, |office, _| {
+            (boss(office, &team[0]), boss(office, &team[1]))
+        })
+    };
+    assert_eq!(bosses(&other, cx), (Some(0), Some(6)));
+    choose(&office, &team[0], cx);
+    choose_boss(&office, "creator-boss-3", cx);
+    assert_eq!(bosses(&other, cx), (Some(3), Some(6)));
+    assert_eq!(bosses(&office, cx), (Some(3), Some(6)));
+
+    // Editing characters doesn't choose who the session has: each office
+    // keeps the boss it gave it.
+    let id = office.read_with(cx, |office, _| office.sessions[0].state.id.clone());
+    TestAppContext::update(cx, |cx| cx.global_mut::<Cast>().bosses.clear());
+    other.update(cx, |other, _| other.world.set_boss(&id, 5));
+    click("office-characters", cx);
+    let creator = office.read_with(cx, |office, _| {
+        office.editing.as_ref().unwrap().creator.clone()
+    });
+    creator.update(cx, |_, cx| {
+        cx.emit(CreatorEvent::Saved {
+            characters: Some(Box::default()),
+            boss: Some(3),
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(bosses(&other, cx).0, Some(5));
+}
+
+#[gpui::test]
+fn choosing_a_boss_keeps_the_characters_another_window_saved(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let team = agents(cx, &dir, "one", 1);
+    let other = cx.add_window(OfficeView::new);
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    poll(&office, cx);
+    click("office-characters", cx);
+    let mut edited = Characters::default();
+    edited.look_mut(CastMember::Role(Role::Worker)).cap = true;
+    let saved = edited.clone();
+    TestAppContext::update(cx, |cx| cx.global_mut::<Cast>().characters = saved);
+    click("creator-boss-6", cx);
+    click("creator-use-boss", cx);
+    click("creator-save", cx);
+    office.read_with(cx, |office, _| assert_eq!(boss(office, &team[0]), Some(6)));
+    for office in [office, other.root(cx).unwrap()] {
+        office.read_with(cx, |office, _| {
+            assert!(office.world.characters() == &edited);
+        });
+    }
+}
+
+#[gpui::test]
+fn every_office_of_a_crowded_overview_can_be_scrolled_to_and_chosen(cx: &mut TestAppContext) {
+    init(cx);
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    cx.simulate_scale_factor_change(1.);
+    cx.simulate_resize(size(px(1024.), px(768.)));
+    let session = |i: usize| OfficeSession {
+        state: gentle_core::office::world::SessionState {
+            id: i.to_string(),
+            started: true,
+            running: false,
+            needs_you: false,
+            helpers: Vec::new(),
+        },
+        title: format!("Session {i}"),
+        workspace: "Space".into(),
+        target: None,
+    };
+    office.update(cx, |office, cx| {
+        office.adopt((0..20).map(session).collect());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let mut chosen = std::collections::BTreeSet::new();
+    let mut wheel = |x: f32, y: f32, cx: &mut VisualTestContext| {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(300.), px(400.)),
+            delta: ScrollDelta::Pixels(point(px(x), px(y))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        for (x, y) in (20..1000)
+            .step_by(20)
+            .flat_map(|x| (80..760).step_by(20).map(move |y| (x, y)))
+        {
+            let at = point(px(x as f32), px(y as f32));
+            let hit = office.read_with(cx, |office, _| {
+                office.scene.hit(&office.world, at).map(str::to_owned)
+            });
+            if let Some(id) = hit.filter(|id| !chosen.contains(id)) {
+                cx.simulate_click(at, Modifiers::default());
+                if office.read_with(cx, |office, _| office.selected.as_ref() == Some(&id)) {
+                    chosen.insert(id);
+                }
+            }
+        }
+    };
+    // From one corner of the scene to the other, never past it.
+    wheel(1e6, 1e6, cx);
+    for _ in 0..12 {
+        for _ in 0..12 {
+            wheel(-300., 0., cx);
+        }
+        wheel(1e6, -200., cx);
+    }
+    assert_eq!(chosen.len(), 20, "{chosen:?}");
 }

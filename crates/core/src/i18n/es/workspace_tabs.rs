@@ -577,6 +577,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "This session is no longer open here. Nothing was sent." => {
             "Esta sesión ya no está abierta aquí. No se envió nada."
         }
+        "The agent changed conversation. Nothing was sent; your message is kept with the other one." => {
+            "El agente cambió de conversación. No se envió nada; tu mensaje sigue guardado en la otra."
+        }
         "That question is no longer pending. Nothing was sent." => {
             "Esa pregunta ya no está pendiente. No se envió nada."
         }

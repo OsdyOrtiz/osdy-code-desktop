@@ -4,11 +4,11 @@
 use std::{collections::HashMap, sync::Arc};
 
 use gentle_core::office::Look;
-use gentle_core::remote::protocol::{DialogKind, ErrorCode, Reply};
+use gentle_core::remote::protocol::{DialogKind, Reply};
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::*;
 
-use super::feed::{Detail, Question, Target};
+use super::feed::{ConversationId, Detail, Question, Refusal, Target};
 use crate::features::session::SessionView;
 use crate::shared::i18n::t;
 
@@ -30,12 +30,15 @@ pub(super) struct Shown {
     pub detail: Option<Detail>,
 }
 
-/// What is typed for one agent, kept while another one is chosen.
+/// What is typed for one conversation of an agent, kept while another agent is
+/// chosen or the agent has another conversation.
 struct Draft {
     agent: WeakEntity<SessionView>,
+    /// `None` until the agent, changing conversation, says which one it has.
+    conversation: Option<ConversationId>,
     message: Entity<TextareaState>,
     answer: Option<Answer>,
-    failure: Option<ErrorCode>,
+    failure: Option<Refusal>,
     _enter: Subscription,
 }
 
@@ -48,7 +51,10 @@ struct Answer {
 
 pub(super) struct OfficePanel {
     shown: Option<Shown>,
+    /// The one of each agent's current conversation.
     drafts: HashMap<EntityId, Draft>,
+    /// The ones of the conversations agents left.
+    put_away: Vec<Draft>,
     scroll: ScrollHandle,
     /// The conversation follows its end until the user scrolls up.
     follow: bool,
@@ -62,6 +68,7 @@ impl OfficePanel {
         Self {
             shown: None,
             drafts: HashMap::new(),
+            put_away: Vec::new(),
             scroll: ScrollHandle::new(),
             follow: true,
             portraits: HashMap::new(),
@@ -83,6 +90,8 @@ impl OfficePanel {
             self.follow = true;
             self.drafts
                 .retain(|_, draft| draft.agent.upgrade().is_some());
+            self.put_away
+                .retain(|draft| draft.agent.upgrade().is_some());
         }
         self.shown = shown;
         cx.notify();
@@ -99,9 +108,13 @@ impl OfficePanel {
 
     /// Make the fields the shown agent needs, keeping the ones it has.
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((target, question)) = self.shown.as_ref().and_then(|shown| {
-            let question = shown.detail.as_ref().and_then(|d| d.question.clone());
-            Some((shown.target.clone()?, question))
+        let Some((target, question, conversation)) = self.shown.as_ref().and_then(|shown| {
+            let detail = shown.detail.as_ref()?;
+            Some((
+                shown.target.clone()?,
+                detail.question.clone(),
+                detail.conversation_id.clone(),
+            ))
         }) else {
             return;
         };
@@ -109,37 +122,16 @@ impl OfficePanel {
         let placeholder = t("Message the agent");
         if self.placeholder != placeholder {
             self.placeholder = placeholder;
-            for draft in self.drafts.values() {
+            for draft in self.drafts.values().chain(&self.put_away) {
                 draft.message.update(cx, |state, cx| {
                     state.set_placeholder(placeholder, window, cx)
                 });
             }
         }
-        let draft = self.drafts.entry(id).or_insert_with(|| {
-            let message = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, 6)
-                    .submit_on_enter(true)
-            });
-            message.update(cx, |state, cx| {
-                state.set_placeholder(placeholder, window, cx)
-            });
-            Draft {
-                agent: target.agent,
-                _enter: cx.subscribe_in(
-                    &message,
-                    window,
-                    move |this, _, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                            this.send(id, window, cx);
-                        }
-                    },
-                ),
-                message,
-                answer: None,
-                failure: None,
-            }
-        });
+        self.follow_conversation(target, conversation, window, cx);
+        let Some(draft) = self.drafts.get_mut(&id) else {
+            return;
+        };
         let written = question.filter(|question| {
             matches!(
                 question.form,
@@ -187,11 +179,89 @@ impl OfficePanel {
         });
     }
 
+    /// Show the draft of the agent's `conversation`, putting away the one of
+    /// the conversation it left.
+    fn follow_conversation(
+        &mut self,
+        target: Target,
+        conversation: Option<ConversationId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = target.id();
+        let mut failure = None;
+        if let Some(draft) = self.drafts.get_mut(&id) {
+            let Some(now) = &conversation else {
+                return;
+            };
+            if draft
+                .conversation
+                .as_ref()
+                .is_none_or(|drawn| drawn == now || drawn.continues_as(now))
+            {
+                draft.conversation = conversation;
+                return;
+            }
+            // Say it where the user looks now.
+            failure = draft
+                .failure
+                .take()
+                .filter(|failure| *failure == Refusal::OtherConversation);
+            self.follow = true;
+            if let Some(left) = self.drafts.remove(&id)
+                && !left.message.read(cx).value().is_empty()
+            {
+                self.put_away.push(left);
+            }
+        }
+        let kept = conversation.as_ref().and_then(|now| {
+            self.put_away.iter().position(|draft| {
+                draft.agent == target.agent
+                    && (draft.conversation.as_ref()).is_some_and(|left| left.continues_as(now))
+            })
+        });
+        let mut draft = match kept {
+            Some(ix) => self.put_away.swap_remove(ix),
+            None => Self::new_draft(target, window, cx),
+        };
+        draft.conversation = conversation;
+        draft.failure = failure;
+        self.drafts.insert(id, draft);
+    }
+
+    fn new_draft(target: Target, window: &mut Window, cx: &mut Context<Self>) -> Draft {
+        let id = target.id();
+        let message = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+        });
+        message.update(cx, |state, cx| {
+            state.set_placeholder(t("Message the agent"), window, cx)
+        });
+        Draft {
+            agent: target.agent,
+            conversation: None,
+            _enter: cx.subscribe_in(
+                &message,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                        this.send(id, window, cx);
+                    }
+                },
+            ),
+            message,
+            answer: None,
+            failure: None,
+        }
+    }
+
     fn send(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.drafts.get(&id) else {
             return;
         };
-        let message = draft.message.clone();
+        let (message, drawn) = (draft.message.clone(), draft.conversation.clone());
         let text = message.read(cx).value().trim().to_owned();
         if text.is_empty() {
             return;
@@ -199,7 +269,7 @@ impl OfficePanel {
         self.follow = true;
         self.deliver(
             id,
-            move |target, cx| target.send(text, cx),
+            move |target, cx| target.send(text, drawn.as_ref(), cx),
             move |window, cx| {
                 message.update(cx, |state, cx| state.set_value("", window, cx));
             },
@@ -245,10 +315,10 @@ impl OfficePanel {
 
     /// Run `act` once this window's update ends, since the agent can be in
     /// this very window. What was typed is only cleared (`sent`) if it worked.
-    fn deliver(
+    fn deliver<E: Into<Refusal> + 'static>(
         &mut self,
         id: EntityId,
-        act: impl FnOnce(&Target, &mut App) -> Result<(), ErrorCode> + 'static,
+        act: impl FnOnce(&Target, &mut App) -> Result<(), E> + 'static,
         sent: impl FnOnce(&mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -266,7 +336,7 @@ impl OfficePanel {
                 }
                 let _ = panel.update(cx, |panel, cx| {
                     if let Some(draft) = panel.drafts.get_mut(&id) {
-                        draft.failure = result.err();
+                        draft.failure = result.err().map(Into::into);
                     }
                     if panel.target(id).is_some()
                         && let Some(shown) = &mut panel.shown

@@ -609,7 +609,20 @@ impl SessionView {
             team: self.office_team(),
             question: self.office_question(),
             conversation: gentle_core::office::conversation::excerpt(&self.transcript.items),
+            conversation_id: self.office_conversation(),
         }
+    }
+
+    /// Which conversation a message sent now reaches. `None` while another one
+    /// is replacing it: `conversation` counts it when asked, and `get_state`
+    /// tells which one it is, so what is drawn until then may be the old one.
+    pub(crate) fn office_conversation(&self) -> Option<crate::features::office::ConversationId> {
+        let turn = self.title_key();
+        let settled = self.state_seen.map_or((0, 0), |(seen, _)| seen) == turn;
+        (settled && !self.desktop.switching()).then(|| crate::features::office::ConversationId {
+            turn,
+            file: self.session_file(),
+        })
     }
 
     fn office_status(&self) -> String {
@@ -657,6 +670,7 @@ impl SessionView {
             .is_some_and(|wire| wire.title == title && wire.kind == kind);
         Some(crate::features::office::Question {
             id: dialog.id.clone(),
+            serial: dialog.serial,
             title,
             form: whole.then_some(kind),
         })
@@ -731,7 +745,14 @@ impl SessionView {
         &mut self,
         process: std::sync::Arc<pi_rpc::PiProcess>,
     ) {
+        // As starting it does: the conversation to open went in at launch.
+        self.session_file = self.backend.pending_session.take();
         self.backend.status = state::BackendStatus::Ready(process);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::features) fn refresh_state_for_test(&mut self, cx: &mut Context<Self>) {
+        self.refresh_state(cx);
     }
 
     #[cfg(all(test, unix))]

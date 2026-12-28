@@ -3,7 +3,7 @@
 //! tree with draggable dividers. Vertical tabs live on the left, Files / Changes /
 //! Branches on the right, and the layout is saved to disk as it changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -176,6 +176,68 @@ enum Overlay {
     Worktree(Entity<WorktreeView>),
     Onboarding(Entity<OnboardingView>),
     Welcome(Entity<WelcomeView>),
+}
+
+/// Saved panes, by their place (`Workspace::saved_agents`), whose office went
+/// to an agent that started first on the same conversation, each with the one
+/// that agent would have had: the two can part ways later. Kept for the app's
+/// run, as the ids are.
+#[derive(Default)]
+struct SwappedOffices(HashMap<String, String>);
+
+impl gpui_kit::Global for SwappedOffices {}
+
+impl SwappedOffices {
+    /// The office id of the saved pane at `place`.
+    fn at(place: &str, cx: &App) -> String {
+        cx.try_global::<Self>()
+            .and_then(|swapped| swapped.0.get(place))
+            .map_or_else(|| place.to_owned(), String::clone)
+    }
+}
+
+/// The conversations that have an office, to tell which saved panes would open
+/// another agent. Compares as [`same_file`] does, but looks each path up on
+/// disk once at most, and none when no saved pane needs it.
+struct OpenFiles {
+    paths: HashSet<PathBuf>,
+    /// Of `paths`, the ones not looked up yet.
+    pending: Vec<PathBuf>,
+    resolved: HashSet<PathBuf>,
+    missing: HashSet<PathBuf>,
+}
+
+impl OpenFiles {
+    fn new(live: impl Iterator<Item = PathBuf>) -> Self {
+        let paths: HashSet<_> = live.collect();
+        Self {
+            pending: paths.iter().cloned().collect(),
+            paths,
+            resolved: HashSet::new(),
+            missing: HashSet::new(),
+        }
+    }
+
+    /// Whether a pane saved with `file` would open an agent of its own; its
+    /// conversation then counts as open. One whose file is gone starts a new
+    /// conversation, so it never shares its agent.
+    fn opens_another(&mut self, file: &Path, resolve: impl Fn(&Path) -> Option<PathBuf>) -> bool {
+        if self.paths.contains(file) {
+            return false;
+        }
+        if self.missing.contains(file) {
+            return true;
+        }
+        let pending = self.pending.drain(..);
+        self.resolved
+            .extend(pending.filter_map(|path| resolve(&path)));
+        let Some(resolved) = resolve(file) else {
+            self.missing.insert(file.to_path_buf());
+            return true;
+        };
+        self.paths.insert(file.to_path_buf());
+        self.resolved.insert(resolved)
+    }
 }
 
 struct Pane {
@@ -1012,8 +1074,9 @@ impl Workspace {
             })
     }
 
-    /// The agent panes of a tab that hasn't started, each with the id of the
-    /// office it has until it starts and, then, for life.
+    /// The agent panes of a tab that hasn't started, each with its place: the
+    /// id of its office until it starts and, then, for life, unless another
+    /// agent took it ([`SwappedOffices`]).
     fn saved_agents(window_id: u64, tab: &Tab) -> impl Iterator<Item = (String, SavedPane)> {
         let tab_id = tab_id(window_id, tab.id);
         tab.state
@@ -1027,8 +1090,9 @@ impl Workspace {
     }
 
     /// Give the agent just restored as `pane` its saved pane's office. A
-    /// conversation saved in several panes has the office of the first; a
-    /// mirror of an agent already here changes nothing.
+    /// conversation saved in several panes has the office of the first, which
+    /// takes this pane's in exchange; a mirror of an agent already here
+    /// changes nothing.
     fn keep_office(&self, saved: (usize, usize), pane: PaneId, window: &Window, cx: &mut App) {
         let Some(session) = self.panes.get(&pane).and_then(|pane| pane.session.clone()) else {
             return;
@@ -1045,9 +1109,15 @@ impl Workspace {
                 .flat_map(|space| &space.tabs)
                 .flat_map(|tab| Self::saved_agents(window_id, tab))
                 .find(|(_, pane)| pane.session.as_ref().is_some_and(|s| same_file(s, &file)))
-                .map(|(id, _)| id)
+                .map(|(place, _)| place)
         });
-        let id = first.unwrap_or_else(|| format!("{}/{leaf}", tab_id(window_id, tab)));
+        let place = format!("{}/{leaf}", tab_id(window_id, tab));
+        let mut id = SwappedOffices::at(&place, cx);
+        if let Some(first) = first.filter(|first| *first != place) {
+            let taken = SwappedOffices::at(&first, cx);
+            let left = std::mem::replace(&mut id, taken);
+            cx.default_global::<SwappedOffices>().0.insert(first, left);
+        }
         session.update(cx, |session, _| session.set_office_id(id));
     }
 
@@ -1056,31 +1126,30 @@ impl Workspace {
     /// as one has its own.
     pub(crate) fn office_sessions(&self, window: AnyWindowHandle, cx: &App) -> Vec<OfficeSession> {
         let window_id = window.window_id().as_u64();
-        let mut agents = std::collections::HashSet::new();
-        let mut files: Vec<PathBuf> = self
-            .panes
-            .values()
-            .filter_map(|pane| pane.session.as_ref()?.read(cx).session_file())
-            .collect();
+        let mut agents = HashSet::new();
+        let mut files = OpenFiles::new(
+            self.panes
+                .values()
+                .filter_map(|pane| pane.session.as_ref()?.read(cx).session_file()),
+        );
         let mut offices = Vec::new();
         for (space, tab) in self
             .spaces
             .iter()
             .flat_map(|space| space.tabs.iter().map(move |tab| (space, tab)))
         {
-            for (id, pane) in Self::saved_agents(window_id, tab) {
-                if let Some(file) = &pane.session {
-                    if files.iter().any(|open| same_file(open, file)) {
-                        continue;
-                    }
-                    files.push(file.clone());
+            for (place, pane) in Self::saved_agents(window_id, tab) {
+                if let Some(file) = &pane.session
+                    && !files.opens_another(file, |path| dunce::canonicalize(path).ok())
+                {
+                    continue;
                 }
                 offices.push(OfficeSession {
                     title: sidebars::saved_title(&pane).to_string(),
                     workspace: space.name.clone(),
                     target: None,
                     state: gentle_core::office::world::SessionState {
-                        id,
+                        id: SwappedOffices::at(&place, cx),
                         started: false,
                         running: false,
                         needs_you: false,

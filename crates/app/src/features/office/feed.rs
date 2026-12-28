@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use gentle_core::office::{conversation::Excerpt, world::SessionState};
 use gentle_core::remote::protocol::{DialogKind, ErrorCode, Reply};
 use gpui_kit::{
@@ -6,6 +8,7 @@ use gpui_kit::{
 
 use crate::features::remote::{agent_id, root_workspace, workspace_windows};
 use crate::features::session::SessionView;
+use crate::features::sessions::discovery::same_file;
 use crate::features::workspace::Workspace;
 
 #[derive(PartialEq)]
@@ -33,6 +36,42 @@ pub(crate) struct Detail {
     pub team: Vec<Member>,
     pub question: Option<Question>,
     pub conversation: Excerpt,
+    /// Which one it is; `None` while the agent changes to another.
+    pub conversation_id: Option<ConversationId>,
+}
+
+/// One conversation of one agent.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ConversationId {
+    /// Differs from the conversations before it in this agent.
+    pub turn: (u64, u64),
+    /// Its file, known a moment after it starts: the same one when resumed.
+    pub file: Option<PathBuf>,
+}
+
+impl ConversationId {
+    /// Whether `now`, read later, is still this conversation, or it again.
+    pub(super) fn continues_as(&self, now: &Self) -> bool {
+        match (&self.file, &now.file) {
+            (Some(file), Some(now)) => same_file(file, now),
+            (Some(_), None) => false,
+            (None, _) => self.turn == now.turn,
+        }
+    }
+}
+
+/// Why what was typed or clicked here reached no agent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Refusal {
+    /// The agent has another conversation than the one drawn.
+    OtherConversation,
+    Code(ErrorCode),
+}
+
+impl From<ErrorCode> for Refusal {
+    fn from(code: ErrorCode) -> Self {
+        Self::Code(code)
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -45,6 +84,8 @@ pub(crate) struct Member {
 #[derive(Clone, PartialEq)]
 pub(crate) struct Question {
     pub id: String,
+    /// Tells it from any other question of this run, even an identical one.
+    pub serial: u64,
     pub title: String,
     /// `None`: only its tab can answer it.
     pub form: Option<DialogKind>,
@@ -78,13 +119,26 @@ impl Target {
             .ok_or(ErrorCode::NotFound)
     }
 
-    pub(super) fn send(&self, text: String, cx: &mut App) -> Result<(), ErrorCode> {
+    /// Send `text` if the agent still has the conversation it was typed for.
+    pub(super) fn send(
+        &self,
+        text: String,
+        drawn: Option<&ConversationId>,
+        cx: &mut App,
+    ) -> Result<(), Refusal> {
         self.with_owner(cx, |_, agent, _, cx| {
             agent.update(cx, |agent, cx| {
-                agent.remote_prompt(text, Vec::new(), &[], cx)
+                let (Some(drawn), Some(now)) = (drawn, agent.office_conversation()) else {
+                    return Err(ErrorCode::NotReady.into());
+                };
+                if !drawn.continues_as(&now) {
+                    return Err(Refusal::OtherConversation);
+                }
+                agent
+                    .remote_prompt(text, Vec::new(), &[], cx)
+                    .map_err(|(code, _)| code.into())
             })
         })?
-        .map_err(|(code, _)| code)
     }
 
     /// Answer `question` if it is still the one the agent waits on: a
@@ -95,6 +149,9 @@ impl Target {
         reply: Reply,
         cx: &mut App,
     ) -> Result<(), ErrorCode> {
+        if question.form.is_none() {
+            return Err(ErrorCode::BadRequest);
+        }
         self.with_owner(cx, |_, agent, window, cx| {
             let elsewhere = window
                 .focused(cx)

@@ -259,6 +259,9 @@ impl Usage {
 
 pub(super) struct Dialog {
     pub(super) id: String,
+    /// Unique in the app's run: a restarted backend can ask the same thing
+    /// again under the same `id`.
+    pub(super) serial: u64,
     pub(super) method: UiMethod,
     pub(super) wire: Option<gentle_core::remote::protocol::Dialog>,
     // Dropping the dialog cancels its timer, even if another backend
@@ -272,9 +275,11 @@ impl Dialog {
         agent_id: &str,
         expiry: Option<gpui_kit::Task<()>>,
     ) -> Self {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let wire = Self::fit(&request, agent_id);
         Self {
             id: request.id,
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             method: request.method,
             wire,
             _expiry: expiry,
@@ -1272,6 +1277,13 @@ pub(in crate::features::session) mod desktop {
                 (_, None) => reads::ReadSupport::NotReady,
                 (_, Some(true)) => reads::ReadSupport::Rpc,
             }
+        }
+
+        /// A `switch_session` is on the wire: what is sent now is read in
+        /// the session it leads to.
+        pub(in crate::features::session) fn switching(&self) -> bool {
+            (self.session.pending())
+                .is_some_and(|(_, method)| method == DesktopMethod::SwitchSession)
         }
 
         /// Queue a read; [`Self::reads_pump`] sends it.

@@ -133,9 +133,10 @@ pub(crate) fn load(path: Option<&Path>) -> Characters {
 }
 
 pub(crate) enum CreatorEvent {
-    /// The characters as saved, and the session's boss when it has one.
+    /// The characters as saved, unless none was edited, and the session's
+    /// boss when it has one.
     Saved {
-        characters: Box<Characters>,
+        characters: Option<Box<Characters>>,
         boss: Option<usize>,
     },
     /// Nothing was saved.
@@ -247,7 +248,8 @@ impl CharacterCreator {
             return;
         }
         // Choosing another boss alone doesn't touch the file.
-        let saved = if self.cast == self.base {
+        let edited = self.cast != self.base;
+        let saved = if !edited {
             Ok(self.cast.clone())
         } else if let Some(path) = &self.path {
             store::save(path, &self.base, &self.cast).map_err(|error| error.to_string())
@@ -260,7 +262,7 @@ impl CharacterCreator {
                 self.base = characters.clone();
                 self.cast = characters.clone();
                 cx.emit(CreatorEvent::Saved {
-                    characters: Box::new(characters),
+                    characters: edited.then(|| Box::new(characters)),
                     boss: self.boss,
                 });
             }

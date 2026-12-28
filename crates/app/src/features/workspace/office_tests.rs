@@ -1,12 +1,15 @@
-use std::{path::Path, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui::TestAppContext;
 use gpui_kit::{App, Window};
 
 use super::tab_panel::tests::with_workspace;
 use super::{
-    PaneKind, PaneTree, SavedPane, SavedState, SavedTab, Space, SplitAxis, Tab, TabState,
-    Workspace, tab_id,
+    OpenFiles, PaneKind, PaneTree, SavedPane, SavedState, SavedTab, Space, SplitAxis, Tab,
+    TabState, Workspace, tab_id,
 };
 use crate::features::office::TestDir;
 use pi_rpc::{Incoming, UiMethod, UiRequest};
@@ -334,4 +337,99 @@ fn a_restored_split_has_an_office_per_agent_that_keeps_its_id(cx: &mut TestAppCo
         ws.close_pane_now(sibling, window, cx);
         assert_eq!(offices(ws, window, cx), [(second, true)]);
     });
+}
+
+#[gpui::test]
+fn an_agent_that_leaves_a_shared_conversation_keeps_the_office_it_took(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let (file, other) = (dir.join("shared.jsonl"), dir.join("other.jsonl"));
+    std::fs::write(&file, "").unwrap();
+    std::fs::write(&other, "").unwrap();
+    let cwd = dir.join("missing-cwd");
+    let mut space = Space::new("One".into(), cwd.clone());
+    space.tabs = vec![
+        lazy(1, agent_on(&cwd, &file)),
+        lazy(2, agent_on(&cwd, &file)),
+    ];
+    with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+        let taken = offices(ws, window, cx)[0].0.clone();
+        ws.ensure_tab_built(0, 1, window, cx);
+        assert_eq!(offices(ws, window, cx), [(taken.clone(), true)]);
+        let pane = ws.spaces[0].tabs[1].leaves()[0];
+        let agent = ws.panes[&pane].session.clone().unwrap();
+        agent.update(cx, |agent, cx| agent.resume_when_ready(other, cx));
+
+        let both = offices(ws, window, cx);
+        let own = both[0].0.clone();
+        assert_ne!(own, taken);
+        assert_eq!(both, [(own.clone(), false), (taken.clone(), true)]);
+        assert_eq!(offices(ws, window, cx), both);
+        ws.ensure_tab_built(0, 0, window, cx);
+        assert_eq!(
+            offices(ws, window, cx),
+            [(own.clone(), true), (taken, true)]
+        );
+        ws.close_pane_now(pane, window, cx);
+        assert_eq!(offices(ws, window, cx), [(own, true)]);
+    });
+}
+
+#[gpui::test]
+fn tabs_whose_saved_conversation_is_gone_are_separate_offices(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let gone = dir.join("gone.jsonl");
+    let cwd = dir.join("missing-cwd");
+    let mut space = Space::new("One".into(), cwd.clone());
+    space.tabs = vec![
+        lazy(1, agent_on(&cwd, &gone)),
+        lazy(2, agent_on(&cwd, &gone)),
+    ];
+    with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+        let before = offices(ws, window, cx);
+        ws.ensure_tab_built(0, 0, window, cx);
+        ws.ensure_tab_built(0, 1, window, cx);
+        let built = offices(ws, window, cx);
+        assert_eq!(built.len(), 2, "each opens its own agent");
+        let ids = |offices: &[(String, bool)]| {
+            offices.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&before), ids(&built));
+    });
+}
+
+#[test]
+fn each_conversation_file_is_looked_up_once_per_feed() {
+    let looked_up = std::cell::RefCell::new(Vec::new());
+    // `other/` is another way to the same folder; `gone` files don't exist.
+    let resolve = |path: &Path| {
+        looked_up.borrow_mut().push(path.to_path_buf());
+        let path = path.to_str().unwrap();
+        (!path.contains("gone")).then(|| path.replace("other/", "real/").into())
+    };
+    let live = ["real/a", "real/a", "gone/live"].map(PathBuf::from);
+    let mut files = OpenFiles::new(live.into_iter());
+    let mut opens = |file: &str| files.opens_another(Path::new(file), resolve);
+    assert!(!opens("real/a"));
+    assert!(!opens("gone/live"));
+    assert!(
+        looked_up.borrow().is_empty(),
+        "the same path needs no lookup"
+    );
+    for _ in 0..2 {
+        assert!(!opens("other/a"));
+        assert!(opens("gone/b"));
+    }
+    assert!(opens("other/c"));
+    assert!(!opens("real/c") && !opens("other/c") && !opens("real/c"));
+    let mut looked_up = looked_up.take();
+    looked_up.sort();
+    let once = [
+        "gone/b",
+        "gone/live",
+        "other/a",
+        "other/c",
+        "real/a",
+        "real/c",
+    ];
+    assert_eq!(looked_up, once.map(PathBuf::from));
 }

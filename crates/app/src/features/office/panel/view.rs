@@ -18,11 +18,19 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::super::feed::{Detail, Member, Question};
+use super::super::feed::{Detail, Member, Question, Refusal};
 use super::{Draft, OfficePanel};
 use crate::shared::{i18n::t, ui};
 
-fn failure_text(code: ErrorCode) -> &'static str {
+fn failure_text(failure: Refusal) -> &'static str {
+    let code = match failure {
+        Refusal::OtherConversation => {
+            return t(
+                "The agent changed conversation. Nothing was sent; your message is kept with the other one.",
+            );
+        }
+        Refusal::Code(code) => code,
+    };
     match code {
         ErrorCode::NotFound => t("This session is no longer open here. Nothing was sent."),
         ErrorCode::StaleRequest => t("That question is no longer pending. Nothing was sent."),
@@ -390,7 +398,7 @@ impl Render for OfficePanel {
             .children(
                 draft
                     .failure
-                    .map(|code| note(failure_text(code)).text_color(ui::danger())),
+                    .map(|failure| note(failure_text(failure)).text_color(ui::danger())),
             )
             .child(
                 h_flex()

@@ -417,6 +417,60 @@ fn overview_fits_one_four_and_eight_at_the_largest_integer_scale() {
 }
 
 #[test]
+fn uses_more_than_four_columns_when_they_make_the_offices_larger() {
+    let mut world = World::new(Characters::default());
+    let sessions: Vec<_> = (0..20).map(|i| session(&i.to_string())).collect();
+    world.sync(&sessions);
+    // A panorama: four columns fit at 1.
+    assert_eq!(world.place((8000., 1000.), None, 8).scale, 2);
+}
+
+#[test]
+fn a_crowded_overview_scrolls_to_every_office_and_no_further() {
+    let mut world = World::new(Characters::default());
+    let sessions: Vec<_> = (0..20).map(|i| session(&i.to_string())).collect();
+    world.sync(&sessions);
+    let viewport = (1024., 768.);
+    assert_eq!(world.place(viewport, None, 8).scale, 1);
+    for s in &sessions {
+        // Bring the office's centre to the viewport's, as far as it goes.
+        let camera = world.place(viewport, None, 8);
+        let (x, y) = world.sign(&s.id).unwrap();
+        let (x, y) = (x + camera.origin.0 + 8, y + camera.origin.1 + 89);
+        world.scroll((512. - x as f32, 384. - y as f32));
+        let camera = world.place(viewport, None, 8);
+        let (x, y) = world.sign(&s.id).unwrap();
+        let (x, y) = (x + camera.origin.0, y + camera.origin.1);
+        assert!(x - 116 >= 0 && x + 132 <= 1024, "{} at {x}", s.id);
+        assert!(y >= 0 && y + 178 <= 768, "{} at {y}", s.id);
+        let room = (x as f32 + 16., y as f32 + 104.);
+        assert_eq!(world.hit(&camera, room), Some(s.id.as_str()));
+    }
+
+    let viewport = (400., 300.);
+    // Past an edge, nothing accumulates: the way back starts at once.
+    world.scroll((1e6, 1e6));
+    let corner = world.place(viewport, None, 8);
+    world.scroll((1e6, 1e6));
+    assert_eq!(world.place(viewport, None, 8), corner);
+    world.scroll((-10., -10.));
+    let back = world.place(viewport, None, 8);
+    assert_eq!(back.origin, (corner.origin.0 - 10, corner.origin.1 - 10));
+    // One office is centred, and the overview comes back where it was.
+    world.place(viewport, Some("7"), 8);
+    assert_eq!(world.place(viewport, None, 8), back);
+}
+
+#[test]
+fn an_overview_that_fits_stays_centred() {
+    let mut world = World::new(Characters::default());
+    world.sync(&[session("a"), session("b")]);
+    let camera = world.place((2080., 1760.), None, 8);
+    world.scroll((300., -300.));
+    assert_eq!(world.place((2080., 1760.), None, 8), camera);
+}
+
+#[test]
 fn focus_centres_the_office_and_an_undersized_viewport_still_centres_at_one() {
     let mut world = World::new(Characters::default());
     world.sync(&[session("a"), session("b"), session("c"), session("d")]);

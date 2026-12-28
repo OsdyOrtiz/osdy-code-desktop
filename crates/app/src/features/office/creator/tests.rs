@@ -53,7 +53,7 @@ impl Drop for Scratch {
     }
 }
 
-type Events = Rc<RefCell<Vec<Option<(Characters, Option<usize>)>>>>;
+type Events = Rc<RefCell<Vec<Option<(Option<Characters>, Option<usize>)>>>>;
 
 const WORKER: CastMember = CastMember::Role(Role::Worker);
 
@@ -91,7 +91,9 @@ fn open(
         let log = events.clone();
         cx.subscribe(&view, move |_, event, _| {
             log.borrow_mut().push(match event {
-                CreatorEvent::Saved { characters, boss } => Some((*characters.clone(), *boss)),
+                CreatorEvent::Saved { characters, boss } => {
+                    Some((characters.as_deref().cloned(), *boss))
+                }
                 CreatorEvent::Cancelled => None,
             });
         })
@@ -151,7 +153,7 @@ fn office_creator_saves_every_part_of_a_role_for_all_sessions(cx: &mut TestAppCo
         headphones: false,
         cap: true,
     };
-    assert_eq!(*events.borrow(), [Some((expected.clone(), Some(1)))]);
+    assert_eq!(*events.borrow(), [Some((Some(expected.clone()), Some(1)))]);
     assert_eq!(load(Some(&scratch.file())), expected);
     assert_eq!(scratch.files(), ["office-characters.json"]);
 }
@@ -166,7 +168,7 @@ fn office_creator_chooses_and_edits_another_boss(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(&cx, |v, _| v.boss), Some(0));
     click("creator-use-boss", &mut cx);
     click("creator-save", &mut cx);
-    assert_eq!(*events.borrow(), [Some((Characters::default(), Some(4)))]);
+    assert_eq!(*events.borrow(), [Some((None, Some(4)))]);
     assert!(!scratch.file().exists(), "no character changed");
 
     click("creator-man", &mut cx);
@@ -174,7 +176,7 @@ fn office_creator_chooses_and_edits_another_boss(cx: &mut TestAppContext) {
     click("creator-save", &mut cx);
     let saved = load(Some(&scratch.file()));
     assert!(saved.bosses[4].cap);
-    assert_eq!(events.borrow()[1], Some((saved, Some(4))));
+    assert_eq!(events.borrow()[1], Some((Some(saved), Some(4))));
 }
 
 #[gpui::test]
@@ -190,7 +192,7 @@ fn office_creator_keeps_another_windows_characters_when_saving(cx: &mut TestAppC
     let saved = load(Some(&scratch.file()));
     assert!(saved.look(WORKER).cap);
     assert!(saved.bosses[2].headphones);
-    assert_eq!(*events.borrow(), [Some((saved, None))]);
+    assert_eq!(*events.borrow(), [Some((Some(saved), None))]);
 }
 
 #[gpui::test]

@@ -5,7 +5,10 @@ mod feed;
 mod panel;
 mod scene;
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use gentle_core::office::{
     counts_text,
@@ -26,7 +29,7 @@ use crate::shared::{
 };
 
 use creator::{CharacterCreator, CreatorEvent};
-pub(crate) use feed::{Detail, Member, OfficeSession, Question, Target};
+pub(crate) use feed::{ConversationId, Detail, Member, OfficeSession, Question, Target};
 
 /// Below this width, in points at 100%, the panel goes under the scene.
 const NARROW: f32 = 860.;
@@ -34,8 +37,12 @@ const POLL: Duration = Duration::from_millis(500);
 const WALK: Duration = Duration::from_millis(33);
 const IDLE: Duration = Duration::from_millis(125);
 
-/// The characters every window's office shows.
-struct Cast(Characters);
+/// What every window's office shows alike.
+struct Cast {
+    characters: Characters,
+    /// The bosses chosen in the creator, by office id. Not saved to disk.
+    bosses: HashMap<String, usize>,
+}
 
 impl Global for Cast {}
 
@@ -70,10 +77,13 @@ impl Focusable for OfficeView {
 impl OfficeView {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         if !cx.has_global::<Cast>() {
-            cx.set_global(Cast(creator::load(creator::saved_file().as_deref())));
+            cx.set_global(Cast {
+                characters: creator::load(creator::saved_file().as_deref()),
+                bosses: HashMap::new(),
+            });
         }
         Self {
-            world: World::new(cx.global::<Cast>().0.clone()),
+            world: World::new(cx.global::<Cast>().characters.clone()),
             sessions: Vec::new(),
             selected: None,
             zoomed: false,
@@ -87,7 +97,9 @@ impl OfficeView {
             ticker: None,
             _subscriptions: [
                 cx.observe_global::<Cast>(|this, cx| {
-                    this.world.set_characters(cx.global::<Cast>().0.clone());
+                    this.world
+                        .set_characters(cx.global::<Cast>().characters.clone());
+                    this.seat_chosen_bosses(cx);
                     this.sync_panel(cx);
                     cx.notify();
                 }),
@@ -164,8 +176,18 @@ impl OfficeView {
     /// Whether the scene changed; the panel redraws itself.
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         let changed = self.adopt(feed::sessions(cx));
+        if changed {
+            self.seat_chosen_bosses(cx);
+        }
         self.sync_panel(cx);
         changed
+    }
+
+    /// Sessions without a chosen boss keep the one this office gave them.
+    fn seat_chosen_bosses(&mut self, cx: &App) {
+        for (id, boss) in &cx.global::<Cast>().bosses {
+            self.world.set_boss(id, *boss);
+        }
     }
 
     fn session(&self) -> Option<&OfficeSession> {
@@ -232,17 +254,22 @@ impl OfficeView {
     fn edit_characters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The choice can change while the creator is open.
         let session = self.selected.clone();
-        let boss = session.as_deref().and_then(|id| self.world.boss(id));
-        let member = CastMember::Boss(boss.unwrap_or_default());
-        let creator =
-            cx.new(|cx| CharacterCreator::new(creator::saved_file(), member, boss, window, cx));
+        let boss_before = session.as_deref().and_then(|id| self.world.boss(id));
+        let member = CastMember::Boss(boss_before.unwrap_or_default());
+        let creator = cx.new(|cx| {
+            CharacterCreator::new(creator::saved_file(), member, boss_before, window, cx)
+        });
         creator.focus_handle(cx).focus(window, cx);
         let events = cx.subscribe_in(&creator, window, move |this, _, event, window, cx| {
             if let CreatorEvent::Saved { characters, boss } = event {
-                if let (Some(id), Some(boss)) = (&session, boss) {
-                    this.world.set_boss(id, *boss);
+                let chosen = boss.filter(|chosen| Some(*chosen) != boss_before);
+                let cast = cx.global_mut::<Cast>();
+                if let (Some(id), Some(boss)) = (&session, chosen) {
+                    cast.bosses.insert(id.clone(), boss);
                 }
-                cx.set_global(Cast((**characters).clone()));
+                if let Some(characters) = characters {
+                    cast.characters = (**characters).clone();
+                }
             }
             this.editing = None;
             this.focus.focus(window, cx);
@@ -375,6 +402,19 @@ impl Render for OfficeView {
                     if let Some(id) = this.scene.hit(&this.world, event.position()) {
                         this.choose(id.to_owned(), event.click_count() >= 2, cx);
                     }
+                }))
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                    if this.zoomed {
+                        return;
+                    }
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let (mut x, mut y) = (f32::from(delta.x), f32::from(delta.y));
+                    if event.modifiers.shift && x == 0. {
+                        (x, y) = (y, 0.);
+                    }
+                    let factor = window.scale_factor();
+                    this.world.scroll((x * factor, y * factor));
+                    cx.notify();
                 }))
                 .child(scene::element(cx.entity()))
                 .child(self.header(cx));

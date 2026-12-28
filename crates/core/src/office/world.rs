@@ -91,6 +91,8 @@ pub struct World {
     characters: Characters,
     offices: Vec<Office>,
     columns: usize,
+    /// How far the overview is scrolled from its centre, in device pixels.
+    pan: (f32, f32),
     seconds: f64,
     synced: bool,
 }
@@ -127,6 +129,7 @@ impl World {
             characters,
             offices: Vec::new(),
             columns: 1,
+            pan: (0., 0.),
             seconds: 0.,
             synced: false,
         }
@@ -236,9 +239,22 @@ impl World {
         }
     }
 
+    /// Move the overview by device pixels. [`Self::place`] applies it, only as
+    /// far as its edges and only if it doesn't fit.
+    pub fn scroll(&mut self, by: (f32, f32)) {
+        self.pan.0 += by.0;
+        self.pan.1 += by.1;
+    }
+
     pub fn place(&mut self, viewport: (f32, f32), focus: Option<&str>, max_scale: u32) -> Camera {
         let focus = focus.and_then(|id| self.office_index(id));
-        let (columns, camera) = layout::place(self.offices.len(), viewport, focus, max_scale);
+        let (columns, camera) = layout::place(
+            self.offices.len(),
+            viewport,
+            focus,
+            max_scale,
+            &mut self.pan,
+        );
         self.columns = columns;
         camera
     }
