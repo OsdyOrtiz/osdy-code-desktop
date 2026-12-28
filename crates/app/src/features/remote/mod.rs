@@ -32,6 +32,7 @@ use serde_json::Value;
 use crate::features::browser::manual::new_grant;
 use crate::platform::keep_awake::Inhibitor;
 use crate::shared::{data_dir, themes};
+pub(crate) use inventory::{windows as workspace_windows, workspace as root_workspace};
 pub(crate) use server::InventoryReply;
 use server::{Ask, Change, INVENTORY_QUEUE, Identity, Server, Shared, lock, now_ms};
 pub use tailscale::Missing;

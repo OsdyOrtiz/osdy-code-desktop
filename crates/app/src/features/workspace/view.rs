@@ -1058,8 +1058,7 @@ pub(super) fn title_button(id: &'static str, icon: IconName) -> Button {
     Button::new(id).ghost().xsmall().icon(Icon::new(icon))
 }
 
-/// The new-tab menu (Agent, Terminal, Canvas, Tower), shared by the title
-/// bar's + and the vertical navigator's.
+/// The new-tab menu, shared by the title bar's + and the vertical navigator's.
 pub(super) fn new_tab_menu(
     menu: PopupMenu,
     weak: WeakEntity<Workspace>,
@@ -1068,8 +1067,14 @@ pub(super) fn new_tab_menu(
     let item = |icon: IconName, label: &'static str, detail: &'static str, keys: &'static str| {
         PopupMenuItem::element(move |_, _| menu_row(icon, label, detail, keys))
     };
-    let (agent, terminal, canvas, browser, tower) =
-        (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
+    let (agent, terminal, canvas, browser, tower, office) = (
+        weak.clone(),
+        weak.clone(),
+        weak.clone(),
+        weak.clone(),
+        weak.clone(),
+        weak,
+    );
     menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
         .item(
             item(
@@ -1128,6 +1133,17 @@ pub(super) fn new_tab_menu(
             )
             .on_click(move |_, window, cx| {
                 let _ = tower.update(cx, |this, cx| this.open_tower(window, cx));
+            }),
+        )
+        .item(
+            item(
+                PaneKind::Office.icon(),
+                t("Osdy Office tab"),
+                t("See every agent session as an isometric office"),
+                "",
+            )
+            .on_click(move |_, window, cx| {
+                let _ = office.update(cx, |this, cx| this.open_office(None, window, cx));
             }),
         )
 }

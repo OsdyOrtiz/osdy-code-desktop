@@ -186,6 +186,7 @@ fn saved_title_in(pane: &SavedPane, language: gentle_core::i18n::Language) -> Sh
         PaneKind::History => "Git",
         PaneKind::Canvas => "Canvas",
         PaneKind::Tower => "Tower",
+        PaneKind::Office => "Osdy Office",
         PaneKind::Browser => "Browser",
     };
     format!(
@@ -420,7 +421,7 @@ impl Workspace {
         Icon::new(tab.kind.icon()).small().text_color(tab.tone())
     }
 
-    /// The + that opens the new-tab menu (Agent, Terminal, Canvas, Tower),
+    /// The + that opens the new-tab menu,
     /// with `label` beside it when there is room.
     pub(super) fn new_tab_button(
         &self,

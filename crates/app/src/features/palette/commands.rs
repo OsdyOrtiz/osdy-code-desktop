@@ -190,6 +190,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
             PaletteAction::Screen(gentle_core::commands::Screen::Tower),
         ),
         row(
+            crate::shared::pane::PaneKind::Office.icon(),
+            "Osdy Office",
+            t("See every agent session as an isometric office"),
+            PaletteAction::Office,
+        ),
+        row(
             IconName::LayoutDashboard,
             "New pane (tiled)",
             &shortcut(
@@ -403,6 +409,23 @@ mod tests {
             }));
             assert!(!rows.iter().any(|row| row.title == absent));
         }
+    }
+
+    #[test]
+    fn office_is_an_app_command_without_changing_towers_slash_route() {
+        let rows = screen_rows(TabLayout::Horizontal, Language::English);
+        let mut office = rows
+            .iter()
+            .filter(|row| row.action == PaletteAction::Office);
+        assert_eq!(
+            office.next().map(|row| row.title.as_str()),
+            Some("Osdy Office")
+        );
+        assert!(office.next().is_none());
+        assert_eq!(
+            action("gentle:tower"),
+            Some(PaletteAction::Screen(Screen::Tower))
+        );
     }
 
     #[test]

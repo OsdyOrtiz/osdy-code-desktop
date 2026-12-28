@@ -9,9 +9,11 @@ use crate::features::sessions::discovery::same_file;
 use crate::shared::i18n::t;
 
 impl Workspace {
-    /// A browser must occupy its own tab, whether already there or incoming.
+    /// The browser and Office occupy whole tabs, whether already there or incoming.
     fn allows_tiling(kinds: impl IntoIterator<Item = PaneKind>) -> bool {
-        !kinds.into_iter().any(|kind| kind == PaneKind::Browser)
+        !kinds
+            .into_iter()
+            .any(|kind| matches!(kind, PaneKind::Browser | PaneKind::Office))
     }
 
     pub(super) fn can_tile_current(&self, incoming: Option<PaneKind>) -> bool {
@@ -543,6 +545,7 @@ impl Workspace {
             PaneKind::Canvas => factories.canvas,
             PaneKind::Tower => factories.tower,
             PaneKind::Browser => factories.browser,
+            PaneKind::Office => factories.office,
             PaneKind::Agent => None,
         };
         let Some(factory) = factory else {
@@ -556,6 +559,7 @@ impl Workspace {
                                 PaneKind::History => "Git",
                                 PaneKind::Canvas => "Canvas",
                                 PaneKind::Tower => "Tower",
+                                PaneKind::Office => "Osdy Office",
                                 PaneKind::Browser => "Browser",
                                 _ => "Terminal",
                             }),
@@ -759,6 +763,7 @@ impl Workspace {
             | PaneKind::History
             | PaneKind::Canvas
             | PaneKind::Tower
+            | PaneKind::Office
             | PaneKind::Browser => self.new_factory_pane(kind, target, window, cx),
         }
     }
@@ -797,6 +802,7 @@ impl Workspace {
                             t(match saved.kind {
                                 PaneKind::History => "Git pane",
                                 PaneKind::Tower => "Tower pane",
+                                PaneKind::Office => "Osdy Office pane",
                                 _ => "terminal",
                             }),
                         ),
@@ -855,6 +861,18 @@ impl Workspace {
                 let path = saved.path.clone().filter(|p| p.is_file())?;
                 PaneFactories::get(cx).file.as_ref()?;
                 return self.new_factory_pane_at(PaneKind::File, path, &root, window, cx);
+            }
+            PaneKind::Office => {
+                PaneFactories::get(cx).office.as_ref()?;
+                if self
+                    .panes
+                    .values()
+                    .any(|pane| pane.item.kind == PaneKind::Office)
+                {
+                    return None;
+                }
+                let cwd = opened_in(cx, window);
+                self.new_factory_pane_at(PaneKind::Office, cwd, &root, window, cx)?
             }
             PaneKind::Tower => {
                 PaneFactories::get(cx).tower.as_ref()?;

@@ -19,6 +19,7 @@ pub mod hydration;
 pub mod memory;
 pub mod music;
 pub mod notices;
+pub(crate) mod office;
 pub mod onboarding;
 pub mod osdy_gentle;
 pub mod palette;

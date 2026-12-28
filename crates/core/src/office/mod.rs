@@ -5,6 +5,8 @@
 //! right and down, `y` grows left and down, and heights are in pixels.
 
 pub mod art;
+mod counts;
+pub use counts::counts_text;
 pub mod world;
 
 use serde::{Deserialize, Serialize};

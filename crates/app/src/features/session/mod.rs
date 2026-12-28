@@ -579,6 +579,19 @@ impl SessionView {
         gentle_core::remote::git::Git::bounded(self.git.snapshot.as_ref())
     }
 
+    pub(crate) fn office_session(&self, id: String) -> crate::features::office::OfficeSession {
+        crate::features::office::OfficeSession {
+            title: self.title(),
+            state: gentle_core::office::world::SessionState {
+                id,
+                started: true,
+                running: self.is_running(),
+                needs_you: self.needs_you(),
+                helpers: self.office_helpers(),
+            },
+        }
+    }
+
     pub(crate) fn remote_agent(&self, id: String) -> gentle_core::remote::protocol::Agent {
         use gentle_core::background::Light;
         use gentle_core::remote::protocol::{Agent, AgentState};

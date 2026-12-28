@@ -67,6 +67,8 @@ pub enum PaneKind {
     Canvas,
     /// Gentle Tower ([`crate::features::tower::TowerView`]).
     Tower,
+    /// Isometric offices for the desktop's agent sessions.
+    Office,
     /// A workspace browser tab.
     Browser,
 }
@@ -80,6 +82,7 @@ impl PaneKind {
             PaneKind::History => IconName::GitGraph,
             PaneKind::Canvas => IconName::PenTool,
             PaneKind::Tower => IconName::Building2,
+            PaneKind::Office => IconName::House,
             PaneKind::Browser => IconName::Globe,
         }
     }
@@ -122,6 +125,7 @@ pub struct PaneFactories {
     pub canvas: Option<PaneFactory>,
     /// Gentle Tower for a folder.
     pub tower: Option<PaneFactory>,
+    pub office: Option<PaneFactory>,
     pub browser: Option<PaneFactory>,
 }
 

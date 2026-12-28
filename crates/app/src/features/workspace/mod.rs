@@ -24,6 +24,7 @@ use crate::features::docs::{DocsEvent, DocsView};
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::memory::{MemoryEvent, MemoryView};
 use crate::features::notices::{self, Notices};
+use crate::features::office::{OfficeSession, OfficeView};
 use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
 use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
@@ -63,6 +64,8 @@ pub(crate) mod last_tab;
 mod layout;
 mod menu;
 pub(crate) mod new_agent;
+#[cfg(test)]
+mod office_tests;
 mod overlays;
 mod panes;
 mod persistence;
@@ -1006,6 +1009,42 @@ impl Workspace {
                 badge: badge::remote_badge(group.badge),
                 collapsed: group.collapsed,
             })
+    }
+
+    /// The agent panes in workspace and tab order, without building lazy tabs.
+    pub(crate) fn office_sessions(&self, window_id: u64, cx: &App) -> Vec<OfficeSession> {
+        let mut offices = Vec::new();
+        for tab in self.spaces.iter().flat_map(|space| &space.tabs) {
+            if let Some(saved) = tab.state.unbuilt() {
+                if let Some(pane) = saved
+                    .layout
+                    .leaves()
+                    .into_iter()
+                    .find(|pane| pane.kind == PaneKind::Agent)
+                {
+                    offices.push(OfficeSession {
+                        title: sidebars::saved_title(&pane).to_string(),
+                        state: gentle_core::office::world::SessionState {
+                            id: tab_id(window_id, tab.id),
+                            started: false,
+                            running: false,
+                            needs_you: false,
+                            helpers: Vec::new(),
+                        },
+                    });
+                }
+            } else {
+                offices.extend(self.tab_agents(tab).enumerate().map(|(index, agent)| {
+                    let id = if index == 0 {
+                        tab_id(window_id, tab.id)
+                    } else {
+                        Self::remote_agent_id(agent)
+                    };
+                    agent.read(cx).office_session(id)
+                }));
+            }
+        }
+        offices
     }
 
     pub(crate) fn remote_workspaces(

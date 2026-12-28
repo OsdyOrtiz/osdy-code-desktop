@@ -1294,6 +1294,13 @@ impl Workspace {
                     surface.update(cx, |surface, cx| surface.set_dock_overlay(None, window, cx));
                 }
             }
+            if pane.item.kind == PaneKind::Office
+                && let Ok(office) = pane.item.view.clone().downcast::<OfficeView>()
+            {
+                office.update(cx, |office, cx| {
+                    office.set_shown(in_tab.contains(id) && !covered, window, cx)
+                });
+            }
             if pane.item.kind == PaneKind::Tower
                 && let Ok(tower) = pane.item.view.clone().downcast::<TowerView>()
             {

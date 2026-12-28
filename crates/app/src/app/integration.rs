@@ -13,6 +13,7 @@ use crate::features::browser::BrowserView;
 use crate::features::canvas::CanvasView;
 use crate::features::files::{FileTreeView, FileView};
 use crate::features::history::HistoryView;
+use crate::features::office::OfficeView;
 use crate::features::terminal::TerminalView;
 use crate::features::tower::TowerView;
 use crate::shared::pane::{OpenCommitDiff, PaneFactories, PaneItem, PaneKind};
@@ -122,6 +123,16 @@ pub fn register(cx: &mut App) {
                 unsaved: None,
             }
         });
+    let office: crate::shared::pane::PaneFactory = Rc::new(|_, window, cx| {
+        let view = cx.new(|cx| OfficeView::new(window, cx));
+        PaneItem {
+            kind: PaneKind::Office,
+            focus: view.focus_handle(cx),
+            view: view.into(),
+            title: Rc::new(|_| "Osdy Office".into()),
+            unsaved: None,
+        }
+    });
     let browser: crate::shared::pane::PaneFactory = Rc::new(|root, window, cx| {
         let view = cx.new(|cx| BrowserView::new(root, window, cx));
         let focus = view.focus_handle(cx);
@@ -142,6 +153,7 @@ pub fn register(cx: &mut App) {
         history: Some(history),
         canvas: Some(canvas),
         tower: Some(tower),
+        office: Some(office),
         browser: Some(browser),
     });
 }

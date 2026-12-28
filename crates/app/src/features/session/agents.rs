@@ -831,6 +831,18 @@ impl SessionView {
         }
     }
 
+    pub(super) fn office_helpers(&self) -> Vec<gentle_core::office::world::HelperState> {
+        self.helpers()
+            .into_iter()
+            .filter(Helper::is_active)
+            .map(|helper| gentle_core::office::world::HelperState {
+                id: helper.id().to_owned(),
+                agent: helper.agent().to_owned(),
+                queued: helper.status() == "queued",
+            })
+            .collect()
+    }
+
     /// Project the same live sources as the helpers and jobs chips; only
     /// the session that owns them is sampled by the remote subscription.
     pub(crate) fn remote_activity(&self) -> gentle_core::remote::activity::Activity {

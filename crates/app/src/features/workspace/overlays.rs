@@ -148,6 +148,7 @@ impl Workspace {
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
             PaletteAction::NewCanvasTab => self.on_new_canvas_tab(&NewCanvasTab, window, cx),
             PaletteAction::NewBrowserTab => self.open_browser_tab(window, cx),
+            PaletteAction::Office => self.open_office(None, window, cx),
             PaletteAction::NewBrowserCard => self.open_blank_card(window, cx),
             PaletteAction::TilePane => self.tile(None, window, cx),
             PaletteAction::SplitRight => self.split(SplitAxis::Horizontal, None, window, cx),
@@ -372,6 +373,43 @@ impl Workspace {
                 self.close_overlay(window, cx);
                 self.open_tower(window, cx);
             }
+        }
+    }
+
+    /// Reuse the window's Office, even when it is a lazy restored tab.
+    pub(super) fn open_office(
+        &mut self,
+        workspace: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.spaces.iter().enumerate().find_map(|(space, item)| {
+            let tab = item.tabs.iter().position(|tab| {
+                if let Some(saved) = tab.state.unbuilt() {
+                    saved
+                        .layout
+                        .leaves()
+                        .iter()
+                        .any(|pane| pane.kind == PaneKind::Office)
+                } else {
+                    tab.leaves()
+                        .into_iter()
+                        .any(|id| self.pane_kind(id) == Some(PaneKind::Office))
+                }
+            })?;
+            Some((space, tab))
+        });
+        if let Some((space, tab)) = open {
+            if space == self.current {
+                self.activate(tab, window, cx);
+            } else {
+                self.spaces[space].active = tab;
+                self.switch_workspace(space, window, cx);
+            }
+        } else if let Some(space) = workspace {
+            self.open_workspace_tab(space, PaneKind::Office, window, cx);
+        } else if let Some(cwd) = self.active_cwd(cx) {
+            self.open_tab(PaneKind::Office, cwd, None, None, window, cx);
         }
     }
 

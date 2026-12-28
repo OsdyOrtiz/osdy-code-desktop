@@ -39,7 +39,7 @@ pub fn role_of(agent_name: &str) -> Role {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionState {
     pub id: String,
     pub started: bool,
@@ -48,7 +48,7 @@ pub struct SessionState {
     pub helpers: Vec<HelperState>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperState {
     pub id: String,
     pub agent: String,
@@ -175,6 +175,20 @@ impl World {
                 office.team.step(dt);
             }
         }
+    }
+
+    /// Apply the end of each walk without animating or advancing the clock.
+    pub fn settle_motion(&mut self) {
+        self.seconds = 0.;
+        for office in &mut self.offices {
+            office.team.settle_motion();
+        }
+    }
+
+    /// Helpers assigned a desk, including any still on their way to it.
+    pub fn working_helpers(&self, id: &str) -> usize {
+        self.office_index(id)
+            .map_or(0, |i| self.offices[i].team.working())
     }
 
     pub fn is_moving(&self) -> bool {

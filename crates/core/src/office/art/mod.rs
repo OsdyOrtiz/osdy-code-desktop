@@ -70,6 +70,18 @@ pub fn draw(key: SpriteKey) -> Sprite {
     }
 }
 
+/// Prepare sprite pixels for the app's BGRA image atlas.
+pub fn bgra(pixels: &mut [u8], dim_with: Option<super::Rgb>) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        if let Some(super::Rgb(r, g, b)) = dim_with {
+            for (value, background) in pixel[..3].iter_mut().zip([r, g, b]) {
+                *value = ((u16::from(*value) + u16::from(background)) / 2) as u8;
+            }
+        }
+        pixel.swap(0, 2);
+    }
+}
+
 /// Head and shoulders, 24×24.
 pub fn portrait(look: &Look) -> Sprite {
     person::draw(*look, super::Pose::Idle, 0, false, false).crop(5, 0, 24, 24)
@@ -110,6 +122,16 @@ mod tests {
     fn pixel(sprite: &Sprite, x: u32, y: u32) -> &[u8] {
         let start = ((y * sprite.width + x) * 4) as usize;
         &sprite.rgba[start..start + 4]
+    }
+
+    #[test]
+    fn office_bgra_swaps_channels_and_dims_only_the_color() {
+        let mut pixels = [200, 100, 20, 255, 4, 50, 80, 71, 0, 0, 0, 0];
+        let mut dimmed = pixels;
+        bgra(&mut pixels, None);
+        bgra(&mut dimmed, Some(Rgb(20, 40, 60)));
+        assert_eq!(pixels, [20, 100, 200, 255, 80, 50, 4, 71, 0, 0, 0, 0]);
+        assert_eq!(dimmed, [40, 70, 110, 255, 70, 45, 12, 71, 30, 20, 10, 0]);
     }
 
     #[test]

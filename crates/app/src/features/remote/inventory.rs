@@ -29,14 +29,14 @@ use super::folders::{open_without_following_leaf, opened_path};
 use super::preview::Previews;
 use super::server::{EngramOp, InventoryAsk, InventoryOp, InventoryReply, PalSprite, Shared, lock};
 
-pub(super) fn windows(cx: &App) -> Vec<AnyWindowHandle> {
+pub(crate) fn windows(cx: &App) -> Vec<AnyWindowHandle> {
     let mut windows = cx.windows();
     // GPUI's window iteration order isn't part of the inventory.
     windows.sort_unstable_by_key(|handle| handle.window_id().as_u64());
     windows
 }
 
-pub(super) fn workspace(root: &Root) -> Option<gpui_kit::Entity<Workspace>> {
+pub(crate) fn workspace(root: &Root) -> Option<gpui_kit::Entity<Workspace>> {
     root.view().clone().downcast().ok()
 }
 

@@ -203,6 +203,7 @@ impl Workspace {
         let canvas = weak.clone();
         let browser = weak.clone();
         let tower = weak.clone();
+        let office = weak.clone();
         let new_space = weak.clone();
         let delete = weak.clone();
         let mut menu = menu
@@ -304,6 +305,14 @@ impl Workspace {
                             }
                             this.open_tower(window, cx);
                         });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(t("New Osdy Office tab"))
+                    .icon(Icon::new(PaneKind::Office.icon()))
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            office.update(cx, |this, cx| this.open_office(Some(index), window, cx));
                     }),
             )
             .separator()

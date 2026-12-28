@@ -206,6 +206,23 @@ impl Team {
         self.active.is_empty()
     }
 
+    pub(super) fn working(&self) -> usize {
+        self.active
+            .iter()
+            .filter(|h| matches!(h.spot, Spot::Desk(_)))
+            .count()
+    }
+
+    pub(super) fn settle_motion(&mut self) {
+        self.leaving.clear();
+        for helper in &mut self.active {
+            if let Some(&end) = helper.path.back() {
+                helper.at = end;
+                helper.path.clear();
+            }
+        }
+    }
+
     pub(super) fn screen_on(&self, desk: usize) -> bool {
         self.active
             .iter()

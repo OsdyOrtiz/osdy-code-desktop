@@ -59,6 +59,7 @@ pub enum PaletteAction {
     NewTerminalTab,
     NewCanvasTab,
     NewBrowserTab,
+    Office,
     /// An empty browser card, shown at once.
     NewBrowserCard,
     /// A new pane of the focused kind, tiled Hyprland-style.

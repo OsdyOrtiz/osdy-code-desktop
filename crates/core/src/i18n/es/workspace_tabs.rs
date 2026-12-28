@@ -68,6 +68,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "A whiteboard: ink, shapes, notes" => {
             "Una pizarra para dibujar, agregar formas y tomar notas"
         }
+        "Osdy Office tab" => "Pestaña de Osdy Office",
+        "New Osdy Office tab" => "Nueva pestaña de Osdy Office",
+        "See every agent session as an isometric office" => {
+            "Mira cada sesión de agente como una oficina isométrica"
+        }
+        "Osdy Office pane" => "panel de Osdy Office",
         "Tower tab" => "Pestaña de Gentle Tower",
         "Gentle Tower: every session as a floor" => "Gentle Tower: cada sesión es un piso",
         "New agent" => "Nuevo agente",
@@ -361,6 +367,16 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Named “{name}”" => "Con el nombre «{name}»",
         "current" => "actual",
         "needs you" => "te necesita",
+        "It needs you" => "Te necesita",
+        "{count} needs you" => "{count} te necesita",
+        "{count} session" => "{count} sesión",
+        "{count} sessions" => "{count} sesiones",
+        "{count} subagent working" => "{count} subagente trabajando",
+        "{count} subagents working" => "{count} subagentes trabajando",
+        "See all" => "Ver todas",
+        "Open an agent tab to see its office here." => {
+            "Abre una pestaña de agente para ver su oficina aquí."
+        }
         "{count} need you" => "{count} te necesitan",
         "working" => "trabajando",
         "{count} working" => "{count} trabajando",
