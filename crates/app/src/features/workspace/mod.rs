@@ -24,7 +24,7 @@ use crate::features::docs::{DocsEvent, DocsView};
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::memory::{MemoryEvent, MemoryView};
 use crate::features::notices::{self, Notices};
-use crate::features::office::{OfficeSession, OfficeView};
+use crate::features::office::{OfficeSession, OfficeView, Target};
 use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
 use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
@@ -33,6 +33,7 @@ use crate::features::profiles::{ProfilesEvent, ProfilesView, forward_to_session}
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, SessionEvent, SessionView};
+use crate::features::sessions::discovery::same_file;
 use crate::features::sessions::{SessionsEvent, SessionsView};
 use crate::features::settings::{SettingsEvent, SettingsPage, SettingsView};
 use crate::features::terminal::TerminalView;
@@ -1011,40 +1012,120 @@ impl Workspace {
             })
     }
 
-    /// The agent panes in workspace and tab order, without building lazy tabs.
-    pub(crate) fn office_sessions(&self, window_id: u64, cx: &App) -> Vec<OfficeSession> {
+    /// The agent panes of a tab that hasn't started, each with the id of the
+    /// office it has until it starts and, then, for life.
+    fn saved_agents(window_id: u64, tab: &Tab) -> impl Iterator<Item = (String, SavedPane)> {
+        let tab_id = tab_id(window_id, tab.id);
+        tab.state
+            .unbuilt()
+            .map(|saved| saved.layout.leaves())
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, pane)| pane.kind == PaneKind::Agent)
+            .map(move |(leaf, pane)| (format!("{tab_id}/{leaf}"), pane))
+    }
+
+    /// Give the agent just restored as `pane` its saved pane's office. A
+    /// conversation saved in several panes has the office of the first; a
+    /// mirror of an agent already here changes nothing.
+    fn keep_office(&self, saved: (usize, usize), pane: PaneId, window: &Window, cx: &mut App) {
+        let Some(session) = self.panes.get(&pane).and_then(|pane| pane.session.clone()) else {
+            return;
+        };
+        let shown = |other: &&Pane| other.session.as_ref() == Some(&session);
+        if self.panes.values().filter(shown).count() > 1 {
+            return;
+        }
+        let (tab, leaf) = saved;
+        let window_id = window.window_handle().window_id().as_u64();
+        let first = session.read(cx).session_file().and_then(|file| {
+            self.spaces
+                .iter()
+                .flat_map(|space| &space.tabs)
+                .flat_map(|tab| Self::saved_agents(window_id, tab))
+                .find(|(_, pane)| pane.session.as_ref().is_some_and(|s| same_file(s, &file)))
+                .map(|(id, _)| id)
+        });
+        let id = first.unwrap_or_else(|| format!("{}/{leaf}", tab_id(window_id, tab)));
+        session.update(cx, |session, _| session.set_office_id(id));
+    }
+
+    /// One office per agent session in workspace and tab order, without
+    /// building lazy tabs: neither a mirror nor a saved pane that would open
+    /// as one has its own.
+    pub(crate) fn office_sessions(&self, window: AnyWindowHandle, cx: &App) -> Vec<OfficeSession> {
+        let window_id = window.window_id().as_u64();
+        let mut agents = std::collections::HashSet::new();
+        let mut files: Vec<PathBuf> = self
+            .panes
+            .values()
+            .filter_map(|pane| pane.session.as_ref()?.read(cx).session_file())
+            .collect();
         let mut offices = Vec::new();
-        for tab in self.spaces.iter().flat_map(|space| &space.tabs) {
-            if let Some(saved) = tab.state.unbuilt() {
-                if let Some(pane) = saved
-                    .layout
-                    .leaves()
-                    .into_iter()
-                    .find(|pane| pane.kind == PaneKind::Agent)
-                {
-                    offices.push(OfficeSession {
-                        title: sidebars::saved_title(&pane).to_string(),
-                        state: gentle_core::office::world::SessionState {
-                            id: tab_id(window_id, tab.id),
-                            started: false,
-                            running: false,
-                            needs_you: false,
-                            helpers: Vec::new(),
-                        },
-                    });
+        for (space, tab) in self
+            .spaces
+            .iter()
+            .flat_map(|space| space.tabs.iter().map(move |tab| (space, tab)))
+        {
+            for (id, pane) in Self::saved_agents(window_id, tab) {
+                if let Some(file) = &pane.session {
+                    if files.iter().any(|open| same_file(open, file)) {
+                        continue;
+                    }
+                    files.push(file.clone());
                 }
-            } else {
-                offices.extend(self.tab_agents(tab).enumerate().map(|(index, agent)| {
-                    let id = if index == 0 {
-                        tab_id(window_id, tab.id)
-                    } else {
-                        Self::remote_agent_id(agent)
-                    };
-                    agent.read(cx).office_session(id)
-                }));
+                offices.push(OfficeSession {
+                    title: sidebars::saved_title(&pane).to_string(),
+                    workspace: space.name.clone(),
+                    target: None,
+                    state: gentle_core::office::world::SessionState {
+                        id,
+                        started: false,
+                        running: false,
+                        needs_you: false,
+                        helpers: Vec::new(),
+                    },
+                });
+            }
+            for agent in self.tab_agents(tab) {
+                if !agents.insert(agent.entity_id()) {
+                    continue;
+                }
+                let session = agent.read(cx);
+                let id = session
+                    .office_id()
+                    .map_or_else(|| Self::remote_agent_id(agent), str::to_owned);
+                offices.push(OfficeSession {
+                    title: session.title(),
+                    workspace: space.name.clone(),
+                    target: Some(Target {
+                        agent: agent.downgrade(),
+                        window,
+                    }),
+                    state: session.office_state(id),
+                });
             }
         }
         offices
+    }
+
+    /// Show an agent of this window's tabs, chosen in Osdy Office.
+    pub(crate) fn reveal_office_agent(
+        &mut self,
+        agent: &Entity<SessionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self
+            .panes
+            .iter()
+            .find(|(_, pane)| pane.session.as_ref() == Some(agent))
+            .map(|(id, _)| *id);
+        if let Some(pane) = pane {
+            window.activate_window();
+            self.reveal_pane(pane, window, cx);
+        }
     }
 
     pub(crate) fn remote_workspaces(

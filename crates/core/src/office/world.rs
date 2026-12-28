@@ -1,7 +1,10 @@
 //! Who is in each office, where they walk and what is painted, in order.
 
+use serde::{Deserialize, Serialize};
+
 use super::{Look, Pose, Prop, Rgb, SpriteKey, Theme, art::SCREEN_FRAMES};
 use cast::PALETTES;
+pub use cast::{CLOTH, HAIR, MAX_NAME, SKIN, valid_name};
 use layout::{Tile, cell, project};
 use people::{SEATS, Team};
 
@@ -20,13 +23,25 @@ pub const DESKS: usize = 5;
 
 const SIGN_HEIGHT: i32 = WALL_HEIGHT as i32 + 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Role {
     Explorer,
     Worker,
     Verifier,
     Reviewer,
     Other,
+}
+
+impl Role {
+    /// In declaration order.
+    pub const ALL: [Role; 5] = [
+        Role::Explorer,
+        Role::Worker,
+        Role::Verifier,
+        Role::Reviewer,
+        Role::Other,
+    ];
 }
 
 pub fn role_of(agent_name: &str) -> Role {
@@ -55,11 +70,21 @@ pub struct HelperState {
     pub queued: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Characters {
     pub bosses: Vec<Look>,
+    /// One per boss.
+    pub boss_names: Vec<String>,
     /// Indexed by [`Role`], in declaration order.
     pub roles: [Look; 5],
+    pub role_names: [String; 5],
+}
+
+/// One of the [`Characters`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastMember {
+    Boss(usize),
+    Role(Role),
 }
 
 pub struct World {
@@ -105,6 +130,10 @@ impl World {
             seconds: 0.,
             synced: false,
         }
+    }
+
+    pub fn characters(&self) -> &Characters {
+        &self.characters
     }
 
     pub fn set_characters(&mut self, characters: Characters) {
@@ -360,6 +389,41 @@ impl Office {
             );
         }
     }
+}
+
+/// What surrounds someone in the character creator, in painting order, and
+/// where they stand or sit.
+pub fn preview_set(pose: Pose) -> (Vec<Item>, (i32, i32)) {
+    const AT: Tile = (1.9, 1.9);
+    const ACCENT: Rgb = Rgb(0x58, 0x68, 0xa8);
+    let theme = Theme::Day;
+    let item = |key, at| Item {
+        key,
+        at,
+        dimmed: false,
+    };
+    let prop = |prop, tile| item(prop_key(prop, theme, ACCENT), project(tile, 0.));
+    let room = SpriteKey::Room {
+        theme,
+        accent: ACCENT,
+    };
+    let mut items = vec![item(room, (0, 0)), prop(Prop::Rug, (0.1, 0.8))];
+    // Seats keep the offsets they have from their sitter in an office.
+    let lift = match pose {
+        Pose::Sit => {
+            items.push(prop(Prop::Sofa, (AT.0 - 0.8, AT.1 - 0.75)));
+            6.
+        }
+        Pose::Type | Pose::RaiseHand => {
+            items.push(prop(Prop::BossChair, (AT.0 - 0.5, AT.1 - 0.65)));
+            6.
+        }
+        Pose::Idle | Pose::Blink | Pose::Walk => {
+            items.push(item(SpriteKey::Shadow, project(AT, 0.)));
+            0.
+        }
+    };
+    (items, project(AT, lift))
 }
 
 fn assign(uses: &mut [usize]) -> Option<usize> {

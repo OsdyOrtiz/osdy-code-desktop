@@ -843,6 +843,31 @@ impl SessionView {
             .collect()
     }
 
+    /// The working helpers for Osdy Office's panel, with the title the
+    /// agent's own call gave and the step each is on.
+    pub(super) fn office_team(&self) -> Vec<crate::features::office::Member> {
+        let mut helpers = self
+            .helpers()
+            .into_iter()
+            .filter(Helper::is_active)
+            .peekable();
+        if helpers.peek().is_none() {
+            return Vec::new();
+        }
+        let mut labels = gentle_core::remote::activity::explicit_labels(&self.transcript.items);
+        helpers
+            .map(|helper| crate::features::office::Member {
+                agent: helper.agent().to_owned(),
+                queued: helper.status() == "queued",
+                task: [labels.remove(helper.id()), helper.last_step()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            })
+            .collect()
+    }
+
     /// Project the same live sources as the helpers and jobs chips; only
     /// the session that owns them is sampled by the remote subscription.
     pub(crate) fn remote_activity(&self) -> gentle_core::remote::activity::Activity {

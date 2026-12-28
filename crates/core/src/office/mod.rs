@@ -1,10 +1,12 @@
 //! Osdy Office: one isometric pixel-art office per open agent session.
 //!
 //! [`art`] draws the sprites, [`world`] decides who is where and in what
-//! order everything is painted. Positions are in tiles (32×16 px): `x` grows
+//! order everything is painted, and [`conversation`] picks what the side panel
+//! shows of a session. Positions are in tiles (32×16 px): `x` grows
 //! right and down, `y` grows left and down, and heights are in pixels.
 
 pub mod art;
+pub mod conversation;
 mod counts;
 pub use counts::counts_text;
 pub mod world;

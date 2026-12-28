@@ -1,12 +1,14 @@
 use std::{path::Path, rc::Rc};
 
 use gpui::TestAppContext;
+use gpui_kit::{App, Window};
 
 use super::tab_panel::tests::with_workspace;
 use super::{
     PaneKind, PaneTree, SavedPane, SavedState, SavedTab, Space, SplitAxis, Tab, TabState,
     Workspace, tab_id,
 };
+use crate::features::office::TestDir;
 use pi_rpc::{Incoming, UiMethod, UiRequest};
 use serde_json::json;
 
@@ -53,7 +55,7 @@ fn office_feed_orders_agent_tabs_and_keeps_the_lazy_tabs_id(cx: &mut TestAppCont
         let second = ws
             .new_pane(PaneKind::Agent, cwd, None, None, window, cx)
             .unwrap();
-        let idle_tab = ws.append_pane_tab(0, idle);
+        ws.append_pane_tab(0, idle);
         ws.append_pane_tab(0, term);
         let split_tab = ws.append_pane_tab(0, first);
         ws.spaces[0].tabs[split_tab]
@@ -106,11 +108,10 @@ fn office_feed_orders_agent_tabs_and_keeps_the_lazy_tabs_id(cx: &mut TestAppCont
                 cx,
             );
         });
-        let idle_id = tab_id(scope, ws.spaces[0].tabs[idle_tab].id);
-        let split_id = tab_id(scope, ws.spaces[0].tabs[split_tab].id);
-        let agent_id = Workspace::remote_agent_id(&agent);
-        let lazy_id = tab_id(scope, 1);
-        let entries = ws.office_sessions(scope, cx);
+        let own_id = |pane| Workspace::remote_agent_id(ws.panes[pane].session.as_ref().unwrap());
+        let (idle_id, split_id, agent_id) = (own_id(&idle), own_id(&first), own_id(&second));
+        let lazy_id = format!("{}/0", tab_id(scope, 1));
+        let entries = ws.office_sessions(window.window_handle(), cx);
         let states: Vec<_> = entries
             .iter()
             .map(|s| {
@@ -153,7 +154,7 @@ fn office_feed_orders_agent_tabs_and_keeps_the_lazy_tabs_id(cx: &mut TestAppCont
                 .all(|(i, s)| i == 2 || s.state.helpers.is_empty())
         );
         ws.ensure_tab_built(1, 0, window, cx);
-        let after = ws.office_sessions(scope, cx);
+        let after = ws.office_sessions(window.window_handle(), cx);
         assert_eq!(after[3].state.id, lazy_id);
         assert!(after[3].state.started);
         assert!(after[3].state.helpers.is_empty());
@@ -231,4 +232,106 @@ fn office_opens_once_and_reveals_the_restored_tab_in_another_workspace(cx: &mut 
             assert_eq!(ws.spaces[1].tabs.len(), 1);
         },
     );
+}
+
+fn lazy(id: usize, layout: PaneTree<SavedPane>) -> Tab {
+    Tab {
+        id,
+        pinned: false,
+        state: TabState::Unbuilt(SavedTab {
+            layout,
+            focused: 0,
+            pinned: false,
+        }),
+    }
+}
+
+fn split(first: PaneTree<SavedPane>, second: PaneTree<SavedPane>) -> PaneTree<SavedPane> {
+    PaneTree::Split {
+        axis: SplitAxis::Horizontal,
+        ratio: 0.5,
+        first: Box::new(first),
+        second: Box::new(second),
+    }
+}
+
+fn agent_on(cwd: &Path, session: &Path) -> PaneTree<SavedPane> {
+    PaneTree::Leaf(SavedPane {
+        kind: PaneKind::Agent,
+        cwd: cwd.to_path_buf(),
+        path: None,
+        session: Some(session.to_path_buf()),
+        browser: None,
+    })
+}
+
+/// Each office's id and whether its session started.
+fn offices(ws: &Workspace, window: &Window, cx: &App) -> Vec<(String, bool)> {
+    ws.office_sessions(window.window_handle(), cx)
+        .into_iter()
+        .map(|office| (office.state.id, office.state.started))
+        .collect()
+}
+
+#[gpui::test]
+fn an_agent_mirrored_in_several_tabs_has_one_office_with_its_own_id(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let file = dir.join("live.jsonl");
+    std::fs::write(&file, "").unwrap();
+    let cwd = dir.join("missing-cwd");
+    let mut space = Space::new("One".into(), cwd.clone());
+    // The mirror's tab comes first.
+    space.tabs.push(lazy(1, agent_on(&cwd, &file)));
+    with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+        let live = ws
+            .new_pane(PaneKind::Agent, cwd, None, Some(file), window, cx)
+            .unwrap();
+        ws.append_pane_tab(0, live);
+        let session = ws.panes[&live].session.clone().unwrap();
+        let only = [(Workspace::remote_agent_id(&session), true)];
+        assert_eq!(offices(ws, window, cx), only, "a lazy mirror isn't listed");
+        ws.ensure_tab_built(0, 0, window, cx);
+        let mirror = ws.spaces[0].tabs[0].leaves()[0];
+        assert_eq!(ws.panes[&mirror].session.as_ref(), Some(&session));
+        assert_eq!(offices(ws, window, cx), only);
+        ws.close_pane_now(live, window, cx);
+        assert_eq!(offices(ws, window, cx), only);
+    });
+}
+
+#[gpui::test]
+fn a_restored_split_has_an_office_per_agent_that_keeps_its_id(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let file = dir.join("shared.jsonl");
+    std::fs::write(&file, "").unwrap();
+    let cwd = dir.join("missing-cwd");
+    let leaf = |kind| PaneTree::Leaf(saved(kind, &cwd).layout.leaves().remove(0));
+    let mut space = Space::new("One".into(), cwd.clone());
+    space.tabs = vec![
+        lazy(
+            1,
+            split(
+                leaf(PaneKind::Agent),
+                split(leaf(PaneKind::Terminal), agent_on(&cwd, &file)),
+            ),
+        ),
+        lazy(2, agent_on(&cwd, &file)),
+    ];
+    with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+        let tab = tab_id(window.window_handle().window_id().as_u64(), 1);
+        let (first, second) = (format!("{tab}/0"), format!("{tab}/2"));
+        let both = |one, two| [(first.clone(), one), (second.clone(), two)];
+        assert_eq!(offices(ws, window, cx), both(false, false));
+        // The shared conversation starts from its later tab.
+        ws.ensure_tab_built(0, 1, window, cx);
+        assert_eq!(
+            offices(ws, window, cx),
+            [(first.clone(), false), (second.clone(), true)]
+        );
+        ws.ensure_tab_built(0, 0, window, cx);
+        assert_eq!(offices(ws, window, cx), both(true, true));
+        let sibling = ws.spaces[0].tabs[0].leaves()[0];
+        ws.close_pane_now(sibling, window, cx);
+        assert_eq!(offices(ws, window, cx), [(second, true)]);
+    });
 }

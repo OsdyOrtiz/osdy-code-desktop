@@ -975,6 +975,7 @@ impl Workspace {
         let Some(saved) = saved else {
             return;
         };
+        let tab_id = self.spaces[space_index].tabs[tab_index].id;
         let leaves = saved.layout.leaves();
         let mut built: Vec<Option<PaneId>> = Vec::new();
         let tree = saved.layout.filter_map(&mut |pane: &SavedPane| {
@@ -985,6 +986,9 @@ impl Workspace {
                 window,
                 cx,
             );
+            if let Some(id) = id {
+                self.keep_office((tab_id, built.len()), id, window, cx);
+            }
             built.push(id);
             id
         });

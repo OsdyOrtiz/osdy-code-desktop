@@ -43,6 +43,46 @@ impl SessionView {
         }))
     }
 
+    /// The running tool and what it works on, as one line.
+    pub(in crate::features::session) fn current_tool_text(&self) -> Option<String> {
+        let Item::Tool {
+            name,
+            args,
+            details,
+            ..
+        } = self.latest_running_tool()?
+        else {
+            return None;
+        };
+        let s = tools::summarize_in(language(), name, args, details);
+        Some(if s.subject.is_empty() {
+            s.title
+        } else {
+            format!(
+                "{} {}",
+                s.title,
+                gentle_core::text::first_line(&s.subject, 60)
+            )
+        })
+    }
+
+    /// A question the session waits on that the app shows no dialog for
+    /// (it only works in the terminal, or no dialog came).
+    pub(in crate::features::session) fn pending_question_text(&self) -> Option<String> {
+        self.desktop
+            .sections()
+            .pending_question(std::time::Instant::now())
+            .filter(|_| self.extension.dialogs.is_empty())
+            .map(|question| {
+                let text = gentle_core::text::first_line(&question.question, 80);
+                if question.terminal_only {
+                    t("Answer in Gentle Shell's terminal: {text}").replace("{text}", &text)
+                } else {
+                    t("Waiting for an answer: {text}").replace("{text}", &text)
+                }
+            })
+    }
+
     /// Elapsed time, phase and current tool over the composer, with the
     /// session's live chips on the right.
     pub(super) fn render_activity(
@@ -56,29 +96,11 @@ impl SessionView {
         let stopping = since.is_some() && self.live.stopping == since;
         let latest_tool = self.latest_running_tool();
         let busy = self.busy() || latest_tool.is_some();
-        let (kind, current_tool) = match latest_tool {
-            Some(Item::Tool {
-                name,
-                args,
-                details,
-                ..
-            }) => {
-                let s = tools::summarize_in(crate::shared::i18n::language(), name, args, details);
-                (
-                    ActionKind::for_tool(Some(name)),
-                    Some(if s.subject.is_empty() {
-                        s.title
-                    } else {
-                        format!(
-                            "{} {}",
-                            s.title,
-                            gentle_core::text::first_line(&s.subject, 60)
-                        )
-                    }),
-                )
-            }
-            _ => (ActionKind::Thinking, None),
+        let kind = match latest_tool {
+            Some(Item::Tool { name, .. }) => ActionKind::for_tool(Some(name)),
+            _ => ActionKind::Thinking,
         };
+        let current_tool = self.current_tool_text();
         let provider = self
             .models
             .current
@@ -88,19 +110,7 @@ impl SessionView {
         // Gentle Shell's own ODD phase (`implementing…`) when its session feed
         // reports one; the phase inferred from tool calls otherwise.
         let feed_phase = sections.phase_label().map(str::to_string);
-        // A question the session waits on that the app shows no dialog for
-        // (it only works in the terminal, or no dialog came).
-        let question = sections
-            .pending_question(std::time::Instant::now())
-            .filter(|_| self.extension.dialogs.is_empty())
-            .map(|question| {
-                let text = gentle_core::text::first_line(&question.question, 80);
-                if question.terminal_only {
-                    t("Answer in Gentle Shell's terminal: {text}").replace("{text}", &text)
-                } else {
-                    t("Waiting for an answer: {text}").replace("{text}", &text)
-                }
-            });
+        let question = self.pending_question_text();
 
         let left = h_flex()
             .flex_1()

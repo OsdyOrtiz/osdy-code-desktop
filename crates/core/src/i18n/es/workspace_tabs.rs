@@ -559,6 +559,31 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Delete group" => "Eliminar grupo",
         "Move to group…" => "Mover a grupo…",
         "Ungrouped" => "Sin grupo",
+        // Osdy Office's side panel.
+        "Team" => "Equipo",
+        "idle" => "libre",
+        "its subagents are working" => "sus subagentes están trabajando",
+        "{working} of {count} desks" => "{working} de {count} puestos",
+        "Waiting for its turn" => "Espera su turno",
+        "No subagents. They appear here when the agent hands out work." => {
+            "Sin subagentes. Aparecen aquí cuando el agente reparte trabajo."
+        }
+        "Open this session's tab to start it." => "Abre la pestaña de esta sesión para iniciarla.",
+        "No messages yet." => "Todavía no hay mensajes.",
+        "Earlier messages are in its tab." => "Los mensajes anteriores están en su pestaña.",
+        "The rest is in its tab." => "El resto está en su pestaña.",
+        "Answer this one in its tab." => "Responde esta en su pestaña.",
+        "Message the agent" => "Escríbele al agente",
+        "This session is no longer open here. Nothing was sent." => {
+            "Esta sesión ya no está abierta aquí. No se envió nada."
+        }
+        "That question is no longer pending. Nothing was sent." => {
+            "Esa pregunta ya no está pendiente. No se envió nada."
+        }
+        "The agent isn't ready. Nothing was sent." => "El agente no está listo. No se envió nada.",
+        "The agent can't take that here. Open its tab." => {
+            "El agente no puede recibir eso aquí. Abre su pestaña."
+        }
         "Drop here to remove from group" => "Suelta aquí para sacarlo del grupo",
         _ => return None,
     })

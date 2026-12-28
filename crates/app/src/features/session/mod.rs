@@ -173,6 +173,9 @@ pub struct SessionView {
     browser_tab: Option<String>,
     /// The loopback dev-server URLs this agent printed, for the phone's previews.
     previews: PreviewUrls,
+    /// The Osdy Office id of the saved pane this agent was restored from, for
+    /// the agent's whole life; one opened new has none and goes by its own id.
+    office_id: Option<String>,
     manual_grant: std::cell::RefCell<Option<String>>,
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
@@ -455,6 +458,7 @@ impl SessionView {
             canvas: None,
             browser_tab: None,
             previews: PreviewUrls::default(),
+            office_id: None,
             manual_grant: Default::default(),
             runs_on: None,
             web_shown: false,
@@ -579,17 +583,83 @@ impl SessionView {
         gentle_core::remote::git::Git::bounded(self.git.snapshot.as_ref())
     }
 
-    pub(crate) fn office_session(&self, id: String) -> crate::features::office::OfficeSession {
-        crate::features::office::OfficeSession {
-            title: self.title(),
-            state: gentle_core::office::world::SessionState {
-                id,
-                started: true,
-                running: self.is_running(),
-                needs_you: self.needs_you(),
-                helpers: self.office_helpers(),
-            },
+    pub(crate) fn office_id(&self) -> Option<&str> {
+        self.office_id.as_deref()
+    }
+
+    pub(crate) fn set_office_id(&mut self, id: String) {
+        self.office_id = Some(id);
+    }
+
+    pub(crate) fn office_state(&self, id: String) -> gentle_core::office::world::SessionState {
+        gentle_core::office::world::SessionState {
+            id,
+            started: true,
+            running: self.is_running(),
+            needs_you: self.needs_you(),
+            helpers: self.office_helpers(),
         }
+    }
+
+    /// What Osdy Office's side panel shows of this session.
+    pub(crate) fn office_detail(&self) -> crate::features::office::Detail {
+        crate::features::office::Detail {
+            status: self.office_status(),
+            running: self.is_running(),
+            team: self.office_team(),
+            question: self.office_question(),
+            conversation: gentle_core::office::conversation::excerpt(&self.transcript.items),
+        }
+    }
+
+    fn office_status(&self) -> String {
+        use state::BackendStatus::*;
+        if self.needs_you() {
+            return t("Waiting for your answer…").into();
+        }
+        match &self.backend.status {
+            Failed(_) | FolderMissing | Exited(_) => t("Stopped").into(),
+            Starting if !self.backend.started => t("not started").into(),
+            Starting => t("Starting…").into(),
+            Ready(_) => self
+                .pending_question_text()
+                .or_else(|| self.current_tool_text())
+                .unwrap_or_else(|| {
+                    if self.is_running() {
+                        t("working")
+                    } else if !self.office_helpers().is_empty() {
+                        t("its subagents are working")
+                    } else {
+                        t("idle")
+                    }
+                    .into()
+                }),
+        }
+    }
+
+    /// The front dialog. [`Self::answer_dialog_by_id`] answers the copy made
+    /// for phones: without one, or when it was cut, only the tab can answer.
+    pub(crate) fn office_question(&self) -> Option<crate::features::office::Question> {
+        use gentle_core::remote::protocol::DialogKind;
+        use pi_rpc::UiMethod;
+
+        let dialog = self.extension.dialogs.front()?;
+        let (title, kind) = match dialog.method.clone() {
+            UiMethod::Select { title, options } => (title, DialogKind::Select { options }),
+            UiMethod::Confirm { title, message } => (title, DialogKind::Confirm { message }),
+            UiMethod::Input { title, placeholder } => (title, DialogKind::Input { placeholder }),
+            UiMethod::Editor { title, prefill } => (title, DialogKind::Editor { prefill }),
+            _ => return None,
+        };
+        let whole = dialog
+            .wire
+            .as_ref()
+            .is_some_and(|wire| wire.title == title && wire.kind == kind);
+        Some(crate::features::office::Question {
+            id: dialog.id.clone(),
+            title,
+            form: whole.then_some(kind),
+        })
     }
 
     pub(crate) fn remote_agent(&self, id: String) -> gentle_core::remote::protocol::Agent {
@@ -654,6 +724,19 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         self.handle_batch(batch, window, cx);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::features) fn set_process_for_test(
+        &mut self,
+        process: std::sync::Arc<pi_rpc::PiProcess>,
+    ) {
+        self.backend.status = state::BackendStatus::Ready(process);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::features) fn close_dialogs_for_test(&mut self, cx: &mut Context<Self>) {
+        self.close_dialogs(cx.entity_id(), cx);
     }
 
     #[cfg(test)]
