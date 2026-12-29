@@ -439,6 +439,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "New session" => "Nueva sesión",
         "Resume session" => "Retomar sesión",
+        "Which pane do you want to close?" => "¿Qué panel quieres cerrar?",
+        "The session stays open in the others." => {
+            "La sesión seguirá abierta en los demás paneles."
+        }
+        "{workspace} · tab {tab}" => "{workspace} · pestaña {tab}",
+        "{workspace} · tab {tab}, pane {pane} of {count}" => {
+            "{workspace} · pestaña {tab}, panel {pane} de {count}"
+        }
+        "This session changed. Nothing was closed; try again." => {
+            "La sesión cambió. No se cerró ningún panel. Inténtalo de nuevo."
+        }
         "Start a fresh conversation in this pane ({shortcut})" => {
             "Iniciar una conversación nueva en este panel ({shortcut})"
         }
@@ -613,6 +624,23 @@ mod tests {
             ("(no messages)", "(sin mensajes)"),
             ("New session", "Nueva sesión"),
             ("Resume session", "Retomar sesión"),
+            (
+                "Which pane do you want to close?",
+                "¿Qué panel quieres cerrar?",
+            ),
+            (
+                "The session stays open in the others.",
+                "La sesión seguirá abierta en los demás paneles.",
+            ),
+            ("{workspace} · tab {tab}", "{workspace} · pestaña {tab}"),
+            (
+                "{workspace} · tab {tab}, pane {pane} of {count}",
+                "{workspace} · pestaña {tab}, panel {pane} de {count}",
+            ),
+            (
+                "This session changed. Nothing was closed; try again.",
+                "La sesión cambió. No se cerró ningún panel. Inténtalo de nuevo.",
+            ),
         ] {
             assert_eq!(tr(Language::Spanish, en), es);
             assert_eq!(tr(Language::English, en), en);

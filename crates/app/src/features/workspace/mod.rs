@@ -64,6 +64,7 @@ pub(crate) mod last_tab;
 mod layout;
 mod menu;
 pub(crate) mod new_agent;
+mod office_close;
 #[cfg(test)]
 mod office_tests;
 mod overlays;
@@ -82,6 +83,7 @@ mod workspace_agents;
 mod worktrees;
 
 use menu::{OpenMenu, WorkspaceRename};
+pub(crate) use office_close::{OfficeClose, OfficeCopy, SessionChanged};
 
 use crate::features::browser::{BrowserTabChanged, BrowserView};
 use crate::features::devices::{DevicePanel, DevicePanelEvent};

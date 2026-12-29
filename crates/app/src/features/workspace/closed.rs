@@ -12,6 +12,8 @@ pub(super) const KEEP: usize = 20;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Slot {
     Open(PaneId),
+    /// One left in a tab that hadn't started.
+    Saved(SavedPane),
     Closed(SavedPane),
 }
 
@@ -97,10 +99,82 @@ impl Workspace {
             layout,
             title,
         };
+        self.keep_closed(closed);
+    }
+
+    /// Remember that pane `leaf` of tab `index`, which hasn't started, is
+    /// about to close and the others stay.
+    pub(super) fn remember_saved_close(&mut self, space: usize, index: usize, leaf: usize) {
+        let tab = &self.spaces[space].tabs[index];
+        let Some((saved, closing)) = tab
+            .state
+            .unbuilt()
+            .and_then(|saved| Some((saved, saved.layout.leaf(leaf)?)))
+        else {
+            return;
+        };
+        let title = super::sidebars::saved_title(closing);
+        let mut at = 0..;
+        let layout = saved.layout.filter_map(&mut |pane: &SavedPane| {
+            Some(if at.next() == Some(leaf) {
+                Slot::Closed(pane.clone())
+            } else {
+                Slot::Saved(pane.clone())
+            })
+        });
+        let Some(layout) = layout else { return };
+        let closed = Closed {
+            space,
+            tab: tab.id,
+            index,
+            pinned: tab.pinned,
+            layout,
+            title,
+        };
+        self.keep_closed(closed);
+    }
+
+    fn keep_closed(&mut self, closed: Closed) {
         if self.closed.len() == KEEP {
             self.closed.remove(0);
         }
         self.closed.push(closed);
+    }
+
+    /// Put the pane of `closed` back in its tab at `index`, which still
+    /// hasn't started and is as the close left it. Whether it was.
+    fn put_back_saved(
+        &mut self,
+        closed: &Closed,
+        space: usize,
+        index: usize,
+        window: &Window,
+        cx: &mut App,
+    ) -> bool {
+        let TabState::Unbuilt(saved) = &mut self.spaces[space].tabs[index].state else {
+            return false;
+        };
+        let left = closed.layout.filter_map(&mut |slot| match slot {
+            Slot::Saved(pane) => Some(pane.clone()),
+            Slot::Open(_) | Slot::Closed(_) => None,
+        });
+        let whole = closed.layout.filter_map(&mut |slot| match slot {
+            Slot::Saved(pane) | Slot::Closed(pane) => Some(pane.clone()),
+            Slot::Open(_) => None,
+        });
+        let leaves = closed.layout.leaves();
+        let leaf = leaves.iter().position(|s| matches!(s, Slot::Closed(_)));
+        let (Some(whole), Some(leaf)) = (whole, leaf) else {
+            return false;
+        };
+        if left.as_ref() != Some(&saved.layout) {
+            return false;
+        }
+        saved.layout = whole;
+        saved.focused = leaf;
+        let count = leaves.len();
+        Self::move_saved_office(closed.tab, count, (count - 1, leaf), window, cx);
+        true
     }
 
     /// The window just closed something: say so, with a way back.
@@ -141,10 +215,15 @@ impl Workspace {
         let Some(target) = self.spaces.get(space) else {
             return;
         };
-        // Only a built tab can have a close record for part of its layout.
-        if existing.is_some_and(|index| !target.tabs[index].is_built()) {
+        // A tab that hasn't started takes its pane back as it was saved.
+        let unbuilt = existing.filter(|index| !target.tabs[*index].is_built());
+        if let Some(index) = unbuilt {
+            if self.put_back_saved(&closed, space, index, window, cx) {
+                self.show_reopened(space, index, window, cx);
+            }
             return;
         }
+        let target = &self.spaces[space];
 
         // Every successful restore is kept in the layout or attached beside
         // the surviving tab's focus. If none succeeds, there is nothing to show.
@@ -154,6 +233,7 @@ impl Workspace {
         let mut reopened = Vec::new();
         let tree = closed.layout.filter_map(&mut |slot| match slot {
             Slot::Open(id) => live.contains(id).then_some(*id),
+            Slot::Saved(_) => None,
             Slot::Closed(saved) => {
                 let id = self.restore_pane_in_space(
                     space,
@@ -174,7 +254,7 @@ impl Workspace {
             Some(index) => {
                 let still_open = closed.layout.filter_map(&mut |slot| match slot {
                     Slot::Open(id) => Some(*id),
-                    Slot::Closed(_) => None,
+                    Slot::Saved(_) | Slot::Closed(_) => None,
                 });
                 let tab = &mut self.spaces[space].tabs[index];
                 if let TabState::Built {
@@ -222,6 +302,16 @@ impl Workspace {
         };
         self.spaces[space].tabs[index].state.set_focused(focused);
         self.normalize_browser_tab(space, index);
+        self.show_reopened(space, index, window, cx);
+    }
+
+    fn show_reopened(
+        &mut self,
+        space: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if space != self.current {
             // Select the restored tab before switching so ordinary switching
             // neither builds an unrelated tab nor fills an empty workspace.

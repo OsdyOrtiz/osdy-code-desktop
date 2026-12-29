@@ -213,6 +213,7 @@ impl OfficeView {
             let detail = session.target.as_ref().and_then(|t| t.detail(cx));
             let team = detail.iter().flat_map(|detail| &detail.team);
             panel::Shown {
+                id: id.clone(),
                 title: session.title.clone(),
                 workspace: session.workspace.clone(),
                 boss: self

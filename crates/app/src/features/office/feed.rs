@@ -9,7 +9,7 @@ use gpui_kit::{
 use crate::features::remote::{agent_id, root_workspace, workspace_windows};
 use crate::features::session::SessionView;
 use crate::features::sessions::discovery::same_file;
-use crate::features::workspace::Workspace;
+use crate::features::workspace::{OfficeClose, OfficeCopy, SessionChanged, Workspace};
 
 #[derive(PartialEq)]
 pub(crate) struct OfficeSession {
@@ -51,7 +51,7 @@ pub(crate) struct ConversationId {
 
 impl ConversationId {
     /// Whether `now`, read later, is still this conversation, or it again.
-    pub(super) fn continues_as(&self, now: &Self) -> bool {
+    pub(crate) fn continues_as(&self, now: &Self) -> bool {
         match (&self.file, &now.file) {
             (Some(file), Some(now)) => same_file(file, now),
             _ => self.turn == now.turn,
@@ -177,6 +177,28 @@ impl Target {
             })
         })
     }
+}
+
+/// Close `session` in the window that has it: its only pane, or `chosen` among
+/// the ones listed before. Lists them, closing nothing, when it has several and
+/// none is chosen. Not from inside an update of a window: defer it.
+pub(super) fn close(
+    session: &OfficeClose,
+    chosen: Option<(&[OfficeCopy], usize)>,
+    cx: &mut App,
+) -> Result<Vec<OfficeCopy>, SessionChanged> {
+    for window in workspace_windows(cx) {
+        let closed = window.update(cx, |root, window, cx| {
+            let workspace = root_workspace(root.downcast::<Root>().ok()?.read(cx))?;
+            workspace.update(cx, |workspace, cx| {
+                workspace.close_office_session(session, chosen, window, cx)
+            })
+        });
+        if let Ok(Some(closed)) = closed {
+            return closed;
+        }
+    }
+    Err(SessionChanged)
 }
 
 /// Read only the scene's inputs. A window for a floating panel isn't a workspace.

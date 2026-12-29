@@ -19,6 +19,8 @@ use crate::features::office::TestDir;
 use crate::features::remote::root_workspace;
 use crate::features::workspace::{remote_test_selection, with_remote_test_workspace};
 
+mod close;
+
 /// Appends every command it reads to a file, and answers only what replaces
 /// the conversation and says which one it is, starting with the one it was
 /// opened on (its second argument), and markers. A new one has no file until its

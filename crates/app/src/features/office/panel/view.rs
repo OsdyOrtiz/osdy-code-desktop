@@ -19,7 +19,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::feed::{Detail, Member, Question, Refusal};
-use super::{Draft, OfficePanel};
+use super::{Closing, Draft, OfficePanel};
+use crate::features::workspace::OfficeCopy;
 use crate::shared::{i18n::t, ui};
 
 fn failure_text(failure: Refusal) -> &'static str {
@@ -74,7 +75,7 @@ impl OfficePanel {
         img(image).size(side).flex_none()
     }
 
-    fn head(&mut self, window: &mut Window) -> Option<Div> {
+    fn head(&mut self, window: &mut Window, cx: &Context<Self>) -> Option<Div> {
         let shown = self.shown.as_ref()?;
         let status = shown
             .detail
@@ -102,6 +103,80 @@ impl OfficePanel {
                                 .child(title),
                         )
                         .child(note(about).truncate()),
+                )
+                .child(
+                    Button::new("office-close")
+                        .debug_selector(|| "office-close".into())
+                        .ghost()
+                        .small()
+                        .label(t("Close pane"))
+                        .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                ),
+        )
+    }
+
+    fn closing(&self, cx: &Context<Self>) -> Option<Div> {
+        let copies = match self.closing.as_ref()? {
+            Closing::Refused(changed) => {
+                return Some(
+                    note(changed.text())
+                        .text_color(ui::danger())
+                        .debug_selector(|| "office-close-refused".into()),
+                );
+            }
+            Closing::Choose { copies, .. } => copies,
+        };
+        let row = |ix: usize, copy: &OfficeCopy| {
+            Button::new(("office-close-copy", ix))
+                .small()
+                .debug_selector(move || format!("office-close-copy-{ix}"))
+                .w_full()
+                .h_auto()
+                .py_1()
+                .accessibility_label(copy.place.clone())
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(copy.place.clone()),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.close_chosen(ix, window, cx)))
+        };
+        Some(
+            v_flex()
+                .flex_none()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(ui::raised())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t("Which pane do you want to close?")),
+                )
+                .child(note(t("The session stays open in the others.")))
+                .child(
+                    v_flex()
+                        .id("office-close-copies")
+                        .max_h(rems(11.))
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .children(copies.iter().enumerate().map(|(ix, copy)| row(ix, copy))),
+                )
+                .child(
+                    h_flex().justify_end().child(
+                        Button::new("office-close-cancel")
+                            .debug_selector(|| "office-close-cancel".into())
+                            .ghost()
+                            .small()
+                            .label(t("Cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.closing = None;
+                                cx.notify();
+                            })),
+                    ),
                 ),
         )
     }
@@ -376,7 +451,7 @@ impl Render for OfficePanel {
         if self.follow {
             self.scroll.scroll_to_bottom();
         }
-        let (head, team) = (self.head(window), self.team(window));
+        let (head, team) = (self.head(window, cx), self.team(window));
         let panel = v_flex()
             .size_full()
             .min_h_0()
@@ -386,6 +461,7 @@ impl Render for OfficePanel {
             .bg(ui::panel())
             .text_color(ui::fg())
             .children(head)
+            .children(self.closing(cx))
             .children(team);
         let live = self.shown.as_ref().and_then(|shown| {
             let id = shown.target.as_ref()?.id();

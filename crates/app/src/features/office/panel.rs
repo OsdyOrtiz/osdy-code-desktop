@@ -8,8 +8,9 @@ use gentle_core::remote::protocol::{DialogKind, Reply};
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::*;
 
-use super::feed::{ConversationId, Detail, Question, Refusal, Target};
+use super::feed::{self, ConversationId, Detail, Question, Refusal, Target};
 use crate::features::session::SessionView;
+use crate::features::workspace::{OfficeClose, OfficeCopy, SessionChanged};
 use crate::shared::i18n::t;
 
 #[cfg(all(test, unix))]
@@ -19,6 +20,8 @@ mod view;
 /// Everything the panel draws, but for what is being typed.
 #[derive(PartialEq)]
 pub(super) struct Shown {
+    /// Its office.
+    pub id: String,
     pub title: String,
     pub workspace: String,
     /// Their name and look.
@@ -51,8 +54,19 @@ struct Answer {
     _enter: Subscription,
 }
 
+/// What closing the shown session came to, while there is something to say.
+enum Closing {
+    /// It is in several panes: which one?
+    Choose {
+        session: OfficeClose,
+        copies: Vec<OfficeCopy>,
+    },
+    Refused(SessionChanged),
+}
+
 pub(super) struct OfficePanel {
     shown: Option<Shown>,
+    closing: Option<Closing>,
     /// The one of each agent's current conversation.
     drafts: HashMap<EntityId, Draft>,
     /// The ones of the conversations agents left.
@@ -69,6 +83,7 @@ impl OfficePanel {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             shown: None,
+            closing: None,
             drafts: HashMap::new(),
             put_away: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -94,6 +109,10 @@ impl OfficePanel {
                 .retain(|_, draft| draft.agent.upgrade().is_some());
             self.put_away
                 .retain(|draft| draft.agent.upgrade().is_some());
+        }
+        let office = |shown: &Option<Shown>| shown.as_ref().map(|shown| shown.id.clone());
+        if office(&self.shown) != office(&shown) {
+            self.closing = None;
         }
         self.shown = shown;
         cx.notify();
@@ -352,6 +371,54 @@ impl OfficePanel {
                     {
                         shown.detail = target.detail(cx);
                     }
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    /// Close the shown session's pane, or list them to choose one.
+    fn close(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(shown) = &self.shown else {
+            return;
+        };
+        let session = OfficeClose {
+            id: shown.id.clone(),
+            agent: shown.target.as_ref().map(|target| target.agent.clone()),
+            conversation: (shown.detail.as_ref()).and_then(|detail| detail.conversation_id.clone()),
+        };
+        self.close_copy(session, None, window, cx);
+    }
+
+    /// Close the pane at `index` of the listed ones.
+    fn close_chosen(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
+        if let Some(Closing::Choose { session, copies }) = self.closing.take() {
+            self.close_copy(session, Some((copies, index)), window, cx);
+        }
+    }
+
+    /// As in [`Self::deliver`], once this window's update ends.
+    fn close_copy(
+        &mut self,
+        session: OfficeClose,
+        chosen: Option<(Vec<OfficeCopy>, usize)>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.closing = None;
+        cx.notify();
+        let own = window.window_handle();
+        let panel = cx.weak_entity();
+        cx.defer(move |cx| {
+            let chosen = (chosen.as_ref()).map(|(copies, index)| (copies.as_slice(), *index));
+            let closing = match feed::close(&session, chosen, cx) {
+                Ok(copies) if copies.is_empty() => return,
+                Ok(copies) => Closing::Choose { session, copies },
+                Err(changed) => Closing::Refused(changed),
+            };
+            let _ = own.update(cx, |_, _, cx| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.closing = Some(closing);
                     cx.notify();
                 });
             });

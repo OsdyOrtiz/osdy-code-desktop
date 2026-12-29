@@ -331,7 +331,10 @@ impl Workspace {
         }
     }
 
-    fn session_peers(&self, session: &Entity<SessionView>) -> impl Iterator<Item = PaneId> {
+    pub(super) fn session_peers(
+        &self,
+        session: &Entity<SessionView>,
+    ) -> impl Iterator<Item = PaneId> {
         self.panes
             .iter()
             .filter_map(move |(&id, pane)| (pane.session.as_ref() == Some(session)).then_some(id))
@@ -1600,14 +1603,26 @@ impl Workspace {
             self.close_tab_in_space(space, index, window, cx);
             return;
         }
+        self.close_pane_after_asking(pane, window, cx, move |this, window, cx| {
+            this.close_pane_now(pane, window, cx)
+        });
+    }
+
+    /// Run `close` at once, or on confirm when `pane` holds unsaved edits or
+    /// its agent is working or waiting on you.
+    pub(super) fn close_pane_after_asking(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        close: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let unsaved = self.unsaved_titles([pane], cx);
         let busy = self.busy_titles([pane], cx);
         if unsaved.is_empty() && busy.is_empty() {
-            self.close_pane_now(pane, window, cx);
+            close(self, window, cx);
         } else {
-            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
-                this.close_pane_now(pane, window, cx)
-            });
+            self.confirm_close(unsaved, busy, window, cx, close);
         }
     }
 
