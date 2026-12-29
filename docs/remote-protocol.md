@@ -1,13 +1,14 @@
 # Remote protocol (v1)
 
-The contract between Osdy Code Desktop's remote bridge and Osdy Code Go, the mobile app. Why it looks like this: [ADR-0005](adr/0005-remote-access-over-tailscale.md) and, for the local network, [ADR-0008](adr/0008-local-network-access.md).
+The contract between Osdy Code Desktop's remote bridge and Osdy Code Go, the mobile app. Why it looks like this: [ADR-0005](adr/0005-remote-access-over-tailscale.md) and, for the local network, [ADR-0008](adr/0008-local-network-access.md); for the internet route, [ADR-0010](adr/0010-internet-relay-on-cloudflare.md).
 
 > **Draft until the mobile app's first release.** `core::remote`'s tests pin the field lists. Until that release, changes update this document without a new version number.
 
 ## Transport
 
 - **Address:** WebSocket at `ws://<desktop-ipv4>:<port>/v1`. `<desktop-ipv4>` is the desktop's address on the route chosen in Configuration → Devices: its Tailscale one (the default), reachable only through the tailnet, or its private local network one, reachable by any device on that network.
-- **Encryption:** the protocol has none. Tailscale encrypts its route; on the local network everything, tokens included, travels in clear text.
+- **Internet route:** there is no address to connect to. Phone and desktop both connect out to a relay, and each frame travels as encrypted records inside a Noise channel ([`remote-relay.md`](remote-relay.md)). Methods, events and limits are the same, except that `open_preview` is `unsupported`. Pings and closes, with the codes below, are records of that channel.
+- **Encryption:** the protocol has none. Tailscale encrypts its route, and Noise the internet one; on the local network everything, tokens included, travels in clear text.
 - **Address changes:** the phone knows only the address in the QR. If the desktop's local network address changes (DHCP) or the user changes the route, the phone has to scan the QR again; reserving the address in the router avoids the first case.
 - **Frames:** text frames, each holding one UTF-8 JSON object. At most 1 MiB per frame. A binary frame closes the connection with `1003`.
 - **Stalled phone:** a frame that can't reach the phone within 10 seconds drops the connection without a close frame.
@@ -27,6 +28,8 @@ osdy-remote://pair?v=1&host=100.101.102.103&port=47615&name=Osdy%E2%80%99s%20Mac
 | `host`, `port` | Where the bridge listens. |
 | `name` | The computer's name, shown on the phone. |
 | `code` | One-time pairing code: valid for 2 minutes, works once, dies when the QR closes. |
+
+On the internet route the QR is `osdy-remote://relay?…`, with the relay's address and the desktop's keys instead of `host` and `port` ([its fields](remote-relay.md#pairing-qr)).
 
 ## Envelope
 
@@ -59,6 +62,8 @@ The desktop keeps transcript frames within 1 MiB by omitting older items from a 
 | --- | --- | --- |
 | `pair` | `protocol: 1`, `code`, `device: {name, platform: "android" \| "ios"}` | `token`, `device: {id}`, `desktop: {name, version}`. The desktop first asks the user on screen. |
 | `hello` | `protocol: 1`, `token` | `device: {id}`, `desktop: {name, version}` |
+
+A token works only where its phone was paired. One from the internet route is refused on Tailscale and the local network, and the other way round; on the internet route it also needs that phone's Noise key. Every refusal is the same `4001`.
 
 Once `pair` or `hello` succeeds, the connection is authenticated, and every other method needs that.
 After successful `hello` or `pair`, the desktop sends `dialog_opened` for each remotely visible pending dialog in queue order before sending later dialog transitions.
@@ -122,7 +127,7 @@ After successful `hello` or `pair`, the desktop sends `dialog_opened` for each r
 | `engram_sync` | `agentId` | `SyncDone`: runs `engram sync` in the agent's folder, as the Memory screen's Sync does (see Engram) | `bad_request`, `not_found`, `not_ready` |
 | `engram_unignore` | `agentId` | `SyncDone`: the Memory screen's Stop ignoring for the agent's folder (see Engram) | `bad_request`, `not_found`, `not_ready` |
 | `list_previews` | `agentId` | `{previews: [Preview]}`: the local dev servers the agent started, newest first, at most 16 (see Previews) | `bad_request`, `not_found`, `not_ready` |
-| `open_preview` | `agentId`, `previewId` (a `Preview.id`) | `{url}`: a one-time link to that dev server through the desktop, for the phone's system browser (see Previews) | `bad_request`, `not_found`, `not_ready` |
+| `open_preview` | `agentId`, `previewId` (a `Preview.id`) | `{url}`: a one-time link to that dev server through the desktop, for the phone's system browser (see Previews) | `bad_request`, `not_found`, `not_ready`, `unsupported` (internet route) |
 | `genui_surfaces` | `agentId`, `id?` (a `Surface.id`: only that surface) | `{surfaces: [Surface]}`: the agent's generative UI surfaces at their current version, as the desktop holds them (see Generative UI) | `bad_request`, `not_found`, `not_ready` |
 | `genui_event` | `agentId`, `id` (a `Surface.id`), `version` (the surface version the edits are based on), `changes: [any]`, `summary: [string] \| string`, `spec: object`, `note?: string` | `{ok: true, current: Surface}` or `{ok: false, error}`: the extension's answer to the user's edits, sent as the desktop's own surfaces send them (see Generative UI) | `bad_request`, `not_found`, `not_ready`, `unsupported` |
 | `upload_begin` | `agentId`, `name` (the file's name on the phone), `size` (bytes, at most 104857600) | `{uploadId, chunkSize}` (`chunkSize`: most decoded bytes per chunk, 524288) | `bad_request`, `not_ready` |
@@ -342,6 +347,8 @@ A workspace can join only a group in its own window. A cross-window move returns
 `list_previews` and `open_preview` let the phone open desktop web apps (`npm run dev` and the like) in its system browser. Both need authentication but not a subscription, and take an object; unknown fields are ignored, and positional `params`, a missing or empty `agentId` or `previewId`, or one over 512 bytes return `bad_request`.
 
 **Which servers.** A preview is a loopback `http` URL (`localhost`, `127.0.0.1` or `[::1]`) printed by the agent's tool output or by a terminal pane in the same workspace, including in another tab. A Gentle Design canvas URL reported by the agent's tool result or canvas notification also counts. Terminal colors don't change the URL, and a URL need not be followed by a delimiter or newline. If later output extends that same token, the updated URL replaces it. `https` and other hosts are never listed. One preview per origin (scheme, host and port) across both sources: a later URL of the same origin replaces the earlier one and moves it first. The newest 16 are kept, newest first. `id` is opaque and stays the same for an origin while the desktop runs; `url` is the URL as printed. An agent with no previews returns `previews: []`; an unknown agent returns `not_found` (`No agent <id>`). The list is not a liveness check: a server may have stopped since.
+
+**Not on the internet route.** `list_previews` answers as usual, but the phone couldn't reach the desktop's address: `open_preview` returns `unsupported` (`Previews are not available over Relay`) before any proxy starts.
 
 **Opening.** `open_preview` starts, or reuses, a proxy for that preview's origin on the address the bridge listens on (Tailscale or local network), at a port the system picks, and returns `url`: `http://<desktop-ipv4>:<port>/__osdy_preview?token=<base64url, 32 bytes>&next=<path>`, where `next` is the preview's path and query, percent-encoded (`/` when it has none). The phone opens it in the system browser as is. The token works once and only for 2 minutes; every `open_preview` mints a new one. A preview the agent doesn't have returns `not_found` (`No preview <id>`); a dev server that doesn't accept connections returns `not_ready` (`The dev server is not running`).
 

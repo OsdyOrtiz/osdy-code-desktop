@@ -553,9 +553,15 @@ pub fn set_route(route: Route, cx: &mut App) {
     }
 }
 
+/// The host of the saved relay link. The rest of the link is the relay's
+/// key, which is never shown again.
+pub fn relay_host(cx: &App) -> Option<String> {
+    let link = cx.try_global::<Bridge>()?.read(RELAY_KEY)?;
+    Some(Access::parse(link.as_str()?)?.host().to_owned())
+}
+
 /// Configuration's relay link: save it and, on the internet route while on,
 /// start again on it. `false`, changing nothing, when it isn't one.
-#[cfg_attr(not(test), expect(dead_code, reason = "its field comes with the page"))]
 pub fn set_relay_link(link: &str, cx: &mut App) -> bool {
     if Access::parse(link).is_none() {
         return false;

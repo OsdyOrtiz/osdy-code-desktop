@@ -29,7 +29,7 @@ use tungstenite::{HandshakeError, Message, WebSocket};
 
 use super::server::{
     Change, Connections, Identity, Link, PING_EVERY, ReadTimeout, Registration, SILENT_FOR, Shared,
-    TICK, Via, has_authenticated, idle, lock, now_ms, session, sha256_hex, sweep_uploads,
+    TICK, Via, cut_off, has_authenticated, idle, lock, now_ms, session, sha256_hex, sweep_uploads,
 };
 use crate::shared::data_dir;
 
@@ -322,6 +322,9 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // A frame the relay never finishes would keep its session reading.
+        let connections = self.connections.clone();
+        std::thread::spawn(move || cut_off(&connections));
     }
 }
 

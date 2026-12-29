@@ -21,25 +21,40 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Couldn't find this computer's local network address." => {
             "No se encontró la dirección de red local de esta computadora."
         }
-        "Install Osdy Code Go. Any internet connection works." => {
-            "Instalá Osdy Code Go. Sirve cualquier conexión a internet."
+        "Internet" => "Internet",
+        "Relay link" => "Enlace del puente",
+        "That isn't a relay link. Paste it whole, exactly as you got it." => {
+            "Eso no es un enlace del puente. Pegalo entero, tal como te llegó."
+        }
+        "Saved link: {host}. To change it, paste another one." => {
+            "Enlace guardado: {host}. Para cambiarlo, pegá otro."
+        }
+        "Everything you send is encrypted between your phone and this computer. The relay and whoever runs it can't read it; they only see IP addresses, times and sizes. Each computer keeps one phone." => {
+            "Todo lo que enviás va cifrado entre tu teléfono y esta computadora. El puente y quien lo administra no pueden leerlo; solo ven direcciones IP, horarios y tamaños. Cada computadora mantiene un solo teléfono."
+        }
+        "A paired phone can run commands on this computer from anywhere. If you lose it, revoke it below." => {
+            "Un teléfono vinculado puede ejecutar comandos en esta computadora desde cualquier lugar. Si lo perdés, revocalo más abajo."
+        }
+        "Install a version of Osdy Code Go that supports the internet route. It needs no VPN and no shared network." => {
+            "Instalá una versión de Osdy Code Go que admita la conexión por internet. No necesita VPN ni compartir la red."
+        }
+        "Your phone is connected now. To pair another one, close Osdy Code Go on it or revoke it below." => {
+            "Tu teléfono está conectado ahora. Para vincular otro, cerrá Osdy Code Go en ese teléfono o revocalo más abajo."
+        }
+        "Paste your relay link below to connect over the internet." => {
+            "Pegá abajo tu enlace del puente para conectar por internet."
         }
         "Connecting to the relay…" => "Conectando con el puente…",
-        "Save the relay link to connect over the internet." => {
-            "Guardá el enlace del puente para conectar por internet."
+        "Ready: waiting for your phone." => "Listo: esperando a tu teléfono.",
+        "Your phone is connected over the internet." => "Tu teléfono está conectado por internet.",
+        "The relay didn't accept this link's key. Ask whoever runs the relay for the current link and paste it below." => {
+            "El puente no aceptó la clave de este enlace. Pedile el enlace actual a quien administra el puente y pegalo abajo."
         }
-        "Connected to the relay, waiting for a phone." => {
-            "Conectado al puente, esperando un teléfono."
+        "Can't reach the relay. Check your internet connection; it keeps trying." => {
+            "No se puede llegar al puente. Revisá tu conexión a internet; se sigue intentando."
         }
-        "A phone is connected over the internet." => "Hay un teléfono conectado por internet.",
-        "The relay refused this link's key. Ask for the current link and save it." => {
-            "El puente rechazó la clave de este enlace. Pedí el enlace actual y guardalo."
-        }
-        "Couldn't connect to the relay. Trying again." => {
-            "No se pudo conectar con el puente. Se vuelve a intentar."
-        }
-        "Couldn't use this system's credential store" => {
-            "No se pudo usar el almacén de credenciales del sistema"
+        "Couldn't use this computer's password store ({error}). Turn Osdy Code Go off and on to try again." => {
+            "No se pudo usar el almacén de contraseñas de esta computadora ({error}). Apagá y prendé Osdy Code Go para volver a intentar."
         }
         "Over the internet this computer keeps one phone: if you allow this one, the one you paired before is revoked." => {
             "Por internet esta computadora mantiene un solo teléfono: si permitís este, se revoca el que vinculaste antes."

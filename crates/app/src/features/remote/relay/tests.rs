@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use tungstenite::handshake::server::{Request, Response};
 use tungstenite::protocol::frame::coding::CloseCode;
 
-use super::super::server::{Ask, INVENTORY_QUEUE, InventoryOp, InventoryReply, token_hash};
+use super::super::server::{
+    Ask, INVENTORY_QUEUE, InventoryOp, InventoryReply, relay_token_hash, token_hash,
+};
 use super::super::{FixtureFolder, devices};
 use super::*;
 
@@ -41,7 +43,7 @@ fn relay_folder(name: &str, noise: &[u8], admission: &str) -> FixtureFolder {
     let dir = FixtureFolder::new(name);
     let store = json!({"devices": [direct_device(),
         {"id": "r1", "name": "Old phone", "platform": "android",
-         "tokenSha256": token_hash("relay-token"), "pairedAtMs": 2,
+         "tokenSha256": relay_token_hash("relay-token"), "pairedAtMs": 2,
          "relay": {"noise": hex(noise), "admission": admission}}
     ]});
     std::fs::write(dir.join("remote-devices.json"), store.to_string()).unwrap();
@@ -376,12 +378,14 @@ fn a_qr_pairs_once_over_noise_and_binds_hello_to_that_phone() {
     assert_eq!(paired["result"]["desktop"]["name"], "Osdy's Mac");
     let saved = devices::read(&store).unwrap();
     assert_eq!(
-        saved.find(&token_hash(&token)).unwrap().relay,
+        saved.find(&relay_token_hash(&token)).unwrap().relay,
         Some(RelayKeys {
             noise: hex(&phone_key.public),
             admission: invited.clone(),
         })
     );
+    // A version without the relay looks only for this, on a direct route.
+    assert!(saved.find(&token_hash(&token)).is_none());
     // Requests reach the desktop; a preview's proxy is refused before it.
     phone.send(json!({"id": "2", "method": "list_agents"}));
     assert_eq!(
@@ -845,6 +849,48 @@ fn a_trickle_of_fragments_cannot_outlive_revocation() {
     };
     assert_eq!(closed, Some(4001));
     drop(relay);
+}
+
+#[test]
+fn an_unfinished_frame_cannot_outlive_turning_off() {
+    let phone_key = keypair();
+    let dir = relay_folder("relay-unfinished", &phone_key.public, &"11".repeat(32));
+    let (shared, _asked, _) = shared();
+    let keys = Keys::generate();
+    let (listener, access) = fake_relay();
+    let relay = Relay::start(access, keys.clone(), identity(&dir, &shared)).unwrap();
+    let (ws, _) = admit(&listener);
+    let mut phone = Phone::open(ws, &keys, &phone_key);
+    phone.send(hello("relay-token"));
+    assert_eq!(phone.reply()["result"]["device"]["id"], "r1");
+    let mut stream = phone.ws.get_ref().try_clone().unwrap();
+    // A binary frame declaring 1000 bytes, slowly.
+    stream.write_all(&[0x82, 126, 0x03, 0xE8]).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    std::thread::spawn(move || {
+        while writer.write_all(b"x").is_ok() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    drop(relay);
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buffer = [0; 1024];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                if !idle(&tungstenite::Error::Io(error)) {
+                    break;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "still reading the frame");
+    }
 }
 
 /// A TLS 1.2 server's messages up to its `ServerHelloDone`, with a

@@ -13,6 +13,7 @@ Osdy Code Desktop is a desktop app in Rust ([GPUI](https://www.gpui.rs) + gpui-k
 | Review a pull request, add a dependency, or change CI | [`security.md`](security.md) |
 | Know why something was decided | [`adr/`](adr/) |
 | Build the mobile app or change what the remote bridge speaks | [`remote-protocol.md`](remote-protocol.md) |
+| Use, understand or change the Internet route for phones | [`remote-relay.md`](remote-relay.md) |
 | Install or use the app | [`../README.md`](../README.md) |
 
 ## Quick map
@@ -39,5 +40,6 @@ crates/
 | [0004](adr/0004-native-mermaid-rendering.md) | Mermaid diagrams are drawn with merman's CLI, downloaded only when someone asks for it. |
 | [0005](adr/0005-remote-access-over-tailscale.md) | Phones follow and drive agents through a bridge that listens on Tailscale by default, paired by a one-time QR. |
 | [0008](adr/0008-local-network-access.md) | The bridge can listen on the local network instead, unencrypted, when the user picks that route. |
+| [0010](adr/0010-internet-relay-on-cloudflare.md) | Phones can reach the computer over the internet through a relay on Cloudflare that can't read what passes. |
 
 For an AI agent or someone new, the short entry point is [`../AGENTS.md`](../AGENTS.md).

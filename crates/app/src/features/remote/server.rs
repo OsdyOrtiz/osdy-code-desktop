@@ -646,6 +646,13 @@ pub fn token_hash(token: &str) -> String {
     sha256_hex(token.as_bytes())
 }
 
+/// What is kept for a token paired over the relay: never equal to a
+/// [`token_hash`], so versions that don't know the relay, which compare only
+/// that, can't take the token on a direct route.
+pub(super) fn relay_token_hash(token: &str) -> String {
+    format!("relay:{}", token_hash(token))
+}
+
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest as _, Sha256};
     Sha256::digest(bytes)
@@ -695,9 +702,15 @@ fn accept(
         }
     }
     drop(listener);
-    if !lock(&connections).is_empty() {
+    cut_off(&connections);
+}
+
+/// End the connections a stopped route leaves, after giving their workers a
+/// chance to say goodbye.
+pub(super) fn cut_off(connections: &Connections) {
+    if !lock(connections).is_empty() {
         std::thread::sleep(GRACE);
-        for conn in lock(&connections).values() {
+        for conn in lock(connections).values() {
             let _ = conn.stream.shutdown(Shutdown::Both);
         }
     }
@@ -957,7 +970,6 @@ pub(super) fn session(
             // A frame after the deadline doesn't get to say hello.
             Ok(Message::Text(_)) if device.is_none() && accepted.elapsed() >= HELLO_WITHIN => {}
             Ok(Message::Text(text)) => {
-                heard = Instant::now();
                 let opening = device.is_none();
                 let Some(answered) = answer(
                     text.as_str(),
@@ -1934,7 +1946,10 @@ fn pair(
         id: device_id.clone(),
         name: phone.name,
         platform: phone.platform,
-        token_sha256: token_hash(&token),
+        token_sha256: match via {
+            Via::Direct => token_hash(&token),
+            Via::Relay { .. } => relay_token_hash(&token),
+        },
         paired_at_ms: now_ms(),
         last_seen_ms: None,
         expo_token: None,
@@ -1975,7 +1990,10 @@ fn pair(
 /// paired: over the relay, only with that phone's Noise key.
 fn paired(store: Option<&Path>, token: &str, via: Via) -> Option<String> {
     let devices = super::devices::read(store?).ok()?;
-    let device = devices.find(&token_hash(token))?;
+    let device = devices.find(&match via {
+        Via::Direct => token_hash(token),
+        Via::Relay { .. } => relay_token_hash(token),
+    })?;
     let allowed = match (via, &device.relay) {
         (Via::Direct, None) => true,
         (Via::Relay { phone, .. }, Some(keys)) => {
@@ -6557,18 +6575,20 @@ mod tests {
 
     #[test]
     fn a_token_paired_over_the_relay_is_refused_directly() {
-        let dir = folder("relay-direct");
-        let store = json!({"devices": [{
-            "id": "r1", "name": "Pixel 9", "platform": "android",
-            "tokenSha256": token_hash("relay-token"), "pairedAtMs": 2,
-            "relay": {"noise": "ab".repeat(32), "admission": "cd".repeat(32)}
-        }]});
-        std::fs::write(dir.join("remote-devices.json"), store.to_string()).unwrap();
-        let server = start(&dir);
-        let mut client = connect(&server);
-        send(&mut client, hello("relay-token"));
-        assert_eq!(reply(&mut client)["error"]["code"], "unauthorized");
-        assert_eq!(closed_with(&mut client), CloseCode::from(4001));
+        for hash in [relay_token_hash("relay-token"), token_hash("relay-token")] {
+            let dir = folder("relay-direct");
+            let store = json!({"devices": [{
+                "id": "r1", "name": "Pixel 9", "platform": "android",
+                "tokenSha256": hash, "pairedAtMs": 2,
+                "relay": {"noise": "ab".repeat(32), "admission": "cd".repeat(32)}
+            }]});
+            std::fs::write(dir.join("remote-devices.json"), store.to_string()).unwrap();
+            let server = start(&dir);
+            let mut client = connect(&server);
+            send(&mut client, hello("relay-token"));
+            assert_eq!(reply(&mut client)["error"]["code"], "unauthorized");
+            assert_eq!(closed_with(&mut client), CloseCode::from(4001));
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ use gentle_core::usage::time::{DAY, civil_from_days};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,23 +24,120 @@ use crate::shared::ui;
 /// The latest Osdy Code Go release; its APK is attached there.
 const OSDY_CODE_GO_APK: &str = "https://github.com/OsdyOrtiz/osdy-code-go/releases/latest";
 
-pub(super) fn render(apk_qr: Option<Arc<RenderImage>>, cx: &mut Context<SettingsView>) -> Div {
+/// The internet route's relay link and its Save. The link holds the relay's
+/// key, so a saved one is never shown again: only its host.
+pub(in crate::features::settings) struct RelayField {
+    input: Entity<InputState>,
+    /// The last Save had something that isn't a relay link.
+    invalid: bool,
+    _input: Subscription,
+}
+
+impl RelayField {
+    pub(in crate::features::settings) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://relay.example.com/#…"));
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save(window, cx);
+                }
+            });
+        Self {
+            input,
+            invalid: false,
+            _input: subscription,
+        }
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let link = self.input.read(cx).value();
+        self.invalid = !remote::set_relay_link(&link, cx);
+        if !self.invalid {
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+}
+
+impl Render for RelayField {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let saved = remote::relay_host(cx);
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .text_color(ui::fg())
+                            .child(t("Relay link")),
+                    )
+                    .child(
+                        ui::field()
+                            .flex_1()
+                            .min_w_0()
+                            .h(rems(30. / 16.))
+                            .child(Input::new(&self.input).appearance(false).small()),
+                    )
+                    .child(
+                        div().debug_selector(|| "remote-relay-save".into()).child(
+                            Button::new("remote-relay-save")
+                                .small()
+                                .primary()
+                                .label(t("Save"))
+                                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                        ),
+                    ),
+            )
+            .when(self.invalid, |field| {
+                field.child(
+                    div()
+                        .debug_selector(|| "remote-relay-error".into())
+                        .text_xs()
+                        .text_color(ui::danger())
+                        .child(t(
+                            "That isn't a relay link. Paste it whole, exactly as you got it.",
+                        )),
+                )
+            })
+            .when_some(saved, |field, host| {
+                field.child(
+                    div().text_xs().text_color(ui::faint()).child(
+                        t("Saved link: {host}. To change it, paste another one.")
+                            .replace("{host}", &host),
+                    ),
+                )
+            })
+    }
+}
+
+pub(super) fn render(
+    apk_qr: Option<Arc<RenderImage>>,
+    relay: &Entity<RelayField>,
+    cx: &mut Context<SettingsView>,
+) -> Div {
     let enabled = remote::enabled(cx);
     let status = remote::status(cx);
     let route = remote::route(cx);
-    let ready = matches!(
-        status,
-        Status::Listening(_) | Status::Relay(RelayStatus::Waiting)
-    );
     v_flex()
         .gap_3()
-        .child(hero(enabled, route, &status, cx))
-        .child(pairing(ready, route, apk_qr, cx))
+        .child(hero(enabled, route, &status, relay, cx))
+        .child(pairing(&status, route, apk_qr, cx))
         .child(paired_phones(cx))
 }
 
 /// The bridge at a glance: what it is, whether it listens, and its switch.
-fn hero(enabled: bool, route: Route, status: &Status, cx: &mut Context<SettingsView>) -> Div {
+fn hero(
+    enabled: bool,
+    route: Route,
+    status: &Status,
+    relay: &Entity<RelayField>,
+    cx: &mut Context<SettingsView>,
+) -> Div {
     let (label, color) = status_badge(status);
     let dot = div()
         .size(rems(8. / 16.))
@@ -114,12 +212,12 @@ fn hero(enabled: bool, route: Route, status: &Status, cx: &mut Context<SettingsV
                 )
                 .child(div().min_w_0().child(status_text(status, route))),
         )
-        .child(route_choice(route))
+        .child(route_choice(route, relay))
 }
 
 /// The route phones take, and who can reach the bridge through it.
-fn route_choice(route: Route) -> Div {
-    let routes = [Route::Tailscale, Route::Lan];
+fn route_choice(route: Route, relay: &Entity<RelayField>) -> Div {
+    let routes = [Route::Tailscale, Route::Lan, Route::Relay];
     v_flex()
         .gap_3()
         .child(
@@ -135,7 +233,7 @@ fn route_choice(route: Route) -> Div {
                 .child(
                     ui::segmented(
                         "remote-access-route",
-                        &[t("Tailscale"), t("Local network")],
+                        &[t("Tailscale"), t("Local network"), t("Internet")],
                         routes.iter().position(|choice| *choice == route),
                         move |index, _, cx| remote::set_route(routes[*index], cx),
                     )
@@ -143,26 +241,49 @@ fn route_choice(route: Route) -> Div {
                 ),
         )
         .child(match route {
-            Route::Tailscale => h_flex()
-                .items_start()
-                .gap_2()
-                .p_3()
-                .rounded_lg()
-                .bg(ui::well())
-                .child(
-                    Icon::new(IconName::ShieldCheck)
-                        .small()
-                        .text_color(ui::success()),
-                )
-                .child(div().flex_1().min_w_0().text_xs().text_color(ui::muted()).child(t(
-                    "Osdy Code Go connects through Tailscale: this computer listens only on its Tailscale address, never on your network or the internet.",
-                ))),
+            Route::Tailscale => safe_note(t(
+                "Osdy Code Go connects through Tailscale: this computer listens only on its Tailscale address, never on your network or the internet.",
+            )),
             Route::Lan => warning_note(t(
                 "The connection isn't encrypted: anyone on this network could capture a phone's key and control this computer. Use it only on a network you trust.",
             ))
             .debug_selector(|| "remote-lan-warning".into()),
-            Route::Relay => div(),
+            Route::Relay => v_flex()
+                .gap_3()
+                .child(relay.clone())
+                .child(safe_note(t(
+                    "Everything you send is encrypted between your phone and this computer. The relay and whoever runs it can't read it; they only see IP addresses, times and sizes. Each computer keeps one phone.",
+                )))
+                .child(
+                    warning_note(t(
+                        "A paired phone can run commands on this computer from anywhere. If you lose it, revoke it below.",
+                    ))
+                    .debug_selector(|| "remote-relay-warning".into()),
+                ),
         })
+}
+
+/// A quiet box with a shield and its text.
+fn safe_note(text: &'static str) -> Div {
+    h_flex()
+        .items_start()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .bg(ui::well())
+        .child(
+            Icon::new(IconName::ShieldCheck)
+                .small()
+                .text_color(ui::success()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(text),
+        )
 }
 
 /// A tinted box with a warning sign and its text.
@@ -198,19 +319,41 @@ fn first_step(route: Route) -> &'static str {
         Route::Lan => {
             t("Install Osdy Code Go and join the same Wi-Fi or network as this computer.")
         }
-        Route::Relay => t("Install Osdy Code Go. Any internet connection works."),
+        Route::Relay => t(
+            "Install a version of Osdy Code Go that supports the internet route. It needs no VPN and no shared network.",
+        ),
+    }
+}
+
+/// Whether a phone can pair now.
+fn can_pair(status: &Status) -> bool {
+    matches!(
+        status,
+        Status::Listening(_) | Status::Relay(RelayStatus::Waiting)
+    )
+}
+
+/// What to do first when no phone can pair.
+fn pair_hint(status: &Status) -> Option<&'static str> {
+    match status {
+        _ if can_pair(status) => None,
+        Status::Relay(RelayStatus::Connected) => Some(t(
+            "Your phone is connected now. To pair another one, close Osdy Code Go on it or revoke it below.",
+        )),
+        // The status above already says what is missing.
+        Status::Relay(_) => None,
+        _ => Some(t("Turn on Osdy Code Go first.")),
     }
 }
 
 fn pairing(
-    ready: bool,
+    status: &Status,
     route: Route,
     apk_qr: Option<Arc<RenderImage>>,
     cx: &mut Context<SettingsView>,
 ) -> Div {
     let section = section(IconName::Scan, t("Pair a phone"));
     let Some(url) = remote::pairing_url(cx).map(str::to_owned) else {
-        let relay_on = remote::enabled(cx) && route == Route::Relay;
         let steps = [
             first_step(route),
             t("Press Pair a phone to show a one-time code."),
@@ -234,7 +377,7 @@ fn pairing(
                             .primary()
                             .icon(Icon::new(IconName::Scan))
                             .label(t("Pair a phone"))
-                            .disabled(!ready)
+                            .disabled(!can_pair(status))
                             .on_click(cx.listener(|_, _, _, cx| remote::open_pairing(cx))),
                     )
                     .child(
@@ -256,13 +399,13 @@ fn pairing(
                                 cx.notify();
                             })),
                     )
-                    // On the internet route the status says what is missing.
-                    .when(!ready && !relay_on, |row| {
+                    .when_some(pair_hint(status), |row, hint| {
                         row.child(
                             div()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(ui::faint())
-                                .child(t("Turn on Osdy Code Go first.")),
+                                .child(hint),
                         )
                     }),
             )
@@ -650,19 +793,21 @@ fn status_text(status: &Status, route: Route) -> String {
             format!("{why} {}", t("Looking again every 30 seconds."))
         }
         Status::Relay(relay) => match relay {
-            RelayStatus::NoLink => t("Save the relay link to connect over the internet."),
+            RelayStatus::NoLink => t("Paste your relay link below to connect over the internet."),
             RelayStatus::Connecting => t("Connecting to the relay…"),
-            RelayStatus::Waiting => t("Connected to the relay, waiting for a phone."),
-            RelayStatus::Connected => t("A phone is connected over the internet."),
-            RelayStatus::Refused => {
-                t("The relay refused this link's key. Ask for the current link and save it.")
+            RelayStatus::Waiting => t("Ready: waiting for your phone."),
+            RelayStatus::Connected => t("Your phone is connected over the internet."),
+            RelayStatus::Refused => t(
+                "The relay didn't accept this link's key. Ask whoever runs the relay for the current link and paste it below.",
+            ),
+            RelayStatus::Unreachable => {
+                t("Can't reach the relay. Check your internet connection; it keeps trying.")
             }
-            RelayStatus::Unreachable => t("Couldn't connect to the relay. Trying again."),
             RelayStatus::Unavailable(error) => {
-                return format!(
-                    "{}: {error}",
-                    t("Couldn't use this system's credential store")
-                );
+                return t(
+                    "Couldn't use this computer's password store ({error}). Turn Osdy Code Go off and on to try again.",
+                )
+                .replace("{error}", error);
             }
         }
         .to_owned(),
@@ -671,67 +816,251 @@ fn status_text(status: &Status, route: Route) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+    use std::sync::{Arc, Mutex};
+
+    use gpui::{
+        DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout, NoopTextSystem,
+        PlatformTextSystem, RenderGlyphParams, TestDispatcher, TextRenderingMode,
+    };
     use gpui_kit::{
-        Context, IntoElement, Modifiers, ParentElement as _, Render, Styled as _, TestAppContext,
-        VisualTestContext, Window, div, point, px,
+        AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers, ParentElement as _,
+        Pixels, Render, Size, Styled as _, TestAppContext, VisualTestContext, Window, div, point,
+        px,
     };
     use serde_json::json;
 
-    use super::{Missing, Route, Status, first_step, remote, route_choice, status_text};
+    use super::{
+        Missing, RelayField, RelayStatus, Route, Status, first_step, pair_hint, remote,
+        route_choice, status_text,
+    };
 
-    struct ChoiceHost;
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd-_8";
+
+    struct ChoiceHost {
+        relay: Entity<RelayField>,
+    }
 
     impl Render for ChoiceHost {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div().w(px(700.)).child(route_choice(remote::route(cx)))
+            div()
+                .w(px(900.))
+                .child(route_choice(remote::route(cx), &self.relay))
         }
     }
 
+    fn choice(cx: &mut TestAppContext) -> (Entity<RelayField>, &mut VisualTestContext) {
+        let mut relay = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let field = cx.new(|cx| RelayField::new(window, cx));
+            relay = Some(field.clone());
+            let host = cx.new(|_| ChoiceHost { relay: field });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        (relay.unwrap(), cx)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn settings(dir: &std::path::Path) -> serde_json::Value {
+        let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        serde_json::from_str(&saved).unwrap()
+    }
+
     #[gpui::test]
-    fn choosing_the_local_network_saves_it_and_warns(cx: &mut TestAppContext) {
+    fn each_route_is_saved_with_only_its_own_note(cx: &mut TestAppContext) {
         let dir = cx.update(|cx| {
             gpui_kit::init(cx);
             remote::install_test_bridge(json!({}), cx)
         });
-        let (_, cx) = cx.add_window_view(|_, _| ChoiceHost);
-        let draw = |cx: &mut VisualTestContext| {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            (
-                cx.debug_bounds("remote-access-route").expect("the choice"),
-                cx.debug_bounds("remote-lan-warning").is_some(),
-            )
+        let (_, cx) = choice(cx);
+        let shown = |cx: &mut VisualTestContext| {
+            draw(cx);
+            [
+                "remote-lan-warning",
+                "remote-relay-warning",
+                "remote-relay-save",
+            ]
+            .map(|selector| cx.debug_bounds(selector).is_some())
         };
-        let (choice, warned) = draw(cx);
-        assert!(!warned, "Tailscale must not warn");
+        assert_eq!(shown(cx), [false; 3], "Tailscale must not warn");
 
-        let at = point(choice.right() - px(12.), choice.center().y);
-        cx.simulate_click(at, Modifiers::none());
-        assert_eq!(cx.read(remote::route), Route::Lan);
-        let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
-        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
-        assert_eq!(saved, json!({"remoteAccessRoute": "lan"}));
-        let (choice, warned) = draw(cx);
-        assert!(warned, "the local network must warn");
+        for (route, saved, expected) in [
+            (Route::Lan, "lan", [true, false, false]),
+            (Route::Relay, "relay", [false, true, true]),
+            (Route::Tailscale, "tailscale", [false; 3]),
+        ] {
+            let choice = cx.debug_bounds("remote-access-route").expect("the choice");
+            let x = match route {
+                Route::Tailscale => choice.left() + px(12.),
+                Route::Lan => choice.center().x,
+                Route::Relay => choice.right() - px(12.),
+            };
+            cx.simulate_click(point(x, choice.center().y), Modifiers::none());
+            assert_eq!(cx.read(remote::route), route);
+            assert_eq!(settings(&dir), json!({"remoteAccessRoute": saved}));
+            assert_eq!(shown(cx), expected, "{route:?}");
+        }
+    }
 
-        let at = point(choice.left() + px(12.), choice.center().y);
-        cx.simulate_click(at, Modifiers::none());
-        assert_eq!(cx.read(remote::route), Route::Tailscale);
-        assert!(!draw(cx).1, "back on Tailscale");
+    /// Records every line of text the windows of a test lay out.
+    struct Recorder(NoopTextSystem, Mutex<Vec<String>>);
+
+    impl PlatformTextSystem for Recorder {
+        fn layout_line(&self, text: &str, size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.1.lock().unwrap().push(text.to_owned());
+            self.0.layout_line(text, size, runs)
+        }
+
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            self.0.add_fonts(fonts)
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.0.all_font_names()
+        }
+
+        fn font_id(&self, font: &Font) -> anyhow::Result<FontId> {
+            self.0.font_id(font)
+        }
+
+        fn font_metrics(&self, font: FontId) -> FontMetrics {
+            self.0.font_metrics(font)
+        }
+
+        fn typographic_bounds(&self, font: FontId, glyph: GlyphId) -> anyhow::Result<Bounds<f32>> {
+            self.0.typographic_bounds(font, glyph)
+        }
+
+        fn advance(&self, font: FontId, glyph: GlyphId) -> anyhow::Result<Size<f32>> {
+            self.0.advance(font, glyph)
+        }
+
+        fn glyph_for_char(&self, font: FontId, ch: char) -> Option<GlyphId> {
+            self.0.glyph_for_char(font, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            glyph: &RenderGlyphParams,
+        ) -> anyhow::Result<Bounds<DevicePixels>> {
+            self.0.glyph_raster_bounds(glyph)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            glyph: &RenderGlyphParams,
+            bounds: Bounds<DevicePixels>,
+        ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.0.rasterize_glyph(glyph, bounds)
+        }
+
+        fn recommended_rendering_mode(&self, font: FontId, size: Pixels) -> TextRenderingMode {
+            self.0.recommended_rendering_mode(font, size)
+        }
+    }
+
+    #[test]
+    fn saving_a_relay_link_shows_only_its_host_and_a_wrong_one_changes_nothing() {
+        let recorder = Arc::new(Recorder(NoopTextSystem::new(), Mutex::default()));
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, recorder.clone());
+        let before = json!({
+            "remoteAccessRoute": "relay",
+            "remoteAccessRelay": format!("https://old.example.com/#{KEY}"),
+        });
+        let dir = cx.update(|cx| {
+            gpui_kit::init(cx);
+            remote::install_test_bridge(before.clone(), cx)
+        });
+        let (field, cx) = choice(&mut cx);
+        let input = field.read_with(cx, |field, _| field.input.clone());
+        let value =
+            |cx: &mut VisualTestContext| input.read_with(cx, |input, _| input.value().to_string());
+        // Everything the page draws, in a new window so none of it is cached.
+        let drawn = |cx: &mut VisualTestContext| {
+            recorder.1.lock().unwrap().clear();
+            draw(choice(cx).1);
+            recorder.1.lock().unwrap().join("\n")
+        };
+        let page = drawn(cx);
+        assert!(page.contains("old.example.com"), "{page}");
+        assert!(!page.contains(&KEY[..12]), "{page}");
+        assert_eq!(value(cx), "");
+
+        // Whether Save left an error on the page.
+        let save = |text: &str, enter: bool, cx: &mut VisualTestContext| {
+            input.update_in(cx, |input, window, cx| {
+                input.set_value(text.to_owned(), window, cx);
+                input.focus(window, cx);
+            });
+            draw(cx);
+            if enter {
+                cx.simulate_keystrokes("enter");
+            } else {
+                let button = cx.debug_bounds("remote-relay-save").expect("Save");
+                cx.simulate_click(button.center(), Modifiers::none());
+            }
+            draw(cx);
+            cx.debug_bounds("remote-relay-error").is_some()
+        };
+        for wrong in ["https://new.example.com", ""] {
+            assert!(save(wrong, false, cx), "{wrong:?} must show its error");
+            assert_eq!(settings(&dir), before);
+        }
+        for (host, enter) in [("new.example.com:8443", false), ("last.example.com", true)] {
+            let link = format!("https://{host}/#{KEY}");
+            assert!(!save(&format!(" {link} "), enter, cx), "a valid link");
+            assert_eq!(
+                settings(&dir),
+                json!({"remoteAccessRoute": "relay", "remoteAccessRelay": link})
+            );
+            assert_eq!(value(cx), "", "the saved link stays in the field");
+            let page = drawn(cx);
+            assert!(page.contains(host), "{page}");
+            assert!(!page.contains(&KEY[..12]), "{page}");
+        }
+        cx.simulate_keystrokes("cmd-z ctrl-z");
+        assert_eq!(value(cx), "", "undo brings the link back");
+    }
+
+    #[test]
+    fn a_connected_phone_explains_why_another_cannot_pair() {
+        let relay = |status| pair_hint(&Status::Relay(status));
+        let hint = relay(RelayStatus::Connected).expect("a hint while connected");
+        assert!(hint.contains("close Osdy Code Go"), "{hint}");
+        // The status itself says what is missing, or nothing is.
+        for status in [
+            RelayStatus::NoLink,
+            RelayStatus::Connecting,
+            RelayStatus::Waiting,
+            RelayStatus::Refused,
+            RelayStatus::Unreachable,
+            RelayStatus::Unavailable("locked".into()),
+        ] {
+            assert_eq!(relay(status.clone()), None, "{status:?}");
+        }
+        assert_eq!(pair_hint(&Status::Off), Some("Turn on Osdy Code Go first."));
+        let listening = Status::Listening("192.168.1.20:47615".parse().unwrap());
+        assert_eq!(pair_hint(&listening), None);
     }
 
     #[test]
     fn the_texts_name_only_the_active_route() {
         let missing = |route| match route {
-            Route::Tailscale => Missing::NotInstalled,
-            Route::Lan | Route::Relay => Missing::NoLocalAddress,
+            Route::Tailscale => Status::Waiting(Missing::NotInstalled),
+            Route::Lan => Status::Waiting(Missing::NoLocalAddress),
+            Route::Relay => Status::Relay(RelayStatus::NoLink),
         };
         let texts = |route| {
             [
                 first_step(route).to_owned(),
                 status_text(&Status::Starting, route),
-                status_text(&Status::Waiting(missing(route)), route),
+                status_text(&missing(route), route),
             ]
         };
         assert!(

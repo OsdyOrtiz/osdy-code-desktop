@@ -98,6 +98,8 @@ pub struct SettingsView {
     pair_deny_focus: FocusHandle,
     /// Configuration › Devices: the QR to the Osdy Code Go release, while shown.
     apk_qr: Option<std::sync::Arc<gpui_kit::RenderImage>>,
+    /// Configuration › Devices: the internet route's link.
+    remote_relay: Entity<pages::remote::RelayField>,
     before_pair_modal: Option<FocusHandle>,
     /// Notification configuration write feedback.
     notifications: notifications::NotificationUiState,
@@ -235,6 +237,7 @@ impl SettingsView {
             }),
             compact_categories_open: false,
             apk_qr: None,
+            remote_relay: cx.new(|cx| pages::remote::RelayField::new(window, cx)),
             snapshot: None,
             package,
             _load: Task::ready(()),

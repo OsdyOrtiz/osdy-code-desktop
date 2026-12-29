@@ -143,7 +143,7 @@ impl SettingsPage {
                 "emulators emuladores simulators simuladores device discovery android emulator ios simulator switches node ffmpeg sdk agent access browser browsers web page pages link links url open external default system safari chrome chromium canary arc dia firefox zen librewolf brave edge opera vivaldi orion inside app"
             }
             Self::RemoteAccess => {
-                "devices device dispositivos remote access phone phones paired mobile osdy code go tailscale lan wifi local network bridge qr pair pairing acceso remoto celular móvil vincular"
+                "devices device dispositivos remote access phone phones paired mobile osdy code go tailscale lan wifi local network internet relay link puente enlace bridge qr pair pairing acceso remoto celular móvil vincular"
             }
             Self::Integrations => {
                 "mcp servers maestro ui testing codegraph useful extras útiles music gentle stream player instruments soundfont external tools integrations"
