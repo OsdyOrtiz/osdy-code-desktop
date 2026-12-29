@@ -2,18 +2,18 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use gentle_core::office::{
     Face, Frames, Hair, Look, Top,
-    world::{CLOTH, CastMember, Characters, HAIR, MAX_NAME, Role, SKIN},
+    world::{CLOTH, CastMember, Characters, HAIR, Lineup, MAX_NAME, Role, SKIN},
 };
 use gpui::TestAppContext;
 // Not `super::*`: it would bring GPUI's own `test` attribute.
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, Modifiers, Point, VisualTestContext, WindowBounds,
-    WindowOptions, px, size,
+    AppContext as _, Bounds, Entity, Modifiers, Point, ScrollDelta, ScrollEvent, VisualTestContext,
+    WindowBounds, WindowOptions, point, px, size,
 };
 
+use super::super::Cast;
 use super::{
     CharacterCreator, CreatorEvent, FACES, FRAMES, HAIRS, TOPS, load, make_woman, random_look,
-    teammate_label,
 };
 
 struct Scratch(PathBuf);
@@ -56,15 +56,43 @@ impl Drop for Scratch {
     }
 }
 
-type Events = Rc<RefCell<Vec<Option<(Option<Characters>, Option<usize>)>>>>;
+/// The characters and lineup of a save.
+type Saved = (Option<Characters>, Option<Lineup>);
+type Events = Rc<RefCell<Vec<Option<Saved>>>>;
 
 const WORKER: CastMember = CastMember::Role(Role::Worker);
+/// Who every session starts with.
+const TEAM: [CastMember; 5] = [
+    CastMember::Role(Role::Explorer),
+    WORKER,
+    CastMember::Role(Role::Verifier),
+    CastMember::Role(Role::Reviewer),
+    CastMember::Role(Role::Other),
+];
 
-/// A creator in its own window and what it emits: `None` is a cancel.
+const SESSION: &str = "one";
+
+fn lineup(boss: usize, teammates: [CastMember; 5]) -> Lineup {
+    let boss = CastMember::Boss(boss);
+    Lineup { boss, teammates }
+}
+
+/// Another window's choice for the session.
+fn chosen_elsewhere(lineup: Lineup, cx: &mut VisualTestContext) {
+    TestAppContext::update(cx, |cx| {
+        cx.set_global(Cast {
+            characters: Characters::default(),
+            lineups: [(SESSION.to_owned(), lineup)].into(),
+        })
+    });
+}
+
+/// A creator in its own window and what it emits: `None` is a cancel. The
+/// session has the original teammates and `boss`.
 fn open(
     scratch: &Scratch,
     member: CastMember,
-    boss: Option<usize>,
+    boss: usize,
     width: f32,
     cx: &mut TestAppContext,
 ) -> (Entity<CharacterCreator>, Events, VisualTestContext) {
@@ -85,7 +113,9 @@ fn open(
             ..Default::default()
         };
         let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
-            let creator = cx.new(|cx| CharacterCreator::new(path, member, boss, window, cx));
+            let creator = cx.new(|cx| {
+                CharacterCreator::new(path, member, SESSION.into(), lineup(boss, TEAM), window, cx)
+            });
             view = Some(creator.clone());
             cx.new(|cx| gpui_kit::base::Root::new(creator, window, cx))
         })
@@ -94,8 +124,8 @@ fn open(
         let log = events.clone();
         cx.subscribe(&view, move |_, event, _| {
             log.borrow_mut().push(match event {
-                CreatorEvent::Saved { characters, boss } => {
-                    Some((characters.as_deref().cloned(), *boss))
+                CreatorEvent::Saved { characters, lineup } => {
+                    Some((characters.as_deref().cloned(), *lineup))
                 }
                 CreatorEvent::Cancelled => None,
             });
@@ -119,7 +149,7 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 #[gpui::test]
 fn office_creator_saves_every_part_of_a_teammate_for_all_sessions(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
-    let (_, events, mut cx) = open(&scratch, WORKER, Some(1), 1400., cx);
+    let (_, events, mut cx) = open(&scratch, WORKER, 1, 1400., cx);
     click("creator-name", &mut cx);
     cx.simulate_input("s ");
     for choice in [
@@ -157,7 +187,7 @@ fn office_creator_saves_every_part_of_a_teammate_for_all_sessions(cx: &mut TestA
         cap: true,
         frames: Frames::Dark,
     };
-    assert_eq!(*events.borrow(), [Some((Some(expected.clone()), Some(1)))]);
+    assert_eq!(*events.borrow(), [Some((Some(expected.clone()), None))]);
     assert_eq!(load(Some(&scratch.file())), expected);
     assert_eq!(scratch.files(), ["office-characters.json"]);
 }
@@ -165,18 +195,31 @@ fn office_creator_saves_every_part_of_a_teammate_for_all_sessions(cx: &mut TestA
 #[gpui::test]
 fn office_creator_offers_the_new_hair_clothes_and_glasses(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
-    // A ninth boss, after the eight there were.
-    let (_, _, mut cx) = open(&scratch, CastMember::Boss(8), None, 1400., cx);
+    // The ninth boss of an earlier version, now a teammate.
+    let (_, _, mut cx) = open(&scratch, CastMember::Boss(8), 0, 1400., cx);
     for choice in [
         "creator-hair-11",
         "creator-face-5",
         "creator-top-11",
         "creator-detail-color-0",
-        "creator-frames-3",
-        "creator-save",
     ] {
         click(choice, &mut cx);
     }
+    // The last options are below the edge: scroll to them.
+    let options = cx.debug_bounds("creator-detail-color-0").unwrap().center();
+    cx.simulate_event(ScrollEvent {
+        position: options,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let (frames, save) = (
+        cx.debug_bounds("creator-frames-3").unwrap(),
+        cx.debug_bounds("creator-save").unwrap(),
+    );
+    assert!(frames.bottom() <= save.top(), "{frames:?} {save:?}");
+    click("creator-frames-3", &mut cx);
+    click("creator-save", &mut cx);
     let saved = load(Some(&scratch.file()));
     assert_eq!(
         *saved.look(CastMember::Boss(8)),
@@ -194,21 +237,6 @@ fn office_creator_offers_the_new_hair_clothes_and_glasses(cx: &mut TestAppContex
     assert!(cx.debug_bounds("creator-frames-3").is_none());
 }
 
-/// Not by role: anyone can do any subagent's work.
-#[test]
-fn office_creator_numbers_the_five_teammates() {
-    assert_eq!(
-        Role::ALL.map(teammate_label),
-        [
-            "Teammate 1",
-            "Teammate 2",
-            "Teammate 3",
-            "Teammate 4",
-            "Teammate 5"
-        ]
-    );
-}
-
 /// Every original character can be put together again in the creator.
 #[test]
 fn office_creator_has_every_part_the_original_characters_wear() {
@@ -224,14 +252,14 @@ fn office_creator_has_every_part_the_original_characters_wear() {
 #[gpui::test]
 fn office_creator_chooses_and_edits_another_boss(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
-    let (view, events, mut cx) = open(&scratch, CastMember::Boss(0), Some(0), 1400., cx);
+    let (view, events, mut cx) = open(&scratch, CastMember::Boss(0), 0, 1400., cx);
     assert!(cx.debug_bounds("creator-use-boss").is_none());
     // Looking at another boss doesn't give it the session.
     click("creator-boss-4", &mut cx);
-    assert_eq!(view.read_with(&cx, |v, _| v.boss), Some(0));
+    assert_eq!(view.read_with(&cx, |v, _| v.lineup), lineup(0, TEAM));
     click("creator-use-boss", &mut cx);
     click("creator-save", &mut cx);
-    assert_eq!(*events.borrow(), [Some((None, Some(4)))]);
+    assert_eq!(*events.borrow(), [Some((None, Some(lineup(4, TEAM))))]);
     assert!(!scratch.file().exists(), "no character changed");
 
     click("creator-man", &mut cx);
@@ -239,11 +267,12 @@ fn office_creator_chooses_and_edits_another_boss(cx: &mut TestAppContext) {
     click("creator-save", &mut cx);
     let saved = load(Some(&scratch.file()));
     assert!(saved.bosses[4].cap);
-    assert_eq!(events.borrow()[1], Some((Some(saved), Some(4))));
+    let edited = Some((Some(saved), None));
+    assert_eq!(events.borrow()[1], edited);
 }
 
 #[gpui::test]
-fn office_creator_assigns_the_ninth_boss_without_rewriting_older_looks(cx: &mut TestAppContext) {
+fn office_creator_assigns_former_bosses_without_rewriting_older_looks(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
     let legacy = r#"{
         "version": 1, "roles": {},
@@ -257,24 +286,36 @@ fn office_creator_assigns_the_ninth_boss_without_rewriting_older_looks(cx: &mut 
     }"#;
     scratch.write(legacy);
     let old = CastMember::Boss(7);
-    let (_, events, mut cx) = open(&scratch, old, Some(7), 1400., cx);
+    let (_, events, mut cx) = open(&scratch, old, 0, 1400., cx);
+    // Both were bosses when the file was saved.
+    click("creator-replace-0", &mut cx);
     click("creator-boss-8", &mut cx);
-    click("creator-use-boss", &mut cx);
+    click("creator-replace-4", &mut cx);
     click("creator-save", &mut cx);
-    assert_eq!(*events.borrow(), [Some((None, Some(8)))]);
+    let mut team = TEAM;
+    (team[0], team[4]) = (old, CastMember::Boss(8));
+    assert_eq!(*events.borrow(), [Some((None, Some(lineup(0, team))))]);
     assert_eq!(std::fs::read(scratch.file()).unwrap(), legacy.as_bytes());
     let saved = load(Some(&scratch.file()));
     assert_eq!(saved.name(old), "Mara");
     assert!(saved.look(old).glasses);
     assert_eq!(saved.look(old).frames, Frames::Dark);
+
+    // Editing one as a teammate keeps the other as it was saved.
+    click("creator-accessory-2", &mut cx);
+    click("creator-save", &mut cx);
+    let mut expected = saved;
+    expected.look_mut(CastMember::Boss(8)).cap = true;
+    assert_eq!(load(Some(&scratch.file())), expected);
+    let edited = Some((Some(expected), None));
+    assert_eq!(events.borrow()[1], edited);
 }
 
 #[gpui::test]
 fn office_creator_keeps_another_windows_characters_when_saving(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
-    let (_, _, mut first) = open(&scratch, WORKER, None, 1400., cx);
-    let (_, events, mut second) = open(&scratch, CastMember::Boss(2), None, 1400., cx);
-    assert!(second.debug_bounds("creator-use-boss").is_none());
+    let (_, _, mut first) = open(&scratch, WORKER, 0, 1400., cx);
+    let (_, events, mut second) = open(&scratch, CastMember::Boss(2), 0, 1400., cx);
     click("creator-accessory-2", &mut first);
     click("creator-save", &mut first);
     click("creator-accessory-1", &mut second);
@@ -291,7 +332,7 @@ fn office_creator_never_replaces_a_file_it_cannot_read(cx: &mut TestAppContext) 
         let scratch = Scratch::new();
         scratch.write(text);
         assert_eq!(load(Some(&scratch.file())), Characters::default());
-        let (_, events, mut cx) = open(&scratch, WORKER, None, 1400., cx);
+        let (_, events, mut cx) = open(&scratch, WORKER, 0, 1400., cx);
         assert!(cx.debug_bounds("creator-error").is_some());
         click("creator-accessory-2", &mut cx);
         click("creator-save", &mut cx);
@@ -305,7 +346,7 @@ fn office_creator_never_replaces_a_file_it_cannot_read(cx: &mut TestAppContext) 
 #[gpui::test]
 fn office_creator_asks_for_a_name_and_cancel_saves_nothing(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
-    let (view, events, mut cx) = open(&scratch, WORKER, None, 1400., cx);
+    let (view, events, mut cx) = open(&scratch, WORKER, 0, 1400., cx);
     click("creator-name", &mut cx);
     cx.simulate_input(&"x".repeat(MAX_NAME));
     click("creator-role-0", &mut cx);
@@ -319,17 +360,190 @@ fn office_creator_asks_for_a_name_and_cancel_saves_nothing(cx: &mut TestAppConte
     assert!(!scratch.file().exists());
 }
 
+/// Whoever the file has as a boss or a role.
+#[gpui::test]
+fn office_creator_lists_who_is_in_the_session_before_the_others(cx: &mut TestAppContext) {
+    let scratch = Scratch::new();
+    let (view, _, mut cx) = open(&scratch, WORKER, 4, 1400., cx);
+    let listed = |rows: &[&'static str], cx: &mut VisualTestContext| {
+        let tops: Vec<_> = (rows.iter())
+            .map(|row| cx.debug_bounds(row).unwrap().top())
+            .collect();
+        assert!(tops.is_sorted(), "{rows:?}: {tops:?}");
+        assert!(tops[5] + px(60.) < tops[6], "no gap: {tops:?}");
+    };
+    listed(
+        &[
+            "creator-boss-4",
+            "creator-role-0",
+            "creator-role-1",
+            "creator-role-2",
+            "creator-role-3",
+            "creator-role-4",
+            "creator-boss-0",
+        ],
+        &mut cx,
+    );
+    // A teammate made boss, and someone from outside for another.
+    click("creator-use-boss", &mut cx);
+    click("creator-boss-8", &mut cx);
+    click("creator-replace-2", &mut cx);
+    listed(
+        &[
+            "creator-role-1",
+            "creator-role-0",
+            "creator-boss-4",
+            "creator-boss-8",
+            "creator-role-3",
+            "creator-role-4",
+            "creator-role-2",
+        ],
+        &mut cx,
+    );
+    // Everyone is in one place, and the list says which.
+    let captions = view.read_with(&cx, |v, _| {
+        let characters = Characters::default();
+        let named = |m| format!("{}: {}", characters.name(m), v.caption(m));
+        let mut captions: Vec<_> = characters.members().map(named).collect();
+        captions.sort();
+        captions
+    });
+    assert_eq!(
+        captions,
+        [
+            "Ada: Not in this session",
+            "Daniela: Not in this session",
+            "Edgardo: Teammate 3",
+            "Fabiola: Teammate 5",
+            "Gabriel: Teammate 4",
+            "Jeanine: Not in this session",
+            "Juan: Not in this session",
+            "Lisha: Not in this session",
+            "Mario: Not in this session",
+            "Maryury: Teammate 1",
+            "Nohelia: Not in this session",
+            "Osdy: Not in this session",
+            "Romario: Teammate 2",
+            "Udaldo: This session's boss",
+        ]
+    );
+}
+
+#[gpui::test]
+fn office_creator_swaps_places_and_replaces_with_anyone(cx: &mut TestAppContext) {
+    let scratch = Scratch::new();
+    let (view, events, mut cx) = open(&scratch, WORKER, 0, 1400., cx);
+    let now = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.lineup);
+    let [a, b, c, d, e] = TEAM;
+    let osdy = CastMember::Boss(0);
+    // Nobody swaps with themselves.
+    assert!(cx.debug_bounds("creator-replace-1").is_none());
+    // A teammate made boss leaves their place to the one before.
+    click("creator-use-boss", &mut cx);
+    let promoted = Lineup {
+        boss: b,
+        teammates: [a, osdy, c, d, e],
+    };
+    assert_eq!(now(&cx), promoted);
+    assert!(cx.debug_bounds("creator-use-boss").is_none());
+    // The boss swaps with a teammate too.
+    click("creator-replace-4", &mut cx);
+    let teammates = [a, osdy, c, d, b];
+    assert_eq!(now(&cx), Lineup { boss: e, teammates });
+    // Two teammates swap.
+    click("creator-role-0", &mut cx);
+    assert_eq!(now(&cx).boss, e, "looking changes nothing");
+    click("creator-replace-3", &mut cx);
+    let teammates = [d, osdy, c, a, b];
+    assert_eq!(now(&cx), Lineup { boss: e, teammates });
+    // Someone from outside takes the place of a teammate, or of the boss.
+    click("creator-boss-4", &mut cx);
+    click("creator-replace-1", &mut cx);
+    click("creator-boss-3", &mut cx);
+    click("creator-use-boss", &mut cx);
+    let expected = lineup(3, [d, CastMember::Boss(4), c, a, b]);
+    assert_eq!(now(&cx), expected);
+    click("creator-save", &mut cx);
+    assert_eq!(*events.borrow(), [Some((None, Some(expected)))]);
+    assert!(!scratch.file().exists(), "no character changed");
+}
+
+#[gpui::test]
+fn office_creator_joins_its_choice_with_another_windows(cx: &mut TestAppContext) {
+    let scratch = Scratch::new();
+    let (_, events, mut cx) = open(&scratch, CastMember::Boss(3), 0, 1400., cx);
+    click("creator-replace-0", &mut cx);
+    let mut team = TEAM;
+    team[4] = CastMember::Boss(6);
+    chosen_elsewhere(lineup(5, team), &mut cx);
+    click("creator-save", &mut cx);
+    team[0] = CastMember::Boss(3);
+    assert_eq!(*events.borrow(), [Some((None, Some(lineup(5, team))))]);
+}
+
+/// Neither the same place nor the same person twice.
+#[gpui::test]
+fn office_creator_saves_nothing_over_another_windows_choice(cx: &mut TestAppContext) {
+    let mut same_place = TEAM;
+    same_place[0] = CastMember::Boss(6);
+    let mut same_person = TEAM;
+    same_person[2] = CastMember::Boss(3);
+    for other in [same_place, same_person].map(|team| lineup(0, team)) {
+        let scratch = Scratch::new();
+        let (view, events, mut cx) = open(&scratch, CastMember::Boss(3), 0, 1400., cx);
+        click("creator-accessory-2", &mut cx);
+        click("creator-replace-0", &mut cx);
+        chosen_elsewhere(other, &mut cx);
+        click("creator-save", &mut cx);
+        assert!(events.borrow().is_empty());
+        assert!(!scratch.file().exists());
+        assert!(cx.debug_bounds("creator-error").is_some());
+        // The other window's choice is shown and the look edited here kept.
+        view.read_with(&cx, |v, _| {
+            assert_eq!(v.lineup, other);
+            assert!(v.cast.look(CastMember::Boss(3)).cap);
+        });
+        click("creator-save", &mut cx);
+        let saved = load(Some(&scratch.file()));
+        assert!(saved.look(CastMember::Boss(3)).cap);
+        assert_eq!(*events.borrow(), [Some((Some(saved), None))]);
+        TestAppContext::update(&cx, |cx| {
+            cx.remove_global::<Cast>();
+        });
+    }
+}
+
+#[gpui::test]
+fn office_creator_offers_every_place_in_a_narrow_pane(cx: &mut TestAppContext) {
+    let scratch = Scratch::new();
+    let (view, _, mut cx) = open(&scratch, CastMember::Boss(3), 0, 400., cx);
+    assert!(view.read_with(&cx, |v, _| v.narrow));
+    for place in [
+        "creator-replace-0",
+        "creator-replace-1",
+        "creator-replace-2",
+        "creator-replace-3",
+        "creator-replace-4",
+    ] {
+        let bounds = cx.debug_bounds(place).unwrap();
+        assert!(
+            bounds.left() >= px(0.) && bounds.right() <= px(400.),
+            "{place}"
+        );
+    }
+}
+
 #[gpui::test]
 fn office_creator_stacks_in_a_narrow_pane(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
-    let (view, _, mut wide) = open(&scratch, WORKER, None, 1400., cx);
+    let (view, _, mut wide) = open(&scratch, WORKER, 0, 1400., cx);
     assert!(!view.read_with(&wide, |v, _| v.narrow));
     let (cast, name) = (
         wide.debug_bounds("creator-boss-0").unwrap(),
         wide.debug_bounds("creator-name").unwrap(),
     );
     assert!(name.left() > cast.right());
-    let (view, _, mut narrow) = open(&scratch, WORKER, None, 700., cx);
+    let (view, _, mut narrow) = open(&scratch, WORKER, 0, 700., cx);
     assert!(view.read_with(&narrow, |v, _| v.narrow));
     let (cast, name) = (
         narrow.debug_bounds("creator-boss-0").unwrap(),

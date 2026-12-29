@@ -91,11 +91,25 @@ fn parse(text: &str) -> Result<Saved, String> {
 }
 
 impl Characters {
-    /// Everyone the creator can change: the bosses, then the roles.
+    /// The bosses new offices are given, in order.
+    pub const BOSSES: [CastMember; 5] = [
+        CastMember::Boss(0),
+        CastMember::Boss(4),
+        CastMember::Boss(2),
+        CastMember::Boss(1),
+        CastMember::Boss(5),
+    ];
+
+    /// Everyone the creator can change and choose: the bosses and teammates
+    /// new offices are given, then the others.
     pub fn members(&self) -> impl Iterator<Item = CastMember> + use<> {
-        (0..self.bosses.len())
+        let others = (0..self.bosses.len())
             .map(CastMember::Boss)
+            .filter(|member| !Self::BOSSES.contains(member));
+        Self::BOSSES
+            .into_iter()
             .chain(Role::ALL.map(CastMember::Role))
+            .chain(others)
     }
 
     pub fn contains(&self, member: CastMember) -> bool {
@@ -477,17 +491,16 @@ mod tests {
     }
 
     #[test]
-    fn office_starts_with_nine_bosses_and_five_different_helpers() {
+    fn office_has_fourteen_different_people_to_choose_from() {
         let cast = Characters::default();
         let names: Vec<_> = cast.members().map(|m| cast.name(m)).collect();
         assert_eq!(
             names,
             [
-                "Osdy", "Lisha", "Mario", "Ada", "Romario", "Nohelia", "Juan", "Jeanine",
-                "Edgardo", "Maryury", "Udaldo", "Daniela", "Gabriel", "Fabiola",
+                "Osdy", "Romario", "Mario", "Lisha", "Nohelia", "Maryury", "Udaldo", "Daniela",
+                "Gabriel", "Fabiola", "Ada", "Juan", "Jeanine", "Edgardo",
             ]
         );
-        assert_eq!(cast.bosses.len(), 9);
         let looks: HashSet<_> = cast.members().map(|m| *cast.look(m)).collect();
         assert_eq!(looks.len(), 14);
     }
@@ -547,6 +560,43 @@ mod tests {
             .remove("8")
             .unwrap();
         assert_eq!(value, old);
+    }
+
+    /// The file names everyone by the place they had before some bosses
+    /// became teammates.
+    #[test]
+    fn office_keeps_every_saved_character_under_its_original_key() {
+        let original = [
+            ("/bosses/0", "Osdy"),
+            ("/bosses/1", "Lisha"),
+            ("/bosses/2", "Mario"),
+            ("/bosses/3", "Ada"),
+            ("/bosses/4", "Romario"),
+            ("/bosses/5", "Nohelia"),
+            ("/bosses/6", "Juan"),
+            ("/bosses/7", "Jeanine"),
+            ("/bosses/8", "Edgardo"),
+            ("/roles/explorer", "Maryury"),
+            ("/roles/worker", "Udaldo"),
+            ("/roles/verifier", "Daniela"),
+            ("/roles/reviewer", "Gabriel"),
+            ("/roles/other", "Fabiola"),
+        ];
+        let base = Characters::default();
+        let mut edited = base.clone();
+        for member in base.members() {
+            edited.name_mut(member).push_str(" 2");
+            edited.look_mut(member).cap = true;
+        }
+        let (text, saved) = Characters::merge_saved(None, &base, &edited).unwrap();
+        assert_eq!(saved, edited);
+        assert_eq!(Characters::from_saved(&text), Ok(edited));
+        let value: Value = serde_json::from_str(&text).unwrap();
+        for (key, name) in original {
+            let character = value.pointer(key).unwrap();
+            assert_eq!(character["name"], format!("{name} 2"), "{key}");
+            assert_eq!(character["look"]["cap"], true, "{key}");
+        }
     }
 
     #[test]

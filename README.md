@@ -227,7 +227,7 @@ Choose **+ → Osdy Office** to see one office per open agent session across win
 - **Resume session** opens the history picker. Choosing a conversation opens it in a new tab or selects its office if it’s already open. If a Browser or Canvas pane already has that conversation, Office shows the pane instead of starting a second agent. Canceling the picker leaves your tabs unchanged.
 - **Close pane** closes only the selected agent’s pane, not its neighbors or its saved conversation. If the session appears in several panes, choose which one to close. The others stay open.
 
-Each team has a boss and five regular teammates. When a task ends, its teammate stays and can visit the meeting room, archive, lounge or arcade. The desk count tracks real work, not those animations. Use the character editor to change names and appearances or choose a different boss for the session.
+Each team has a boss and five regular teammates. When a task ends, its teammate stays and can visit the meeting room, archive, lounge or arcade. The desk count tracks real work, not those animations. New offices start with Osdy, Romario, Mario, Lisha or Nohelia as boss. In the character editor, any of the 14 characters can be the boss or a teammate. Choosing a new position for someone on the team swaps the two characters: promote a teammate and the previous boss takes their place. Choosing someone outside the team replaces only the person in that position. The lineup belongs to the session; name and appearance edits stay with each character across sessions.
 
 <a id="the-conversation"></a>
 

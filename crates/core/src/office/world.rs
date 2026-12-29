@@ -6,12 +6,14 @@ use super::{Look, Pose, Prop, Rgb, SpriteKey, Theme, art::SCREEN_FRAMES};
 use cast::PALETTES;
 pub use cast::{CLOTH, HAIR, MAX_NAME, SKIN, valid_name};
 use layout::{ANNEXES, Tile, cell, project};
+pub use lineup::Lineup;
 use people::{Crew, Team};
 use residents::{annexes, person};
 use routes::{Place, SEATS};
 
 mod cast;
 mod layout;
+mod lineup;
 mod people;
 mod residents;
 mod routes;
@@ -76,16 +78,18 @@ pub struct HelperState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Characters {
+    /// By their number in the characters file. Only [`Self::BOSSES`] are
+    /// given to new offices, but anyone can be a boss or a teammate.
     pub bosses: Vec<Look>,
-    /// One per boss.
+    /// One per look.
     pub boss_names: Vec<String>,
-    /// The five teammates of every office, whatever task each one has. The
+    /// The teammates an office starts with, whatever task each one has. The
     /// file names them by [`Role`], in declaration order.
     pub roles: [Look; 5],
     pub role_names: [String; 5],
 }
 
-/// One of the [`Characters`].
+/// One of the [`Characters`], by their key in the characters file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastMember {
     Boss(usize),
@@ -117,15 +121,15 @@ pub struct Camera {
     pub origin: (i32, i32),
 }
 
-/// What each session keeps in every view of its office: its boss, its colours
-/// and rooms, and who has each task.
+/// What each session keeps in every view of its office: its people, its
+/// colours and rooms, and who has each task.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Assignments(Vec<Assignment>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Assignment {
     id: String,
-    boss: Option<usize>,
+    lineup: Lineup,
     palette: usize,
     crew: Crew,
 }
@@ -133,15 +137,15 @@ struct Assignment {
 impl Assignments {
     /// Drop the closed sessions, give the new ones what is least used and
     /// everyone's tasks to someone.
-    fn sync(&mut self, sessions: &[SessionState], bosses: usize) {
+    fn sync(&mut self, sessions: &[SessionState]) {
         let mut previous = std::mem::take(&mut self.0);
         previous.retain(|kept| sessions.iter().any(|state| state.id == kept.id));
-        let mut bosses = vec![0; bosses];
+        let mut bosses = Characters::BOSSES.map(|boss| {
+            let theirs = previous.iter().filter(|kept| kept.lineup.boss == boss);
+            theirs.count()
+        });
         let mut palettes = [0; PALETTES.len()];
         for kept in &previous {
-            if let Some(i) = kept.boss {
-                bosses[i] += 1;
-            }
             palettes[kept.palette] += 1;
         }
         self.0.reserve(sessions.len());
@@ -150,7 +154,10 @@ impl Assignments {
                 Some(i) => previous.swap_remove(i),
                 None => Assignment {
                     id: state.id.clone(),
-                    boss: assign(&mut bosses),
+                    lineup: Lineup {
+                        boss: Characters::BOSSES[assign(&mut bosses).expect("at least one boss")],
+                        teammates: Role::ALL.map(CastMember::Role),
+                    },
                     palette: assign(&mut palettes).expect("at least one office palette"),
                     crew: Crew::default(),
                 },
@@ -167,7 +174,7 @@ impl Assignments {
 
 struct Office {
     id: String,
-    boss: Option<usize>,
+    lineup: Lineup,
     palette: usize,
     started: bool,
     running: bool,
@@ -192,21 +199,6 @@ impl World {
 
     pub fn set_characters(&mut self, characters: Characters) {
         self.characters = characters;
-        let mut uses = vec![0; self.characters.bosses.len()];
-        for office in &mut self.offices {
-            if let Some(count) = office.boss.and_then(|i| uses.get_mut(i)) {
-                *count += 1;
-            } else {
-                office.boss = None;
-            }
-        }
-        for office in self
-            .offices
-            .iter_mut()
-            .filter(|office| office.boss.is_none())
-        {
-            office.boss = assign(&mut uses);
-        }
     }
 
     pub fn sync(&mut self, sessions: &[SessionState]) {
@@ -215,7 +207,7 @@ impl World {
 
     /// Like [`Self::sync`], going on from the `assignments` of another view.
     pub fn sync_from(&mut self, mut assignments: Assignments, sessions: &[SessionState]) {
-        assignments.sync(sessions, self.characters.bosses.len());
+        assignments.sync(sessions);
         let mut previous = std::mem::take(&mut self.offices);
         self.offices.reserve(sessions.len());
         for (state, assignment) in sessions.iter().zip(assignments.0) {
@@ -229,7 +221,7 @@ impl World {
             }
             self.offices.push(Office {
                 id: assignment.id,
-                boss: assignment.boss,
+                lineup: assignment.lineup,
                 palette: assignment.palette,
                 started: state.started,
                 running: state.running,
@@ -242,7 +234,7 @@ impl World {
     pub fn assignments(&self) -> Assignments {
         let offices = self.offices.iter().map(|office| Assignment {
             id: office.id.clone(),
-            boss: office.boss,
+            lineup: office.lineup,
             palette: office.palette,
             crew: office.team.crew().clone(),
         });
@@ -282,15 +274,20 @@ impl World {
         self.offices.iter().any(|office| office.team.is_moving())
     }
 
-    pub fn boss(&self, id: &str) -> Option<usize> {
-        self.office_index(id).and_then(|i| self.offices[i].boss)
+    pub fn lineup(&self, id: &str) -> Option<Lineup> {
+        self.office_index(id).map(|i| self.offices[i].lineup)
     }
 
-    pub fn set_boss(&mut self, id: &str, boss: usize) {
-        if boss < self.characters.bosses.len()
+    /// Each teammate takes over the task and the place of whoever had their
+    /// position. Nothing changes unless they are six different people of
+    /// [`Self::characters`].
+    pub fn set_lineup(&mut self, id: &str, lineup: Lineup) {
+        let known = |member: &CastMember| self.characters.contains(*member);
+        if lineup.is_distinct()
+            && lineup.slots().iter().all(known)
             && let Some(i) = self.office_index(id)
         {
-            self.offices[i].boss = Some(boss);
+            self.offices[i].lineup = lineup;
         }
     }
 
@@ -379,11 +376,13 @@ impl World {
             .collect()
     }
 
-    /// The name and look of who has a helper's task, the same until it ends.
-    /// `None` while nobody does: no desk or place on the sofa is free.
+    /// The name and look of who has a helper's task, the same until it ends
+    /// unless [`Self::set_lineup`] replaces them. `None` while nobody
+    /// does: no desk or place on the sofa is free.
     pub fn helper_person(&self, id: &str, helper: &str) -> Option<(&str, Look)> {
-        let team = &self.offices[self.office_index(id)?].team;
-        Some(person(&self.characters, team.person_of(helper)?))
+        let office = &self.offices[self.office_index(id)?];
+        let who = office.team.person_of(helper)?;
+        Some(person(&self.characters, &office.lineup.teammates, who))
     }
 
     fn office_index(&self, id: &str) -> Option<usize> {
@@ -528,9 +527,7 @@ impl Office {
             );
         };
         let start = f64::from(phase(&self.id) % 9000) / 1000.;
-        if self.started
-            && let Some(i) = self.boss
-        {
+        if self.started {
             let pose = if self.needs_you {
                 Pose::RaiseHand
             } else if self.running || team.has_jobs() {
@@ -539,7 +536,7 @@ impl Office {
                 Pose::Sit
             };
             actor(
-                characters.bosses[i],
+                *characters.look(self.lineup.boss),
                 start,
                 (1.4, 1.25),
                 (pose, false, true, 0.7),
@@ -548,7 +545,7 @@ impl Office {
         let [_, right] = annexes(self.palette);
         for (who, someone) in team.visible() {
             actor(
-                person(characters, who).1,
+                person(characters, &self.lineup.teammates, who).1,
                 start + who as f64 * 1.3,
                 someone.at,
                 someone.appearance(team.is_working(who), team.stay_of(who), decor, right),

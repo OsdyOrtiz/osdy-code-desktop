@@ -78,25 +78,104 @@ fn recognizes_roles_with_and_without_the_profile_prefix() {
 #[test]
 fn assigns_unused_then_least_used_bosses_and_keeps_open_assignments() {
     let cast = Characters::default();
-    let count = cast.bosses.len();
+    // Osdy, Romario, Mario, Lisha and Nohelia.
+    let bosses = [0, 4, 2, 1, 5].map(CastMember::Boss);
+    let boss = |world: &World, id: &str| world.lineup(id).map(|lineup| lineup.boss);
+    let count = bosses.len();
     let mut sessions: Vec<_> = (0..count + 3).map(|i| session(&i.to_string())).collect();
     let mut world = World::new(cast);
     world.sync(&sessions);
     for (i, session) in sessions.iter().enumerate() {
-        assert_eq!(world.boss(&session.id), Some(i % count));
+        assert_eq!(boss(&world, &session.id), Some(bosses[i % count]));
     }
     sessions.remove(1);
     sessions.remove(0);
     sessions.push(session("new"));
     world.sync(&sessions);
-    assert_eq!(world.boss("0"), None);
+    assert_eq!(boss(&world, "0"), None);
     let second_cycle = (count + 1).to_string();
-    assert_eq!(world.boss(&second_cycle), Some(1));
-    assert_eq!(world.boss("new"), Some(0));
-    world.set_boss(&second_cycle, 6);
-    world.set_boss(&second_cycle, usize::MAX);
+    assert_eq!(boss(&world, &second_cycle), Some(bosses[1]));
+    assert_eq!(boss(&world, "new"), Some(bosses[0]));
+    let mut lineup = world.lineup(&second_cycle).unwrap();
+    lineup.assign(CastMember::Boss(6), 0);
+    world.set_lineup(&second_cycle, lineup);
+    // Whoever isn't in the rotation doesn't alter it.
+    sessions.push(session("last"));
     world.sync(&sessions);
-    assert_eq!(world.boss(&second_cycle), Some(6));
+    assert_eq!(world.lineup(&second_cycle), Some(lineup));
+    assert_eq!(boss(&world, "last"), Some(bosses[1]));
+}
+
+#[test]
+fn each_office_has_the_people_chosen_for_it() {
+    use CastMember::{Boss, Role as Of};
+    let cast = Characters::default();
+    let usual = |boss| Lineup {
+        boss: Boss(boss),
+        teammates: Role::ALL.map(Of),
+    };
+    let mut sessions = [session("a"), session("b")];
+    sessions[0].helpers = helpers(7);
+    let mut world = World::new(cast.clone());
+    world.sync(&sessions);
+    assert_eq!(world.lineup("a"), Some(usual(0)));
+    assert_eq!(world.lineup("none"), None);
+    let tags = world.helper_tags("a");
+    let visitors = names(&world, 5..7);
+
+    // A teammate runs the office and its boss is one of the team.
+    let chosen = Lineup {
+        boss: Of(Role::Verifier),
+        teammates: [Boss(8), Of(Role::Worker), Boss(0), Boss(4), Boss(6)],
+    };
+    world.set_lineup("a", chosen);
+    // Someone twice, nobody or no such office change nothing.
+    let mut wrong = [chosen; 4];
+    wrong[0].teammates[0] = Boss(6);
+    wrong[1].teammates[0] = chosen.boss;
+    wrong[2].teammates[0] = Boss(9);
+    wrong[3].boss = Boss(usize::MAX);
+    for lineup in wrong {
+        world.set_lineup("a", lineup);
+    }
+    world.set_lineup("none", chosen);
+    assert_eq!(world.lineup("a"), Some(chosen));
+    assert_eq!(world.lineup("b"), Some(usual(4)));
+
+    // They take over the tasks, right where they were.
+    assert_eq!(world.helper_tags("a"), tags);
+    let team = chosen.teammates;
+    assert_eq!(names(&world, 0..5), team.map(|who| cast.name(who)));
+    assert_eq!(names(&world, 5..7), visitors);
+    let drawn = |world: &World| {
+        let boss = *world.characters().look(chosen.boss);
+        assert!(people(world).iter().any(|item| {
+            matches!(item.key, SpriteKey::Person { look, pose: Pose::Type, back: false, .. }
+                if look == boss)
+        }));
+        for (job, who) in team.into_iter().enumerate() {
+            let (x, y) = tag(world, &job.to_string()).unwrap();
+            let look = *world.characters().look(who);
+            assert_eq!(world.helper_person("a", &job.to_string()).unwrap().1, look);
+            assert!(people(world).iter().any(|item| item.at == (x, y - 9)
+                && matches!(item.key, SpriteKey::Person { look: l, .. } if l == look)));
+        }
+    };
+    drawn(&world);
+
+    // Kept with new sessions, edited looks and in another view.
+    world.sync(&sessions);
+    let mut edited = cast.clone();
+    edited.look_mut(Boss(8)).cap = true;
+    *edited.name_mut(Boss(8)) = "Beto".into();
+    world.set_characters(edited);
+    assert_eq!(names(&world, 0..1), ["Beto"]);
+    drawn(&world);
+    let mut other = World::new(cast);
+    other.sync_from(world.assignments(), &sessions);
+    assert_eq!(other.lineup("a"), Some(chosen));
+    assert_eq!(other.lineup("b"), Some(usual(4)));
+    assert!(other.assignments() == world.assignments());
 }
 
 #[test]
@@ -649,7 +728,7 @@ fn boss_raises_a_hand_over_typing_and_sits_when_idle() {
 
 /// Everyone but the boss, by their look.
 fn looks(world: &World) -> Vec<Look> {
-    let boss = world.characters().bosses[world.boss("a").unwrap()];
+    let boss = *world.characters().look(world.lineup("a").unwrap().boss);
     let looks = people(world).into_iter().map(|item| match item.key {
         SpriteKey::Person { look, .. } => look,
         _ => unreachable!(),

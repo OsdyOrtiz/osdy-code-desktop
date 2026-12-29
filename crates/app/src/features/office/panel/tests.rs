@@ -2,7 +2,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gentle_core::office::{
     Annex, Prop, Rgb, SpriteKey, Theme,
-    world::{CastMember, Role},
+    world::{CastMember, Lineup, Role},
 };
 use gentle_core::remote::protocol::ErrorCode;
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
@@ -879,18 +879,24 @@ fn saved_characters_reach_every_window_and_the_boss_only_its_session(cx: &mut Te
     let (office, cx) = cx.add_window_view(OfficeView::new);
     poll(&office, cx);
     choose(&office, &team[1], cx);
-    let boss = |office: &OfficeView, ix: usize| office.world.boss(&office.sessions[ix].state.id);
+    let boss = |office: &OfficeView, ix: usize| {
+        let id = &office.sessions[ix].state.id;
+        office.world.lineup(id).map(|lineup| lineup.boss)
+    };
     let first = office.read_with(cx, |office, _| boss(office, 0));
 
     click("office-characters", cx);
-    click("creator-boss-6", cx);
+    click("creator-boss-5", cx);
     click("creator-use-boss", cx);
     // The save is for the session the creator was opened on.
     choose(&office, &team[0], cx);
     click("creator-save", cx);
     office.read_with(cx, |office, _| {
         assert!(office.editing.is_none());
-        assert_eq!((boss(office, 0), boss(office, 1)), (first, Some(6)));
+        assert_eq!(
+            (boss(office, 0), boss(office, 1)),
+            (first, Some(CastMember::Boss(5)))
+        );
     });
 
     let member = CastMember::Role(Role::Worker);
@@ -903,7 +909,7 @@ fn saved_characters_reach_every_window_and_the_boss_only_its_session(cx: &mut Te
     creator.update(cx, |_, cx| {
         cx.emit(CreatorEvent::Saved {
             characters: Some(Box::new(edited.clone())),
-            boss: None,
+            lineup: None,
         })
     });
     cx.run_until_parked();
@@ -917,14 +923,21 @@ fn saved_characters_reach_every_window_and_the_boss_only_its_session(cx: &mut Te
     click("creator-cancel", cx);
     office.read_with(cx, |office, _| {
         assert!(office.editing.is_none());
-        assert_eq!(boss(office, 1), Some(6));
+        assert_eq!(boss(office, 1), Some(CastMember::Boss(5)));
     });
 }
 
-fn boss(office: &OfficeView, agent: &Agent) -> Option<usize> {
+fn lineup(office: &OfficeView, agent: &Agent) -> Lineup {
     let shows = |s: &&OfficeSession| s.target.as_ref().is_some_and(|t| t.agent == agent.view);
     let session = office.sessions.iter().find(shows).unwrap();
-    office.world.boss(&session.state.id)
+    office.world.lineup(&session.state.id).unwrap()
+}
+
+fn boss(office: &OfficeView, agent: &Agent) -> usize {
+    match lineup(office, agent).boss {
+        CastMember::Boss(boss) => boss,
+        CastMember::Role(role) => panic!("{role:?}"),
+    }
 }
 
 /// Give the chosen session boss `new` in the creator.
@@ -946,7 +959,7 @@ fn a_chosen_boss_shows_in_every_windows_office(cx: &mut TestAppContext) {
     let other = other.root(cx).unwrap();
     poll(&office, cx);
     choose(&office, &team[1], cx);
-    choose_boss(&office, "creator-boss-6", cx);
+    choose_boss(&office, "creator-boss-5", cx);
     // The session first appears there after the choice.
     poll(&other, cx);
     let bosses = |office: &Entity<OfficeView>, cx: &mut VisualTestContext| {
@@ -954,17 +967,21 @@ fn a_chosen_boss_shows_in_every_windows_office(cx: &mut TestAppContext) {
             (boss(office, &team[0]), boss(office, &team[1]))
         })
     };
-    assert_eq!(bosses(&other, cx), (Some(0), Some(6)));
+    assert_eq!(bosses(&other, cx), (0, 5));
     choose(&office, &team[0], cx);
-    choose_boss(&office, "creator-boss-3", cx);
-    assert_eq!(bosses(&other, cx), (Some(3), Some(6)));
-    assert_eq!(bosses(&office, cx), (Some(3), Some(6)));
+    choose_boss(&office, "creator-boss-2", cx);
+    assert_eq!(bosses(&other, cx), (2, 5));
+    assert_eq!(bosses(&office, cx), (2, 5));
 
     // Editing characters doesn't choose who the session has: each office
     // keeps the boss it gave it.
     let id = office.read_with(cx, |office, _| office.sessions[0].state.id.clone());
-    TestAppContext::update(cx, |cx| cx.global_mut::<Cast>().bosses.clear());
-    other.update(cx, |other, _| other.world.set_boss(&id, 5));
+    TestAppContext::update(cx, |cx| cx.global_mut::<Cast>().lineups.clear());
+    other.update(cx, |other, _| {
+        let mut lineup = other.world.lineup(&id).unwrap();
+        lineup.boss = CastMember::Boss(4);
+        other.world.set_lineup(&id, lineup);
+    });
     click("office-characters", cx);
     let creator = office.read_with(cx, |office, _| {
         office.editing.as_ref().unwrap().creator.clone()
@@ -972,11 +989,155 @@ fn a_chosen_boss_shows_in_every_windows_office(cx: &mut TestAppContext) {
     creator.update(cx, |_, cx| {
         cx.emit(CreatorEvent::Saved {
             characters: Some(Box::default()),
-            boss: Some(3),
+            lineup: None,
         })
     });
     cx.run_until_parked();
-    assert_eq!(bosses(&other, cx).0, Some(5));
+    assert_eq!(bosses(&other, cx).0, 4);
+}
+
+#[gpui::test]
+fn a_replaced_teammate_shows_in_every_windows_office_of_its_session_only(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let team = agents(cx, &dir, "one", 2);
+    let (other, late) = (
+        cx.add_window(OfficeView::new),
+        cx.add_window(OfficeView::new),
+    );
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    let (other, late) = (other.root(cx).unwrap(), late.root(cx).unwrap());
+    // Every teammate has a task.
+    let ids = [0, 1, 2, 3, 4];
+    working_on(&team[1], &ids, &[], cx);
+    poll(&office, cx);
+    poll(&other, cx);
+    choose(&office, &team[1], cx);
+    let original = Role::ALL.map(CastMember::Role);
+    let before = identity(&office, &team[1], &ids, cx);
+    let old = Characters::default().name(original[2]).to_owned();
+    assert!(before.people.contains(&Some(old.clone())));
+
+    // Juan, a boss in earlier versions, takes the third one's place.
+    click("office-characters", cx);
+    click("creator-boss-6", cx);
+    click("creator-replace-2", cx);
+    // The save is for the session the creator was opened on.
+    choose(&office, &team[0], cx);
+    click("creator-save", cx);
+    choose(&office, &team[1], cx);
+    let mut chosen = original;
+    chosen[2] = CastMember::Boss(6);
+    let mut expected = before;
+    for person in expected.people.iter_mut().flatten() {
+        if *person == old {
+            *person = "Juan".into();
+        }
+    }
+    // The last one first sees the sessions after the choice.
+    for view in [&office, &other, &late] {
+        poll(view, cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(lineup(view, &team[0]).teammates, original);
+            assert_eq!(lineup(view, &team[1]).teammates, chosen);
+            assert_eq!(view.world.characters(), &Characters::default());
+        });
+        assert_eq!(identity(view, &team[1], &ids, cx), expected);
+    }
+
+    // Cancelling another replacement leaves the chosen team.
+    click("office-characters", cx);
+    click("creator-role-2", cx);
+    click("creator-replace-0", cx);
+    click("creator-cancel", cx);
+    // So does choosing only a boss.
+    choose_boss(&office, "creator-boss-1", cx);
+    for view in [&office, &other, &late] {
+        poll(view, cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(lineup(view, &team[1]).teammates, chosen);
+            assert_eq!(boss(view, &team[1]), 1);
+        });
+    }
+}
+
+/// The task stays in its place: the boss before takes it over.
+#[gpui::test]
+fn a_teammate_made_boss_swaps_with_the_boss_in_every_window(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let team = agents(cx, &dir, "one", 1);
+    let other = cx.add_window(OfficeView::new);
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    let other = other.root(cx).unwrap();
+    let ids = [0, 1, 2, 3, 4];
+    working_on(&team[0], &ids, &[], cx);
+    poll(&office, cx);
+    poll(&other, cx);
+    let before = identity(&office, &team[0], &ids, cx);
+    choose_boss(&office, "creator-role-3", cx);
+    let characters = Characters::default();
+    let promoted = CastMember::Role(Role::Reviewer);
+    let mut expected = before;
+    let old = expected.boss.replace(promoted).unwrap();
+    for person in expected.people.iter_mut().flatten() {
+        if person == characters.name(promoted) {
+            *person = characters.name(old).to_owned();
+        }
+    }
+    for view in [&office, &other] {
+        poll(view, cx);
+        assert_eq!(identity(view, &team[0], &ids, cx), expected);
+        view.read_with(cx, |view, cx| {
+            let shown = view.panel.read(cx).shown.as_ref().unwrap();
+            assert_eq!(shown.boss.as_ref().unwrap().0, characters.name(promoted));
+        });
+    }
+}
+
+#[gpui::test]
+fn two_open_creators_never_undo_each_others_choice(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let team = agents(cx, &dir, "one", 1);
+    let other = cx.add_window(OfficeView::new);
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    let mut other_cx = VisualTestContext::from_window(other.into(), cx);
+    let other = other.root(cx).unwrap();
+    poll(&office, cx);
+    poll(&other, cx);
+    let mut expected = office.read_with(cx, |office, _| lineup(office, &team[0]));
+    let agree = |expected: Lineup, cx: &mut VisualTestContext| {
+        for view in [&office, &other] {
+            poll(view, cx);
+            view.read_with(cx, |view, _| assert_eq!(lineup(view, &team[0]), expected));
+        }
+    };
+    // Different places: both stay.
+    click("office-characters", cx);
+    click("office-characters", &mut other_cx);
+    click("creator-boss-6", cx);
+    click("creator-replace-0", cx);
+    click("creator-save", cx);
+    click("creator-boss-7", &mut other_cx);
+    click("creator-replace-4", &mut other_cx);
+    click("creator-save", &mut other_cx);
+    expected.teammates[0] = CastMember::Boss(6);
+    expected.teammates[4] = CastMember::Boss(7);
+    agree(expected, cx);
+    // The same place: the second is told, and nothing changes.
+    click("office-characters", cx);
+    click("office-characters", &mut other_cx);
+    click("creator-boss-8", cx);
+    click("creator-replace-1", cx);
+    click("creator-save", cx);
+    click("creator-boss-3", &mut other_cx);
+    click("creator-replace-1", &mut other_cx);
+    click("creator-save", &mut other_cx);
+    assert!(other_cx.debug_bounds("creator-error").is_some());
+    assert!(other.read_with(cx, |other, _| other.editing.is_some()));
+    expected.teammates[1] = CastMember::Boss(8);
+    agree(expected, cx);
 }
 
 #[gpui::test]
@@ -992,10 +1153,10 @@ fn choosing_a_boss_keeps_the_characters_another_window_saved(cx: &mut TestAppCon
     edited.look_mut(CastMember::Role(Role::Worker)).cap = true;
     let saved = edited.clone();
     TestAppContext::update(cx, |cx| cx.global_mut::<Cast>().characters = saved);
-    click("creator-boss-6", cx);
+    click("creator-boss-5", cx);
     click("creator-use-boss", cx);
     click("creator-save", cx);
-    office.read_with(cx, |office, _| assert_eq!(boss(office, &team[0]), Some(6)));
+    office.read_with(cx, |office, _| assert_eq!(boss(office, &team[0]), 5));
     for office in [office, other.root(cx).unwrap()] {
         office.read_with(cx, |office, _| {
             assert!(office.world.characters() == &edited);
@@ -1131,7 +1292,7 @@ fn working_on(agent: &Agent, ids: &[usize], queued: &[usize], cx: &mut VisualTes
 /// boss, its room colours, its annexes and who has each task.
 #[derive(Debug, PartialEq)]
 struct Identity {
-    boss: Option<usize>,
+    boss: Option<CastMember>,
     room: (Theme, Rgb),
     annexes: Vec<Annex>,
     people: Vec<Option<String>>,
@@ -1170,7 +1331,7 @@ fn identity(
             }
         }
         Identity {
-            boss: office.world.boss(id),
+            boss: office.world.lineup(id).map(|lineup| lineup.boss),
             room: room.unwrap(),
             annexes,
             people: (ids.iter())
@@ -1272,12 +1433,15 @@ fn every_office_view_shows_a_session_with_the_same_room_boss_and_people(cx: &mut
     assert_eq!(identity(&late, b, &ids, cx), now);
 
     // A chosen boss reaches them all, and one more session disagrees nowhere.
-    choose_boss(&office, "creator-boss-6", cx);
+    choose_boss(&office, "creator-boss-5", cx);
     poll(&office, cx);
     for view in [&late, &hidden, &office] {
         poll(view, cx);
         let shown = identity(view, b, &ids, cx);
-        assert_eq!((shown.boss, &shown.people), (Some(6), &now.people));
+        assert_eq!(
+            (shown.boss, &shown.people),
+            (Some(CastMember::Boss(5)), &now.people)
+        );
     }
     assert!(!poll(&office, cx), "nothing else to draw");
 }

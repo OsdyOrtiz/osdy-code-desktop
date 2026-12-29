@@ -12,7 +12,7 @@ use std::{
 
 use gentle_core::office::{
     counts_text,
-    world::{Assignments, CastMember, Characters, DESKS, World},
+    world::{Assignments, Characters, DESKS, Lineup, World},
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::{
@@ -42,8 +42,9 @@ const IDLE: Duration = Duration::from_millis(125);
 /// What every window's office shows alike.
 struct Cast {
     characters: Characters,
-    /// The bosses chosen in the creator, by office id. Not saved to disk.
-    bosses: HashMap<String, usize>,
+    /// Who was chosen in the creator for each session, by office id. Not saved
+    /// to disk.
+    lineups: HashMap<String, Lineup>,
 }
 
 impl Global for Cast {}
@@ -88,7 +89,7 @@ impl OfficeView {
         if !cx.has_global::<Cast>() {
             cx.set_global(Cast {
                 characters: creator::load(creator::saved_file().as_deref()),
-                bosses: HashMap::new(),
+                lineups: HashMap::new(),
             });
         }
         Self {
@@ -108,7 +109,7 @@ impl OfficeView {
                 cx.observe_global::<Cast>(|this, cx| {
                     this.world
                         .set_characters(cx.global::<Cast>().characters.clone());
-                    this.seat_chosen_bosses(cx);
+                    this.seat_chosen(cx);
                     this.sync_panel(cx);
                     cx.notify();
                 }),
@@ -189,10 +190,10 @@ impl OfficeView {
         changed
     }
 
-    /// Sessions without a chosen boss keep the one they were given.
-    fn seat_chosen_bosses(&mut self, cx: &App) {
-        for (id, boss) in &cx.global::<Cast>().bosses {
-            self.world.set_boss(id, *boss);
+    /// Sessions nobody was chosen for keep who they were given.
+    fn seat_chosen(&mut self, cx: &App) {
+        for (id, lineup) in &cx.global::<Cast>().lineups {
+            self.world.set_lineup(id, *lineup);
         }
     }
 
@@ -218,8 +219,8 @@ impl OfficeView {
                 workspace: session.workspace.clone(),
                 boss: self
                     .world
-                    .boss(id)
-                    .map(CastMember::Boss)
+                    .lineup(id)
+                    .map(|lineup| lineup.boss)
                     .map(|boss| (characters.name(boss).to_owned(), *characters.look(boss))),
                 people: team
                     .filter_map(|member| {
@@ -248,7 +249,7 @@ impl OfficeView {
         let new = states(&sessions);
         if !agreed || states(&self.sessions) != new {
             self.world.sync_from(shared.clone(), &new);
-            self.seat_chosen_bosses(cx);
+            self.seat_chosen(cx);
             cx.set_global(Shared(self.world.assignments()));
         }
         if self
@@ -331,19 +332,22 @@ impl OfficeView {
     /// Open the creator on the chosen session's boss.
     fn edit_characters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The choice can change while the creator is open.
-        let session = self.selected.clone();
-        let boss_before = session.as_deref().and_then(|id| self.world.boss(id));
-        let member = CastMember::Boss(boss_before.unwrap_or_default());
+        let Some(session) = self.selected.clone() else {
+            return;
+        };
+        let Some(lineup) = self.world.lineup(&session) else {
+            return;
+        };
         let creator = cx.new(|cx| {
-            CharacterCreator::new(creator::saved_file(), member, boss_before, window, cx)
+            let (file, id) = (creator::saved_file(), session.clone());
+            CharacterCreator::new(file, lineup.boss, id, lineup, window, cx)
         });
         creator.focus_handle(cx).focus(window, cx);
         let events = cx.subscribe_in(&creator, window, move |this, _, event, window, cx| {
-            if let CreatorEvent::Saved { characters, boss } = event {
-                let chosen = boss.filter(|chosen| Some(*chosen) != boss_before);
+            if let CreatorEvent::Saved { characters, lineup } = event {
                 let cast = cx.global_mut::<Cast>();
-                if let (Some(id), Some(boss)) = (&session, chosen) {
-                    cast.bosses.insert(id.clone(), boss);
+                if let Some(lineup) = lineup {
+                    cast.lineups.insert(session.clone(), *lineup);
                 }
                 if let Some(characters) = characters {
                     cast.characters = (**characters).clone();

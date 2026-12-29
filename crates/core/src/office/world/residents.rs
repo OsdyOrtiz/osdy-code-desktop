@@ -1,12 +1,12 @@
 //! Each person of an office: where they are and what they look like there.
 
 use super::{
-    Characters,
+    CastMember, Characters,
     routes::{Place, Route},
 };
 use crate::office::{Annex, Face, Frames, Hair, Look, Pose, Prop, Rgb, Top};
 
-/// The teammates of every office, by their place in [`Characters::roles`].
+/// The teammates of an office, by their place in its team.
 pub(super) const RESIDENTS: usize = 5;
 /// Five at the desks and two on the sofa: whoever isn't a teammate visits.
 pub(super) const PEOPLE: usize = RESIDENTS + VISITORS.len();
@@ -50,10 +50,14 @@ const VISITORS: [(&str, Look); 2] = [
     ),
 ];
 
-/// The name and look of person `who` of any office.
-pub(super) fn person(characters: &Characters, who: usize) -> (&str, Look) {
-    match characters.roles.get(who) {
-        Some(look) => (&characters.role_names[who], *look),
+/// The name and look of person `who` of an office with these `teammates`.
+pub(super) fn person<'a>(
+    characters: &'a Characters,
+    teammates: &[CastMember; RESIDENTS],
+    who: usize,
+) -> (&'a str, Look) {
+    match teammates.get(who) {
+        Some(member) => (characters.name(*member), *characters.look(*member)),
         None => VISITORS[who - RESIDENTS],
     }
 }

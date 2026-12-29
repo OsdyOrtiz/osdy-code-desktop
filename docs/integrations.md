@@ -38,7 +38,7 @@ Common rule: every child process is created with `pi_rpc::command` (never `std::
 
 ## Osdy Office
 
-The [native Office tab](../README.md#osdy-office) uses existing agent sessions. It needs no separate server or installer. Desktop owns `office-characters.json` in its data directory. It saves character edits there, not the boss assigned to a live session. The [creator](../crates/app/src/features/office/creator/) leaves unreadable or unsupported records intact.
+The [native Office tab](../README.md#osdy-office) uses existing agent sessions. It needs no separate server or installer. Desktop owns `office-characters.json` in its data directory. It saves character edits there, not the boss or teammates chosen for a live session. Characters keep their original file keys regardless of their position in a session. The [creator](../crates/app/src/features/office/creator/) leaves unreadable or unsupported records intact.
 
 ## What's new: desktop release notes
 

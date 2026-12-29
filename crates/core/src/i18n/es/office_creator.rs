@@ -3,13 +3,19 @@
 pub(super) fn lookup(en: &str) -> Option<&'static str> {
     Some(match en {
         "Characters" => "Personajes",
-        "Bosses" => "Jefes",
-        "Boss" => "Jefe",
-        "Teammates" => "Compañeros",
+        "In this session" => "En esta sesión",
+        "Available" => "Disponibles",
         "Teammate {number}" => "Compañero {number}",
         "This session's boss" => "Jefe de esta sesión",
-        "Use in this session" => "Usar en esta sesión",
-        "In every office" => "En todas las oficinas",
+        "Make boss" => "Hacer jefe",
+        "Not in this session" => "Fuera de esta sesión",
+        "Replace in this session" => "Reemplazar en esta sesión",
+        "Replace {name}" => "Reemplazar a {name}",
+        "Swap places with" => "Intercambiar puesto con",
+        "Swap places with {name}" => "Intercambiar puesto con {name}",
+        "Nothing was saved: another window changed who is in this session. Now you see its choice; make yours again if you still want it, and save." => {
+            "No se guardó nada: otra ventana cambió quién está en esta sesión. Ahora ves lo que eligió; vuelve a elegir si todavía quieres tu cambio y guarda."
+        }
         "Represents" => "Representa a",
         "Standing" => "Quieto",
         "Walking" => "Caminando",
@@ -123,9 +129,15 @@ mod tests {
     #[test]
     fn office_creator_words_keep_their_meaning_in_the_creator() {
         for (english, spanish) in [
-            ("Teammates", "Compañeros"),
+            ("In this session", "En esta sesión"),
+            ("Available", "Disponibles"),
+            ("Make boss", "Hacer jefe"),
+            ("Swap places with", "Intercambiar puesto con"),
+            ("Swap places with {name}", "Intercambiar puesto con {name}"),
             ("Teammate {number}", "Compañero {number}"),
-            ("In every office", "En todas las oficinas"),
+            ("Not in this session", "Fuera de esta sesión"),
+            ("Replace in this session", "Reemplazar en esta sesión"),
+            ("Replace {name}", "Reemplazar a {name}"),
             ("Standing", "Quieto"),
             ("Relaxed", "Tranquila"),
             ("Suit", "Saco"),

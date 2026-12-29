@@ -1,12 +1,12 @@
-//! The character creator: names and looks for the bosses and the five
-//! teammates, and which boss a session has.
+//! The character creator: names and looks for the bosses and the teammates,
+//! and which of them a session has.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gentle_core::office::{
     Face, Frames, Hair, Look, Pose, Rgb, Top,
-    world::{CLOTH, CastMember, Characters, HAIR, MAX_NAME, Role, SKIN, valid_name},
+    world::{CLOTH, CastMember, Characters, HAIR, Lineup, MAX_NAME, SKIN, valid_name},
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -139,12 +139,6 @@ const VIEWS: [(&str, Pose, bool, f32, usize); 5] = [
     ("From behind", Pose::Idle, true, 1.6, 2),
 ];
 
-/// The five teammates are the same in every office, whatever they work on:
-/// their role only says where they are saved.
-fn teammate_label(role: Role) -> String {
-    t("Teammate {number}").replace("{number}", &(role as usize + 1).to_string())
-}
-
 /// The characters file; none in tests, which pass their own.
 pub(crate) fn saved_file() -> Option<PathBuf> {
     if cfg!(test) {
@@ -162,11 +156,11 @@ pub(crate) fn load(path: Option<&Path>) -> Characters {
 }
 
 pub(crate) enum CreatorEvent {
-    /// The characters as saved, unless none was edited, and the session's
-    /// boss when it has one.
+    /// The characters as saved and who the session has now; `None` for what
+    /// wasn't changed here.
     Saved {
         characters: Option<Box<Characters>>,
-        boss: Option<usize>,
+        lineup: Option<Lineup>,
     },
     /// Nothing was saved.
     Cancelled,
@@ -177,8 +171,10 @@ pub(crate) struct CharacterCreator {
     /// The characters when the creator opened.
     base: Characters,
     cast: Characters,
-    /// The session's boss, when the creator was opened for one.
-    boss: Option<usize>,
+    session: String,
+    /// Who the session had when the creator opened.
+    base_lineup: Lineup,
+    lineup: Lineup,
     member: CastMember,
     name: Entity<InputState>,
     view: usize,
@@ -198,11 +194,13 @@ impl Focusable for CharacterCreator {
 }
 
 impl CharacterCreator {
-    /// Opens on `member`. `boss` is the session's boss, to choose another.
+    /// Opens on `member`. `lineup` is who the session with the office id
+    /// `session` has, to choose others.
     pub(crate) fn new(
         path: Option<PathBuf>,
         member: CastMember,
-        boss: Option<usize>,
+        session: String,
+        lineup: Lineup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -229,7 +227,9 @@ impl CharacterCreator {
         Self {
             path,
             base: cast.clone(),
-            boss: boss.filter(|boss| cast.contains(CastMember::Boss(*boss))),
+            session,
+            base_lineup: lineup,
+            lineup,
             cast,
             member,
             view: 0,
@@ -276,7 +276,21 @@ impl CharacterCreator {
             ));
             return;
         }
-        // Choosing another boss alone doesn't touch the file.
+        // Another window can have chosen since. Before the file is written, so
+        // nothing is saved when both choices don't go together.
+        let latest = cx
+            .try_global::<super::Cast>()
+            .and_then(|cast| cast.lineups.get(&self.session).copied())
+            .unwrap_or(self.base_lineup);
+        let Some(merged) = self.base_lineup.merge(self.lineup, latest) else {
+            (self.base_lineup, self.lineup) = (latest, latest);
+            self.error = Some(Message::new(
+                "Nothing was saved: another window changed who is in this session. Now you see its choice; make yours again if you still want it, and save.",
+            ));
+            cx.notify();
+            return;
+        };
+        // Choosing who the session has doesn't touch the file.
         let edited = self.cast != self.base;
         let saved = if !edited {
             Ok(self.cast.clone())
@@ -292,8 +306,9 @@ impl CharacterCreator {
                 self.cast = characters.clone();
                 cx.emit(CreatorEvent::Saved {
                     characters: edited.then(|| Box::new(characters)),
-                    boss: self.boss,
+                    lineup: (self.lineup != self.base_lineup).then_some(merged),
                 });
+                (self.base_lineup, self.lineup) = (merged, merged);
             }
             Err(error) => {
                 self.error = Some(Message::with_error(
@@ -381,19 +396,17 @@ impl CharacterCreator {
 
     fn cast_list(&self, cx: &Context<Self>) -> Div {
         let title = |text| div().text_xs().text_color(ui::muted()).child(text);
-        let rows = |roles: bool| {
+        let rows = |members: Vec<CastMember>| {
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .when(self.narrow, |list| list.flex_row().flex_wrap())
-                .children(
-                    self.cast
-                        .members()
-                        .filter(move |member| matches!(member, CastMember::Role(_)) == roles)
-                        .map(|member| self.cast_row(member, cx)),
-                )
+                .children(members.into_iter().map(|member| self.cast_row(member, cx)))
         };
+        let mut here = vec![self.lineup.boss];
+        here.extend(self.lineup.teammates);
+        let others = self.cast.members().filter(|m| !here.contains(m)).collect();
         v_flex()
             .gap_2()
             .child(
@@ -401,25 +414,30 @@ impl CharacterCreator {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(t("Characters")),
             )
-            .child(title(t("Bosses")))
-            .child(rows(false))
-            .child(title(t("Teammates")))
-            .child(rows(true))
+            .child(title(t("In this session")))
+            .child(rows(here))
+            .child(title(t("Available")))
+            .child(rows(others))
+    }
+
+    /// Who a character is in the session.
+    fn caption(&self, member: CastMember) -> String {
+        if self.lineup.boss == member {
+            return t("This session's boss").to_owned();
+        }
+        match self.lineup.teammates.iter().position(|m| *m == member) {
+            Some(place) => t("Teammate {number}").replace("{number}", &(place + 1).to_string()),
+            None => t("Not in this session").to_owned(),
+        }
     }
 
     fn cast_row(&self, member: CastMember, cx: &Context<Self>) -> Button {
         let selected = self.member == member;
-        let (id, role) = match member {
-            CastMember::Boss(i) if self.boss == Some(i) => (
-                format!("creator-boss-{i}"),
-                t("This session's boss").to_owned(),
-            ),
-            CastMember::Boss(i) => (format!("creator-boss-{i}"), t("Boss").to_owned()),
-            CastMember::Role(role) => (
-                format!("creator-role-{}", role as usize),
-                teammate_label(role),
-            ),
+        let id = match member {
+            CastMember::Boss(i) => format!("creator-boss-{i}"),
+            CastMember::Role(role) => format!("creator-role-{}", role as usize),
         };
+        let role = self.caption(member);
         let selector = id.clone();
         let name = self.cast.name(member).to_owned();
         Button::new(SharedString::from(id))
@@ -512,32 +530,57 @@ impl CharacterCreator {
             )
     }
 
-    /// Who the character is: an office's boss, or one of the teammates.
+    /// The button that makes the character the session's boss, unless they are.
     fn represents(&self, cx: &Context<Self>) -> AnyElement {
-        let text = |text: SharedString| {
-            h_flex()
+        let member = self.member;
+        if self.lineup.boss == member {
+            return h_flex()
                 .h(rems(34. / 16.))
                 .text_sm()
-                .child(div().min_w_0().truncate().child(text))
-                .into_any_element()
-        };
-        match self.member {
-            CastMember::Role(_) => text(t("In every office").into()),
-            CastMember::Boss(i) if self.boss.is_some_and(|boss| boss != i) => {
-                Button::new("creator-use-boss")
-                    .debug_selector(|| "creator-use-boss".into())
-                    .h(rems(34. / 16.))
-                    .w_full()
-                    .label(t("Use in this session"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.boss = Some(i);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            }
-            CastMember::Boss(_) if self.boss.is_some() => text(t("This session's boss").into()),
-            CastMember::Boss(_) => text(t("Boss").into()),
+                .child(div().min_w_0().truncate().child(self.caption(member)))
+                .into_any_element();
         }
+        Button::new("creator-use-boss")
+            .debug_selector(|| "creator-use-boss".into())
+            .h(rems(34. / 16.))
+            .w_full()
+            .label(t("Make boss"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.lineup.assign(member, 0);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The other teammates, for the character to swap places with one or, from
+    /// outside the session, to take their place.
+    fn replacements(&self, cx: &Context<Self>) -> Div {
+        let member = self.member;
+        let Lineup { boss, teammates } = self.lineup;
+        let (title, action) = if boss == member || teammates.contains(&member) {
+            ("Swap places with", "Swap places with {name}")
+        } else {
+            ("Replace in this session", "Replace {name}")
+        };
+        let others = teammates.into_iter().zip(1..);
+        group(
+            title,
+            others
+                .filter(|(teammate, _)| *teammate != member)
+                .map(|(teammate, slot)| {
+                    let name = self.cast.name(teammate).to_owned();
+                    let id = format!("creator-replace-{}", slot - 1);
+                    let selector = id.clone();
+                    Button::new(SharedString::from(id))
+                        .debug_selector(move || selector.clone())
+                        .accessibility_label(t(action).replace("{name}", &name))
+                        .label(name)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.lineup.assign(member, slot);
+                            cx.notify();
+                        }))
+                }),
+        )
     }
 
     fn options(&self, cx: &Context<Self>) -> Div {
@@ -570,6 +613,7 @@ impl CharacterCreator {
                     ))
                     .child(column("Represents", self.represents(cx))),
             )
+            .child(self.replacements(cx))
             .child(group(
                 "Body",
                 [
