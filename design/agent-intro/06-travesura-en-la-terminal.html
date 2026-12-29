@@ -92,59 +92,66 @@ function halo(c,x,y,r,k,a){if(a<=.003||r<=0)return;const g=c.createRadialGradien
 // El cursor palpita siempre desde que se posa (`s` segundos), con el ciclo de 1,4 s de banner.rs; quieto con movimiento reducido.
 const pulse=s=>calm||s<=0?1:.575+.425*Math.cos(TAU*s/1.4);
 const blinkAt=i=>{const s=i%10;return s>4.85&&s<5};
-const winkAt=i=>i%10>9.3;
+// Guiño de un ojo cada 4 s: `winkPhase` va de 0 a 1 durante 0,7 s; fuera de él es 0.
+const WINK_FIRST=3.5,winkPhase=T=>{const s=(T-WINK_FIRST)%4;return!calm&&T>=WINK_FIRST&&s<.7?s/.7:0};
 const LAYERS=BRAND.layers.map(([k,d])=>[k,new Path2D(d)]),GLYPHS=BRAND.glyphs.map(g=>({...g,p:new Path2D(g.d),mid:(g.x0+g.x1)/2}));
 const WINK_COVER=new Path2D('M156 200L134 213L156 226'),WINK=new Path2D('M135 219H155'),SHUT_COVER=new Path2D('M156 200L134 213L156 226M227 200L249 213L227 226'),SHUT=new Path2D('M135 213H155M228 213H248');
 const CURSOR=[1013.3,179.7,98,17.4];
 function closeEyes(c,wink,shut){if(!wink&&!shut)return;c.lineCap=c.lineJoin='round';c.strokeStyle=ink('disc');c.lineWidth=14;c.stroke(wink?WINK_COVER:SHUT_COVER);c.strokeStyle=ink('eyes');c.lineWidth=7;c.stroke(wink?WINK:SHUT)}
 const HEAD=new Path2D("M95.2 150L96.4 154L97.9 158L99.7 162L101.9 166L104.6 170L103.6 174L101.1 178L98.8 182L96.7 186L94.6 190L92.8 194L91 198L89.2 202L87.3 206L85.1 210L78.6 214L77.9 218L79 222L80.7 226L83 230L86.2 234L90.8 238L81.1 242L82.9 246L85.6 250L89.1 254L93.4 258L98.5 262L286.4 262L291.4 258L295.4 254L298.8 250L301.3 246L302.8 242L293.4 238L297.9 234L301.1 230L303.3 226L304.9 222L305.9 218L305.8 214L298.9 210L296.2 206L294.4 202L292.6 198L290.8 194L288.9 190L287 186L284.9 182L282.6 178L280.1 174L279.3 170L282 166L284.3 162L286.1 158L287.6 154L288.7 150Z"); // silueta: extremos de las capas originales
 // ── 06 · Travesura en la terminal ──
-const DURATION=3.8;
+const DURATION=3.3,CURSOR_SETTLES=3.1;
 const TOPS=[17,66,17,67,17,66,17,66],ENDS=[0,169,256,381,531,659,777,902,1013.3];
 const T0=1.24,STEP=.135,POUNCE=T0+8*STEP+.06;
-const HOME=show=>show.text?[2.5,3.3]:[1.3,2.1]; // la terminal se apaga y todo vuelve al encabezado
-const CURSOR_SETTLES=3.3;
+const HOME=show=>show.text?3.1:1.8; // el logo vuelve a la izquierda del nombre
 // Encabezado actual de la app (render_hero y banner.rs): 80 px arriba, logo de 48, hueco de 5 y nombre de 122 × 24,72.
 const native=(W,show)=>{const width=(show.logo?48:0)+(show.logo&&show.text?5:0)+(show.text?122:0),S=clamp((W-48)/width,1.5,4),h=(show.logo?48:122*229/1130)*S,x=(W-width*S)/2;return{S,h,badge:48*S,bx:x+24*S,by:h/2,s:122*S/1130,wx:x+(show.logo?53*S:0),wy:h/2-61*S*229/1130}};
 const SCENE={
-geo(W,show){const wide=W>=640,u=wide?Math.min(1.1,(W-40)/900):Math.min(1,W/400),cx=W/2,ww=wide?840*u:W-20,wh=(wide?236:184)*u,wx=cx-ww/2,wy=8*u,hs=(wide?.68:.6)*u;
-  const s=(ww-(wide?150:66)*u)/1150,px=wx+(wide?100:44)*u,py=wy+34*u+(wh-34*u)/2-112*s,base=py+188*s;
-  return{wide,u,cx,ww,wh,wx,wy,hs,s,px,py,base,hx:px+(wide?96:62)*u,hop:hs*.82,N:native(W,show)}},
-height(W,show){return native(W,show).h},
-stops(g,show){const {hs,hop}=g,a=[{t:1.02,x:g.hx,y:g.base-88*hs,z:1}];if(show.text){GLYPHS.forEach((G,k)=>a.push({t:T0+k*STEP,x:g.px+G.mid*g.s,y:g.py+TOPS[k]*g.s-92*hop,h:(k?30:62)*g.u,z:.82}));a.push({t:POUNCE,x:g.px+1062*g.s,y:g.py+178*g.s-92*hop,h:46*g.u,z:.82})}
-  a.push({t:HOME(show)[1],x:g.N.bx,y:g.N.by,h:(show.text?105:96)*g.u,z:g.N.badge/384/hs,leap:true});return a},
-// Dónde está el mapache: tramos parabólicos entre apoyos; el último lo devuelve al encabezado
-where(g,show,t){const S=this.stops(g,show),last=S[S.length-1];if(t<S[0].t){const p=spring(seg(t,.56,.94));return{x:g.hx,y:lerp(g.base+112*g.hs,g.base-88*g.hs,p),z:1,rot:.07*Math.sin(t*26)*seg(t,.6,.8),sq:0,peek:true}}
-  if(t>=last.t){const d=t-last.t;return{x:last.x,y:last.y,z:last.z,rot:0,sq:.12*Math.exp(-d*10)*Math.sin(d*24)}}
-  let i=0;while(t>=S[i+1].t)i++;const a=S[i],b=S[i+1],p=seg(t,a.t,b.t),d=t-a.t;
-  return{x:lerp(a.x,b.x,b.leap?inout(p):p),y:lerp(a.y,b.y,b.leap?inout(p):p)-b.h*4*p*(1-p),z:lerp(a.z,b.z,b.leap?inout(p):p),rot:b.leap?-TAU*inout(p):.2*Math.sin(Math.PI*p),sq:(i?.26:0)*Math.exp(-d*24)-.1*Math.sin(Math.PI*p)}},
+// Letras y logo ocupan desde el principio su sitio del encabezado; la terminal se dibuja alrededor.
+geo(W,show){const N=native(W,show),{S}=N,wide=W>=640,u=wide?Math.min(1.1,(W-40)/900):Math.min(1,W/400),row=((show.logo?48:0)+(show.logo&&show.text?5:0)+(show.text?122:0))*S,bar=34*u;
+  const ww=Math.min(W-12,Math.max(wide?840*u:W-20,row+40*u)),wh=show.logo?Math.max((wide?236:184)*u,bar+N.h+14*u,2*(N.by+15.5*S)-bar):bar+N.h+60*u,k=N.badge/384;
+  return{N,S,u,wide,ww,wh,bar,cx:W/2,wx:(W-ww)/2,wy:N.by-(wh+bar)/2,left:(W-row)/2,k,hop:k*.8,base:N.wy+188*N.s}},
+height(W,show){const g=this.geo(W,show);return g.wy+g.wh+14*g.u},
+stops(g,show){const {N,S,k,hop}=g,a=[{t:1.02,x:N.bx,y:g.base-88*k,k}];if(show.text){GLYPHS.forEach((G,i)=>a.push({t:T0+i*STEP,x:N.wx+G.mid*N.s,y:N.wy+TOPS[i]*N.s-92*hop,h:(i?3.8:6)*S,k:hop}));a.push({t:POUNCE,x:N.wx+1062*N.s,y:N.wy+178*N.s-92*hop,h:6*S,k:hop})}
+  a.push({t:HOME(show),x:N.bx,y:N.by,h:(show.text?24:14)*S,k,leap:true});return a},
+// Dónde está el mapache: tramos parabólicos entre apoyos; el último lo devuelve a su sitio
+where(g,show,t){const A=this.stops(g,show),last=A[A.length-1];if(t<A[0].t){const p=spring(seg(t,.56,.94));return{x:g.N.bx,y:lerp(g.base+112*g.k,g.base-88*g.k,p),k:g.k,rot:.07*Math.sin(t*26)*seg(t,.6,.8),sq:0,peek:true}}
+  if(t>=last.t){const d=t-last.t;return{x:last.x,y:last.y,k:last.k,rot:0,sq:.12*Math.exp(-d*14)*Math.sin(d*24)}}
+  let i=0;while(t>=A[i+1].t)i++;const a=A[i],b=A[i+1],p=seg(t,a.t,b.t),q=b.leap?inout(p):p,d=t-a.t;
+  return{x:lerp(a.x,b.x,q),y:lerp(a.y,b.y,q)-b.h*4*p*(1-p),k:lerp(a.k,b.k,b.leap?p**3:p),rot:b.leap?-TAU*q:.2*Math.sin(Math.PI*p),sq:(i?.26:0)*Math.exp(-d*24)-.1*Math.sin(Math.PI*p)}},
 // `badge` 0→1: de la cabeza suelta al logo redondo de siempre
-head(c,g,m,look,wink,shut,badge){const k=g.hs*m.z;c.save();c.translate(m.x,m.y+92*k);c.scale(k*(1+m.sq*.7),k*(1-m.sq));c.translate(0,-92);c.rotate(m.rot);c.translate(-192,-192);
-  if(badge>0){c.fillStyle=ink('disc',badge);c.beginPath();c.arc(192,192,137,0,TAU);c.fill();c.beginPath();c.arc(192,192,lerp(190,137,badge),0,TAU);c.clip()}
-  c.fillStyle=ink('disc');c.fill(HEAD);for(const [l,p] of LAYERS){c.save();if(l==='eyes')c.translate(look[0],look[1]);c.fillStyle=ink(l);c.fill(p);if(l==='eyes'&&(wink||shut))closeEyes(c,wink,shut);c.restore()}c.restore()},
-draw(c,W,H,t,idle,show){const g=this.geo(W,show),{u,cx,ww,wh,wx,wy,base,hs,N}=g,m=this.where(g,show,t),on=seg(t,.24,.34),[R0,R1]=HOME(show),back=inout(seg(t,R0,R1)),term=1-inout(seg(t,R0,R0+.55));
-  const s=lerp(g.s,N.s,back),px=lerp(g.px,N.wx,back),py=lerp(g.py,N.wy,back);
-  document.querySelector('.ver').style.opacity=seg(t,R1-.25,R1);
-  // Cursor: huye un paso por delante, lo aplastan, sale volando y vuelve a su sitio
-  let cu={x:px,y:py+CURSOR[1]*s,w:CURSOR[2]*s,h:CURSOR[3]*s,r:0};
-  if(show.text){let k=0;while(k<8&&t>=T0+k*STEP-.11)k++;if(k){const p=seg(t,T0+(k-1)*STEP-.11,T0+(k-1)*STEP-.02);cu.x=px+lerp(ENDS[k-1],ENDS[k],out(p))*s;cu.y-=Math.sin(Math.PI*p)*16*u}
-    if(show.logo&&t>=POUNCE){const sq=1-seg(t,POUNCE+.04,POUNCE+.1);cu.x-=cu.w*.28*sq;cu.w*=1+.56*sq;cu.h*=1-.6*sq;cu.y+=CURSOR[3]*s*.6*sq;const p=seg(t,POUNCE+.07,R1);cu.y-=92*u*4*p*(1-p);cu.r=TAU*2*out(p)}}
-  const hatch=show.logo?inout(seg(t,.42,.58))*(1-inout(seg(t,1.0,1.14))):0;if(hatch>0){const hw=146*hs;cu={x:lerp(cu.x,g.hx-hw,hatch),y:lerp(cu.y,base-3*u,hatch),w:lerp(cu.w,2*hw,hatch),h:lerp(cu.h,7*u,hatch),r:0}}
-  const eye=[clamp((cu.x+cu.w/2-m.x)/(150*u),-1,1)*7,clamp((cu.y-m.y)/(150*u),-1,1)*5],look=m.peek?[Math.sin(seg(t,.72,1.0)*TAU)*9,0]:eye.map(v=>v*(1-back));
-  if(term>0){halo(c,cx,wy+wh/2,Math.min(W*.62,560*u),'osdy',.22*on*term);c.save();c.globalAlpha=term;
-    // Ventana: se abre como un tubo, primero la línea y luego el alto
-    const ox=out(seg(t,0,.16)),oy=lerp(.012,1,spring(seg(t,.12,.4)));c.save();c.translate(cx,wy+wh);c.scale(ox,oy);c.translate(-cx,-wy-wh);
-    c.fillStyle=ink('disc',.45);c.beginPath();c.roundRect(wx+5*u,wy+13*u,ww,wh,14*u);c.fill();c.fillStyle=ink('disc');c.beginPath();c.roundRect(wx,wy,ww,wh,14*u);c.fill();c.save();c.clip();c.fillStyle=mix('disc','code',.2);c.fillRect(wx,wy,ww,34*u);
-    c.fillStyle=ink('osdy',.035);for(let y=wy+40*u;y<wy+wh;y+=5*u)c.fillRect(wx,y,ww,1.2*u);c.restore();
-    ['osdy','code','cur'].forEach((k,i)=>{c.fillStyle=ink(k);c.beginPath();c.arc(wx+(20+i*17)*u,wy+17*u,4.8*u,0,TAU);c.fill()});c.fillStyle=ink('brow',.9);c.font=`${Math.max(10,12*u)}px Menlo,Consolas,"DejaVu Sans Mono",monospace`;c.textAlign='left';c.textBaseline='middle';c.fillText('Osdy Code',wx+76*u,wy+17.5*u);
-    c.strokeStyle=ink('code',.6);c.lineWidth=1.6*u;c.beginPath();c.roundRect(wx,wy,ww,wh,14*u);c.stroke();c.restore();
-    // Indicador de la terminal
-    const x=wx+(g.wide?46:17)*u,y=g.py+112*g.s,r=(g.wide?17:9)*u;c.strokeStyle=ink('cyan',on);c.lineWidth=(g.wide?7:4)*u;c.lineCap=c.lineJoin='round';c.beginPath();c.moveTo(x,y-r);c.lineTo(x+r,y);c.lineTo(x,y+r);c.stroke();c.restore()}
+head(c,m,look,wink,shut,badge){const k=m.k;c.save();c.translate(m.x,m.y+92*k);c.scale(k*(1+m.sq*.7),k*(1-m.sq));c.translate(0,-92);c.rotate(m.rot);c.translate(-192,-192);
+  if(badge>0){c.beginPath();c.arc(192,192,lerp(190,137,badge),0,TAU);c.clip()}
+  c.fillStyle=ink('disc');c.fill(HEAD);for(const [l,p] of LAYERS){c.save();if(l==='eyes')c.translate(look[0],look[1]);c.fillStyle=ink(l);c.fill(p);if(l==='eyes'&&(wink||shut)){closeEyes(c,wink,shut);if(wink){c.lineWidth=10;c.stroke(WINK)}}c.restore()}c.restore()},
+// La órbita del encabezado (brand/orbit.rs), en unidades del logo, `T` segundos después de que vuelve
+ring(a,far=1){const x=175.5*Math.cos(a)*far,y=44.5*Math.sin(a)*far,c=Math.cos(-Math.PI/15),s=Math.sin(-Math.PI/15);return[x*c-y*s-.5,38+x*s+y*c,Math.sin(a)]},
+seen:p=>p[2]>=0?1:inout(clamp((Math.hypot(p[0],p[1])-137)/16)),
+ang:(n,T)=>.35+n*Math.PI+TAU/2.5*T,
+orbit(c,g,T,front){if(T<=0)return;const {k,N}=g,u=g.S/4,at=p=>[N.bx+p[0]*k,N.by+p[1]*k],A=seg(T,0,.2),sw=Math.min(Math.PI,TAU/2.5*T);
+  for(let i=0;i<120;i++){const a=i/120*TAU,j=hash(i,21)-.5,p=this.ring(a,1+j*j*j*.4);if((p[2]>=0)!==front)continue;const lag=((this.ang(0,T)-a)%Math.PI+Math.PI)%Math.PI;if(lag>sw)continue;const hot=Math.exp(-lag/1),near=.5+.5*p[2],z=(.9+1.1*hash(i,22)*near+1.2*hot)*Math.max(.7,u),[x,y]=at(p);c.fillStyle=mix(i%2?'code':'osdy','white',.6*hot,(.2+.45*near+.35*hot)*this.seen(p));c.fillRect(x-z/2,y-z/2,z,z)}
+  c.lineCap='butt';for(const n of [0,1]){c.lineWidth=1.2*Math.max(.8,u);for(let i=0;i<48;i++){const a=this.ang(n,T)-i/48*sw,p=this.ring(a),q=this.ring(a-sw/48);if((p[2]>=0)!==front)continue;c.strokeStyle=ink('code',(.18+.4*(.5+.5*p[2]))*this.seen(p));c.beginPath();c.moveTo(...at(p));c.lineTo(...at(q));c.stroke()}
+    const head=this.ring(this.ang(n,T));let q=head;for(let i=1;i<=60;i++){if(T-i*.006<0)break;const p=this.ring(this.ang(n,T-i*.006)),f=1-i/60,v=this.seen(p)*A;if((p[2]>=0)===front&&v>.01){const [x0,y0]=at(q),[x1,y1]=at(p);c.strokeStyle=ink(n?'code':'cyan',.16*f*v);c.lineWidth=13*f*u+1;c.beginPath();c.moveTo(x0,y0);c.lineTo(x1,y1);c.stroke();c.strokeStyle=mix(n?'code':'cyan','white',.5*f,.9*f*f*v);c.lineWidth=4*f*u+.4;c.beginPath();c.moveTo(x0,y0);c.lineTo(x1,y1);c.stroke()}q=p}
+    const v=this.seen(head)*A;if((head[2]>=0)===front&&v>.01){const [x,y]=at(head),z=(.8+.2*head[2])*Math.max(.6,u);halo(c,x,y,24*z,n?'code':'cyan',.8*v);c.fillStyle=ink('white',v);c.beginPath();c.arc(x,y,3.2*z,0,TAU);c.fill()}}},
+draw(c,W,H,t,idle,show){const g=this.geo(W,show),{N,S,u,cx,ww,wh,bar,wx,wy,base,k}=g,{s}=N,T=t+idle,m=this.where(g,show,t),on=seg(t,.24,.34),R1=HOME(show),back=inout(seg(t,show.text?POUNCE:1.02,R1));
+  // Terminal: se abre como un tubo, primero la línea y luego el alto, y se queda
+  halo(c,cx,wy+wh/2,Math.min(W*.62,560*u),'osdy',.22*on);const ox=out(seg(t,0,.16)),oy=lerp(.012,1,spring(seg(t,.12,.4)));c.save();c.translate(cx,wy+wh);c.scale(ox,oy);c.translate(-cx,-wy-wh);
+  c.fillStyle=ink('disc',.45);c.beginPath();c.roundRect(wx+3*u,wy+9*u,ww-6*u,wh,14*u);c.fill();c.fillStyle=ink('disc');c.beginPath();c.roundRect(wx,wy,ww,wh,14*u);c.fill();c.save();c.clip();c.fillStyle=mix('disc','code',.2);c.fillRect(wx,wy,ww,bar);
+  c.fillStyle=ink('osdy',.035);for(let y=wy+40*u;y<wy+wh;y+=5*u)c.fillRect(wx,y,ww,1.2*u);c.restore();
+  ['osdy','code','cur'].forEach((q,i)=>{c.fillStyle=ink(q);c.beginPath();c.arc(wx+(20+i*17)*u,wy+17*u,4.8*u,0,TAU);c.fill()});c.fillStyle=ink('brow',.9);c.font=`${Math.max(10,12*u)}px Menlo,Consolas,"DejaVu Sans Mono",monospace`;c.textAlign='left';c.textBaseline='middle';c.fillText('Osdy Code',wx+76*u,wy+17.5*u);
+  c.strokeStyle=ink('code',.6);c.lineWidth=1.6*u;c.beginPath();c.roundRect(wx,wy,ww,wh,14*u);c.stroke();c.restore();
+  // Indicador: solo donde queda sitio antes del logo
+  {const r=(g.wide?15:9)*u,x=wx+(g.wide?30:14)*u,y=N.by;if(x+r+12*u<g.left){c.strokeStyle=ink('cyan',on);c.lineWidth=(g.wide?6:4)*u;c.lineCap=c.lineJoin='round';c.beginPath();c.moveTo(x,y-r);c.lineTo(x+r,y);c.lineTo(x,y+r);c.stroke()}}
+  // Cursor: se abre como escotilla en el sitio del logo, huye un paso por delante, lo aplastan y vuelve
+  let cu={x:N.wx,y:N.wy+CURSOR[1]*s,w:CURSOR[2]*s,h:CURSOR[3]*s,r:0};if(show.logo)cu.x=lerp(N.bx-cu.w/2,show.text?N.wx:N.bx-cu.w/2,inout(seg(t,1.0,1.13)));
+  if(show.text){let i=0;while(i<8&&t>=T0+i*STEP-.11)i++;if(i){const p=seg(t,T0+(i-1)*STEP-.11,T0+(i-1)*STEP-.02);cu.x=N.wx+lerp(ENDS[i-1],ENDS[i],out(p))*s;cu.y-=Math.sin(Math.PI*p)*3*S}
+    if(show.logo&&t>=POUNCE){const sq=1-seg(t,POUNCE+.04,POUNCE+.1);cu.x-=cu.w*.28*sq;cu.w*=1+.56*sq;cu.h*=1-.6*sq;cu.y+=CURSOR[3]*s*.6*sq;const p=seg(t,POUNCE+.07,CURSOR_SETTLES);cu.y-=20*S*4*p*(1-p);cu.r=TAU*2*out(p)}}
+  const hatch=show.logo?inout(seg(t,.42,.58))*(1-inout(seg(t,1.0,1.13))):0;if(hatch>0){const hw=146*k;cu={x:lerp(cu.x,N.bx-hw,hatch),y:lerp(cu.y,base-3*u,hatch),w:lerp(cu.w,2*hw,hatch),h:lerp(cu.h,6*u,hatch),r:0}}
   // Letras: brotan bajo el mapache y ceden con su peso
-  if(show.text)GLYPHS.forEach((G,k)=>{const T=T0+k*STEP,d=t-T;if(d<-.11)return;const y=d<0?out(seg(d,-.11,0)):1-(show.logo?.34:.16)*Math.exp(-d*13)*Math.cos(d*31)*(1-back);c.save();c.translate(px,py+165*s);c.scale(s,s*y);c.translate(0,-165);c.fillStyle=mix(G.k,'white',.7*(1-seg(d,0,.28)));c.fill(G.p);c.restore();
-    if(show.logo&&d>0&&d<.3)for(let i=0;i<6;i++){const e=out(d/.3),a=Math.PI*(i<3?1:0)+(i%3-1)*.35;c.fillStyle=ink('brow',.7*(1-d/.3));c.beginPath();c.arc(px+G.mid*s+Math.cos(a)*(26+34*e)*u,py+165*s-6*u-Math.abs(Math.sin(a))*16*u*e,2.6*u*(1-e*.6),0,TAU);c.fill()}});
-  const vis=on*(show.text?1:term);if(vis>0){const waiting=t<.42&&Math.floor(t*6)%2,a=vis*(waiting?.35:1)*pulse(t+idle-CURSOR_SETTLES);halo(c,cu.x+cu.w/2,cu.y+cu.h/2,Math.max(36*u,cu.w*.7),'cur',.34*a*(1-back));c.save();c.translate(cu.x+cu.w/2,cu.y+cu.h/2);c.rotate(cu.r);c.fillStyle=ink('cur',a);c.beginPath();c.roundRect(-cu.w/2,-cu.h/2,cu.w,cu.h,1.5*u*(1-back));c.fill();c.restore()}
-  if(show.logo&&t>.54){c.save();if(m.peek){c.beginPath();c.rect(0,-2000,W,2000+base-3*u);c.clip()}const bob=8*Math.sin(TAU*2*idle/10)*N.badge/384;this.head(c,g,{...m,y:m.y+bob},look,(t>R1+.1&&t<R1+.36)||winkAt(idle),blinkAt(idle),seg(t,R1-.3,R1));c.restore()}
+  if(show.text)GLYPHS.forEach((G,i)=>{const d=t-T0-i*STEP;if(d<-.11)return;const y=d<0?out(seg(d,-.11,0)):1-(show.logo?.34:.16)*Math.exp(-d*13)*Math.cos(d*31)*(1-back);c.save();c.translate(N.wx,N.wy+165*s);c.scale(s,s*y);c.translate(0,-165);c.fillStyle=mix(G.k,'white',.7*(1-seg(d,0,.28)));c.fill(G.p);c.restore();
+    if(show.logo&&d>0&&d<.3)for(let j=0;j<6;j++){const e=out(d/.3),a=Math.PI*(j<3?1:0)+(j%3-1)*.35;c.fillStyle=ink('brow',.7*(1-d/.3));c.beginPath();c.arc(N.wx+G.mid*s+Math.cos(a)*(5+7*e)*S,N.wy+165*s-S-Math.abs(Math.sin(a))*3*S*e,.55*S*(1-e*.6),0,TAU);c.fill()}});
+  const vis=on*(show.text?1:1-seg(t,1.0,1.2));if(vis>0){const waiting=t<.42&&Math.floor(t*6)%2,a=vis*(waiting?.35:1)*pulse(T-CURSOR_SETTLES);halo(c,cu.x+cu.w/2,cu.y+cu.h/2,Math.max(8*S,cu.w*.7),'cur',.34*a*(1-back));c.save();c.translate(cu.x+cu.w/2,cu.y+cu.h/2);c.rotate(cu.r);c.fillStyle=ink('cur',a);c.fillRect(-cu.w/2,-cu.h/2,cu.w,cu.h);c.restore()}
+  if(show.logo&&t>.54){const wink=winkPhase(T),eye=[clamp((cu.x+cu.w/2-m.x)/(30*S),-1,1)*7,clamp((cu.y-m.y)/(30*S),-1,1)*5],look=m.peek?[Math.sin(seg(t,.72,1.0)*TAU)*9,0]:eye.map(v=>v*(1-back));
+    this.orbit(c,g,T-R1,false);c.save();if(m.peek){c.beginPath();c.rect(0,-2000,W,2000+base-3*u);c.clip()}this.head(c,{...m,y:m.y+8*Math.sin(TAU*2*idle/10)*k,rot:m.rot-.07*Math.sin(Math.PI*wink)},look,wink>0,blinkAt(idle),seg(t,R1-.3,R1));c.restore();this.orbit(c,g,T-R1,true)}
 }};
 // ── Reproductor. El redactor no espera a la animación: está activo desde el primer cuadro. ──
 const $=s=>document.querySelector(s),stage=$('#stage'),cx2=stage.getContext('2d'),prefers=matchMedia('(prefers-reduced-motion: reduce)');

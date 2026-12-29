@@ -1,47 +1,19 @@
 {
   "title": "Inicio del agente · animación del logo",
-  "brief": "Seis direcciones para la animación del logo y el nombre al abrir un agente vacío: más elaboradas y vistosas que la actual, con el mapache y las letras originales, y sin retrasar el redactor.",
+  "brief": "Las dos direcciones elegidas para la animación del logo y el nombre al abrir un agente vacío. Ambas terminan en el encabezado actual, con el logo a la izquierda, la órbita solo a su alrededor, un guiño cada 4 s y el cursor palpitando, sin retrasar el redactor.",
   "feature": "odd/tasks/office-team-picker.md",
   "artboards": [
     {
-      "file": "01-neon-sobre-asfalto.html",
-      "title": "Neón sobre asfalto",
-      "tradeoff": "La luz dibuja cada contorno, el rótulo se enciende y queda reflejado en el suelo mojado. Es la más elegante y cercana al banner; el reflejo por franjas es lo más costoso de pintar y las letras quedan menos sólidas.",
-      "width": 1440,
-      "height": 900
-    },
-    {
-      "file": "02-la-ciudad-lo-arma.html",
-      "title": "La ciudad lo arma",
-      "tradeoff": "Las luces de las ventanas vuelan para formar al mapache y el tren del banner descarga las letras. Cuenta más historia y es la más directa de llevar a la app, que ya pinta píxeles; ocupa más alto y el nombre queda pixelado.",
-      "width": 1440,
-      "height": 900
-    },
-    {
       "file": "03-eclipse-orbital.html",
       "title": "Órbita del mapache",
-      "tradeoff": "Dos cometas entran en espiral, el mapache se arma por capas y vuelve al encabezado actual, a la izquierda del nombre, con la órbita girando solo a su alrededor. Conserva la imagen de siempre; el final es el más sobrio y el mapache va sin su disco oscuro.",
-      "width": 1440,
-      "height": 900
-    },
-    {
-      "file": "04-papel-plegado.html",
-      "title": "Papel plegado",
-      "tradeoff": "Un avión de papel se abre, se pliega hasta ser el mapache y despliega un banderín en acordeón sobre una roseta. Es la más cálida y artesanal; el nombre va troquelado en oscuro sobre paneles de color, y los pliegues piden dibujar muchas caras.",
-      "width": 1440,
-      "height": 900
-    },
-    {
-      "file": "05-taller-de-imprenta.html",
-      "title": "Taller de imprenta",
-      "tradeoff": "Dos rodillos entintan los tipos, cada bloque se voltea y golpea la tira de papel, y la guillotina corta el boleto. Es la más mecánica y con más ritmo; el papel claro resalta mucho en un tema oscuro y la tinta va algo más densa que los colores de la marca.",
+      "tradeoff": "Dos cometas entran en espiral, el mapache se arma por capas y vuelve al encabezado actual con la órbita girando a su alrededor. Es la más cinematográfica y su final el más sobrio, sin marco; el mapache va sin su disco oscuro.",
       "width": 1440,
       "height": 900
     },
     {
       "file": "06-travesura-en-la-terminal.html",
       "title": "Travesura en la terminal",
-      "tradeoff": "El mapache sale por el cursor y lo persigue saltando sobre las letras; luego la terminal se apaga y todo vuelve al encabezado actual, con el logo a la izquierda. Es la de más personalidad sin cambiar la imagen final; es la más larga y pide poses nuevas para la entrada.",
+      "tradeoff": "El mapache sale por el cursor, lo persigue saltando sobre las letras y vuelve a la izquierda del nombre, dentro de una terminal que se queda. Es la de más personalidad; el marco ocupa más alto que el encabezado actual y la versión baja debajo de él.",
       "width": 1440,
       "height": 900
     }
