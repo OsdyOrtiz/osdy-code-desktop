@@ -118,7 +118,7 @@ impl Scene {
     }
 
     /// Where the scene has `at` in the window.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn point(&self, at: (i32, i32)) -> Point<Pixels> {
         self.projection.expect("the scene is drawn").point(at)
     }

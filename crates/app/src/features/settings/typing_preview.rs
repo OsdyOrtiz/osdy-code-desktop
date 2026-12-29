@@ -50,7 +50,7 @@ impl PreviewMotion {
             TypingEffect::Pop => Duration::from_millis(320),
         };
         let elapsed = now.saturating_duration_since(at);
-        (elapsed < life).then(|| elapsed.as_secs_f32() / life.as_secs_f32())
+        (elapsed < life).then_some(elapsed.as_secs_f32() / life.as_secs_f32())
     }
 
     fn combo(&self, now: Instant, selected: TypingEffects, reduce_motion: bool) -> Option<u32> {
