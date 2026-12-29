@@ -243,6 +243,33 @@ fn office_creator_chooses_and_edits_another_boss(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn office_creator_assigns_the_ninth_boss_without_rewriting_older_looks(cx: &mut TestAppContext) {
+    let scratch = Scratch::new();
+    let legacy = r#"{
+        "version": 1, "roles": {},
+        "bosses": {"7": {"name": "Mara", "look": {
+            "woman": true, "skin": [246, 199, 155], "hair": "ponytail",
+            "hair_color": [224, 168, 64], "face": "smile", "top": "suit",
+            "top_color": [60, 140, 108], "legs_color": [40, 84, 68],
+            "detail_color": [240, 208, 112], "glasses": true,
+            "headphones": false, "cap": false
+        }}}
+    }"#;
+    scratch.write(legacy);
+    let old = CastMember::Boss(7);
+    let (_, events, mut cx) = open(&scratch, old, Some(7), 1400., cx);
+    click("creator-boss-8", &mut cx);
+    click("creator-use-boss", &mut cx);
+    click("creator-save", &mut cx);
+    assert_eq!(*events.borrow(), [Some((None, Some(8)))]);
+    assert_eq!(std::fs::read(scratch.file()).unwrap(), legacy.as_bytes());
+    let saved = load(Some(&scratch.file()));
+    assert_eq!(saved.name(old), "Mara");
+    assert!(saved.look(old).glasses);
+    assert_eq!(saved.look(old).frames, Frames::Dark);
+}
+
+#[gpui::test]
 fn office_creator_keeps_another_windows_characters_when_saving(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
     let (_, _, mut first) = open(&scratch, WORKER, None, 1400., cx);
