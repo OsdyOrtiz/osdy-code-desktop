@@ -434,7 +434,7 @@ pub fn preview_set(pose: Pose) -> (Vec<Item>, (i32, i32)) {
             items.push(prop(Prop::BossChair, (AT.0 - 0.5, AT.1 - 0.65)));
             6.
         }
-        Pose::Idle | Pose::Blink | Pose::Walk => {
+        Pose::Idle | Pose::Blink | Pose::Walk | Pose::Drink | Pose::Read | Pose::Write => {
             items.push(item(SpriteKey::Shadow, project(AT, 0.)));
             0.
         }

@@ -1,6 +1,6 @@
-use super::Sprite;
-use super::pixels::{BoxStyle, Iso, dk, lt, rgb};
+use super::pixels::{BoxStyle, Iso, Point, dk, lt, rgb};
 use super::room::Colors;
+use super::{Sprite, annex};
 use crate::office::{Prop, Rgb, Theme};
 
 pub(super) fn draw(prop: Prop, theme: Theme, accent: Rgb) -> Sprite {
@@ -15,13 +15,17 @@ pub(super) fn draw(prop: Prop, theme: Theme, accent: Rgb) -> Sprite {
         Prop::Desk { screen } => desk(&mut i, &colors, accent, false, screen),
         Prop::BossChair => chair(&mut i, accent, false),
         Prop::Chair => chair(&mut i, accent, true),
-        Prop::Sofa => sofa(&mut i, &colors),
+        Prop::Sofa => sofa(&mut i, &colors, 2.6),
         Prop::Plant => plant(&mut i),
         Prop::Rug => rug(&mut i, colors.rug(accent)),
         Prop::Server => server(&mut i),
         Prop::Arcade => arcade(&mut i),
         Prop::Trophy => trophy(&mut i),
         Prop::WaterCooler => cooler(&mut i),
+        Prop::Coffee { frame } => coffee(&mut i, &colors, frame),
+        Prop::Printer { frame } => printer(&mut i, &colors, frame),
+        Prop::Whiteboard { drawing, step } => whiteboard(&mut i, drawing, step),
+        Prop::Annex { room, frame } => return annex::draw(room, theme, accent, frame),
     }
     i.0.trim()
 }
@@ -68,7 +72,7 @@ fn desk(i: &mut Iso, colors: &Colors, accent: Rgb, front: bool, screen: Option<u
     }
 }
 
-fn noise(k: f64) -> f64 {
+pub(super) fn noise(k: f64) -> f64 {
     (((k * 127.1).sin() * 43758.5) % 1.0 + 1.0) % 1.0
 }
 
@@ -88,7 +92,7 @@ fn code_lines(i: &mut Iso, frame: u8) {
     }
 }
 
-fn chair(i: &mut Iso, c: Rgb, back: bool) {
+pub(super) fn chair(i: &mut Iso, c: Rgb, back: bool) {
     let stand = rgb(0x2c2838);
     i.plain_box((0.42, 0.42, 1.0), (0.16, 0.16, 7.0), stand);
     i.plain_box((0.2, 0.2, 0.0), (0.6, 0.6, 1.0), stand);
@@ -100,7 +104,7 @@ fn chair(i: &mut Iso, c: Rgb, back: bool) {
     }
 }
 
-fn plant(i: &mut Iso) {
+pub(super) fn plant(i: &mut Iso) {
     i.cuboid((0.28, 0.28, 0.0), (0.44, 0.44, 9.0), rgb(0xc8683c));
     let (x, y) = i.point(0.5, 0.5, 9.0);
     let (x, y) = (x as i32, y as i32);
@@ -128,13 +132,13 @@ fn cooler(i: &mut Iso) {
     i.right((0.35, 0.5), 0.76, (8.0, 11.0), rgb(0x4a90d0));
 }
 
-fn sofa(i: &mut Iso, colors: &Colors) {
+pub(super) fn sofa(i: &mut Iso, colors: &Colors, w: f64) {
     let c = colors.sofa;
-    i.cuboid((0.0, 0.0, 0.0), (2.6, 0.3, 18.0), c);
-    i.cuboid((0.0, 0.3, 2.0), (2.6, 0.7, 7.0), lt(c, 0.12));
+    i.cuboid((0.0, 0.0, 0.0), (w, 0.3, 18.0), c);
+    i.cuboid((0.0, 0.3, 2.0), (w, 0.7, 7.0), lt(c, 0.12));
     i.cuboid((0.0, 0.1, 0.0), (0.3, 0.95, 12.0), c);
-    i.cuboid((2.3, 0.1, 0.0), (0.3, 0.95, 12.0), c);
-    let (a, b) = (i.point(1.3, 0.3, 9.0), i.point(1.3, 1.0, 9.0));
+    i.cuboid((w - 0.3, 0.1, 0.0), (0.3, 0.95, 12.0), c);
+    let (a, b) = (i.point(w / 2.0, 0.3, 9.0), i.point(w / 2.0, 1.0, 9.0));
     i.0.line(a, b, dk(c, 0.3));
     i.plain_box((0.45, 0.32, 9.0), (0.45, 0.15, 8.0), colors.accent);
 }
@@ -194,4 +198,140 @@ fn rug(i: &mut Iso, c: Rgb) {
     i.flat((0.0, 0.0), (w, d), 0.0, c);
     i.flat((0.12, 0.12), (w - 0.24, d - 0.24), 0.0, lt(c, 0.22));
     i.flat((0.24, 0.24), (w - 0.48, d - 0.48), 0.0, c);
+}
+
+/// A cabinet with an espresso machine, and cups warming on it.
+fn coffee(i: &mut Iso, colors: &Colors, frame: u8) {
+    let c = colors.cabinet;
+    let white = rgb(0xf8f4ec);
+    i.cuboid((0.0, 0.0, 0.0), (0.95, 0.75, 14.0), c);
+    i.left((0.08, 0.44), 0.76, (2.0, 12.0), lt(c, 0.1));
+    i.left((0.51, 0.87), 0.76, (2.0, 12.0), lt(c, 0.1));
+    i.cuboid((0.0, 0.0, 14.0), (0.95, 0.75, 2.0), rgb(0xf0e8dc));
+    i.cuboid((0.12, 0.1, 16.0), (0.72, 0.34, 17.0), rgb(0xd8483c));
+    i.left((0.2, 0.76), 0.45, (17.0, 27.0), rgb(0x241c30));
+    i.left((0.2, 0.76), 0.45, (29.0, 31.0), rgb(0xf4d8b0));
+    i.cuboid((0.38, 0.42, 25.0), (0.2, 0.12, 3.0), rgb(0xd8d4e4));
+    i.cuboid((0.18, 0.42, 16.0), (0.6, 0.26, 1.0), rgb(0x38344c));
+    for x in [0.2, 0.4, 0.6] {
+        i.cuboid((x, 0.2, 33.0), (0.13, 0.13, 3.0), white);
+    }
+    let brewing = (1..=3).contains(&frame);
+    let light = if brewing { 0xf0a030 } else { 0x58c878 };
+    i.left((0.66, 0.72), 0.46, (29.0, 31.0), rgb(light));
+    if frame == 0 {
+        return;
+    }
+    i.cuboid((0.42, 0.5, 17.0), (0.14, 0.14, 4.0), white);
+    if brewing {
+        i.left((0.46, 0.53), 0.56, (21.0, 25.0), rgb(0x7a4a2c));
+    }
+    let (x, y) = i.point(0.5, 0.5, 26.0);
+    let (x, y) = (x as i32, y as i32);
+    // Three puffs that thin out as they rise; each frame lifts them towards
+    // the place of the next one.
+    for puff in 0..3 {
+        let rise = puff * 6 + i32::from((frame - 1) % 3) * 2;
+        let size = if rise < 8 { 3 } else { 2 };
+        let side = [0, 2, 3, 2, 0, -2, -3, -2, 0][(rise / 2) as usize];
+        let ink = [255, 255, 255, 250 - rise as u8 * 5];
+        i.0.paint_rect(x + 2 + side, y - 4 - rise, size, size, ink);
+    }
+}
+
+fn printer(i: &mut Iso, colors: &Colors, frame: u8) {
+    let c = colors.cabinet;
+    let dark = rgb(0x38344c);
+    i.cuboid((0.04, 0.04, 0.0), (0.77, 0.62, 9.0), c);
+    i.left((0.12, 0.74), 0.67, (2.0, 7.0), dk(c, 0.3));
+    i.cuboid((0.0, 0.0, 9.0), (0.85, 0.7, 10.0), rgb(0xd4d8e4));
+    i.left((0.1, 0.75), 0.71, (10.0, 13.0), dark);
+    i.left((0.0, 0.85), 0.71, (14.0, 15.0), rgb(0x4a90d0));
+    i.cuboid((0.1, 0.1, 19.0), (0.65, 0.36, 3.0), rgb(0x5a6080));
+    i.left((0.18, 0.67), 0.3, (22.0, 23.0), rgb(0x1c1828));
+    let light = if frame % 2 == 1 { 0xf0c050 } else { 0x58c878 };
+    i.left((0.62, 0.7), 0.71, (16.0, 18.0), rgb(light));
+    let h = f64::from(frame) * 3.0;
+    i.left((0.2, 0.65), 0.3, (22.0, 22.0 + h), rgb(0xfbfaf4));
+    for (line, end) in [0.58, 0.48, 0.58]
+        .into_iter()
+        .take(frame.saturating_sub(1).into())
+        .enumerate()
+    {
+        let z = 19.0 + h - line as f64 * 3.0;
+        i.left((0.27, end), 0.3, (z, z + 1.0), rgb(0x8890a8));
+    }
+}
+
+/// A marker colour and the points it joins: along the board, and up.
+type Stroke = (u32, &'static [Point]);
+const DRAWINGS: [&[Stroke]; 2] = [
+    &[
+        (
+            0x3a78d0,
+            &[
+                (0.18, 33.0),
+                (0.6, 33.0),
+                (0.6, 27.0),
+                (0.18, 27.0),
+                (0.18, 33.0),
+            ],
+        ),
+        (0xe8584a, &[(0.62, 30.0), (0.92, 30.0)]),
+        (
+            0x2f9a5c,
+            &[
+                (0.96, 33.0),
+                (1.38, 33.0),
+                (1.38, 27.0),
+                (0.96, 27.0),
+                (0.96, 33.0),
+            ],
+        ),
+        (0xe8584a, &[(1.16, 26.0), (1.16, 20.0), (0.3, 20.0)]),
+    ],
+    &[
+        (0x38344c, &[(1.36, 34.0), (1.36, 18.0), (0.16, 18.0)]),
+        (0x2f9a5c, &[(1.2, 20.0), (1.2, 24.0)]),
+        (0x3a78d0, &[(0.95, 20.0), (0.95, 27.0)]),
+        (0x2f9a5c, &[(0.7, 20.0), (0.7, 25.0)]),
+        (0x3a78d0, &[(0.45, 20.0), (0.45, 31.0)]),
+        (0xe8584a, &[(1.2, 28.0), (0.8, 30.0), (0.3, 34.0)]),
+    ],
+];
+
+fn whiteboard(i: &mut Iso, drawing: u8, step: u8) {
+    let metal = rgb(0x8884a0);
+    for y in [0.05, 1.4] {
+        i.cuboid((0.0, y, 0.0), (0.08, 0.1, 14.0), metal);
+    }
+    i.cuboid((0.0, 0.0, 13.0), (0.08, 1.55, 25.0), rgb(0xa8a4bc));
+    i.right((0.06, 1.49), 0.09, (15.0, 36.0), rgb(0xfbfaf4));
+    i.cuboid((0.08, 0.3, 12.0), (0.1, 0.9, 2.0), metal);
+    for (c, y) in [(0xe8584a, 0.4), (0x3a78d0, 0.62), (0x2f9a5c, 0.84)] {
+        i.right((y, y + 0.16), 0.19, (13.0, 15.0), rgb(c));
+    }
+    let strokes = DRAWINGS[usize::from(drawing % 2)];
+    let length = |a: Point, b: Point| ((b.0 - a.0) * 16.0).hypot(b.1 - a.1);
+    let segments = || {
+        strokes
+            .iter()
+            .flat_map(|(c, points)| points.windows(2).map(|p| (rgb(*c), p[0], p[1])))
+    };
+    let total: f64 = segments().map(|(_, a, b)| length(a, b)).sum();
+    let mut left = total * f64::from(step.min(6)) / 6.0;
+    for (c, a, b) in segments() {
+        if left <= 0.0 {
+            break;
+        }
+        let part = (left / length(a, b)).min(1.0);
+        left -= length(a, b);
+        let end = (a.0 + (b.0 - a.0) * part, a.1 + (b.1 - a.1) * part);
+        // Two pixels thick.
+        for up in [0.0, 1.0] {
+            let from = i.point(0.09, a.0, a.1 + up);
+            let to = i.point(0.09, end.0, end.1 + up);
+            i.0.line(from, to, c);
+        }
+    }
 }

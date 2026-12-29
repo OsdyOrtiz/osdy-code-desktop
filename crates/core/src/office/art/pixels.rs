@@ -158,6 +158,15 @@ impl Iso {
         )
     }
 
+    /// Draw something with its own origin at a tile of this drawing.
+    pub fn at(&mut self, (x, y): Point, draw: impl FnOnce(&mut Self)) {
+        let anchor = self.0.anchor;
+        let (px, py) = self.point(x, y, 0.0);
+        self.0.anchor = (px.round() as i32, py.round() as i32);
+        draw(self);
+        self.0.anchor = anchor;
+    }
+
     pub fn flat(&mut self, (x, y): Point, (w, d): Point, z: f64, color: Rgb) {
         let corners = [
             self.point(x, y, z),

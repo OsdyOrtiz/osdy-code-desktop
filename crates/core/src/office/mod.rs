@@ -151,6 +151,12 @@ pub enum Pose {
     Sit,
     /// Seated with a hand up: the session needs the user.
     RaiseHand,
+    /// Standing with a cup. Always seen from the front.
+    Drink,
+    /// Standing with some notes in both hands. Always seen from the front.
+    Read,
+    /// Standing, with a marker on the whiteboard. Always seen from behind.
+    Write,
 }
 
 /// Wall, floor and wood colours of an office.
@@ -161,6 +167,16 @@ pub enum Theme {
     Forest,
     Sea,
     Cherry,
+}
+
+/// A room of [`art::ANNEX_SIZE`] tiles joined to an office. `Meeting` and
+/// `Archive` open on their `y = 0` edge, `Arcade` and `Lounge` on `x = 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Annex {
+    Meeting,
+    Archive,
+    Arcade,
+    Lounge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -183,6 +199,27 @@ pub enum Prop {
     Arcade,
     Trophy,
     WaterCooler,
+    /// 0 idle, 1 to 3 brewing, 4 only steam.
+    Coffee {
+        frame: u8,
+    },
+    /// 0 idle, 1 to 4 as the page comes out.
+    Printer {
+        frame: u8,
+    },
+    /// Against the left wall. `drawing` is 0 or 1, and `step` goes from 0
+    /// (wiped) to 6 (complete).
+    Whiteboard {
+        drawing: u8,
+        step: u8,
+    },
+    /// A whole annex: floor, exposed wall and furniture, anchored at its back
+    /// floor corner and painted before the people in it. `frame` is 0 while
+    /// nobody uses it, 1 to 3 otherwise.
+    Annex {
+        room: Annex,
+        frame: u8,
+    },
 }
 
 /// A drawing the app can cache: equal keys always draw equal pixels.

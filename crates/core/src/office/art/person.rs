@@ -10,6 +10,11 @@ const LINEN: Rgb = rgb(0xf4f0ea);
 const LEATHER: Rgb = rgb(0x4a2c24);
 
 pub(super) fn draw(look: Look, pose: Pose, frame: u8, back: bool, flip: bool) -> Sprite {
+    let back = match pose {
+        Pose::Drink | Pose::Read => false,
+        Pose::Write => true,
+        _ => back,
+    };
     let mut s = Sprite::blank(WIDTH, HEIGHT, FEET);
     let f = if pose == Pose::Blink { 9 } else { frame };
     let sit = matches!(pose, Pose::Type | Pose::Sit | Pose::RaiseHand);
@@ -224,8 +229,16 @@ pub(super) fn draw(look: Look, pose: Pose, frame: u8, back: bool, flip: bool) ->
             }
             s.rect(x, 28 + y, 3, 2, skin);
         };
-        arm(&mut s, 8 + swing);
-        if pose == Pose::RaiseHand {
+        if pose == Pose::Read {
+            s.rect(8, 23 + y, 3, 6, upper);
+            s.rect(8, 23 + y, 1, 6, upper_dark);
+        } else {
+            arm(&mut s, 8 + swing);
+        }
+        if matches!(pose, Pose::Drink | Pose::Read | Pose::Write) {
+            // The rest of the arm is painted by `busy_hands`.
+            s.rect(22, 23 + y, 3, 5, upper);
+        } else if pose == Pose::RaiseHand {
             let wave = i32::from(f % 2);
             s.rect(21, 23 + y, 6, 3, upper);
             s.rect(26 + wave, 13 + y, 3, 11, sleeve);
@@ -240,7 +253,57 @@ pub(super) fn draw(look: Look, pose: Pose, frame: u8, back: bool, flip: bool) ->
     head(&mut s, look, y, back, f == 9, skin_dark, hair_dark);
     hairstyle(&mut s, look, y, back, hair_dark);
     accessories(&mut s, look, y, back, top_dark, top_light);
+    busy_hands(&mut s, pose, f, skin, (sleeve, sleeve_dark));
     outline(&s, flip)
+}
+
+/// The cup, notes or marker of someone standing, and the hands that hold it,
+/// over the head and the hair.
+fn busy_hands(s: &mut Sprite, pose: Pose, f: u8, skin: Rgb, (sleeve, dark): (Rgb, Rgb)) {
+    let second = f % 2 == 1;
+    match pose {
+        Pose::Drink => {
+            // At the chest, then at the mouth.
+            let up = if second { 4 } else { 0 };
+            s.rect(21, 26 - up, 3, 2 + up, sleeve);
+            s.rect(20, 27 - up, 3, 2, sleeve);
+            s.rect(20, 28 - up, 3, 1, dark);
+            s.rect(16, 23 - up, 4, 5, rgb(0xf8f4ec));
+            s.rect(16, 23 - up, 1, 5, rgb(0xb8acc4));
+            s.rect(16, 27 - up, 4, 1, rgb(0xb8acc4));
+            s.rect(17, 23 - up, 2, 1, rgb(0x7a4a2c));
+            s.rect(19, 25 - up, 2, 3, skin);
+        }
+        Pose::Read => {
+            let line = rgb(0x8890a8);
+            s.rect(9, 28, 3, 2, sleeve);
+            s.rect(22, 28, 3, 2, sleeve);
+            s.rect(12, 24, 11, 10, rgb(0x38344c));
+            s.rect(13, 25, 9, 8, rgb(0xfbfaf4));
+            for (y, w) in [(27, 7), (29, 7), (31, 4)] {
+                s.rect(14, y, w, 1, line);
+            }
+            if second {
+                // Turning the page.
+                s.rect(17, 22, 5, 9, rgb(0xfbfaf4));
+                s.rect(17, 22, 1, 9, rgb(0xc8c4d8));
+                s.rect(19, 24, 2, 1, line);
+                s.rect(19, 26, 2, 1, line);
+            }
+            s.rect(11, 28, 2, 3, skin);
+            s.rect(22, if second { 26 } else { 28 }, 2, 3, skin);
+        }
+        Pose::Write => {
+            let (x, y) = if second { (27, 13) } else { (26, 16) };
+            s.rect(23, 23, x - 20, 3, sleeve);
+            s.rect(x, y + 3, 3, 23 - y, sleeve);
+            s.rect(x + 2, y + 3, 1, 23 - y, dark);
+            s.rect(x, y, 3, 3, skin);
+            s.rect(x + 1, y - 4, 2, 4, rgb(0xe8584a));
+            s.rect(x + 1, y - 4, 2, 1, rgb(0x38344c));
+        }
+        _ => {}
+    }
 }
 
 /// What the newer clothes have over the plain body.

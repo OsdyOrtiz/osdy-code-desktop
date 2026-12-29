@@ -8,10 +8,12 @@ pub(super) struct Colors {
     seam: Rgb,
     wall_left: Rgb,
     wall_right: Rgb,
-    trim: Rgb,
+    pub trim: Rgb,
     edge: Rgb,
     sky: [Rgb; 3],
     pub wood: Rgb,
+    /// Darker wood, for cabinets and shelves.
+    pub cabinet: Rgb,
     pub sofa: Rgb,
     pub accent: Rgb,
     pub glow: Rgb,
@@ -29,6 +31,7 @@ impl Colors {
             edge: rgb(0x8a5438),
             sky: [rgb(0x7cc8f0), rgb(0xa8def4), rgb(0xd8f2f4)],
             wood: rgb(0xb87444),
+            cabinet: rgb(0x8c5840),
             sofa: rgb(0x3a8a8c),
             accent: rgb(0xf0b040),
             glow: rgb(0x7ce0f0),
@@ -45,6 +48,7 @@ impl Colors {
                 edge: rgb(0x24224a),
                 sky: [rgb(0x1c2050), rgb(0x38306c), rgb(0x7c4884)],
                 wood: rgb(0x8a5a70),
+                cabinet: rgb(0x5c4468),
                 sofa: rgb(0xa8447c),
                 accent: rgb(0x48c8d0),
                 glow: rgb(0x58f0e0),
@@ -59,6 +63,7 @@ impl Colors {
                 edge: rgb(0x4a5a48),
                 sky: [rgb(0xf0a878), rgb(0xf4c890), rgb(0xf8e4b4)],
                 wood: rgb(0xc89860),
+                cabinet: rgb(0x7c6248),
                 sofa: rgb(0xc86848),
                 accent: rgb(0xf0d070),
                 glow: rgb(0xa0f0b0),
@@ -72,6 +77,7 @@ impl Colors {
                 trim: rgb(0x4a7088),
                 edge: rgb(0x385870),
                 wood: rgb(0xd0a070),
+                cabinet: rgb(0x5c7888),
                 sofa: rgb(0xe08850),
                 ..DAY
             },
@@ -84,6 +90,7 @@ impl Colors {
                 edge: rgb(0x6c3c50),
                 sky: [rgb(0xc8a8e0), rgb(0xf0c0d8), rgb(0xfce0dc)],
                 wood: rgb(0xa86858),
+                cabinet: rgb(0x7c4c5c),
                 sofa: rgb(0x6878b8),
                 ..DAY
             },
@@ -103,13 +110,7 @@ pub(super) fn draw(theme: Theme, accent: Rgb) -> Sprite {
         ((depth * 16 + 10) as i32, (WALL_HEIGHT + 8) as i32),
     ));
     let colors = Colors::for_theme(theme);
-    floor(
-        &mut i,
-        width,
-        depth,
-        &colors,
-        matches!(theme, Theme::Day | Theme::Sea),
-    );
+    floor(&mut i, width, depth, &colors, theme);
     let h = f64::from(WALL_HEIGHT);
     walls(&mut i, (f64::from(width), f64::from(depth)), h, &colors);
     for x in [3.4, 5.9] {
@@ -160,7 +161,8 @@ pub(super) fn draw(theme: Theme, accent: Rgb) -> Sprite {
     i.0
 }
 
-fn floor(i: &mut Iso, width: u32, depth: u32, c: &Colors, tile: bool) {
+pub(super) fn floor(i: &mut Iso, width: u32, depth: u32, c: &Colors, theme: Theme) {
+    let tile = matches!(theme, Theme::Day | Theme::Sea);
     let (w, d) = (f64::from(width), f64::from(depth));
     i.left((0.0, w), d, (-9.0, 0.0), c.edge);
     i.right((0.0, d), w, (-9.0, 0.0), dk(c.edge, 0.3));
@@ -200,25 +202,8 @@ fn floor(i: &mut Iso, width: u32, depth: u32, c: &Colors, tile: bool) {
 }
 
 fn walls(i: &mut Iso, (w, d): Point, h: f64, c: &Colors) {
-    i.left((0.0, w), 0.0, (0.0, h), c.wall_left);
-    i.right((0.0, d), 0.0, (0.0, h), c.wall_right);
-    i.left((0.0, w), 0.0, (0.0, 5.0), c.trim);
-    i.right((0.0, d), 0.0, (0.0, 5.0), dk(c.trim, 0.2));
-    let panelling = h * 0.36;
-    i.left(
-        (0.0, w),
-        0.0,
-        (panelling, panelling + 1.0),
-        dk(c.wall_left, 0.12),
-    );
-    i.right(
-        (0.0, d),
-        0.0,
-        (panelling, panelling + 1.0),
-        dk(c.wall_right, 0.12),
-    );
-    i.left((0.0, w), 0.0, (5.0, panelling), dk(c.wall_left, 0.06));
-    i.right((0.0, d), 0.0, (5.0, panelling), dk(c.wall_right, 0.06));
+    back_wall(i, w, h, c);
+    side_wall(i, d, h, c);
     let a = i.point(0.0, 0.0, 0.0);
     let b = i.point(0.0, 0.0, h);
     i.0.line(a, b, dk(c.wall_right, 0.25));
@@ -229,6 +214,26 @@ fn walls(i: &mut Iso, (w, d): Point, h: f64, c: &Colors) {
     i.0.polygon(&right, rgba(lt(c.trim, 0.15)));
     i.right((-0.2, 0.0), w, (0.0, h), dk(c.trim, 0.3));
     i.left((-0.2, 0.0), d, (0.0, h), c.trim);
+}
+
+/// The face of a wall along `y = 0`.
+fn back_wall(i: &mut Iso, w: f64, h: f64, c: &Colors) {
+    let panelling = h * 0.36;
+    let line = (panelling, panelling + 1.0);
+    i.left((0.0, w), 0.0, (0.0, h), c.wall_left);
+    i.left((0.0, w), 0.0, (0.0, 5.0), c.trim);
+    i.left((0.0, w), 0.0, line, dk(c.wall_left, 0.12));
+    i.left((0.0, w), 0.0, (5.0, panelling), dk(c.wall_left, 0.06));
+}
+
+/// The face of a wall along `x = 0`.
+pub(super) fn side_wall(i: &mut Iso, d: f64, h: f64, c: &Colors) {
+    let panelling = h * 0.36;
+    let line = (panelling, panelling + 1.0);
+    i.right((0.0, d), 0.0, (0.0, h), c.wall_right);
+    i.right((0.0, d), 0.0, (0.0, 5.0), dk(c.trim, 0.2));
+    i.right((0.0, d), 0.0, line, dk(c.wall_right, 0.12));
+    i.right((0.0, d), 0.0, (5.0, panelling), dk(c.wall_right, 0.06));
 }
 
 fn window(mut put: impl FnMut(Point, Point, Rgb), a: f64, h: f64, c: &Colors, night: bool) {

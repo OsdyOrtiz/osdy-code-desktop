@@ -2,6 +2,7 @@
 
 use super::{Look, SpriteKey};
 
+mod annex;
 mod furniture;
 mod person;
 mod pixels;
@@ -9,6 +10,9 @@ mod room;
 
 /// How many different screens a busy desk cycles through.
 pub const SCREEN_FRAMES: u8 = 8;
+
+/// An annex's floor, in tiles along both sides.
+pub const ANNEX_SIZE: u32 = 4;
 
 /// Straight-alpha RGBA pixels and the point that sits on the scene position.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +94,7 @@ pub fn portrait(look: &Look) -> Sprite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::office::{Face, Frames, Hair, Pose, Prop, Rgb, Theme, Top};
+    use crate::office::{Annex, Face, Frames, Hair, Pose, Prop, Rgb, Theme, Top};
 
     fn look() -> Look {
         Look {
@@ -426,6 +430,202 @@ mod tests {
         assert_eq!(pixel(&room, 122, 52), [172, 148, 137, 255]);
         assert_eq!(pixel(&room, 122, 51), [172, 148, 137, 255]);
         assert_ne!(pixel(&room, 122, 53), [172, 148, 137, 255]);
+    }
+
+    const THEMES: [Theme; 5] = [
+        Theme::Night,
+        Theme::Day,
+        Theme::Forest,
+        Theme::Sea,
+        Theme::Cherry,
+    ];
+
+    fn prop(prop: Prop, theme: Theme) -> Sprite {
+        draw(SpriteKey::Prop {
+            prop,
+            theme,
+            accent: Rgb(88, 200, 208),
+        })
+    }
+
+    /// The pixel `dx`, `dy` away from the anchor, or nothing outside.
+    fn around(sprite: &Sprite, dx: i32, dy: i32) -> Option<&[u8]> {
+        let (x, y) = (sprite.anchor.0 + dx, sprite.anchor.1 + dy);
+        let inside =
+            (0..sprite.width as i32).contains(&x) && (0..sprite.height as i32).contains(&y);
+        inside
+            .then(|| pixel(sprite, x as u32, y as u32))
+            .filter(|p| p[3] != 0)
+    }
+
+    fn assert_all_differ(sprites: &[Sprite]) {
+        for (i, sprite) in sprites.iter().enumerate() {
+            assert!(!sprites[..i].contains(sprite), "drawing {i} is repeated");
+        }
+    }
+
+    #[test]
+    fn coffee_brews_a_cup_and_the_printer_feeds_a_page() {
+        for theme in THEMES {
+            let coffee: Vec<_> = (0..=4)
+                .map(|frame| prop(Prop::Coffee { frame }, theme))
+                .collect();
+            assert_all_differ(&coffee);
+            let stream = [0x7a, 0x4a, 0x2c, 255];
+            let pours = |s: &Sprite| s.rgba.as_chunks::<4>().0.contains(&stream);
+            assert_eq!(
+                coffee.iter().map(pours).collect::<Vec<_>>(),
+                [false, true, true, true, false]
+            );
+
+            let paper = [0xfb, 0xfa, 0xf4, 255];
+            let sheets: Vec<_> = (0..=4)
+                .map(|frame| prop(Prop::Printer { frame }, theme))
+                .map(|s| {
+                    s.rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| **p == paper)
+                        .count()
+                })
+                .collect();
+            assert_eq!(sheets[0], 0);
+            assert!(sheets.is_sorted_by(|a, b| a < b), "{sheets:?}");
+        }
+    }
+
+    #[test]
+    fn whiteboard_fills_up_from_wiped_to_two_different_drawings() {
+        let board = |drawing, step| prop(Prop::Whiteboard { drawing, step }, Theme::Day);
+        assert_eq!(board(0, 0), board(1, 0));
+        assert_ne!(board(0, 6), board(1, 6));
+        for drawing in 0..2 {
+            let paper = [0xfb, 0xfa, 0xf4, 255];
+            let blank: Vec<_> = (0..=6)
+                .map(|step| board(drawing, step))
+                .map(|s| {
+                    s.rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| **p == paper)
+                        .count()
+                })
+                .collect();
+            assert!(blank.is_sorted_by(|a, b| a > b), "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn annexes_differ_and_come_alive_while_somebody_uses_them() {
+        for theme in THEMES {
+            let mut drawn = Vec::new();
+            for room in [Annex::Meeting, Annex::Archive, Annex::Arcade, Annex::Lounge] {
+                for frame in 0..=3 {
+                    drawn.push(prop(Prop::Annex { room, frame }, theme));
+                }
+            }
+            assert_all_differ(&drawn);
+        }
+    }
+
+    #[test]
+    fn annexes_have_a_whole_floor_and_stay_clear_of_the_office() {
+        for (room, left) in [
+            (Annex::Meeting, true),
+            (Annex::Archive, true),
+            (Annex::Arcade, false),
+            (Annex::Lounge, false),
+        ] {
+            for frame in 0..=3 {
+                let sprite = prop(Prop::Annex { room, frame }, Theme::Day);
+                let at = |(x, y): (f64, f64)| ((x - y) * 16., (x + y) * 8.);
+                // The office is painted over its annexes, so nothing in them
+                // may reach its furniture or who sits there.
+                for (thing, tile) in [
+                    (Some(Prop::Sofa), (0.2, 4.6)),
+                    (Some(Prop::Desk { screen: None }), (3.6, 4.8)),
+                    (Some(Prop::Chair), (4., 5.65)),
+                    (Some(Prop::Desk { screen: None }), (6., 0.4)),
+                    (Some(Prop::Chair), (6.4, 1.25)),
+                    (Some(Prop::Desk { screen: None }), (6., 2.6)),
+                    (Some(Prop::Chair), (6.4, 3.45)),
+                    (Some(Prop::Server), (6.05, 4.8)),
+                    (Some(Prop::Coffee { frame: 0 }), (7.03, 4.8)),
+                    // Who works behind the glass, raised 6 px by the chair.
+                    (None, (6.9 - 0.375, 3.65 - 0.375)),
+                ] {
+                    let annex = at(if left { (0., 7.) } else { (8., 3.) });
+                    let tile = at(tile);
+                    let shift = (tile.0 - annex.0, tile.1 - annex.1);
+                    let thing_drawn = match thing {
+                        Some(thing) => prop(thing, Theme::Day),
+                        None => seen(look(), (Pose::Type, true)),
+                    };
+                    let mut shared = 0;
+                    for y in 0..thing_drawn.height {
+                        for x in 0..thing_drawn.width {
+                            let dx = x as i32 - thing_drawn.anchor.0 + shift.0.round() as i32;
+                            let dy = y as i32 - thing_drawn.anchor.1 + shift.1.round() as i32;
+                            shared += usize::from(
+                                pixel(&thing_drawn, x, y)[3] != 0
+                                    && around(&sprite, dx, dy).is_some(),
+                            );
+                        }
+                    }
+                    // Edges that touch may share a few pixels.
+                    assert!(shared <= 12, "{room:?} {thing:?}: {shared}");
+                }
+                for x in 0..ANNEX_SIZE as i32 {
+                    for y in 0..ANNEX_SIZE as i32 {
+                        let floor = around(&sprite, (x - y) * 16, (x + y) * 8 + 8);
+                        assert!(floor.is_some(), "{room:?} {x} {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn people_drink_read_and_write_without_losing_pixels() {
+        for woman in [false, true] {
+            for hair in [Hair::Short, Hair::LongCurls] {
+                for top in [Top::Suit, Top::StrapDress, Top::PinstripeShirt] {
+                    let look = Look {
+                        woman,
+                        hair,
+                        top,
+                        ..look()
+                    };
+                    let mut drawn = vec![seen(look, (Pose::Idle, false))];
+                    drawn.push(seen(look, (Pose::Idle, true)));
+                    for pose in [Pose::Drink, Pose::Read, Pose::Write] {
+                        for frame in 0..2 {
+                            let from = |back| {
+                                draw(SpriteKey::Person {
+                                    look,
+                                    pose,
+                                    frame,
+                                    back,
+                                    flip: false,
+                                })
+                            };
+                            let sprite = from(false);
+                            assert_eq!(sprite, from(true), "each pose has only one side");
+                            assert_whole(&sprite, &format!("{pose:?} {look:?}"));
+                            let eye = [0x2a, 0x1c, 0x34, 255];
+                            assert_eq!(
+                                sprite.rgba.as_chunks::<4>().0.contains(&eye),
+                                pose != Pose::Write
+                            );
+                            drawn.push(sprite);
+                        }
+                    }
+                    assert_all_differ(&drawn);
+                }
+            }
+        }
     }
 
     #[test]
