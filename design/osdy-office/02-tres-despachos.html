@@ -47,7 +47,7 @@ main { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 23rem;
 aside { background: var(--panel); border-radius: .75rem; display: flex; flex-direction: column; min-height: 0; padding: 1rem; gap: .75rem; }
 .head { display: flex; gap: .75rem; align-items: center; } .head canvas { background: var(--surface); border-radius: .75rem; } .head div { min-width: 0; }
 .cap { display: flex; justify-content: space-between; align-items: baseline; }
-.team { list-style: none; margin: 0; padding: .5rem; background: var(--well); border-radius: .5rem; display: grid; gap: .5rem; } .team li { display: flex; gap: .5rem; align-items: center; min-width: 0; } .team canvas { width: 36px; height: 36px; } .team div { min-width: 0; } .team .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .team .wait canvas { opacity: .55; }
+.team { list-style: none; margin: 0; padding: .5rem; background: var(--well); border-radius: .5rem; display: grid; gap: .5rem; } .team li { display: flex; gap: .5rem; align-items: center; min-width: 0; } .team canvas { width: 36px; height: 36px; } .team div { min-width: 0; } .team .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .team li.meta { white-space: normal; } .team .wait canvas { opacity: .55; }
 .log { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: .75rem; min-height: 6rem; } .log p { margin: 0; } .me { align-self: flex-end; background: var(--raised); padding: .5rem .75rem; border-radius: .75rem; max-width: 85%; } .them { max-width: 95%; }
 .ask, form { display: flex; gap: .5rem; } .ask:empty { display: none; }
 @media (max-width: 860px) { main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); } .demo { display: none; } }
@@ -348,9 +348,9 @@ const Office = (() => {
   return { still, SKIN, HAIR, CLOTH, CAST, THEMES, Scene, person, portrait, sprite, mk, mix, dk, lt };
 })();
 </script><script>
-const { Scene, CAST, THEMES, SKIN, HAIR, portrait, still, person, mk, dk, lt } = Office, $ = s => document.getElementById(s);
+const { Scene, CAST, THEMES, SKIN, HAIR, still, person, mk, mix, dk, lt } = Office, $ = s => document.getElementById(s);
 const el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x) e.textContent = x; return e; };
-const CAP = 5, W = 8, D = 7, H = 44, GX = 11, GY = 10;   // desks per session, office size, distance between offices
+const CAP = 5, W = 8, D = 7, H = 44;   // desks per session, studio size, wall height
 THEMES.mar = { ...THEMES.dia, id: 'mar', floor: ['#a8c4cc', '#9cbac4', '#b8d0d4'], seam: '#88a8b4', wallL: '#e4eef0', wallR: '#c4d8e0', trim: '#4a7088', edge: '#385870', wood: '#d0a070', wood2: '#5c7888', sofa: '#e08850' };
 THEMES.cerezo = { ...THEMES.dia, id: 'cerezo', floor: ['#c89098', '#c0868e', '#d09ca4'], seam: '#a87078', wallL: '#fae4e0', wallR: '#e4c4c8', trim: '#8c4c60', edge: '#6c3c50', sky: ['#c8a8e0', '#f0c0d8', '#fce0dc'], wood: '#a86858', wood2: '#7c4c5c', sofa: '#6878b8' };
 const boss = (base, o) => ({ ...CAST[base], ...o });
@@ -365,21 +365,42 @@ const DATA = [
   ['Copias de seguridad', 'infra', 'Mara', boss('lisha', { hair: 'coleta', hairCol: HAIR[3], skin: SKIN[1], topCol: '#3c8c6c', legCol: '#285444' }), 'mar', '#4a9880', '#3c8c6c', 1, 'Probá restaurar la copia de ayer', 'Restaurando en una base aparte para no tocar la real.']];
 // people and roles are separate: the same five live in every office and each one takes any role
 const TEAM = [
-  ['Tomás', CAST.worker], ['Vera', CAST.verify], ['Abril', CAST.explore],
-  ['Julián', { ...CAST.worker, hair: 'corto', hairCol: HAIR[0], skin: SKIN[4], top: 'camisa', topCol: '#4a68d0', legCol: '#3a3a52', face: 'barba', tie: '#f0d070', acc: [] }],
-  ['Noa', { ...CAST.verify, hair: 'melena', hairCol: HAIR[6], skin: SKIN[2], top: 'buzo', topCol: '#8a58c8', legCol: '#3c3464', face: 'pecas', acc: [] }]];
+  ['Maryury', { ...CAST.lisha, hair: 'rizado', hairCol: HAIR[3], skin: SKIN[1], top: 'vestido', topCol: '#34304c', legCol: '#34304c', acc: ['anteojos'], frames: '#e0304a' }],
+  ['Udaldo', { ...CAST.bruno, hair: 'corto', hairCol: HAIR[0], skin: SKIN[2], top: 'camisa', topCol: '#4a9c58', legCol: '#3a3a52', tie: '#2c6c40', acc: ['anteojos'] }],
+  ['Daniela', { ...CAST.lisha, hair: 'melena', hairCol: HAIR[1], skin: SKIN[1], top: 'camisa', topCol: '#f0ece4', legCol: '#4c4460', tie: '#d4ccc4', acc: ['anteojos'] }],
+  ['Gabriel', { ...CAST.osdy, hair: 'puntas', hairCol: '#6c4028', skin: SKIN[1], top: 'camisa', topCol: '#d8783c', legCol: '#5c4438', face: 'sonrisa', tie: '#c4283c', stripe: '#f4c890' }],
+  ['Fabiola', { ...CAST.lisha, hair: 'largo', hairCol: '#4c2860', skin: SKIN[2], top: 'camisa', topCol: '#a4ccf0', legCol: '#3c4470', tie: '#80acd8' }]];
 const GUESTS = [['Gael', { ...CAST.worker, hair: 'rapado', hairCol: HAIR[5], skin: SKIN[2], top: 'remera', topCol: '#c83c50', legCol: '#4c4c60', acc: [] }], ['Sol', { ...CAST.explore, hair: 'largo', hairCol: HAIR[7], skin: SKIN[0], topCol: '#e0b030', legCol: '#50507c' }]];
+// the drawn figure plus two details the shared engine has no option for: coloured glasses and a striped shirt
+const dyed = new Map();
+function figure(look, ...how) {
+  const c = person(look, ...how); if (!look.frames && !look.stripe) return c; if (dyed.has(c)) return dyed.get(c);
+  const g = mk(c.width, c.height); g.drawImage(c, 0, 0); const d = g.getImageData(0, 0, c.width, c.height), hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)), top = d.data.findIndex((v, i) => i % 4 === 3 && v) / 4 / c.width | 0;
+  const swap = (from, to, when) => { const a = hex(from), b = hex(to); for (let i = 0; i < d.data.length; i += 4) if (d.data[i + 3] && a.every((v, k) => d.data[i + k] === v) && when((i / 4 / c.width | 0) - top)) b.forEach((v, k) => { d.data[i + k] = v; }); };
+  if (look.frames) swap('#33283c', look.frames, () => true); if (look.stripe) swap(look.topCol, look.stripe, y => y % 3 === 0);
+  g.putImageData(d, 0, 0); dyed.set(c, g.canvas); return g.canvas;
+}
+const portrait = (look, k) => { const g = mk(24 * k, 24 * k); g.drawImage(figure(look), 5, 0, 24, 24, 0, 0, 24 * k, 24 * k); g.canvas.setAttribute('aria-hidden', 'true'); return g.canvas; };
 const ROLES = [['Explorador', 'Busca en el código'], ['Worker', 'Edita los archivos'], ['Worker', 'Escribe los tests'], ['Verificador', 'Corre los tests'], ['Worker', 'Actualiza la documentación'], ['Explorador', 'Revisa los llamados'], ['Worker', 'Corrige los errores']];
 // ---- movement model: office-local tiles, seconds; no DOM and no canvas ----
 // Every route runs on LANES; a walk only starts when its whole timeline keeps GAP tiles from everyone else.
 const SEATS = [[3.6, .4], [3.6, 2.6], [6, .4], [6, 2.6], [3.6, 4.8]], GAP = .6, STROLL = 1.35, HURRY = 1.9;
-const BOX = { desk: [0, 0, 1.8, .9], chair: [.18, .18, .82, .86], plant: [.28, .28, .72, .72], sofa: [0, 0, 2.6, 1.05], coffee: [0, 0, .95, .75], printer: [0, 0, .85, .7], board: [0, 0, .1, 1.55], extra: [0, 0, .95, .85] };
+const BOX = { desk: [0, 0, 1.8, .9], chair: [.18, .18, .82, .86], plant: [.28, .28, .72, .72], sofa: [0, 0, 2.6, 1.05], coffee: [0, 0, .95, .75], printer: [0, 0, .85, .7], board: [0, 0, .1, 1.55], extra: [0, 0, .95, .85],
+  screen: [0, 0, .1, 2.1], meet: [0, 0, 1.8, 1.75], cabinets: [0, 0, .7, 3.2], files: [0, 0, .7, 2.55], crate: [0, 0, .6, .6], glass: [0, -.05, 4, .07], red: [0, 0, 1, .95], teal: [0, 0, 1, .95], game: [0, 0, 1, .95], hockey: [0, 0, .9, 1.6], lamp: [.28, .28, .72, .72], tv: [0, 0, 1.9, .3], snacks: [0, 0, 1.1, .6], couch: [0, 0, 1.95, .75], couchback: [0, 0, 1.95, .15] };
+// two 4x4 rooms open onto each studio: one past its front aisle, one past its right edge
+const ANNEX_AT = [[0, 7], [8, 3]], SUITES = [['meeting', 'arcade'], ['archive', 'lounge'], ['meeting', 'lounge']];
+const ANNEX = {
+  meeting: [['screen', .02, .9], ['chair', .75, .25, 'front'], ['chair', 1.6, .25, 'front'], ['meet', .7, 1.05], ['chair', .75, 2.75], ['chair', 1.6, 2.75]],
+  archive: [['cabinets', .02, .3], ['files', 1.55, .55], ['crate', 1, 3.3]],
+  arcade: [['glass', 0, 0], ['red', 1.15, .15], ['teal', 2.85, .15], ['game', 2.2, 1.7], ['hockey', .2, 1.5]],
+  lounge: [['glass', 0, 0], ['lamp', .9, .1], ['tv', 1.7, .12], ['snacks', 2.1, 1.35], ['couch', 1.95, 2.65], ['couchback', 1.95, 3.4]] };
 const LAYOUT = [['chair', .9, .6], ['desk', .4, 1.8, 2], ...SEATS.flatMap(([x, y]) => [['desk', x, y], ['chair', x + .4, y + .85]]), ['plant', 0, 0], ['sofa', .2, 4.6], ['printer', 2.15, .1], ['board', .02, 2.3], ['extra', 6.05, 4.8], ['coffee', 7.03, 4.8]];
-const SPOTS = { coffee: [7.3, 6.05], printer: [2.75, 1.55], board: [.9, 3], extra: [6.35, 6.05], pause: [2.1, 4], sofa0: [1, 5.35], sofa1: [2, 5.35] };
-const DWELL = { coffee: 10, printer: 8.5, board: 9, extra: 7, pause: 5, sofa0: 11, sofa1: 11 };   // plus 0 to 3 s
-const LANES = { a: [3.2, 2.35], b: [3.2, 3.1], c: [3.2, 4.55], d: [3.2, 6.75], e: [5.7, 2.35], f: [5.7, 4.55], g: [5.7, 6.75], p: [2.1, 3.1], k0: [1, 6.75], k1: [2, 6.75], m: [6.35, 6.75], n: [7.3, 6.75], door: [3.2, 7], ...SPOTS };
+const SPOTS = { coffee: [7.3, 6.05], printer: [2.75, 1.55], board: [.9, 3], extra: [6.35, 6.05], pause: [2.1, 4], sofa0: [1, 5.35], sofa1: [2, 5.35], left: [2.9, 9.1], right: [10.4, 6.1] };
+const ROOMS = ['left', 'right'];   // an idle person prefers a room nobody is in
+const DWELL = { coffee: 10, printer: 8.5, board: 9, extra: 7, pause: 5, sofa0: 11, sofa1: 11, left: 30, right: 30 };   // plus 0 to 3 s
+const LANES = { a: [3.2, 2.35], b: [3.2, 3.1], c: [3.2, 4.55], d: [3.2, 6.75], e: [5.7, 2.35], f: [5.7, 4.55], g: [5.7, 6.75], p: [2.1, 3.1], k0: [1, 6.75], k1: [2, 6.75], m: [6.35, 6.75], n: [7.3, 6.75], door: [5.7, 7], h0: [3.2, 7], h1: [3.2, 9.1], r0: [8, 6.75], r1: [9.5, 6.75], r2: [9.5, 6.1], ...SPOTS };
 SEATS.forEach(([x, y], i) => { LANES['l' + i] = [x + .25, y + 1.95]; LANES['e' + i] = [x + .25, y + 1.3]; LANES['seat' + i] = [x + .9, y + 1.05]; });   // lane, beside the chair, chair
-const EDGES = ['a b', 'b c', 'c d', 'd door', 'a l0', 'l0 e', 'e l2', 'c l1', 'l1 f', 'f l3', 'e f', 'f g', 'd l4', 'l4 g', 'g m', 'm n', 'd k1', 'k1 k0', 'b p', 'a printer', 'p board', 'p pause', 'm extra', 'n coffee', 'k0 sofa0', 'k1 sofa1', ...SEATS.flatMap((_, i) => [`l${i} e${i}`, `e${i} seat${i}`])].map(e => e.split(' '));
+const EDGES = ['a b', 'b c', 'c d', 'g door', 'd h0', 'h0 h1', 'h1 left', 'n r0', 'r0 r1', 'r1 r2', 'r2 right', 'a l0', 'l0 e', 'e l2', 'c l1', 'l1 f', 'f l3', 'e f', 'f g', 'd l4', 'l4 g', 'g m', 'm n', 'd k1', 'k1 k0', 'b p', 'a printer', 'p board', 'p pause', 'm extra', 'n coffee', 'k0 sofa0', 'k1 sofa1', ...SEATS.flatMap((_, i) => [`l${i} e${i}`, `e${i} seat${i}`])].map(e => e.split(' '));
 const away = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 function route(from, to) {
   const best = { [from]: [0, [from]] }, open = [from];
@@ -409,7 +430,8 @@ class Floor {
     for (const p of still) { const to = this.goal(p); if (to && to !== p.at && !(p.at === 'out' && to === 'door') && this.go(p, to, HURRY)) return; }
     for (const p of still) {
       const atDesk = p.at.startsWith('seat'); if (this.goal(p) || this.now < (atDesk ? p.free + .6 : Math.max(p.until, this.idleNext))) continue;
-      const to = this.free(p, waiting); while (to.length) if (this.go(p, to.splice(Math.floor(this.rnd() * to.length), 1)[0], STROLL)) { this.idleNext = this.now + 1.6; return; }
+      if (ROOMS.includes(p.at) && !this.busy(ROOMS.find(k => k !== p.at), p) && this.people.some(q => q !== p && !this.goal(q))) continue;   // never leave both rooms empty
+      const to = this.free(p, waiting).map(k => [ROOMS.includes(k) ? this.rnd() - 1 : this.rnd(), k]).sort((a, b) => a[0] - b[0]); for (const [, k] of to) if (this.go(p, k, STROLL)) { this.idleNext = this.now + 1.6; return; }
     }
   }
   step(dt) {
@@ -425,7 +447,9 @@ class Floor {
     const put = (p, at) => { taken.add(at); if (p.at !== at || p.walk) this.place(p, at); };
     this.people.filter(p => p.seat >= 0).forEach(p => put(p, 'seat' + p.seat));
     this.people.filter(p => p.waiting).forEach(p => { const at = ['sofa0', 'sofa1'].find(k => !taken.has(k)); if (at) put(p, at); });
-    const rest = this.people.filter(p => p.seat < 0 && !p.waiting), order = Object.keys(SPOTS); rest.forEach(p => { if (SPOTS[p.at] && !taken.has(p.at)) put(p, p.at); });
+    const rest = this.people.filter(p => p.seat < 0 && !p.waiting), order = [...ROOMS, ...Object.keys(SPOTS)]; rest.forEach(p => { if (ROOMS.includes(p.at)) put(p, p.at); });
+    ROOMS.filter(k => !taken.has(k)).forEach(k => { const p = rest.find(p => !ROOMS.includes(p.at)); if (p) put(p, k); });   // the two rooms fill first
+    rest.forEach(p => { if (SPOTS[p.at] && !taken.has(p.at)) put(p, p.at); });
     rest.filter(p => !SPOTS[p.at] || p.walk).forEach(p => put(p, order.find(k => !taken.has(k)))); this.board.done = 1;
   }
   user(at) { const p = this.people.find(q => q.at === at && !q.walk); return p && { p, u: this.now - p.since }; }
@@ -444,9 +468,38 @@ function iso(g, ox, oy) {
   const line = (a, b, c, w = 1) => { g.fillStyle = c; const n = Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1]), 1); for (let i = 0; i <= n; i++) g.fillRect(Math.floor(a[0] + (b[0] - a[0]) * i / n), Math.floor(a[1] + (b[1] - a[1]) * i / n), w, w); };
   const L = (x0, x1, y, z0, z1, c) => poly([p(x0, y, z1), p(x1, y, z1), p(x1, y, z0), p(x0, y, z0)], c), R = (y0, y1, x, z0, z1, c) => poly([p(x, y1, z1), p(x, y0, z1), p(x, y0, z0), p(x, y1, z0)], c);
   const box = (x, y, z, w, d, h, c) => { L(x, x + w, y + d, z, z + h, dk(c, .16)); R(y, y + d, x + w, z, z + h, dk(c, .36)); poly([p(x, y, z + h), p(x + w, y, z + h), p(x + w, y + d, z + h), p(x, y + d, z + h)], c); if (w > .3 || d > .3) { line(p(x, y + d, z + h), p(x + w, y + d, z + h), lt(c, .35)); line(p(x + w, y + d, z + h), p(x + w, y, z + h), lt(c, .35)); } };
-  return { p, L, R, box, line };
+  const flat = (x, y, w, d, z, c) => poly([p(x, y, z), p(x + w, y, z), p(x + w, y + d, z), p(x, y + d, z)], c);
+  return { p, L, R, box, line, flat };
+}
+const STEEL = '#8ca0b8', FOLDERS = ['#e8584a', '#f0c050', '#58a8b8', '#5cb860', '#8a70d0'];
+function machine(i, c, sign) {   // arcade cabinet: base, screen, lit sign, panel with stick and buttons
+  i.box(0, 0, 0, 1, .7, 14, c); i.L(.12, .88, .71, 3, 10, lt(c, .18)); i.box(0, 0, 14, 1, .55, 26, c); i.R(0, .55, 1, 9, 20, dk(c, .36)); i.L(.1, .9, .56, 17, 31, '#10142a'); i.L(.04, .96, .56, 33, 39, sign); [.18, .36, .54, .72].forEach((x, k) => i.L(x, x + .1, .57, k % 2 ? 34 : 35, 38, DARK));
+  i.box(0, .55, 11, 1, .4, 4, DARK); i.box(.24, .72, 15, .06, .06, 4, '#d8d4e4'); i.box(.21, .69, 19, .13, .13, 3, '#e8584a'); [['#f0c050', .5], ['#58f0c8', .65], ['#f05878', .8]].forEach(([k, x]) => i.box(x, .74, 15, .09, .09, 1, k));
 }
 const MAKE = {
+  screen(i) { i.box(0, 0, 12, .08, 2.1, 27, DARK); i.R(.07, 2.03, .09, 14, 37, '#141c34'); },
+  meet(i, T) {
+    i.box(.55, .5, 0, .7, .75, 11, dk(T.wood, .35)); i.box(0, 0, 11, 1.8, 1.75, 3, T.wood); i.line(i.p(.9, .1, 14), i.p(.9, 1.65, 14), dk(T.wood, .2));
+    [[.2, .2], [1.15, .2], [.2, 1.2], [1.2, 1.15]].forEach(([x, y], k) => { i.flat(x, y, .42, .34, 14, PAPER); i.line(i.p(x + .1, y + .12, 14), i.p(x + .3, y + .12, 14), '#8890a8'); i.box(x + (k % 2 ? -.2 : .46), y + .08, 14, .12, .12, 3, FOLDERS[k]); });
+    i.box(.72, .72, 14, .36, .3, 2, '#d4d8e4'); i.R(.78, .96, 1.09, 14, 16, '#58f0e0');
+  },
+  cabinets(i) {
+    i.box(0, 0, 0, .7, 3.2, 36, STEEL); for (let n = 0; n < 4; n++) for (let k = 0; k < 4; k++) { const y = n * .8, z = 2 + k * 8.5; i.R(y + .06, y + .74, .71, z, z + 7, k % 2 ? lt(STEEL, .12) : lt(STEEL, .22)); i.R(y + .26, y + .54, .72, z + 4, z + 6, PAPER); i.R(y + .32, y + .48, .72, z + 1.5, z + 2.5, DARK); }
+    [[.15, .6, '#c89058'], [1, .5, '#b87c48'], [2.2, .7, '#c89058']].forEach(([y, d, c]) => { i.box(.1, y, 36, .5, d, 7, c); i.R(y + .12, y + d - .12, .61, 38, 41, PAPER); });
+  },
+  files(i) {
+    i.box(0, 0, 0, .7, 2.55, 24, dk(STEEL, .12)); for (let n = 0; n < 3; n++) for (let k = 0; k < 3; k++) { const y = n * .85, z = 1 + k * 7.5; i.R(y + .06, y + .79, .71, z, z + 6.5, lt(STEEL, k % 2 ? .1 : .2)); i.R(y + .28, y + .56, .72, z + 3, z + 5, FOLDERS[(n * 2 + k) % 5]); }
+    FOLDERS.forEach((c, k) => i.box(.12, .15 + k * .13, 24, .45, .07, 5 + k % 3, c)); [0, 1, 2].forEach(k => i.box(.14, 1.7, 24 + k * 2, .42, .55, 1, FOLDERS[k + 1]));
+  },
+  crate(i) { i.box(0, 0, 0, .6, .6, 9, '#c89058'); i.L(.12, .48, .61, 3, 7, PAPER); FOLDERS.slice(0, 4).forEach((c, k) => i.box(.08, .08 + k * .12, 9, .42, .05, 4, c)); },
+  // waist-high partition: a full wall here would hide the desk and the person behind it
+  glass(i, T) { i.g.globalAlpha = .25; i.L(0, 4, 0, 10, 22, '#a8e0f0'); i.g.globalAlpha = 1; i.box(0, -.05, 0, 4, .1, 9, T.wallL); i.L(0, 4, .06, 0, 4, T.trim); i.box(0, -.05, 9, 4, .1, 1, T.trim); [0, 1.32, 2.64, 3.94].forEach(x => i.L(x, x + .06, .06, 10, 22, T.trim)); i.box(0, -.05, 22, 4, .1, 2, T.trim); i.R(-.05, .05, 4, 0, 24, dk(T.trim, .3)); },
+  red: i => machine(i, '#c83c58', '#f0c050'), teal: i => machine(i, '#208c98', '#f08870'), game: i => machine(i, '#6040b0', '#58f0c8'),
+  hockey(i) { [[.05, .05], [.75, .05], [.05, 1.45], [.75, 1.45]].forEach(([x, y]) => i.box(x, y, 0, .1, .1, 7, DARK)); i.box(0, 0, 7, .9, 1.6, 4, '#e8584a'); i.flat(.08, .08, .74, 1.44, 11, '#e8f4fc'); i.line(i.p(.08, .8, 11), i.p(.82, .8, 11), '#e8584a'); i.box(.38, .3, 11, .15, .15, 2, '#3a78d0'); i.box(.42, 1.2, 11, .15, .15, 2, '#2f9a5c'); i.box(.55, .95, 11, .1, .1, 1, DARK); },
+  tv(i, T) { i.box(0, 0, 0, 1.9, .3, 9, T.wood2); i.L(.1, .9, .31, 2, 7, dk(T.wood2, .3)); i.L(1, 1.8, .31, 2, 7, dk(T.wood2, .3)); i.box(.75, .1, 9, .4, .12, 3, DARK); i.box(0, .06, 12, 1.9, .1, 25, DARK); i.box(1.4, .16, 9, .3, .12, 2, '#d8d4e4'); },
+  snacks(i, T) { i.box(.08, .08, 0, .94, .44, 5, dk(T.wood, .3)); i.box(0, 0, 5, 1.1, .6, 2, T.wood); i.box(.12, .15, 7, .22, .22, 6, '#e8584a'); i.box(.13, .16, 13, .2, .2, 2, '#fff0b8'); i.box(.55, .2, 7, .32, .18, 2, '#f4f0ea'); i.box(.6, .24, 9, .05, .05, 1, DARK); i.box(.77, .24, 9, .05, .05, 1, '#e8584a'); },
+  couch(i, T) { const c = T.sofa; i.box(0, 0, 1, 1.95, .75, 8, lt(c, .12)); i.line(i.p(.98, .02, 9), i.p(.98, .73, 9), dk(c, .3)); i.box(1.72, 0, 1, .23, .75, 12, c); i.box(1.2, .12, 9, .4, .14, 7, T.accent); },
+  couchback(i, T) { i.box(0, 0, 1, 1.95, .15, 14, T.sofa); [.98].forEach(x => i.L(x, x + .04, .16, 3, 14, dk(T.sofa, .35))); i.L(.04, 1.91, .16, 1, 3, dk(T.sofa, .4)); },
   coffee(i, T) {   // cabinet with a red espresso machine and cups warming on top
     i.box(0, 0, 0, .95, .75, 14, T.wood2); i.L(.08, .44, .76, 2, 12, lt(T.wood2, .1)); i.L(.51, .87, .76, 2, 12, lt(T.wood2, .1)); i.box(0, 0, 14, .95, .75, 2, '#f0e8dc');
     i.box(.12, .1, 16, .72, .34, 17, '#d8483c'); i.L(.2, .76, .45, 17, 27, '#241c30'); i.L(.2, .76, .45, 29, 31, '#f4d8b0'); i.box(.38, .42, 25, .2, .12, 3, '#d8d4e4'); i.box(.18, .42, 16, .6, .26, 1, DARK);
@@ -455,13 +508,51 @@ const MAKE = {
   printer(i, T) { i.box(.04, .04, 0, .77, .62, 9, T.wood2); i.L(.12, .74, .67, 2, 7, dk(T.wood2, .3)); i.box(0, 0, 9, .85, .7, 10, '#d4d8e4'); i.L(.1, .75, .71, 10, 13, DARK); i.L(0, .85, .71, 14, 15, '#4a90d0'); i.box(.1, .1, 19, .65, .36, 3, '#5a6080'); i.L(.18, .67, .3, 22, 23, '#1c1828'); },
   board(i) { [.05, 1.4].forEach(y => i.box(0, y, 0, .08, .1, 14, '#8884a0')); i.box(0, 0, 13, .08, 1.55, 25, '#a8a4bc'); i.R(.06, 1.49, .09, 15, 36, PAPER); i.box(.08, .3, 12, .1, .9, 2, '#8884a0'); [['#e8584a', .4], ['#3a78d0', .62], ['#2f9a5c', .84]].forEach(([c, y]) => i.R(y, y + .16, .19, 13, 15, c)); },
 };
-const made = new Map(), make = (kind, T) => { const k = kind + T.id; if (!made.has(k)) { const g = mk(100, 110); MAKE[kind](iso(g, 50, 70), T); made.set(k, { c: g.canvas, ox: 50, oy: 70 }); } return made.get(k); };
+const made = new Map(), make = (kind, T) => { const k = kind + T.id; if (!made.has(k)) { const g = mk(180, 160); MAKE[kind](Object.assign(iso(g, 90, 80), { g }), T); made.set(k, { c: g.canvas, ox: 90, oy: 80 }); } return made.get(k); };
+// floor, outer edges and, on the left room, the rest of the studio's wall; the shared edge stays open
+const CARPET = { meeting: ['#4c68a0', .5], archive: ['#8c9490', .6], arcade: ['#241a48', .88], lounge: ['#b86c48', .4] };
+function annex(kind, side, T) {
+  const k = kind + side + T.id; if (made.has(k)) return made.get(k); const g = mk(180, 160), i = iso(g, 90, 60), [tint, q] = CARPET[kind], a = mix(T.floor[0], tint, q), b = mix(T.floor[2], tint, q);
+  i.L(0, 4, 4, -9, 0, T.edge); i.R(0, 4, 4, -9, 0, dk(T.edge, .3)); for (let x = 0; x < 4; x++) for (let y = 0; y < 4; y++) i.flat(x, y, 1, 1, 0, (x + y) % 2 ? a : b);
+  if (kind === 'arcade') [[.4, .5], [1.3, 1.4], [3.5, 1.6], [.5, 3.4], [1.6, 2.6], [2.6, 3.3], [3.4, 2.7], [1.5, 3.5]].forEach(([x, y], n) => i.flat(x, y, .22, .22, 0, ['#f05898', '#58f0c8', '#f0c050', '#6890f8'][n % 4]));
+  if (kind === 'lounge') { i.flat(1.5, .9, 2.3, 1.75, 0, T.accent); i.flat(1.62, 1.02, 2.06, 1.51, 0, lt(T.accent, .45)); }
+  if (kind === 'archive') { i.flat(2.45, .3, .08, 3.4, 0, '#f0c050'); i.flat(3.75, .3, .08, 3.4, 0, '#f0c050'); }
+  if (kind === 'meeting') { i.flat(.35, .15, 2.4, 3.6, 0, mix(a, '#ffffff', .16)); i.flat(.45, .25, 2.2, 3.4, 0, a); }
+  if (side) i.flat(0, 3, .1, 1, 0, T.trim); else {
+    i.flat(2.7, 0, 1, .1, 0, T.trim); i.R(0, 4, 0, 0, H, T.wallR); i.R(0, 4, 0, 5, H * .36, dk(T.wallR, .06)); i.R(0, 4, 0, H * .36, H * .36 + 1, dk(T.wallR, .12)); i.R(0, 4, 0, 0, 5, dk(T.trim, .2)); i.flat(-.2, 0, .2, 4, H, lt(T.trim, .15)); i.L(-.2, 0, 4, 0, H, T.trim);
+  }
+  const s = { c: g.canvas, ox: 90, oy: 60 }; made.set(k, s); return s;
+}
 // whiteboard drawings as [colour, points along the board and up]; the board shows the share already drawn
 const NOTES = [
   [['#3a78d0', [[.18, 33], [.6, 33], [.6, 27], [.18, 27], [.18, 33]]], ['#e8584a', [[.62, 30], [.92, 30]]], ['#2f9a5c', [[.96, 33], [1.38, 33], [1.38, 27], [.96, 27], [.96, 33]]], ['#e8584a', [[1.16, 26], [1.16, 20], [.3, 20]]]],
   [['#38344c', [[1.36, 34], [1.36, 18], [.16, 18]]], ['#2f9a5c', [[1.2, 20], [1.2, 24]]], ['#3a78d0', [[.95, 20], [.95, 27]]], ['#2f9a5c', [[.7, 20], [.7, 25]]], ['#3a78d0', [[.45, 20], [.45, 31]]], ['#e8584a', [[1.2, 28], [.8, 30], [.3, 34]]]]];
 const POSED = 6;   // reduced motion: second of each interaction that is held still
+const shelfOpen = u => Math.max(0, Math.min(1, (u % 8) / .5, (3.6 - u % 8) / .5));   // archive drawer, 0 shut to 1 open
+const since = (s, at) => { const w = s.floor.user(at); return w ? still ? POSED : w.u : -1; };
+function play(i, s, t, on, n) {   // the screen of one arcade cabinet
+  const px = (x, z, w, h, c) => i.L(.1 + x * .8, .1 + (x + w) * .8, .56, 17 + z, 17 + z + h, c); if (!on) { const k = Math.floor(t * .8 + n) % 4; [0, 1, 2, 3].forEach(q => px(.08 + q * .23, 3 + (q + k) % 4 * 2, .16, 2, ['#f05898', '#f0c050', '#58f0c8', '#6890f8'][(q + k) % 4])); return; }
+  const m = Math.floor(t * 3) % 4 * .06; for (let r = 0; r < 2; r++) for (let c = 0; c < 4; c++) if ((c + r * 3 + Math.floor(t / 2)) % 5) px(.06 + c * .19 + m, 8 + r * 3, .11, 2, r ? '#f05898' : '#f0c050');
+  const x = .42 + Math.sin(t * 1.9) * .3; px(x, 1, .16, 2, '#58f0c8'); px(x + .06, 3 + t * 14 % 5, .05, 2, '#ffffff');
+}
 const LIVE = {
+  screen(i, s, t) {
+    const on = since(s, 'left') >= 0, r = (y, w, z, h, c) => i.R(y, y + w, .09, z, z + h, c); if (!on) { r(.95, .2, 24, 3, '#48608c'); return; }
+    const k = Math.floor(t / 4) % 3, q = Math.min(1, t % 4 / 1.2); i.R(.07, 2.03, .09, 14, 37, PAPER); r(1.1, .75, 33, 2, DARK);
+    if (k === 0) [6, 9, 7, 13].forEach((h, n) => r(1.6 - n * .42, .28, 17, Math.max(1, Math.round(h * q)), FOLDERS[n]));
+    else if (k === 1) { i.line(i.p(.09, 1.85, 17), i.p(.09, .25, 17), DARK); [[1.8, 19], [1.35, 23], [.95, 21], [.35, 30]].forEach((a, n, all) => { if (n && n / 3 <= q + .01) i.line(i.p(.09, ...all[n - 1]), i.p(.09, ...a), '#e8584a', 2); }); }
+    else [28, 24, 20].forEach((z, n) => { r(1.6, .2, z, 2, FOLDERS[n]); r(.4 + n * .2, 1 - n * .2, z, 2, '#8890a8'); });
+  },
+  files(i, s) {
+    const u = since(s, 'left'), a = u < 0 ? 0 : shelfOpen(u) * .38; if (a < .05) return; i.box(.7, .93, 15, a, .7, 6, lt(STEEL, .25)); i.R(1.13, 1.42, .71 + a, 17, 19, PAPER);
+    FOLDERS.forEach((c, k) => { if (.06 + k * .065 < a) i.box(.72 + k * .065, .99, 21, .03, .56, 4 + k % 2, c); });
+  },
+  red: (i, s, t) => play(i, s, t, false, 0), teal: (i, s, t) => play(i, s, t, false, 2), game: (i, s, t) => play(i, s, t, since(s, 'right') >= 0, 1),
+  tv(i, s, t) {
+    const r = (x, w, z, h, c) => i.L(x, x + w, .17, z, z + h, c); r(.06, 1.78, 14, 21, '#141c34'); if (since(s, 'right') < 0) { const x = .1 + Math.abs(t * .16 % 2 - 1) * 1.35; r(x, .32, 16 + Math.round(Math.abs(t * 3 % 26 - 13)), 4, '#8a70d0'); return; }
+    r(.06, 1.78, 26, 9, '#7cc8f0'); r(1.35, .24, 30, 3, '#fff0a0'); r(.06, 1.78, 14, 12, '#4a9c58'); for (let z = 0; z < 12; z++) { const w = 1.3 - z * .09; r(.95 - w / 2, w, 14 + z, 1, '#565a70'); if ((z + Math.floor(t * 9)) % 5 < 2) r(.92, .07, 14 + z, 1, PAPER); }
+    const x = .82 + Math.sin(t * 1.7) * .3; r(x, .3, 15, 3, '#e8584a'); r(x + .06, .18, 18, 2, '#a8def4');
+  },
   coffee(i, s, t) {
     const w = s.floor.user('coffee'), u = w ? still ? POSED : w.u : -1, brew = u > .4 && u < 3; i.L(.66, .72, .46, 29, 31, brew ? '#f0a030' : '#58c878'); if (!brew) return;
     i.box(.42, .5, 17, .14, .14, 4, '#f8f4ec'); if (u < 2.6) i.L(.46, .5, .56, 21, 25, '#7a4a2c');
@@ -485,6 +576,8 @@ function act(s, p, t) {
   if (at === 'coffee' || (at === 'extra' && s.extra === 'cooler')) return u < 3 || late ? { back: true } : { pose: 'cup' };
   if (at === 'printer') return u < 4.6 ? { back: true } : { page: true };
   if (at === 'board') return { pose: u > .3 && u < 6 ? 'raise' : 'idle', f: Math.floor(t * 4) % 2, back: true, flip: true };
+  if (at === 'left') return s.rooms[0] === 'archive' ? u % 8 < 3.2 ? { back: true, flip: true } : { page: '#f0c050' } : u % 9 < 3 ? { back: true, flip: true } : { page: true };
+  if (at === 'right') return s.rooms[1] === 'arcade' ? { back: true, f: Math.floor(t * 5) % 2, reach: true } : { pose: 'sit', back: true, lift: .8, pad: true };
   return at === 'extra' ? { back: true } : { flip: Math.floor(u / 2.4) % 2 === 1 };
 }
 class Offices extends Scene {
@@ -493,8 +586,10 @@ class Offices extends Scene {
     const T = this.t + phase, pose = o.pose || 'idle', sit = /sit|type/.test(pose), [x, y] = this.at(s.at[0] + px, s.at[1] + py, sit ? 6 : 0).map(Math.round);
     let f = o.f ?? Math.floor(T * (pose === 'type' ? 5 : 1.6)) % 2; if (pose === 'idle' && T % 4 < .14) f = 9; if (still) f = 0;
     if (!sit) { g.fillStyle = 'rgba(28,16,56,.28)'; g.fillRect(x - 7, y - 2, 14, 4); g.fillRect(x - 5, y - 3, 10, 6); }
-    g.drawImage(person(look, pose, f, !!o.back, !!o.flip), x - 17, y - 41); const r = (a, b, w, h, c) => { g.fillStyle = c; g.fillRect(x + a, y + b, w, h); };
-    if (o.page) { const b = f === 1 ? 1 : 0; r(-5, -17 + b, 10, 10, DARK); r(-4, -16 + b, 8, 8, PAPER); [-14, -12, -10].forEach((z, k) => r(-3, z + b, k === 2 ? 3 : 6, 1, '#8890a8')); r(-6, -12 + b, 2, 3, look.skin); r(4, -12 + b, 2, 3, look.skin); }
+    g.drawImage(figure(look, pose, f, !!o.back, !!o.flip), x - 17, y - 41); const r = (a, b, w, h, c) => { g.fillStyle = c; g.fillRect(x + a, y + b, w, h); };
+    if (o.page) { const b = f === 1 ? 1 : 0; r(-5, -17 + b, 10, 10, o.page === true ? DARK : o.page); r(-4, -16 + b, 8, 8, PAPER); [-14, -12, -10].forEach((z, k) => r(-3, z + b, k === 2 ? 3 : 6, 1, '#8890a8')); r(-6, -12 + b, 2, 3, look.skin); r(4, -12 + b, 2, 3, look.skin); }
+    if (o.reach) { r(7, -17 + f, 5, 3, dk(look.topCol, .5)); r(7, -16 + f, 4, 1, look.topCol); r(11, -17 + f, 3, 3, look.skin); }
+    if (o.pad) { const k = Math.floor(T * 4) % 2 * !still; r(6, -17 + k, 9, 5, DARK); r(7, -16 + k, 7, 3, PAPER); r(8, -15 + k, 1, 1, DARK); r(12, -15 + k, 1, 1, '#e8584a'); }
     if (o.wait) { r(-9, -49, 18, 9, DARK); r(-1, -40, 3, 2, DARK); r(-8, -48, 16, 7, PAPER); [-5, -1, 3].forEach(a => r(a, -45, 2, 2, DARK)); }
   }
   // back to front by floor area, so whoever walks behind a desk stays behind it
@@ -509,15 +604,18 @@ class Offices extends Scene {
   }
   draw() {
     const g = this.el.getContext('2d'); if (!this.o) return; g.imageSmoothingEnabled = false; g.clearRect(0, 0, this.el.width, this.el.height); desks();
-    const paint = part => { part.forEach(({ room: r }) => { const [x, y] = this.at(r.x, r.y); g.drawImage(r.s.c, Math.round(x - r.s.ox), Math.round(y - r.s.oy)); }); part.forEach(s => this.items(s).forEach(e => e.draw(g))); }, dim = list.filter(s => s.room.dim);
+    const paint = part => { part.forEach(({ room: r }) => [r, ...r.annexes].forEach(q => { const [x, y] = this.at(q.x, q.y); g.drawImage(q.s.c, Math.round(x - q.s.ox), Math.round(y - q.s.oy)); })); part.forEach(s => this.items(s).forEach(e => e.draw(g))); }, dim = list.filter(s => s.room.dim);
     paint(dim); if (dim.length) { g.globalCompositeOperation = 'source-atop'; g.fillStyle = 'rgba(27,27,29,.5)'; g.fillRect(0, 0, this.el.width, this.el.height); g.globalCompositeOperation = 'source-over'; }
     paint(list.filter(s => !s.room.dim)); this.onframe.forEach(fn => fn(this.t));
   }
 }
 const overlays = [document.querySelector('.name'), $('zoom'), document.querySelector('.demo')];
-let org = [0, 0], cols = 1, near = false, sel = 1, signs = []; const list = [];
+let org = [0, 0], grid = '', spread = () => [0, 0], near = false, sel = 1, signs = []; const list = [];
 const S = new Offices($('scene'), { scale: 2, origin: () => org });
-const cell = (i, n = cols) => { const c = i % n, r = Math.floor(i / n); return c % 2 ? [((c + 1) / 2 + r) * GX, (r - (c - 1) / 2) * GY] : [(c / 2 + r) * GX, (r - c / 2) * GY]; };
+// ways to lay suites out in screen pixels: step per column, drop of odd columns, slide and step per row, most columns and suites it was checked for.
+// Each keeps every suite clear of the walls and floors of the others.
+const GRIDS = [[320, -32, 0, 208, 2, 8], [336, 0, -32, 160, 4, 8], [288, 112, 16, 216, 4, 8], [320, 96, 0, 192, 4, 8], [192, -144, -96, 120, 2, 2]];
+const lay = ([A, drop, slide, B], n) => i => { const c = i % n, r = Math.floor(i / n), sx = c * A + r * slide, sy = r * B + c % 2 * drop; return [(sx / 16 + sy / 8) / 2, (sy / 8 - sx / 16) / 2]; };
 
 // five residents live in each office; a sixth or seventh subagent comes in, waits on the sofa and leaves when it ends
 function helper(s) {
@@ -532,18 +630,19 @@ const desks = () => list.forEach(s => s.desks.forEach((d, i) => { const w = s.fl
 
 function open() {
   const i = list.length, d = DATA[i]; if (!d) return; const [title, ws, name, look, th, rug, ch, n, q, a, need] = d;
-  const s = { title, ws, name, look, th, rug, ch, need, team: [], next: 0, off: i, at: [0, 0], floor: new Floor(i + 1), extra: ['server', 'arcade', 'trophy', 'cooler'][i % 4], log: [['me', q], ['them', a]] }; list.push(s);
+  const s = { title, ws, name, look, th, rug, ch, need, team: [], next: 0, off: i, at: [0, 0], floor: new Floor(i + 1), extra: ['server', 'arcade', 'trophy', 'cooler'][i % 4], rooms: SUITES[i % 3], log: [['me', q], ['them', a]] }; list.push(s);
   for (let k = 0; k < CAP; k++) s.floor.add(TEAM[k], true); for (let k = 0; k < n; k++) helper(s);
-  s.floor.settle(); s.floor.people.forEach((p, k) => { p.free = k / 100; p.since -= k * 1.5; p.until -= k * 1.5; }); return s;
+  s.floor.settle(); s.floor.people.forEach((p, k) => { p.free = k / 100; p.since -= k * 1.5; p.until -= k * 1.5 + (ROOMS.includes(p.at) ? s.floor.rnd() * 22 : 0); }); return s;
 }
 function close() { if (list.length < 2) return; list.pop(); sel = Math.min(sel, list.length - 1); }
 
-// one office: boss, five desks, a sofa, and the furniture people use between jobs
+// one suite: studio with boss, five desks, sofa and the furniture people use between jobs, plus its two rooms
 function build() {
   S.rooms.length = S.things.length = 0;
   list.forEach((s, i) => {
-    const [X, Y] = s.at = cell(i), T = THEMES[s.th];
+    const [X, Y] = s.at = spread(i), T = THEMES[s.th];
     s.room = S.addRoom(X, Y, W, D, { theme: s.th, h: H, r: [3.4, 5.9], l: [4], art: [['r', 1.6, s.ch], ['l', 1.2, s.rug]], tile: s.th === 'mar' || s.th === 'dia' });
+    s.room.annexes = s.rooms.map((k, n) => ({ x: X + ANNEX_AT[n][0], y: Y + ANNEX_AT[n][1], s: annex(k, n, T) }));
     const put = (n, x, y, o = {}, kind = n, w) => { const t = MAKE[n] ? { x: X + x, y: Y + y, s: make(n, T), depth: X + Y + (n === 'board' ? 2.2 : x + y + 1) } : S.put(n, X + x, Y + y, o, T), b = BOX[kind]; if (MAKE[n]) S.things.push(t); t.depth -= X + Y; t.room = s.room; t.kind = n; if (b) t.box = [x + b[0], y + b[1], x + (w || b[2]), y + b[3]]; return t; };
     Object.assign(put('rug', .1, .8, { w: 2.8, d: 2.6, c: s.rug }), { box: [0, 0, 0, 0], depth: -99 }); s.desks = [];
     LAYOUT.forEach(([n, x, y, w]) => {
@@ -552,15 +651,16 @@ function build() {
       else if (n === 'chair') { const own = !s.desks.length && x < 1; put('chair', x, y, { back: !own, c: s.ch }).depth = own ? 1.8 : x + y + 1.15; }
       else put(n, x, y);
     });
+    s.rooms.forEach((k, n) => ANNEX[k].forEach(([kind, u, v, front]) => { const x = ANNEX_AT[n][0] + u, y = ANNEX_AT[n][1] + v; if (kind === 'chair') put('chair', x, y, { back: !front, c: s.ch }).depth = x + y + 1.15; else put(kind, x, y); }));
   });
 }
 // the offices fit between the title and the prototype controls, with room for the highest sign
 function camera() {
-  const b = $('scene').getBoundingClientRect(), n = list.length, step = v => v < 1 ? Math.max(.5, Math.floor(v * 4) / 4) : Math.min(4, Math.floor(v * 2) / 2); if (!b.width) return;
+  const b = $('scene').getBoundingClientRect(), n = list.length, step = v => v < 1.5 ? Math.max(.5, Math.floor(v * 4) / 4) : Math.min(4, Math.floor(v * 2) / 2); if (!b.width) return;
   const [name, zoom, demo] = overlays.map(e => e.getBoundingClientRect()), top = Math.max(name.bottom, zoom.bottom) - b.top + (signs[0]?.e.offsetHeight || 0) + 6, low = demo.height ? demo.top - b.top - 6 : b.height - 12, bw = b.width - 24, bh = low - top;
-  const frame = at => { let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; at.forEach(([x, y]) => { const sx = (x - y) * 16, sy = (x + y) * 8; x0 = Math.min(x0, sx - D * 16); x1 = Math.max(x1, sx + W * 16); y0 = Math.min(y0, sy - H - 8); y1 = Math.max(y1, sy + (W + D) * 8 + 9); }); return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, k: Math.min(bw / (x1 - x0), bh / (y1 - y0)) }; };
-  let best = -1e9, pick = 1; for (let c = 1; c <= Math.min(4, n); c++) { const { k } = frame(list.map((_, i) => cell(i, c))); if (k > best + .01) { best = k; pick = c; } }
-  if (pick !== cols || S.rooms.length !== n) { cols = pick; build(); }
+  const frame = at => { let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; at.forEach(([x, y]) => { const sx = (x - y) * 16, sy = (x + y) * 8; x0 = Math.min(x0, sx - 180); x1 = Math.max(x1, sx + 144); y0 = Math.min(y0, sy - H - 8); y1 = Math.max(y1, sy + 161); }); return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, k: Math.min(bw / (x1 - x0), bh / (y1 - y0)) }; };
+  let best = -1e9, pick = ''; for (const G of GRIDS) if (n <= G[5]) for (let c = 1; c <= Math.min(G[4], n); c++) { const at = lay(G, c), { k } = frame(list.map((_, i) => at(i))); if (k > best + .01) { best = k; pick = `${G} ${c} ${n}`; spread = at; } }
+  if (pick !== grid) { grid = pick; build(); }
   const { x, y, k } = frame((near ? [list[sel]] : list).map(s => s.at)), scale = step(k);
   org = [Math.round(b.width / scale / 2 - x), Math.round((top + low) / 2 / scale - y)]; S.scale = scale; S.fit(); place();
 }
@@ -585,7 +685,7 @@ function say(v) {
   setTimeout(() => { if (!list.includes(s)) return; s.log.push(['them', no ? 'Bien, no toco nada hasta que me digas.' : 'Dale, lo reparto con el equipo.']); if (!no) [0, 1].forEach(k => setTimeout(() => { if (!list.includes(s)) return; const h = helper(s); draw(); if (!still) setTimeout(() => { if (s.team.includes(h) && list.includes(s)) leave(h); }, 16000 + k * 4000); }, still ? 0 : k * 900)); draw(); }, still ? 0 : 700);
 }
 function place() { for (const n of signs) { const [x, y] = S.css(n.s.at[0] + n.a.x, n.s.at[1] + n.a.y, n.z); n.e.style.transform = `translate(${Math.round(x - n.e.offsetWidth / 2)}px,${Math.round(n.up ? y - n.e.offsetHeight : y)}px)`; } }
-$('scene').onclick = e => { const b = e.target.getBoundingClientRect(), u = ((e.clientX - b.left) / S.scale - S.o[0]) / 16, v = ((e.clientY - b.top) / S.scale - S.o[1]) / 8, x = (u + v) / 2, y = (v - u) / 2, i = list.findIndex(({ at: [X, Y] }) => x >= X - 1 && x <= X + W && y >= Y - 1 && y <= Y + D); if (i >= 0) choose(i); };
+$('scene').onclick = e => { const b = e.target.getBoundingClientRect(), u = ((e.clientX - b.left) / S.scale - S.o[0]) / 16, v = ((e.clientY - b.top) / S.scale - S.o[1]) / 8, x = (u + v) / 2, y = (v - u) / 2, i = list.findIndex(({ at: [X, Y] }) => [[-1, -1, W, D], [-1, 7, 4, 11], [8, 3, 12, 7]].some(([a, b, c, d]) => x >= X + a && x <= X + c && y >= Y + b && y <= Y + d)); if (i >= 0) choose(i); };
 $('zoom').onclick = () => { near = !near; draw(); camera(); };
 $('s+').onclick = () => { open(); camera(); draw(); }; $('s-').onclick = () => { close(); if (list.length === 1) near = false; camera(); draw(); };
 $('h+').onclick = () => { if (list[sel].team.length < CAP + 2) helper(list[sel]); draw(); }; $('h-').onclick = () => { const t = list[sel].team; if (t.length) leave(t[0]); };
