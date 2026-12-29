@@ -6,7 +6,7 @@ use super::{Look, Pose, Prop, Rgb, SpriteKey, Theme, art::SCREEN_FRAMES};
 use cast::PALETTES;
 pub use cast::{CLOTH, HAIR, MAX_NAME, SKIN, valid_name};
 use layout::{ANNEXES, Tile, cell, project};
-use people::Team;
+use people::{Crew, Team};
 use residents::{annexes, person};
 use routes::{Place, SEATS};
 
@@ -117,6 +117,54 @@ pub struct Camera {
     pub origin: (i32, i32),
 }
 
+/// What each session keeps in every view of its office: its boss, its colours
+/// and rooms, and who has each task.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Assignments(Vec<Assignment>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Assignment {
+    id: String,
+    boss: Option<usize>,
+    palette: usize,
+    crew: Crew,
+}
+
+impl Assignments {
+    /// Drop the closed sessions, give the new ones what is least used and
+    /// everyone's tasks to someone.
+    fn sync(&mut self, sessions: &[SessionState], bosses: usize) {
+        let mut previous = std::mem::take(&mut self.0);
+        previous.retain(|kept| sessions.iter().any(|state| state.id == kept.id));
+        let mut bosses = vec![0; bosses];
+        let mut palettes = [0; PALETTES.len()];
+        for kept in &previous {
+            if let Some(i) = kept.boss {
+                bosses[i] += 1;
+            }
+            palettes[kept.palette] += 1;
+        }
+        self.0.reserve(sessions.len());
+        for state in sessions {
+            let mut assignment = match previous.iter().position(|kept| kept.id == state.id) {
+                Some(i) => previous.swap_remove(i),
+                None => Assignment {
+                    id: state.id.clone(),
+                    boss: assign(&mut bosses),
+                    palette: assign(&mut palettes).expect("at least one office palette"),
+                    crew: Crew::default(),
+                },
+            };
+            if state.started {
+                assignment.crew.sync(&state.helpers);
+            } else {
+                assignment.crew = Crew::default();
+            }
+            self.0.push(assignment);
+        }
+    }
+}
+
 struct Office {
     id: String,
     boss: Option<usize>,
@@ -162,40 +210,43 @@ impl World {
     }
 
     pub fn sync(&mut self, sessions: &[SessionState]) {
+        self.sync_from(self.assignments(), sessions);
+    }
+
+    /// Like [`Self::sync`], going on from the `assignments` of another view.
+    pub fn sync_from(&mut self, mut assignments: Assignments, sessions: &[SessionState]) {
+        assignments.sync(sessions, self.characters.bosses.len());
         let mut previous = std::mem::take(&mut self.offices);
-        previous.retain(|office| sessions.iter().any(|state| state.id == office.id));
-        let mut bosses = vec![0; self.characters.bosses.len()];
-        let mut palettes = [0; PALETTES.len()];
-        for office in &previous {
-            if let Some(i) = office.boss {
-                bosses[i] += 1;
-            }
-            palettes[office.palette] += 1;
-        }
         self.offices.reserve(sessions.len());
-        for state in sessions {
-            let mut office = match previous.iter().position(|office| office.id == state.id) {
-                Some(i) => previous.swap_remove(i),
-                None => Office {
-                    id: state.id.clone(),
-                    boss: assign(&mut bosses),
-                    palette: assign(&mut palettes).expect("at least one office palette"),
-                    started: false,
-                    running: false,
-                    needs_you: false,
-                    team: Team::new(phase(&state.id)),
-                },
+        for (state, assignment) in sessions.iter().zip(assignments.0) {
+            let kept = previous.iter().position(|office| office.id == state.id);
+            let mut team = match kept.map(|i| previous.swap_remove(i)) {
+                Some(office) if state.started => office.team,
+                _ => Team::new(phase(&state.id)),
             };
-            office.started = state.started;
-            office.running = state.running;
-            office.needs_you = state.needs_you;
             if state.started {
-                office.team.sync(&state.helpers);
-            } else {
-                office.team = Team::new(phase(&state.id));
+                team.follow(assignment.crew);
             }
-            self.offices.push(office);
+            self.offices.push(Office {
+                id: assignment.id,
+                boss: assignment.boss,
+                palette: assignment.palette,
+                started: state.started,
+                running: state.running,
+                needs_you: state.needs_you,
+                team,
+            });
         }
+    }
+
+    pub fn assignments(&self) -> Assignments {
+        let offices = self.offices.iter().map(|office| Assignment {
+            id: office.id.clone(),
+            boss: office.boss,
+            palette: office.palette,
+            crew: office.team.crew().clone(),
+        });
+        Assignments(offices.collect())
     }
 
     pub fn step(&mut self, dt: f32) {

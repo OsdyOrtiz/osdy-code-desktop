@@ -36,6 +36,7 @@ const DRAW: f64 = 5.4;
 const DRAWN: u8 = 6;
 
 /// A subagent, in order of arrival.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Job {
     id: String,
     queued: bool,
@@ -43,40 +44,30 @@ struct Job {
     seat: Option<(Place, usize)>,
 }
 
-pub(super) struct Team {
+/// Who has each task of a session and where. It depends on nothing a view
+/// animates, so that every view of the session shows the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Crew {
     jobs: Vec<Job>,
-    /// The five teammates, always here, and then the visitors.
-    people: [Person; PEOPLE],
-    now: f64,
-    next_plan: f64,
-    next_stroll: f64,
-    /// The whiteboard's drawing and how much of it is there.
-    board: (u8, u8),
-    random: u32,
+    /// How many tasks have ended, and at which of them each person was last
+    /// free and each desk last left.
+    ended: u64,
+    free: [u64; PEOPLE],
+    left: [u64; DESKS],
 }
 
-impl Team {
-    /// An empty office; the first [`Self::sync`] brings everyone.
-    pub(super) fn new(seed: u32) -> Self {
-        Self {
-            jobs: Vec::new(),
-            people: std::array::from_fn(|_| Person::away()),
-            now: 0.,
-            next_plan: 0.,
-            next_stroll: 0.,
-            board: (0, DRAWN),
-            random: seed,
-        }
-    }
-
+impl Crew {
     pub(super) fn sync(&mut self, roster: &[HelperState]) {
-        let now = self.now;
         for job in self
             .jobs
             .extract_if(.., |job| !roster.iter().any(|state| state.id == job.id))
         {
-            if let Some((_, who)) = job.seat {
-                self.people[who].free = now;
+            if let Some((place, who)) = job.seat {
+                self.ended += 1;
+                self.free[who] = self.ended;
+                if let Place::Desk(desk) = place {
+                    self.left[desk] = self.ended;
+                }
             }
         }
         for state in roster {
@@ -93,56 +84,37 @@ impl Team {
         for i in 0..self.jobs.len() {
             let job = &self.jobs[i];
             if !job.queued && !matches!(job.seat, Some((Place::Desk(_), _))) {
-                let Some(seat) = self.seat(i, (0..DESKS).map(Place::Desk)) else {
+                let desk = (0..DESKS)
+                    .filter(|desk| !self.is_needed(Place::Desk(*desk)))
+                    .min_by_key(|desk| self.left[*desk]);
+                let Some((desk, who)) = desk.zip(self.holder(i)) else {
                     break;
                 };
-                self.jobs[i].seat = Some(seat);
+                self.jobs[i].seat = Some((Place::Desk(desk), who));
             }
         }
         for i in 0..self.jobs.len() {
             if self.jobs[i].seat.is_none() {
-                let Some(seat) = self.seat(i, (0..SOFA).map(Place::Sofa)) else {
+                let sofa = (0..SOFA)
+                    .map(Place::Sofa)
+                    .find(|place| !self.is_needed(*place));
+                let Some(seat) = sofa.zip(self.holder(i)) else {
                     break;
                 };
                 self.jobs[i].seat = Some(seat);
             }
         }
-        if self.people[0].place.is_none() {
-            self.settle();
-        } else {
-            self.plan();
-        }
     }
 
-    /// A free seat for `job` and who takes it: whoever has the job already, or
-    /// else a teammate without one before a visitor.
-    fn seat(&self, job: usize, seats: impl Iterator<Item = Place>) -> Option<(Place, usize)> {
-        let taken = |place| {
-            self.jobs
-                .iter()
-                .any(|job| job.seat.is_some_and(|(seat, _)| seat == place))
-        };
-        let open: Vec<_> = seats.filter(|place| !taken(*place)).collect();
-        let first = *open.first()?;
-        let who = match self.jobs[job].seat {
-            Some((_, who)) => who,
-            None => (0..PEOPLE)
+    /// Who has `job` or, if nobody does, who takes it: the teammate free for
+    /// longest or, without any, a visitor.
+    fn holder(&self, job: usize) -> Option<usize> {
+        let holder = self.jobs[job].seat.map(|(_, who)| who);
+        holder.or_else(|| {
+            (0..PEOPLE)
                 .filter(|who| self.goal(*who).is_none())
-                .min_by(|a, b| {
-                    let rank = |who: usize| {
-                        let person = &self.people[who];
-                        (who >= RESIDENTS, person.is_walking(), person.free)
-                    };
-                    rank(*a).partial_cmp(&rank(*b)).expect("times are finite")
-                })?,
-        };
-        // Stay at the desk they already sit at; if not, one nobody is leaving.
-        let empty = |place: &Place| self.people.iter().all(|p| p.place != Some(*place));
-        let seat = open
-            .iter()
-            .find(|place| self.people[who].place == Some(**place))
-            .or_else(|| open.iter().find(|place| empty(place)));
-        Some((seat.copied().unwrap_or(first), who))
+                .min_by_key(|who| (*who >= RESIDENTS, self.free[*who]))
+        })
     }
 
     /// Where their task has `who`.
@@ -153,15 +125,56 @@ impl Team {
             .find_map(|(seat, holder)| (holder == who).then_some(seat))
     }
 
-    fn is_free(&self, place: Place) -> bool {
-        self.people.iter().all(|person| person.place != Some(place))
-    }
-
     /// Whether someone's task needs `place`.
     fn is_needed(&self, place: Place) -> bool {
         self.jobs
             .iter()
             .any(|job| job.seat.is_some_and(|(seat, _)| seat == place))
+    }
+}
+
+pub(super) struct Team {
+    crew: Crew,
+    /// The five teammates, always here, and then the visitors.
+    people: [Person; PEOPLE],
+    now: f64,
+    next_plan: f64,
+    next_stroll: f64,
+    /// The whiteboard's drawing and how much of it is there.
+    board: (u8, u8),
+    random: u32,
+}
+
+impl Team {
+    /// An empty office; the first [`Self::follow`] brings everyone.
+    pub(super) fn new(seed: u32) -> Self {
+        Self {
+            crew: Crew::default(),
+            people: std::array::from_fn(|_| Person::away()),
+            now: 0.,
+            next_plan: 0.,
+            next_stroll: 0.,
+            board: (0, DRAWN),
+            random: seed,
+        }
+    }
+
+    pub(super) fn crew(&self) -> &Crew {
+        &self.crew
+    }
+
+    /// Send everyone where `crew` has them.
+    pub(super) fn follow(&mut self, crew: Crew) {
+        self.crew = crew;
+        if self.people[0].place.is_none() {
+            self.settle();
+        } else {
+            self.plan();
+        }
+    }
+
+    fn is_free(&self, place: Place) -> bool {
+        self.people.iter().all(|person| person.place != Some(place))
     }
 
     /// Whether `who` can't get to their seat until whoever has it leaves, who
@@ -170,6 +183,7 @@ impl Team {
         let mut at = who;
         for _ in 0..PEOPLE {
             let Some(goal) = self
+                .crew
                 .goal(at)
                 .filter(|goal| self.people[at].place != Some(*goal))
             else {
@@ -221,18 +235,18 @@ impl Team {
     pub(super) fn settle(&mut self) {
         let mut idle = Vec::new();
         for who in 0..PEOPLE {
-            let goal = self.goal(who);
+            let goal = self.crew.goal(who);
             self.people[who].place = if goal.is_none() && who < RESIDENTS {
                 idle.push(who);
                 let place = self.people[who].place;
-                place.filter(|place| ACTIVITIES.contains(place) && !self.is_needed(*place))
+                place.filter(|place| ACTIVITIES.contains(place) && !self.crew.is_needed(*place))
             } else {
                 goal
             };
         }
         for place in ACTIVITIES {
             let annex = matches!(place, Place::LeftAnnex | Place::RightAnnex);
-            if !self.is_free(place) || self.is_needed(place) {
+            if !self.is_free(place) || self.crew.is_needed(place) {
                 continue;
             }
             let lost = idle.iter().find(|who| self.people[**who].place.is_none());
@@ -263,7 +277,7 @@ impl Team {
         self.next_plan = self.now + PLAN;
         let mut waiting = false;
         for who in 0..PEOPLE {
-            let goal = self.goal(who);
+            let goal = self.crew.goal(who);
             let place = self.people[who].place;
             let to = match goal {
                 None if who >= RESIDENTS && place.is_some() => Some(Place::Door),
@@ -279,21 +293,22 @@ impl Team {
         for who in 0..PEOPLE {
             // Two people who swap seats: one steps aside first.
             let stuck = self.is_stuck(who);
-            if !stuck && (who >= RESIDENTS || self.goal(who).is_some()) {
+            if !stuck && (who >= RESIDENTS || self.crew.goal(who).is_some()) {
                 continue;
             }
             let person = &self.people[who];
             let place = person.place;
             let in_the_way = stuck
-                || place
-                    .is_some_and(|place| matches!(place, Place::Desk(_)) || self.is_needed(place));
+                || place.is_some_and(|place| {
+                    matches!(place, Place::Desk(_)) || self.crew.is_needed(place)
+                });
             if !in_the_way && (waiting || person.is_walking()) {
                 continue;
             }
             let last = person.last;
             let mut open: Vec<_> = ACTIVITIES
                 .into_iter()
-                .filter(|to| Some(*to) != last && self.is_free(*to) && !self.is_needed(*to))
+                .filter(|to| Some(*to) != last && self.is_free(*to) && !self.crew.is_needed(*to))
                 .collect();
             let is_annex = |place: &Place| matches!(place, Place::LeftAnnex | Place::RightAnnex);
             let refill = !place.is_some_and(|place| is_annex(&place))
@@ -394,7 +409,7 @@ impl Team {
 
     /// Whether `who` is at work, at their desk.
     pub(super) fn is_working(&self, who: usize) -> bool {
-        let goal = self.goal(who);
+        let goal = self.crew.goal(who);
         matches!(goal, Some(Place::Desk(_)))
             && self.people[who].place == goal
             && !self.people[who].is_walking()
@@ -414,13 +429,13 @@ impl Team {
 
     /// Who has the job `id`.
     pub(super) fn person_of(&self, id: &str) -> Option<usize> {
-        let job = self.jobs.iter().find(|job| job.id == id)?;
+        let job = self.crew.jobs.iter().find(|job| job.id == id)?;
         job.seat.map(|(_, who)| who)
     }
 
     /// The jobs whose person is in the office, and where they are.
     pub(super) fn at_work(&self) -> impl Iterator<Item = (&str, (f32, f32))> {
-        self.jobs.iter().filter_map(|job| {
+        self.crew.jobs.iter().filter_map(|job| {
             let person = &self.people[job.seat?.1];
             person.place?;
             Some((job.id.as_str(), person.at))
@@ -428,18 +443,19 @@ impl Team {
     }
 
     pub(super) fn has_jobs(&self) -> bool {
-        !self.jobs.is_empty()
+        !self.crew.jobs.is_empty()
     }
 
     pub(super) fn working(&self) -> usize {
-        self.jobs
+        self.crew
+            .jobs
             .iter()
             .filter(|job| matches!(job.seat, Some((Place::Desk(_), _))))
             .count()
     }
 
     pub(super) fn screen_on(&self, desk: usize) -> bool {
-        self.jobs.iter().any(|job| {
+        self.crew.jobs.iter().any(|job| {
             job.seat
                 .is_some_and(|(seat, who)| seat == Place::Desk(desk) && self.is_working(who))
         })

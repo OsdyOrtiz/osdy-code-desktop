@@ -12,7 +12,7 @@ use std::{
 
 use gentle_core::office::{
     counts_text,
-    world::{CastMember, Characters, DESKS, World},
+    world::{Assignments, CastMember, Characters, DESKS, World},
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -45,6 +45,13 @@ struct Cast {
 }
 
 impl Global for Cast {}
+
+/// What the last office to look at the sessions gave each one. The others go
+/// on from it, and it only has the sessions open then.
+#[derive(Default)]
+struct Shared(Assignments);
+
+impl Global for Shared {}
 
 /// The creator, over the office while it is open.
 struct Editing {
@@ -175,15 +182,12 @@ impl OfficeView {
 
     /// Whether the scene changed; the panel redraws itself.
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
-        let changed = self.adopt(feed::sessions(cx));
-        if changed {
-            self.seat_chosen_bosses(cx);
-        }
+        let changed = self.adopt(feed::sessions(cx), cx);
         self.sync_panel(cx);
         changed
     }
 
-    /// Sessions without a chosen boss keep the one this office gave them.
+    /// Sessions without a chosen boss keep the one they were given.
     fn seat_chosen_bosses(&mut self, cx: &App) {
         for (id, boss) in &cx.global::<Cast>().bosses {
             self.world.set_boss(id, *boss);
@@ -223,19 +227,21 @@ impl OfficeView {
         self.panel.update(cx, |panel, cx| panel.show(shown, cx));
     }
 
-    fn adopt(&mut self, sessions: Vec<OfficeSession>) -> bool {
-        if self.sessions == sessions {
+    fn adopt(&mut self, sessions: Vec<OfficeSession>, cx: &mut App) -> bool {
+        let shared = &cx.default_global::<Shared>().0;
+        let agreed = *shared == self.world.assignments();
+        if agreed && self.sessions == sessions {
             return false;
         }
         // A title change updates the sign, without resyncing the simulation.
-        if !self
-            .sessions
-            .iter()
-            .map(|s| &s.state)
-            .eq(sessions.iter().map(|s| &s.state))
-        {
-            self.world
-                .sync(&sessions.iter().map(|s| s.state.clone()).collect::<Vec<_>>());
+        let states = |sessions: &[OfficeSession]| -> Vec<_> {
+            sessions.iter().map(|s| s.state.clone()).collect()
+        };
+        let new = states(&sessions);
+        if !agreed || states(&self.sessions) != new {
+            self.world.sync_from(shared.clone(), &new);
+            self.seat_chosen_bosses(cx);
+            cx.set_global(Shared(self.world.assignments()));
         }
         if self
             .selected

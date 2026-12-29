@@ -80,8 +80,6 @@ pub(super) struct Person {
     pub(super) since: f64,
     /// When they are ready to go somewhere else.
     pub(super) until: f64,
-    /// When their last task ended.
-    pub(super) free: f64,
 }
 
 impl Person {
@@ -94,7 +92,6 @@ impl Person {
             speed: 0.,
             since: 0.,
             until: 0.,
-            free: 0.,
         }
     }
 

@@ -1,6 +1,9 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
-use gentle_core::office::world::{CastMember, Role};
+use gentle_core::office::{
+    Annex, Prop, Rgb, SpriteKey, Theme,
+    world::{CastMember, Role},
+};
 use gentle_core::remote::protocol::ErrorCode;
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
 use gpui_kit::{
@@ -811,18 +814,21 @@ fn a_tab_that_has_not_started_has_nobody_to_write_to(cx: &mut TestAppContext) {
     choose(&office, &agents[0], cx);
     assert!(cx.debug_bounds("office-composer").is_some());
     office.update(cx, |office, cx| {
-        office.adopt(vec![OfficeSession {
-            state: gentle_core::office::world::SessionState {
-                id: "lazy".into(),
-                started: false,
-                running: false,
-                needs_you: false,
-                helpers: Vec::new(),
-            },
-            title: "Session".into(),
-            workspace: "Space".into(),
-            target: None,
-        }]);
+        office.adopt(
+            vec![OfficeSession {
+                state: gentle_core::office::world::SessionState {
+                    id: "lazy".into(),
+                    started: false,
+                    running: false,
+                    needs_you: false,
+                    helpers: Vec::new(),
+                },
+                title: "Session".into(),
+                workspace: "Space".into(),
+                target: None,
+            }],
+            cx,
+        );
         office.sync_panel(cx);
         cx.notify();
     });
@@ -1014,7 +1020,7 @@ fn every_office_of_a_crowded_overview_can_be_scrolled_to_and_chosen(cx: &mut Tes
         target: None,
     };
     office.update(cx, |office, cx| {
-        office.adopt((0..20).map(session).collect());
+        office.adopt((0..20).map(session).collect(), cx);
         cx.notify();
     });
     cx.run_until_parked();
@@ -1075,7 +1081,7 @@ fn a_click_on_either_annex_chooses_its_session(cx: &mut TestAppContext) {
     cx.simulate_scale_factor_change(2.);
     cx.simulate_resize(size(px(1400.), px(900.)));
     office.update(cx, |office, cx| {
-        office.adopt(["a", "b"].map(idle).into());
+        office.adopt(["a", "b"].map(idle).into(), cx);
         cx.notify();
     });
     cx.run_until_parked();
@@ -1096,6 +1102,184 @@ fn a_click_on_either_annex_chooses_its_session(cx: &mut TestAppContext) {
     }
 }
 
+/// Have the agent report the tasks `ids`, those in `queued` waiting.
+fn working_on(agent: &Agent, ids: &[usize], queued: &[usize], cx: &mut VisualTestContext) {
+    let tasks: Vec<_> = (ids.iter())
+        .map(|id| {
+            let status = if queued.contains(id) {
+                "queued"
+            } else {
+                "running"
+            };
+            json!({"summary": {"id": format!("t{id}"), "agent": "gentle-ai-worker",
+                "status": status, "lastStep": "Editing"}})
+        })
+        .collect();
+    let activity = json!({"schema": gentle_core::activity::SCHEMA,
+        "summary": {"running": tasks.len()}, "tasks": tasks});
+    let method = UiMethod::SetWidget {
+        key: "gentle-agents".into(),
+        lines: Some(vec![activity.to_string()]),
+        placement: None,
+    };
+    agent.receive(ask("widget", method), cx);
+}
+
+/// What an office shows of an agent's session that no animation changes: its
+/// boss, its room colours, its annexes and who has each task.
+#[derive(Debug, PartialEq)]
+struct Identity {
+    boss: Option<usize>,
+    room: (Theme, Rgb),
+    annexes: Vec<Annex>,
+    people: Vec<Option<String>>,
+    working: usize,
+}
+
+fn identity(
+    office: &Entity<OfficeView>,
+    agent: &Agent,
+    ids: &[usize],
+    cx: &mut VisualTestContext,
+) -> Identity {
+    office.read_with(cx, |office, cx| {
+        let shows = |s: &&OfficeSession| s.target.as_ref().is_some_and(|t| t.agent == agent.view);
+        let id = &office.sessions.iter().find(shows).unwrap().state.id;
+        if office.selected.as_ref() == Some(id) {
+            let shown = office.panel.read(cx).shown.as_ref().unwrap();
+            assert_eq!(shown.working, office.world.working_helpers(id));
+            for task in ids.iter().map(|task| format!("t{task}")) {
+                let person = office.world.helper_person(id, &task);
+                let person = person.map(|(name, look)| (name.to_owned(), look));
+                assert_eq!(shown.people.get(&task).cloned(), person, "{task}");
+            }
+        }
+        // Zoomed in, only this session isn't dimmed.
+        let items = office.world.draw_list(Some(id)).into_iter();
+        let (mut room, mut annexes) = (None, Vec::new());
+        for item in items.filter(|item| !item.dimmed) {
+            match item.key {
+                SpriteKey::Room { theme, accent } => room = Some((theme, accent)),
+                SpriteKey::Prop {
+                    prop: Prop::Annex { room, .. },
+                    ..
+                } => annexes.push(room),
+                _ => {}
+            }
+        }
+        Identity {
+            boss: office.world.boss(id),
+            room: room.unwrap(),
+            annexes,
+            people: (ids.iter())
+                .map(|task| office.world.helper_person(id, &format!("t{task}")))
+                .map(|person| person.map(|(name, _)| name.to_owned()))
+                .collect(),
+            working: office.world.working_helpers(id),
+        }
+    })
+}
+
+#[gpui::test]
+fn every_office_view_shows_a_session_with_the_same_room_boss_and_people(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let one = agents(cx, &dir, "one", 1);
+    let two = agents(cx, &dir, "two", 1);
+    let hidden = cx.add_window(OfficeView::new);
+    let late = cx.add_window(OfficeView::new);
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    let (hidden, late) = (hidden.root(cx).unwrap(), late.root(cx).unwrap());
+    let b = &two[0];
+    working_on(b, &[0, 1], &[], cx);
+    poll(&office, cx);
+    poll(&hidden, cx);
+    choose(&office, b, cx);
+    let selected = |office: &Entity<OfficeView>, cx: &mut VisualTestContext| {
+        office.read_with(cx, |office, _| office.selected.clone())
+    };
+    assert_ne!(selected(&office, cx), selected(&hidden, cx));
+    let first = identity(&office, b, &[0, 1], cx);
+
+    // The session before it closes and the task before its own ends.
+    TestAppContext::update(cx, |cx| {
+        (one[0].window).update(cx, |_, window, _| window.remove_window())
+    })
+    .unwrap();
+    cx.run_until_parked();
+    working_on(b, &[1], &[], cx);
+    poll(&office, cx);
+    let now = identity(&office, b, &[1], cx);
+    assert_eq!((first.working, now.working), (2, 1));
+    assert_eq!(now.people[0], first.people[1]);
+    assert_eq!(
+        (now.boss, now.room, &now.annexes),
+        (first.boss, first.room, &first.annexes)
+    );
+    poll(&late, cx);
+    assert_eq!(identity(&late, b, &[1], cx), now);
+
+    // Tasks come, wait, are reordered and end while one view is hidden.
+    let mut people = std::collections::HashMap::from([(1, now.people[0].clone())]);
+    for (ids, queued) in [
+        (&[1, 2, 3, 4, 5, 6, 7, 8][..], &[2, 6][..]),
+        (&[8, 7, 6, 5, 4, 3, 2, 1], &[2, 6]),
+        (&[8, 6, 4, 2, 1], &[6]),
+        (&[1, 9, 2, 4, 6, 8, 10], &[]),
+    ] {
+        working_on(b, ids, queued, cx);
+        // Whichever looks first.
+        let views = if ids.len() % 2 == 0 {
+            [&office, &late]
+        } else {
+            [&late, &office]
+        };
+        for view in views {
+            poll(view, cx);
+        }
+        let now = identity(&office, b, ids, cx);
+        assert_eq!(identity(&late, b, ids, cx), now, "{ids:?}");
+        assert_eq!(now.annexes, first.annexes);
+        people.retain(|id, _| ids.contains(id));
+        for (id, person) in ids.iter().zip(now.people) {
+            let had = people.insert(*id, person.clone()).flatten();
+            assert!(had.is_none() || had == person, "{id}: {had:?} {person:?}");
+        }
+        let names: Vec<_> = people.values().flatten().collect();
+        let different: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(
+            (names.len(), different.len()),
+            (ids.len().min(7), ids.len().min(7))
+        );
+    }
+    let ids = [1, 9, 2, 4, 6, 8, 10];
+    poll(&hidden, cx);
+    let now = identity(&office, b, &ids, cx);
+    assert_eq!(identity(&hidden, b, &ids, cx), now);
+    // A task that only one view saw leave the queue has the same person in all.
+    working_on(b, &[1, 11, 12, 13], &[11, 12, 13], cx);
+    poll(&office, cx);
+    working_on(b, &[1, 11, 12, 13], &[11, 12], cx);
+    poll(&late, cx);
+    working_on(b, &[1, 11, 12, 13], &[11, 12, 13], cx);
+    let ids = [1, 11, 12, 13];
+    poll(&office, cx);
+    let now = identity(&office, b, &ids, cx);
+    assert!(now.people.iter().all(Option::is_some));
+    poll(&late, cx);
+    assert_eq!(identity(&late, b, &ids, cx), now);
+
+    // A chosen boss reaches them all, and one more session disagrees nowhere.
+    choose_boss(&office, "creator-boss-6", cx);
+    poll(&office, cx);
+    for view in [&late, &hidden, &office] {
+        poll(view, cx);
+        let shown = identity(view, b, &ids, cx);
+        assert_eq!((shown.boss, &shown.people), (Some(6), &now.people));
+    }
+    assert!(!poll(&office, cx), "nothing else to draw");
+}
+
 #[gpui::test]
 fn the_panel_gives_each_task_to_the_same_person_as_the_office(cx: &mut TestAppContext) {
     init(cx);
@@ -1104,20 +1288,8 @@ fn the_panel_gives_each_task_to_the_same_person_as_the_office(cx: &mut TestAppCo
     let agent = &agents[0];
     let (office, cx) = cx.add_window_view(OfficeView::new);
     let report = |ids: std::ops::Range<usize>, cx: &mut VisualTestContext| {
-        let tasks: Vec<_> = ids
-            .map(|id| {
-                json!({"summary": {"id": format!("t{id}"), "agent": "gentle-ai-worker",
-                    "status": "running", "lastStep": "Editing"}})
-            })
-            .collect();
-        let activity = json!({"schema": gentle_core::activity::SCHEMA,
-            "summary": {"running": tasks.len()}, "tasks": tasks});
-        let method = UiMethod::SetWidget {
-            key: "gentle-agents".into(),
-            lines: Some(vec![activity.to_string()]),
-            placement: None,
-        };
-        agent.receive(ask("widget", method), cx);
+        let ids: Vec<_> = ids.collect();
+        working_on(agent, &ids, &[], cx);
         poll(&office, cx);
     };
     let staff = |cx: &mut VisualTestContext| {
