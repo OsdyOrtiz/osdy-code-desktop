@@ -256,10 +256,14 @@ impl EdgePath {
             })
             .find_map(|v| {
                 let len = v.x.hypot(v.y);
-                (len > 1e-3).then(|| Point {
-                    x: v.x / len,
-                    y: v.y / len,
-                })
+                if len > 1e-3 {
+                    Some(Point {
+                        x: v.x / len,
+                        y: v.y / len,
+                    })
+                } else {
+                    None
+                }
             })
             .unwrap_or(Point { x: 1., y: 0. })
     }
