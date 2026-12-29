@@ -22,6 +22,19 @@ pub struct Device {
     pub expo_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_language: Option<Language>,
+    /// Keys bound when the phone paired over the relay; `None`: a direct one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayKeys>,
+}
+
+/// A phone's public keys from a relay pairing, lowercase hex: its Noise
+/// static key, which `hello` over the relay must match, and its admission
+/// key, which the desktop registers so the relay admits that phone.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayKeys {
+    pub noise: String,
+    pub admission: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -50,6 +63,29 @@ impl Devices {
 
     pub fn add(&mut self, device: Device) {
         self.devices.push(device);
+    }
+
+    /// The admission key of the phone paired over the relay: the one the
+    /// desktop registers. With more than one stored (an edited file), none:
+    /// revoking one must not enable another.
+    pub fn relay_phone(&self) -> Option<&str> {
+        let mut phones = self.devices.iter().filter_map(|d| d.relay.as_ref());
+        let phone = phones.next()?;
+        phones.next().is_none().then_some(phone.admission.as_str())
+    }
+
+    /// Add a phone paired over the relay in place of the previous one, as a
+    /// computer keeps one: the ids replaced, for the caller to revoke.
+    pub fn add_relay(&mut self, device: Device) -> Vec<String> {
+        let replaced = self
+            .devices
+            .iter()
+            .filter(|device| device.relay.is_some())
+            .map(|device| device.id.clone())
+            .collect();
+        self.devices.retain(|device| device.relay.is_none());
+        self.devices.push(device);
+        replaced
     }
 
     /// Forget a device; `false` when none has that id.
@@ -95,6 +131,7 @@ mod tests {
             last_seen_ms: None,
             expo_token: None,
             push_language: None,
+            relay: None,
         });
         let json = devices.to_json();
         assert_eq!(Devices::parse(&json).unwrap(), devices);
@@ -119,6 +156,58 @@ mod tests {
         assert_eq!(saved["devices"][0]["pushLanguage"], "es");
         assert!(saved["devices"][1].get("expoToken").is_none());
         assert!(saved["devices"][1].get("pushLanguage").is_none());
+    }
+
+    fn relay_device(id: &str, admission: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: format!("Phone {id}"),
+            platform: Platform::Android,
+            token_sha256: format!("hash-{id}"),
+            paired_at_ms: 1,
+            last_seen_ms: None,
+            expo_token: None,
+            push_language: None,
+            relay: Some(RelayKeys {
+                noise: "ee".repeat(32),
+                admission: admission.repeat(32),
+            }),
+        }
+    }
+
+    #[test]
+    fn relay_keys_round_trip_and_old_records_stay_direct() {
+        let mut devices = Devices::parse(STORE).unwrap();
+        assert_eq!(devices.relay_phone(), None);
+        devices.add(relay_device("r1", "11"));
+        let saved: serde_json::Value = serde_json::from_str(&devices.to_json()).unwrap();
+        assert_eq!(
+            saved["devices"][2]["relay"],
+            serde_json::json!({"noise": "ee".repeat(32), "admission": "11".repeat(32)})
+        );
+        assert!(saved["devices"][0].get("relay").is_none());
+        assert_eq!(Devices::parse(&devices.to_json()).unwrap(), devices);
+        assert_eq!(devices.relay_phone(), Some("11".repeat(32).as_str()));
+    }
+
+    #[test]
+    fn a_relay_pairing_replaces_only_the_previous_relay_phone() {
+        let mut devices = Devices::parse(STORE).unwrap();
+        assert!(devices.add_relay(relay_device("r1", "11")).is_empty());
+        assert_eq!(devices.add_relay(relay_device("r2", "22")), ["r1"]);
+        let ids: Vec<&str> = devices.devices.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["d1", "d2", "r2"]);
+        assert_eq!(devices.relay_phone(), Some("22".repeat(32).as_str()));
+        assert!(devices.remove("r2"));
+        assert_eq!(devices.relay_phone(), None);
+    }
+
+    #[test]
+    fn more_than_one_stored_relay_phone_registers_none() {
+        let mut devices = Devices::parse(STORE).unwrap();
+        devices.add(relay_device("r1", "11"));
+        devices.add(relay_device("r2", "22"));
+        assert_eq!(devices.relay_phone(), None);
     }
 
     #[test]

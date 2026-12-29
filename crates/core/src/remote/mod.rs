@@ -20,6 +20,7 @@ pub mod profiles;
 pub mod protocol;
 pub mod proxy;
 pub mod push;
+pub mod relay;
 pub mod review;
 pub mod route;
 pub mod sessions;

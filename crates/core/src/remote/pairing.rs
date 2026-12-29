@@ -20,7 +20,7 @@ pub fn qr_url(host: Ipv4Addr, port: u16, name: &str, code: &str) -> String {
 }
 
 /// Percent-encoding of everything but RFC 3986's unreserved characters.
-fn encode(text: &str) -> String {
+pub(super) fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {

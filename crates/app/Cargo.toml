@@ -32,9 +32,14 @@ alacritty_terminal = "0.26"
 polling = "3.11.0" # EventedReadWrite uses the version Alacritty already locks.
 ignore = "0.4"
 ureq = "3"
-# The remote bridge's WebSocket server (features/remote). No TLS feature:
-# it listens only on the Tailscale address, and WireGuard encrypts the tailnet.
-tungstenite = "0.30"
+# The remote bridge's WebSockets (features/remote). TLS is only for the
+# internet route, which connects out to the relay: rustls and Mozilla's root
+# certificates, as ureq already uses.
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# The internet route: Ed25519 proofs for the relay, and the end-to-end Noise
+# channel to the phone inside it.
+ed25519-dalek = "2.2"
+snow = { version = "0.10", default-features = false, features = ["default-resolver", "std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 trash = "5"
 # Self-update: release archives (macOS/Windows zip, Linux tar.gz).
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

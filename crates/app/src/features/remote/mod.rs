@@ -3,7 +3,8 @@
 //! access; while on, it listens only on this computer's Tailscale address,
 //! or on its local network one when that route is chosen
 //! (docs/adr/0008-local-network-access.md), which it looks for again every
-//! 30 seconds.
+//! 30 seconds. On the internet route nothing listens: it connects out to a
+//! relay ([`relay`]).
 
 mod devices;
 mod folders;
@@ -14,6 +15,7 @@ mod lan;
 mod preview;
 mod push;
 mod qr;
+mod relay;
 mod server;
 mod tailscale;
 mod uploads;
@@ -28,6 +30,7 @@ use gentle_core::remote::devices::Device;
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing, qr_url};
 use gentle_core::remote::protocol::{Desktop, DeviceInfo};
 use gentle_core::remote::push::Kind;
+use gentle_core::remote::relay::Access;
 use gentle_core::remote::route::Route;
 use gentle_core::remote::tailscale::Node;
 use gpui_kit::{App, AsyncApp, BorrowAppContext as _, Global, RenderImage, Task};
@@ -37,6 +40,7 @@ use crate::features::browser::manual::new_grant;
 use crate::platform::keep_awake::Inhibitor;
 use crate::shared::{data_dir, themes};
 pub(crate) use inventory::{windows as workspace_windows, workspace as root_workspace};
+pub use relay::RelayStatus;
 pub(crate) use server::InventoryReply;
 use server::{Ask, Change, INVENTORY_QUEUE, Identity, Server, Shared, lock, now_ms};
 pub use tailscale::Missing;
@@ -86,6 +90,8 @@ pub(crate) fn publish_push(agent: gpui_kit::EntityId, kind: Kind, cx: &mut App) 
 const ENABLED_KEY: &str = "remoteAccess";
 const PORT_KEY: &str = "remoteAccessPort";
 const ROUTE_KEY: &str = "remoteAccessRoute";
+/// The internet route's relay link, as its operator shared it.
+const RELAY_KEY: &str = "remoteAccessRelay";
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +107,8 @@ pub enum Status {
         address: SocketAddrV4,
         error: String,
     },
+    /// On the internet route, which has no listener.
+    Relay(RelayStatus),
 }
 
 pub struct Bridge {
@@ -110,6 +118,10 @@ pub struct Bridge {
     route: Route,
     status: Status,
     server: Option<Server>,
+    /// The internet route while it runs.
+    relay: Option<relay::Relay>,
+    relay_keys: RelayKeys,
+    keychain: relay::CredentialStore,
     desktop_name: String,
     shared: Arc<Shared>,
     qr: Option<OpenQr>,
@@ -127,6 +139,15 @@ pub struct Bridge {
     awake_events: Option<std::rc::Rc<std::cell::Cell<(usize, usize)>>>,
     _inventory_requests: Task<()>,
     _inventory_poll: Task<()>,
+}
+
+/// This computer's identity on the relay: loaded once, by one load at a
+/// time, so two never create different keys.
+enum RelayKeys {
+    Idle,
+    /// Loading to completion, even if the route is turned off meanwhile.
+    Loading,
+    Ready(Box<relay::Keys>),
 }
 
 // Remember the acquisition attempt for this group of connections, even when
@@ -197,6 +218,7 @@ impl Bridge {
             revoked: Mutex::new(HashSet::new()),
             preview_registries: Default::default(),
             connections: Default::default(),
+            relay: Default::default(),
         });
         let inventory_shared = shared.clone();
         Self {
@@ -204,6 +226,9 @@ impl Bridge {
             route: Route::default(),
             status: Status::Off,
             server: None,
+            relay: None,
+            relay_keys: RelayKeys::Idle,
+            keychain: relay::CredentialStore::platform(),
             desktop_name: String::new(),
             shared,
             qr: None,
@@ -212,11 +237,11 @@ impl Bridge {
             _asks: cx.spawn(async move |cx| {
                 while let Ok(ask) = requests.recv().await {
                     cx.update_global::<Bridge, _>(|bridge, _| {
-                        if bridge.pending.is_none()
-                            && lock(&bridge.shared.pairing)
-                                .as_ref()
-                                .is_some_and(|pairing| pairing.code() == ask.code)
-                        {
+                        let open = lock(&bridge.shared.pairing)
+                            .as_ref()
+                            .is_some_and(|pairing| pairing.code() == ask.code)
+                            || bridge.shared.relay.is_open(&ask.code);
+                        if bridge.pending.is_none() && open {
                             bridge.pending = Some(ask);
                         }
                     });
@@ -260,6 +285,7 @@ impl Bridge {
 
     fn close_pairing(&mut self) {
         *lock(&self.shared.pairing) = None;
+        self.shared.relay.close();
         self.qr = None;
         self.pending = None;
     }
@@ -267,14 +293,84 @@ impl Bridge {
     fn stop_listening(&mut self) {
         self.close_pairing();
         self.server = None;
+        self.relay = None;
         self.awake = None;
+    }
+
+    fn status(&self) -> Status {
+        match &self.relay {
+            Some(relay) => Status::Relay(relay.status()),
+            None => self.status.clone(),
+        }
+    }
+
+    /// Run the internet route on the saved relay link, once the identity is
+    /// loaded: a load already running starts it when done.
+    fn start_relay(&mut self, cx: &mut App) {
+        let link = self.read(RELAY_KEY);
+        let Some(access) = link.and_then(|link| Access::parse(link.as_str()?)) else {
+            self.status = Status::Relay(RelayStatus::NoLink);
+            return;
+        };
+        self.status = Status::Relay(RelayStatus::Connecting);
+        match &self.relay_keys {
+            RelayKeys::Ready(keys) => {
+                let identity = Identity {
+                    devices: self.devices.clone(),
+                    desktop: Desktop {
+                        name: "Osdy Code".to_owned(),
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                    },
+                    shared: self.shared.clone(),
+                };
+                match relay::Relay::start(access, (**keys).clone(), identity) {
+                    Ok(relay) => self.relay = Some(relay),
+                    Err(error) => {
+                        self.status = Status::Relay(RelayStatus::Unavailable(error.to_string()));
+                    }
+                }
+            }
+            RelayKeys::Loading => {}
+            RelayKeys::Idle => {
+                self.relay_keys = RelayKeys::Loading;
+                let load = relay::load_keys(&self.keychain, cx);
+                cx.spawn(async move |cx| {
+                    let keys = load.await;
+                    cx.update_global::<Bridge, _>(|bridge, cx| bridge.relay_loaded(keys, cx));
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn relay_loaded(&mut self, keys: Result<relay::Keys, String>, cx: &mut App) {
+        let wanted = self.status == Status::Relay(RelayStatus::Connecting);
+        match keys {
+            Ok(keys) => {
+                self.relay_keys = RelayKeys::Ready(Box::new(keys));
+                if wanted {
+                    self.start_relay(cx);
+                }
+            }
+            Err(error) => {
+                // Nothing was replaced; turning the route on reads again.
+                self.relay_keys = RelayKeys::Idle;
+                if wanted {
+                    self.status = Status::Relay(RelayStatus::Unavailable(error));
+                }
+            }
+        }
     }
 
     fn sync_awake(&mut self) {
         let connected = self
             .server
             .as_ref()
-            .is_some_and(Server::has_authenticated_connections);
+            .is_some_and(Server::has_authenticated_connections)
+            || self
+                .relay
+                .as_ref()
+                .is_some_and(relay::Relay::has_authenticated_connections);
         if !connected {
             self.awake = None;
         } else if self.awake.is_none() {
@@ -296,18 +392,36 @@ impl Bridge {
 
 pub fn open_pairing(cx: &mut App) {
     cx.update_global::<Bridge, _>(|bridge, cx| {
-        let Status::Listening(address) = bridge.status else {
-            return;
-        };
         if bridge.qr.is_some() {
             return;
         }
-        let Some(code) = new_grant() else { return };
-        let url = qr_url(*address.ip(), address.port(), &bridge.desktop_name, &code);
-        let Some(image) = qr::render_image(&url) else {
-            return;
+        let (url, image) = match bridge.status() {
+            Status::Listening(address) => {
+                let Some(code) = new_grant() else { return };
+                let url = qr_url(*address.ip(), address.port(), &bridge.desktop_name, &code);
+                let Some(image) = qr::render_image(&url) else {
+                    return;
+                };
+                *lock(&bridge.shared.pairing) = Some(Pairing::open(code, now_ms()));
+                (url, image)
+            }
+            Status::Relay(RelayStatus::Waiting) => {
+                let Some(relay) = &bridge.relay else { return };
+                let Some((url, invitation)) = new_grant().and_then(|code| relay.invite(code))
+                else {
+                    return;
+                };
+                let Some(image) = qr::render_image(&url) else {
+                    return;
+                };
+                // The paired phone may have come in meanwhile.
+                if !relay.publish(&bridge.shared, invitation) {
+                    return;
+                }
+                (url, image)
+            }
+            _ => return,
         };
-        *lock(&bridge.shared.pairing) = Some(Pairing::open(code, now_ms()));
         let expiry = cx
             .background_executor()
             .timer(Duration::from_millis(CODE_LIFETIME_MS));
@@ -397,6 +511,7 @@ pub fn revoke(id: &str, cx: &mut App) {
     match devices::remove(&path, id) {
         Ok(_) => cx.update_global::<Bridge, _>(|bridge, _| {
             bridge.shared.revoke(id.to_owned());
+            bridge.shared.relay.changed();
         }),
         Err(error) => eprintln!("gentle-shell-gpui: could not revoke the paired device: {error}"),
     }
@@ -409,7 +524,7 @@ pub fn enabled(cx: &App) -> bool {
 
 pub fn status(cx: &App) -> Status {
     cx.try_global::<Bridge>()
-        .map_or(Status::Off, |bridge| bridge.status.clone())
+        .map_or(Status::Off, Bridge::status)
 }
 
 /// Configuration's switch: save it and start or stop the bridge.
@@ -438,9 +553,24 @@ pub fn set_route(route: Route, cx: &mut App) {
     }
 }
 
+/// Configuration's relay link: save it and, on the internet route while on,
+/// start again on it. `false`, changing nothing, when it isn't one.
+#[cfg_attr(not(test), expect(dead_code, reason = "its field comes with the page"))]
+pub fn set_relay_link(link: &str, cx: &mut App) -> bool {
+    if Access::parse(link).is_none() {
+        return false;
+    }
+    cx.global::<Bridge>()
+        .write(RELAY_KEY, Value::from(link.trim()));
+    if enabled(cx) && route(cx) == Route::Relay {
+        apply(true, cx);
+    }
+    true
+}
+
 fn apply(enabled: bool, cx: &mut App) {
-    // Replacing the task cancels a look in flight; dropping the server
-    // closes its connections.
+    // Replacing the task cancels a look in flight; dropping the server or
+    // the relay closes its connections.
     let watch = if enabled {
         cx.spawn(async move |cx| watch(cx).await)
     } else {
@@ -470,15 +600,18 @@ async fn watch(cx: &mut AsyncApp) {
             let bridge = cx.global::<Bridge>();
             (bridge.route, bridge.tailscale, bridge.local_address)
         });
-        let found = cx
-            .background_executor()
-            .spawn(async move {
-                match route {
-                    Route::Tailscale => tailscale(),
-                    Route::Lan => lan::node(local_address()),
-                }
-            })
-            .await;
+        let background = cx.background_executor();
+        let found = match route {
+            Route::Tailscale => background.spawn(async move { tailscale() }).await,
+            Route::Lan => {
+                let look = async move { lan::node(local_address()) };
+                background.spawn(look).await
+            }
+            // Its own thread looks again; there is no address to follow.
+            Route::Relay => {
+                return cx.update_global::<Bridge, _>(|bridge, cx| bridge.start_relay(cx));
+            }
+        };
         match found {
             Ok(node) => listen(node, cx).await,
             Err(missing) => cx.update_global::<Bridge, _>(|bridge, _| {
@@ -568,6 +701,10 @@ pub(crate) fn install_test_bridge(settings: Value, cx: &mut App) -> FixtureFolde
     bridge.settings = Some(path);
     bridge.tailscale = || panic!("asked Tailscale");
     bridge.local_address = || panic!("asked for the local address");
+    bridge.keychain = relay::CredentialStore {
+        read: std::rc::Rc::new(|_, _| panic!("read the credential store")),
+        write: std::rc::Rc::new(|_, _, _| panic!("wrote the credential store")),
+    };
     install(bridge, cx);
     dir
 }
@@ -1362,5 +1499,217 @@ mod tests {
             assert_eq!(status(cx), Status::Waiting(Missing::NotInstalled));
             assert_eq!(pairing_url(cx), None);
         });
+    }
+
+    type Items = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Vec<u8>>>>;
+    type Writes = std::rc::Rc<std::cell::Cell<usize>>;
+
+    /// A keychain in memory whose reads wait until `gate` closes. Without
+    /// `items`, one that can't be read.
+    fn keychain(
+        items: Option<Items>,
+        writes: &Writes,
+        gate: async_channel::Receiver<()>,
+    ) -> relay::CredentialStore {
+        let (stored, writes) = (items.clone(), writes.clone());
+        relay::CredentialStore {
+            read: std::rc::Rc::new(move |cx, item| {
+                let gate = gate.clone();
+                let found = items
+                    .as_ref()
+                    .map(|items| items.borrow().get(item).cloned());
+                cx.background_executor().spawn(async move {
+                    let _ = gate.recv().await;
+                    let found = found.ok_or_else(|| anyhow::anyhow!("the store is locked"))?;
+                    Ok(found.map(|bytes| ("user".to_owned(), bytes)))
+                })
+            }),
+            write: std::rc::Rc::new(move |_, item, bytes| {
+                writes.set(writes.get() + 1);
+                if let Some(items) = &stored {
+                    items.borrow_mut().insert(item.to_owned(), bytes.to_vec());
+                }
+                Task::ready(Ok(()))
+            }),
+        }
+    }
+
+    const ADMISSION: &str = "osdy-code-desktop-relay://admission";
+
+    /// A relay that accepts and says nothing: the route stays connecting, so
+    /// its thread never wakes GPUI's test scheduler. Turn the bridge off
+    /// before it ends.
+    struct SilentRelay(std::net::TcpListener, Vec<std::net::TcpStream>);
+
+    impl SilentRelay {
+        fn start() -> (Self, String) {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd-_8";
+            (Self(listener, vec![]), format!("http://{address}/#{key}"))
+        }
+
+        fn reached(&mut self) {
+            self.1.push(self.0.accept().unwrap().0);
+        }
+    }
+
+    fn connecting() -> Status {
+        Status::Relay(RelayStatus::Connecting)
+    }
+
+    fn open_gate() -> async_channel::Receiver<()> {
+        async_channel::unbounded().1
+    }
+
+    #[gpui::test]
+    fn the_relay_route_connects_out_and_listens_nowhere(cx: &mut TestAppContext) {
+        let (mut relay, link) = SilentRelay::start();
+        let writes = Writes::default();
+        let dir = cx.update(|cx| {
+            let settings = json!({"remoteAccess": true, "remoteAccessRoute": "relay", "remoteAccessRelay": link});
+            let dir = install_test_bridge(settings, cx);
+            cx.global_mut::<Bridge>().keychain =
+                keychain(Some(Items::default()), &writes, open_gate());
+            dir
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!((route(cx), status(cx)), (Route::Relay, connecting()));
+            let bridge = cx.global_mut::<Bridge>();
+            assert!(bridge.relay.is_some() && bridge.server.is_none());
+            bridge.tailscale = work_mac;
+        });
+        assert_eq!(writes.get(), 2, "one new key each");
+        relay.reached();
+
+        // To a direct route and back: never both.
+        cx.update(|cx| set_route(Route::Tailscale, cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(matches!(status(cx), Status::Listening(_)));
+            assert!(cx.global::<Bridge>().relay.is_none());
+            open_pairing(cx);
+            assert!(pairing_url(cx).is_some());
+            set_route(Route::Relay, cx);
+            assert!(pairing_url(cx).is_none());
+            assert!(cx.global::<Bridge>().server.is_none());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(status(cx), connecting()));
+        relay.reached();
+        let path = dir.join("settings.json");
+        assert_eq!(themes::read_key(&path, ROUTE_KEY), Some(json!("relay")));
+
+        // Off: nothing runs, and on again keeps the identity.
+        cx.update(|cx| {
+            set_enabled(false, cx);
+            assert_eq!(status(cx), Status::Off);
+            assert!(cx.global::<Bridge>().relay.is_none());
+            set_enabled(true, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(status(cx), connecting());
+            set_enabled(false, cx);
+        });
+        assert_eq!(writes.get(), 2);
+    }
+
+    #[gpui::test]
+    fn without_a_valid_relay_link_it_connects_nowhere(cx: &mut TestAppContext) {
+        for saved in [json!(null), json!(7), json!("https://relay.example.com/")] {
+            // The test bridge's keychain and addresses panic when asked.
+            let _dir = cx.update(|cx| {
+                let settings = json!({"remoteAccess": true, "remoteAccessRoute": "relay", "remoteAccessRelay": saved});
+                install_test_bridge(settings, cx)
+            });
+            look_again(cx);
+            cx.update(|cx| {
+                assert_eq!(status(cx), Status::Relay(RelayStatus::NoLink));
+                let bridge = cx.global::<Bridge>();
+                assert!(bridge.relay.is_none() && bridge.server.is_none());
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn saving_a_relay_link_connects_to_it_and_a_wrong_one_changes_nothing(cx: &mut TestAppContext) {
+        let (mut relay, link) = SilentRelay::start();
+        let dir = cx.update(|cx| {
+            let settings = json!({"remoteAccess": true, "remoteAccessRoute": "relay"});
+            let dir = install_test_bridge(settings, cx);
+            cx.global_mut::<Bridge>().keychain =
+                keychain(Some(Items::default()), &Writes::default(), open_gate());
+            dir
+        });
+        cx.run_until_parked();
+        let path = dir.join("settings.json");
+        cx.update(|cx| {
+            assert!(!set_relay_link("http://relay.example.com/#key", cx));
+            assert_eq!(status(cx), Status::Relay(RelayStatus::NoLink));
+            assert_eq!(themes::read_key(&path, RELAY_KEY), None);
+            assert!(set_relay_link(&format!(" {link}\n"), cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(status(cx), connecting()));
+        assert_eq!(themes::read_key(&path, RELAY_KEY), Some(json!(link)));
+        relay.reached();
+        // Another link connects there instead.
+        let (mut other, other_link) = SilentRelay::start();
+        cx.update(|cx| assert!(set_relay_link(&other_link, cx)));
+        cx.run_until_parked();
+        other.reached();
+        cx.update(|cx| set_enabled(false, cx));
+    }
+
+    #[gpui::test]
+    fn overlapping_activations_create_only_the_missing_key_once(cx: &mut TestAppContext) {
+        let (_relay, link) = SilentRelay::start();
+        let (items, writes) = (Items::default(), Writes::default());
+        items.borrow_mut().insert(ADMISSION.into(), vec![7; 32]);
+        let (open, gate) = async_channel::unbounded();
+        let _dir = cx.update(|cx| {
+            let settings = json!({"remoteAccessRoute": "relay", "remoteAccessRelay": link});
+            let dir = install_test_bridge(settings, cx);
+            cx.global_mut::<Bridge>().keychain = keychain(Some(items.clone()), &writes, gate);
+            dir
+        });
+        for enabled in [true, false, true] {
+            cx.update(|cx| set_enabled(enabled, cx));
+            cx.run_until_parked();
+        }
+        cx.update(|cx| {
+            assert_eq!(status(cx), connecting());
+            assert!(cx.global::<Bridge>().relay.is_none());
+        });
+        assert_eq!(writes.get(), 0, "written before the reads answered");
+        open.close();
+        cx.run_until_parked();
+        assert_eq!(writes.get(), 1);
+        assert_eq!(items.borrow()[ADMISSION], vec![7; 32]);
+        cx.update(|cx| {
+            assert!(cx.global::<Bridge>().relay.is_some());
+            set_enabled(false, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn an_identity_that_cannot_be_read_is_never_replaced(cx: &mut TestAppContext) {
+        let (_relay, link) = SilentRelay::start();
+        let writes = Writes::default();
+        let _dir = cx.update(|cx| {
+            let settings = json!({"remoteAccess": true, "remoteAccessRoute": "relay", "remoteAccessRelay": link});
+            let dir = install_test_bridge(settings, cx);
+            cx.global_mut::<Bridge>().keychain = keychain(None, &writes, open_gate());
+            dir
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let why = RelayStatus::Unavailable("the store is locked".into());
+            assert_eq!(status(cx), Status::Relay(why));
+            assert!(cx.global::<Bridge>().relay.is_none());
+        });
+        assert_eq!(writes.get(), 0);
     }
 }

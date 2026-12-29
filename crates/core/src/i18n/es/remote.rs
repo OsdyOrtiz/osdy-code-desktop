@@ -21,6 +21,29 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Couldn't find this computer's local network address." => {
             "No se encontró la dirección de red local de esta computadora."
         }
+        "Install Osdy Code Go. Any internet connection works." => {
+            "Instalá Osdy Code Go. Sirve cualquier conexión a internet."
+        }
+        "Connecting to the relay…" => "Conectando con el puente…",
+        "Save the relay link to connect over the internet." => {
+            "Guardá el enlace del puente para conectar por internet."
+        }
+        "Connected to the relay, waiting for a phone." => {
+            "Conectado al puente, esperando un teléfono."
+        }
+        "A phone is connected over the internet." => "Hay un teléfono conectado por internet.",
+        "The relay refused this link's key. Ask for the current link and save it." => {
+            "El puente rechazó la clave de este enlace. Pedí el enlace actual y guardalo."
+        }
+        "Couldn't connect to the relay. Trying again." => {
+            "No se pudo conectar con el puente. Se vuelve a intentar."
+        }
+        "Couldn't use this system's credential store" => {
+            "No se pudo usar el almacén de credenciales del sistema"
+        }
+        "Over the internet this computer keeps one phone: if you allow this one, the one you paired before is revoked." => {
+            "Por internet esta computadora mantiene un solo teléfono: si permitís este, se revoca el que vinculaste antes."
+        }
         "Nothing is listening." => "No hay nada escuchando.",
         "Looking for Tailscale…" => "Buscando Tailscale…",
         "Listening on" => "Escuchando en",

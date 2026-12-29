@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use gentle_core::attachments::AttachedFile;
-use gentle_core::remote::devices::Device;
+use gentle_core::remote::devices::{Device, RelayKeys};
 use gentle_core::remote::images;
 use gentle_core::remote::inventory::{change_frame, event_due, reply_frame};
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing};
@@ -34,18 +34,19 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use super::preview::Previews;
+use super::relay;
 use super::uploads::{self, Uploads};
 use crate::features::session::Attachment;
 use crate::features::terminal::TerminalFeed;
 
 const PATH: &str = "/v1";
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
-const PING_EVERY: Duration = Duration::from_secs(20);
-const SILENT_FOR: Duration = Duration::from_secs(40);
+pub(super) const PING_EVERY: Duration = Duration::from_secs(20);
+pub(super) const SILENT_FOR: Duration = Duration::from_secs(40);
 /// How long a frame may take to reach a phone before it is dropped.
 const WRITE_WITHIN: Duration = Duration::from_secs(10);
 /// How long a thread waits before looking at the stop flag again.
-const TICK: Duration = Duration::from_millis(200);
+pub(super) const TICK: Duration = Duration::from_millis(200);
 /// Give workers a chance to send a close frame before cutting off the TCP stream.
 const GRACE: Duration = Duration::from_secs(2);
 const INVENTORY_WAIT: Duration = Duration::from_secs(2);
@@ -87,12 +88,67 @@ pub struct Shared {
     pub(super) preview_registries: Mutex<Vec<Weak<Previews>>>,
     /// The listener's live registry, including any listener still closing its sockets.
     pub(super) connections: Mutex<Vec<Weak<ConnectionRegistry>>>,
+    /// Which phone the internet route lets in.
+    pub(super) relay: relay::Invited,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Paired,
     Connections,
+    /// The internet route's status changed.
+    Relay,
+}
+
+/// The route a connection arrived by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Via {
+    /// The listener, on Tailscale or the local network.
+    Direct,
+    /// A relay circuit, with the phone's Noise static key from its handshake
+    /// and the QR its registration invited, if any: only that QR's code
+    /// pairs on this circuit.
+    Relay {
+        phone: [u8; 32],
+        invitation: Option<u64>,
+    },
+}
+
+/// A connection's frames: the direct WebSocket, or relay records inside Noise.
+pub(super) trait Link {
+    fn read(&mut self) -> tungstenite::Result<Message>;
+    fn send(&mut self, message: Message) -> tungstenite::Result<()>;
+    fn flush(&mut self) -> tungstenite::Result<()>;
+    fn close(&mut self, frame: CloseFrame) -> tungstenite::Result<()>;
+}
+
+/// How long a read waits before the loop looks at the clock again.
+pub(super) trait ReadTimeout {
+    fn set_read_timeout(&mut self, timeout: Duration) -> std::io::Result<()>;
+}
+
+impl<S: std::io::Read + std::io::Write> Link for WebSocket<S> {
+    fn read(&mut self) -> tungstenite::Result<Message> {
+        WebSocket::read(self)
+    }
+
+    fn send(&mut self, message: Message) -> tungstenite::Result<()> {
+        WebSocket::send(self, message)
+    }
+
+    fn flush(&mut self) -> tungstenite::Result<()> {
+        WebSocket::flush(self)
+    }
+
+    fn close(&mut self, frame: CloseFrame) -> tungstenite::Result<()> {
+        WebSocket::close(self, Some(frame))
+    }
+}
+
+impl ReadTimeout for WebSocket<TcpStream> {
+    fn set_read_timeout(&mut self, timeout: Duration) -> std::io::Result<()> {
+        self.get_ref().set_read_timeout(Some(timeout))
+    }
 }
 
 /// A phone with the QR's code waiting for the user to allow it. Dropping
@@ -341,7 +397,7 @@ impl Drop for DialogListener {
 }
 
 impl Shared {
-    fn track_connections(&self, connections: &Connections) {
+    pub(super) fn track_connections(&self, connections: &Connections) {
         let mut registries = lock(&self.connections);
         registries.retain(|registry| registry.strong_count() != 0);
         registries.push(Arc::downgrade(connections));
@@ -466,7 +522,7 @@ pub fn now_ms() -> u64 {
 }
 
 pub(super) type ConnectionRegistry = Mutex<HashMap<u64, Conn>>;
-type Connections = Arc<ConnectionRegistry>;
+pub(super) type Connections = Arc<ConnectionRegistry>;
 
 pub(super) struct Conn {
     stream: TcpStream,
@@ -474,13 +530,42 @@ pub(super) struct Conn {
     doomed_since: Option<Instant>,
 }
 
-struct Registration<'a> {
+pub(super) struct Registration<'a> {
     connections: &'a Connections,
     shared: &'a Shared,
     id: u64,
 }
 
-impl Registration<'_> {
+impl<'a> Registration<'a> {
+    /// Track `stream` under `id`, unless the connections already stopped: a
+    /// worker scheduled after the final sweep must not register a late socket.
+    pub(super) fn new(
+        stream: &TcpStream,
+        connections: &'a Connections,
+        shared: &'a Shared,
+        id: u64,
+        stop: &AtomicBool,
+    ) -> Option<Self> {
+        let clone = stream.try_clone().ok()?;
+        let mut registry = lock(connections);
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        registry.insert(
+            id,
+            Conn {
+                stream: clone,
+                device: None,
+                doomed_since: None,
+            },
+        );
+        Some(Self {
+            connections,
+            shared,
+            id,
+        })
+    }
+
     fn authenticate(&self, device: &str) {
         lock(self.connections).get_mut(&self.id).unwrap().device = Some(device.to_owned());
         let _ = self.shared.changed.try_send(Change::Connections);
@@ -511,9 +596,7 @@ impl Server {
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
-        if let Some(folder) = uploads_folder(&identity) {
-            uploads::sweep(&folder, std::time::SystemTime::now());
-        }
+        sweep_uploads(&identity);
         let connections = Connections::default();
         identity.shared.track_connections(&connections);
         let registry = connections.clone();
@@ -542,10 +625,13 @@ impl Server {
     }
 
     pub(super) fn has_authenticated_connections(&self) -> bool {
-        lock(&self.connections)
-            .values()
-            .any(|conn| conn.device.is_some())
+        has_authenticated(&self.connections)
     }
+}
+
+/// Whether any of `connections` said `hello` or paired: an active phone.
+pub(super) fn has_authenticated(connections: &Connections) -> bool {
+    lock(connections).values().any(|conn| conn.device.is_some())
 }
 
 impl Drop for Server {
@@ -629,7 +715,7 @@ fn only_v1(request: &Upgrade, response: Response) -> Result<Response, ErrorRespo
     Err(refusal)
 }
 
-fn idle(error: &tungstenite::Error) -> bool {
+pub(super) fn idle(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
 }
 
@@ -637,6 +723,13 @@ fn idle(error: &tungstenite::Error) -> bool {
 fn uploads_folder(identity: &Identity) -> Option<PathBuf> {
     let data = identity.devices.as_deref()?.parent()?;
     Some(data.join(uploads::FOLDER))
+}
+
+/// Remove the uploads earlier runs left behind.
+pub(super) fn sweep_uploads(identity: &Identity) {
+    if let Some(folder) = uploads_folder(identity) {
+        uploads::sweep(&folder, std::time::SystemTime::now());
+    }
 }
 
 pub(super) fn is_revoked(device: Option<&str>, shared: &Shared) -> bool {
@@ -651,28 +744,9 @@ fn serve(
     id: u64,
     previews: &Previews,
 ) {
-    let Ok(clone) = stream.try_clone() else {
+    let Some(registration) = Registration::new(&stream, connections, &identity.shared, id, stop)
+    else {
         return;
-    };
-    {
-        let mut connections = lock(connections);
-        // A worker scheduled after the final sweep must not register a late socket.
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        connections.insert(
-            id,
-            Conn {
-                stream: clone,
-                device: None,
-                doomed_since: None,
-            },
-        );
-    }
-    let registration = Registration {
-        connections,
-        shared: &identity.shared,
-        id,
     };
     // An accepted socket may inherit the listener's non-blocking mode;
     // reads wait at most a tick so the loop can look at the clock and `stop`.
@@ -700,6 +774,30 @@ fn serve(
             Err(_) => return,
         }
     };
+    session(
+        &mut socket,
+        identity,
+        stop,
+        &registration,
+        Some(previews),
+        Via::Direct,
+        accepted,
+    );
+}
+
+/// One connection after its transport opened, `accepted` at that time:
+/// `pair` or `hello`, then requests, events and keepalive until it ends.
+/// Without `previews` (the relay), `open_preview` is refused before any proxy.
+pub(super) fn session(
+    socket: &mut (impl Link + ReadTimeout),
+    identity: &Identity,
+    stop: &Arc<AtomicBool>,
+    registration: &Registration,
+    previews: Option<&Previews>,
+    via: Via,
+    accepted: Instant,
+) {
+    let id = registration.id;
     let mut device: Option<String> = None;
     let (mut heard, mut pinged) = (Instant::now(), Instant::now());
     let mut seen_inventory: Option<Arc<String>> = None;
@@ -714,11 +812,11 @@ fn serve(
     let mut waiting = Vec::<Waiting>::new();
     loop {
         if stop.load(Ordering::Relaxed) {
-            return close(&mut socket, CloseCode::Away, "Remote access was turned off");
+            return close(socket, CloseCode::Away, "Remote access was turned off");
         }
         if is_revoked(device.as_deref(), &identity.shared) {
             return close(
-                &mut socket,
+                socket,
                 CloseCode::from(close::UNAUTHORIZED),
                 "This device was revoked",
             );
@@ -730,7 +828,7 @@ fn serve(
                     break;
                 };
                 if !deliver(
-                    &mut socket,
+                    socket,
                     Message::text(frame.as_ref().clone()),
                     stop,
                     device.as_deref(),
@@ -752,7 +850,7 @@ fn serve(
             }
             let frame = terminal_frame(terminal_id.clone(), delivery);
             if !deliver(
-                &mut socket,
+                socket,
                 Message::text(frame),
                 stop,
                 device.as_deref(),
@@ -776,7 +874,7 @@ fn serve(
                 std::mem::take(&mut follow.snapshot),
             ) {
                 if !deliver(
-                    &mut socket,
+                    socket,
                     Message::text(frame.text),
                     stop,
                     device.as_deref(),
@@ -797,7 +895,7 @@ fn serve(
                     .is_some_and(|seen| Arc::ptr_eq(seen, &frame))
             {
                 if !deliver(
-                    &mut socket,
+                    socket,
                     Message::text(frame.as_ref().clone()),
                     stop,
                     device.as_deref(),
@@ -818,7 +916,7 @@ fn serve(
                     .is_some_and(|seen| Arc::ptr_eq(seen, &frame))
             {
                 if !deliver(
-                    &mut socket,
+                    socket,
                     Message::text(frame.as_ref().clone()),
                     stop,
                     device.as_deref(),
@@ -838,7 +936,7 @@ fn serve(
             let request = waiting.remove(index);
             let frame = inventory_frame(&request.id, reply, &mut follows);
             if !deliver(
-                &mut socket,
+                socket,
                 Message::text(frame),
                 stop,
                 device.as_deref(),
@@ -851,11 +949,7 @@ fn serve(
         if has_terminals != terminal_tick {
             terminal_tick = has_terminals;
             let read_timeout = if terminal_tick { OUTPUT_INTERVAL } else { TICK };
-            if socket
-                .get_ref()
-                .set_read_timeout(Some(read_timeout))
-                .is_err()
-            {
+            if socket.set_read_timeout(read_timeout).is_err() {
                 return;
             }
         }
@@ -876,9 +970,12 @@ fn serve(
                     &mut uploads,
                     &mut waiting,
                     previews,
+                    via,
                 ) else {
                     return;
                 };
+                // Pairing waited for the user, maybe minutes: that isn't the phone's silence.
+                heard = Instant::now();
                 if opening && let Some(device_id) = device.as_deref() {
                     seen_inventory = lock(&identity.shared.latest_inventory).clone();
                     // Pairing already seeded its listener before saving the device.
@@ -902,7 +999,7 @@ fn serve(
                 // A deferred reply goes out once the desktop answers it.
                 if let Answered::Now((frame, closing)) = answered {
                     if !deliver(
-                        &mut socket,
+                        socket,
                         Message::text(frame),
                         stop,
                         device.as_deref(),
@@ -911,12 +1008,12 @@ fn serve(
                         return;
                     }
                     if let Some((code, reason)) = closing {
-                        return close(&mut socket, CloseCode::from(code), reason);
+                        return close(socket, CloseCode::from(code), reason);
                     }
                 }
             }
             Ok(Message::Binary(_)) => {
-                return close(&mut socket, CloseCode::Unsupported, "Only text frames");
+                return close(socket, CloseCode::Unsupported, "Only text frames");
             }
             // Pings, pongs, and a close the next read finishes.
             Ok(_) => heard = Instant::now(),
@@ -925,7 +1022,7 @@ fn serve(
         }
         if device.is_none() && accepted.elapsed() >= HELLO_WITHIN {
             return close(
-                &mut socket,
+                socket,
                 CloseCode::from(close::HANDSHAKE_TIMEOUT),
                 "Say hello within 10 seconds",
             );
@@ -936,7 +1033,7 @@ fn serve(
         if pinged.elapsed() >= PING_EVERY {
             pinged = Instant::now();
             if !deliver(
-                &mut socket,
+                socket,
                 Message::Ping(Default::default()),
                 stop,
                 device.as_deref(),
@@ -996,7 +1093,8 @@ fn answer(
     terminals: &mut HashMap<String, TerminalFollow>,
     uploads: &mut Uploads,
     waiting: &mut Vec<Waiting>,
-    previews: &Previews,
+    previews: Option<&Previews>,
+    via: Via,
 ) -> Option<Answered> {
     let request = match Request::parse(text) {
         Ok(request) => request,
@@ -1034,25 +1132,27 @@ fn answer(
                 Some((close::UNSUPPORTED_PROTOCOL, "Unsupported protocol")),
             )
         }
-        (false, Method::Hello { token, .. }) => match paired(identity.devices.as_deref(), &token) {
-            Some(found) => {
-                let welcome = Welcome {
-                    device: DeviceRef { id: found.clone() },
-                    desktop: identity.desktop.clone(),
-                };
-                *device = Some(found);
-                (protocol::result(&request.id, &welcome), None)
-            }
-            None => (
-                protocol::error(
-                    id,
-                    ErrorCode::Unauthorized,
-                    "Unknown or revoked device",
-                    None,
+        (false, Method::Hello { token, .. }) => {
+            match paired(identity.devices.as_deref(), &token, via) {
+                Some(found) => {
+                    let welcome = Welcome {
+                        device: DeviceRef { id: found.clone() },
+                        desktop: identity.desktop.clone(),
+                    };
+                    *device = Some(found);
+                    (protocol::result(&request.id, &welcome), None)
+                }
+                None => (
+                    protocol::error(
+                        id,
+                        ErrorCode::Unauthorized,
+                        "Unknown or revoked device",
+                        None,
+                    ),
+                    Some((close::UNAUTHORIZED, "Unknown or revoked device")),
                 ),
-                Some((close::UNAUTHORIZED, "Unknown or revoked device")),
-            ),
-        },
+            }
+        }
         (
             false,
             Method::Pair {
@@ -1061,8 +1161,17 @@ fn answer(
                 ..
             },
         ) => {
-            return pair(&request.id, &code, phone, device, dialogs, identity, stop)
-                .map(Answered::Now);
+            return pair(
+                &request.id,
+                &code,
+                phone,
+                device,
+                dialogs,
+                identity,
+                stop,
+                via,
+            )
+            .map(Answered::Now);
         }
         (false, _) => (unauthorized(id), None),
         (
@@ -1181,6 +1290,16 @@ fn answer(
             },
         ) => {
             let device = device.as_deref().unwrap();
+            // A direct URL is unreachable over the relay: no proxy, no grant.
+            let Some(previews) = previews else {
+                let frame = protocol::error(
+                    id,
+                    ErrorCode::Unsupported,
+                    "Previews are not available over Relay",
+                    None,
+                );
+                return Some(Answered::Now((frame, None)));
+            };
             let pending = {
                 let revoked = lock(&identity.shared.revoked);
                 if revoked.contains(device) {
@@ -1727,7 +1846,9 @@ fn unauthorized(id: Option<&str>) -> String {
 }
 
 /// `pair`: spend the QR code, ask the desktop user, and seed dialog replay
-/// before saving the phone with a new token.
+/// before saving the phone with a new token. Over the relay only its own
+/// QR's code pairs, and the device is bound to the handshake's phone key.
+#[allow(clippy::too_many_arguments)]
 fn pair(
     id: &str,
     code: &str,
@@ -1736,6 +1857,7 @@ fn pair(
     dialogs: &mut Option<DialogListener>,
     identity: &Identity,
     stop: &Arc<AtomicBool>,
+    via: Via,
 ) -> Option<ReplyFrame> {
     let refuse = |code, message: &'static str| {
         Some((
@@ -1743,9 +1865,25 @@ fn pair(
             Some((close::PAIRING, message)),
         ))
     };
-    let redeemed = lock(&identity.shared.pairing)
-        .as_mut()
-        .is_some_and(|pairing| pairing.redeem(code, now_ms()).is_ok());
+    let (redeemed, relay) = match via {
+        Via::Direct => {
+            let redeemed = lock(&identity.shared.pairing)
+                .as_mut()
+                .is_some_and(|pairing| pairing.redeem(code, now_ms()).is_ok());
+            (redeemed, None)
+        }
+        Via::Relay { phone, invitation } => {
+            let keys = identity
+                .shared
+                .relay
+                .redeem(invitation, code)
+                .map(|admission| RelayKeys {
+                    noise: gentle_core::remote::relay::hex(&phone),
+                    admission,
+                });
+            (keys.is_some(), keys)
+        }
+    };
     if !redeemed {
         return refuse(
             ErrorCode::PairingExpired,
@@ -1792,19 +1930,27 @@ fn pair(
     };
     let device_id: String = grant.chars().take(12).collect();
     let listener = seed_dialogs(&device_id, &identity.shared, stop)?;
-    let saved = super::devices::add(
-        store,
-        Device {
-            id: device_id.clone(),
-            name: phone.name,
-            platform: phone.platform,
-            token_sha256: token_hash(&token),
-            paired_at_ms: now_ms(),
-            last_seen_ms: None,
-            expo_token: None,
-            push_language: None,
-        },
-    );
+    let new_device = Device {
+        id: device_id.clone(),
+        name: phone.name,
+        platform: phone.platform,
+        token_sha256: token_hash(&token),
+        paired_at_ms: now_ms(),
+        last_seen_ms: None,
+        expo_token: None,
+        push_language: None,
+        relay,
+    };
+    let saved = if new_device.relay.is_some() {
+        super::devices::add_relay(store, new_device).map(|replaced| {
+            for id in replaced {
+                identity.shared.revoke(id);
+            }
+            identity.shared.relay.changed();
+        })
+    } else {
+        super::devices::add(store, new_device)
+    };
     if let Err(error) = saved {
         eprintln!("gentle-shell-gpui: could not save the paired device: {error}");
         return refuse(
@@ -1825,18 +1971,25 @@ fn pair(
     Some((protocol::result(id, &paired), None))
 }
 
-/// The id of the paired device `token` belongs to.
-fn paired(store: Option<&Path>, token: &str) -> Option<String> {
-    super::devices::read(store?)
-        .ok()?
-        .find(&token_hash(token))
-        .map(|device| device.id.clone())
+/// The id of the paired device `token` belongs to, on the route it was
+/// paired: over the relay, only with that phone's Noise key.
+fn paired(store: Option<&Path>, token: &str, via: Via) -> Option<String> {
+    let devices = super::devices::read(store?).ok()?;
+    let device = devices.find(&token_hash(token))?;
+    let allowed = match (via, &device.relay) {
+        (Via::Direct, None) => true,
+        (Via::Relay { phone, .. }, Some(keys)) => {
+            keys.noise == gentle_core::remote::relay::hex(&phone)
+        }
+        _ => false,
+    };
+    allowed.then(|| device.id.clone())
 }
 
 /// Send `message`, a tick at a time so a phone that stops reading can't hold
 /// the thread: `false` (drop the connection) on stop, revoke, or write timeout.
 fn deliver(
-    socket: &mut WebSocket<impl std::io::Read + std::io::Write>,
+    socket: &mut impl Link,
     message: Message,
     stop: &AtomicBool,
     device: Option<&str>,
@@ -1861,11 +2014,11 @@ fn deliver(
 }
 
 /// Send a close frame and give the phone a moment to answer it.
-fn close(socket: &mut WebSocket<TcpStream>, code: CloseCode, reason: &str) {
-    let _ = socket.close(Some(CloseFrame {
+fn close(socket: &mut impl Link, code: CloseCode, reason: &str) {
+    let _ = socket.close(CloseFrame {
         code,
         reason: reason.to_owned().into(),
-    }));
+    });
     let until = Instant::now() + Duration::from_secs(1);
     while Instant::now() < until {
         match socket.read() {
@@ -1963,6 +2116,7 @@ mod tests {
             revoked: Mutex::new(HashSet::new()),
             preview_registries: Default::default(),
             connections: Default::default(),
+            relay: Default::default(),
         }
     }
 
@@ -2440,6 +2594,7 @@ mod tests {
                     last_seen_ms: None,
                     expo_token: Some(format!("{token}-token")),
                     push_language: None,
+                    relay: None,
                 },
             )
             .unwrap();
@@ -6401,6 +6556,22 @@ mod tests {
     }
 
     #[test]
+    fn a_token_paired_over_the_relay_is_refused_directly() {
+        let dir = folder("relay-direct");
+        let store = json!({"devices": [{
+            "id": "r1", "name": "Pixel 9", "platform": "android",
+            "tokenSha256": token_hash("relay-token"), "pairedAtMs": 2,
+            "relay": {"noise": "ab".repeat(32), "admission": "cd".repeat(32)}
+        }]});
+        std::fs::write(dir.join("remote-devices.json"), store.to_string()).unwrap();
+        let server = start(&dir);
+        let mut client = connect(&server);
+        send(&mut client, hello("relay-token"));
+        assert_eq!(reply(&mut client)["error"]["code"], "unauthorized");
+        assert_eq!(closed_with(&mut client), CloseCode::from(4001));
+    }
+
+    #[test]
     fn an_unknown_token_is_refused_and_closed() {
         let dir = folder("unknown");
         let server = start(&dir);
@@ -6680,6 +6851,7 @@ mod tests {
                 asks: async_channel::unbounded().0,
                 changed: async_channel::unbounded().0,
                 connections: Default::default(),
+                relay: Default::default(),
                 preview_registries: Default::default(),
                 revoked: Mutex::new(if revoke {
                     HashSet::from(["d1".into()])

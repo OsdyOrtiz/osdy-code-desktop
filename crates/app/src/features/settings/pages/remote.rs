@@ -16,7 +16,7 @@ use gpui_kit::*;
 
 use super::super::SettingsView;
 use super::super::layout::section;
-use crate::features::remote::{self, Missing, Status};
+use crate::features::remote::{self, Missing, RelayStatus, Status};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -27,11 +27,14 @@ pub(super) fn render(apk_qr: Option<Arc<RenderImage>>, cx: &mut Context<Settings
     let enabled = remote::enabled(cx);
     let status = remote::status(cx);
     let route = remote::route(cx);
-    let listening = matches!(status, Status::Listening(_));
+    let ready = matches!(
+        status,
+        Status::Listening(_) | Status::Relay(RelayStatus::Waiting)
+    );
     v_flex()
         .gap_3()
         .child(hero(enabled, route, &status, cx))
-        .child(pairing(listening, route, apk_qr, cx))
+        .child(pairing(ready, route, apk_qr, cx))
         .child(paired_phones(cx))
 }
 
@@ -98,11 +101,17 @@ fn hero(enabled: bool, route: Route, status: &Status, cx: &mut Context<SettingsV
                 .gap_2()
                 .text_sm()
                 .text_color(ui::fg())
-                .child(if matches!(status, Status::Listening(_)) {
-                    ui::pulse(dot)
-                } else {
-                    dot
-                })
+                .child(
+                    if matches!(
+                        status,
+                        Status::Listening(_)
+                            | Status::Relay(RelayStatus::Waiting | RelayStatus::Connected)
+                    ) {
+                        ui::pulse(dot)
+                    } else {
+                        dot
+                    },
+                )
                 .child(div().min_w_0().child(status_text(status, route))),
         )
         .child(route_choice(route))
@@ -152,6 +161,7 @@ fn route_choice(route: Route) -> Div {
                 "The connection isn't encrypted: anyone on this network could capture a phone's key and control this computer. Use it only on a network you trust.",
             ))
             .debug_selector(|| "remote-lan-warning".into()),
+            Route::Relay => div(),
         })
 }
 
@@ -188,17 +198,19 @@ fn first_step(route: Route) -> &'static str {
         Route::Lan => {
             t("Install Osdy Code Go and join the same Wi-Fi or network as this computer.")
         }
+        Route::Relay => t("Install Osdy Code Go. Any internet connection works."),
     }
 }
 
 fn pairing(
-    listening: bool,
+    ready: bool,
     route: Route,
     apk_qr: Option<Arc<RenderImage>>,
     cx: &mut Context<SettingsView>,
 ) -> Div {
     let section = section(IconName::Scan, t("Pair a phone"));
     let Some(url) = remote::pairing_url(cx).map(str::to_owned) else {
+        let relay_on = remote::enabled(cx) && route == Route::Relay;
         let steps = [
             first_step(route),
             t("Press Pair a phone to show a one-time code."),
@@ -222,7 +234,7 @@ fn pairing(
                             .primary()
                             .icon(Icon::new(IconName::Scan))
                             .label(t("Pair a phone"))
-                            .disabled(!listening)
+                            .disabled(!ready)
                             .on_click(cx.listener(|_, _, _, cx| remote::open_pairing(cx))),
                     )
                     .child(
@@ -244,7 +256,8 @@ fn pairing(
                                 cx.notify();
                             })),
                     )
-                    .when(!listening, |row| {
+                    // On the internet route the status says what is missing.
+                    .when(!ready && !relay_on, |row| {
                         row.child(
                             div()
                                 .text_xs()
@@ -481,6 +494,11 @@ pub(in crate::features::settings) fn pair_modal(
     };
     let (deny, allow) = (answer(false), answer(true));
     let platform = platform_name(phone.platform);
+    // Over the internet a computer keeps one phone.
+    let replaces = remote::route(cx) == Route::Relay
+        && remote::paired_devices(cx)
+            .iter()
+            .any(|device| device.relay.is_some());
     Some(
         div()
             .absolute()
@@ -539,6 +557,11 @@ pub(in crate::features::settings) fn pair_modal(
                     .child(warning_note(t(
                         "Allow it only if it's your phone. You can revoke it later in Paired phones.",
                     )))
+                    .when(replaces, |modal| {
+                        modal.child(warning_note(t(
+                            "Over the internet this computer keeps one phone: if you allow this one, the one you paired before is revoked.",
+                        )))
+                    })
                     .child(
                         h_flex()
                             .w_full()
@@ -575,6 +598,12 @@ fn status_badge(status: &Status) -> (&'static str, Hsla) {
         Status::Waiting(_) => (t("Waiting"), ui::warning()),
         Status::Listening(_) => (t("Online"), ui::success()),
         Status::Failed { .. } => (t("Error"), ui::danger()),
+        Status::Relay(relay) => match relay {
+            RelayStatus::Connecting => (t("Starting"), ui::info()),
+            RelayStatus::Waiting | RelayStatus::Connected => (t("Online"), ui::success()),
+            RelayStatus::NoLink | RelayStatus::Unreachable => (t("Waiting"), ui::warning()),
+            RelayStatus::Refused | RelayStatus::Unavailable(_) => (t("Error"), ui::danger()),
+        },
     }
 }
 
@@ -591,6 +620,7 @@ fn status_text(status: &Status, route: Route) -> String {
         Status::Starting => match route {
             Route::Tailscale => t("Looking for Tailscale…"),
             Route::Lan => t("Looking for this computer's local address…"),
+            Route::Relay => t("Connecting to the relay…"),
         }
         .to_owned(),
         Status::Listening(address) => format!("{} {address}", t("Listening on")),
@@ -619,6 +649,23 @@ fn status_text(status: &Status, route: Route) -> String {
             };
             format!("{why} {}", t("Looking again every 30 seconds."))
         }
+        Status::Relay(relay) => match relay {
+            RelayStatus::NoLink => t("Save the relay link to connect over the internet."),
+            RelayStatus::Connecting => t("Connecting to the relay…"),
+            RelayStatus::Waiting => t("Connected to the relay, waiting for a phone."),
+            RelayStatus::Connected => t("A phone is connected over the internet."),
+            RelayStatus::Refused => {
+                t("The relay refused this link's key. Ask for the current link and save it.")
+            }
+            RelayStatus::Unreachable => t("Couldn't connect to the relay. Trying again."),
+            RelayStatus::Unavailable(error) => {
+                return format!(
+                    "{}: {error}",
+                    t("Couldn't use this system's credential store")
+                );
+            }
+        }
+        .to_owned(),
     }
 }
 
@@ -678,7 +725,7 @@ mod tests {
     fn the_texts_name_only_the_active_route() {
         let missing = |route| match route {
             Route::Tailscale => Missing::NotInstalled,
-            Route::Lan => Missing::NoLocalAddress,
+            Route::Lan | Route::Relay => Missing::NoLocalAddress,
         };
         let texts = |route| {
             [
@@ -692,10 +739,8 @@ mod tests {
                 .iter()
                 .all(|text| text.contains("Tailscale"))
         );
-        assert!(
-            !texts(Route::Lan)
-                .iter()
-                .any(|text| text.contains("Tailscale"))
-        );
+        for route in [Route::Lan, Route::Relay] {
+            assert!(!texts(route).iter().any(|text| text.contains("Tailscale")));
+        }
     }
 }

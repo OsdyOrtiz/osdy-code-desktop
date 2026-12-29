@@ -5,20 +5,23 @@ use std::net::Ipv4Addr;
 
 use serde_json::Value;
 
-/// The one route the remote bridge listens on.
+/// The one route phones take to the remote bridge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Route {
     #[default]
     Tailscale,
     /// The local network, unencrypted.
     Lan,
+    /// Out to the relay, encrypted end to end; nothing listens.
+    Relay,
 }
 
 impl Route {
-    /// The route `remoteAccessRoute` names; anything but `"lan"` is Tailscale.
+    /// The route `remoteAccessRoute` names; anything unknown is Tailscale.
     pub fn from_setting(value: Option<&Value>) -> Self {
         match value.and_then(Value::as_str) {
             Some("lan") => Self::Lan,
+            Some("relay") => Self::Relay,
             _ => Self::Tailscale,
         }
     }
@@ -28,6 +31,7 @@ impl Route {
         match self {
             Self::Tailscale => "tailscale",
             Self::Lan => "lan",
+            Self::Relay => "relay",
         }
     }
 }
@@ -45,15 +49,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_lan_selects_the_local_network() {
+    fn only_its_own_value_selects_another_route() {
         assert_eq!(Route::from_setting(None), Route::Tailscale);
-        for other in [json!("LAN"), json!("wan"), json!(true), json!(null)] {
+        for other in [
+            json!("LAN"),
+            json!("Relay"),
+            json!("wan"),
+            json!(true),
+            json!(null),
+        ] {
             assert_eq!(Route::from_setting(Some(&other)), Route::Tailscale);
         }
-        for route in [Route::Tailscale, Route::Lan] {
+        for route in [Route::Tailscale, Route::Lan, Route::Relay] {
             assert_eq!(Route::from_setting(Some(&json!(route.setting()))), route);
         }
         assert_eq!(Route::from_setting(Some(&json!("lan"))), Route::Lan);
+        assert_eq!(Route::from_setting(Some(&json!("relay"))), Route::Relay);
     }
 
     #[test]

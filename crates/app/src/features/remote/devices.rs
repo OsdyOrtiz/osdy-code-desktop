@@ -27,6 +27,17 @@ pub fn add(path: &Path, device: Device) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Save a phone paired over the relay in place of the previous one: the ids
+/// replaced, for the caller to revoke.
+pub fn add_relay(path: &Path, device: Device) -> Result<Vec<String>, String> {
+    let mut replaced = Vec::new();
+    change(path, |devices| {
+        replaced = devices.add_relay(device);
+        true
+    })?;
+    Ok(replaced)
+}
+
 /// Forget a device; `false` when it wasn't paired.
 pub fn remove(path: &Path, id: &str) -> Result<bool, String> {
     change(path, |devices| devices.remove(id))
@@ -94,6 +105,7 @@ mod tests {
             last_seen_ms: None,
             expo_token: None,
             push_language: None,
+            relay: None,
         }
     }
 
