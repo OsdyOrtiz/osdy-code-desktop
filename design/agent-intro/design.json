@@ -1,6 +1,6 @@
 {
   "title": "Inicio del agente · animación del logo",
-  "brief": "Tres direcciones para la animación del logo y el nombre al abrir un agente vacío: más elaboradas y vistosas que la actual, con el mapache y las letras originales, y sin retrasar el redactor.",
+  "brief": "Seis direcciones para la animación del logo y el nombre al abrir un agente vacío: más elaboradas y vistosas que la actual, con el mapache y las letras originales, y sin retrasar el redactor.",
   "feature": "odd/tasks/office-team-picker.md",
   "artboards": [
     {
@@ -21,6 +21,27 @@
       "file": "03-eclipse-orbital.html",
       "title": "Eclipse orbital",
       "tradeoff": "Dos cometas trazan el anillo, el logo encaja por capas dentro de un eclipse y las letras salen de detrás. Es la más cinematográfica; separa «Osdy» y «Code» a los lados del logo y luce menos en paneles estrechos, donde el nombre baja.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "04-papel-plegado.html",
+      "title": "Papel plegado",
+      "tradeoff": "Un avión de papel se abre, se pliega hasta ser el mapache y despliega un banderín en acordeón sobre una roseta. Es la más cálida y artesanal; el nombre va troquelado en oscuro sobre paneles de color, y los pliegues piden dibujar muchas caras.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "05-taller-de-imprenta.html",
+      "title": "Taller de imprenta",
+      "tradeoff": "Dos rodillos entintan los tipos, cada bloque se voltea y golpea la tira de papel, y la guillotina corta el boleto. Es la más mecánica y con más ritmo; el papel claro resalta mucho en un tema oscuro y la tinta va algo más densa que los colores de la marca.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "06-travesura-en-la-terminal.html",
+      "title": "Travesura en la terminal",
+      "tradeoff": "El mapache sale por el cursor, lo persigue saltando sobre las letras y termina asomado al borde de la ventana. Es la de más personalidad; dura un poco más y necesita patas, cola y poses nuevas que el logo actual no tiene.",
       "width": 1440,
       "height": 900
     }
