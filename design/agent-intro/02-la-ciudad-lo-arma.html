@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="es" data-theme="mapache">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>La ciudad lo arma · Inicio del agente</title>
+<style>
+/* Interfaz: fórmulas de design/system.md. Base: tema por defecto de la app, Mapache Neon Tokyo
+   (crates/app/themes/examples/mapache-neon-tokyo.json). «Sólido» usa el fixture de system.md. */
+:root{--bg:#15112b;--fg:#c0caf5;--accent:#bb9af7;--raised:color-mix(in srgb,var(--bg) 82%,var(--tint));
+--tint:color-mix(in srgb,var(--fg) 40%,var(--accent));--window:color-mix(in srgb,var(--bg) 97%,var(--fg));--panel:color-mix(in srgb,var(--bg) 95.5%,var(--tint));--surface:color-mix(in srgb,var(--bg) 91%,var(--tint));--hover:color-mix(in srgb,var(--bg) 78%,var(--tint));--well:color-mix(in srgb,var(--bg) 98%,var(--tint));--border:color-mix(in srgb,var(--bg) 80%,var(--tint));--field-border:color-mix(in srgb,var(--bg) 42%,var(--fg));--on-accent:color-mix(in srgb,var(--bg) 92%,var(--accent));--muted:color-mix(in srgb,var(--fg) 78%,var(--bg));
+--ui:system-ui;--mono:Menlo,Consolas,"DejaVu Sans Mono",monospace;--meta:.65625rem;--xs:.75rem;--sm:.875rem;--base:1rem;--s1:.25rem;--s6:.375rem;--s2:.5rem;--s3:.75rem;--s4:1rem;--s5:1.25rem;--field:2.125rem;--r6:.375rem;--r8:.5rem;--r12:.75rem;--r16:1rem;--pill:999px;
+/* Marca: BADGE_LAYERS y banner::night en crates/app/src/shared/banner.rs */
+--k-disc:#15162a;--k-fur:#739bfd;--k-ears:#71779f;--k-tuft:#e3aa69;--k-brow:#b4c3f8;--k-muzzle:#c3cef9;--k-nose:#16182b;--k-eyes:#74cbfd;--k-osdy:#7aa2f7;--k-code:#bb9af7;--k-cur:#e0af68;--k-cyan:#7dcfff;--k-white:#ffffff;--k-panel:var(--panel);--k-city:color-mix(in srgb,var(--bg) 84%,var(--k-code));--k-city2:color-mix(in srgb,var(--bg) 72%,var(--k-osdy))}
+[data-theme=solido]{--bg:#1b1b1d;--fg:#ececec;--accent:var(--fg);--raised:#2a2a2e;
+--k-disc:color-mix(in srgb,var(--bg) 80%,#000);--k-fur:color-mix(in srgb,var(--fg) 58%,var(--bg));--k-ears:color-mix(in srgb,var(--fg) 34%,var(--bg));--k-tuft:var(--fg);--k-brow:color-mix(in srgb,var(--fg) 76%,var(--bg));--k-muzzle:color-mix(in srgb,var(--fg) 90%,var(--bg));--k-nose:var(--k-disc);--k-eyes:var(--fg);--k-osdy:var(--fg);--k-code:color-mix(in srgb,var(--fg) 68%,var(--bg));--k-cur:var(--fg);--k-cyan:color-mix(in srgb,var(--fg) 86%,var(--bg))}
+*{box-sizing:border-box}[hidden]{display:none!important}
+html{color-scheme:dark}
+body{margin:0;min-height:100svh;display:flex;flex-direction:column;background:var(--window);color:var(--fg);font:var(--sm)/1.5 var(--ui)}
+p,ol,h1{margin:0}button,textarea,input{font:inherit;color:inherit}button{border:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.app{flex:1;display:flex;flex-direction:column;min-height:0;padding:0 var(--s6) var(--s6)}
+.title{display:flex;align-items:center;gap:var(--s3);padding:var(--s2) var(--s2);min-width:0}
+.lights{display:flex;gap:var(--s6);flex:none}.lights i{width:.75rem;height:.75rem;border-radius:var(--pill);background:var(--hover)}
+.space{padding:var(--s1) var(--s2);border-radius:var(--r8);background:var(--surface);font-size:var(--xs);font-weight:600;white-space:nowrap}
+.tabs{display:flex;gap:var(--s1);min-width:0;list-style:none;margin:0;padding:0}.tabs li{padding:var(--s1) var(--s3);border-radius:var(--r8);font-size:var(--xs);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tabs [aria-current]{background:var(--raised);color:var(--fg);font-weight:600}
+.pane{flex:1;display:flex;flex-direction:column;background:var(--panel);border-radius:var(--r12);min-width:0;overflow:hidden}
+.hero{position:relative;flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;min-width:0}
+.hero canvas{position:absolute;inset:0;width:100%;height:100%}.space-for{flex:none}
+.ver{position:relative;font:var(--xs)/1.5 var(--mono);color:var(--muted);padding-block:var(--s1) var(--s4)}
+.log{flex:1;list-style:none;padding:var(--s5) var(--s4);width:100%;max-width:51rem;margin-inline:auto;display:flex;flex-direction:column;gap:var(--s3)}.log li{align-self:flex-end;max-width:80%;background:var(--raised);border-radius:var(--r12);padding:var(--s2) var(--s4);overflow-wrap:anywhere;white-space:pre-wrap}
+.composer{width:min(100% - 2*var(--s4),49rem);margin:0 auto var(--s4);padding:var(--s3) var(--s4);background:var(--surface);border:1px solid var(--field-border);border-radius:var(--r16)}
+.composer:focus-within{border-color:var(--accent)}
+.composer textarea{display:block;width:100%;resize:none;border:0;background:none;outline:0;min-height:1.75rem;padding:0}.composer textarea::placeholder{color:var(--muted);opacity:1}
+.row{display:flex;align-items:center;gap:var(--s2);margin-top:var(--s2);min-width:0}.chip{font-size:var(--xs);color:var(--muted);padding:var(--s1) var(--s2);border-radius:var(--r6);background:var(--raised);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.send{margin-inline-start:auto;flex:none;width:2.125rem;height:2.125rem;border-radius:var(--pill);background:var(--accent);color:var(--on-accent);display:grid;place-items:center;font-weight:700}.send:disabled{background:var(--hover);color:var(--muted);cursor:default}
+.review{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2) var(--s4);padding:var(--s2) var(--s4) var(--s3);font-size:var(--xs)}
+.review button{min-height:var(--field);padding:0 var(--s3);border-radius:var(--r8);background:var(--surface)}.review button:hover{background:var(--hover)}.review .replay{background:var(--accent);color:var(--on-accent);font-weight:600}.review .replay:hover{background:var(--accent)}
+.seg{display:flex;gap:var(--s1);padding:var(--s1);border-radius:var(--r8);background:var(--well);border:0;margin:0}.seg button{min-height:1.625rem;border-radius:var(--r6);background:none;color:var(--muted)}.seg [aria-pressed=true]{background:var(--raised);color:var(--fg);font-weight:600;box-shadow:inset 0 0 0 1px var(--field-border)}
+.time{display:flex;align-items:center;gap:var(--s2);flex:1 1 13rem;max-width:26rem}.time input{flex:1;min-width:6rem;accent-color:var(--accent)}.time output{font-family:var(--mono);white-space:nowrap;min-width:7.5rem}
+@media(max-width:46rem){.space,.chip.opt{display:none}.review{padding-inline:var(--s3)}.time{max-width:none;flex-basis:100%}.composer{width:calc(100% - 2*var(--s2));margin-bottom:var(--s2);padding:var(--s3)}}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="title">
+    <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span class="space">osdy-code-desktop</span>
+    <ul class="tabs" aria-label="Pestañas"><li aria-current="page">Nuevo agente</li><li>Corregir pruebas de Office</li></ul>
+  </header>
+  <main class="pane">
+    <section class="hero" id="hero">
+      <h1 class="sr">Osdy Code</h1>
+      <canvas id="stage" aria-hidden="true"></canvas>
+      <div class="space-for" id="room" aria-hidden="true"></div>
+      <p class="ver">v3.0.0</p>
+    </section>
+    <ol class="log" id="log" aria-label="Conversación" hidden></ol>
+    <form class="composer" id="composer">
+      <label class="sr" for="text">Mensaje para el agente</label>
+      <textarea id="text" rows="1" placeholder="Dale, pues. A cocinar…"></textarea>
+      <div class="row"><span class="chip">Claude Opus</span><span class="chip">Esfuerzo: alto</span><span class="chip opt">Contexto 0 %</span><button class="send" id="send" aria-label="Enviar" title="Enviar" disabled>↑</button></div>
+    </form>
+  </main>
+</div>
+<section class="review" aria-label="Controles para comparar; no forman parte de la app">
+  <button type="button" class="replay" id="replay">Repetir</button>
+  <div class="time"><label class="sr" for="scrub">Momento de la animación</label><input id="scrub" type="range" min="0" step="0.01"><output id="clock" for="scrub"></output></div>
+  <div class="seg" role="group" aria-label="Velocidad"><button type="button" data-speed="1" aria-pressed="true">1×</button><button type="button" data-speed="0.35" aria-pressed="false">Lenta</button></div>
+  <div class="seg" role="group" aria-label="Qué se muestra"><button type="button" data-show="both" aria-pressed="true">Logo y nombre</button><button type="button" data-show="logo" aria-pressed="false">Solo logo</button><button type="button" data-show="text" aria-pressed="false">Solo nombre</button></div>
+  <div class="seg" role="group" aria-label="Tema"><button type="button" data-tone="mapache" aria-pressed="true">Mapache Neon Tokyo</button><button type="button" data-tone="solido" aria-pressed="false">Sólido</button></div>
+  <button type="button" id="calm" aria-pressed="false">Movimiento reducido: no</button>
+</section>
+<script>
+'use strict';
+// Generado de crates/app/assets/brand/{badge,glyphs}: mismas formas, en coordenadas absolutas.
+const BRAND={"grids":{"face":["................00000000................","............0000000000000000............","..........00000000000000000000..........",".........0000000000000000000000.........",".......00000000000000000000000000.......","......0000000000000000000000000000......",".....000000000000000000003000000000.....","....00011111000000000033330011111000....","....00111111110000033333301111111100....","...0001122211110003333333111122211000...","..000112222211111333333333112222211000..","..000112222221111111133333122222211000..",".00001122221111111111111111112222110000.",".00000122211111111111111111111222100000.",".00000112111111111111111111111121100000.",".00000111111111111111111111111111100000.","0000000111114444111111114444111110000000","0000000111444444441111444444441110000000","0000001144440004444114444000444411000000","0000001440000000044444400000000441000000","0000011400000000004444000000000041100000","0000014000000777000440007770000004100000","0000110000077770000000000777700000110000","0004440000777000000000000007770000444000",".00444400007777000000000077770000444400.",".00044444000077705555550777000044444000.",".00004444400000055666655000000444440000.",".00044444440000555666655500004444444000.","..004444444440555556655555044444444400..","..000444444444555555555555444444444000..","...0004444444455555555555544444444000...","....00004444445555555555554444440000....","....00000000000555555555500000000000....",".....000000000000555555000000000000.....","......0000000000000000000000000000......",".......00000000000000000000000000.......",".........0000000000000000000000.........","..........00000000000000000000..........","............0000000000000000............","................00000000................"],"word":[".......................................ooo......................................................cccc........................",".......oooooooo........................ooo......................cccccccc........................ccc.........................",".....oooooooooooo......................ooo....................ccccccccccc.......................ccc.........................","....ooooooooooooo.....................oooo...................cccccccccccc.......................ccc.........................","...ooooo.....ooooo....................oooo...................ccccc....cc.......................cccc.........................","...oooo.......oooo....ooooo.....oooo..ooo..ooo.....ooo......cccc.............ccccc........cccc.cccc....ccccc................","..oooo........oooo..oooooooo...oooooooooo..ooo....oooo......cccc...........cccccccc.....ccccccccccc...cccccccc..............","..oooo.........ooo..ooooooo...ooooooooooo..oooo...ooo......cccc...........cccccccccc...ccccccccccc...cccc.cccc..............","..oooo.........ooo.oooo......oooo...ooooo..oooo..oooo......cccc..........cccc....cccc.cccc....cccc..ccc....cccc.............","..oooo........oooo.ooooo.....ooo.....oooo..oooo..ooo.......cccc..........cccc....cccc.cccc....cccc..ccc....cccc.............","..oooo........oooo..oooooo...ooo.....oooo...ooo.oooo.......cccc..........ccc.....cccc.ccc.....cccc.cccccccccccc.............","..oooo.......oooo.....ooooo..ooo.....ooo....ooo.ooo........ccccc.........ccc.....cccc.ccc.....cccc.ccccccccccc..............","..ooooo.....ooooo.......ooo..ooo....oooo....ooooooo.........cccc.....cc..ccc.....ccc..cccc....ccc..cccc.....................","...ooooooooooooo...oo...ooo..ooooo.ooooo....oooooo..........cccccccccccc.ccccc.ccccc..ccccc.ccccc...cccc..ccc...............","....ooooooooooo...ooooooooo..ooooooooooo.....oooo............ccccccccccc..ccccccccc...ccccccccccc...ccccccccc...............",".....ooooooooo.....ooooooo....oooooooooo.....oooo.............cccccccc.....ccccccc.....cccccc.ccc....ccccccc................",".............................................ooo............................................................................","............................................oooo............................................................................","..........................................ooooo................................................................___________..",".........................................ooooo.................................................................___________..",".........................................oooo..............................................................................."]}};
+// ── Utilidades: todo es función del tiempo `t`, como un `with_animation` de GPUI. ──
+const TAU=Math.PI*2,clamp=(v,a=0,b=1)=>Math.min(b,Math.max(a,v)),lerp=(a,b,t)=>a+(b-a)*t;
+const seg=(t,a,b)=>clamp((t-a)/(b-a)),out=p=>1-(1-p)**3,inout=p=>p*p*(3-2*p);
+const spring=p=>p>=1?1:1-Math.exp(-6*p)*Math.cos(9*p);
+const hash=(i,k=0)=>{const s=Math.sin(i*127.1+k*311.7)*43758.5453;return s-Math.floor(s)};
+const K={};
+function readColors(){const probe=document.createElement('canvas').getContext('2d',{willReadFrequently:true}),el=document.createElement('i');document.body.append(el);
+  for(const k of ['disc','fur','ears','tuft','brow','muzzle','nose','eyes','osdy','code','cur','cyan','white','panel','city','city2']){el.style.color=`var(--k-${k})`;probe.fillStyle=getComputedStyle(el).color;probe.fillRect(0,0,1,1);K[k]=[...probe.getImageData(0,0,1,1).data].slice(0,3)}el.remove()}
+const ink=(k,a=1)=>`rgba(${K[k]},${clamp(a)})`;
+const mix=(a,b,t,al=1)=>`rgba(${K[a].map((v,i)=>Math.round(lerp(v,K[b][i],t)))},${clamp(al)})`;
+function halo(c,x,y,r,k,a){if(a<=.003||r<=0)return;const g=c.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,ink(k,a));g.addColorStop(.35,ink(k,a*.42));g.addColorStop(.7,ink(k,a*.1));g.addColorStop(1,ink(k,0));c.fillStyle=g;c.fillRect(x-r,y-r,2*r,2*r)}
+// Reposo: respiración del cursor y parpadeos, con los mismos ritmos de banner.rs.
+const breath=i=>i<1.5?1:.6+.4*Math.cos(TAU*(i-1.5)/2.8);
+const blinkAt=i=>{const s=i%10;return s>4.85&&s<5};
+const winkAt=i=>i%10>9.3;
+// ── 02 · La ciudad lo arma ── una sola medida de píxel para todo
+const DURATION=3;
+const FACE_INK=['disc','fur','ears','tuft','brow','muzzle','nose','eyes'];
+const FACE=[];BRAND.grids.face.forEach((r,y)=>[...r].forEach((v,x)=>{if(v!=='.')FACE.push([x,y,+v])}));
+const RIMS=new Set(FACE.filter(([x,y])=>[[1,0],[-1,0],[0,1],[0,-1]].some(([a,b])=>(BRAND.grids.face[y+b]?.[x+a]??'.')==='.')).map(([x,y])=>x+','+y));
+const WORD=[];BRAND.grids.word.forEach((r,y)=>[...r].forEach((v,x)=>{if(v!=='.')WORD.push([x,y,v==='o'?'osdy':v==='c'?'code':'cur'])}));
+const WROWS=BRAND.grids.word.length;
+function plan(W,show){const two=W<640&&show.text,c=two?Math.max(3,Math.min(5,Math.floor((W-24)/72))):Math.max(3,Math.min(6,Math.floor((W-40)/138)));
+  const moon=show.logo?2:0,rail=show.logo?49:41,word=rail+6,rows=show.text?word+(two?WROWS*2+1:WROWS)+1:rail+5;return{two,c,moon,rail,word,rows}}
+let city,cityKey='';
+function build(W,P){const key=W+':'+P.c+':'+P.rail;if(key===cityKey)return city;cityKey=key;
+  const n=Math.ceil(W/P.c),mid=n/2,far=[],near=[],wins=[],R=P.rail;
+  for(let x=-2,i=0;x<n;i++){const w=6+Math.floor(hash(i,21)*8),e=Math.abs(x+w/2-mid)/mid;far.push([x,w,Math.round(Math.min(R-6,8+9*hash(i,22)+18*e*e))]);x+=w}
+  for(let x=-3,i=0;x<n;i++){const w=9+Math.floor(hash(i,31)*9),d=Math.abs(x+w/2-mid),e=d/mid,h=Math.round(d<22?7+5*hash(i,32):Math.min(R-5,9+9*hash(i,32)+15*e));near.push([x,w,h,hash(i,33)>.72]);
+    for(let r=2;r<h-1;r+=3)for(let q=2;q<w-1;q+=3)if(hash(i*97+r*13+q,34)>.42)wins.push([x+q,R-h+r,['cur','code','cyan','osdy'][Math.floor(hash(i*7+r+q,35)*4)],hash(i*3+r*5+q,36)]);x+=w+(hash(i,37)>.7?2:0)}
+  return city={n,mid,far,near,wins,tower:Math.round(mid+Math.min(mid*.55,58))}}
+const TRAIN=['.#############','##############','#w#ww#ww#ww#w#','##############','=============='];
+const SCENE={height:(W,show)=>{const P=plan(W,show);return P.rows*P.c},
+draw(x2,W,H,t,idle,show){const P=plan(W,show),{c,rail:R}=P,C=build(W,P),time=t+idle;
+  const px=(x,y,w,h,col)=>{x2.fillStyle=col;x2.fillRect(Math.round(x),Math.round(y),w,h)};
+  const edge=x=>inout(clamp(Math.min(x,W-x)/(W*.16)));
+  // Cielo: resplandor y estrellas de un píxel
+  halo(x2,W/2,R*c,Math.min(W*.5,R*c*1.25),'code',.2*seg(t,.1,1));
+  for(let i=0;i<70;i++){const a=(.25+.75*hash(i,4))*(.55+.45*Math.sin(time*(1+2*hash(i,5))+i))*seg(t,hash(i,6)*.5,.3+hash(i,6)*.5),sx=hash(i,1)*W,sy=hash(i,2)*R*c*.72;px(Math.round(sx/c)*c,Math.round(sy/c)*c,Math.ceil(c/2),Math.ceil(c/2),ink(i%4?'brow':'cyan',a*edge(sx)*.8))}
+  const mx=Math.round(W/2-20*c),my=P.moon*c,rise=(x,len)=>Math.round(len*out(seg(t,Math.abs(x-C.mid)/C.mid*.28,.38+Math.abs(x-C.mid)/C.mid*.28)));
+  // Edificios lejanos
+  for(const [x,w,h] of C.far){const k=rise(x,h);px(x*c,(R-k)*c,w*c,k*c,ink('city',.95*edge((x+w/2)*c)))}
+  // El mapache se arma con las luces de las ventanas
+  if(show.logo){const full=seg(t,1.5,1.9),cxm=mx+20*c,cym=my+20*c;halo(x2,cxm,cym,34*c,'osdy',.34*full);
+    const wink=(t>2.42&&t<2.82)||winkAt(idle),shut=blinkAt(idle),flash=Math.sin(Math.PI*seg(t,1.62,2.02)),flying=[];
+    for(let i=0;i<FACE.length;i++){let [gx,gy,v]=FACE[i];const start=.42+.72*(1-gy/40)+.2*hash(i,11),e=seg(t,start,start+.42);if(e<=0)continue;
+      if(e<1){flying.push([gx,gy,v,i,e]);continue}
+      if(v===7&&(shut||(wink&&gx<20)))v=0;if(((shut&&gy===23)||(wink&&gy===24))&&gx>=11&&gx<=14)v=7;if(shut&&gy===23&&gx>=25&&gx<=28)v=7;
+      const age=t-start-.42,hit=Math.max(1-age/.16,0),band=flash*Math.exp(-(((gx+gy-lerp(-6,86,seg(t,1.62,2.02)))/5)**2)),rim=RIMS.has(gx+','+gy);
+      px(mx+gx*c,my+gy*c,c,c,mix(rim?'code':FACE_INK[v],'white',Math.max(hit*.85,band*.7)))}
+    this.fly=()=>{for(const [gx,gy,v,i,e] of flying){const w=C.wins[Math.floor(hash(i,12)*C.wins.length)]||[C.mid,R],q=inout(e),sx=lerp(C.mid,w[0],Math.min(1,52/Math.max(1,Math.abs(w[0]-C.mid)))),X=lerp(sx*c,mx+gx*c,q),Y=lerp(w[1]*c,my+gy*c,q)-Math.sin(Math.PI*q)*c*(5+9*hash(i,13)),s=e<.12?c*.6:c;
+      px(X+(hash(i,14)-.5)*c*3*(1-q),Y,s,s,e<.75?ink(w[2]||'cur',.95):mix(w[2]||'cur',FACE_INK[v],(e-.75)*4))}}}
+  // Edificios cercanos y ventanas
+  for(const [x,w,h,ant] of C.near){const k=rise(x,h),a=edge((x+w/2)*c);px(x*c,(R-k)*c,w*c,k*c,ink('panel'));px(x*c,(R-k)*c,w*c,k*c,ink('city2',.8*a));px(x*c,(R-k)*c,w*c,c,ink('osdy',.3*a));if(ant&&k===h){px((x+3)*c,(R-k-4)*c,c,4*c,ink('city2',a));px((x+3)*c,(R-k-5)*c,c,c,ink('cur',a*(Math.sin(time*2+x)>0?1:.35)))}}
+  for(const [x,y,k,h] of C.wins){const on=seg(t,.28+h*.45,.34+h*.45),off=idle>1&&Math.sin(idle*.35+h*60)>.9;if(on)px(x*c,y*c,c,c,ink(k,(off?.18:.92)*on*edge(x*c)))}
+  // Torre de Tokio, como en el banner: patas abiertas, dos miradores y antena
+  {const top=39,k=rise(C.tower,top),a=edge(C.tower*c);for(let r=0;r<k;r++){const y=(R-1-r)*c,half=r>31?0:r>24?1:r>14?2:r>8?3:r>4?4:r>1?5:6,deck=r===10||r===11||r===24;
+    const at=(x,w,k2,al)=>px((C.tower+x)*c,y,w*c,c,ink(k2,al*a));if(half<2)at(-half,2*half+1,'cur',1);else if(deck)at(-half-1,2*half+3,'white',.9);else{at(-half,2*half+1,'city',1);const leg=r<9?2:1;at(-half,leg,'cur',1);at(half-leg+1,leg,'cur',1);if(r%3===0)at(-half,2*half+1,'code',.9)}}
+    if(k===top)halo(x2,(C.tower+.5)*c,(R-top)*c,5*c,'cur',.5*a*(.6+.4*Math.sin(time*2.2)))}
+  if(show.logo)this.fly();
+  // Vía
+  const railW=out(seg(t,.1,.6))*W/2;for(let x=Math.floor((W/2-railW)/c);x*c<W/2+railW;x++){const a=edge(x*c);px(x*c,R*c,c,c,ink('brow',.85*a));if(x%14===0){px(x*c,(R+1)*c,c,c*2,ink('ears',.8*a))}}
+  // El tren pasa y descarga las letras
+  if(show.text){const tw=124*c,wx=P.two?0:Math.round((W-tw)/2),pos=([gx,gy,k])=>P.two?(gx<58?[Math.round((W-56*c)/2)+(gx-2)*c,(P.word+gy)*c]:[Math.round((W-67*c)/2)+(gx-57)*c,(P.word+WROWS+1+gy)*c]):[wx+gx*c,(P.word+gy)*c];
+    const len=3*15*c,x0=-c,x1=Math.min(W-2*c,P.two?W-2*c:wx+tw+16*c),T0=1.15,T1=2.55,head=lerp(x0,x1,1-(1-seg(t,T0,T1))**2);
+    for(let i=0;i<WORD.length;i++){const g=WORD[i],[X,Y]=pos(g),pass=T0+(T1-T0)*(1-Math.sqrt(clamp(1-(X+6*c-x0)/(x1-x0)))),row=(Y/c-R)/(P.rows-R),d=pass+(1-row)*.1,e=seg(t,d,d+.2+.14*row);if(e<=0)continue;const y=lerp((R+1)*c,Y,e*e),hit=e<1?.55:Math.max(0,1-(t-d-.34)/.2);
+      if(g[2]==='cur'){px(X,y,c,c,mix('cur','white',hit*.7,breath(idle)))}else px(X,y,c,c,mix(g[2],'white',hit*.7))}
+    if(t>T0)for(let k=0;k<3;k++)TRAIN.forEach((r,y)=>[...r].forEach((v,x)=>{if(v==='.'||(v==='.'&&k))return;const X=Math.round((head-(k*15+x+1)*c)/c)*c;if(X<-c||X>W)return;const first=k===0,col=v==='w'?'cur':v==='='?'code':'muzzle';let mirror=r[13-x]; // el morro mira a la derecha
+      if(first&&y===0&&x===0)return;px(X,(R-5+y)*c,c,c,ink(col))}));
+    const beam=seg(t,T0,T0+.2)*(1-seg(t,2.3,2.7)*.6);if(beam>0)halo(x2,head+c*2,(R-2.5)*c,12*c,'cur',.55*beam)}
+}};
+// ── Reproductor. El redactor no espera a la animación: está activo desde el primer cuadro. ──
+const $=s=>document.querySelector(s),stage=$('#stage'),cx2=stage.getContext('2d'),prefers=matchMedia('(prefers-reduced-motion: reduce)');
+let t=0,speed=1,last=0,raf=0,held=false,calm=prefers.matches,W=0,H=0,top0=0,full=0,show={logo:true,text:true};
+function paint(){const dpr=Math.min(2,devicePixelRatio||1);if(!W)return;
+  cx2.setTransform(dpr,0,0,dpr,0,0);cx2.clearRect(0,0,W,full);cx2.translate(0,top0);
+  const now=calm?DURATION:t;SCENE.draw(cx2,W,H,Math.min(now,DURATION),Math.max(0,now-DURATION),show,dpr,top0);
+  $('#scrub').value=Math.min(now,DURATION);const s=n=>n.toFixed(2).replace('.',',');const txt=calm?'Composición final':`${s(Math.min(now,DURATION))} / ${s(DURATION)} s`;if($('#clock').value!==txt)$('#clock').value=txt}
+let shown=0;
+function frame(now){raf=0;if(calm||held||document.hidden||$('#hero').hidden)return;
+  t+=clamp((now-last)/1000,0,.05)*speed;last=now;
+  if(t<DURATION||now-shown>=32){shown=now;paint()} // en reposo, 30 cuadros por segundo
+  raf=requestAnimationFrame(frame)}
+function run(){cancelAnimationFrame(raf);raf=0;last=performance.now();paint();if(!calm&&!held&&!document.hidden)raf=requestAnimationFrame(frame)}
+function size(){const dpr=Math.min(2,devicePixelRatio||1),w=$('#hero').clientWidth;if(!w)return;W=w;H=Math.round(SCENE.height(W,show));$('#room').style.height=H+'px';full=$('#hero').clientHeight;top0=$('#room').offsetTop;stage.width=Math.round(W*dpr);stage.height=Math.round(full*dpr);paint()}
+function restart(){t=0;held=false;$('#hero').hidden=false;$('#log').hidden=true;$('#log').replaceChildren();size();run()}
+function setCalm(on){calm=on;$('#calm').setAttribute('aria-pressed',on);$('#calm').textContent='Movimiento reducido: '+(on?'sí':'no');$('#replay').textContent=on?'Volver al inicio':'Repetir';$('#scrub').disabled=on;if(!on)t=0;held=false;run()}
+const press=(b,sel)=>document.querySelectorAll(sel).forEach(o=>o.setAttribute('aria-pressed',o===b));
+$('#scrub').max=DURATION;
+$('#replay').onclick=restart;
+$('#scrub').oninput=e=>{held=true;t=+e.target.value;paint()};
+$('#calm').onclick=()=>setCalm(!calm);
+prefers.addEventListener('change',e=>setCalm(e.matches));
+document.querySelectorAll('[data-speed]').forEach(b=>b.onclick=()=>{speed=+b.dataset.speed;press(b,'[data-speed]');if(!calm)restart()});
+document.querySelectorAll('[data-show]').forEach(b=>b.onclick=()=>{const v=b.dataset.show;show={logo:v!=='text',text:v!=='logo'};press(b,'[data-show]');restart()});
+document.querySelectorAll('[data-tone]').forEach(b=>b.onclick=()=>{document.documentElement.dataset.theme=b.dataset.tone;press(b,'[data-tone]');readColors();paint()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)run()});
+$('#text').oninput=e=>{$('#send').disabled=!e.target.value.trim()};
+$('#text').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#composer').requestSubmit()}};
+$('#composer').onsubmit=e=>{e.preventDefault();const v=$('#text').value.trim();if(!v)return;const li=document.createElement('li');li.textContent=v;$('#log').append(li);$('#log').hidden=false;$('#hero').hidden=true;$('#text').value='';$('#send').disabled=true;$('#text').focus()};
+new ResizeObserver(size).observe($('#hero'));
+readColors();size();setCalm(calm);
+</script>
+</body>
+</html>

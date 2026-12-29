@@ -1,0 +1,28 @@
+{
+  "title": "Inicio del agente · animación del logo",
+  "brief": "Tres direcciones para la animación del logo y el nombre al abrir un agente vacío: más elaboradas y vistosas que la actual, con el mapache y las letras originales, y sin retrasar el redactor.",
+  "feature": "odd/tasks/office-team-picker.md",
+  "artboards": [
+    {
+      "file": "01-neon-sobre-asfalto.html",
+      "title": "Neón sobre asfalto",
+      "tradeoff": "La luz dibuja cada contorno, el rótulo se enciende y queda reflejado en el suelo mojado. Es la más elegante y cercana al banner; el reflejo por franjas es lo más costoso de pintar y las letras quedan menos sólidas.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-la-ciudad-lo-arma.html",
+      "title": "La ciudad lo arma",
+      "tradeoff": "Las luces de las ventanas vuelan para formar al mapache y el tren del banner descarga las letras. Cuenta más historia y es la más directa de llevar a la app, que ya pinta píxeles; ocupa más alto y el nombre queda pixelado.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-eclipse-orbital.html",
+      "title": "Eclipse orbital",
+      "tradeoff": "Dos cometas trazan el anillo, el logo encaja por capas dentro de un eclipse y las letras salen de detrás. Es la más cinematográfica; separa «Osdy» y «Code» a los lados del logo y luce menos en paneles estrechos, donde el nombre baja.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}
