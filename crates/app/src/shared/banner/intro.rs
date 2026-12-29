@@ -1,6 +1,6 @@
-//! The two openings of an empty agent: a pair of comets that assemble the
-//! raccoon ([`Intro::Orbit`]) and its chase inside a terminal
-//! ([`Intro::Terminal`]). Both end as the plain header: badge on the left,
+//! The two openings: an empty agent's pair of comets that assemble the
+//! raccoon ([`Intro::Orbit`]) and a new terminal pane's chase inside a
+//! terminal window ([`Intro::Terminal`]). Both end as the plain header: badge on the left,
 //! wordmark on the right, the orbit turning and the cursor pulsing.
 //!
 //! Every frame is a pure function of the elapsed seconds, so the caller owns
@@ -27,7 +27,7 @@ use pen::{Lids, Pen, moved};
 use ring::{Ring, Spot, spot};
 use terminal::Terminal;
 
-/// How an agent's header opens.
+/// How a pane opens: an agent with `Orbit`, a terminal with `Terminal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intro {
     Orbit,

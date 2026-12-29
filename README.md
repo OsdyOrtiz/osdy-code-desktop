@@ -121,7 +121,7 @@ Click the **New Folder** icon in the explorer toolbar or press ⌘⇧N (Ctrl+Shi
 
 ### Terminal panes — Your login shell, in a real PTY
 
-Your login shell in a real PTY (alacritty_terminal) with the Gentleman colors; ⌘⇧T opens a terminal tab.
+Your login shell in a real PTY (alacritty_terminal) with the Gentleman colors; ⌘⇧T opens a terminal tab. A new terminal opens with the raccoon chasing its cursor over the Osdy Code letters, for under five seconds: the shell is already running underneath, and typing, clicking or scrolling clears it at once. Reduced motion and very small panes skip it.
 
 Ctrl+C still interrupts, and pressed twice within 700 ms at an idle prompt it also closes the pane, as ⌘W does: the first press shows "Press ⌃C again to close" in the pane's corner while the second would close it. Nothing running is ever closed on: a press that stops a command (`sleep 30`) never arms the close, any other key in between starts over, and holding the key doesn't count. The idle check asks the system: on macOS and Linux the shell must own the terminal's foreground and still be the shell (not `exec`'d into `tmux` or an editor; background jobs `&` don't count, as for ⌘W); on Windows it must have no child processes. A terminal on another backend (WSL, a command) can't be checked from here, so there Ctrl+C only interrupts.
 

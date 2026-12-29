@@ -37,6 +37,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::platform::shell_idle::ShellIdle;
+use crate::shared::banner::{self, BannerConfig, intro::Intro};
 use crate::shared::pane::{PaneItem, PaneKind};
 use crate::shared::ui;
 use tee::{Output, TeePty};
@@ -45,6 +46,27 @@ use tee::{Output, TeePty};
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 1.3;
 const PADDING: f32 = 10.;
+
+/// Seconds into the raccoon's opening when it starts to fade, and when the
+/// terminal is clear again.
+const OPENING_FADES: f32 = 4.2;
+const OPENING_ENDS: f32 = 4.7;
+/// Room in px the opening needs above its layout box, for its window's bar.
+const OPENING_TOP: f32 = 56.;
+
+/// The raccoon's antics over a terminal that was just opened. They play once
+/// and leave early as soon as the terminal is used.
+struct Opening {
+    config: BannerConfig,
+    /// When it was first drawn: a terminal opened out of sight waits.
+    started: Option<Instant>,
+}
+
+/// The opening's opacity `elapsed` seconds in; `None` once it is over.
+fn opening_opacity(elapsed: f32) -> Option<f32> {
+    let left = (OPENING_ENDS - elapsed) / (OPENING_ENDS - OPENING_FADES);
+    (left > 0.).then_some(left.min(1.))
+}
 
 /// The terminal's font size: its own chosen size at the interface zoom,
 /// independent of the interface font size (which sets the rem).
@@ -191,6 +213,7 @@ pub struct TerminalView {
     double_interrupt: DoubleInterrupt,
     /// Counts the close hints shown, so each one runs its own fade.
     close_hints: u64,
+    opening: Option<Opening>,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -409,6 +432,10 @@ impl TerminalView {
             shell_idle,
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
+            opening: Some(Opening {
+                config: banner::read_config(&pi_rpc::resolve_homes().config),
+                started: None,
+            }),
         }
     }
 
@@ -598,6 +625,7 @@ impl TerminalView {
     }
 
     fn send_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.opening = None;
         if self.exited {
             return;
         }
@@ -798,6 +826,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.opening = None;
         window.focus(&self.focus_handle, cx);
         let (point, side) = self.grid_point(event.position);
         let mut term = self.term.lock();
@@ -851,6 +880,9 @@ impl TerminalView {
             return;
         }
         self.scroll_accum -= lines as f32 * line_height;
+        if self.opening.take().is_some() {
+            cx.notify();
+        }
         let mode = *self.term.lock().mode();
         if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) {
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);
@@ -870,6 +902,56 @@ impl TerminalView {
             self.term.lock().scroll_display(Scroll::Delta(lines));
             cx.notify();
         }
+    }
+
+    /// The opening's current frame, centered over the grid. It never takes
+    /// the mouse or the keyboard, and stays away with reduced motion, from a
+    /// shell that didn't start and from a pane too small for it.
+    fn render_opening(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let opening = self.opening.as_mut()?;
+        if cx.reduce_motion() || self.error.is_some() || self.exited {
+            self.opening = None;
+            return None;
+        }
+        let next_frame = canvas(
+            |_, window, _| ui::request_animation_frame(window),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
+        let veil = div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .child(next_frame);
+        // Nothing is measured before the first layout.
+        let Some(pane) = self.geometry.borrow().layout else {
+            return Some(veil);
+        };
+        let width = f32::from(pane.width);
+        let (w, h) = Intro::Terminal.size(opening.config, width);
+        if w == 0. || w > width || h + OPENING_TOP > f32::from(pane.height) {
+            self.opening = None;
+            return None;
+        }
+        let elapsed = opening
+            .started
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_secs_f32();
+        let Some(opacity) = opening_opacity(elapsed) else {
+            self.opening = None;
+            return None;
+        };
+        Some(
+            veil.flex()
+                .items_center()
+                .justify_center()
+                .pt(px(OPENING_TOP))
+                .opacity(opacity)
+                .debug_selector(|| "terminal-opening".into())
+                .child(Intro::Terminal.render(opening.config, width, elapsed)),
+        )
     }
 
     /// Pixel bounds of the cursor cell, for IME candidate windows.
@@ -939,6 +1021,7 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked = (!new_text.is_empty()).then(|| new_text.to_string());
+        self.opening = None;
         cx.notify();
     }
 
@@ -1294,6 +1377,7 @@ impl Render for TerminalView {
         let geometry = self.geometry.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
+        let opening = self.render_opening(cx);
 
         let grid = canvas(
             move |bounds, _window, _cx| {
@@ -1338,6 +1422,7 @@ impl Render for TerminalView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_event))
             .child(grid)
+            .children(opening)
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -1386,11 +1471,92 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Geometry, Listener, SizeOwner, TermDims, build_frame};
+    use super::{
+        BannerConfig, Geometry, Listener, OPENING_ENDS, OPENING_FADES, Opening, SizeOwner,
+        TermDims, TerminalView, TestPty, build_frame, opening_opacity,
+    };
     use alacritty_terminal::index::Side;
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
-    use gpui_kit::{point, px, size};
+    use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, gpui, point, px, size};
+    use std::time::{Duration, Instant};
+
+    /// A terminal without a shell in a 1000 × 700 window, its opening `ago`
+    /// seconds in.
+    fn opened(
+        ago: f32,
+        still: bool,
+        cx: &mut TestAppContext,
+    ) -> (Entity<TerminalView>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(still);
+            cx.set_global(TestPty);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TerminalView::new(std::env::temp_dir(), None, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        view.update(cx, |view, cx| {
+            // Whatever the user's `banner.json` says.
+            view.opening = Some(Opening {
+                config: BannerConfig::default(),
+                started: Instant::now().checked_sub(Duration::from_secs_f32(ago)),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn playing(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        cx.debug_bounds("terminal-opening").is_some()
+    }
+
+    #[test]
+    fn the_opening_fades_out_and_ends() {
+        assert_eq!(opening_opacity(0.), Some(1.));
+        assert_eq!(opening_opacity(OPENING_FADES), Some(1.));
+        let half = opening_opacity((OPENING_FADES + OPENING_ENDS) / 2.).unwrap();
+        assert!((half - 0.5).abs() < 0.01);
+        assert_eq!(opening_opacity(OPENING_ENDS), None);
+    }
+
+    #[gpui::test]
+    fn a_new_terminal_plays_the_opening_until_it_is_used(cx: &mut TestAppContext) {
+        let (view, cx) = opened(0., false, cx);
+        assert!(playing(cx));
+        assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0);
+        view.update(cx, |view, cx| view.input(b"l".to_vec(), cx));
+        assert!(!playing(cx), "typing clears it");
+
+        let (_, cx) = opened(0., false, cx);
+        assert!(playing(cx));
+        cx.simulate_click(point(px(500.), px(300.)), Modifiers::default());
+        assert!(!playing(cx), "a click clears it");
+    }
+
+    #[gpui::test]
+    fn the_opening_leaves_by_itself_and_asks_for_no_more_frames(cx: &mut TestAppContext) {
+        let (view, cx) = opened(OPENING_ENDS, false, cx);
+        assert!(!playing(cx));
+        assert!(view.read_with(cx, |view, _| view.opening.is_none()));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    }
+
+    #[gpui::test]
+    fn reduced_motion_or_a_small_pane_skips_the_opening(cx: &mut TestAppContext) {
+        let (_, cx) = opened(0., true, cx);
+        assert!(!playing(cx));
+        let (_, cx) = opened(0., false, cx);
+        assert!(playing(cx));
+        cx.simulate_resize(size(px(1000.), px(150.)));
+        cx.update(|window, _| window.refresh());
+        assert!(!playing(cx));
+    }
 
     fn term_with(bytes: &[u8]) -> Term<Listener> {
         let (tx, _rx) = async_channel::unbounded();

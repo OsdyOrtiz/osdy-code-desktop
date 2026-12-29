@@ -966,7 +966,7 @@ impl SessionView {
         let version = env!("CARGO_PKG_VERSION");
         let needs_sign_in =
             self.backend.is_ready() && self.models.loaded && self.models.available.is_empty();
-        let (config, intro) = (self.banner, self.intro);
+        let (config, intro) = (self.banner, crate::shared::banner::intro::Intro::Orbit);
         let width = self.pane_width.get();
         let (w, h) = intro.size(config, width);
         // The opening plays over the whole pane and above its box: the slot
@@ -2892,7 +2892,7 @@ impl SessionView {
 /// Asks for the opening's next frame: each one while it plays, then the slower
 /// ones of every live indicator. None with reduced motion.
 fn intro_frames(elapsed: Duration) -> impl IntoElement {
-    /// Both openings have settled into their idle by then.
+    /// The opening has settled into its idle by then.
     const SETTLED: Duration = Duration::from_secs(4);
     canvas(
         move |_, window, cx| {
