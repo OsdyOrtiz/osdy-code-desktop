@@ -190,6 +190,7 @@ mod tests {
         // With arguments the profiles command works over RPC.
         assert_eq!(classify("/gentle:profiles export mine"), Submit::Prompt);
         assert_eq!(classify("/gentle:doctor"), Submit::Prompt);
+        assert_eq!(classify("/gentle:tower"), Submit::Prompt);
         assert_eq!(classify("/unknown-thing"), Submit::Prompt);
         assert_eq!(classify("hello /compact"), Submit::Prompt);
     }

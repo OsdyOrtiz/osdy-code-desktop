@@ -19,8 +19,6 @@ pub enum Screen {
     /// The review screen, a modal over the window: the selected change's
     /// diff beside the repository's changes.
     Changes,
-    /// Gentle Tower, in a tab of its own instead of the system browser.
-    Tower,
 }
 
 /// The native screen for a typed or picked slash command. `text` is what
@@ -41,13 +39,13 @@ pub fn route(text: &str) -> Option<Screen> {
         "gentle:profiles" if args.is_empty() => Screen::Profiles,
         "gentle:commands" => Screen::Palette,
         "gentle:changes" => Screen::Changes,
-        "gentle:tower" => Screen::Tower,
         _ => return None,
     })
 }
 
 /// Commands that do nothing useful over RPC and have no native screen yet,
-/// plus `gentle-ui:event`, the app's channel to its generative UI extension:
+/// plus `gentle:tower`, which Osdy Office replaces here, and
+/// `gentle-ui:event`, the app's channel to its generative UI extension:
 /// hidden from the palette and the composer's `/` menu. `name` may carry a
 /// leading `/`; arguments are ignored.
 pub fn hidden(name: &str) -> bool {
@@ -60,6 +58,7 @@ pub fn hidden(name: &str) -> bool {
             | "gentle:voice"
             | "gentle:music"
             | "gentle:panel"
+            | "gentle:tower"
             | "history"
             | "gentle-ui:event"
     )
@@ -146,6 +145,7 @@ mod tests {
         let backend = vec![
             ("gentle:doctor".to_string(), "Doctor".to_string()),
             ("history".to_string(), "hidden".to_string()),
+            ("gentle:tower".to_string(), "hidden".to_string()),
         ];
         let menu = menu(&app, &feed, &backend);
         let rows: Vec<(&str, &str, bool)> = menu
@@ -202,7 +202,6 @@ mod tests {
         assert_eq!(route("gentle:profiles"), Some(Screen::Profiles));
         assert_eq!(route("gentle:commands"), Some(Screen::Palette));
         assert_eq!(route("gentle:changes"), Some(Screen::Changes));
-        assert_eq!(route("gentle:tower"), Some(Screen::Tower));
     }
 
     #[test]
@@ -251,6 +250,7 @@ mod tests {
             "gentle:music",
             "gentle:music next",
             "gentle:panel",
+            "gentle:tower",
             "history",
             "gentle-ui:event",
             "/gentle-ui:event {\"id\":\"ui-1\"}",
@@ -288,6 +288,7 @@ mod tests {
             "gentle:voice",
             "gentle:music",
             "gentle:panel",
+            "gentle:tower",
             "history",
         ] {
             assert_eq!(route(name), None, "{name}");

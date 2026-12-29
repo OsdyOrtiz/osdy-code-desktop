@@ -543,7 +543,6 @@ impl Workspace {
             PaneKind::File => factories.file,
             PaneKind::History => factories.history,
             PaneKind::Canvas => factories.canvas,
-            PaneKind::Tower => factories.tower,
             PaneKind::Browser => factories.browser,
             PaneKind::Office => factories.office,
             PaneKind::Agent => None,
@@ -558,7 +557,6 @@ impl Workspace {
                                 PaneKind::File => "File",
                                 PaneKind::History => "Git",
                                 PaneKind::Canvas => "Canvas",
-                                PaneKind::Tower => "Tower",
                                 PaneKind::Office => "Osdy Office",
                                 PaneKind::Browser => "Browser",
                                 _ => "Terminal",
@@ -762,7 +760,6 @@ impl Workspace {
             | PaneKind::File
             | PaneKind::History
             | PaneKind::Canvas
-            | PaneKind::Tower
             | PaneKind::Office
             | PaneKind::Browser => self.new_factory_pane(kind, target, window, cx),
         }
@@ -771,7 +768,7 @@ impl Workspace {
     /// Pane `saved` of workspace `space`, in the folder it was saved in.
     /// When that folder is gone, an agent keeps it and says so (see
     /// `BackendStatus::FolderMissing`): its conversation never resumes
-    /// elsewhere. A terminal, Git or Tower pane, which holds nothing to
+    /// elsewhere. A terminal, Git or Office pane, which holds nothing to
     /// lose, opens in the workspace's folder and says so, still saved with
     /// its own.
     pub(super) fn restore_pane_in_space(
@@ -801,7 +798,6 @@ impl Workspace {
                             "pane",
                             t(match saved.kind {
                                 PaneKind::History => "Git pane",
-                                PaneKind::Tower => "Tower pane",
                                 PaneKind::Office => "Osdy Office pane",
                                 _ => "terminal",
                             }),
@@ -873,11 +869,6 @@ impl Workspace {
                 }
                 let cwd = opened_in(cx, window);
                 self.new_factory_pane_at(PaneKind::Office, cwd, &root, window, cx)?
-            }
-            PaneKind::Tower => {
-                PaneFactories::get(cx).tower.as_ref()?;
-                let cwd = opened_in(cx, window);
-                self.new_factory_pane_at(PaneKind::Tower, cwd, &root, window, cx)?
             }
             PaneKind::Browser => {
                 PaneFactories::get(cx).browser.as_ref()?;

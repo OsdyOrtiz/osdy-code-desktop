@@ -278,27 +278,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Install gentle-stream first." => "Instala gentle-stream primero.",
         "Couldn't delete {path}: {error}" => "No se pudo eliminar {path}: {error}",
         "Couldn't delete {path} in {label}." => "No se pudo eliminar {path} en {label}.",
-        "Couldn't find Gentle Shell's package folder in {label}." => {
-            "No se encontró la carpeta del paquete de Gentle Shell en {label}."
-        }
-        "Couldn't read Gentle Shell's version in {label}." => {
-            "No se pudo leer la versión de Gentle Shell en {label}."
-        }
-        "npx was not found next to Node.js or on the PATH." => {
-            "No se encontró npx junto a Node.js ni en el PATH."
-        }
-        "Couldn't find Gentle Shell's package folder." => {
-            "No se encontró la carpeta del paquete de Gentle Shell."
-        }
-        "Couldn't read Gentle Shell's version." => "No se pudo leer la versión de Gentle Shell.",
-        "Couldn't unpack the source: {error}" => "No se pudo extraer el código fuente: {error}",
-        "Gentle Shell {version}'s source has no web/tower." => {
-            "El código fuente de Gentle Shell {version} no incluye web/tower."
-        }
-        "The build finished without dist/index.html." => {
-            "La compilación terminó sin generar dist/index.html."
-        }
-        "Couldn't write into {path}: {error}" => "No se pudo escribir en {path}: {error}",
         "gentle-shell didn't start: {error}" => "No se pudo iniciar gentle-shell: {error}",
         "Pi lists no maestro server." => "Pi no muestra ningún servidor maestro.",
         "Java was installed, but it doesn't run." => "Java se instaló, pero no se puede ejecutar.",
@@ -430,26 +409,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Engram was installed, but another one runs: {reason}" => {
             "Engram se instaló, pero se ejecuta otra copia: {reason}"
-        }
-        // Gentle Tower.
-        "Couldn't start gentle-shell tower: {error}" => {
-            "No se pudo iniciar gentle-shell tower: {error}"
-        }
-        "no output" => "sin salida",
-        "no error output" => "sin salida de error",
-        "gentle-shell tower ended without serving. Is your Gentle Shell up to date?" => {
-            "gentle-shell tower terminó sin iniciar el servidor. ¿Está actualizado Gentle Shell?"
-        }
-        "Starting Gentle Tower…" => "Iniciando Gentle Tower…",
-        "Building Gentle Tower (a few minutes, once)…" => {
-            "Compilando Gentle Tower (tarda unos minutos y solo se hace una vez)…"
-        }
-        "This Gentle Shell came without Tower's web app" => {
-            "Esta instalación de Gentle Shell no incluye la app web de Tower"
-        }
-        "Gentle Tower didn't start" => "No se pudo iniciar Gentle Tower",
-        "Enable builds it from the same version's source on GitHub and adds it to your install. It takes a few minutes, once." => {
-            "Al activarla, se compila el código de la misma versión en GitHub y se agrega a tu instalación. Solo se hace una vez y tarda unos minutos."
         }
         // Gentle Shell and Pi update status.
         "Channel" => "Canal",

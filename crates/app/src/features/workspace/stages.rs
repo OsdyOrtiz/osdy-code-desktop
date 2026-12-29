@@ -1301,14 +1301,6 @@ impl Workspace {
                     office.set_shown(in_tab.contains(id) && !covered, window, cx)
                 });
             }
-            if pane.item.kind == PaneKind::Tower
-                && let Ok(tower) = pane.item.view.clone().downcast::<TowerView>()
-            {
-                let shown = in_tab.contains(id);
-                tower.update(cx, |tower, cx| {
-                    tower.set_shown(shown, other_views_covered, cx)
-                });
-            }
         }
         let shown: std::collections::HashSet<PaneId> = if other_views_covered {
             Default::default()

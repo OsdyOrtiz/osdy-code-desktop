@@ -74,8 +74,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Mira cada sesión de agente como una oficina isométrica"
         }
         "Osdy Office pane" => "panel de Osdy Office",
-        "Tower tab" => "Pestaña de Gentle Tower",
-        "Gentle Tower: every session as a floor" => "Gentle Tower: cada sesión es un piso",
         "New agent" => "Nuevo agente",
         "New terminal" => "Nueva terminal",
         "Rename" => "Cambiar nombre",
@@ -89,7 +87,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "An empty page in this workspace ({shortcut})" => {
             "Una página vacía en este espacio de trabajo ({shortcut})"
         }
-        "New tower tab" => "Nueva pestaña de Gentle Tower",
         "New workspace" => "Nuevo espacio de trabajo",
         "Delete" => "Eliminar",
         "Search workspaces…" => "Buscar espacios de trabajo…",
@@ -202,7 +199,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Agents are working here" => "Hay agentes trabajando aquí",
         "Agent" => "Agente",
         "Canvas" => "Lienzo",
-        "Tower" => "Gentle Tower",
         "New tab" => "Nueva pestaña",
         "{count} running" => "{count} en curso",
         "{count} waiting" => "{count} en espera",
@@ -313,7 +309,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "No se encontró la carpeta: {path}. En su lugar, se abrió el {pane} en {fallback}."
         }
         "Git pane" => "panel de Git",
-        "Tower pane" => "panel de Gentle Tower",
         "Quit Osdy Code?" => "¿Salir de Osdy Code?",
         "Quit anyway" => "Salir de todos modos",
         "{count} agent at work" => "{count} agente en marcha",
@@ -455,9 +450,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "An empty page you or the agent can drive ({shortcut})" => {
             "Una página vacía que puedes manejar tú o el agente ({shortcut})"
-        }
-        "Every session as a floor of its project's building: tasks, talk, artifacts, cost" => {
-            "Cada sesión es un piso en el edificio de su proyecto: tareas, conversaciones, artefactos y costos"
         }
         "New pane (tiled)" => "Nuevo panel (en mosaico)",
         "Same kind of pane, tiled beside the focused one ({shortcut})" => {

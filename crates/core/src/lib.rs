@@ -63,7 +63,6 @@ pub mod sessions;
 pub mod setup;
 pub mod text;
 pub mod tools;
-pub mod tower;
 pub mod transcript;
 pub mod transcript_markdown;
 pub mod typing_effects;

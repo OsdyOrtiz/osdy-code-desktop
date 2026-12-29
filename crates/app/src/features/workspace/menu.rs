@@ -202,7 +202,6 @@ impl Workspace {
         let terminal = weak.clone();
         let canvas = weak.clone();
         let browser = weak.clone();
-        let tower = weak.clone();
         let office = weak.clone();
         let new_space = weak.clone();
         let delete = weak.clone();
@@ -288,22 +287,6 @@ impl Workspace {
                         let _ = browser.update(cx, |this, cx| {
                             this.switch_workspace(index, window, cx);
                             this.open_browser_tab(window, cx);
-                        });
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(crate::shared::i18n::t("New tower tab"))
-                    .icon(Icon::new(IconName::Building2))
-                    .on_click(move |_, window, cx| {
-                        let _ = tower.update(cx, |this, cx| {
-                            // Gentle Tower is one tab per window: an open one
-                            // is revealed wherever it is; only a new one opens
-                            // in this workspace.
-                            let open = this.panes.values().any(|p| p.item.kind == PaneKind::Tower);
-                            if !open {
-                                this.switch_workspace(index, window, cx);
-                            }
-                            this.open_tower(window, cx);
                         });
                     }),
             )

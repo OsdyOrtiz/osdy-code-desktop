@@ -65,8 +65,6 @@ pub enum PaneKind {
     /// A whiteboard ([`crate::features::canvas::CanvasView`]); the pane's
     /// path is its file.
     Canvas,
-    /// Gentle Tower ([`crate::features::tower::TowerView`]).
-    Tower,
     /// Isometric offices for the desktop's agent sessions.
     Office,
     /// A workspace browser tab.
@@ -81,7 +79,6 @@ impl PaneKind {
             PaneKind::File => IconName::FileText,
             PaneKind::History => IconName::GitGraph,
             PaneKind::Canvas => IconName::PenTool,
-            PaneKind::Tower => IconName::Building2,
             PaneKind::Office => IconName::House,
             PaneKind::Browser => IconName::Globe,
         }
@@ -123,8 +120,6 @@ pub struct PaneFactories {
     pub history: Option<PaneFactory>,
     /// A canvas saved in a file.
     pub canvas: Option<PaneFactory>,
-    /// Gentle Tower for a folder.
-    pub tower: Option<PaneFactory>,
     pub office: Option<PaneFactory>,
     pub browser: Option<PaneFactory>,
 }

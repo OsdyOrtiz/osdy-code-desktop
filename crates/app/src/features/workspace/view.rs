@@ -1067,14 +1067,8 @@ pub(super) fn new_tab_menu(
     let item = |icon: IconName, label: &'static str, detail: &'static str, keys: &'static str| {
         PopupMenuItem::element(move |_, _| menu_row(icon, label, detail, keys))
     };
-    let (agent, terminal, canvas, browser, tower, office) = (
-        weak.clone(),
-        weak.clone(),
-        weak.clone(),
-        weak.clone(),
-        weak.clone(),
-        weak,
-    );
+    let (agent, terminal, canvas, browser, office) =
+        (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
     menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
         .item(
             item(
@@ -1122,17 +1116,6 @@ pub(super) fn new_tab_menu(
             )
             .on_click(move |_, window, cx| {
                 let _ = browser.update(cx, |this, cx| this.open_browser_tab(window, cx));
-            }),
-        )
-        .item(
-            item(
-                IconName::Building2,
-                crate::shared::i18n::t("Tower tab"),
-                crate::shared::i18n::t("Gentle Tower: every session as a floor"),
-                "",
-            )
-            .on_click(move |_, window, cx| {
-                let _ = tower.update(cx, |this, cx| this.open_tower(window, cx));
             }),
         )
         .item(

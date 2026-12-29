@@ -252,20 +252,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Stop the music and delete what this app installed" => {
             "Detiene la música y elimina lo que instaló la app"
         }
-        "Every open session as a floor of its project's building: tasks, talk, artifacts, cost and permissions. Gentle Shell 4.9.0 was published without Tower's web app; Enable downloads that version's source from GitHub and builds it into your install (needs a few minutes and an internet connection)." => {
-            "Cada sesión abierta ocupa un piso en el edificio de su proyecto: tareas, conversaciones, archivos generados, costos y permisos. Gentle Shell 4.9.0 salió sin la app web de Tower. Al activarla, se descarga el código de esa versión desde GitHub y se compila en tu instalación. Necesitas unos minutos y conexión a internet."
-        }
-        "Gentle Tower is ready: open it from the tab bar's + or with /gentle:tower (a Tower tab showing the error: Try again)." => {
-            "Gentle Tower está listo. Ábrelo con + en la barra de pestañas o con /gentle:tower. Si una pestaña de Tower muestra el error, vuelve a intentarlo."
-        }
-        "Looking for Gentle Shell…" => "Buscando Gentle Shell…",
-        "Gentle Shell not found" => "No se encontró Gentle Shell",
         "Ready" => "Listo",
-        "Web app missing in this Gentle Shell" => {
-            "Esta instalación de Gentle Shell no tiene la app web"
-        }
-        "Enable Gentle Tower" => "Activar Gentle Tower",
-        "Building Gentle Tower…" => "Compilando Gentle Tower…",
 
         // Notifications.
         "Notifications" => "Notificaciones",

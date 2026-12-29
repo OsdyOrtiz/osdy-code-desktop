@@ -19,6 +19,8 @@ mod store;
 mod tests;
 
 pub use gentle_core::workspaces::unique_name;
+#[cfg(test)]
+pub(crate) use store::load_from;
 pub use store::{load, save};
 
 /// One pane as saved: enough to build it again.

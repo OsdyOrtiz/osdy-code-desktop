@@ -41,7 +41,6 @@ mod shell_status;
 mod sign_ins;
 mod snapshot;
 mod theme;
-mod tower;
 mod typing_effects;
 mod typing_preview;
 mod upgrade;
@@ -110,8 +109,6 @@ pub struct SettingsView {
     maestro: maestro::Maestro,
     /// Music (gentle-stream): what was found, the job running and its log.
     music: music::Music,
-    /// Gentle Tower: whether its web app is there, building it.
-    tower: tower::Tower,
     /// Devices: the switches, what this machine has, an install running.
     devices: devices::Devices,
     /// Browser: the browsers found on this machine.
@@ -155,7 +152,6 @@ impl SettingsView {
         this.refresh_codegraph(cx);
         this.refresh_maestro(cx);
         this.refresh_music(cx);
-        this.refresh_tower(cx);
         this.refresh_devices(cx);
         this.refresh_browsers(cx);
         this.refresh_runs_on(cx);
@@ -259,7 +255,6 @@ impl SettingsView {
             codegraph: codegraph::Codegraph::default(),
             maestro: maestro::Maestro::default(),
             music: music::Music::default(),
-            tower: tower::Tower::default(),
             devices: devices::Devices::default(),
             browsers: browser::Browsers::default(),
             engram: upgrade::EngramUpdate::default(),

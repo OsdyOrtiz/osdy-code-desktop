@@ -269,7 +269,7 @@ Presentation utilities in the same module: `split_path` (prefix `~/a/b/` and lea
 | `scrim(id)` | 220 ms | `ease_out_quint` | `backdrop()` veil fading in | Behind a panel (`screen` already adds it). |
 | `veil(id)` | 220 ms | `ease_out_quint` | `popover_bg()` at 88 % fading in, no travel | The drop target: the agent tab while files are dragged over it. |
 | `pulse(el)` | 1400 ms, repeating at ~30 fps | `pulsating_between(0.35, 1.0)` | Breathes the opacity | Live indicators: running agent and tab dots. |
-| `spinner(size, color)` | 800 ms a turn, ~30 fps | linear | The `Loader` icon turning | Loads that stay on screen: expanded vertical tabs, running jobs, generative UI and Tower. |
+| `spinner(size, color)` | 800 ms a turn, ~30 fps | linear | The `Loader` icon turning | Loads that stay on screen: expanded vertical tabs, running jobs and generative UI. |
 | `shimmer(text, base, highlight)` | 2000 ms sweep, ~30 fps | smoothstep band | A highlight crossing the text | "Working…", "Thinking…", "Starting gentle-shell…". |
 | `orbit(color, radius)` | 2400 ms a lap, ~30 fps | linear | A short bright streak running clockwise round a rounded box, its tail fading; a radius past half the box runs a circle | Round the composer's action button while the agent works (`petal`, 3 px outside it; Bar's framed Stop by its corners, none for Prompt); round compact vertical tabs while their agents work (`accent`). |
 | `spring(t)` | — | — | Spring with ~3 % overshoot | Inside the animator for anything that opens. |
@@ -287,6 +287,8 @@ Guidelines:
 - **`spring` goes in the animator, not as easing**: GPUI's easing must stay within 0..=1 and the spring goes past 1 (`pop_in` applies it inside the closure).
 - **Move without pushing**: `appear`, `pop_in` and `appear_after` move with `.relative().top(..)`, which does not move flex siblings. Don't animate margins or sizes for an entrance. Since `.relative()` replaces the position, don't pass them an `.absolute()` element; wrap it instead.
 - **Paint-only effects**: large effects draw in a `canvas` with `window.paint_quad`; they take no input and do not change layout. The surge shake is applied as an offset of the window root with `request_animation_frame`, without wrapping it in an animation, because that would change the key of every inner element (`features/workspace/render.rs`). A `Task` with a timer of the same duration clears the state when it ends (`Workspace::play_surge`, `WelcomeView::enter`).
+
+In [Osdy Office](../crates/app/src/features/office/scene.rs), scale pixel art by whole physical pixels. With reduced motion, show characters at their destinations without animating the walk. Keep task counts and status visible independently of movement.
 
 ## Brand
 

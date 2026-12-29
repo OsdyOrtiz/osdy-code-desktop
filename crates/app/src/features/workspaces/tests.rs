@@ -457,3 +457,139 @@ fn legacy_hidden_file_is_unchanged_until_saved() {
     assert_eq!(load_from(&path), Some(state));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A saved pane or layout as builds with Gentle Tower wrote it.
+fn leaf(kind: &str) -> serde_json::Value {
+    serde_json::json!({"leaf": {"kind": kind, "cwd": "/tmp/project"}})
+}
+
+fn beside(first: serde_json::Value, second: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"split": {
+        "axis": "vertical", "ratio": 0.25, "first": first, "second": second
+    }})
+}
+
+/// A workspace whose tabs are `(layout, focused)`.
+fn space(tabs: &[(serde_json::Value, usize)], active: usize) -> serde_json::Value {
+    let tabs: Vec<_> = tabs
+        .iter()
+        .map(|(layout, focused)| {
+            serde_json::json!({"layout": layout, "pinned": false, "focused": focused})
+        })
+        .collect();
+    serde_json::json!({
+        "name": "project", "root": "/tmp/project", "tabs": tabs, "active_tab": active,
+        "last_active": 20, "sidebar_expanded": true
+    })
+}
+
+/// What a file with `spaces`, showing the one at `current`, loads and saves.
+fn reloaded(label: &str, current: usize, spaces: &[serde_json::Value]) -> serde_json::Value {
+    let mut file = workspace_groups_fixture();
+    file["current"] = current.into();
+    file["workspaces"] = spaces.into();
+    let mut written = workspace_groups_file(label, &file);
+    let workspaces = written["workspaces"].take();
+    file["workspaces"] = serde_json::Value::Null;
+    assert_eq!(written, file, "everything but the workspaces stays");
+    workspaces
+}
+
+#[test]
+fn a_saved_tower_becomes_the_office_in_its_place() {
+    // Tower was the window's only tab.
+    assert_eq!(
+        reloaded("tower-only", 0, &[space(&[(leaf("tower"), 0)], 0)]),
+        serde_json::json!([space(&[(leaf("office"), 0)], 0)])
+    );
+    // Among other tabs and inside a split: nothing else moves, wherever the
+    // selection was.
+    for (active, focused) in [(1, 0), (1, 1), (1, 2), (2, 1)] {
+        let tabs = |kind| {
+            [space(
+                &[
+                    (leaf("agent"), 0),
+                    (
+                        beside(leaf("agent"), beside(leaf(kind), leaf("terminal"))),
+                        focused,
+                    ),
+                    (leaf("history"), 0),
+                ],
+                active,
+            )]
+        };
+        assert_eq!(
+            reloaded("tower-split", 0, &tabs("tower")),
+            serde_json::json!(tabs("office"))
+        );
+    }
+}
+
+#[test]
+fn a_saved_tower_never_adds_a_second_office() {
+    let agent = || (leaf("agent"), 0);
+    let office = || (leaf("office"), 0);
+    let tower = || (leaf("tower"), 0);
+
+    // The Office there is stays; the tabs after the Tower that goes keep the
+    // selection, and a Tower shown in another workspace leaves it nearby.
+    assert_eq!(
+        reloaded(
+            "tower-office",
+            0,
+            &[
+                space(&[tower(), office(), agent()], 2),
+                space(&[agent(), tower()], 1),
+            ],
+        ),
+        serde_json::json!([space(&[office(), agent()], 1), space(&[agent()], 0)])
+    );
+    // The Tower on screen stays on screen, as the Office.
+    assert_eq!(
+        reloaded(
+            "tower-shown",
+            1,
+            &[
+                space(&[agent(), office()], 0),
+                space(&[agent(), tower()], 1)
+            ],
+        ),
+        serde_json::json!([space(&[agent()], 0), space(&[agent(), office()], 1)])
+    );
+    // A workspace with nothing else is kept, empty.
+    assert_eq!(
+        reloaded(
+            "tower-empty",
+            0,
+            &[space(&[office()], 0), space(&[tower()], 0)],
+        ),
+        serde_json::json!([space(&[office()], 0), space(&[], 0)])
+    );
+    // In one split, the panes beside the Tower that goes keep their places
+    // and their focus, or the focus passes to the Office.
+    for (focused, expected) in [(0, 0), (1, 2), (2, 1), (3, 2)] {
+        assert_eq!(
+            reloaded(
+                "tower-beside",
+                0,
+                &[space(
+                    &[(
+                        beside(
+                            beside(leaf("agent"), leaf("tower")),
+                            beside(leaf("terminal"), leaf("office")),
+                        ),
+                        focused,
+                    )],
+                    0,
+                )],
+            ),
+            serde_json::json!([space(
+                &[(
+                    beside(leaf("agent"), beside(leaf("terminal"), leaf("office"))),
+                    expected,
+                )],
+                0,
+            )])
+        );
+    }
+}

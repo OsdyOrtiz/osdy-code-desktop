@@ -183,8 +183,8 @@ fn stage(choice: &Backend, file: &Path) -> Option<String> {
     Some(there)
 }
 
-/// How long a copy into the backend may take (Engram, uv, Tower's source:
-/// tens of MB); a backend that hangs fails the step instead of holding it.
+/// How long a copy into the backend may take (Engram, uv: tens of
+/// MB); a backend that hangs fails the step instead of holding it.
 const COPY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Copy `file` from this computer to `there` (absolute) in `choice`,
@@ -284,20 +284,6 @@ pub fn in_root(choice: &Backend, argv: &[&str]) -> Option<Command> {
     // This computer's PATH finds the launcher (wsl.exe, orb, docker); the
     // backend's travels as an argument.
     command.args(args).env("PATH", pi_rpc::child_path());
-    Some(command)
-}
-
-/// `argv` in the folder `cwd` where its agents run, with that backend's
-/// login PATH; `None` when they run on this computer.
-pub fn in_folder(cwd: &Path, argv: &[&str]) -> Option<Command> {
-    let choice = for_tab(cwd);
-    let mut launch = choice.launch(&reach(&choice, cwd).ok()?)?;
-    launch.push("env".to_string());
-    launch.extend(login_path(&choice).map(|path| format!("PATH={path}")));
-    launch.extend(argv.iter().map(|arg| arg.to_string()));
-    let (program, args) = launch.split_first()?;
-    let mut command = pi_rpc::command(program);
-    command.args(args);
     Some(command)
 }
 

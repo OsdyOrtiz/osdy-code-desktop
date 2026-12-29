@@ -37,7 +37,6 @@ use crate::features::sessions::discovery::same_file;
 use crate::features::sessions::{SessionsEvent, SessionsView};
 use crate::features::settings::{SettingsEvent, SettingsPage, SettingsView};
 use crate::features::terminal::TerminalView;
-use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::whats_new::{self, WhatsNewView};

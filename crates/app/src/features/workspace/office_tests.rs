@@ -42,7 +42,7 @@ fn office_feed_orders_agent_tabs_and_keeps_the_lazy_tabs_id(cx: &mut TestAppCont
     two.tabs.push(Tab {
         id: 2,
         pinned: false,
-        state: TabState::Unbuilt(saved(PaneKind::Tower, &cwd)),
+        state: TabState::Unbuilt(saved(PaneKind::History, &cwd)),
     });
     with_workspace(cx, vec![one, two], 0, move |ws, window, cx| {
         let scope = window.window_handle().window_id().as_u64();
@@ -235,6 +235,60 @@ fn office_opens_once_and_reveals_the_restored_tab_in_another_workspace(cx: &mut 
             assert_eq!(ws.spaces[1].tabs.len(), 1);
         },
     );
+}
+
+/// A split saved with Gentle Tower in it, from the file to the window: Office
+/// takes whole tabs, so it opens in its own beside the panes it was with.
+#[gpui::test]
+fn a_split_saved_with_tower_restores_the_office_and_the_other_panes(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let cwd = std::env::temp_dir();
+    let path = dir.join("workspaces.json");
+    let pane = |kind: &str| json!({"leaf": {"kind": kind, "cwd": cwd}});
+    let file = json!({"version": 1, "current": 0, "workspaces": [{
+        "name": "One", "root": cwd, "active_tab": 0, "tabs": [{"focused": 1, "layout": {"split": {
+            "axis": "horizontal", "ratio": 0.5,
+            "first": pane("tower"),
+            "second": {"split": {
+                "axis": "vertical", "ratio": 0.25,
+                "first": pane("agent"), "second": pane("history")
+            }}
+        }}}]
+    }]});
+    std::fs::write(&path, file.to_string()).unwrap();
+    let mut state = crate::features::workspaces::load_from(&path).unwrap();
+    let saved = state.workspaces.remove(0).tabs.remove(0);
+    let mut space = Space::new("One".into(), cwd);
+    space.tabs.push(Tab {
+        id: 1,
+        pinned: saved.pinned,
+        state: TabState::Unbuilt(saved),
+    });
+    with_workspace(cx, vec![space], 0, |ws, window, cx| {
+        crate::app::integration::register(cx);
+        ws.activate(0, window, cx);
+        let kinds: Vec<Vec<_>> = ws.spaces[0]
+            .tabs
+            .iter()
+            .map(|tab| {
+                tab.leaves()
+                    .into_iter()
+                    .filter_map(|id| ws.pane_kind(id))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                vec![PaneKind::Agent, PaneKind::History],
+                vec![PaneKind::Office]
+            ]
+        );
+        assert_eq!(
+            ws.pane_kind(ws.focused_pane().unwrap()),
+            Some(PaneKind::Agent)
+        );
+    });
 }
 
 fn lazy(id: usize, layout: PaneTree<SavedPane>) -> Tab {

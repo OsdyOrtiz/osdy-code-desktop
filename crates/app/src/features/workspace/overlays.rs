@@ -369,10 +369,6 @@ impl Workspace {
                     self.open_review(cwd, window, cx);
                 }
             }
-            Screen::Tower => {
-                self.close_overlay(window, cx);
-                self.open_tower(window, cx);
-            }
         }
     }
 
@@ -410,24 +406,6 @@ impl Workspace {
             self.open_workspace_tab(space, PaneKind::Office, window, cx);
         } else if let Some(cwd) = self.active_cwd(cx) {
             self.open_tab(PaneKind::Office, cwd, None, None, window, cx);
-        }
-    }
-
-    /// Gentle Tower in a tab of its own, so it spans the whole window: the
-    /// one already open, wherever it is, else a new tab.
-    pub(super) fn open_tower(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self
-            .panes
-            .iter()
-            .find(|(_, pane)| pane.item.kind == PaneKind::Tower)
-            .map(|(id, _)| *id);
-        match open {
-            Some(id) => self.reveal_pane(id, window, cx),
-            None => {
-                if let Some(cwd) = self.active_cwd(cx) {
-                    self.open_tab(PaneKind::Tower, cwd, None, None, window, cx);
-                }
-            }
         }
     }
 
