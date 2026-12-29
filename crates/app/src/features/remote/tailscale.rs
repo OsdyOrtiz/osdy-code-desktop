@@ -12,6 +12,8 @@ pub enum Missing {
     /// The CLI failed (Tailscale's service not running, …): its first line.
     Failed(String),
     Unavailable(Unavailable),
+    /// The local network route, without a private IPv4 address.
+    NoLocalAddress,
 }
 
 /// This computer's Tailscale node, from `tailscale status --json`.

@@ -1,5 +1,5 @@
 //! Preview proxies (docs/remote-protocol.md, Previews): one per dev-server
-//! origin, on the bridge's Tailscale address, letting only a browser that
+//! origin, on the bridge's address, letting only a browser that
 //! came in with a one-time token reach the loopback dev server. A thread
 //! per admitted connection, like the bridge itself; all stop with the
 //! bridge's listener or when a device is revoked, and one stops when its

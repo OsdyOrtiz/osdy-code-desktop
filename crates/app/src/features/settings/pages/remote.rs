@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use gentle_core::remote::protocol::Platform;
+use gentle_core::remote::route::Route;
 use gentle_core::remote::tailscale::Unavailable;
 use gentle_core::usage::time::{DAY, civil_from_days};
 use gpui_kit::assets::IconName;
@@ -25,16 +26,17 @@ const OSDY_CODE_GO_APK: &str = "https://github.com/OsdyOrtiz/osdy-code-go/releas
 pub(super) fn render(apk_qr: Option<Arc<RenderImage>>, cx: &mut Context<SettingsView>) -> Div {
     let enabled = remote::enabled(cx);
     let status = remote::status(cx);
+    let route = remote::route(cx);
     let listening = matches!(status, Status::Listening(_));
     v_flex()
         .gap_3()
-        .child(hero(enabled, &status, cx))
-        .child(pairing(listening, apk_qr, cx))
+        .child(hero(enabled, route, &status, cx))
+        .child(pairing(listening, route, apk_qr, cx))
         .child(paired_phones(cx))
 }
 
 /// The bridge at a glance: what it is, whether it listens, and its switch.
-fn hero(enabled: bool, status: &Status, cx: &mut Context<SettingsView>) -> Div {
+fn hero(enabled: bool, route: Route, status: &Status, cx: &mut Context<SettingsView>) -> Div {
     let (label, color) = status_badge(status);
     let dot = div()
         .size(rems(8. / 16.))
@@ -80,13 +82,15 @@ fn hero(enabled: bool, status: &Status, cx: &mut Context<SettingsView>) -> Div {
                     "remote-access-enabled",
                     &[t("Off"), t("On")],
                     Some(usize::from(enabled)),
-                    cx.listener(|_: &mut SettingsView,
-                                 index: &usize,
-                                 _: &mut Window,
-                                 cx: &mut Context<SettingsView>| {
-                        remote::set_enabled(*index == 1, cx);
-                        cx.notify();
-                    }),
+                    cx.listener(
+                        |_: &mut SettingsView,
+                         index: &usize,
+                         _: &mut Window,
+                         cx: &mut Context<SettingsView>| {
+                            remote::set_enabled(*index == 1, cx);
+                            cx.notify();
+                        },
+                    ),
                 )),
         )
         .child(
@@ -99,10 +103,38 @@ fn hero(enabled: bool, status: &Status, cx: &mut Context<SettingsView>) -> Div {
                 } else {
                     dot
                 })
-                .child(div().min_w_0().child(status_text(status))),
+                .child(div().min_w_0().child(status_text(status, route))),
         )
+        .child(route_choice(route))
+}
+
+/// The route phones take, and who can reach the bridge through it.
+fn route_choice(route: Route) -> Div {
+    let routes = [Route::Tailscale, Route::Lan];
+    v_flex()
+        .gap_3()
         .child(
             h_flex()
+                .gap_3()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(ui::fg())
+                        .child(t("Connect through")),
+                )
+                .child(
+                    ui::segmented(
+                        "remote-access-route",
+                        &[t("Tailscale"), t("Local network")],
+                        routes.iter().position(|choice| *choice == route),
+                        move |index, _, cx| remote::set_route(routes[*index], cx),
+                    )
+                    .debug_selector(|| "remote-access-route".into()),
+                ),
+        )
+        .child(match route {
+            Route::Tailscale => h_flex()
                 .items_start()
                 .gap_2()
                 .p_3()
@@ -116,18 +148,59 @@ fn hero(enabled: bool, status: &Status, cx: &mut Context<SettingsView>) -> Div {
                 .child(div().flex_1().min_w_0().text_xs().text_color(ui::muted()).child(t(
                     "Osdy Code Go connects through Tailscale: this computer listens only on its Tailscale address, never on your network or the internet.",
                 ))),
+            Route::Lan => warning_note(t(
+                "The connection isn't encrypted: anyone on this network could capture a phone's key and control this computer. Use it only on a network you trust.",
+            ))
+            .debug_selector(|| "remote-lan-warning".into()),
+        })
+}
+
+/// A tinted box with a warning sign and its text.
+fn warning_note(text: &'static str) -> Div {
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .bg(ui::warning().opacity(0.08))
+        .border_1()
+        .border_color(ui::warning().opacity(0.24))
+        .child(
+            Icon::new(IconName::TriangleAlert)
+                .small()
+                .text_color(ui::warning()),
         )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(text),
+        )
+}
+
+/// What the phone needs before pairing.
+fn first_step(route: Route) -> &'static str {
+    match route {
+        Route::Tailscale => t("Install Osdy Code Go and join the same Tailscale network."),
+        Route::Lan => {
+            t("Install Osdy Code Go and join the same Wi-Fi or network as this computer.")
+        }
+    }
 }
 
 fn pairing(
     listening: bool,
+    route: Route,
     apk_qr: Option<Arc<RenderImage>>,
     cx: &mut Context<SettingsView>,
 ) -> Div {
     let section = section(IconName::Scan, t("Pair a phone"));
     let Some(url) = remote::pairing_url(cx).map(str::to_owned) else {
         let steps = [
-            t("Install Osdy Code Go and join the same Tailscale network."),
+            first_step(route),
             t("Press Pair a phone to show a one-time code."),
             t("Scan it from your phone and allow it on this computer."),
         ];
@@ -463,25 +536,9 @@ pub(in crate::features::settings) fn pair_modal(
                                 ),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .gap_2()
-                            .p_3()
-                            .rounded_lg()
-                            .bg(ui::warning().opacity(0.08))
-                            .border_1()
-                            .border_color(ui::warning().opacity(0.24))
-                            .child(
-                                Icon::new(IconName::TriangleAlert)
-                                    .small()
-                                    .text_color(ui::warning()),
-                            )
-                            .child(div().flex_1().min_w_0().text_xs().text_color(ui::muted()).child(t(
-                                "Allow it only if it's your phone. You can revoke it later in Paired phones.",
-                            ))),
-                    )
+                    .child(warning_note(t(
+                        "Allow it only if it's your phone. You can revoke it later in Paired phones.",
+                    )))
                     .child(
                         h_flex()
                             .w_full()
@@ -528,10 +585,14 @@ fn platform_name(platform: Platform) -> &'static str {
     }
 }
 
-fn status_text(status: &Status) -> String {
+fn status_text(status: &Status, route: Route) -> String {
     match status {
         Status::Off => t("Nothing is listening.").to_owned(),
-        Status::Starting => t("Looking for Tailscale…").to_owned(),
+        Status::Starting => match route {
+            Route::Tailscale => t("Looking for Tailscale…"),
+            Route::Lan => t("Looking for this computer's local address…"),
+        }
+        .to_owned(),
         Status::Listening(address) => format!("{} {address}", t("Listening on")),
         Status::Failed { address, error } => {
             format!("{} {address}: {error}", t("Couldn't listen on"))
@@ -552,8 +613,89 @@ fn status_text(status: &Status) -> String {
                 Missing::Unavailable(Unavailable::Unreadable) => {
                     t("Tailscale answered something unexpected.").to_owned()
                 }
+                Missing::NoLocalAddress => {
+                    t("Couldn't find this computer's local network address.").to_owned()
+                }
             };
             format!("{why} {}", t("Looking again every 30 seconds."))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        Context, IntoElement, Modifiers, ParentElement as _, Render, Styled as _, TestAppContext,
+        VisualTestContext, Window, div, point, px,
+    };
+    use serde_json::json;
+
+    use super::{Missing, Route, Status, first_step, remote, route_choice, status_text};
+
+    struct ChoiceHost;
+
+    impl Render for ChoiceHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(700.)).child(route_choice(remote::route(cx)))
+        }
+    }
+
+    #[gpui::test]
+    fn choosing_the_local_network_saves_it_and_warns(cx: &mut TestAppContext) {
+        let dir = cx.update(|cx| {
+            gpui_kit::init(cx);
+            remote::install_test_bridge(json!({}), cx)
+        });
+        let (_, cx) = cx.add_window_view(|_, _| ChoiceHost);
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            (
+                cx.debug_bounds("remote-access-route").expect("the choice"),
+                cx.debug_bounds("remote-lan-warning").is_some(),
+            )
+        };
+        let (choice, warned) = draw(cx);
+        assert!(!warned, "Tailscale must not warn");
+
+        let at = point(choice.right() - px(12.), choice.center().y);
+        cx.simulate_click(at, Modifiers::none());
+        assert_eq!(cx.read(remote::route), Route::Lan);
+        let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved, json!({"remoteAccessRoute": "lan"}));
+        let (choice, warned) = draw(cx);
+        assert!(warned, "the local network must warn");
+
+        let at = point(choice.left() + px(12.), choice.center().y);
+        cx.simulate_click(at, Modifiers::none());
+        assert_eq!(cx.read(remote::route), Route::Tailscale);
+        assert!(!draw(cx).1, "back on Tailscale");
+    }
+
+    #[test]
+    fn the_texts_name_only_the_active_route() {
+        let missing = |route| match route {
+            Route::Tailscale => Missing::NotInstalled,
+            Route::Lan => Missing::NoLocalAddress,
+        };
+        let texts = |route| {
+            [
+                first_step(route).to_owned(),
+                status_text(&Status::Starting, route),
+                status_text(&Status::Waiting(missing(route)), route),
+            ]
+        };
+        assert!(
+            texts(Route::Tailscale)
+                .iter()
+                .all(|text| text.contains("Tailscale"))
+        );
+        assert!(
+            !texts(Route::Lan)
+                .iter()
+                .any(|text| text.contains("Tailscale"))
+        );
     }
 }

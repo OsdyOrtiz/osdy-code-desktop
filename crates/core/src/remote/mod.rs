@@ -21,6 +21,7 @@ pub mod protocol;
 pub mod proxy;
 pub mod push;
 pub mod review;
+pub mod route;
 pub mod sessions;
 pub mod subscription;
 pub mod tailscale;

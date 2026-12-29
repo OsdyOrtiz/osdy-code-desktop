@@ -37,6 +37,7 @@ crates/
 | [0002](adr/0002-incremental-pure-core.md) | Pure logic lives in `gentle-core` and grows one complete behavior at a time. |
 | [0003](adr/0003-behavior-preserving-refactors.md) | Refactors don't change behavior; fixes go in separate commits. |
 | [0004](adr/0004-native-mermaid-rendering.md) | Mermaid diagrams are drawn with merman's CLI, downloaded only when someone asks for it. |
-| [0005](adr/0005-remote-access-over-tailscale.md) | Phones follow and drive agents through a bridge that listens only on Tailscale, paired by a one-time QR. |
+| [0005](adr/0005-remote-access-over-tailscale.md) | Phones follow and drive agents through a bridge that listens on Tailscale by default, paired by a one-time QR. |
+| [0008](adr/0008-local-network-access.md) | The bridge can listen on the local network instead, unencrypted, when the user picks that route. |
 
 For an AI agent or someone new, the short entry point is [`../AGENTS.md`](../AGENTS.md).

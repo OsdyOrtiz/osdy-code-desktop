@@ -1,13 +1,16 @@
 //! Remote access (docs/adr/0005-remote-access-over-tailscale.md): the bridge
 //! Osdy Code Go connects to. Off until turned on in Configuration › Remote
 //! access; while on, it listens only on this computer's Tailscale address,
-//! which it looks for again every 30 seconds.
+//! or on its local network one when that route is chosen
+//! (docs/adr/0008-local-network-access.md), which it looks for again every
+//! 30 seconds.
 
 mod devices;
 mod folders;
 mod git;
 mod images;
 mod inventory;
+mod lan;
 mod preview;
 mod push;
 mod qr;
@@ -16,7 +19,7 @@ mod tailscale;
 mod uploads;
 
 use std::collections::HashSet;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +28,7 @@ use gentle_core::remote::devices::Device;
 use gentle_core::remote::pairing::{CODE_LIFETIME_MS, Pairing, qr_url};
 use gentle_core::remote::protocol::{Desktop, DeviceInfo};
 use gentle_core::remote::push::Kind;
+use gentle_core::remote::route::Route;
 use gentle_core::remote::tailscale::Node;
 use gpui_kit::{App, AsyncApp, BorrowAppContext as _, Global, RenderImage, Task};
 use serde_json::Value;
@@ -81,12 +85,13 @@ pub(crate) fn publish_push(agent: gpui_kit::EntityId, kind: Kind, cx: &mut App) 
 
 const ENABLED_KEY: &str = "remoteAccess";
 const PORT_KEY: &str = "remoteAccessPort";
+const ROUTE_KEY: &str = "remoteAccessRoute";
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Off,
-    /// Looking for this computer's Tailscale address.
+    /// Looking for this computer's address on the chosen route.
     Starting,
     /// No address to listen on; looked for again every 30 seconds.
     Waiting(Missing),
@@ -102,6 +107,7 @@ pub struct Bridge {
     // Only the bridge owns this activation. Pending push work holds a weak
     // reference, so turning off (even briefly) cancels its remaining posts.
     enabled: Option<Arc<()>>,
+    route: Route,
     status: Status,
     server: Option<Server>,
     desktop_name: String,
@@ -112,6 +118,9 @@ pub struct Bridge {
     _asks: Task<()>,
     _changes: Task<()>,
     devices: Option<PathBuf>,
+    settings: Option<PathBuf>,
+    tailscale: fn() -> Result<Node, Missing>,
+    local_address: fn() -> Option<Ipv4Addr>,
     push_sender: push::Sender,
     awake: Option<Awake>,
     #[cfg(test)]
@@ -153,8 +162,15 @@ impl Global for Bridge {}
 
 pub fn init(cx: &mut App) {
     let bridge = Bridge::new(cx);
+    install(bridge, cx);
+}
+
+/// Start `bridge` as its settings left it.
+fn install(mut bridge: Bridge, cx: &mut App) {
+    bridge.route = Route::from_setting(bridge.read(ROUTE_KEY).as_ref());
+    let enabled = bridge.read(ENABLED_KEY).and_then(|value| value.as_bool()) == Some(true);
     cx.set_global(bridge);
-    if read(ENABLED_KEY).and_then(|value| value.as_bool()) == Some(true) {
+    if enabled {
         apply(true, cx);
     }
 }
@@ -185,6 +201,7 @@ impl Bridge {
         let inventory_shared = shared.clone();
         Self {
             enabled: None,
+            route: Route::default(),
             status: Status::Off,
             server: None,
             desktop_name: String::new(),
@@ -215,6 +232,9 @@ impl Bridge {
                 }
             }),
             devices,
+            settings: themes::store_path(),
+            tailscale: tailscale::node,
+            local_address: lan::local_address,
             push_sender,
             awake: None,
             #[cfg(test)]
@@ -223,6 +243,18 @@ impl Bridge {
                 inventory::answer(cx, inventory_shared, inventory_requests).await
             }),
             _inventory_poll: Task::ready(()),
+        }
+    }
+
+    fn read(&self, key: &str) -> Option<Value> {
+        themes::read_key(self.settings.as_deref()?, key)
+    }
+
+    fn write(&self, key: &str, value: Value) {
+        if let Some(path) = &self.settings
+            && let Err(err) = themes::write_key(path, key, value)
+        {
+            eprintln!("gentle-shell-gpui: could not save {key}: {err}");
         }
     }
 
@@ -382,8 +414,28 @@ pub fn status(cx: &App) -> Status {
 
 /// Configuration's switch: save it and start or stop the bridge.
 pub fn set_enabled(enabled: bool, cx: &mut App) {
-    write(ENABLED_KEY, Value::Bool(enabled));
+    cx.global::<Bridge>()
+        .write(ENABLED_KEY, Value::Bool(enabled));
     apply(enabled, cx);
+}
+
+pub fn route(cx: &App) -> Route {
+    cx.try_global::<Bridge>()
+        .map_or_else(Route::default, |bridge| bridge.route)
+}
+
+/// Configuration's route: save it and, while on, start the bridge again on it.
+pub fn set_route(route: Route, cx: &mut App) {
+    if self::route(cx) == route {
+        return;
+    }
+    cx.update_global::<Bridge, _>(|bridge, _| {
+        bridge.write(ROUTE_KEY, Value::from(route.setting()));
+        bridge.route = route;
+    });
+    if enabled(cx) {
+        apply(true, cx);
+    }
 }
 
 fn apply(enabled: bool, cx: &mut App) {
@@ -414,9 +466,18 @@ fn apply(enabled: bool, cx: &mut App) {
 
 async fn watch(cx: &mut AsyncApp) {
     loop {
+        let (route, tailscale, local_address) = cx.update(|cx| {
+            let bridge = cx.global::<Bridge>();
+            (bridge.route, bridge.tailscale, bridge.local_address)
+        });
         let found = cx
             .background_executor()
-            .spawn(async { tailscale::node() })
+            .spawn(async move {
+                match route {
+                    Route::Tailscale => tailscale(),
+                    Route::Lan => lan::node(local_address()),
+                }
+            })
             .await;
         match found {
             Ok(node) => listen(node, cx).await,
@@ -446,7 +507,8 @@ async fn listen(node: Node, cx: &mut AsyncApp) {
         bridge.stop_listening();
         bridge.status = Status::Starting;
     });
-    let saved = read(PORT_KEY)
+    let saved = cx
+        .update(|cx| cx.global::<Bridge>().read(PORT_KEY))
         .and_then(|value| value.as_u64())
         .and_then(|port| u16::try_from(port).ok());
     let address = SocketAddrV4::new(node.address, saved.unwrap_or(0));
@@ -473,7 +535,7 @@ async fn listen(node: Node, cx: &mut AsyncApp) {
                 return;
             };
             if saved.is_none() {
-                write(PORT_KEY, Value::from(bound.port()));
+                bridge.write(PORT_KEY, Value::from(bound.port()));
             }
             bridge.status = Status::Listening(bound);
             bridge.desktop_name = desktop_name;
@@ -495,20 +557,23 @@ fn devices_path() -> Option<std::path::PathBuf> {
     data_dir::app().map(|dir| dir.join("remote-devices.json"))
 }
 
-fn read(key: &str) -> Option<Value> {
-    themes::read_key(&themes::store_path()?, key)
-}
-
-fn write(key: &str, value: Value) {
-    if let Some(path) = themes::store_path()
-        && let Err(err) = themes::write_key(&path, key, value)
-    {
-        eprintln!("gentle-shell-gpui: could not save {key}: {err}");
-    }
+/// A bridge with its own settings file, started as they say. It reaches no
+/// network until a test gives it addresses.
+#[cfg(test)]
+pub(crate) fn install_test_bridge(settings: Value, cx: &mut App) -> FixtureFolder {
+    let dir = FixtureFolder::new("settings");
+    let path = dir.join("settings.json");
+    std::fs::write(&path, settings.to_string()).unwrap();
+    let mut bridge = Bridge::with_push_sender(cx, None, Arc::new(|_| unreachable!()));
+    bridge.settings = Some(path);
+    bridge.tailscale = || panic!("asked Tailscale");
+    bridge.local_address = || panic!("asked for the local address");
+    install(bridge, cx);
+    dir
 }
 
 #[cfg(test)]
-struct FixtureFolder(std::path::PathBuf);
+pub(crate) struct FixtureFolder(std::path::PathBuf);
 
 #[cfg(test)]
 impl FixtureFolder {
@@ -549,6 +614,7 @@ mod tests {
     use super::*;
     use gentle_core::remote::protocol::Platform;
     use gpui::TestAppContext;
+    use serde_json::json;
     use std::sync::mpsc;
 
     #[cfg(unix)]
@@ -557,7 +623,6 @@ mod tests {
         use crate::features::session::SessionView;
         use gentle_core::remote::protocol::{ErrorCode, Reply};
         use pi_rpc::{Incoming, UiMethod, UiRequest};
-        use serde_json::json;
 
         let events = cx.update(|cx| {
             gpui_kit::init(cx);
@@ -1129,5 +1194,173 @@ mod tests {
         paired.try_send(server::Change::Paired).unwrap();
         cx.run_until_parked();
         assert_eq!(seen.get(), before + 1);
+    }
+
+    /// Where the bridge listens or tried to: a test can't count on the
+    /// machine having a given private address.
+    fn address(cx: &App) -> Option<Ipv4Addr> {
+        match status(cx) {
+            Status::Listening(address) | Status::Failed { address, .. } => Some(*address.ip()),
+            _ => None,
+        }
+    }
+
+    fn look_again(cx: &mut TestAppContext) {
+        cx.executor().advance_clock(LOOK_AGAIN);
+        cx.run_until_parked();
+    }
+
+    fn work_mac() -> Result<Node, Missing> {
+        Ok(Node {
+            address: Ipv4Addr::LOCALHOST,
+            name: "Work Mac".into(),
+        })
+    }
+
+    #[gpui::test]
+    fn the_saved_lan_route_follows_the_local_address_without_tailscale(cx: &mut TestAppContext) {
+        let _dir = cx.update(|cx| {
+            let dir = install_test_bridge(
+                json!({"remoteAccess": true, "remoteAccessRoute": "lan", "remoteAccessPort": 47615}),
+                cx,
+            );
+            assert_eq!(route(cx), Route::Lan);
+            cx.global_mut::<Bridge>().local_address = || Some(Ipv4Addr::new(10, 255, 255, 254));
+            dir
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(address(cx), Some(Ipv4Addr::new(10, 255, 255, 254)));
+            // As if listening on the address it had.
+            let bridge = cx.global_mut::<Bridge>();
+            let identity = Identity {
+                devices: None,
+                desktop: Desktop {
+                    name: String::new(),
+                    version: String::new(),
+                },
+                shared: bridge.shared.clone(),
+            };
+            let old = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            bridge.server = Some(Server::start(old, identity).unwrap());
+            bridge.local_address = || Some(Ipv4Addr::new(10, 255, 255, 253));
+        });
+        look_again(cx);
+        cx.update(|cx| {
+            assert_eq!(address(cx), Some(Ipv4Addr::new(10, 255, 255, 253)));
+            let server = cx.global::<Bridge>().server.as_ref();
+            assert!(server.is_none_or(|server| server.address().ip() != Ipv4Addr::LOCALHOST));
+        });
+    }
+
+    #[gpui::test]
+    fn the_lan_route_listens_nowhere_without_a_private_address(cx: &mut TestAppContext) {
+        let found: [fn() -> Option<Ipv4Addr>; 5] = [
+            || None,
+            || Some(Ipv4Addr::LOCALHOST),
+            || Some(Ipv4Addr::UNSPECIFIED),
+            || Some(Ipv4Addr::new(100, 64, 0, 1)),
+            || Some(Ipv4Addr::new(192, 0, 2, 7)),
+        ];
+        // It was listening, so a lost address also has to close it.
+        let _dir = cx.update(|cx| {
+            let dir = install_test_bridge(json!({"remoteAccess": true}), cx);
+            cx.global_mut::<Bridge>().tailscale = work_mac;
+            dir
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.global::<Bridge>().server.is_some());
+            cx.global_mut::<Bridge>().route = Route::Lan;
+        });
+        for look in found {
+            cx.update(|cx| cx.global_mut::<Bridge>().local_address = look);
+            look_again(cx);
+            cx.update(|cx| {
+                assert_eq!(status(cx), Status::Waiting(Missing::NoLocalAddress));
+                assert!(cx.global::<Bridge>().server.is_none());
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn changing_the_route_while_on_restarts_the_bridge(cx: &mut TestAppContext) {
+        let dir = cx.update(|cx| {
+            let dir = install_test_bridge(json!({"remoteAccess": true, "theme": "Kept"}), cx);
+            let bridge = cx.global_mut::<Bridge>();
+            bridge.tailscale = work_mac;
+            bridge.local_address = || Some(Ipv4Addr::new(10, 255, 255, 254));
+            dir
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            open_pairing(cx);
+            let (url, before) = (pairing_url(cx).unwrap().to_owned(), status(cx));
+            set_route(Route::Tailscale, cx);
+            assert_eq!(pairing_url(cx), Some(url.as_str()));
+            assert_eq!(status(cx), before);
+
+            set_route(Route::Lan, cx);
+            assert_eq!(route(cx), Route::Lan);
+            assert_eq!(pairing_url(cx), None);
+            assert_eq!(status(cx), Status::Starting);
+            assert!(cx.global::<Bridge>().server.is_none());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(address(cx), Some(Ipv4Addr::new(10, 255, 255, 254))));
+        let path = dir.join("settings.json");
+        assert_eq!(themes::read_key(&path, ROUTE_KEY), Some(json!("lan")));
+        assert_eq!(themes::read_key(&path, "theme"), Some(json!("Kept")));
+    }
+
+    #[gpui::test]
+    fn changing_the_route_while_off_only_saves_it(cx: &mut TestAppContext) {
+        let dir = cx.update(|cx| {
+            let dir = install_test_bridge(json!({}), cx);
+            set_route(Route::Lan, cx);
+            dir
+        });
+        look_again(cx);
+        cx.update(|cx| {
+            assert_eq!((route(cx), status(cx)), (Route::Lan, Status::Off));
+            assert!(!enabled(cx));
+        });
+        let path = dir.join("settings.json");
+        assert_eq!(themes::read_key(&path, ROUTE_KEY), Some(json!("lan")));
+        assert_eq!(themes::read_key(&path, ENABLED_KEY), None);
+    }
+
+    #[gpui::test]
+    fn without_a_saved_route_the_bridge_keeps_listening_on_tailscale(cx: &mut TestAppContext) {
+        let dir = cx.update(|cx| {
+            let dir = install_test_bridge(json!({"remoteAccess": true}), cx);
+            cx.global_mut::<Bridge>().tailscale = work_mac;
+            dir
+        });
+        cx.run_until_parked();
+        let url = cx.update(|cx| {
+            let Status::Listening(address) = status(cx) else {
+                panic!("not listening: {:?}", status(cx));
+            };
+            assert_eq!(*address.ip(), Ipv4Addr::LOCALHOST);
+            assert_eq!(
+                themes::read_key(&dir.join("settings.json"), PORT_KEY),
+                Some(json!(address.port()))
+            );
+            open_pairing(cx);
+            pairing_url(cx).unwrap().to_owned()
+        });
+        assert!(url.contains("host=127.0.0.1&") && url.contains("name=Work%20Mac&"));
+        // The same address on the next look: the server and its QR stay.
+        look_again(cx);
+        cx.update(|cx| {
+            assert_eq!(pairing_url(cx), Some(url.as_str()));
+            cx.global_mut::<Bridge>().tailscale = || Err(Missing::NotInstalled);
+        });
+        look_again(cx);
+        cx.update(|cx| {
+            assert_eq!(status(cx), Status::Waiting(Missing::NotInstalled));
+            assert_eq!(pairing_url(cx), None);
+        });
     }
 }

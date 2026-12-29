@@ -9,6 +9,18 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Osdy Code Go connects through Tailscale: this computer listens only on its Tailscale address, never on your network or the internet." => {
             "Osdy Code Go se conecta por Tailscale: esta computadora escucha solo en su dirección de Tailscale, nunca en tu red ni en internet."
         }
+        "Connect through" => "Conectar por",
+        "Tailscale" => "Tailscale",
+        "Local network" => "Red local",
+        "The connection isn't encrypted: anyone on this network could capture a phone's key and control this computer. Use it only on a network you trust." => {
+            "La conexión no está cifrada: cualquiera en esta red podría capturar la clave de un teléfono y controlar esta computadora. Usala solo en una red de confianza."
+        }
+        "Looking for this computer's local address…" => {
+            "Buscando la dirección local de esta computadora…"
+        }
+        "Couldn't find this computer's local network address." => {
+            "No se encontró la dirección de red local de esta computadora."
+        }
         "Nothing is listening." => "No hay nada escuchando.",
         "Looking for Tailscale…" => "Buscando Tailscale…",
         "Listening on" => "Escuchando en",
@@ -40,6 +52,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Online" => "En línea",
         "Install Osdy Code Go and join the same Tailscale network." => {
             "Instalá Osdy Code Go y conectate a la misma red de Tailscale."
+        }
+        "Install Osdy Code Go and join the same Wi-Fi or network as this computer." => {
+            "Instalá Osdy Code Go y conectate al mismo Wi-Fi o red que esta computadora."
         }
         "Press Pair a phone to show a one-time code." => {
             "Tocá Vincular un teléfono para mostrar un código de un solo uso."
