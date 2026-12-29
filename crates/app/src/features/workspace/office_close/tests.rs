@@ -1,11 +1,12 @@
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 
 use gpui::TestAppContext;
 use gpui_kit::{Context, Window};
 
 use super::super::tab_panel::tests::with_workspace;
 use super::super::{
-    PaneKind, PaneTree, SavedPane, SavedTab, Space, SplitAxis, Tab, TabState, Workspace,
+    PaneFactories, PaneItem, PaneKind, PaneTree, SavedPane, SavedTab, Space, SplitAxis, Tab,
+    TabState, Workspace,
 };
 use super::{OfficeClose, SessionChanged};
 use crate::features::office::TestDir;
@@ -178,4 +179,53 @@ fn an_open_split_keeps_its_other_pane_and_a_saved_copy_keeps_the_office(cx: &mut
         ws.reopen_closed(window, cx);
         assert_eq!(ws.spaces[0].tabs[0].leaves().len(), 2);
     });
+}
+
+/// The tab starts between the close and its undo.
+#[gpui::test]
+fn a_pane_closed_before_its_tab_started_comes_back_where_it_was(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let (cwd, file) = (dir.join("missing-cwd"), dir.join("session.jsonl"));
+    std::fs::write(&file, "kept").unwrap();
+    for resized in [false, true] {
+        let terminal = || leaf(PaneKind::Terminal, &cwd, None);
+        let mut rest = split(leaf(PaneKind::History, &cwd, None), terminal());
+        let PaneTree::Split { axis, ratio, .. } = &mut rest else {
+            unreachable!()
+        };
+        (*axis, *ratio) = (SplitAxis::Horizontal, 0.7);
+        let whole = split(leaf(PaneKind::Agent, &cwd, Some(&file)), rest.clone());
+        let mut space = Space::new("One".into(), cwd.clone());
+        space.tabs = vec![lazy(1, whole.clone(), 0)];
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            let terminal = factories.terminal.clone().unwrap();
+            factories.history = Some(Rc::new(move |cwd, window, cx| PaneItem {
+                kind: PaneKind::History,
+                ..terminal(cwd, window, cx)
+            }));
+            cx.set_global(factories);
+            let office = drawn(ws, window, cx).remove(0);
+            ws.close_office_session(&office, None, window, cx);
+            assert_eq!(layout(ws, 0), &rest);
+            ws.activate(0, window, cx);
+            if resized {
+                let tree = ws.spaces[0].tabs[0].built_tree_mut().unwrap();
+                assert!(tree.set_ratio(&[], 0.4));
+            }
+            let started = ws.spaces[0].tabs[0].built_tree().unwrap().clone();
+            assert_eq!(started.len(), 2);
+
+            ws.reopen_closed(window, cx);
+            let tab = &ws.spaces[0].tabs[0];
+            let agent = tab.focused().unwrap();
+            assert_eq!(ws.pane_kind(agent), Some(PaneKind::Agent));
+            assert_eq!(tab.leaves().len(), 3);
+            let kept = tab.built_tree().unwrap().clone().without(&agent);
+            assert_eq!(kept, Some(started), "the others stay as they are");
+            let now = ws.snapshot(cx).workspaces.remove(0).tabs.remove(0).layout;
+            assert_eq!(now == whole, !resized, "{now:?}");
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
+    }
 }

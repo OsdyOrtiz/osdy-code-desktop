@@ -1003,6 +1003,7 @@ impl Workspace {
         if let Some(tab) = self.spaces[space_index].tabs.get_mut(tab_index) {
             tab.state.set_built(tree, focused);
         }
+        self.saved_panes_opened(tab_id, &saved.layout, &built);
         self.normalize_browser_tab(space_index, tab_index);
     }
 

@@ -55,6 +55,14 @@ impl Closed {
             title,
         })
     }
+
+    /// The layout the close left in a tab that hadn't started.
+    fn left_saved(&self) -> Option<PaneTree<SavedPane>> {
+        self.layout.filter_map(&mut |slot| match slot {
+            Slot::Saved(pane) => Some(pane.clone()),
+            Slot::Open(_) | Slot::Closed(_) => None,
+        })
+    }
 }
 
 impl Workspace {
@@ -141,6 +149,30 @@ impl Workspace {
         self.closed.push(closed);
     }
 
+    /// Tab `tab`, saved as `saved`, started: its panes opened as `built`, in
+    /// order (`None` for one that couldn't). What closed in it before is then
+    /// undone as in any open tab.
+    pub(super) fn saved_panes_opened(
+        &mut self,
+        tab: usize,
+        saved: &PaneTree<SavedPane>,
+        built: &[Option<PaneId>],
+    ) {
+        for closed in self.closed.iter_mut().filter(|closed| closed.tab == tab) {
+            if closed.left_saved().as_ref() != Some(saved) {
+                continue;
+            }
+            let mut built = built.iter().copied();
+            let layout = closed.layout.filter_map(&mut |slot| match slot {
+                Slot::Saved(_) => built.next().flatten().map(Slot::Open),
+                Slot::Open(_) | Slot::Closed(_) => Some(slot.clone()),
+            });
+            if let Some(layout) = layout {
+                closed.layout = layout;
+            }
+        }
+    }
+
     /// Put the pane of `closed` back in its tab at `index`, which still
     /// hasn't started and is as the close left it. Whether it was.
     fn put_back_saved(
@@ -154,10 +186,6 @@ impl Workspace {
         let TabState::Unbuilt(saved) = &mut self.spaces[space].tabs[index].state else {
             return false;
         };
-        let left = closed.layout.filter_map(&mut |slot| match slot {
-            Slot::Saved(pane) => Some(pane.clone()),
-            Slot::Open(_) | Slot::Closed(_) => None,
-        });
         let whole = closed.layout.filter_map(&mut |slot| match slot {
             Slot::Saved(pane) | Slot::Closed(pane) => Some(pane.clone()),
             Slot::Open(_) => None,
@@ -167,7 +195,7 @@ impl Workspace {
         let (Some(whole), Some(leaf)) = (whole, leaf) else {
             return false;
         };
-        if left.as_ref() != Some(&saved.layout) {
+        if closed.left_saved().as_ref() != Some(&saved.layout) {
             return false;
         }
         saved.layout = whole;
