@@ -3,6 +3,8 @@
 //! device cards live in `stages.rs`.
 
 use super::*;
+use crate::features::remote::{root_workspace, workspace_windows};
+use gpui_kit::base::Root;
 
 impl Workspace {
     // ── Screens ─────────────────────────────────────────────────────────────
@@ -486,6 +488,149 @@ impl Workspace {
         );
         self.overlay = Some((Overlay::Sessions(view), subscription));
         cx.notify();
+    }
+
+    /// Osdy Office's New session: a new agent in this project, in its own tab.
+    /// Office stays shown, with the new session chosen.
+    pub(crate) fn new_office_session(
+        &mut self,
+        office: WeakEntity<OfficeView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(root) = self.root().map(Path::to_path_buf) {
+            let id = self.add_office_agent(root, None, window, cx);
+            cx.defer(move |cx| {
+                let _ = office.update(cx, |office, cx| office.show_office(id, cx));
+            });
+        }
+    }
+
+    /// Osdy Office's Resume session: this project's history. It has no agent
+    /// tab to switch, unlike [`Self::open_sessions`], so the app reads the
+    /// files and the chosen session gets a tab of its own.
+    pub(crate) fn open_office_sessions(
+        &mut self,
+        office: WeakEntity<OfficeView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root().map(Path::to_path_buf) else {
+            return;
+        };
+        self.prepare_overlay_replacement(window, cx);
+        let view = cx.new(|cx| SessionsView::new(root, None, None, window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, event: &SessionsEvent, window, cx| {
+                this.close_overlay(window, cx);
+                match event {
+                    SessionsEvent::Close => {}
+                    SessionsEvent::NewSession => {
+                        this.new_office_session(office.clone(), window, cx)
+                    }
+                    SessionsEvent::Open { path, cwd } => this.resume_office_session(
+                        path.clone(),
+                        cwd.clone(),
+                        office.clone(),
+                        window,
+                        cx,
+                    ),
+                }
+            },
+        );
+        self.overlay = Some((Overlay::Sessions(view), subscription));
+        cx.notify();
+    }
+
+    /// Choose in `office` the session saved in `path`, opening it here unless
+    /// a window has it open: two agents would write the same file.
+    fn resume_office_session(
+        &mut self,
+        path: PathBuf,
+        cwd: PathBuf,
+        office: WeakEntity<OfficeView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (this, own) = (cx.entity(), window.window_handle());
+        // Every window can be read once this one's update ends.
+        cx.defer(move |cx| {
+            let open = workspace_windows(cx).into_iter().find_map(|handle| {
+                handle
+                    .update(cx, |root, window, cx| {
+                        let workspace = root_workspace(root.downcast::<Root>().ok()?.read(cx))?;
+                        workspace.update(cx, |ws, cx| ws.start_office_file(&path, window, cx))
+                    })
+                    .ok()
+                    .flatten()
+            });
+            let id = open.or_else(|| {
+                own.update(cx, |_, window, cx| {
+                    this.update(cx, |ws, cx| {
+                        ws.add_office_agent(cwd, Some(path), window, cx)
+                    })
+                })
+                .ok()
+            });
+            if let Some(id) = id {
+                let _ = office.update(cx, |office, cx| office.show_office(id, cx));
+            }
+        });
+    }
+
+    /// The office of the session saved in `file`, when a tab of this window
+    /// has it. A restored tab starts, without being shown.
+    fn start_office_file(
+        &mut self,
+        file: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let window_id = window.window_handle().window_id().as_u64();
+        let open = self.remote_open_files(window_id, cx);
+        let tab = gentle_core::remote::sessions::open_tab(file, &open, same_file)?;
+        let saved = self
+            .spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .flat_map(|tab| Self::saved_agents(window_id, tab))
+            .find(|(_, pane)| pane.session.as_ref().is_some_and(|s| same_file(s, file)))
+            .map(|(place, _)| SwappedOffices::at(&place, cx));
+        // One that can't start here keeps its office, which says to open it.
+        let _ = self.start_remote_tab(tab, window, cx);
+        self.sessions()
+            .iter()
+            .find(|session| {
+                let open = session.read(cx).session_file();
+                open.is_some_and(|open| same_file(&open, file))
+            })
+            .map(|session| Self::office_of(session, cx))
+            .or(saved)
+    }
+
+    /// A started agent in a new tab at the end of this project's, without
+    /// showing it; its office.
+    fn add_office_agent(
+        &mut self,
+        cwd: PathBuf,
+        resume: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let pane = self.new_agent_pane(cwd, None, resume, false, window, cx);
+        self.append_pane_tab(self.current, pane);
+        let session = self.panes[&pane].session.clone().expect("an agent pane");
+        session.update(cx, |session, cx| session.ensure_started(window, cx));
+        self.schedule_save(cx);
+        cx.notify();
+        Self::office_of(&session, cx)
+    }
+
+    fn office_of(session: &Entity<SessionView>, cx: &App) -> String {
+        let id = session.read(cx).office_id().map(str::to_owned);
+        id.unwrap_or_else(|| Self::remote_agent_id(session))
     }
 
     pub(super) fn open_manual_editor(

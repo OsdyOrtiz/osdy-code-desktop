@@ -223,6 +223,8 @@ Osdy Office replaces Gentle Tower. When you reopen saved workspaces, each window
 
 Choose **+ → Osdy Office** to see one office per open agent session across windows and projects. A dim, empty office represents a restored session that hasn’t started yet. Select a room to see the conversation, send a message or answer a pending question.
 
+- **New session** starts an agent in the current project and selects its office without leaving this view.
+- **Resume session** opens the history picker. Choosing a conversation opens it in a new tab or selects its office if it’s already open. Canceling leaves your tabs unchanged.
 Each team has a boss and five regular teammates. When a task ends, its teammate stays and can visit the meeting room, archive, lounge or arcade. The desk count tracks real work, not those animations. Use the character editor to change names and appearances or choose a different boss for the session.
 
 <a id="the-conversation"></a>

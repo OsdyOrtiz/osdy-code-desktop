@@ -14,6 +14,7 @@ use gentle_core::office::{
     counts_text,
     world::{Assignments, CastMember, Characters, DESKS, World},
 };
+use gpui_kit::base::Root;
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -22,7 +23,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::features::workspace::NewTab;
+use crate::features::remote::root_workspace;
+use crate::features::workspace::Workspace;
 use crate::shared::{
     i18n::{language, t},
     ui,
@@ -194,6 +196,11 @@ impl OfficeView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn selected_for_test(&self) -> Option<String> {
+        self.selected.clone()
+    }
+
     fn session(&self) -> Option<&OfficeSession> {
         let id = self.selected.as_ref()?;
         self.sessions.iter().find(|s| s.state.id == *id)
@@ -266,6 +273,60 @@ impl OfficeView {
         }
     }
 
+    /// Choose the office `id`, just opened from here. Not from inside an
+    /// update of a window, whose sessions couldn't be read: defer it.
+    pub(crate) fn show_office(&mut self, id: String, cx: &mut Context<Self>) {
+        self.poll(cx);
+        if self.sessions.iter().any(|s| s.state.id == id) {
+            self.choose(id, false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Open sessions in the project this office's window shows, leaving the
+    /// ones it has alone.
+    fn session_buttons(&self, cx: &Context<Self>) -> [Button; 2] {
+        let button = |id: &'static str,
+                      label: &'static str,
+                      open: fn(
+            &mut Workspace,
+            WeakEntity<OfficeView>,
+            &mut Window,
+            &mut Context<Workspace>,
+        )| {
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .small()
+                .label(t(label))
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    cx.stop_propagation();
+                    let office = cx.weak_entity();
+                    // This office is being updated until the click ends.
+                    window.defer(cx, move |window, cx| {
+                        let workspace = window
+                            .root::<Root>()
+                            .flatten()
+                            .and_then(|root| root_workspace(root.read(cx)));
+                        if let Some(workspace) = workspace {
+                            workspace.update(cx, |ws, cx| open(ws, office, window, cx));
+                        }
+                    });
+                }))
+        };
+        [
+            button(
+                "office-new-session",
+                "New session",
+                Workspace::new_office_session,
+            ),
+            button(
+                "office-resume-session",
+                "Resume session",
+                Workspace::open_office_sessions,
+            ),
+        ]
+    }
+
     /// Open the creator on the chosen session's boss.
     fn edit_characters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The choice can change while the creator is open.
@@ -314,6 +375,7 @@ impl OfficeView {
             .top_3()
             .left_3()
             .right_3()
+            .flex_wrap()
             .justify_between()
             .items_start()
             .gap_3()
@@ -339,8 +401,10 @@ impl OfficeView {
             )
             .child(
                 h_flex()
-                    .flex_none()
+                    .min_w_0()
+                    .flex_wrap()
                     .gap_1p5()
+                    .children(self.session_buttons(cx))
                     .child(
                         Button::new("office-characters")
                             .debug_selector(|| "office-characters".into())
@@ -391,6 +455,7 @@ impl Render for OfficeView {
             .bg(ui::well())
             .text_color(ui::fg());
         if self.sessions.is_empty() {
+            let [new, resume] = self.session_buttons(cx);
             stage = stage.child(
                 v_flex()
                     .size_full()
@@ -405,11 +470,12 @@ impl Render for OfficeView {
                             .child(t("Open an agent tab to see its office here.")),
                     )
                     .child(
-                        Button::new("office-new-agent")
-                            .primary()
-                            .small()
-                            .label(t("New agent tab"))
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(NewTab), cx)),
+                        h_flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap_1p5()
+                            .child(new.primary())
+                            .child(resume),
                     ),
             );
         } else {

@@ -103,7 +103,28 @@ pub(super) fn opens_elsewhere(failure: &ReadFailure, scope: Option<SessionsScope
     }
 }
 
+/// The agent home whose session files are read.
+fn agent_home(_cx: &App) -> PathBuf {
+    #[cfg(test)]
+    if let Some(home) = _cx.try_global::<TestHome>() {
+        return home.0.clone();
+    }
+    pi_rpc::resolve_homes().agent
+}
+
+#[cfg(test)]
+struct TestHome(PathBuf);
+
+#[cfg(test)]
+impl Global for TestHome {}
+
 impl SessionsView {
+    /// Read the sessions of `home` in this test, never the user's.
+    #[cfg(test)]
+    pub(crate) fn use_test_home(home: PathBuf, cx: &mut App) {
+        cx.set_global(TestHome(home));
+    }
+
     pub fn new(
         cwd: PathBuf,
         current_session_file: Option<PathBuf>,
@@ -219,7 +240,7 @@ impl SessionsView {
 
     fn reload_files(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
-        let agent = pi_rpc::resolve_homes().agent;
+        let agent = agent_home(cx);
         let cwd = self.cwd.clone();
         let scope = self.scope;
         let current = self.current.clone();
@@ -484,7 +505,7 @@ impl SessionsView {
     /// rooted at its folder (or, for this folder, Pi's `switch_session
     /// {sessionPath}`).
     fn open_from_file(&mut self, entry: SessionEntry, cx: &mut Context<Self>) {
-        let agent = pi_rpc::resolve_homes().agent;
+        let agent = agent_home(cx);
         let id = entry.id;
         self._load = cx.spawn(async move |this, cx| {
             let found = cx

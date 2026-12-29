@@ -438,6 +438,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Escribe ocd en cualquier carpeta desde la terminal para abrirla aquí como espacio de trabajo"
         }
         "New session" => "Nueva sesión",
+        "Resume session" => "Retomar sesión",
         "Start a fresh conversation in this pane ({shortcut})" => {
             "Iniciar una conversación nueva en este panel ({shortcut})"
         }
@@ -610,6 +611,8 @@ mod tests {
                 "No se pueden mostrar los subagentes de esta sesión.",
             ),
             ("(no messages)", "(sin mensajes)"),
+            ("New session", "Nueva sesión"),
+            ("Resume session", "Retomar sesión"),
         ] {
             assert_eq!(tr(Language::Spanish, en), es);
             assert_eq!(tr(Language::English, en), en);

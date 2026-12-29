@@ -3,15 +3,17 @@ use std::{
     rc::Rc,
 };
 
-use gpui::TestAppContext;
-use gpui_kit::{App, Window};
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{AnyWindowHandle, App, Entity, Window, px, size};
 
 use super::tab_panel::tests::with_workspace;
 use super::{
-    OpenFiles, PaneKind, PaneTree, SavedPane, SavedState, SavedTab, Space, SplitAxis, Tab,
-    TabState, Workspace, tab_id,
+    CloseOverlay, OpenFiles, Overlay, PaneKind, PaneTree, SavedPane, SavedState, SavedTab, Space,
+    SplitAxis, Tab, TabState, Workspace, tab_id, with_remote_test_workspace,
 };
-use crate::features::office::TestDir;
+use crate::features::office::{OfficeView, TestDir};
+use crate::features::session::SessionView;
+use crate::features::sessions::{SessionsEvent, SessionsView};
 use pi_rpc::{Incoming, UiMethod, UiRequest};
 use serde_json::json;
 
@@ -486,4 +488,276 @@ fn each_conversation_file_is_looked_up_once_per_feed() {
         "real/c",
     ];
     assert_eq!(looked_up, once.map(PathBuf::from));
+}
+
+/// A drawn window whose shown tab is Osdy Office, after `agents` busy agent
+/// tabs and with `lazy` tabs in its other workspace. No folder of theirs
+/// exists, so nothing starts a backend.
+struct OfficeWindow {
+    workspace: Entity<Workspace>,
+    window: AnyWindowHandle,
+    agents: Vec<Entity<SessionView>>,
+}
+
+/// What a session has that opening another one must leave alone.
+type Conversation = (Option<PathBuf>, u64, PathBuf, usize, bool);
+
+impl OfficeWindow {
+    fn open(cx: &mut TestAppContext, dir: &TestDir, agents: usize, lazy: Vec<SavedTab>) -> Self {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::shared::themes::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            crate::features::active_break::init(cx);
+            cx.set_reduce_motion(true);
+            SessionsView::use_test_home(dir.join("home"), cx);
+        });
+        let made = Rc::new(std::cell::RefCell::new(None));
+        let (out, root) = (made.clone(), dir.join("missing-cwd"));
+        let files: Vec<_> = (0..agents)
+            .map(|ix| dir.join(&format!("other-{ix}.jsonl")))
+            .collect();
+        with_remote_test_workspace(cx, root.clone(), lazy, move |ws, window, cx| {
+            crate::app::integration::register(cx);
+            let agents = files
+                .into_iter()
+                .map(|file| {
+                    std::fs::write(&file, "").unwrap();
+                    let pane = ws
+                        .new_pane(PaneKind::Agent, root.clone(), None, Some(file), window, cx)
+                        .unwrap();
+                    ws.append_pane_tab(0, pane);
+                    let agent = ws.panes[&pane].session.clone().unwrap();
+                    agent.update(cx, |agent, cx| {
+                        let said = json!({"type": "message_start",
+                            "message": {"role": "user", "content": "Keep this"}});
+                        agent.receive_for_test(
+                            vec![
+                                Incoming::Event(said),
+                                Incoming::Event(json!({"type": "agent_start"})),
+                            ],
+                            window,
+                            cx,
+                        );
+                    });
+                    agent
+                })
+                .collect();
+            ws.open_office(None, window, cx);
+            *out.borrow_mut() = Some(Self {
+                workspace: cx.entity(),
+                window: window.window_handle(),
+                agents,
+            });
+        });
+        made.take().unwrap()
+    }
+
+    fn visual(&self, cx: &TestAppContext, width: f32) -> VisualTestContext {
+        let cx = VisualTestContext::from_window(self.window, cx);
+        cx.simulate_resize(size(px(width), px(700.)));
+        cx.run_until_parked();
+        cx
+    }
+
+    fn conversations(&self, cx: &mut VisualTestContext) -> Vec<Conversation> {
+        let of = |agent: &Entity<SessionView>, cx: &mut VisualTestContext| {
+            agent.read_with(cx, |agent, _| {
+                let (items, running, _) = agent.remote_transcript();
+                (
+                    agent.session_file(),
+                    agent.conversation(),
+                    agent.cwd().clone(),
+                    items.len(),
+                    running,
+                )
+            })
+        };
+        self.agents.iter().map(|agent| of(agent, cx)).collect()
+    }
+
+    /// The ids of the tabs in every workspace, and whether each is built.
+    fn tabs(&self, cx: &mut VisualTestContext) -> Vec<Vec<(usize, bool)>> {
+        self.workspace.read_with(cx, |ws, _| {
+            let tabs = |space: &Space| space.tabs.iter().map(|t| (t.id, t.is_built())).collect();
+            ws.spaces.iter().map(tabs).collect()
+        })
+    }
+
+    fn click(&self, selector: &'static str, cx: &mut VisualTestContext) {
+        let at = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} isn't drawn"));
+        cx.simulate_click(at.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    fn sessions_open(&self, cx: &mut VisualTestContext) -> Option<Entity<SessionsView>> {
+        self.workspace.read_with(cx, |ws, _| match &ws.overlay {
+            Some((Overlay::Sessions(view), _)) => Some(view.clone()),
+            _ => None,
+        })
+    }
+
+    /// The chosen office's place in the list; Office must be the shown tab.
+    fn chosen(&self, cx: &mut VisualTestContext) -> Option<usize> {
+        let (office, ids) = self.workspace.read_with(cx, |ws, cx| {
+            let pane = ws.focused_pane().unwrap();
+            assert_eq!(ws.pane_kind(pane), Some(PaneKind::Office));
+            assert!(ws.overlay.is_none());
+            let office = ws.panes[&pane].item.view.clone();
+            let ids: Vec<_> = ws
+                .office_sessions(self.window, cx)
+                .into_iter()
+                .map(|office| office.state.id)
+                .collect();
+            (office.downcast::<OfficeView>().unwrap(), ids)
+        });
+        let chosen = office.read_with(cx, |office, _| office.selected_for_test())?;
+        ids.iter().position(|id| *id == chosen)
+    }
+
+    /// The agent in the first workspace's last tab.
+    fn newest(&self, cx: &mut VisualTestContext) -> Entity<SessionView> {
+        self.workspace.read_with(cx, |ws, _| {
+            let pane = ws.spaces[0].tabs.last().unwrap().leaves()[0];
+            ws.panes[&pane].session.clone().unwrap()
+        })
+    }
+}
+
+/// A saved session of `cwd` in the test's agent home.
+fn history(dir: &TestDir, id: &str, cwd: &Path) -> PathBuf {
+    let folder = dir
+        .join("home/sessions")
+        .join(gentle_core::sessions::session_dir_name(
+            &dir.join("missing-cwd"),
+        ));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(format!("2024-12-03T14-00-00-000Z_{id}.jsonl"));
+    let head = json!({"type": "session", "version": 3, "id": id,
+        "timestamp": "2024-12-03T14:00:00.000Z", "cwd": cwd});
+    std::fs::write(&file, format!("{head}\n")).unwrap();
+    file
+}
+
+#[gpui::test]
+fn office_opens_a_new_session_in_the_project_and_stays_shown(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let root = dir.join("missing-cwd");
+    // An empty office, then one with a busy agent; wide, then narrow.
+    for (agents, width) in [(0, 1200.), (0, 380.), (1, 1200.), (1, 380.)] {
+        let office = OfficeWindow::open(cx, &dir, agents, vec![]);
+        let cx = &mut office.visual(cx, width);
+        let before = office.conversations(cx);
+        for selector in ["office-new-session", "office-resume-session"] {
+            let at = cx.debug_bounds(selector).expect(selector);
+            assert!(
+                at.left() >= px(0.) && at.right() <= px(width),
+                "{selector} at {width}: {at:?}"
+            );
+        }
+        let tabs = office.tabs(cx);
+        office.click("office-new-session", cx);
+        let after = office.tabs(cx);
+        assert_eq!(after[0].len(), tabs[0].len() + 1);
+        assert_eq!(after[0][..tabs[0].len()], tabs[0]);
+        let opened = office.newest(cx);
+        opened.read_with(cx, |agent, _| {
+            assert_eq!((agent.cwd(), agent.session_file()), (&root, None));
+            assert!(agent.remote_transcript().0.is_empty());
+        });
+        assert_eq!(office.chosen(cx), Some(agents));
+        assert_eq!(office.conversations(cx), before);
+    }
+}
+
+#[gpui::test]
+fn office_resumes_a_session_without_changing_another(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let folder = dir.join("missing-folder");
+    let file = history(&dir, "past", &folder);
+    let office = OfficeWindow::open(cx, &dir, 2, vec![]);
+    let cx = &mut office.visual(cx, 380.);
+    let (before, tabs) = (office.conversations(cx), office.tabs(cx));
+    office.click("office-resume-session", cx);
+    assert!(office.sessions_open(cx).is_some());
+    assert_eq!(office.tabs(cx), tabs, "nothing opens until one is chosen");
+    office.click("session-row-0", cx);
+    let after = office.tabs(cx);
+    assert_eq!(after[0].len(), tabs[0].len() + 1);
+    office.newest(cx).read_with(cx, |agent, _| {
+        assert_eq!(agent.session_file().as_ref(), Some(&file));
+        assert_eq!(agent.cwd(), &folder);
+    });
+    assert_eq!(office.chosen(cx), Some(2));
+    assert_eq!(office.conversations(cx), before);
+
+    // Chosen again, it is already open: its office, not a second agent.
+    office.click("office-new-session", cx);
+    let tabs = office.tabs(cx);
+    assert_eq!(office.chosen(cx), Some(3));
+    office.click("office-resume-session", cx);
+    office.click("session-row-0", cx);
+    assert_eq!(office.tabs(cx), tabs);
+    assert_eq!(office.chosen(cx), Some(2));
+
+    // So it is from another window.
+    let other = OfficeWindow::open(cx, &dir, 0, vec![]);
+    let cx = &mut other.visual(cx, 1200.);
+    other.click("office-resume-session", cx);
+    other.click("session-row-0", cx);
+    assert_eq!(other.tabs(cx)[0].len(), 1, "only Office");
+    assert_eq!(office.tabs(cx), tabs);
+}
+
+#[gpui::test]
+fn office_starts_the_restored_tab_of_the_session_it_resumes(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let folder = dir.join("missing-cwd");
+    let file = history(&dir, "past", &folder);
+    let mut lazy = saved(PaneKind::Agent, &folder);
+    lazy.layout = agent_on(&folder, &file);
+    let office = OfficeWindow::open(cx, &dir, 1, vec![lazy]);
+    let cx = &mut office.visual(cx, 1200.);
+    let before = office.conversations(cx);
+    let mut tabs = office.tabs(cx);
+    assert!(!tabs[1][0].1);
+    office.click("office-resume-session", cx);
+    office.click("session-row-0", cx);
+    tabs[1][0].1 = true;
+    assert_eq!(office.tabs(cx), tabs, "its own tab, started");
+    assert_eq!(office.chosen(cx), Some(1));
+    assert_eq!(office.conversations(cx), before);
+}
+
+#[gpui::test]
+fn leaving_offices_sessions_opens_nothing(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let folder = dir.join("missing-cwd");
+    history(&dir, "past", &folder);
+    let office = OfficeWindow::open(cx, &dir, 1, vec![saved(PaneKind::Agent, &folder)]);
+    let cx = &mut office.visual(cx, 1200.);
+    let (before, tabs, chosen) = (office.conversations(cx), office.tabs(cx), office.chosen(cx));
+    office.click("office-resume-session", cx);
+    assert!(office.sessions_open(cx).is_some());
+    cx.dispatch_action(CloseOverlay);
+    office.click("office-resume-session", cx);
+    let view = office.sessions_open(cx).unwrap();
+    view.update(cx, |_, cx| cx.emit(SessionsEvent::Close));
+    cx.run_until_parked();
+    assert_eq!(office.chosen(cx), chosen);
+    assert_eq!(office.tabs(cx), tabs);
+    assert_eq!(office.conversations(cx), before);
+
+    // The screen's own New session opens one too, never in the busy agent.
+    office.click("office-resume-session", cx);
+    let view = office.sessions_open(cx).unwrap();
+    view.update(cx, |_, cx| cx.emit(SessionsEvent::NewSession));
+    cx.run_until_parked();
+    assert_eq!(office.tabs(cx)[0].len(), tabs[0].len() + 1);
+    assert_eq!(office.chosen(cx), Some(1));
+    assert_eq!(office.conversations(cx), before);
 }
