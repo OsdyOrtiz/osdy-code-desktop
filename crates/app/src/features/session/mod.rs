@@ -275,6 +275,8 @@ pub struct SessionView {
     /// The conversation (see `title_key`) whose `get_state` answered last, and
     /// its `messageCount` then.
     state_seen: Option<((u64, u64), u64)>,
+    /// See [`state::Replacements`].
+    replacements: state::Replacements,
     title: Option<String>,
     active_shell: Option<usize>,
     banner: crate::shared::banner::BannerConfig,
@@ -508,6 +510,7 @@ impl SessionView {
             named_by_hand: None,
             title_epoch: 0,
             state_seen: None,
+            replacements: Default::default(),
             title: None,
             active_shell: None,
             credentials_reload: None,
@@ -613,15 +616,23 @@ impl SessionView {
         }
     }
 
+    /// The conversations this agent has had, and the folders it changed to.
+    fn office_turn(&self) -> (u64, u64) {
+        (self.replacements.done, self.title_epoch)
+    }
+
     /// Which conversation a message sent now reaches. `None` while another one
-    /// is replacing it: `conversation` counts it when asked, and `get_state`
-    /// tells which one it is, so what is drawn until then may be the old one.
+    /// may be replacing it, and then until a `get_state` sent in the new one
+    /// tells which it is: what is drawn until then may be the old one.
     pub(crate) fn office_conversation(&self) -> Option<crate::features::office::ConversationId> {
-        let turn = self.title_key();
-        let settled = self.state_seen.map_or((0, 0), |(seen, _)| seen) == turn;
-        (settled && !self.desktop.switching()).then(|| crate::features::office::ConversationId {
-            turn,
-            file: self.session_file(),
+        let turn = self.office_turn();
+        let changing =
+            std::rc::Rc::strong_count(&self.replacements.asked) > 1 || self.desktop.switching();
+        (!changing && self.replacements.state_turn == turn).then(|| {
+            crate::features::office::ConversationId {
+                turn,
+                file: self.session_file(),
+            }
         })
     }
 

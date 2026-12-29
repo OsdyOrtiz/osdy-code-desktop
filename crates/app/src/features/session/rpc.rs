@@ -1015,7 +1015,13 @@ impl SessionView {
 
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.set_model_default(None, cx);
-        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
+        let turn = self.office_turn();
+        self.request(json!({"type": "get_state"}), cx, move |this, result, cx| {
+            // Sent before a change that has happened since, it tells nothing
+            // about the new conversation.
+            if turn == this.office_turn() {
+                this.replacements.state_turn = turn;
+            }
             if let Some(state) = this.report(result) {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
@@ -1366,10 +1372,13 @@ impl SessionView {
         // it switches (the new session's startup notices) is the new one's.
         let before = self.conversation;
         self.conversation += 1;
+        let asked = self.replacements.asked.clone();
         self.request(command, cx, move |this, result, cx| {
+            drop(asked);
             if let Some(data) = this.report(result)
                 && data["cancelled"] != true
             {
+                this.replacements.done += 1;
                 this.reset_conversation();
                 this.reset_desktop_channel(cx);
                 this.refresh_state(cx);
@@ -1385,11 +1394,14 @@ impl SessionView {
         // Another conversation, counted when asked (see `replace_session`);
         // resuming the one shown (at launch, on a restart) is not.
         let before = self.conversation;
-        if self.session_file().as_ref() != Some(&path) {
+        let another = self.session_file().as_ref() != Some(&path);
+        if another {
             self.conversation += 1;
         }
+        let asked = another.then(|| self.replacements.asked.clone());
         let command = json!({"type": "switch_session", "sessionPath": path});
         self.request(command, cx, move |this, result, cx| {
+            drop(asked);
             let switched = this
                 .report(result)
                 .is_some_and(|data| data["cancelled"] != true);
@@ -1397,6 +1409,7 @@ impl SessionView {
                 this.backend.pending_session = None;
             }
             if switched {
+                this.replacements.done += u64::from(another);
                 this.reset_conversation();
                 this.session_file = Some(path);
                 this.reset_desktop_channel(cx);

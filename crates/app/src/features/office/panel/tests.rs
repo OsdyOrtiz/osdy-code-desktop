@@ -17,20 +17,27 @@ use crate::features::remote::root_workspace;
 use crate::features::workspace::{remote_test_selection, with_remote_test_workspace};
 
 /// Appends every command it reads to a file, and answers only what replaces
-/// the conversation and says which one it is. A new one has no file until its
-/// first prompt.
+/// the conversation and says which one it is, starting with the one it was
+/// opened on (its second argument), and markers. A new one has no file until its
+/// first prompt. Next to its log, `.gate` holds a new conversation back while
+/// it exists, `.cancel` cancels it and `.state` is what `get_state` answers.
 const LISTENER: &str = r#"
 value() { printf '%s' "$line" | sed 's/.*"'"$1"'":"\([^"]*\)".*/\1/'; }
 answer() { printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$(value id)" "$1"; }
 new=0
-file='"sessionFile":"missing/first.jsonl"'
+file='"sessionFile":"'"$2"'"'
 while IFS= read -r line; do
     printf '%s\n' "$line" >> "$1"
     case "$line" in
-        *'"type":"new_session"'*) new=$((new + 1)); file=''; answer '{}' ;;
+        *'"type":"new_session"'*)
+            while [ -e "$1.gate" ]; do sleep 0.01; done
+            if [ -e "$1.cancel" ]; then answer '{"cancelled":true}'
+            else new=$((new + 1)); file=''; answer '{}'; fi ;;
         *'"type":"switch_session"'*) file='"sessionFile":"'"$(value sessionPath)"'"'; answer '{}' ;;
+        *'"type":"marker"'*) answer '{}' ;;
         *'"type":"prompt"'*) [ -n "$file" ] || file='"sessionFile":"missing/new-'"$new"'.jsonl"' ;;
-        *'"type":"get_state"'*) answer "{$file}" ;;
+        *'"type":"get_state"'*)
+            if [ -e "$1.state" ]; then answer "$(cat "$1.state")"; else answer "{$file}"; fi ;;
     esac
 done"#;
 
@@ -45,14 +52,16 @@ struct Agent {
 impl Agent {
     /// Everything the backend was sent since the last call, by type and value.
     fn heard(&self) -> Vec<Value> {
-        drop(self.process.try_request(json!({"type": "marker"})).unwrap());
+        // Not one of `settle`'s, which can be the last line before this one.
+        let own = json!({"type": "marker", "for": "heard"});
+        drop(self.process.try_request(own).unwrap());
         for _ in 0..1000 {
             let read: Vec<Value> = std::fs::read_to_string(&self.log)
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|line| serde_json::from_str(line).ok())
                 .collect();
-            if read.last().is_some_and(|last| last["type"] == "marker") {
+            if read.last().is_some_and(|last| last["for"] == "heard") {
                 std::fs::write(&self.log, "").unwrap();
                 return read
                     .into_iter()
@@ -72,6 +81,35 @@ impl Agent {
             })
         })
         .unwrap();
+    }
+
+    /// Write or remove one of the files that steer [`LISTENER`].
+    fn steer(&self, name: &str, text: Option<&str>) {
+        let path = PathBuf::from(format!("{}.{name}", self.log.display()));
+        match text {
+            Some(text) => std::fs::write(path, text).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+    }
+
+    fn new_session(&self, cx: &mut VisualTestContext) {
+        TestAppContext::update(cx, |cx| {
+            self.window.update(cx, |_, window, cx| {
+                self.view
+                    .update(cx, |view, cx| view.new_session(window, cx))
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Wait until the backend answered everything it was sent.
+    fn settle(&self, cx: &mut VisualTestContext) {
+        for _ in 0..2 {
+            // What an answer makes the app send is answered the second time.
+            smol::block_on(self.process.request(json!({"type": "marker"}))).unwrap();
+            cx.run_until_parked();
+        }
     }
 
     /// Change the conversation with `f` and wait for the backend to say which
@@ -158,6 +196,7 @@ fn agents(cx: &mut TestAppContext, dir: &TestDir, name: &str, count: usize) -> V
                 .resume_remote_tab(&space, root.join(format!("{ix}.jsonl")), window, cx)
                 .unwrap();
             let view = workspace.remote_session(&tab.agent_ids[0]).unwrap().clone();
+            let file = view.read(cx).session_file().unwrap();
             let log = base.join(format!("{name}-{ix}.log"));
             let (process, incoming) = PiProcess::spawn(&LaunchSpec {
                 program: "/bin/sh".into(),
@@ -166,6 +205,7 @@ fn agents(cx: &mut TestAppContext, dir: &TestDir, name: &str, count: usize) -> V
                     LISTENER.into(),
                     "sh".into(),
                     log.to_string_lossy().into_owned(),
+                    file.to_string_lossy().into_owned(),
                 ],
                 cwd: base.clone(),
                 env: Vec::new(),
@@ -406,6 +446,102 @@ fn a_message_is_not_sent_while_the_conversation_is_being_replaced(cx: &mut TestA
         panel.update(cx, |panel, cx| panel.send(id, window, cx));
     });
     assert_eq!(prompts(agent), [] as [Value; 0]);
+}
+
+#[gpui::test]
+fn an_agent_first_chosen_while_its_conversation_changes_takes_no_text(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let agents = agents(cx, &dir, "one", 2);
+    let agent = &agents[1];
+    let old = json!({"type": "message_start", "message": {"role": "user", "content": "Old"}});
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    agent.receive(vec![Incoming::Event(old)], cx);
+    poll(&office, cx);
+    agent.steer("gate", Some(""));
+    agent.new_session(cx);
+    agent.receive(confirm("req", "Leave this conversation?"), cx);
+    poll(&office, cx);
+    choose(&office, agent, cx);
+    let panel = panel(&office, cx);
+    // Its conversation and its question are there, and no composer.
+    panel.read_with(cx, |panel, _| {
+        let detail = panel.shown.as_ref().unwrap().detail.as_ref().unwrap();
+        assert_eq!(detail.conversation.messages[0].text, "Old");
+    });
+    assert!(cx.debug_bounds("office-yes-0").is_some());
+    assert!(cx.debug_bounds("office-composer").is_none());
+    assert!(cx.debug_bounds("office-changing").is_some());
+    write(&panel, agent, "about the old one", cx);
+    agent.steer("gate", None);
+    agent.settle(cx);
+    poll(&office, cx);
+    assert!(cx.debug_bounds("office-composer").is_some());
+    assert!(cx.debug_bounds("office-changing").is_none());
+    assert_eq!(draft(&panel, agent, cx), "");
+    enter(cx);
+    assert_eq!(prompts(agent), [] as [Value; 0]);
+
+    write(&panel, agent, "about the new one", cx);
+    enter(cx);
+    assert_eq!(prompts(agent)[0]["message"], "about the new one");
+}
+
+#[gpui::test]
+fn a_draft_can_be_sent_after_its_conversations_change_is_cancelled(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let agents = agents(cx, &dir, "one", 1);
+    let agent = &agents[0];
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    poll(&office, cx);
+    let panel = panel(&office, cx);
+    write(&panel, agent, "for the first", cx);
+    let file = agent.view.read_with(cx, |view, _| view.session_file());
+    agent.steer("cancel", Some(""));
+    // Its answer arrives while the change is still under way.
+    (agent.view).update(cx, |view, cx| view.refresh_state_for_test(cx));
+    agent.new_session(cx);
+    agent.settle(cx);
+    assert_eq!(agent.view.read_with(cx, |v, _| v.session_file()), file);
+    poll(&office, cx);
+    assert_eq!(draft(&panel, agent, cx), "for the first");
+    enter(cx);
+    assert_eq!(prompts(agent)[0]["message"], "for the first");
+    assert_eq!(draft(&panel, agent, cx), "");
+}
+
+#[gpui::test]
+fn a_draft_stays_while_its_file_is_reported_late_or_by_another_path(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let file = dir.join("same.jsonl");
+    std::fs::write(&file, "").unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let again = dir.join("sub").join("..").join("same.jsonl");
+    let agents = agents(cx, &dir, "one", 1);
+    let agent = &agents[0];
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    let panel = panel(&office, cx);
+    for (ix, state) in [
+        json!({"sessionFile": file}),
+        json!({}),
+        json!({"sessionFile": again}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        agent.steer("state", Some(&state.to_string()));
+        (agent.view).update(cx, |view, cx| view.refresh_state_for_test(cx));
+        agent.settle(cx);
+        poll(&office, cx);
+        if ix == 0 {
+            write(&panel, agent, "same conversation", cx);
+        }
+        assert_eq!(draft(&panel, agent, cx), "same conversation", "{state}");
+    }
+    enter(cx);
+    assert_eq!(prompts(agent)[0]["message"], "same conversation");
 }
 
 #[gpui::test]

@@ -584,6 +584,7 @@ impl SessionView {
             }
             DesktopRoute::Reads => {
                 let applied = self.desktop.reads_apply_decoded(decoded);
+                self.replacements.done += u64::from(applied.switched);
                 self.apply_reads(applied, cx);
                 self.sync_supervision(cx);
                 self.sync_design(cx);

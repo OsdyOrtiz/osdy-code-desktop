@@ -257,6 +257,28 @@ impl Usage {
     }
 }
 
+/// Which conversation the backend reads a message in, for Osdy Office. Not
+/// `SessionView::conversation`, which counts a change when it is asked and
+/// goes back when it doesn't happen: this only counts the ones that did.
+pub(super) struct Replacements {
+    pub(super) done: u64,
+    /// Cloned by each change until it is answered, or never will be.
+    pub(super) asked: std::rc::Rc<()>,
+    /// The turn (`SessionView::office_turn`) in which the last `get_state`
+    /// answered was sent.
+    pub(super) state_turn: (u64, u64),
+}
+
+impl Default for Replacements {
+    fn default() -> Self {
+        Self {
+            done: 0,
+            asked: std::rc::Rc::new(()),
+            state_turn: (0, 0),
+        }
+    }
+}
+
 pub(super) struct Dialog {
     pub(super) id: String,
     /// Unique in the app's run: a restarted backend can ask the same thing

@@ -43,9 +43,9 @@ pub(crate) struct Detail {
 /// One conversation of one agent.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ConversationId {
-    /// Differs from the conversations before it in this agent.
+    /// Differs from every other conversation this agent has had.
     pub turn: (u64, u64),
-    /// Its file, known a moment after it starts: the same one when resumed.
+    /// Its file, the same one when resumed; `None` while the agent has none.
     pub file: Option<PathBuf>,
 }
 
@@ -54,8 +54,7 @@ impl ConversationId {
     pub(super) fn continues_as(&self, now: &Self) -> bool {
         match (&self.file, &now.file) {
             (Some(file), Some(now)) => same_file(file, now),
-            (Some(_), None) => false,
-            (None, _) => self.turn == now.turn,
+            _ => self.turn == now.turn,
         }
     }
 }

@@ -573,6 +573,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Earlier messages are in its tab." => "Los mensajes anteriores están en su pestaña.",
         "The rest is in its tab." => "El resto está en su pestaña.",
         "Answer this one in its tab." => "Responde esta en su pestaña.",
+        "Changing conversation…" => "Cambiando de conversación…",
         "Message the agent" => "Escríbele al agente",
         "This session is no longer open here. Nothing was sent." => {
             "Esta sesión ya no está abierta aquí. No se envió nada."

@@ -34,7 +34,8 @@ pub(super) struct Shown {
 /// chosen or the agent has another conversation.
 struct Draft {
     agent: WeakEntity<SessionView>,
-    /// `None` until the agent, changing conversation, says which one it has.
+    /// `None` until the agent, chosen while it changes conversation, says which
+    /// one it has. There is no composer until then.
     conversation: Option<ConversationId>,
     message: Entity<TextareaState>,
     answer: Option<Answer>,
@@ -194,13 +195,20 @@ impl OfficePanel {
             let Some(now) = &conversation else {
                 return;
             };
-            if draft
-                .conversation
-                .as_ref()
-                .is_none_or(|drawn| drawn == now || drawn.continues_as(now))
-            {
-                draft.conversation = conversation;
-                return;
+            match &mut draft.conversation {
+                Some(drawn) if drawn == now => return,
+                Some(drawn) if drawn.continues_as(now) => {
+                    drawn.turn = now.turn;
+                    if now.file.is_some() {
+                        drawn.file.clone_from(&now.file);
+                    }
+                    return;
+                }
+                None => {
+                    draft.conversation = conversation;
+                    return;
+                }
+                Some(_) => {}
             }
             // Say it where the user looks now.
             failure = draft

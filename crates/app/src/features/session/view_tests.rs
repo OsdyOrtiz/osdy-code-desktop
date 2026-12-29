@@ -4832,12 +4832,21 @@ fn a_quote_sends_every_line_with_the_markdown_prefix(cx: &mut TestAppContext) {
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
 /// success; `get_messages` returns a conversation of one user message and
-/// `get_available_models` one model.
+/// `get_available_models` one model. While `gate` exists in its folder,
+/// `new_session` waits; `cancel` and `fail` there choose its answer.
 #[cfg(unix)]
 const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   printf '%s\n' "$line" >> "$1"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
+    *'"type":"new_session"'*)
+      while [ -e "${1%/*}/gate" ]; do sleep 0.01; done
+      data='{}'
+      if [ -e "${1%/*}/cancel" ]; then data='{"cancelled":true}'; fi
+      if [ -e "${1%/*}/fail" ]; then
+        printf '{"type":"response","id":"%s","success":false,"error":"refused"}\n' "$id"
+        continue
+      fi ;;
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
     *'"type":"get_available_models"'*) data='{"models":[{"provider":"anthropic","id":"claude","name":"Claude"}]}' ;;
     *'"level":"refused"'*|*'"modelId":"refused"'*)
@@ -6769,6 +6778,80 @@ fn only_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
     });
     backend.settle(&view, cx, get_states(3));
     assert_eq!(conversation(cx), 2);
+    backend.stop(&view, cx);
+}
+
+/// Osdy Office writes to the agent only once it is known which conversation a
+/// message would reach.
+#[cfg(unix)]
+#[gpui::test]
+fn the_office_knows_the_conversation_after_a_change_that_did_not_happen(cx: &mut TestAppContext) {
+    for answer in ["cancel", "fail"] {
+        let (view, cx) = tab(cx);
+        let backend = Backend::start(&view, cx);
+        std::fs::write(backend.dir.join(answer), "").unwrap();
+        let conversation =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.office_conversation());
+        let before = conversation(cx);
+        assert!(before.is_some());
+        let new_session = json!({"type": "new_session"});
+        for asked in [1, 2] {
+            // The state's answer arrives while the change is under way.
+            view.update(cx, |view, cx| {
+                view.refresh_state(cx);
+                for _ in 0..asked {
+                    view.replace_session(new_session.clone(), cx);
+                }
+            });
+            assert_eq!(conversation(cx), None);
+            backend.settle(&view, cx, |read| {
+                read.iter().filter(|c| *c == "new_session").count() >= asked
+            });
+            assert_eq!(conversation(cx), before, "{answer} {asked}");
+        }
+        // One that happened, with another asked meanwhile that didn't.
+        std::fs::remove_file(backend.dir.join(answer)).unwrap();
+        std::fs::write(backend.dir.join("gate"), "").unwrap();
+        view.update(cx, |view, cx| {
+            view.replace_session(new_session.clone(), cx);
+            view.replace_session(json!({"type": "clone", "level": "refused"}), cx);
+        });
+        std::fs::remove_file(backend.dir.join("gate")).unwrap();
+        backend.settle(&view, cx, |read| {
+            read.iter().filter(|c| *c == "get_state").count() >= 3
+        });
+        assert_ne!(conversation(cx), before);
+        assert!(conversation(cx).is_some());
+        backend.stop(&view, cx);
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_state_asked_before_a_change_does_not_tell_the_new_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let gate = backend.dir.join("gate");
+    std::fs::write(&gate, "").unwrap();
+    let conversation =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.office_conversation());
+    let before = conversation(cx).unwrap();
+    view.update(cx, |view, cx| {
+        view.refresh_state(cx);
+        view.replace_session(json!({"type": "new_session"}), cx);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while view.read_with(cx, |view, _| view.state_seen.is_none()) {
+        assert!(std::time::Instant::now() < deadline, "no state");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    assert_eq!(conversation(cx), None, "the old state answered");
+    std::fs::remove_file(&gate).unwrap();
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|c| *c == "get_state").count() >= 2
+    });
+    assert_ne!(conversation(cx).unwrap().turn, before.turn);
     backend.stop(&view, cx);
 }
 

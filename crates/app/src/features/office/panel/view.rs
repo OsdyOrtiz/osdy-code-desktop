@@ -400,7 +400,11 @@ impl Render for OfficePanel {
                     .failure
                     .map(|failure| note(failure_text(failure)).text_color(ui::danger())),
             )
-            .child(
+            .child(if draft.conversation.is_none() {
+                note(t("Changing conversation…"))
+                    .flex_none()
+                    .debug_selector(|| "office-changing".into())
+            } else {
                 h_flex()
                     .flex_none()
                     .items_end()
@@ -416,7 +420,7 @@ impl Render for OfficePanel {
                             .on_click(
                                 cx.listener(move |this, _, window, cx| this.send(id, window, cx)),
                             ),
-                    ),
-            )
+                    )
+            })
     }
 }
