@@ -857,6 +857,7 @@ impl SessionView {
         let mut labels = gentle_core::remote::activity::explicit_labels(&self.transcript.items);
         helpers
             .map(|helper| crate::features::office::Member {
+                id: helper.id().to_owned(),
                 agent: helper.agent().to_owned(),
                 queued: helper.status() == "queued",
                 task: [labels.remove(helper.id()), helper.last_step()]

@@ -5,12 +5,16 @@ use serde::{Deserialize, Serialize};
 use super::{Look, Pose, Prop, Rgb, SpriteKey, Theme, art::SCREEN_FRAMES};
 use cast::PALETTES;
 pub use cast::{CLOTH, HAIR, MAX_NAME, SKIN, valid_name};
-use layout::{Tile, cell, project};
-use people::{SEATS, Team};
+use layout::{ANNEXES, Tile, cell, project};
+use people::Team;
+use residents::{annexes, person};
+use routes::{Place, SEATS};
 
 mod cast;
 mod layout;
 mod people;
+mod residents;
+mod routes;
 #[cfg(test)]
 mod tests;
 
@@ -75,7 +79,8 @@ pub struct Characters {
     pub bosses: Vec<Look>,
     /// One per boss.
     pub boss_names: Vec<String>,
-    /// Indexed by [`Role`], in declaration order.
+    /// The five teammates of every office, whatever task each one has. The
+    /// file names them by [`Role`], in declaration order.
     pub roles: [Look; 5],
     pub role_names: [String; 5],
 }
@@ -94,7 +99,6 @@ pub struct World {
     /// How far the overview is scrolled from its centre, in device pixels.
     pan: (f32, f32),
     seconds: f64,
-    synced: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +135,6 @@ impl World {
             columns: 1,
             pan: (0., 0.),
             seconds: 0.,
-            synced: false,
         }
     }
 
@@ -180,20 +183,19 @@ impl World {
                     started: false,
                     running: false,
                     needs_you: false,
-                    team: Team::default(),
+                    team: Team::new(phase(&state.id)),
                 },
             };
             office.started = state.started;
             office.running = state.running;
             office.needs_you = state.needs_you;
             if state.started {
-                office.team.sync(&state.helpers, !self.synced);
+                office.team.sync(&state.helpers);
             } else {
-                office.team = Team::default();
+                office.team = Team::new(phase(&state.id));
             }
             self.offices.push(office);
         }
-        self.synced = true;
     }
 
     pub fn step(&mut self, dt: f32) {
@@ -203,17 +205,19 @@ impl World {
         let dt = dt.min(0.1);
         self.seconds += f64::from(dt);
         for office in &mut self.offices {
-            if office.team.is_moving() {
+            if office.started {
                 office.team.step(dt);
             }
         }
     }
 
-    /// Apply the end of each walk without animating or advancing the clock.
+    /// Put everyone where they are going, without animating the way.
     pub fn settle_motion(&mut self) {
         self.seconds = 0.;
         for office in &mut self.offices {
-            office.team.settle_motion();
+            if office.started {
+                office.team.settle();
+            }
         }
     }
 
@@ -268,7 +272,7 @@ impl World {
     pub fn draw_list(&self, focus: Option<&str>) -> Vec<Item> {
         let focus = focus.and_then(|id| self.office_index(id));
         let mut items = Vec::new();
-        let mut rugs = Vec::new();
+        let mut floors = Vec::new();
         let mut objects = Vec::new();
         for foreground in [false, true] {
             for (i, office) in self.offices.iter().enumerate() {
@@ -283,16 +287,26 @@ impl World {
                     at,
                     dimmed,
                 });
-                rugs.push(Item {
-                    key: prop_key(Prop::Rug, theme, accent),
-                    at: translate(at, project((0.1, 0.8), 0.)),
-                    dimmed,
-                });
+                let mut floor = |prop, tile| {
+                    floors.push(Item {
+                        key: prop_key(prop, theme, accent),
+                        at: translate(at, project(tile, 0.)),
+                        dimmed,
+                    });
+                };
+                for (i, room) in annexes(office.palette).into_iter().enumerate() {
+                    let place = [Place::LeftAnnex, Place::RightAnnex][i];
+                    let frame = match office.team.stay(place) {
+                        Some(stay) => 1 + (stay * 3.) as u64 % 3,
+                        None => 0,
+                    } as u8;
+                    floor(Prop::Annex { room, frame }, ANNEXES[i]);
+                }
+                floor(Prop::Rug, (0.1, 0.8));
                 office.draw(at, dimmed, &self.characters, self.seconds, &mut objects);
             }
-            items.append(&mut rugs);
-            objects.sort_by(|a, b| a.0.total_cmp(&b.0));
-            items.extend(objects.drain(..).map(|(_, item)| item));
+            items.append(&mut floors);
+            items.append(&mut objects);
         }
         items
     }
@@ -309,9 +323,16 @@ impl World {
         let room = cell(i, self.columns);
         self.offices[i]
             .team
-            .visible()
-            .map(|h| (h.id.clone(), translate(room, project(h.at, -3.))))
+            .at_work()
+            .map(|(job, at)| (job.to_owned(), translate(room, project(at, -3.))))
             .collect()
+    }
+
+    /// The name and look of who has a helper's task, the same until it ends.
+    /// `None` while nobody does: no desk or place on the sofa is free.
+    pub fn helper_person(&self, id: &str, helper: &str) -> Option<(&str, Look)> {
+        let team = &self.offices[self.office_index(id)?].team;
+        Some(person(&self.characters, team.person_of(helper)?))
     }
 
     fn office_index(&self, id: &str) -> Option<usize> {
@@ -319,51 +340,126 @@ impl World {
     }
 }
 
+/// Something standing on an office's floor.
+struct Object {
+    /// The floor it takes: least x and y, then greatest.
+    floor: [f32; 4],
+    /// Its place in the painting order among what it shares floor with.
+    depth: f32,
+    item: Item,
+}
+
+impl Object {
+    /// Whether it is behind `other`, as far as the floor tells.
+    fn is_behind(&self, other: &Self) -> bool {
+        let clear = |a: &Self, b: &Self| {
+            a.floor[2] <= b.floor[0] + 0.001 || a.floor[3] <= b.floor[1] + 0.001
+        };
+        match (clear(self, other), clear(other, self)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => self.depth < other.depth,
+        }
+    }
+
+    /// The columns its sprite can use, in pixels.
+    fn columns(&self) -> (f32, f32) {
+        let [x0, y0, x1, y1] = self.floor;
+        ((x0 - y1) * 16. - 11., (x1 - y0) * 16. + 11.)
+    }
+}
+
+/// Back to front, so whoever walks behind a desk stays behind it.
+fn paint_in_order(mut objects: Vec<Object>, items: &mut Vec<Item>) {
+    fn visit(i: usize, objects: &[Object], done: &mut [bool], items: &mut Vec<Item>) {
+        if std::mem::replace(&mut done[i], true) {
+            return;
+        }
+        let (left, right) = objects[i].columns();
+        for (j, other) in objects.iter().enumerate() {
+            let columns = other.columns();
+            if !done[j] && columns.0 < right && left < columns.1 && other.is_behind(&objects[i]) {
+                visit(j, objects, done, items);
+            }
+        }
+        items.push(objects[i].item);
+    }
+    objects.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+    let mut done = vec![false; objects.len()];
+    for i in 0..objects.len() {
+        visit(i, &objects, &mut done, items);
+    }
+}
+
 impl Office {
+    /// Everything on the floor, back to front.
     fn draw(
         &self,
         room: (i32, i32),
         dimmed: bool,
         characters: &Characters,
         seconds: f64,
-        objects: &mut Vec<(f32, Item)>,
+        items: &mut Vec<Item>,
     ) {
         let (theme, accent) = PALETTES[self.palette];
-        let mut push = |key, at, depth| {
-            let at = translate(room, at);
-            objects.push((room.1 as f32 / 8. + depth, Item { key, at, dimmed }));
+        let mut objects = Vec::new();
+        let mut push = |key, at, floor, depth| {
+            objects.push(Object {
+                floor,
+                depth,
+                item: Item {
+                    key,
+                    at: translate(room, at),
+                    dimmed,
+                },
+            });
         };
-        let mut put = |prop, at, depth| push(prop_key(prop, theme, accent), project(at, 0.), depth);
-        put(Prop::BossChair, (0.9, 0.6), 1.8);
-        put(Prop::BossDesk, (0.4, 1.8), 3.55);
-        put(Prop::Plant, (0., 0.), 1.);
-        put(Prop::Sofa, (0.2, 4.6), 6.4);
+        let mut put = |prop, (x, y): Tile, (w, d): Tile, depth| {
+            let key = prop_key(prop, theme, accent);
+            push(key, project((x, y), 0.), [x, y, x + w, y + d], depth);
+        };
+        let team = &self.team;
+        let (drawing, step) = team.board();
+        put(Prop::BossChair, (0.9, 0.6), (0.82, 0.86), 1.8);
+        put(Prop::BossDesk, (0.4, 1.8), (2., 0.9), 3.55);
+        put(Prop::Plant, (0., 0.), (0.72, 0.72), 1.);
+        put(Prop::Sofa, (0.2, 4.6), (2.6, 1.05), 6.4);
+        let coffee = Prop::Coffee {
+            frame: team.coffee(),
+        };
+        put(coffee, (7.03, 4.8), (0.95, 0.75), 12.83);
+        let printer = Prop::Printer {
+            frame: team.printer(),
+        };
+        put(printer, (2.15, 0.1), (0.85, 0.7), 3.25);
+        let board = Prop::Whiteboard { drawing, step };
+        put(board, (0.02, 2.3), (0.1, 1.55), 2.2);
         let decor = [Prop::Server, Prop::Arcade, Prop::Trophy, Prop::WaterCooler];
-        put(decor[self.palette % decor.len()], (6.6, 5.2), 12.8);
+        let decor = decor[self.palette % decor.len()];
+        put(decor, (6.05, 4.8), (0.95, 0.85), 11.85);
         let tick = (seconds * 3.) as usize;
         for (i, (x, y)) in SEATS.into_iter().enumerate() {
-            let screen = self
-                .team
+            let screen = team
                 .screen_on(i)
                 .then(|| ((tick + self.palette * DESKS + i) % usize::from(SCREEN_FRAMES)) as u8);
-            put(Prop::Desk { screen }, (x, y), x + y + 1.35);
+            put(Prop::Desk { screen }, (x, y), (1.8, 0.9), x + y + 1.35);
             // Seat depth is x + y + 2.7; paint the chair back over the sitter.
-            put(Prop::Chair, (x + 0.4, y + 0.85), x + y + 2.8);
+            let chair = (x + 0.4, y + 0.85);
+            put(Prop::Chair, chair, (0.82, 0.86), x + y + 2.8);
         }
-        let mut actor = |look, id: &str, at: Tile, (pose, back, flip, lift)| {
-            let depth = at.0 + at.1 + lift;
-            let walking = pose == Pose::Walk;
-            let at = project(at, if walking { 0. } else { 6. });
-            if walking {
-                push(SpriteKey::Shadow, at, depth);
+        let mut actor = |look, phase: f64, (x, y): Tile, (pose, back, flip, lift)| {
+            let depth = x + y + lift;
+            let floor = [x - 0.2, y - 0.2, x + 0.2, y + 0.2];
+            let seated = matches!(pose, Pose::Type | Pose::Sit | Pose::RaiseHand);
+            let at = project((x, y), if seated { 6. } else { 0. });
+            if !seated {
+                push(SpriteKey::Shadow, at, floor, depth - 0.001);
             }
-            let phase = id
-                .bytes()
-                .fold(0u32, |n, b| n.wrapping_mul(31).wrapping_add(u32::from(b)));
-            let time = seconds + f64::from(phase % 9000) / 1000.;
+            let time = seconds + phase;
             let (rate, count) = match pose {
                 Pose::Walk => (7., 4.),
                 Pose::Type => (5., 2.),
+                Pose::Write => (4., 2.),
                 _ => (1.6, 2.),
             };
             let frame = ((time * rate).floor() % count) as u8;
@@ -376,34 +472,38 @@ impl Office {
                     flip,
                 },
                 at,
+                floor,
                 depth,
             );
         };
+        let start = f64::from(phase(&self.id) % 9000) / 1000.;
         if self.started
             && let Some(i) = self.boss
         {
             let pose = if self.needs_you {
                 Pose::RaiseHand
-            } else if self.running || !self.team.is_empty() {
+            } else if self.running || team.has_jobs() {
                 Pose::Type
             } else {
                 Pose::Sit
             };
             actor(
                 characters.bosses[i],
-                &self.id,
+                start,
                 (1.4, 1.25),
                 (pose, false, true, 0.7),
             );
         }
-        for helper in self.team.visible() {
+        let [_, right] = annexes(self.palette);
+        for (who, someone) in team.visible() {
             actor(
-                characters.roles[helper.role as usize],
-                &helper.id,
-                helper.at,
-                helper.appearance(),
+                person(characters, who).1,
+                start + who as f64 * 1.3,
+                someone.at,
+                someone.appearance(team.is_working(who), team.stay_of(who), decor, right),
             );
         }
+        paint_in_order(objects, items);
     }
 }
 
@@ -440,6 +540,12 @@ pub fn preview_set(pose: Pose) -> (Vec<Item>, (i32, i32)) {
         }
     };
     (items, project(AT, lift))
+}
+
+/// A number that tells ids apart, so offices don't all move alike.
+fn phase(id: &str) -> u32 {
+    id.bytes()
+        .fold(0, |n, b| n.wrapping_mul(31).wrapping_add(u32::from(b)))
 }
 
 fn assign(uses: &mut [usize]) -> Option<usize> {

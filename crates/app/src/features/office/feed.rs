@@ -75,6 +75,7 @@ impl From<ErrorCode> for Refusal {
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Member {
+    pub id: String,
     pub agent: String,
     pub queued: bool,
     pub task: String,

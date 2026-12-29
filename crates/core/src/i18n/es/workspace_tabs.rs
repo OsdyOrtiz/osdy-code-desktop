@@ -565,8 +565,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "its subagents are working" => "sus subagentes están trabajando",
         "{working} of {count} desks" => "{working} de {count} puestos",
         "Waiting for its turn" => "Espera su turno",
-        "No subagents. They appear here when the agent hands out work." => {
-            "Sin subagentes. Aparecen aquí cuando el agente reparte trabajo."
+        "No tasks underway. All five are in the office and take a desk when the agent hands out work." => {
+            "Sin tareas en marcha. Los cinco están en la oficina y pasan a un escritorio cuando el agente reparte trabajo."
         }
         "Open this session's tab to start it." => "Abre la pestaña de esta sesión para iniciarla.",
         "No messages yet." => "Todavía no hay mensajes.",

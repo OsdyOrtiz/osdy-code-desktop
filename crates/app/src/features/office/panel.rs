@@ -23,8 +23,9 @@ pub(super) struct Shown {
     pub workspace: String,
     /// Their name and look.
     pub boss: Option<(String, Look)>,
-    /// Indexed by [`gentle_core::office::world::Role`].
-    pub roles: [Look; 5],
+    /// Who in the office has each task, by [`super::feed::Member::id`]: their
+    /// name and look.
+    pub people: HashMap<String, (String, Look)>,
     pub working: usize,
     pub target: Option<Target>,
     pub detail: Option<Detail>,

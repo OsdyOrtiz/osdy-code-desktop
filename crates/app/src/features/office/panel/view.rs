@@ -3,7 +3,7 @@ use std::sync::Arc;
 use gentle_core::office::{
     Look, art,
     conversation::{Message, Voice},
-    world::{DESKS, role_of},
+    world::DESKS,
 };
 use gentle_core::remote::protocol::{DialogKind, ErrorCode, Reply};
 use gentle_core::text::first_line;
@@ -108,7 +108,7 @@ impl OfficePanel {
 
     fn team(&mut self, window: &mut Window) -> Option<Div> {
         let shown = self.shown.as_ref()?;
-        let (roles, working) = (shown.roles, shown.working);
+        let (people, working) = (shown.people.clone(), shown.working);
         let team = shown.detail.as_ref()?.team.clone();
         let mut count = t("{working} of {count} desks")
             .replace("{working}", &working.to_string())
@@ -129,34 +129,41 @@ impl OfficePanel {
             .bg(ui::well());
         if team.is_empty() {
             rows = rows.child(note(t(
-                "No subagents. They appear here when the agent hands out work.",
+                "No tasks underway. All five are in the office and take a desk when the agent hands out work.",
             )));
         }
         for Member {
+            id,
             agent,
             queued,
             task,
         } in team
         {
-            let face = self.portrait(roles[role_of(&agent) as usize], 36., window);
+            let task = if queued {
+                t("Waiting for its turn").to_owned()
+            } else {
+                task
+            };
+            // Nobody has it while every seat is taken.
+            let person = people.get(&id);
+            let face = person.map(|(_, look)| self.portrait(*look, 36., window));
+            let (title, about) = match person {
+                Some((name, _)) if task.is_empty() => (name.clone(), agent),
+                Some((name, _)) => (name.clone(), format!("{agent} · {task}")),
+                None => (agent, task),
+            };
             rows = rows.child(
                 h_flex()
                     .flex_none()
+                    .debug_selector(move || format!("office-member-{id}"))
                     .gap_2()
-                    .child(face.when(queued, |face| face.opacity(0.55)))
+                    .children(face.map(|face| face.when(queued, |face| face.opacity(0.55))))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().truncate().text_sm().child(agent))
-                            .child(
-                                note(if queued {
-                                    t("Waiting for its turn").to_owned()
-                                } else {
-                                    task
-                                })
-                                .truncate(),
-                            ),
+                            .child(div().truncate().text_sm().child(title))
+                            .child(note(about).truncate()),
                     ),
             );
         }

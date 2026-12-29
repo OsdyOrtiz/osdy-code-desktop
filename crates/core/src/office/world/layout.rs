@@ -1,6 +1,9 @@
 use super::{Camera, OFFICE_SIZE, SIGN_HEIGHT};
+use crate::office::art::ANNEX_SIZE;
 
 pub(super) type Tile = (f32, f32);
+/// The annexes' back corners: in front of the office, and to its right.
+pub(super) const ANNEXES: [Tile; 2] = [(0., 7.), (8., 3.)];
 const HALF_WIDTH: f32 = 16.;
 const HALF_HEIGHT: f32 = 8.;
 
@@ -11,11 +14,18 @@ pub(super) fn project((x, y): Tile, z: f32) -> (i32, i32) {
     )
 }
 
+/// The floor of an office and its annexes: back corners and sizes, in tiles.
+fn floors() -> impl Iterator<Item = (Tile, (u32, u32))> {
+    let annexes = ANNEXES.into_iter().map(|at| (at, (ANNEX_SIZE, ANNEX_SIZE)));
+    std::iter::once(((0., 0.), OFFICE_SIZE)).chain(annexes)
+}
+
+/// Leaves three tiles between offices, annexes included, for walls and signs.
 pub(super) fn cell(index: usize, cols: usize) -> (i32, i32) {
     let col = (index % cols) as i32;
     let row = (index / cols) as i32;
-    let x = ((col + 1) / 2 + row) * 11;
-    let y = (row - col / 2) * 10;
+    let x = ((col + 1) / 2 + row) * 15;
+    let y = (row - col / 2) * 14;
     ((x - y) * HALF_WIDTH as i32, (x + y) * HALF_HEIGHT as i32)
 }
 
@@ -26,7 +36,6 @@ struct Bounds {
 
 impl Bounds {
     fn rooms(cells: impl Iterator<Item = (i32, i32)>) -> Self {
-        let (w, d) = (OFFICE_SIZE.0 as i32, OFFICE_SIZE.1 as i32);
         let mut cells = cells.peekable();
         if cells.peek().is_none() {
             return Self {
@@ -40,10 +49,13 @@ impl Bounds {
         };
         for (x, y) in cells {
             // Include the wall trim, sign anchor and the bottom pixel of the slab.
-            bounds.min.0 = bounds.min.0.min(x - d * HALF_WIDTH as i32 - 4);
-            bounds.max.0 = bounds.max.0.max(x + w * HALF_WIDTH as i32 + 4);
+            for ((fx, fy), (w, d)) in floors() {
+                let (w, d) = (w as f32, d as f32);
+                bounds.min.0 = bounds.min.0.min(x + project((fx, fy + d), 0.).0 - 4);
+                bounds.max.0 = bounds.max.0.max(x + project((fx + w, fy), 0.).0 + 4);
+                bounds.max.1 = bounds.max.1.max(y + project((fx + w, fy + d), 0.).1 + 10);
+            }
             bounds.min.1 = bounds.min.1.min(y - SIGN_HEIGHT);
-            bounds.max.1 = bounds.max.1.max(y + (w + d) * HALF_HEIGHT as i32 + 10);
         }
         bounds
     }
@@ -112,5 +124,7 @@ pub(super) fn hit(camera: &Camera, (px, py): (f32, f32), (cx, cy): (i32, i32)) -
     let v = (py / camera.scale as f32 - camera.origin.1 as f32 - cy as f32) / HALF_HEIGHT;
     let x = (u + v) * 0.5;
     let y = (v - u) * 0.5;
-    (-1.0..=OFFICE_SIZE.0 as f32).contains(&x) && (-1.0..=OFFICE_SIZE.1 as f32).contains(&y)
+    floors().any(|((fx, fy), (w, d))| {
+        (fx - 1.0..=fx + w as f32).contains(&x) && (fy - 1.0..=fy + d as f32).contains(&y)
+    })
 }

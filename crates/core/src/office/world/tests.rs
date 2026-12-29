@@ -1,5 +1,5 @@
 use super::*;
-use crate::office::{Pose, Prop, art};
+use crate::office::{Annex, Pose, Prop, art};
 
 fn session(id: &str) -> SessionState {
     SessionState {
@@ -21,8 +21,9 @@ fn helpers(count: usize) -> Vec<HelperState> {
         .collect()
 }
 
+/// Long enough to cross the whole office, waiting for others on the way.
 fn advance(world: &mut World) {
-    for _ in 0..100 {
+    for _ in 0..250 {
         world.step(0.1);
     }
 }
@@ -180,7 +181,7 @@ fn first_sync_seats_helpers_and_lights_their_desks_immediately() {
     assert!(!world.is_moving());
     assert_eq!(tag(&world, "0"), Some((49, 51)));
     assert_eq!(tag(&world, "1"), Some((14, 68)));
-    assert_eq!(people(&world).len(), 3);
+    assert_eq!(people(&world).len(), 6);
     assert_eq!(screens(&world).iter().filter(|s| s.is_some()).count(), 2);
 }
 
@@ -237,54 +238,55 @@ fn a_queued_helper_with_a_free_desk_waits_until_it_can_run() {
 }
 
 #[test]
-fn later_helpers_walk_in_and_out_and_only_seated_helpers_light_screens() {
+fn later_helpers_walk_to_work_and_back_and_only_seated_helpers_light_screens() {
     let mut s = session("a");
     let mut world = World::new(Characters::default());
     world.sync(&[s.clone()]);
+    assert!(!world.is_moving());
     s.helpers = helpers(1);
     world.sync(&[s.clone()]);
     assert!(world.is_moving());
-    assert_eq!(tag(&world, "0"), Some((-56, 82)));
+    // From the annex, where that teammate was.
+    assert_eq!(tag(&world, "0"), Some((-99, 99)));
     assert_eq!(screens(&world), vec![None; DESKS]);
     world.step(0.1);
-    assert_eq!(tag(&world, "0"), Some((-53, 81)));
+    assert!(people(&world).iter().any(|item| item.at == (-96, 98)
+        && matches!(
+            item.key,
+            SpriteKey::Person {
+                pose: Pose::Walk,
+                back: false,
+                flip: false,
+                ..
+            }
+        )));
     assert!(
         world
             .draw_list(None)
             .iter()
-            .any(|i| i.key == SpriteKey::Shadow)
+            .any(|i| i.key == SpriteKey::Shadow && i.at == (-96, 98))
     );
-    assert!(people(&world).iter().any(|item| matches!(
-        item.key,
-        SpriteKey::Person {
-            pose: Pose::Walk,
-            back: true,
-            flip: false,
-            ..
-        }
-    )));
     advance(&mut world);
-    assert!(!world.is_moving());
     assert_eq!(tag(&world, "0"), Some((49, 51)));
     assert_eq!(screens(&world).into_iter().flatten().count(), 1);
 
     s.helpers.clear();
     world.sync(&[s]);
-    assert!(world.is_moving());
+    assert_eq!(world.working_helpers("a"), 0);
     assert_eq!(screens(&world), vec![None; DESKS]);
-    assert!(people(&world).iter().any(|item| matches!(
-        item.key,
-        SpriteKey::Person {
-            pose: Pose::Walk,
-            back: false,
-            flip: true,
-            ..
-        }
-    )));
-    advance(&mut world);
-    assert!(!world.is_moving());
     assert_eq!(tag(&world, "0"), None);
-    assert_eq!(people(&world).len(), 1);
+    // Still there, on their feet.
+    assert!(people(&world).iter().any(|item| item.at == (49, 48)
+        && matches!(
+            item.key,
+            SpriteKey::Person {
+                pose: Pose::Walk,
+                ..
+            }
+        )));
+    advance(&mut world);
+    assert!(people(&world).iter().all(|item| item.at != (49, 42)));
+    assert_eq!(people(&world).len(), 6);
 }
 
 #[test]
@@ -294,13 +296,19 @@ fn walking_stays_on_the_side_lane_until_the_aisle_behind_the_desk() {
     world.sync(&[s.clone()]);
     s.helpers = helpers(1);
     world.sync(&[s]);
-    for _ in 0..20 {
+    let mut seen = 0;
+    for _ in 0..100 {
         let (px, py) = tag(&world, "0").unwrap();
         // Invert the projection; one pixel of rounding in both axes is enough.
-        let x = (px as f32 / 16. + (py - 3) as f32 / 8.) / 2.;
-        assert!((x - 3.2).abs() < 0.06, "walker left the lane at {x}");
+        let (u, v) = (px as f32 / 16., (py - 3) as f32 / 8.);
+        let (x, y) = ((u + v) / 2., (v - u) / 2.);
+        if (2.5..6.9).contains(&y) {
+            assert!((x - 3.2).abs() < 0.1, "walker left the lane at {x}");
+            seen += 1;
+        }
         world.step(0.1);
     }
+    assert!(seen > 10);
     advance(&mut world);
     assert_eq!(tag(&world, "0"), Some((49, 51)));
 }
@@ -319,7 +327,7 @@ fn session_removal_drops_the_room_and_all_its_walkers() {
     assert_eq!(world.sign("a"), None);
     assert_eq!(world.sign("b"), Some((0, -48)));
     assert!(world.helper_tags("a").is_empty());
-    assert_eq!(people(&world).len(), 1);
+    assert_eq!(people(&world).len(), 6);
 }
 
 #[test]
@@ -345,12 +353,12 @@ fn clips_large_steps_and_uses_only_simulation_time_for_frames() {
         None => new.is_none(),
     }));
 
-    let mut empty = session("new");
-    a.sync(&[s.clone(), empty.clone()]);
-    b.sync(&[s.clone(), empty.clone()]);
     for _ in 0..4 {
         b.step(0.1);
     }
+    let mut empty = session("new");
+    a.sync(&[s.clone(), empty.clone()]);
+    b.sync(&[s.clone(), empty.clone()]);
     empty.helpers = helpers(2);
     a.sync(&[s.clone(), empty.clone()]);
     b.sync(&[s, empty]);
@@ -401,7 +409,7 @@ fn uses_the_prototype_typing_breathing_and_walk_frame_rates() {
 
 #[test]
 fn overview_fits_one_four_and_eight_at_the_largest_integer_scale() {
-    for (count, scale) in [(1, 8), (4, 4), (8, 2)] {
+    for (count, scale) in [(1, 6), (4, 3), (8, 2)] {
         let sessions: Vec<_> = (0..count).map(|i| session(&i.to_string())).collect();
         let mut world = World::new(Characters::default());
         world.sync(&sessions);
@@ -411,10 +419,10 @@ fn overview_fits_one_four_and_eight_at_the_largest_integer_scale() {
             let (x, y) = world.sign(&s.id).unwrap();
             let x = x + camera.origin.0;
             let y = y + camera.origin.1 + WALL_HEIGHT as i32 + 4;
-            assert!((x - 116) * scale as i32 >= 0);
-            assert!((x + 132) * scale as i32 <= 2080);
+            assert!((x - 180) * scale as i32 >= 0);
+            assert!((x + 148) * scale as i32 <= 2080);
             assert!((y - 48) * scale as i32 >= 0);
-            assert!((y + 130) * scale as i32 <= 1760);
+            assert!((y + 162) * scale as i32 <= 1760);
         }
     }
 }
@@ -425,7 +433,7 @@ fn uses_more_than_four_columns_when_they_make_the_offices_larger() {
     let sessions: Vec<_> = (0..20).map(|i| session(&i.to_string())).collect();
     world.sync(&sessions);
     // A panorama: four columns fit at 1.
-    assert_eq!(world.place((8000., 1000.), None, 8).scale, 2);
+    assert_eq!(world.place((8000., 1250.), None, 8).scale, 2);
 }
 
 #[test]
@@ -439,13 +447,13 @@ fn a_crowded_overview_scrolls_to_every_office_and_no_further() {
         // Bring the office's centre to the viewport's, as far as it goes.
         let camera = world.place(viewport, None, 8);
         let (x, y) = world.sign(&s.id).unwrap();
-        let (x, y) = (x + camera.origin.0 + 8, y + camera.origin.1 + 89);
+        let (x, y) = (x + camera.origin.0 - 16, y + camera.origin.1 + 105);
         world.scroll((512. - x as f32, 384. - y as f32));
         let camera = world.place(viewport, None, 8);
         let (x, y) = world.sign(&s.id).unwrap();
         let (x, y) = (x + camera.origin.0, y + camera.origin.1);
-        assert!(x - 116 >= 0 && x + 132 <= 1024, "{} at {x}", s.id);
-        assert!(y >= 0 && y + 178 <= 768, "{} at {y}", s.id);
+        assert!(x - 180 >= 0 && x + 148 <= 1024, "{} at {x}", s.id);
+        assert!(y >= 0 && y + 210 <= 768, "{} at {y}", s.id);
         let room = (x as f32 + 16., y as f32 + 104.);
         assert_eq!(world.hit(&camera, room), Some(s.id.as_str()));
     }
@@ -477,16 +485,16 @@ fn an_overview_that_fits_stays_centred() {
 fn focus_centres_the_office_and_an_undersized_viewport_still_centres_at_one() {
     let mut world = World::new(Characters::default());
     world.sync(&[session("a"), session("b"), session("c"), session("d")]);
-    let camera = world.place((2080., 1760.), Some("d"), 7);
+    let camera = world.place((2080., 1760.), Some("d"), 5);
     let (x, y) = world.sign("d").unwrap();
-    assert_eq!(camera.scale, 7);
-    assert!(((x + camera.origin.0 + 8) * 7 - 1040).abs() <= 3);
-    assert!(((y + camera.origin.1 + 89) * 7 - 880).abs() <= 4);
+    assert_eq!(camera.scale, 5);
+    assert!(((x + camera.origin.0 - 16) * 5 - 1040).abs() <= 3);
+    assert!(((y + camera.origin.1 + 105) * 5 - 880).abs() <= 3);
     let small = world.place((100., 100.), Some("d"), 8);
     let (x, y) = world.sign("d").unwrap();
     assert_eq!(small.scale, 1);
-    assert_eq!(x + small.origin.0 + 8, 50);
-    assert_eq!(y + small.origin.1 + 89, 50);
+    assert_eq!(x + small.origin.0 - 16, 50);
+    assert_eq!(y + small.origin.1 + 105, 50);
 }
 
 #[test]
@@ -530,7 +538,7 @@ fn a_layout_change_translates_walkers_and_their_routes_with_the_room() {
 }
 
 #[test]
-fn draws_rooms_then_rugs_and_places_people_between_the_correct_furniture() {
+fn draws_rooms_then_annexes_and_rugs_and_places_people_between_the_correct_furniture() {
     let mut s = session("a");
     s.helpers = helpers(DESKS);
     let mut world = World::new(Characters::default());
@@ -541,11 +549,11 @@ fn draws_rooms_then_rugs_and_places_people_between_the_correct_furniture() {
             .iter()
             .all(|i| matches!(i.key, SpriteKey::Room { .. }))
     );
-    assert!(items[2..4].iter().all(|i| {
+    assert!(items[2..8].iter().all(|i| {
         matches!(
             i.key,
             SpriteKey::Prop {
-                prop: Prop::Rug,
+                prop: Prop::Annex { .. } | Prop::Rug,
                 ..
             }
         )
@@ -637,4 +645,382 @@ fn boss_raises_a_hand_over_typing_and_sits_when_idle() {
     s.helpers[0].queued = true;
     world.sync(&[s]);
     assert_eq!(boss_pose(&world), Pose::Type);
+}
+
+/// Everyone but the boss, by their look.
+fn looks(world: &World) -> Vec<Look> {
+    let boss = world.characters().bosses[world.boss("a").unwrap()];
+    let looks = people(world).into_iter().map(|item| match item.key {
+        SpriteKey::Person { look, .. } => look,
+        _ => unreachable!(),
+    });
+    looks.filter(|look| *look != boss).collect()
+}
+
+fn sorted(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names
+}
+
+fn names(world: &World, jobs: std::ops::Range<usize>) -> Vec<String> {
+    jobs.map(|job| {
+        let (name, _) = world.helper_person("a", &job.to_string()).unwrap();
+        name.to_owned()
+    })
+    .collect()
+}
+
+/// The left and right annexes of every office, in order.
+fn annexes_drawn(world: &World) -> Vec<(Annex, u8)> {
+    world
+        .draw_list(None)
+        .into_iter()
+        .filter_map(|item| match item.key {
+            SpriteKey::Prop {
+                prop: Prop::Annex { room, frame },
+                ..
+            } => Some((room, frame)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_idle_office_has_its_five_teammates_and_uses_both_annexes() {
+    let mut world = World::new(Characters::default());
+    world.sync(&[session("a")]);
+    let here = looks(&world);
+    assert_eq!(here.len(), 5);
+    for look in world.characters().roles {
+        assert!(here.contains(&look));
+    }
+    assert_eq!(world.working_helpers("a"), 0);
+    assert!(world.helper_tags("a").is_empty());
+    assert_eq!(screens(&world), vec![None; DESKS]);
+    assert!(!world.is_moving());
+    assert!(
+        annexes_drawn(&world)
+            .iter()
+            .all(|(_, frame)| (1..=3).contains(frame))
+    );
+    let at = |place: Pose, at| {
+        people(&world).iter().any(|item| {
+            item.at == at && matches!(item.key, SpriteKey::Person { pose, .. } if pose == place)
+        })
+    };
+    assert!(at(Pose::Read, (-99, 96)));
+    assert!(at(Pose::Type, (69, 126)));
+}
+
+#[test]
+fn each_session_has_its_own_pair_of_rooms() {
+    let mut world = World::new(Characters::default());
+    let sessions = ["a", "b", "c", "d"].map(session);
+    world.sync(&sessions);
+    let rooms = |world: &World| {
+        let drawn = annexes_drawn(world).into_iter();
+        drawn.map(|(room, _)| room).collect::<Vec<_>>()
+    };
+    let all = [
+        [Annex::Meeting, Annex::Arcade],
+        [Annex::Archive, Annex::Lounge],
+        [Annex::Meeting, Annex::Lounge],
+        [Annex::Meeting, Annex::Arcade],
+    ];
+    assert_eq!(rooms(&world), all.concat());
+    // The others keep theirs when a session closes.
+    world.sync(&sessions[1..]);
+    assert_eq!(rooms(&world), all[1..].concat());
+}
+
+#[test]
+fn three_workers_are_three_people_who_keep_their_tasks() {
+    let mut s = session("a");
+    s.helpers = helpers(3);
+    let mut world = World::new(Characters::default());
+    world.sync(&[s.clone()]);
+    let had = names(&world, 0..3);
+    assert_eq!(had, ["Maryury", "Udaldo", "Daniela"]);
+    for job in 0..3 {
+        let job = job.to_string();
+        let (x, y) = tag(&world, &job).unwrap();
+        let (_, look) = world.helper_person("a", &job).unwrap();
+        assert!(people(&world).iter().any(|item| item.at == (x, y - 9)
+            && matches!(item.key, SpriteKey::Person { look: l, pose: Pose::Type, .. } if l == look)));
+    }
+    assert_eq!(people(&world).len(), 6);
+
+    s.helpers.reverse();
+    s.helpers[0].agent = "explore".into();
+    world.sync(&[s.clone()]);
+    assert_eq!(names(&world, 0..3), had);
+    // The one who is left keeps the desk while the others go.
+    s.helpers.retain(|helper| helper.id == "1");
+    let at = tag(&world, "1");
+    world.sync(&[s]);
+    advance(&mut world);
+    assert_eq!(
+        (tag(&world, "1"), names(&world, 1..2)),
+        (at, had[1..2].to_vec())
+    );
+    assert_eq!(world.helper_person("a", "0"), None);
+    assert_eq!(world.working_helpers("a"), 1);
+    assert_eq!(looks(&world).len(), 5);
+}
+
+#[test]
+fn five_tasks_take_the_five_teammates_from_wherever_they_are() {
+    let mut s = session("a");
+    let mut world = World::new(Characters::default());
+    world.sync(&[s.clone()]);
+    for _ in 0..137 {
+        world.step(0.1);
+    }
+    s.helpers = helpers(5);
+    world.sync(&[s]);
+    for _ in 0..600 {
+        world.step(0.1);
+    }
+    let all = sorted(world.characters().role_names.to_vec());
+    assert_eq!(sorted(names(&world, 0..5)), all);
+    assert_eq!(world.working_helpers("a"), 5);
+    assert_eq!(screens(&world).into_iter().flatten().count(), 5);
+    assert_eq!(looks(&world).len(), 5);
+    assert!(annexes_drawn(&world).iter().all(|(_, frame)| *frame == 0));
+}
+
+#[test]
+fn work_that_does_not_fit_brings_two_visitors_who_leave_after_it() {
+    let mut s = session("a");
+    let mut world = World::new(Characters::default());
+    world.sync(&[s.clone()]);
+    s.helpers = helpers(8);
+    world.sync(&[s.clone()]);
+    for _ in 0..600 {
+        world.step(0.1);
+    }
+    assert_eq!(world.working_helpers("a"), 5);
+    let here: std::collections::HashSet<_> = looks(&world).into_iter().collect();
+    assert_eq!(here.len(), 7);
+    let cast = world.characters();
+    let visitors: Vec<_> = (here.iter())
+        .filter(|look| !cast.roles.contains(look))
+        .collect();
+    assert_eq!(visitors.len(), 2);
+    assert!(visitors.iter().all(|look| !cast.bosses.contains(look)));
+    let who = names(&world, 0..7);
+    assert_eq!(
+        who.iter().collect::<std::collections::HashSet<_>>().len(),
+        7
+    );
+    assert_eq!(world.helper_person("a", "7"), None);
+    assert_eq!(tag(&world, "7"), None);
+
+    // A visitor keeps the task it waited for, now at a desk.
+    s.helpers.remove(0);
+    world.sync(&[s.clone()]);
+    advance(&mut world);
+    assert_eq!(names(&world, 5..6), who[5..6]);
+    assert_eq!(screens(&world).into_iter().flatten().count(), 5);
+    assert_eq!(
+        names(&world, 7..8),
+        who[..1],
+        "the free teammate comes before anyone else"
+    );
+
+    s.helpers.clear();
+    world.sync(&[s]);
+    assert_eq!(world.working_helpers("a"), 0);
+    for _ in 0..900 {
+        world.step(0.1);
+        assert!(looks(&world).len() >= 5);
+    }
+    let here = looks(&world);
+    assert_eq!(here.len(), 5);
+    assert!(
+        world
+            .characters()
+            .roles
+            .iter()
+            .all(|look| here.contains(look))
+    );
+}
+
+#[test]
+fn work_interrupts_whatever_a_teammate_does() {
+    // At any moment of an idle office, walks included.
+    for wait in (0..600).step_by(23) {
+        let mut s = session("a");
+        let mut world = World::new(Characters::default());
+        world.sync(&[s.clone()]);
+        for _ in 0..wait {
+            world.step(0.1);
+        }
+        s.helpers = helpers(1);
+        world.sync(&[s]);
+        let seated = (0..200).any(|_| {
+            world.step(0.1);
+            screens(&world).into_iter().flatten().count() == 1
+        });
+        assert!(seated, "after {wait} steps");
+    }
+}
+
+#[test]
+fn between_tasks_people_use_everything_and_keep_their_distance() {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    let mut world = World::new(Characters::default());
+    world.sync(&[session("a")]);
+    let (mut coffee, mut printer, mut board) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut poses = HashSet::new();
+    let mut readers = HashMap::<_, usize>::new();
+    let mut occupied = [0; 2];
+    const STEPS: usize = 3000;
+    for _ in 0..STEPS {
+        world.step(0.1);
+        for item in world.draw_list(None) {
+            match item.key {
+                SpriteKey::Prop { prop, .. } => match prop {
+                    Prop::Coffee { frame } => _ = coffee.insert(frame),
+                    Prop::Printer { frame } => _ = printer.insert(frame),
+                    Prop::Whiteboard { drawing, step } => _ = board.insert((drawing, step)),
+                    _ => {}
+                },
+                SpriteKey::Person { look, pose, .. } => {
+                    poses.insert(pose);
+                    if item.at == (-99, 96) && pose == Pose::Read {
+                        *readers.entry(look).or_default() += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (count, (_, frame)) in occupied.iter_mut().zip(annexes_drawn(&world)) {
+            *count += usize::from(frame > 0);
+        }
+        // The boss sits apart; the others are never on top of each other.
+        let at: Vec<_> = people(&world)
+            .iter()
+            .filter(|item| item.at != (2, 15))
+            .map(|item| item.at)
+            .collect();
+        assert_eq!(at.len(), 5);
+        for (i, a) in at.iter().enumerate() {
+            for b in &at[i + 1..] {
+                let (u, v) = ((a.0 - b.0) as f32 / 16., (a.1 - b.1) as f32 / 8.);
+                assert!(u.hypot(v) / 2f32.sqrt() > 0.4, "{a:?} {b:?}");
+            }
+        }
+    }
+    assert_eq!(coffee, (0..=4).collect());
+    assert_eq!(printer, (0..=4).collect());
+    for drawing in 0..2 {
+        assert!(
+            (0..=6).all(|step| board.contains(&(drawing, step))),
+            "{board:?}"
+        );
+    }
+    for pose in [Pose::Walk, Pose::Drink, Pose::Read, Pose::Write, Pose::Type] {
+        assert!(poses.contains(&pose), "{pose:?}");
+    }
+    assert!(readers.len() >= 3, "{readers:?}");
+    for count in occupied {
+        assert!(count * 10 > STEPS * 7, "{occupied:?}");
+    }
+}
+
+#[test]
+fn a_still_office_shows_the_end_of_every_change() {
+    let mut s = session("a");
+    s.helpers = helpers(5);
+    let mut world = World::new(Characters::default());
+    world.sync(&[s.clone()]);
+    s.helpers.clear();
+    world.sync(&[s.clone()]);
+    world.settle_motion();
+    assert!(!world.is_moving());
+    assert_eq!(looks(&world).len(), 5);
+    assert_eq!(screens(&world), vec![None; DESKS]);
+    assert!(annexes_drawn(&world).iter().all(|(_, frame)| *frame > 0));
+    let places: std::collections::HashSet<_> = people(&world).iter().map(|i| i.at).collect();
+    assert_eq!(places.len(), 6);
+    let still = world.draw_list(None);
+    world.settle_motion();
+    assert_eq!(world.draw_list(None), still);
+
+    s.helpers = helpers(7);
+    world.sync(&[s.clone()]);
+    world.settle_motion();
+    assert!(!world.is_moving());
+    assert_eq!(screens(&world).into_iter().flatten().count(), 5);
+    assert_eq!(looks(&world).len(), 7);
+    s.helpers.clear();
+    world.sync(&[s]);
+    world.settle_motion();
+    assert_eq!(looks(&world).len(), 5);
+}
+
+#[test]
+fn a_click_on_either_annex_chooses_its_session_and_zoom_shows_them_whole() {
+    let mut world = World::new(Characters::default());
+    let sessions = ["a", "b", "c", "d"].map(session);
+    world.sync(&sessions);
+    for focus in [None, Some("a"), Some("d")] {
+        let camera = world.place((1800., 900.), focus, 8);
+        let shown = sessions
+            .iter()
+            .filter(|s| focus.is_none_or(|id| id == s.id));
+        for s in shown {
+            let (x, y) = world.sign(&s.id).unwrap();
+            // Their middles and outer corners, from the office's back corner.
+            for (tx, ty) in [(2, 9), (10, 5), (0, 11), (4, 11), (12, 3), (12, 7)] {
+                let point = (
+                    (x + (tx - ty) * 16 + camera.origin.0) as f32 * camera.scale as f32,
+                    (y + 48 + (tx + ty) * 8 + camera.origin.1) as f32 * camera.scale as f32,
+                );
+                assert!((0. ..=1800.).contains(&point.0) && (0. ..=900.).contains(&point.1));
+                assert_eq!(world.hit(&camera, point), Some(s.id.as_str()));
+            }
+        }
+    }
+}
+
+/// Tasks that start, wait and end at any moment never leave anyone stuck.
+#[test]
+fn everyone_gets_to_work_however_tasks_come_and_go() {
+    let mut s = session("a");
+    let mut world = World::new(Characters::default());
+    let mut random = 7u32;
+    let mut next = 0;
+    for round in 0..60 {
+        for _ in 0..4 {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let pick = (random >> 16) as usize;
+            if s.helpers.len() < 8 && pick % 5 < 3 {
+                let mut helper = helpers(1).remove(0);
+                helper.id = next.to_string();
+                helper.queued = pick.is_multiple_of(7);
+                next += 1;
+                s.helpers.push(helper);
+            } else if !s.helpers.is_empty() {
+                let i = pick / 5 % s.helpers.len();
+                if pick.is_multiple_of(2) {
+                    s.helpers.remove(i);
+                } else {
+                    s.helpers[i].queued ^= true;
+                }
+            }
+            world.sync(&[s.clone()]);
+            for _ in 0..pick % 40 {
+                world.step(0.1);
+            }
+        }
+        let working = world.working_helpers("a");
+        let done = (0..900).any(|_| {
+            world.step(0.1);
+            screens(&world).into_iter().flatten().count() == working
+        });
+        assert!(done, "round {round}: {working} working, {:?}", s.helpers);
+        assert!((5..=7).contains(&looks(&world).len()));
+    }
 }

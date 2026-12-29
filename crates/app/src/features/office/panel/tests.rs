@@ -1052,3 +1052,109 @@ fn every_office_of_a_crowded_overview_can_be_scrolled_to_and_chosen(cx: &mut Tes
     }
     assert_eq!(chosen.len(), 20, "{chosen:?}");
 }
+
+fn idle(id: &str) -> OfficeSession {
+    OfficeSession {
+        state: gentle_core::office::world::SessionState {
+            id: id.into(),
+            started: true,
+            running: false,
+            needs_you: false,
+            helpers: Vec::new(),
+        },
+        title: "Session".into(),
+        workspace: "Space".into(),
+        target: None,
+    }
+}
+
+#[gpui::test]
+fn a_click_on_either_annex_chooses_its_session(cx: &mut TestAppContext) {
+    init(cx);
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    cx.simulate_scale_factor_change(2.);
+    cx.simulate_resize(size(px(1400.), px(900.)));
+    office.update(cx, |office, cx| {
+        office.adopt(["a", "b"].map(idle).into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // The middles of both annexes, from the office's back corner.
+    for (x, y) in [(2, 9), (10, 5)] {
+        for id in ["b", "a"] {
+            let at = office.read_with(cx, |office, _| {
+                let (sx, sy) = office.world.sign(id).unwrap();
+                let corner = (sx + (x - y) * 16, sy + 48 + (x + y) * 8);
+                office.scene.point(corner)
+            });
+            cx.simulate_click(at, Modifiers::default());
+            assert_eq!(
+                office.read_with(cx, |office, _| office.selected.clone()),
+                Some(id.to_owned())
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn the_panel_gives_each_task_to_the_same_person_as_the_office(cx: &mut TestAppContext) {
+    init(cx);
+    let dir = TestDir::new();
+    let agents = agents(cx, &dir, "one", 1);
+    let agent = &agents[0];
+    let (office, cx) = cx.add_window_view(OfficeView::new);
+    let report = |ids: std::ops::Range<usize>, cx: &mut VisualTestContext| {
+        let tasks: Vec<_> = ids
+            .map(|id| {
+                json!({"summary": {"id": format!("t{id}"), "agent": "gentle-ai-worker",
+                    "status": "running", "lastStep": "Editing"}})
+            })
+            .collect();
+        let activity = json!({"schema": gentle_core::activity::SCHEMA,
+            "summary": {"running": tasks.len()}, "tasks": tasks});
+        let method = UiMethod::SetWidget {
+            key: "gentle-agents".into(),
+            lines: Some(vec![activity.to_string()]),
+            placement: None,
+        };
+        agent.receive(ask("widget", method), cx);
+        poll(&office, cx);
+    };
+    let staff = |cx: &mut VisualTestContext| {
+        office.read_with(cx, |office, cx| {
+            let id = &office.sessions[0].state.id;
+            let shown = office.panel.read(cx).shown.as_ref().unwrap();
+            let team = &shown.detail.as_ref().unwrap().team;
+            assert!(team.iter().all(|member| member.agent == "gentle-ai-worker"));
+            let people: Vec<_> = (team.iter())
+                .map(|member| shown.people.get(&member.id).cloned())
+                .collect();
+            for (member, person) in team.iter().zip(&people) {
+                let here = office.world.helper_person(id, &member.id);
+                assert_eq!(here.map(|(name, look)| (name.to_owned(), look)), *person);
+            }
+            (shown.working, people)
+        })
+    };
+    report(0..0, cx);
+    assert_eq!(staff(cx), (0, Vec::new()));
+    report(0..3, cx);
+    let (working, three) = staff(cx);
+    assert_eq!(working, 3);
+    let names = |people: &[Option<(String, gentle_core::office::Look)>]| {
+        let names = people.iter().flatten().map(|(name, _)| name.clone());
+        names.collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(names(&three).len(), 3);
+    for member in ["office-member-t0", "office-member-t2"] {
+        assert!(cx.debug_bounds(member).is_some());
+    }
+    // Two visitors wait, and the eighth task has nobody yet.
+    report(0..8, cx);
+    let (working, all) = staff(cx);
+    assert_eq!((working, names(&all).len()), (5, 7));
+    assert_eq!(all[..3], three);
+    assert_eq!(all[7], None);
+    report(1..2, cx);
+    assert_eq!(staff(cx), (1, three[1..2].to_vec()));
+}

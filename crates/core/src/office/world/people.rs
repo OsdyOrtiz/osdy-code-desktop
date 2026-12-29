@@ -1,246 +1,472 @@
-use super::{DESKS, HelperState, Role, layout::Tile, role_of};
-use crate::office::Pose;
-use std::collections::VecDeque;
+//! Who works on what in an office, and what everyone does in between.
 
-pub(super) const SEATS: [Tile; DESKS] = [(3.6, 0.4), (3.6, 2.6), (6., 0.4), (6., 2.6), (3.6, 4.8)];
-const SOFA: [Tile; 2] = [(1., 5.35), (2., 5.35)];
-const ENTRY: Tile = (3.2, 6.7);
-const FRONT_AISLE: f32 = 6.5;
-const EXIT_Y: f32 = 6.8;
+use super::{
+    DESKS, HelperState,
+    residents::{PEOPLE, Person, RESIDENTS},
+    routes::{Place, Route, distance},
+};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Spot {
-    Hidden,
-    Desk(usize),
-    Sofa(usize),
-}
+const SOFA: usize = 2;
+/// What people do between tasks, in the order a still office shows it.
+const ACTIVITIES: [Place; 9] = [
+    Place::LeftAnnex,
+    Place::RightAnnex,
+    Place::Coffee,
+    Place::Whiteboard,
+    Place::Printer,
+    Place::Decor,
+    Place::Pause,
+    Place::Sofa(0),
+    Place::Sofa(1),
+];
 
-pub(super) struct Helper {
-    pub(super) id: String,
-    pub(super) role: Role,
-    pub(super) at: Tile,
+/// Walking to work and between activities, in tiles per second.
+const HURRY: f32 = 1.9;
+const STROLL: f32 = 1.35;
+/// The least distance between two people, in tiles.
+const GAP: f32 = 0.6;
+/// Seconds between two looks at who can start walking.
+const PLAN: f64 = 0.25;
+/// How long into an activity a still office shows everyone.
+const POSED: f64 = 6.;
+/// How long wiping the whiteboard, and then drawing on it, takes.
+const WIPE: f64 = 0.6;
+const DRAW: f64 = 5.4;
+/// A complete whiteboard drawing.
+const DRAWN: u8 = 6;
+
+/// A subagent, in order of arrival.
+struct Job {
+    id: String,
     queued: bool,
-    spot: Spot,
-    path: VecDeque<Tile>,
+    /// A desk or a place on the sofa, and who has it until the job ends.
+    seat: Option<(Place, usize)>,
 }
 
-impl Helper {
-    fn new(state: &HelperState) -> Self {
-        Self {
-            id: state.id.clone(),
-            role: role_of(&state.agent),
-            at: ENTRY,
-            queued: state.queued,
-            spot: Spot::Hidden,
-            path: VecDeque::new(),
-        }
-    }
-
-    fn seat(&mut self, spot: Spot, instant: bool) {
-        self.spot = spot;
-        let (ax, ay) = self.at;
-        match spot {
-            Spot::Desk(i) => {
-                let (x, y) = SEATS[i];
-                let end = (x + 0.9, y + 1.05);
-                if instant {
-                    self.at = end;
-                } else {
-                    let behind = end.1 + 0.65;
-                    let cross = if ax < ENTRY.0 { FRONT_AISLE } else { ay };
-                    let lane = x - 0.4;
-                    self.walk([
-                        (ax, cross),
-                        (lane, cross),
-                        (lane, behind),
-                        (end.0, behind),
-                        end,
-                    ]);
-                }
-            }
-            Spot::Sofa(i) => {
-                let end = SOFA[i];
-                if instant {
-                    self.at = end;
-                } else {
-                    self.walk([(ax, FRONT_AISLE), (end.0, FRONT_AISLE), end]);
-                }
-            }
-            Spot::Hidden => unreachable!(),
-        }
-    }
-
-    fn leave(&mut self) {
-        let (ax, ay) = self.at;
-        if let Spot::Desk(i) = self.spot
-            && ax >= ENTRY.0 - 0.00001
-        {
-            let (x, y) = SEATS[i];
-            let lane = x - 0.4;
-            let cross = if ax > lane {
-                ay.max(y + 1.05 + 0.65)
-            } else {
-                ay
-            };
-            self.walk([(ax, cross), (lane, cross), (lane, EXIT_Y)]);
-        } else {
-            self.walk([(ax, FRONT_AISLE), (ENTRY.0, FRONT_AISLE), (ENTRY.0, EXIT_Y)]);
-        }
-    }
-
-    fn walk(&mut self, route: impl IntoIterator<Item = Tile>) {
-        self.path.clear();
-        let mut last = self.at;
-        for next in route {
-            if (next.0 - last.0).abs() > 0.00001 || (next.1 - last.1).abs() > 0.00001 {
-                self.path.push_back(next);
-                last = next;
-            }
-        }
-    }
-
-    fn step(&mut self, distance: f32) {
-        if let Some(&(x, y)) = self.path.front() {
-            let (dx, dy) = (x - self.at.0, y - self.at.1);
-            let length = dx.hypot(dy);
-            if length <= distance {
-                self.at = (x, y);
-                self.path.pop_front();
-            } else {
-                self.at.0 += dx / length * distance;
-                self.at.1 += dy / length * distance;
-            }
-        }
-    }
-
-    pub(super) fn is_moving(&self) -> bool {
-        !self.path.is_empty()
-    }
-
-    pub(super) fn appearance(&self) -> (Pose, bool, bool, f32) {
-        if let Some(&(x, y)) = self.path.front() {
-            let (dx, dy) = (x - self.at.0, y - self.at.1);
-            let (back, flip) = if dx.abs() > dy.abs() {
-                (dx < 0., dx < 0.)
-            } else {
-                (dy < 0., dy > 0.)
-            };
-            (Pose::Walk, back, flip, 0.5)
-        } else if matches!(self.spot, Spot::Desk(_)) {
-            (Pose::Type, true, false, 0.75)
-        } else {
-            (Pose::Sit, false, true, 0.8)
-        }
-    }
-}
-
-#[derive(Default)]
 pub(super) struct Team {
-    active: Vec<Helper>,
-    leaving: Vec<Helper>,
+    jobs: Vec<Job>,
+    /// The five teammates, always here, and then the visitors.
+    people: [Person; PEOPLE],
+    now: f64,
+    next_plan: f64,
+    next_stroll: f64,
+    /// The whiteboard's drawing and how much of it is there.
+    board: (u8, u8),
+    random: u32,
 }
 
 impl Team {
-    pub(super) fn sync(&mut self, roster: &[HelperState], instant: bool) {
-        self.leaving
-            .retain(|h| !roster.iter().any(|s| s.id == h.id));
-        for mut helper in self.active.extract_if(.., |h| {
-            if let Some(state) = roster.iter().find(|s| s.id == h.id) {
-                h.role = role_of(&state.agent);
-                h.queued = state.queued;
-                false
-            } else {
-                true
-            }
-        }) {
-            if helper.spot != Spot::Hidden {
-                helper.leave();
-                self.leaving.push(helper);
+    /// An empty office; the first [`Self::sync`] brings everyone.
+    pub(super) fn new(seed: u32) -> Self {
+        Self {
+            jobs: Vec::new(),
+            people: std::array::from_fn(|_| Person::away()),
+            now: 0.,
+            next_plan: 0.,
+            next_stroll: 0.,
+            board: (0, DRAWN),
+            random: seed,
+        }
+    }
+
+    pub(super) fn sync(&mut self, roster: &[HelperState]) {
+        let now = self.now;
+        for job in self
+            .jobs
+            .extract_if(.., |job| !roster.iter().any(|state| state.id == job.id))
+        {
+            if let Some((_, who)) = job.seat {
+                self.people[who].free = now;
             }
         }
         for state in roster {
-            if !self.active.iter().any(|h| h.id == state.id) {
-                self.active.push(Helper::new(state));
-            }
-        }
-
-        let mut desks = [false; DESKS];
-        let mut sofa = [false; SOFA.len()];
-        for helper in &self.active {
-            match helper.spot {
-                Spot::Desk(i) => desks[i] = true,
-                Spot::Sofa(i) => sofa[i] = true,
-                Spot::Hidden => (),
+            match self.jobs.iter_mut().find(|job| job.id == state.id) {
+                Some(job) => job.queued = state.queued,
+                None => self.jobs.push(Job {
+                    id: state.id.clone(),
+                    queued: state.queued,
+                    seat: None,
+                }),
             }
         }
         // Keep the arrival order, even if the snapshot has reordered the team.
-        for helper in &mut self.active {
-            if !helper.queued && !matches!(helper.spot, Spot::Desk(_)) {
-                let Some(i) = desks.iter().position(|&taken| !taken) else {
+        for i in 0..self.jobs.len() {
+            let job = &self.jobs[i];
+            if !job.queued && !matches!(job.seat, Some((Place::Desk(_), _))) {
+                let Some(seat) = self.seat(i, (0..DESKS).map(Place::Desk)) else {
                     break;
                 };
-                desks[i] = true;
-                if let Spot::Sofa(slot) = helper.spot {
-                    sofa[slot] = false;
-                }
-                helper.seat(Spot::Desk(i), instant);
+                self.jobs[i].seat = Some(seat);
             }
         }
-        for helper in self.active.iter_mut().filter(|h| h.spot == Spot::Hidden) {
-            let Some(i) = sofa.iter().position(|&taken| !taken) else {
-                break;
+        for i in 0..self.jobs.len() {
+            if self.jobs[i].seat.is_none() {
+                let Some(seat) = self.seat(i, (0..SOFA).map(Place::Sofa)) else {
+                    break;
+                };
+                self.jobs[i].seat = Some(seat);
+            }
+        }
+        if self.people[0].place.is_none() {
+            self.settle();
+        } else {
+            self.plan();
+        }
+    }
+
+    /// A free seat for `job` and who takes it: whoever has the job already, or
+    /// else a teammate without one before a visitor.
+    fn seat(&self, job: usize, seats: impl Iterator<Item = Place>) -> Option<(Place, usize)> {
+        let taken = |place| {
+            self.jobs
+                .iter()
+                .any(|job| job.seat.is_some_and(|(seat, _)| seat == place))
+        };
+        let open: Vec<_> = seats.filter(|place| !taken(*place)).collect();
+        let first = *open.first()?;
+        let who = match self.jobs[job].seat {
+            Some((_, who)) => who,
+            None => (0..PEOPLE)
+                .filter(|who| self.goal(*who).is_none())
+                .min_by(|a, b| {
+                    let rank = |who: usize| {
+                        let person = &self.people[who];
+                        (who >= RESIDENTS, person.is_walking(), person.free)
+                    };
+                    rank(*a).partial_cmp(&rank(*b)).expect("times are finite")
+                })?,
+        };
+        // Stay at the desk they already sit at; if not, one nobody is leaving.
+        let empty = |place: &Place| self.people.iter().all(|p| p.place != Some(*place));
+        let seat = open
+            .iter()
+            .find(|place| self.people[who].place == Some(**place))
+            .or_else(|| open.iter().find(|place| empty(place)));
+        Some((seat.copied().unwrap_or(first), who))
+    }
+
+    /// Where their task has `who`.
+    fn goal(&self, who: usize) -> Option<Place> {
+        self.jobs
+            .iter()
+            .filter_map(|job| job.seat)
+            .find_map(|(seat, holder)| (holder == who).then_some(seat))
+    }
+
+    fn is_free(&self, place: Place) -> bool {
+        self.people.iter().all(|person| person.place != Some(place))
+    }
+
+    /// Whether someone's task needs `place`.
+    fn is_needed(&self, place: Place) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| job.seat.is_some_and(|(seat, _)| seat == place))
+    }
+
+    /// Whether `who` can't get to their seat until whoever has it leaves, who
+    /// in turn waits for the place of `who`.
+    fn is_stuck(&self, who: usize) -> bool {
+        let mut at = who;
+        for _ in 0..PEOPLE {
+            let Some(goal) = self
+                .goal(at)
+                .filter(|goal| self.people[at].place != Some(*goal))
+            else {
+                return false;
             };
-            sofa[i] = true;
-            helper.seat(Spot::Sofa(i), instant);
+            let Some(next) = self.people.iter().position(|p| p.place == Some(goal)) else {
+                return false;
+            };
+            if next == who {
+                return true;
+            }
+            at = next;
         }
+        false
     }
 
-    pub(super) fn visible(&self) -> impl Iterator<Item = &Helper> {
-        self.active
-            .iter()
-            .filter(|h| h.spot != Spot::Hidden)
-            .chain(&self.leaving)
+    fn random(&mut self) -> u32 {
+        self.random = self
+            .random
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        self.random >> 16
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.active.is_empty()
+    /// `who` just got to where they were going.
+    fn arrive(&mut self, who: usize) {
+        let extra = f64::from(self.random() % 3000) / 1000.;
+        let person = &mut self.people[who];
+        if person.place == Some(Place::Door) {
+            person.place = None;
+        }
+        let dwell = match person.place {
+            // Different, so both don't empty at once.
+            Some(Place::LeftAnnex) => 27.,
+            Some(Place::RightAnnex) => 32.,
+            Some(Place::Coffee) => 10.,
+            Some(Place::Printer) => 8.5,
+            Some(Place::Whiteboard) => 9.,
+            Some(Place::Decor) => 7.,
+            Some(Place::Sofa(_)) => 11.,
+            _ => 5.,
+        };
+        person.since = self.now;
+        person.until = self.now + dwell + extra;
     }
 
-    pub(super) fn working(&self) -> usize {
-        self.active
-            .iter()
-            .filter(|h| matches!(h.spot, Spot::Desk(_)))
-            .count()
+    /// Everyone where they are going, well into what they do there. Teammates
+    /// between tasks use both annexes before anything else.
+    pub(super) fn settle(&mut self) {
+        let mut idle = Vec::new();
+        for who in 0..PEOPLE {
+            let goal = self.goal(who);
+            self.people[who].place = if goal.is_none() && who < RESIDENTS {
+                idle.push(who);
+                let place = self.people[who].place;
+                place.filter(|place| ACTIVITIES.contains(place) && !self.is_needed(*place))
+            } else {
+                goal
+            };
+        }
+        for place in ACTIVITIES {
+            let annex = matches!(place, Place::LeftAnnex | Place::RightAnnex);
+            if !self.is_free(place) || self.is_needed(place) {
+                continue;
+            }
+            let lost = idle.iter().find(|who| self.people[**who].place.is_none());
+            let spare = || {
+                idle.iter().find(|who| {
+                    let place = self.people[**who].place;
+                    annex && !matches!(place, Some(Place::LeftAnnex | Place::RightAnnex))
+                })
+            };
+            if let Some(&who) = lost.or_else(spare) {
+                self.people[who].place = Some(place);
+            }
+        }
+        for who in 0..PEOPLE {
+            self.arrive(who);
+            let person = &mut self.people[who];
+            person.since -= POSED;
+            person.until -= POSED;
+            person.route = Route::default();
+            person.at = person.place.unwrap_or(Place::Door).tile();
+        }
+        self.board.1 = DRAWN;
     }
 
-    pub(super) fn settle_motion(&mut self) {
-        self.leaving.clear();
-        for helper in &mut self.active {
-            if let Some(&end) = helper.path.back() {
-                helper.at = end;
-                helper.path.clear();
+    /// Start at most one walk, so nobody leaves in step: first to work, then
+    /// out of a seat someone else needs, and then to something else to do.
+    fn plan(&mut self) {
+        self.next_plan = self.now + PLAN;
+        let mut waiting = false;
+        for who in 0..PEOPLE {
+            let goal = self.goal(who);
+            let place = self.people[who].place;
+            let to = match goal {
+                None if who >= RESIDENTS && place.is_some() => Some(Place::Door),
+                goal => goal,
+            };
+            if let Some(to) = to.filter(|to| place != Some(*to)) {
+                if self.go(who, to, HURRY) {
+                    return;
+                }
+                waiting |= goal.is_some();
+            }
+        }
+        for who in 0..PEOPLE {
+            // Two people who swap seats: one steps aside first.
+            let stuck = self.is_stuck(who);
+            if !stuck && (who >= RESIDENTS || self.goal(who).is_some()) {
+                continue;
+            }
+            let person = &self.people[who];
+            let place = person.place;
+            let in_the_way = stuck
+                || place
+                    .is_some_and(|place| matches!(place, Place::Desk(_)) || self.is_needed(place));
+            if !in_the_way && (waiting || person.is_walking()) {
+                continue;
+            }
+            let last = person.last;
+            let mut open: Vec<_> = ACTIVITIES
+                .into_iter()
+                .filter(|to| Some(*to) != last && self.is_free(*to) && !self.is_needed(*to))
+                .collect();
+            let is_annex = |place: &Place| matches!(place, Place::LeftAnnex | Place::RightAnnex);
+            let refill = !place.is_some_and(|place| is_annex(&place))
+                && open.iter().any(is_annex)
+                && self.now >= person.since + 4.;
+            let bored = self.now >= person.until && self.now >= self.next_stroll;
+            if !(in_the_way || refill || bored) {
+                continue;
+            }
+            // An empty room calls first.
+            if open.iter().any(is_annex) {
+                open.retain(is_annex);
+            }
+            while !open.is_empty() {
+                let to = open.swap_remove(self.random() as usize % open.len());
+                if self.go(who, to, STROLL) {
+                    if !in_the_way && !refill {
+                        self.next_stroll = self.now + 1.6;
+                    }
+                    return;
+                }
             }
         }
     }
 
-    pub(super) fn screen_on(&self, desk: usize) -> bool {
-        self.active
+    /// Send `who` to `to`, unless on the way they would run into someone.
+    fn go(&mut self, who: usize, to: Place, speed: f32) -> bool {
+        let person = &self.people[who];
+        if !self.is_free(to) {
+            return false;
+        }
+        let route = person
+            .route
+            .turned(to)
+            .unwrap_or_else(|| Route::new(person.place.unwrap_or(Place::Door), to));
+        let length = route.length(person.at);
+        for other in self
+            .people
             .iter()
-            .any(|h| h.spot == Spot::Desk(desk) && !h.is_moving())
-    }
-
-    pub(super) fn is_moving(&self) -> bool {
-        !self.leaving.is_empty() || self.active.iter().any(Helper::is_moving)
+            .enumerate()
+            .filter_map(|(i, other)| (i != who && other.place.is_some()).then_some(other))
+        {
+            let time = if other.is_walking() {
+                (length / speed).max(other.route.length(other.at) / other.speed)
+            } else {
+                length / speed
+            };
+            for tick in 0..=(time * 20.).ceil() as u32 {
+                let time = tick as f32 / 20.;
+                let mine = route.ahead(person.at, time * speed);
+                if distance(mine, other.route.ahead(other.at, time * other.speed)) < GAP {
+                    return false;
+                }
+            }
+        }
+        let person = &mut self.people[who];
+        person.last = person.place;
+        person.place = Some(to);
+        person.route = route;
+        person.speed = speed;
+        true
     }
 
     pub(super) fn step(&mut self, dt: f32) {
-        let distance = 2.1 * dt;
-        for helper in &mut self.active {
-            helper.step(distance);
+        self.now += f64::from(dt);
+        for who in 0..PEOPLE {
+            let person = &mut self.people[who];
+            if person.is_walking() {
+                person.at = person.route.advance(person.at, person.speed * dt);
+                if !person.is_walking() {
+                    self.arrive(who);
+                }
+            }
         }
-        self.leaving.retain_mut(|helper| {
-            helper.step(distance);
-            helper.is_moving()
-        });
+        if let Some(stay) = self.stay(Place::Whiteboard) {
+            let (drawing, drawn) = &mut self.board;
+            if stay < WIPE {
+                *drawn = (*drawn).min((f64::from(DRAWN) * (1. - stay / WIPE)) as u8);
+            } else {
+                if stay - f64::from(dt) < WIPE {
+                    *drawing ^= 1;
+                }
+                *drawn = (f64::from(DRAWN) * ((stay - WIPE) / DRAW).min(1.)) as u8;
+            }
+        }
+        if self.now >= self.next_plan {
+            self.plan();
+        }
+    }
+
+    /// Everyone in the office, by number.
+    pub(super) fn visible(&self) -> impl Iterator<Item = (usize, &Person)> {
+        self.people
+            .iter()
+            .enumerate()
+            .filter(|(_, person)| person.place.is_some())
+    }
+
+    /// Whether `who` is at work, at their desk.
+    pub(super) fn is_working(&self, who: usize) -> bool {
+        let goal = self.goal(who);
+        matches!(goal, Some(Place::Desk(_)))
+            && self.people[who].place == goal
+            && !self.people[who].is_walking()
+    }
+
+    /// The seconds `who` has been where they are.
+    pub(super) fn stay_of(&self, who: usize) -> f64 {
+        self.now - self.people[who].since
+    }
+
+    /// The seconds whoever uses `place` has been there.
+    pub(super) fn stay(&self, place: Place) -> Option<f64> {
+        self.visible()
+            .find(|(_, person)| person.place == Some(place) && !person.is_walking())
+            .map(|(who, _)| self.stay_of(who))
+    }
+
+    /// Who has the job `id`.
+    pub(super) fn person_of(&self, id: &str) -> Option<usize> {
+        let job = self.jobs.iter().find(|job| job.id == id)?;
+        job.seat.map(|(_, who)| who)
+    }
+
+    /// The jobs whose person is in the office, and where they are.
+    pub(super) fn at_work(&self) -> impl Iterator<Item = (&str, (f32, f32))> {
+        self.jobs.iter().filter_map(|job| {
+            let person = &self.people[job.seat?.1];
+            person.place?;
+            Some((job.id.as_str(), person.at))
+        })
+    }
+
+    pub(super) fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    pub(super) fn working(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|job| matches!(job.seat, Some((Place::Desk(_), _))))
+            .count()
+    }
+
+    pub(super) fn screen_on(&self, desk: usize) -> bool {
+        self.jobs.iter().any(|job| {
+            job.seat
+                .is_some_and(|(seat, who)| seat == Place::Desk(desk) && self.is_working(who))
+        })
+    }
+
+    /// The coffee machine's frame.
+    pub(super) fn coffee(&self) -> u8 {
+        match self.stay(Place::Coffee) {
+            Some(stay) if (0.4..2.6).contains(&stay) => 1 + (stay * 4.) as u8 % 3,
+            Some(stay) if (2.6..5.).contains(&stay) => 4,
+            _ => 0,
+        }
+    }
+
+    /// The printer's frame: two pages for each visit.
+    pub(super) fn printer(&self) -> u8 {
+        match self.stay(Place::Printer) {
+            Some(stay) if (0.4..4.4).contains(&stay) => 1 + ((stay - 0.4) * 2.) as u8 % 4,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn board(&self) -> (u8, u8) {
+        self.board
+    }
+
+    pub(super) fn is_moving(&self) -> bool {
+        self.people.iter().any(Person::is_walking)
     }
 }

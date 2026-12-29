@@ -117,6 +117,12 @@ impl Scene {
         )
     }
 
+    /// Where the scene has `at` in the window.
+    #[cfg(test)]
+    pub(super) fn point(&self, at: (i32, i32)) -> Point<Pixels> {
+        self.projection.expect("the scene is drawn").point(at)
+    }
+
     fn paint(&mut self, items: Vec<Item>, window: &mut Window) {
         let (Some(p), Some(clip)) = (self.projection, self.clip) else {
             return;
@@ -337,10 +343,17 @@ fn tags(
         .zoom_target()
         .and_then(|id| view.sessions.iter().find(|s| s.state.id == id))
     {
+        // The desks' distance, so that two tags side by side don't overlap.
+        let width = width.min(px(72. * p.camera.scale as f32 / p.factor));
         for (id, at) in view.world.helper_tags(&session.state.id) {
             let Some(helper) = session.state.helpers.iter().find(|h| h.id == id) else {
                 continue;
             };
+            let Some((name, _)) = view.world.helper_person(&session.state.id, &id) else {
+                continue;
+            };
+            let role = &helper.agent;
+            let role = role.strip_prefix("gentle-ai-").unwrap_or(role);
             let at = p.point(at);
             if !clip.contains(&at) {
                 continue;
@@ -362,7 +375,7 @@ fn tags(
                             .text_xs()
                             .text_color(ui::fg())
                             .bg(ui::popover_bg())
-                            .child(helper.agent.clone()),
+                            .child(format!("{name} · {role}")),
                     ),
             );
         }

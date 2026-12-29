@@ -197,18 +197,28 @@ impl OfficeView {
 
     fn sync_panel(&self, cx: &mut Context<Self>) {
         let characters = self.world.characters();
-        let shown = self.session().map(|session| panel::Shown {
-            title: session.title.clone(),
-            workspace: session.workspace.clone(),
-            boss: self
-                .world
-                .boss(&session.state.id)
-                .map(CastMember::Boss)
-                .map(|boss| (characters.name(boss).to_owned(), *characters.look(boss))),
-            roles: characters.roles,
-            working: self.world.working_helpers(&session.state.id),
-            target: session.target.clone(),
-            detail: session.target.as_ref().and_then(|t| t.detail(cx)),
+        let shown = self.session().map(|session| {
+            let id = &session.state.id;
+            let detail = session.target.as_ref().and_then(|t| t.detail(cx));
+            let team = detail.iter().flat_map(|detail| &detail.team);
+            panel::Shown {
+                title: session.title.clone(),
+                workspace: session.workspace.clone(),
+                boss: self
+                    .world
+                    .boss(id)
+                    .map(CastMember::Boss)
+                    .map(|boss| (characters.name(boss).to_owned(), *characters.look(boss))),
+                people: team
+                    .filter_map(|member| {
+                        let (name, look) = self.world.helper_person(id, &member.id)?;
+                        Some((member.id.clone(), (name.to_owned(), look)))
+                    })
+                    .collect(),
+                working: self.world.working_helpers(id),
+                target: session.target.clone(),
+                detail,
+            }
         });
         self.panel.update(cx, |panel, cx| panel.show(shown, cx));
     }
