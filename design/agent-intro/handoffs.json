@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "chosen": "06-travesura-en-la-terminal.html",
+  "handoffs": {
+    "03-eclipse-orbital.html": {
+      "status": "implemented",
+      "queued": false,
+      "sentAt": "2026-12-29T06:14:14.222Z",
+      "startedAt": "2026-12-29T06:14:51.923Z",
+      "implementedAt": "2026-12-29T06:31:24.866Z",
+      "feature": "odd/tasks/office-team-picker.md",
+      "note": "GPUI nativo con órbita, guiño y cursor. Pruebas de geometría, fases, movimiento reducido y sesión aprobadas."
+    },
+    "06-travesura-en-la-terminal.html": {
+      "status": "implemented",
+      "queued": false,
+      "sentAt": "2026-12-29T06:14:17.399Z",
+      "startedAt": "2026-12-29T06:14:54.979Z",
+      "implementedAt": "2026-12-29T06:31:27.971Z",
+      "feature": "odd/tasks/office-team-picker.md",
+      "note": "GPUI nativo con persecución, terminal persistente y órbita. Pruebas de escenas y sesión aprobadas."
+    }
+  }
+}

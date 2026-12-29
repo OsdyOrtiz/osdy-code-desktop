@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use super::attachments::{AttachedFile, Attachment, Loaded};
 use super::{AgentsTab, SessionView};
 use crate::features::files::FileDrag;
+use crate::shared::banner::{BannerConfig, intro::Intro};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10];
@@ -6935,16 +6936,90 @@ fn frames_for(span: std::time::Duration, cx: &mut VisualTestContext) -> usize {
     asked
 }
 
-/// The empty hero keeps animating without invalidating the cached session pane.
+/// Show `intro` from its start, with the whole banner, whatever the tab
+/// picked and the user's `banner.json` says.
+fn force_intro(view: &Entity<SessionView>, intro: Intro, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        view.banner = BannerConfig::default();
+        view.intro = intro;
+        view.intro_started = Default::default();
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+#[test]
+fn an_agent_opens_with_either_intro() {
+    assert_eq!(super::pick_intro(0), Intro::Orbit);
+    assert_eq!(super::pick_intro(1), Intro::Terminal);
+}
+
+/// Either opening keeps animating without invalidating the cached session
+/// pane, and the composer takes text meanwhile.
 #[cfg(unix)]
 #[gpui::test]
-fn the_hero_banner_animates_without_redrawing_the_pane(cx: &mut TestAppContext) {
+fn the_hero_intro_animates_without_redrawing_the_pane(cx: &mut TestAppContext) {
     let (view, cx, backend) = typing_pane(cx, false, true);
     let renders = || super::view::RENDERS.with(std::cell::Cell::get);
-    let before = renders();
-    assert!(frames_for(std::time::Duration::from_millis(200), cx) > 0);
-    assert_eq!(renders(), before);
+    for intro in [Intro::Orbit, Intro::Terminal] {
+        force_intro(&view, intro, cx);
+        let before = renders();
+        assert!(frames_for(std::time::Duration::from_millis(200), cx) > 0);
+        assert_eq!(renders(), before, "{intro:?}");
+    }
+    cx.simulate_keystrokes("a");
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.composer.read(cx).value().to_string()),
+        "a"
+    );
     backend.stop(&view, cx);
+}
+
+/// The opening spans the pane with its own height below the header's space,
+/// an island over the conversation hides it, and it leaves with the empty
+/// state. Being drawn again neither picks another nor starts it over.
+#[gpui::test]
+fn the_hero_intro_keeps_its_place_and_start(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        Pane(cx.new(|cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view
+        }))
+    });
+    let view = pane.read_with(cx, |pane, _| pane.0.clone());
+    for intro in [Intro::Orbit, Intro::Terminal] {
+        force_intro(&view, intro, cx);
+        let started = view.read_with(cx, |view, _| view.intro_started.get().copied());
+        assert!(started.is_some());
+        let width = view.read_with(cx, |view, _| view.pane_width.get());
+        let bounds = cx.debug_bounds("session-hero-intro").unwrap();
+        assert!((f32::from(bounds.size.width) - width).abs() <= 1.);
+        let height = 80. + intro.size(BannerConfig::default(), width).1;
+        assert!((f32::from(bounds.size.height) - height).abs() <= 1.);
+
+        view.update(cx, |view, cx| view.ui_template("", cx));
+        assert!(!drawn(cx, "session-hero-intro"), "{intro:?} over an island");
+        view.update(cx, |view, cx| {
+            view.genui.set_templates(None);
+            cx.notify();
+        });
+        assert!(drawn(cx, "session-hero-intro"));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.intro, intro);
+            assert_eq!(view.intro_started.get().copied(), started);
+        });
+    }
+    view.update(cx, |view, cx| {
+        view.transcript
+            .load_messages(&[json!({"role": "user", "content": "Hi"})]);
+        cx.notify();
+    });
+    assert!(!drawn(cx, "session-hero-intro"));
 }
 
 /// Typing emits a particle from the caret; it flies while it lives (frames are
@@ -7495,16 +7570,16 @@ fn backend_exit_clears_the_background_light(cx: &mut TestAppContext) {
 #[gpui::test]
 fn reduced_motion_keeps_the_empty_hero_quiet(cx: &mut TestAppContext) {
     let (view, cx, backend) = typing_pane(cx, true, true);
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            view.banner = crate::shared::banner::BannerConfig::default();
-            cx.notify();
-        });
-    });
-    cx.run_until_parked();
-    frames_for(std::time::Duration::from_millis(600), cx);
-    assert!(view.read_with(cx, |view, _| view.hero_shown()));
-    assert_eq!(frames_for(std::time::Duration::from_millis(200), cx), 0);
+    for intro in [Intro::Orbit, Intro::Terminal] {
+        force_intro(&view, intro, cx);
+        frames_for(std::time::Duration::from_millis(600), cx);
+        assert!(view.read_with(cx, |view, _| view.hero_shown()));
+        assert_eq!(
+            frames_for(std::time::Duration::from_millis(200), cx),
+            0,
+            "{intro:?}"
+        );
+    }
     backend.stop(&view, cx);
 }
 

@@ -13,6 +13,7 @@ use pi_rpc::UiAnswer;
 use pi_rpc::desktop_rpc::DesktopMethod;
 
 use crate::features::terminal::PreviewUrls;
+use crate::shared::banner::intro::Intro;
 use crate::shared::ui;
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::transcript::{NoticeLevel, Transcript};
@@ -280,6 +281,11 @@ pub struct SessionView {
     title: Option<String>,
     active_shell: Option<usize>,
     banner: crate::shared::banner::BannerConfig,
+    /// The empty conversation's opening, picked once for this agent.
+    intro: Intro,
+    /// When the opening was first drawn. It runs on this clock wherever and
+    /// however often the hero is drawn again, so it never starts over.
+    intro_started: std::rc::Rc<std::cell::OnceCell<std::time::Instant>>,
     /// The conversation's virtualized list and its per-item display caches.
     list: view::TranscriptList,
     /// Where the live indicators of the conversation and the composer sit,
@@ -331,6 +337,15 @@ pub struct SessionView {
     /// it had nothing to show: the chip is hidden without data, so it can't
     /// wait for its card to open (at most once per `PLAN_SEED_EVERY`).
     plan_seed_asked: std::cell::Cell<Option<std::time::Instant>>,
+}
+
+/// An agent's opening for a random `seed`: either one, half the time.
+fn pick_intro(seed: u64) -> Intro {
+    if seed.is_multiple_of(2) {
+        Intro::Orbit
+    } else {
+        Intro::Terminal
+    }
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -515,6 +530,11 @@ impl SessionView {
             active_shell: None,
             credentials_reload: None,
             banner: crate::shared::banner::read_config(&pi_rpc::resolve_homes().config),
+            intro: pick_intro(std::hash::BuildHasher::hash_one(
+                &std::hash::RandomState::new(),
+                cx.entity_id(),
+            )),
+            intro_started: Default::default(),
             list: view::TranscriptList::new(),
             live_slots,
             live_layer,

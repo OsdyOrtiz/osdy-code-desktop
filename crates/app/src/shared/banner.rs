@@ -9,6 +9,7 @@ use gpui_kit::*;
 use crate::shared::kisses::{noise, paint_particle};
 use crate::shared::{themes, ui};
 
+pub mod intro;
 #[path = "brand/orbit.rs"]
 mod orbit;
 
@@ -38,16 +39,15 @@ impl BannerConfig {
         }
     }
 
-    /// Reserve the banner's layout without loading images or asking for frames.
-    pub fn placeholder(self, scale: f32) -> impl IntoElement {
-        let height = if self.show_rose {
+    /// Height in unscaled banner units, of the tallest layer shown.
+    fn height(self) -> f32 {
+        if self.show_rose {
             BADGE
         } else if self.show_text_logo {
             WORDMARK / WORDMARK_ASPECT
         } else {
             0.
-        };
-        div().w(px(self.width() * scale)).h(px(height * scale))
+        }
     }
 
     /// The badge's mouth, relative to the banner's center, in unscaled units.

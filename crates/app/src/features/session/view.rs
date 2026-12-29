@@ -23,7 +23,6 @@ use super::attachments;
 use super::state::BackendStatus;
 use super::{CONTEXT, SessionView};
 use crate::shared::agent_chat::{self, Preference};
-use crate::shared::banner;
 use crate::shared::i18n;
 use crate::shared::paw_morph;
 use crate::shared::ui;
@@ -950,6 +949,16 @@ impl SessionView {
         gentle_core::transcript::step_folded(item, self.expanded.contains(&fold_key(ix, 0, STEP)))
     }
 
+    /// The conversation's reading column, centered in the pane by its parent.
+    fn column(&self) -> Div {
+        let narrow = self.pane_width.get() < NARROW;
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w(rems(760. / 16.))
+            .map(|d| if narrow { d.px_3() } else { d.px_6() })
+    }
+
     // ── Empty and error states ─────────────────────────────────────────────
 
     fn render_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -957,32 +966,46 @@ impl SessionView {
         let version = env!("CARGO_PKG_VERSION");
         let needs_sign_in =
             self.backend.is_ready() && self.models.loaded && self.models.available.is_empty();
-        // Shrink the visible banner layers to fit the pane.
-        let config = self.banner;
-        let scale = ((self.pane_width.get() - 48.) / config.width().max(1.)).clamp(1.5, 4.0);
-        let banner = self.live_slots.slot_with_placeholder(
-            "session-hero-banner",
-            config.placeholder(scale),
-            move || {
-                if !config.show_text_logo {
-                    return banner::banner(config, scale, 1.).into_any_element();
-                }
-                div()
-                    .with_animation(
-                        "session-hero-reveal",
-                        Animation::new(banner::WRITE),
-                        move |el, t| el.child(banner::banner(config, scale, t)),
+        let (config, intro) = (self.banner, self.intro);
+        let width = self.pane_width.get();
+        let (w, h) = intro.size(config, width);
+        // The opening plays over the whole pane and above its box: the slot
+        // takes in that room, so an island anywhere over it hides it.
+        let stage = move |scene: AnyElement| {
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .pt(rems(80. / 16.))
+                .child(div().flex_none().w(px(w)).h(px(h)).child(scene))
+        };
+        let started = self.intro_started.clone();
+        let banner = self
+            .live_slots
+            .slot_with_placeholder(
+                "session-hero-banner",
+                stage(Empty.into_any_element()),
+                move || {
+                    let elapsed = started.get_or_init(Instant::now).elapsed();
+                    stage(
+                        intro
+                            .render(config, width, elapsed.as_secs_f32())
+                            .into_any_element(),
                     )
+                    .size_full()
+                    .debug_selector(|| "session-hero-intro".into())
+                    .when(config.show_rose || config.show_text_logo, |stage| {
+                        stage.child(intro_frames(elapsed))
+                    })
                     .into_any_element()
-            },
-        );
+                },
+            )
+            .w_full();
         v_flex()
             .w_full()
             .min_w_0()
-            .overflow_hidden()
             .items_center()
             .gap_1()
-            .pt(rems(80. / 16.))
             .child(banner)
             .child(
                 div()
@@ -992,7 +1015,7 @@ impl SessionView {
                     .child(if version.is_empty() { String::new() } else { format!("v{version}") }),
             )
             .when(needs_sign_in, |this| {
-                this.child(ui::appear(
+                this.child(self.column().items_center().child(ui::appear(
                     "hero-sign-in-card",
                     ui::card()
                         .mt_8()
@@ -1031,7 +1054,7 @@ impl SessionView {
                                 .label(i18n::t("Sign in to a provider"))
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(super::SessionEvent::OpenProviders))),
                         ),
-                ))
+                )))
             })
     }
 
@@ -2296,12 +2319,19 @@ impl SessionView {
                 if !header {
                     return div().into_any_element();
                 }
-                v_flex()
-                    .w_full()
-                    .gap_4()
-                    .when(hero, |this| this.child(self.render_hero(cx)))
-                    .children(self.render_backend_state(cx))
-                    .into_any_element()
+                let state = self.render_backend_state(cx);
+                if hero {
+                    // The opening spans the pane; the rest keeps the column.
+                    v_flex()
+                        .w_full()
+                        .gap_4()
+                        .items_center()
+                        .child(self.render_hero(cx))
+                        .children(state.map(|state| self.column().child(state)))
+                        .into_any_element()
+                } else {
+                    v_flex().w_full().children(state).into_any_element()
+                }
             }
             Row::Item(i) => {
                 // A folded run of finished steps shows only its summary
@@ -2385,7 +2415,6 @@ impl SessionView {
             // The column's bottom padding.
             Row::Footer => return div().h(rems(32. / 16.)).into_any_element(),
         };
-        let narrow = self.pane_width.get() < NARROW;
         // Rows of consecutive steps sit close together: the top padding
         // stays before and after a run of steps, not between its rows. An
         // open step is a card: it keeps a small gap from its neighbours so
@@ -2408,15 +2437,16 @@ impl SessionView {
             }
             _ => false,
         };
+        let column = if hero && matches!(row, Row::Header) {
+            v_flex().w_full().min_w_0()
+        } else {
+            self.column()
+        };
         h_flex()
             .w_full()
             .justify_center()
             .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .max_w(rems(760. / 16.))
-                    .map(|d| if narrow { d.px_3() } else { d.px_6() })
+                column
                     // The column's top padding before each row.
                     .when(!tight, |d| d.pt(rems(24. / 16.)))
                     .when(card_gap, |d| d.pt(rems(8. / 16.)))
@@ -2857,6 +2887,25 @@ impl SessionView {
             .child(self.live_slots.cover())
             .into_any_element()
     }
+}
+
+/// Asks for the opening's next frame: each one while it plays, then the slower
+/// ones of every live indicator. None with reduced motion.
+fn intro_frames(elapsed: Duration) -> impl IntoElement {
+    /// Both openings have settled into their idle by then.
+    const SETTLED: Duration = Duration::from_secs(4);
+    canvas(
+        move |_, window, cx| {
+            if elapsed >= SETTLED {
+                ui::request_slow_frame(window, cx);
+            } else if !cx.reduce_motion() {
+                ui::request_animation_frame(window);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0()
 }
 
 // ── Building blocks ────────────────────────────────────────────────────────
