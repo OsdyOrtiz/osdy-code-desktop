@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Eclipse orbital · Inicio del agente</title>
+<title>Órbita del mapache · Inicio del agente</title>
 <style>
 /* Interfaz: fórmulas de design/system.md. Base: tema por defecto de la app, Mapache Neon Tokyo
    (crates/app/themes/examples/mapache-neon-tokyo.json). «Sólido» usa el fixture de system.md. */
@@ -40,6 +40,8 @@ p,ol,h1{margin:0}button,textarea,input{font:inherit;color:inherit}button{border:
 .seg{display:flex;gap:var(--s1);padding:var(--s1);border-radius:var(--r8);background:var(--well);border:0;margin:0}.seg button{min-height:1.625rem;border-radius:var(--r6);background:none;color:var(--muted)}.seg [aria-pressed=true]{background:var(--raised);color:var(--fg);font-weight:600;box-shadow:inset 0 0 0 1px var(--field-border)}
 .time{display:flex;align-items:center;gap:var(--s2);flex:1 1 13rem;max-width:26rem}.time input{flex:1;min-width:6rem;accent-color:var(--accent)}.time output{font-family:var(--mono);white-space:nowrap;min-width:7.5rem}
 @media(max-width:46rem){.space,.chip.opt{display:none}.review{padding-inline:var(--s3)}.time{max-width:none;flex-basis:100%}.composer{width:calc(100% - 2*var(--s2));margin-bottom:var(--s2);padding:var(--s3)}}
+/* Posición del encabezado actual: render_hero en features/session/view.rs */
+.hero{justify-content:flex-start}.space-for{margin-top:80px}
 </style>
 </head>
 <body>
@@ -87,68 +89,49 @@ function readColors(){const probe=document.createElement('canvas').getContext('2
 const ink=(k,a=1)=>`rgba(${K[k]},${clamp(a)})`;
 const mix=(a,b,t,al=1)=>`rgba(${K[a].map((v,i)=>Math.round(lerp(v,K[b][i],t)))},${clamp(al)})`;
 function halo(c,x,y,r,k,a){if(a<=.003||r<=0)return;const g=c.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,ink(k,a));g.addColorStop(.35,ink(k,a*.42));g.addColorStop(.7,ink(k,a*.1));g.addColorStop(1,ink(k,0));c.fillStyle=g;c.fillRect(x-r,y-r,2*r,2*r)}
-// Reposo: respiración del cursor y parpadeos, con los mismos ritmos de banner.rs.
-const breath=i=>i<1.5?1:.6+.4*Math.cos(TAU*(i-1.5)/2.8);
+// El cursor palpita siempre desde que se posa (`s` segundos), con el ciclo de 1,4 s de banner.rs; quieto con movimiento reducido.
+const pulse=s=>calm||s<=0?1:.575+.425*Math.cos(TAU*s/1.4);
 const blinkAt=i=>{const s=i%10;return s>4.85&&s<5};
 const winkAt=i=>i%10>9.3;
 const LAYERS=BRAND.layers.map(([k,d])=>[k,new Path2D(d)]),GLYPHS=BRAND.glyphs.map(g=>({...g,p:new Path2D(g.d),mid:(g.x0+g.x1)/2}));
 const WINK_COVER=new Path2D('M156 200L134 213L156 226'),WINK=new Path2D('M135 219H155'),SHUT_COVER=new Path2D('M156 200L134 213L156 226M227 200L249 213L227 226'),SHUT=new Path2D('M135 213H155M228 213H248');
 const CURSOR=[1013.3,179.7,98,17.4];
 function closeEyes(c,wink,shut){if(!wink&&!shut)return;c.lineCap=c.lineJoin='round';c.strokeStyle=ink('disc');c.lineWidth=14;c.stroke(wink?WINK_COVER:SHUT_COVER);c.strokeStyle=ink('eyes');c.lineWidth=7;c.stroke(wink?WINK:SHUT)}
-// ── 03 · Eclipse orbital ──
-const DURATION=2.8;
+// ── 03 · Órbita del mapache ──
+const DURATION=2.8,CURSOR_SETTLES=2.6;
+// Encabezado actual de la app (render_hero y banner.rs): 80 px arriba, logo de 48, hueco de 5 y nombre de 122 × 24,72.
+const native=(W,show)=>{const width=(show.logo?48:0)+(show.logo&&show.text?5:0)+(show.text?122:0),S=clamp((W-48)/width,1.5,4),h=(show.logo?48:122*229/1130)*S,x=(W-width*S)/2;return{S,h,badge:48*S,bx:x+24*S,by:h/2,s:122*S/1130,wx:x+(show.logo?53*S:0),wy:h/2-61*S*229/1130}};
 const SCENE={
-geo(W,show){const wide=W>=640||!show.text,u=wide?Math.min(1.08,(W-24)/(show.text&&show.logo?1230:show.text?1200:640)):Math.min(1,W/470);
-  const s=(wide?.6:.4*(Math.min(W-28,470)/470)/1*1.02)*(wide?u:1),B=300*u,cy=(wide?212:150)*u,R=137*B/384;
-  return{wide,u,s:wide?s:Math.min(W-28,460)/1130,B,R,cx:W/2,cy,rx:(wide&&show.text?610:225)*u,ry:(wide&&show.text?150:62)*u,tilt:wide&&show.text?-.085:-.2,oy:(wide&&show.text?20:22)*u}},
-height(W,show){const g=this.geo(W,show);return g.wide?(show.text?430:350)*g.u:(show.logo?g.cy*2+g.s*200+6:g.s*330+40)},
-ring(g,a,k=1){const x=k*g.rx*Math.cos(a),y=k*g.ry*Math.sin(a),c=Math.cos(g.tilt),s=Math.sin(g.tilt);return[g.cx+x*c-y*s,g.cy+g.oy+x*s+y*c,Math.sin(a)]},
-// Los cometas caen en espiral y terminan sobre el anillo; ángulo y radio son analíticos.
-ang:(n,t,i)=>.35+n*Math.PI+.42*(t+i)-4.9*Math.exp(-t/.5),
-comet(g,n,t,i){const a=this.ang(n,t,i),k=1+1.9*Math.exp(-t*3.6),p=this.ring(g,a,k);p[1]-=(n?-1:1)*230*g.u*Math.exp(-t*3.8);p[3]=a;return p},
-draw(c,W,H,t,idle,show){const g=this.geo(W,show),{u,cx,cy,R}=g,time=t+idle,warp=Math.exp(-t*3.2);
-  if(!show.logo&&!g.wide)g.cy=60*u;
-  const vig=(x,y)=>inout(clamp(Math.min(x,W-x)/(W*.12)))*inout(clamp(Math.min(y,H-y)/(H*.05)));
-  // Nebulosa del tema
-  c.save();c.translate(cx,cy);c.scale(1,Math.min(.42,H/W*1.1));halo(c,-W*.12,0,W*.36,'osdy',.17*seg(t,.4,1.4));halo(c,W*.14,0,W*.34,'code',.2*seg(t,.5,1.5));c.restore();
-  // Estrellas: salto al frenar
-  c.lineCap='round';for(let i=0;i<130;i++){const a=hash(i,1)*TAU,rad=(.12+.95*Math.sqrt(hash(i,2)))*Math.max(W,H*1.6)*.55,k=1-.4*warp,x=cx+Math.cos(a)*rad*k,y=cy+Math.sin(a)*rad*k*.62,l=warp*150*u*hash(i,3),al=vig(x,y)*seg(t,0,.12)*(.3+.6*hash(i,4))*(.75+.25*Math.sin(time*(1+hash(i,5)*2)+i));if(al<.02)continue;c.strokeStyle=ink(i%5?'brow':'cyan',al);c.lineWidth=.8+1.3*hash(i,6);c.beginPath();c.moveTo(x,y);c.lineTo(x+Math.cos(a)*l+.01,y+Math.sin(a)*l*.62);c.stroke()}
-  // Anillo de polvo; cada mota se enciende cuando pasa un cometa
-  const swept=n=>this.ang(n,t,idle)-this.ang(n,0,0),DOTS=g.wide&&show.text?460:230;
-  const ringHalf=front=>{for(let i=0;i<DOTS;i++){const a=i/DOTS*TAU,jit=(hash(i,21)-.5),k=1+jit*jit*jit*.5,[x,y,z]=this.ring(g,a,k);if((z>=0)!==front)continue;let hot=0,seen=0;
-      for(const n of [0,1]){const d=((a-this.ang(n,0,0))%TAU+TAU)%TAU,s=swept(n);if(s>=d){seen=1;const lag=(s-d)%TAU;hot=Math.max(hot,Math.exp(-lag/.32))}}if(!seen)continue;
-      const near=.5+.5*z,sz=(.9+1.5*hash(i,22)*near+1.6*hot)*Math.max(.8,u);c.fillStyle=mix(i%2?'code':'osdy','white',.65*hot,(.22+.5*near+.4*hot)*(.6+.4*hash(i,23)));c.fillRect(x-sz/2,y-sz/2,sz,sz)}
-    // El hilo fino del logo
-    const sw=Math.min(Math.PI,swept(0));for(const n of [0,1]){const a0=this.ang(n,0,0);c.lineWidth=1.3;for(let j=0;j<60;j++){const a=a0+j/60*sw,b=a0+(j+1)/60*sw,p=this.ring(g,a),q=this.ring(g,b);if((p[2]>=0)!==front)continue;c.strokeStyle=ink('code',.16+.42*(.5+.5*p[2]));c.beginPath();c.moveTo(p[0],p[1]);c.lineTo(q[0],q[1]);c.stroke()}}};
-  const comets=front=>{for(const n of [0,1]){const N=t<1.4?120:60;let q=this.comet(g,n,t,idle);const len=lerp(.021,.017,seg(t,1,2)),head=q;for(let j=1;j<=N;j++){const tj=t-j*len*46/N*Math.min(1,.55+t),ij=t>=DURATION?idle-j*.02:idle,p=t>=DURATION?this.comet(g,n,t,ij):this.comet(g,n,tj,idle),f=1-j/N;if((p[2]>=0)===front){c.lineCap='butt';c.strokeStyle=ink(n?'code':'cyan',.16*f);c.lineWidth=15*f*u+1;c.beginPath();c.moveTo(q[0],q[1]);c.lineTo(p[0],p[1]);c.stroke();c.strokeStyle=mix(n?'code':'cyan','white',.5*f,.9*f*f);c.lineWidth=4.6*f*u+.4;c.beginPath();c.moveTo(q[0],q[1]);c.lineTo(p[0],p[1]);c.stroke()}q=p}
-      if((head[2]>=0)===front){const z=.75+.25*head[2],w=1+1.3*warp;halo(c,head[0],head[1],34*u*z*w,n?'code':'cyan',.8);c.fillStyle=ink('white');c.beginPath();c.arc(head[0],head[1],3.8*u*z*w,0,TAU);c.fill()}}};
-  // Letras: salen de detrás del disco, recorren el anillo y ocupan su sitio
-  const heads=[0,1].map(n=>this.comet(g,n,t,idle)),s=g.s,by=g.wide?cy+R*.42-165*s:(show.logo?cy*1.98:8);
-  const slot=k=>{const G=GLYPHS[k],left=k<4,m=G.mid*s;if(g.wide&&show.logo){const pad=R+40*u;return[left?cx-pad-(497.1-G.mid)*s:cx+pad+(G.mid-538.9)*s,by+94*s]}const w=1130*s;return[cx-w/2+m,by+94*s]};
-  const lets=[];if(show.text)GLYPHS.forEach((G,k)=>{const left=k<4,ord=left?k:7-k,st=1.0+ord*.09;for(const gh of [3,2,1,0]){const p=seg(t-gh*.035,st,st+.72);if(p<=0||(gh&&p>=1))continue;const e=out(p),S=slot(k),side=left?-1:1,a=-Math.PI/2+side*lerp(0,1.35,e),[ox,oy]=this.ring(g,a,lerp(.25,.8,e)),m=inout(seg(p,.25,1)),sc=lerp(.12,1,e)*(1+.28*Math.sin(Math.PI*m));lets.push({k,G,p,x:lerp(ox,S[0],m),y:lerp(oy,S[1],m),sc,a:gh?.13:clamp(p*5),gh,spin:side*(1-m)*.5})}});
-  const letter=L=>{c.save();c.translate(L.x,L.y);c.rotate(L.spin);c.scale(s*L.sc,s*L.sc);c.translate(-L.G.mid,-94);c.fillStyle=ink(L.G.k,L.a);c.fill(L.G.p);
-    if(!L.gh){let h=.55*Math.sin(Math.PI*seg(L.p,.6,1));for(const q of heads)if(q[2]>0)h=Math.max(h,.6*Math.exp(-(((q[0]-L.x)/(70*u))**2))*seg(t,1.6,2));if(h>.01){c.fillStyle=ink('white',h);c.fill(L.G.p)}}c.restore()};
-  ringHalf(false);comets(false);
-  for(const L of lets)if(L.p<.3)letter(L);
-  if(show.logo){const hitT=t-.82,flash=hitT>0?Math.exp(-hitT/.28):0,bob=6*Math.sin(TAU*2*idle/10)*u,Y=cy+bob,pop=t<.5?0:lerp(0,1,spring(seg(t,.5,1.15))),r=R*pop;
-    // Corona
-    halo(c,cx,Y,R*2.5,'osdy',.42*seg(t,.6,1.1)+.45*flash);halo(c,cx,Y,R*1.65,'code',.5*seg(t,.7,1.2)+.5*flash);
-    for(let i=0;i<54;i++){const a=i/54*TAU+hash(i,31)*.1,l=R*(1.08+(.25+.9*hash(i,32))*(flash*1.5+.16*seg(t,.8,1.2)*(.8+.2*Math.sin(time*1.3+i*2))));c.strokeStyle=ink(i%3?'code':'cyan',.55*flash+.2*seg(t,.8,1.2));c.lineWidth=1.4*u;c.beginPath();c.moveTo(cx+Math.cos(a)*R*pop,Y+Math.sin(a)*R*pop);c.lineTo(cx+Math.cos(a)*l*pop,Y+Math.sin(a)*l*pop);c.stroke()}
-    // Onda en el plano del anillo
-    const sh=seg(t,.82,1.5);if(sh>0&&sh<1){for(const d of [0,.12]){const k=out(clamp(sh-d))*1.35+.1;c.strokeStyle=ink(d?'code':'cyan',.75*(1-sh)**1.5);c.lineWidth=(5*(1-sh)+.6)*u;c.beginPath();for(let j=0;j<=72;j++){const p=this.ring(g,j/72*TAU,k);j?c.lineTo(p[0],p[1]):c.moveTo(p[0],p[1])}c.stroke()}}
-    // Disco negro y filo de luz que gira
-    c.fillStyle=ink('disc');c.beginPath();c.arc(cx,Y,r,0,TAU);c.fill();
-    const la=-.75-5.2*(1-out(seg(t,.55,1.9)));for(let j=0;j<90;j++){const a=j/90*TAU,li=.5+.5*Math.cos(a-la),v=.18+.82*li**3;c.strokeStyle=mix('code','white',.75*li**8,v*seg(t,.55,.8));c.lineWidth=(1.4+3.4*li**4)*u;c.lineCap='butt';c.beginPath();c.arc(cx,Y,r,a,a+TAU/90+.012);c.stroke()}
-    // Las capas reales del logo llegan separadas en profundidad y encajan
-    const lift=Math.sin(Math.PI*seg(t,2.2,2.55))*10*u;c.save();if(t>1.72){c.beginPath();c.arc(cx,Y,R-.5,0,TAU);c.clip()}
-    LAYERS.forEach(([k,path],i)=>{const st=.86+i*.055,p=seg(t,st,st+.55);if(p<=0)return;const e=spring(p),o=1-e,z=(i-2.5);c.save();c.translate(cx+z*o*62*u,Y-lift-z*o*26*u);c.scale((1+(.35+i*.16)*o)*g.B/384,(1+(.35+i*.16)*o)*g.B/384);c.translate(-192,-192);c.globalAlpha=clamp(p*3.2);c.fillStyle=ink(k);c.fill(path);
-      if(k==='eyes'){const f=Math.sin(Math.PI*seg(t,1.62,2.05));if(f>0){c.fillStyle=ink('white',f*.9);c.fill(path)}closeEyes(c,(t>2.22&&t<2.62)||winkAt(idle),blinkAt(idle))}c.restore()});c.restore();
-    const ey=Math.sin(Math.PI*seg(t,1.62,2.1));if(ey>0)for(const x of [145,238])halo(c,cx+(x-192)*g.B/384,Y+21*g.B/384,46*u,'eyes',.6*ey);
-    // Los dos destellos del logo
-    for(const [dx,dy,z,k,d] of [[139,-92,11,'code',0],[-137,83,6,'cyan',.12]]){const q=spring(seg(t,1.95+d,2.4+d))*(1+.12*Math.sin(time*2+dx));if(q<=0)continue;const X=cx+dx*g.B/384*1.06,V=cy+dy*g.B/384*1.06,m=z*q*u;c.fillStyle=ink(k);c.beginPath();for(let j=0;j<8;j++){const a=j*TAU/8,rr=j%2?m*.24:m;c.lineTo(X+Math.sin(a)*rr,V-Math.cos(a)*rr)}c.fill()}}
-  for(const L of lets)if(L.p>=.3)letter(L);
-  if(show.text){const p=seg(t,1.75,2.05),e=slot(7),x=e[0]+(CURSOR[0]-GLYPHS[7].mid)*s,y=by+CURSOR[1]*s,w=CURSOR[2]*s*out(p);if(p>0){const a=breath(idle);halo(c,x+w/2,y+CURSOR[3]*s/2,46*u,'cur',.35*a);c.fillStyle=ink('cur',a);c.fillRect(x,y,w,CURSOR[3]*s)}}
-  ringHalf(true);comets(true);
+height(W,show){return native(W,show).h},
+// El logo se arma grande en el centro y vuelve a su sitio del encabezado.
+stage(W,show,t){const N=native(W,show),m=inout(seg(t,1.2,1.78)),k=N.badge/384*lerp(1.32,1,m);return{...N,cx:show.logo?lerp(W/2,N.bx,m):W/2,cy:N.by,k}},
+// La órbita de brand/orbit.rs, en unidades del logo; `far` la abre para la entrada de los cometas.
+ring(a,far=1){const x=175.5*Math.cos(a)*far,y=44.5*Math.sin(a)*far,c=Math.cos(-Math.PI/15),s=Math.sin(-Math.PI/15);return[x*c-y*s-.5,38+x*s+y*c,Math.sin(a)]},
+// Detrás del mapache la órbita se desvanece: nada lo tapa y nada se ve a través de su antifaz.
+seen(p,on){if(p[2]>=0)return 1;return lerp(1,inout(clamp((Math.hypot(p[0],p[1])-137)/16)),on)},
+ang:(n,T)=>.35+n*Math.PI+TAU/2.5*T-3.4*Math.exp(-T/.5),
+comet(n,T){const p=this.ring(this.ang(n,T),1+9*Math.exp(-T*3.2));p[1]-=(n?-1:1)*430*Math.exp(-T*3.8);return p},
+draw(c,W,H,t,idle,show){const g=this.stage(W,show,t),{cx,cy,k,S}=g,T=t+idle,warp=Math.exp(-t*3.2),on=show.logo?seg(t,.8,1.1):0,u=S/4,at=p=>[cx+p[0]*k,cy+p[1]*k];
+  // Estrellas de la entrada: frenan y se apagan antes de la composición final
+  const sky=seg(t,0,.12)*(1-seg(t,1.5,2.3));if(sky>0){c.lineCap='round';for(let i=0;i<130;i++){const a=hash(i,1)*TAU,r=(.08+.95*Math.sqrt(hash(i,2)))*Math.max(W*.6,300),q=1-.4*warp,x=W/2+Math.cos(a)*r*q,y=cy+Math.sin(a)*r*q*.55,l=warp*150*hash(i,3),al=sky*(.3+.6*hash(i,4))*inout(clamp(Math.min(x,W-x)/(W*.12)));if(al<.02)continue;c.strokeStyle=ink(i%5?'brow':'cyan',al);c.lineWidth=.8+1.3*hash(i,6);c.beginPath();c.moveTo(x,y);c.lineTo(x+Math.cos(a)*l+.01,y+Math.sin(a)*l*.62);c.stroke()}}
+  const flash=t>.82?Math.exp(-(t-.82)/.26)*(1-seg(t,1.6,2.2)):0;halo(c,cx,cy,230*k,'osdy',.5*flash);halo(c,cx,cy,150*k,'code',.45*flash);
+  // Anillo: hilo y polvo, solo alrededor del mapache
+  const swept=n=>this.ang(n,T)-this.ang(n,0),orbit=front=>{if(!show.logo)return;
+    for(let i=0;i<120;i++){const a=i/120*TAU,j=hash(i,21)-.5,p=this.ring(a,1+j*j*j*.4);if((p[2]>=0)!==front)continue;let hot=0,lit=false;for(const n of [0,1]){const d=((a-this.ang(n,0))%TAU+TAU)%TAU,s=swept(n);if(s>=d){lit=true;hot=Math.max(hot,Math.exp(-((s-d)%TAU)/.4))}}if(!lit)continue;const near=.5+.5*p[2],z=(.9+1.1*hash(i,22)*near+1.2*hot)*Math.max(.7,u),[x,y]=at(p);c.fillStyle=mix(i%2?'code':'osdy','white',.6*hot,(.2+.45*near+.35*hot)*this.seen(p,on));c.fillRect(x-z/2,y-z/2,z,z)}
+    const sw=Math.min(Math.PI,swept(0));c.lineCap='butt';c.lineWidth=1.2*Math.max(.8,u);for(const n of [0,1])for(let i=0;i<48;i++){const a=this.ang(n,0)+i/48*sw,p=this.ring(a),q=this.ring(a+sw/48);if((p[2]>=0)!==front)continue;c.strokeStyle=ink('code',(.18+.4*(.5+.5*p[2]))*this.seen(p,on));c.beginPath();c.moveTo(...at(p));c.lineTo(...at(q));c.stroke()}};
+  const alone=show.logo?1:1-seg(t,1.2,1.7),comets=front=>{if(alone<=0)return;for(const n of [0,1]){const N=70,dt=lerp(.012,.005,seg(t,.8,2)),head=this.comet(n,T);let q=head;c.lineCap='butt';for(let i=1;i<=N;i++){const p=this.comet(n,T-i*dt),f=1-i/N,v=this.seen(p,on)*alone;if((p[2]>=0)===front&&v>.01){const [x0,y0]=at(q),[x1,y1]=at(p);c.strokeStyle=ink(n?'code':'cyan',.16*f*v);c.lineWidth=13*f*u+1;c.beginPath();c.moveTo(x0,y0);c.lineTo(x1,y1);c.stroke();c.strokeStyle=mix(n?'code':'cyan','white',.5*f,.9*f*f*v);c.lineWidth=4*f*u+.4;c.beginPath();c.moveTo(x0,y0);c.lineTo(x1,y1);c.stroke()}q=p}
+    const v=this.seen(head,on)*alone;if((head[2]>=0)===front&&v>.01){const [x,y]=at(head),z=(.8+.2*head[2])*(1+1.3*warp)*Math.max(.6,u);halo(c,x,y,24*z,n?'code':'cyan',.8*v);c.fillStyle=ink('white',v);c.beginPath();c.arc(x,y,3.2*z,0,TAU);c.fill()}}};
+  orbit(false);comets(false);
+  // Onda que nace en la órbita y se abre hacia fuera
+  const sh=seg(t,.82,1.45);if(show.logo&&sh>0&&sh<1){c.strokeStyle=ink('cyan',.6*(1-sh)**1.5);c.lineWidth=(4*(1-sh)+.6)*u;c.beginPath();for(let i=0;i<=72;i++){const [x,y]=at(this.ring(i/72*TAU,1+2.2*out(sh)));i?c.lineTo(x,y):c.moveTo(x,y)}c.stroke()}
+  // Las capas del logo llegan separadas en profundidad y encajan, sin disco ni fondo
+  if(show.logo){const bob=8*Math.sin(TAU*2*idle/10),lift=22*Math.sin(Math.PI*seg(t,2.2,2.55)),wink=(t>2.24&&t<2.66)||winkAt(idle),shut=!wink&&blinkAt(idle);c.save();c.translate(cx,cy);c.scale(k,k);c.translate(0,bob-lift);if(t>1.76){c.beginPath();c.arc(0,0,137,0,TAU);c.clip()}
+    LAYERS.forEach(([l,path],i)=>{const st=.84+i*.05,p=seg(t,st,st+.55);if(p<=0)return;const o=1-spring(p),z=i-2.5;c.save();c.translate(z*o*86,-z*o*36);const q=1+(.35+i*.16)*o;c.scale(q,q);c.translate(-192,-192);c.globalAlpha=clamp(p*3.2);c.fillStyle=ink(l);
+      if(l==='eyes'){if(wink||shut){c.save();if(wink){c.save();c.beginPath();c.rect(192,0,192,384);c.clip();c.fill(path);c.restore()}c.strokeStyle=ink('eyes');c.lineWidth=7;c.lineCap='round';c.stroke(wink?WINK:SHUT);c.restore()}else{c.fill(path);const f=Math.sin(Math.PI*seg(t,1.4,1.85));if(f>0){c.fillStyle=ink('white',f*.9);c.fill(path)}}}else c.fill(path);c.restore()});c.restore()}
+  orbit(true);comets(true);
+  // Letras: salen despedidas de la órbita y ocupan su sitio en el encabezado
+  if(show.text){const from=show.logo?at([188,-6]):[W/2,cy];GLYPHS.forEach((G,i)=>{const st=1.36+i*.065;for(const gh of [3,2,1,0]){const p=seg(t-gh*.03,st,st+.6);if(p<=0||(gh&&p>=1))continue;const e=inout(p),x=lerp(from[0],g.wx+G.mid*g.s,e),y=lerp(from[1],g.wy+94*g.s,e)-Math.sin(Math.PI*e)*(i%2?-34:34)*u,q=g.s*lerp(.2,1,out(p))*(1+.22*Math.sin(Math.PI*p));c.save();c.translate(x,y);c.rotate((1-e)*(i%2?-.7:.7));c.scale(q,q);c.translate(-G.mid,-94);c.fillStyle=ink(G.k,gh?.12:clamp(p*4));c.fill(G.p);const w=gh?0:.6*Math.sin(Math.PI*seg(p,.6,1));if(w>.01){c.fillStyle=ink('white',w);c.fill(G.p)}c.restore()}});
+    const p=out(seg(t,2.36,CURSOR_SETTLES));if(p>0){c.fillStyle=ink('cur',pulse(T-CURSOR_SETTLES));c.fillRect(g.wx+CURSOR[0]*g.s,g.wy+CURSOR[1]*g.s,CURSOR[2]*g.s*p,CURSOR[3]*g.s)}}
 }};
 // ── Reproductor. El redactor no espera a la animación: está activo desde el primer cuadro. ──
 const $=s=>document.querySelector(s),stage=$('#stage'),cx2=stage.getContext('2d'),prefers=matchMedia('(prefers-reduced-motion: reduce)');
@@ -159,7 +142,7 @@ function paint(){const dpr=Math.min(2,devicePixelRatio||1);if(!W)return;
   $('#scrub').value=Math.min(now,DURATION);const s=n=>n.toFixed(2).replace('.',',');const txt=calm?'Composición final':`${s(Math.min(now,DURATION))} / ${s(DURATION)} s`;if($('#clock').value!==txt)$('#clock').value=txt}
 let shown=0;
 function frame(now){raf=0;if(calm||held||document.hidden||$('#hero').hidden)return;
-  t+=clamp((now-last)/1000,0,.05)*speed;last=now;
+  t+=clamp((now-last)/1000,0,.05)*(t<DURATION?speed:1);last=now;
   if(t<DURATION||now-shown>=32){shown=now;paint()} // en reposo, 30 cuadros por segundo
   raf=requestAnimationFrame(frame)}
 function run(){cancelAnimationFrame(raf);raf=0;last=performance.now();paint();if(!calm&&!held&&!document.hidden)raf=requestAnimationFrame(frame)}
@@ -169,7 +152,7 @@ function setCalm(on){calm=on;$('#calm').setAttribute('aria-pressed',on);$('#calm
 const press=(b,sel)=>document.querySelectorAll(sel).forEach(o=>o.setAttribute('aria-pressed',o===b));
 $('#scrub').max=DURATION;
 $('#replay').onclick=restart;
-$('#scrub').oninput=e=>{held=true;t=+e.target.value;paint()};
+$('#scrub').oninput=e=>{t=+e.target.value;held=t<DURATION;run()};
 $('#calm').onclick=()=>setCalm(!calm);
 prefers.addEventListener('change',e=>setCalm(e.matches));
 document.querySelectorAll('[data-speed]').forEach(b=>b.onclick=()=>{speed=+b.dataset.speed;press(b,'[data-speed]');if(!calm)restart()});

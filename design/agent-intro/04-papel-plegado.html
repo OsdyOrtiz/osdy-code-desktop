@@ -87,8 +87,8 @@ function readColors(){const probe=document.createElement('canvas').getContext('2
 const ink=(k,a=1)=>`rgba(${K[k]},${clamp(a)})`;
 const mix=(a,b,t,al=1)=>`rgba(${K[a].map((v,i)=>Math.round(lerp(v,K[b][i],t)))},${clamp(al)})`;
 function halo(c,x,y,r,k,a){if(a<=.003||r<=0)return;const g=c.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,ink(k,a));g.addColorStop(.35,ink(k,a*.42));g.addColorStop(.7,ink(k,a*.1));g.addColorStop(1,ink(k,0));c.fillStyle=g;c.fillRect(x-r,y-r,2*r,2*r)}
-// Reposo: respiración del cursor y parpadeos, con los mismos ritmos de banner.rs.
-const breath=i=>i<1.5?1:.6+.4*Math.cos(TAU*(i-1.5)/2.8);
+// El cursor palpita siempre desde que se posa (`s` segundos), con el ciclo de 1,4 s de banner.rs; quieto con movimiento reducido.
+const pulse=s=>calm||s<=0?1:.575+.425*Math.cos(TAU*s/1.4);
 const blinkAt=i=>{const s=i%10;return s>4.85&&s<5};
 const winkAt=i=>i%10>9.3;
 const LAYERS=BRAND.layers.map(([k,d])=>[k,new Path2D(d)]),GLYPHS=BRAND.glyphs.map(g=>({...g,p:new Path2D(g.d),mid:(g.x0+g.x1)/2}));
@@ -150,7 +150,7 @@ draw(c,W,H,t,idle,show){const g=this.geo(W,show),{u,s,cx,cy,ry,R}=g,time=t+idle,
     for(const [i,dir,k] of [[0,-1,'osdy'],[9,1,'cur']]){const q=clamp(e[i?8:0]),x=X[i],z=wave(i)+42;polygon(c,[[x-dir*70*q,z-8],[x+dir*118*q,z-8+dir*6],[x+dir*74*q,z+112],[x+dir*118*q,z+232+dir*6],[x-dir*70*q,z+232]]);c.fillStyle=mix(k,'disc',.45);c.fill();polygon(c,[[x,z-42+232],[x-dir*70*q,z+232],[x-dir*70*q,z+180]]);c.fillStyle=mix(k,'disc',.72);c.fill()}
     PLEATS.slice(1).forEach((b,k)=>{const a=PLEATS[k],y0=wave(k),y1=wave(k+1),w=b-a;c.save();c.transform(wid[k]/w,(y1-y0)/w,0,1,X[k]-a*wid[k]/w,y0-a*(y1-y0)/w);
       c.fillStyle=ink('disc',.3);c.fillRect(a+6,4,w,240);c.fillStyle=ink(panelInk(k));c.fillRect(a,-8,w+.6,240);
-      c.beginPath();c.rect(a,-8,w+.6,240);c.clip();for(const [dx,kk,al] of [[3.5,'white',.5],[0,'disc',1]]){c.save();c.translate(dx,dx);c.fillStyle=ink(kk,al);if(k<8)GLYPHS.forEach(G=>{if(G.x1>a&&G.x0<b)c.fill(G.p)});else{c.globalAlpha=A*breath(idle);c.fillRect(...CURSOR);c.globalAlpha=A}c.restore()}
+      c.beginPath();c.rect(a,-8,w+.6,240);c.clip();for(const [dx,kk,al] of [[3.5,'white',.5],[0,'disc',1]]){c.save();c.translate(dx,dx);c.fillStyle=ink(kk,al);if(k<8)GLYPHS.forEach(G=>{if(G.x1>a&&G.x0<b)c.fill(G.p)});else{c.globalAlpha=A*pulse(t+idle-T-.76);c.fillRect(...CURSOR);c.globalAlpha=A}c.restore()}
       const sh=c.createLinearGradient(a,0,b,0);sh.addColorStop(0,ink(k%2?'disc':'white',k%2?.3:.22));sh.addColorStop(1,ink(k%2?'disc':'white',.02));c.fillStyle=sh;c.fillRect(a,-8,w+.6,240);const cl=1-clamp(e[k]);if(cl>.01){c.fillStyle=ink('disc',.4*cl);c.fillRect(a,-8,w+.6,240)}c.restore()});
     c.globalAlpha=1;c.restore()}}
 }};
@@ -163,7 +163,7 @@ function paint(){const dpr=Math.min(2,devicePixelRatio||1);if(!W)return;
   $('#scrub').value=Math.min(now,DURATION);const s=n=>n.toFixed(2).replace('.',',');const txt=calm?'Composición final':`${s(Math.min(now,DURATION))} / ${s(DURATION)} s`;if($('#clock').value!==txt)$('#clock').value=txt}
 let shown=0;
 function frame(now){raf=0;if(calm||held||document.hidden||$('#hero').hidden)return;
-  t+=clamp((now-last)/1000,0,.05)*speed;last=now;
+  t+=clamp((now-last)/1000,0,.05)*(t<DURATION?speed:1);last=now;
   if(t<DURATION||now-shown>=32){shown=now;paint()} // en reposo, 30 cuadros por segundo
   raf=requestAnimationFrame(frame)}
 function run(){cancelAnimationFrame(raf);raf=0;last=performance.now();paint();if(!calm&&!held&&!document.hidden)raf=requestAnimationFrame(frame)}
@@ -173,7 +173,7 @@ function setCalm(on){calm=on;$('#calm').setAttribute('aria-pressed',on);$('#calm
 const press=(b,sel)=>document.querySelectorAll(sel).forEach(o=>o.setAttribute('aria-pressed',o===b));
 $('#scrub').max=DURATION;
 $('#replay').onclick=restart;
-$('#scrub').oninput=e=>{held=true;t=+e.target.value;paint()};
+$('#scrub').oninput=e=>{t=+e.target.value;held=t<DURATION;run()};
 $('#calm').onclick=()=>setCalm(!calm);
 prefers.addEventListener('change',e=>setCalm(e.matches));
 document.querySelectorAll('[data-speed]').forEach(b=>b.onclick=()=>{speed=+b.dataset.speed;press(b,'[data-speed]');if(!calm)restart()});
