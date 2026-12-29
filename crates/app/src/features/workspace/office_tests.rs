@@ -761,3 +761,115 @@ fn leaving_offices_sessions_opens_nothing(cx: &mut TestAppContext) {
     assert_eq!(office.chosen(cx), Some(1));
     assert_eq!(office.conversations(cx), before);
 }
+
+impl OfficeWindow {
+    /// Ask Office for the only saved session of the project.
+    fn resume(&self, cx: &mut VisualTestContext) {
+        self.workspace.update_in(cx, |ws, window, cx| {
+            ws.open_office(None, window, cx);
+        });
+        cx.run_until_parked();
+        self.click("office-resume-session", cx);
+        self.click("session-row-0", cx);
+    }
+
+    /// The panes with an agent of their own, and the shown pane's kind.
+    fn agents_and_shown(&self, cx: &mut VisualTestContext) -> (usize, Option<PaneKind>) {
+        self.workspace.read_with(cx, |ws, _| {
+            let shown = ws.focused_pane().and_then(|pane| ws.pane_kind(pane));
+            (ws.sessions().len(), shown)
+        })
+    }
+}
+
+/// The agent floating over a page or a canvas has no office, so resuming its
+/// conversation goes to it: a second agent would write the same file.
+#[cfg(unix)]
+#[gpui::test]
+fn office_goes_to_the_floating_agent_that_has_the_session(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let file = history(&dir, "past", &dir.join("missing-cwd"));
+    let bytes = std::fs::read(&file).unwrap();
+    for kind in [PaneKind::Browser, PaneKind::Canvas] {
+        let office = OfficeWindow::open(cx, &dir, 1, vec![]);
+        let (page, resumed) = (dir.join("page.json"), file.clone());
+        let mut visual = office.visual(cx, 1200.);
+        // In the other workspace, so it has to be brought into view.
+        let floating = office.workspace.update_in(&mut visual, |ws, window, cx| {
+            let floating = if kind == PaneKind::Browser {
+                ws.remote_test_floating_agent(1, window, cx)
+            } else {
+                let pane = ws
+                    .new_pane(PaneKind::Canvas, page, None, None, window, cx)
+                    .unwrap();
+                ws.append_pane_tab(1, pane);
+                let canvas = ws.canvas_view(pane).unwrap();
+                canvas.update(cx, |canvas, cx| canvas.test_agent(window, cx))
+            };
+            floating.update(cx, |agent, cx| agent.resume_when_ready(resumed, cx));
+            floating
+        });
+        let read = |cx: &mut VisualTestContext| {
+            floating.read_with(cx, |agent, _| (agent.session_file(), agent.conversation()))
+        };
+        let cx = &mut visual;
+        let (before, tabs, had) = (office.conversations(cx), office.tabs(cx), read(cx));
+        office.resume(cx);
+        assert_eq!(office.agents_and_shown(cx), (1, Some(kind)));
+        assert_eq!(office.tabs(cx), tabs);
+        assert_eq!((office.conversations(cx), read(cx)), (before, had));
+
+        // From another window too: that one keeps only its Office.
+        let other = OfficeWindow::open(cx, &dir, 0, vec![]);
+        let cx = &mut other.visual(cx, 1200.);
+        other.resume(cx);
+        assert_eq!(other.agents_and_shown(cx), (0, Some(PaneKind::Office)));
+        assert_eq!(office.agents_and_shown(cx), (1, Some(kind)));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        for window in [office.window, other.window] {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        cx.run_until_parked();
+    }
+}
+
+/// Its agent isn't open yet, and opens on that conversation when it is.
+#[gpui::test]
+fn office_goes_to_the_restored_pane_that_will_resume_the_session(cx: &mut TestAppContext) {
+    let dir = TestDir::new();
+    let folder = dir.join("missing-cwd");
+    let file = history(&dir, "past", &folder);
+    for kind in [PaneKind::Browser, PaneKind::Canvas] {
+        let mut lazy = saved(kind, &folder);
+        lazy.layout = PaneTree::Leaf(SavedPane {
+            kind,
+            cwd: folder.clone(),
+            path: (kind == PaneKind::Canvas).then(|| dir.join("page.json")),
+            session: Some(file.clone()),
+            browser: None,
+        });
+        let office = OfficeWindow::open(cx, &dir, 1, vec![lazy]);
+        let cx = &mut office.visual(cx, 1200.);
+        let (before, mut tabs) = (office.conversations(cx), office.tabs(cx));
+        tabs[1][0].1 = true;
+        // Restored by the first, already there for the second.
+        for asked in 1..=2 {
+            office.resume(cx);
+            assert_eq!(office.agents_and_shown(cx), (1, Some(kind)));
+            assert_eq!(office.tabs(cx), tabs);
+            let told = cx.update(|window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                window.notifications(cx).len()
+            });
+            assert_eq!(told, asked, "it says where the session is");
+        }
+        assert_eq!(office.conversations(cx), before);
+        office
+            .window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}

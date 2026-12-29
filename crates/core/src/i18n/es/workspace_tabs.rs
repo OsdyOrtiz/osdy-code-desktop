@@ -439,6 +439,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "New session" => "Nueva sesión",
         "Resume session" => "Retomar sesión",
+        "This pane's agent has that session. Open the agent here, or close the pane to resume it in Office." => {
+            "El agente de este panel tiene esa sesión. Abre el agente aquí o cierra el panel para retomarla en Office."
+        }
         "Which pane do you want to close?" => "¿Qué panel quieres cerrar?",
         "The session stays open in the others." => {
             "La sesión seguirá abierta en los demás paneles."
@@ -624,6 +627,10 @@ mod tests {
             ("(no messages)", "(sin mensajes)"),
             ("New session", "Nueva sesión"),
             ("Resume session", "Retomar sesión"),
+            (
+                "This pane's agent has that session. Open the agent here, or close the pane to resume it in Office.",
+                "El agente de este panel tiene esa sesión. Abre el agente aquí o cierra el panel para retomarla en Office.",
+            ),
             (
                 "Which pane do you want to close?",
                 "¿Qué panel quieres cerrar?",

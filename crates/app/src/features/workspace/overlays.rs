@@ -557,15 +557,23 @@ impl Workspace {
         let (this, own) = (cx.entity(), window.window_handle());
         // Every window can be read once this one's update ends.
         cx.defer(move |cx| {
-            let open = workspace_windows(cx).into_iter().find_map(|handle| {
-                handle
-                    .update(cx, |root, window, cx| {
-                        let workspace = root_workspace(root.downcast::<Root>().ok()?.read(cx))?;
-                        workspace.update(cx, |ws, cx| ws.start_office_file(&path, window, cx))
-                    })
-                    .ok()
-                    .flatten()
-            });
+            // A running floating agent goes first, and one yet to open last:
+            // it isn't writing while another has the session.
+            let floating = |live, cx: &mut App| {
+                Self::find_in_windows(cx, |ws, window, cx| {
+                    ws.reveal_floating_file(&path, live, window, cx)
+                        .then_some(())
+                })
+                .is_some()
+            };
+            if floating(true, cx) {
+                return;
+            }
+            let open =
+                Self::find_in_windows(cx, |ws, window, cx| ws.start_office_file(&path, window, cx));
+            if open.is_none() && floating(false, cx) {
+                return;
+            }
             let id = open.or_else(|| {
                 own.update(cx, |_, window, cx| {
                     this.update(cx, |ws, cx| {
@@ -580,8 +588,80 @@ impl Workspace {
         });
     }
 
-    /// The office of the session saved in `file`, when a tab of this window
-    /// has it. A restored tab starts, without being shown.
+    /// The first answer of a window's workspace. Not from inside an update of
+    /// one of them.
+    fn find_in_windows<R>(
+        cx: &mut App,
+        mut ask: impl FnMut(&mut Self, &mut Window, &mut Context<Self>) -> Option<R>,
+    ) -> Option<R> {
+        workspace_windows(cx).into_iter().find_map(|handle| {
+            handle
+                .update(cx, |root, window, cx| {
+                    let workspace = root_workspace(root.downcast::<Root>().ok()?.read(cx))?;
+                    workspace.update(cx, |ws, cx| ask(ws, window, cx))
+                })
+                .ok()
+                .flatten()
+        })
+    }
+
+    /// Show the canvas or browser of this window whose floating agent, which
+    /// has no office, has the session saved in `file`; whether there is one.
+    /// `live`: it runs already. Otherwise, the pane keeps the session for the
+    /// agent it opens next, and a notice says so.
+    fn reveal_floating_file(
+        &mut self,
+        file: &Path,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let has = |open: Option<PathBuf>| open.is_some_and(|open| same_file(&open, file));
+        if !live {
+            let restored = self.spaces.iter().enumerate().find_map(|(space, item)| {
+                let tab = item.tabs.iter().position(|tab| {
+                    tab.state.unbuilt().is_some_and(|saved| {
+                        (saved.layout.leaves().into_iter())
+                            .any(|pane| pane.kind != PaneKind::Agent && has(pane.session))
+                    })
+                })?;
+                Some((space, tab))
+            });
+            if let Some((space, tab)) = restored {
+                self.ensure_tab_built(space, tab, window, cx);
+            }
+        }
+        let pane = self.panes.iter().find_map(|(id, pane)| {
+            let open = match pane.floating_agent(cx) {
+                Some(agent) => agent.read(cx).session_file(),
+                None if live || pane.session.is_some() => None,
+                None => pane.session_file.clone(),
+            };
+            has(open).then_some(*id)
+        });
+        let Some(pane) = pane else {
+            return false;
+        };
+        window.activate_window();
+        self.reveal_pane(pane, window, cx);
+        if let Some(canvas) = self.canvas_view(pane) {
+            canvas.update(cx, |view, cx| view.reveal_existing_agent(window, cx));
+        } else if let Some(browser) = self.browser_view(pane) {
+            browser.update(cx, |view, cx| view.reveal_existing_agent(window, cx));
+        }
+        if self.closing_agent(pane, cx).is_none() {
+            window.push_notification(
+                Notification::info(t(
+                    "This pane's agent has that session. Open the agent here, or close the pane to resume it in Office.",
+                )),
+                cx,
+            );
+        }
+        true
+    }
+
+    /// The office of the session saved in `file`, when an agent tab of this
+    /// window has it. A restored tab starts, without being shown.
     fn start_office_file(
         &mut self,
         file: &Path,
@@ -589,25 +669,29 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<String> {
         let window_id = window.window_handle().window_id().as_u64();
-        let open = self.remote_open_files(window_id, cx);
-        let tab = gentle_core::remote::sessions::open_tab(file, &open, same_file)?;
-        let saved = self
-            .spaces
-            .iter()
-            .flat_map(|space| &space.tabs)
-            .flat_map(|tab| Self::saved_agents(window_id, tab))
-            .find(|(_, pane)| pane.session.as_ref().is_some_and(|s| same_file(s, file)))
-            .map(|(place, _)| SwappedOffices::at(&place, cx));
-        // One that can't start here keeps its office, which says to open it.
-        let _ = self.start_remote_tab(tab, window, cx);
-        self.sessions()
-            .iter()
-            .find(|session| {
+        let live = |ws: &Self, cx: &App| {
+            ws.sessions().into_iter().find(|session| {
                 let open = session.read(cx).session_file();
                 open.is_some_and(|open| same_file(&open, file))
             })
-            .map(|session| Self::office_of(session, cx))
-            .or(saved)
+        };
+        if let Some(session) = live(self, cx) {
+            session.update(cx, |session, cx| session.ensure_started(window, cx));
+            return Some(Self::office_of(&session, cx));
+        }
+        let (tab, saved) = self
+            .spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .find_map(|tab| {
+                let (place, _) = Self::saved_agents(window_id, tab).find(|(_, pane)| {
+                    (pane.session.as_ref()).is_some_and(|open| same_file(open, file))
+                })?;
+                Some((tab_id(window_id, tab.id), SwappedOffices::at(&place, cx)))
+            })?;
+        // One that can't start here keeps its office, which says to open it.
+        let _ = self.start_remote_tab(&tab, window, cx);
+        Some(live(self, cx).map_or(saved, |session| Self::office_of(&session, cx)))
     }
 
     /// A started agent in a new tab at the end of this project's, without
