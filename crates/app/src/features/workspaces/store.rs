@@ -85,6 +85,12 @@ fn restore_tower_as_office(mut state: Value) -> Value {
                     Some("tower") => false,
                     _ => continue,
                 };
+                // A corrupt pane must not displace a usable one before recovery.
+                let mut candidate = (*leaf).clone();
+                candidate["kind"] = "office".into();
+                if serde_json::from_value::<SavedPane>(candidate).is_err() {
+                    continue;
+                }
                 has_tower |= !office;
                 let shown = t == active;
                 let rank = (shown && w == current, office, shown);

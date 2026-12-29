@@ -496,6 +496,23 @@ fn reloaded(label: &str, current: usize, spaces: &[serde_json::Value]) -> serde_
 }
 
 #[test]
+fn malformed_active_tower_does_not_discard_a_valid_office() {
+    let malformed = serde_json::json!({"leaf": {"kind": "tower"}});
+    let loaded = reloaded(
+        "malformed-active-tower",
+        0,
+        &[space(
+            &[(leaf("office"), 0), (leaf("terminal"), 0), (malformed, 0)],
+            2,
+        )],
+    );
+    let tabs = loaded[0]["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0]["layout"], leaf("office"));
+    assert_eq!(tabs[1]["layout"], leaf("terminal"));
+}
+
+#[test]
 fn a_saved_tower_becomes_the_office_in_its_place() {
     // Tower was the window's only tab.
     assert_eq!(

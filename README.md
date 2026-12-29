@@ -217,8 +217,6 @@ Extension notices go to a notification center instead of piling up as toasts; on
   <img src="docs/assets/brand/terminal-divider.svg" width="480" alt="">
 </p>
 
-<a id="the-conversation"></a>
-
 ### Osdy Office
 
 Osdy Office replaces Gentle Tower. When you reopen saved workspaces, each window keeps one Office in place of its Tower tabs. If Tower was part of a split, Office opens in an adjacent tab and the other panes stay together. Desktop no longer offers `/gentle:tower`; typing it directly passes it to Gentle Shell.
@@ -226,6 +224,8 @@ Osdy Office replaces Gentle Tower. When you reopen saved workspaces, each window
 Choose **+ → Osdy Office** to see one office per open agent session across windows and projects. A dim, empty office represents a restored session that hasn’t started yet. Select a room to see the conversation, send a message or answer a pending question.
 
 Each team has a boss and five regular teammates. When a task ends, its teammate stays and can visit the meeting room, archive, lounge or arcade. The desk count tracks real work, not those animations. Use the character editor to change names and appearances or choose a different boss for the session.
+
+<a id="the-conversation"></a>
 
 ## The conversation
 
