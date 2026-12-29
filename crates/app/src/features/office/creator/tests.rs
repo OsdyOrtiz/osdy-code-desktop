@@ -1,7 +1,7 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use gentle_core::office::{
-    Face, Hair, Look, Top,
+    Face, Frames, Hair, Look, Top,
     world::{CLOTH, CastMember, Characters, HAIR, MAX_NAME, Role, SKIN},
 };
 use gpui::TestAppContext;
@@ -11,7 +11,10 @@ use gpui_kit::{
     WindowOptions, px, size,
 };
 
-use super::{CharacterCreator, CreatorEvent, FACES, load, random_look};
+use super::{
+    CharacterCreator, CreatorEvent, FACES, FRAMES, HAIRS, TOPS, load, make_woman, random_look,
+    teammate_label,
+};
 
 struct Scratch(PathBuf);
 
@@ -114,7 +117,7 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn office_creator_saves_every_part_of_a_role_for_all_sessions(cx: &mut TestAppContext) {
+fn office_creator_saves_every_part_of_a_teammate_for_all_sessions(cx: &mut TestAppContext) {
     let scratch = Scratch::new();
     let (_, events, mut cx) = open(&scratch, WORKER, Some(1), 1400., cx);
     click("creator-name", &mut cx);
@@ -137,7 +140,7 @@ fn office_creator_saves_every_part_of_a_role_for_all_sessions(cx: &mut TestAppCo
         click(choice, &mut cx);
     }
     let mut expected = Characters::default();
-    *expected.name_mut(WORKER) = "Tomis".into();
+    *expected.name_mut(WORKER) = "Udaldos".into();
     *expected.look_mut(WORKER) = Look {
         woman: true,
         skin: SKIN[5],
@@ -148,14 +151,74 @@ fn office_creator_saves_every_part_of_a_role_for_all_sessions(cx: &mut TestAppCo
         top_color: CLOTH[0],
         legs_color: CLOTH[1],
         detail_color: CLOTH[2],
-        glasses: true,
-        // The Worker already wore them.
-        headphones: false,
+        // This teammate already wore them.
+        glasses: false,
+        headphones: true,
         cap: true,
+        frames: Frames::Dark,
     };
     assert_eq!(*events.borrow(), [Some((Some(expected.clone()), Some(1)))]);
     assert_eq!(load(Some(&scratch.file())), expected);
     assert_eq!(scratch.files(), ["office-characters.json"]);
+}
+
+#[gpui::test]
+fn office_creator_offers_the_new_hair_clothes_and_glasses(cx: &mut TestAppContext) {
+    let scratch = Scratch::new();
+    // A ninth boss, after the eight there were.
+    let (_, _, mut cx) = open(&scratch, CastMember::Boss(8), None, 1400., cx);
+    for choice in [
+        "creator-hair-11",
+        "creator-face-5",
+        "creator-top-11",
+        "creator-detail-color-0",
+        "creator-frames-3",
+        "creator-save",
+    ] {
+        click(choice, &mut cx);
+    }
+    let saved = load(Some(&scratch.file()));
+    assert_eq!(
+        *saved.look(CastMember::Boss(8)),
+        Look {
+            hair: Hair::LongCurls,
+            face: Face::Grin,
+            top: Top::Sleeveless,
+            detail_color: CLOTH[0],
+            frames: Frames::Red,
+            ..Characters::default().bosses[8]
+        }
+    );
+    // Without glasses there are no frames to choose.
+    click("creator-accessory-0", &mut cx);
+    assert!(cx.debug_bounds("creator-frames-3").is_none());
+}
+
+/// Not by role: anyone can do any subagent's work.
+#[test]
+fn office_creator_numbers_the_five_teammates() {
+    assert_eq!(
+        Role::ALL.map(teammate_label),
+        [
+            "Teammate 1",
+            "Teammate 2",
+            "Teammate 3",
+            "Teammate 4",
+            "Teammate 5"
+        ]
+    );
+}
+
+/// Every original character can be put together again in the creator.
+#[test]
+fn office_creator_has_every_part_the_original_characters_wear() {
+    let cast = Characters::default();
+    for look in cast.members().map(|member| cast.look(member)) {
+        assert!(HAIRS.iter().any(|(hair, _)| *hair == look.hair));
+        assert!(FACES.iter().any(|(face, _)| *face == look.face));
+        assert!(TOPS.iter().any(|(top, _)| *top == look.top));
+        assert!(FRAMES.iter().any(|(frames, _)| *frames == look.frames));
+    }
 }
 
 #[gpui::test]
@@ -258,6 +321,12 @@ fn office_creator_never_gives_a_woman_a_beard_by_itself() {
     dice[8] = 1;
     let man = random_look(dice);
     assert!(!man.woman && man.face == Face::Beard);
+    let mut trimmed = Look {
+        face: Face::Stubble,
+        ..man
+    };
+    make_woman(&mut trimmed);
+    assert!(trimmed.woman && trimmed.face == Face::Calm);
     // Any die is a valid choice.
     random_look([u8::MAX; 16]);
 }

@@ -1,11 +1,11 @@
-//! The character creator: names and looks for the bosses and for each
-//! subagent role, and which boss a session has.
+//! The character creator: names and looks for the bosses and the five
+//! teammates, and which boss a session has.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gentle_core::office::{
-    Face, Hair, Look, Pose, Rgb, Top,
+    Face, Frames, Hair, Look, Pose, Rgb, Top,
     world::{CLOTH, CastMember, Characters, HAIR, MAX_NAME, Role, SKIN, valid_name},
 };
 use gpui_kit::component::{
@@ -33,7 +33,7 @@ mod tests;
 /// Below this width, in points at 100%, the three columns stack.
 const NARROW: f32 = 960.;
 
-const HAIRS: [(Hair, &str); 8] = [
+const HAIRS: [(Hair, &str); 19] = [
     (Hair::Short, "Short hair"),
     (Hair::Spiky, "Spiky hair"),
     (Hair::Bob, "Bob"),
@@ -42,15 +42,30 @@ const HAIRS: [(Hair, &str); 8] = [
     (Hair::Bun, "Bun"),
     (Hair::Curly, "Curly hair"),
     (Hair::Shaved, "Shaved"),
+    (Hair::CenterPart, "Middle part"),
+    (Hair::OverShoulder, "Over the shoulder"),
+    (Hair::Headband, "Headband"),
+    (Hair::LongCurls, "Long curls"),
+    (Hair::Waves, "Long waves"),
+    (Hair::SweptBob, "Swept bob"),
+    (Hair::Quiff, "Quiff"),
+    (Hair::Fade, "Fade"),
+    (Hair::Crew, "Crew cut"),
+    (Hair::SideSwept, "Swept to the side"),
+    (Hair::ShortWaves, "Short waves"),
 ];
-const FACES: [(Face, &str); 5] = [
+const FACES: [(Face, &str); 9] = [
     (Face::Calm, "Relaxed"),
     (Face::Smile, "Smile"),
     (Face::Serious, "Serious"),
     (Face::Freckles, "Freckles"),
     (Face::Beard, "Beard"),
+    (Face::Grin, "Grin"),
+    (Face::Smirk, "Smirk"),
+    (Face::Cool, "Half-closed eyes"),
+    (Face::Stubble, "Trimmed beard"),
 ];
-const TOPS: [(Top, &str); 7] = [
+const TOPS: [(Top, &str); 18] = [
     (Top::TShirt, "T-shirt"),
     (Top::Shirt, "Shirt"),
     (Top::Hoodie, "Hoodie"),
@@ -58,6 +73,24 @@ const TOPS: [(Top, &str); 7] = [
     (Top::LabCoat, "Lab coat"),
     (Top::Overalls, "Overalls"),
     (Top::Dress, "Dress"),
+    (Top::Blazer, "Blazer"),
+    (Top::SkirtSuit, "Skirt suit"),
+    (Top::Blouse, "Blouse"),
+    (Top::BeltedBlouse, "Belted blouse"),
+    (Top::Sleeveless, "Sleeveless"),
+    (Top::StrapDress, "Long dress"),
+    (Top::DressShirt, "Shirt and tie"),
+    (Top::PocketShirt, "Shirt with a pocket"),
+    (Top::PinstripeShirt, "Pinstripe shirt"),
+    (Top::Pullover, "Pullover"),
+    (Top::HalfZip, "Half-zip pullover"),
+];
+const FRAMES: [(Frames, &str); 5] = [
+    (Frames::Dark, "Dark frames"),
+    (Frames::Clear, "Clear frames"),
+    (Frames::Gold, "Gold frames"),
+    (Frames::Red, "Red frames"),
+    (Frames::CatEye, "Cat-eye frames"),
 ];
 // In the order of the palettes.
 const SKIN_NAMES: [&str; 6] = [
@@ -106,14 +139,10 @@ const VIEWS: [(&str, Pose, bool, f32, usize); 5] = [
     ("From behind", Pose::Idle, true, 1.6, 2),
 ];
 
-fn role_label(role: Role) -> &'static str {
-    match role {
-        Role::Explorer => t("Explorer"),
-        Role::Worker => t("Worker"),
-        Role::Verifier => t("Verifier"),
-        Role::Reviewer => t("Reviewer"),
-        Role::Other => t("Other subagents"),
-    }
+/// The five teammates are the same in every office, whatever they work on:
+/// their role only says where they are saved.
+fn teammate_label(role: Role) -> String {
+    t("Teammate {number}").replace("{number}", &(role as usize + 1).to_string())
 }
 
 /// The characters file; none in tests, which pass their own.
@@ -374,18 +403,22 @@ impl CharacterCreator {
             )
             .child(title(t("Bosses")))
             .child(rows(false))
-            .child(title(t("Subagents")))
+            .child(title(t("Teammates")))
             .child(rows(true))
     }
 
     fn cast_row(&self, member: CastMember, cx: &Context<Self>) -> Button {
         let selected = self.member == member;
         let (id, role) = match member {
-            CastMember::Boss(i) if self.boss == Some(i) => {
-                (format!("creator-boss-{i}"), t("This session's boss"))
-            }
-            CastMember::Boss(i) => (format!("creator-boss-{i}"), t("Boss")),
-            CastMember::Role(role) => (format!("creator-role-{}", role as usize), role_label(role)),
+            CastMember::Boss(i) if self.boss == Some(i) => (
+                format!("creator-boss-{i}"),
+                t("This session's boss").to_owned(),
+            ),
+            CastMember::Boss(i) => (format!("creator-boss-{i}"), t("Boss").to_owned()),
+            CastMember::Role(role) => (
+                format!("creator-role-{}", role as usize),
+                teammate_label(role),
+            ),
         };
         let selector = id.clone();
         let name = self.cast.name(member).to_owned();
@@ -479,7 +512,7 @@ impl CharacterCreator {
             )
     }
 
-    /// Who the character is: an office's boss, or every subagent of a role.
+    /// Who the character is: an office's boss, or one of the teammates.
     fn represents(&self, cx: &Context<Self>) -> AnyElement {
         let text = |text: SharedString| {
             h_flex()
@@ -489,11 +522,7 @@ impl CharacterCreator {
                 .into_any_element()
         };
         match self.member {
-            CastMember::Role(role) => text(
-                t("{role}, in every session")
-                    .replace("{role}", role_label(role))
-                    .into(),
-            ),
+            CastMember::Role(_) => text(t("In every office").into()),
             CastMember::Boss(i) if self.boss.is_some_and(|boss| boss != i) => {
                 Button::new("creator-use-boss")
                     .debug_selector(|| "creator-use-boss".into())
@@ -617,12 +646,15 @@ impl CharacterCreator {
                 |look| &mut look.legs_color,
                 cx,
             ))
-            // Only these show it.
+            // These don't show it.
             .when(
-                matches!(look.top, Top::Shirt | Top::Suit | Top::LabCoat),
+                !matches!(
+                    look.top,
+                    Top::TShirt | Top::Hoodie | Top::Overalls | Top::Dress
+                ),
                 |options| {
                     options.child(self.swatches(
-                        "Tie or shirt color",
+                        "Detail color",
                         "creator-detail-color",
                         &CLOTH,
                         &CLOTH_NAMES,
@@ -645,6 +677,15 @@ impl CharacterCreator {
                     .label(t(label))
                 }),
             ))
+            .when(look.glasses, |options| {
+                options.child(self.choices(
+                    "Frames",
+                    "creator-frames",
+                    &FRAMES,
+                    |look| &mut look.frames,
+                    cx,
+                ))
+            })
     }
 
     fn footer(&self, cx: &Context<Self>) -> Div {
@@ -745,7 +786,7 @@ fn group(title: &'static str, choices: impl IntoIterator<Item = Button>) -> Div 
 
 fn make_woman(look: &mut Look) {
     look.woman = true;
-    if look.face == Face::Beard {
+    if matches!(look.face, Face::Beard | Face::Stubble) {
         look.face = Face::Calm;
     }
 }
@@ -767,6 +808,7 @@ fn random_look(dice: [u8; 16]) -> Look {
         glasses: false,
         headphones: false,
         cap: false,
+        frames: pick(&FRAMES, dice[11]).0,
     };
     if dice[8].is_multiple_of(2) {
         make_woman(&mut look);

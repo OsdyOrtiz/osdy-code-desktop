@@ -90,7 +90,7 @@ pub fn portrait(look: &Look) -> Sprite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::office::{Face, Hair, Pose, Prop, Rgb, Theme, Top};
+    use crate::office::{Face, Frames, Hair, Pose, Prop, Rgb, Theme, Top};
 
     fn look() -> Look {
         Look {
@@ -106,6 +106,7 @@ mod tests {
             glasses: false,
             headphones: false,
             cap: false,
+            frames: Frames::Dark,
         }
     }
 
@@ -178,6 +179,165 @@ mod tests {
         for (before, after) in original_pixels.iter().zip(changed_pixels) {
             if *before == [246, 199, 155, 255] {
                 assert_eq!(before, after);
+            }
+        }
+    }
+
+    /// Standing, walking, at a desk and on the sofa, from both sides.
+    const SEEN: [(Pose, bool); 7] = [
+        (Pose::Idle, false),
+        (Pose::Idle, true),
+        (Pose::Walk, false),
+        (Pose::Walk, true),
+        (Pose::Type, true),
+        (Pose::Type, false),
+        (Pose::Sit, false),
+    ];
+
+    fn seen(look: Look, (pose, back): (Pose, bool)) -> Sprite {
+        draw(SpriteKey::Person {
+            look,
+            pose,
+            frame: 1,
+            back,
+            flip: false,
+        })
+    }
+
+    /// Nobody loses pixels at the sprite's edges.
+    fn assert_whole(sprite: &Sprite, what: &str) {
+        for x in 0..sprite.width {
+            assert_eq!(pixel(sprite, x, sprite.height - 1)[3], 0, "{what}");
+        }
+        for y in 0..sprite.height {
+            assert_eq!(pixel(sprite, 0, y)[3], 0, "{what}");
+            assert_eq!(pixel(sprite, sprite.width - 1, y)[3], 0, "{what}");
+        }
+    }
+
+    #[test]
+    fn each_new_hairstyle_has_its_own_shape_from_every_side() {
+        let new = [
+            Hair::CenterPart,
+            Hair::OverShoulder,
+            Hair::Headband,
+            Hair::LongCurls,
+            Hair::Waves,
+            Hair::SweptBob,
+            Hair::Quiff,
+            Hair::Fade,
+            Hair::Crew,
+            Hair::SideSwept,
+            Hair::ShortWaves,
+        ];
+        let old = [
+            Hair::Short,
+            Hair::Spiky,
+            Hair::Bob,
+            Hair::Long,
+            Hair::Ponytail,
+            Hair::Bun,
+            Hair::Curly,
+            Hair::Shaved,
+        ];
+        for view in SEEN {
+            let mut drawn: Vec<_> = old.map(|hair| seen(Look { hair, ..look() }, view)).to_vec();
+            for hair in new {
+                let sprite = seen(Look { hair, ..look() }, view);
+                assert_whole(&sprite, &format!("{hair:?} {view:?}"));
+                assert!(!drawn.contains(&sprite), "{hair:?} {view:?}");
+                drawn.push(sprite);
+            }
+        }
+    }
+
+    #[test]
+    fn each_new_outfit_is_different_and_uses_its_colours() {
+        let new = [
+            Top::Blazer,
+            Top::SkirtSuit,
+            Top::Blouse,
+            Top::BeltedBlouse,
+            Top::Sleeveless,
+            Top::StrapDress,
+            Top::DressShirt,
+            Top::PocketShirt,
+            Top::PinstripeShirt,
+            Top::Pullover,
+            Top::HalfZip,
+        ];
+        for woman in [false, true] {
+            let mut drawn = Vec::new();
+            for top in new {
+                let worn = Look {
+                    top,
+                    woman,
+                    ..look()
+                };
+                let front = seen(worn, (Pose::Idle, false));
+                assert!(!drawn.contains(&front), "{top:?}");
+                for (part, color) in [("top", worn.top_color), ("detail", worn.detail_color)] {
+                    let Rgb(r, g, b) = color;
+                    assert!(
+                        front.rgba.as_chunks::<4>().0.contains(&[r, g, b, 255]),
+                        "{top:?} {part}"
+                    );
+                }
+                for view in SEEN {
+                    assert_whole(&seen(worn, view), &format!("{top:?} {view:?}"));
+                }
+                drawn.push(front);
+            }
+        }
+    }
+
+    #[test]
+    fn sleeveless_clothes_leave_the_arms_bare_in_every_pose() {
+        for top in [Top::Sleeveless, Top::StrapDress] {
+            for pose in [Pose::Idle, Pose::Walk, Pose::Type, Pose::RaiseHand] {
+                for back in [false, true] {
+                    let sprite = seen(Look { top, ..look() }, (pose, back));
+                    let y = if matches!(pose, Pose::Type | Pose::RaiseHand) {
+                        29
+                    } else {
+                        25
+                    };
+                    let bare = pixel(&sprite, 10, y);
+                    assert_eq!(bare, [246, 199, 155, 255], "{top:?} {pose:?} {back}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frames_only_show_on_glasses_and_only_from_the_front() {
+        let worn = |glasses, frames, back| {
+            seen(
+                Look {
+                    glasses,
+                    frames,
+                    ..look()
+                },
+                (Pose::Idle, back),
+            )
+        };
+        let mut drawn = Vec::new();
+        for frames in [
+            Frames::Dark,
+            Frames::Clear,
+            Frames::Gold,
+            Frames::Red,
+            Frames::CatEye,
+        ] {
+            let front = worn(true, frames, false);
+            assert!(!drawn.contains(&front), "{frames:?}");
+            drawn.push(front);
+            for (glasses, back) in [(false, false), (true, true)] {
+                assert_eq!(
+                    worn(glasses, frames, back),
+                    worn(false, Frames::Dark, back),
+                    "{frames:?}"
+                );
             }
         }
     }

@@ -76,23 +76,26 @@ fn recognizes_roles_with_and_without_the_profile_prefix() {
 
 #[test]
 fn assigns_unused_then_least_used_bosses_and_keeps_open_assignments() {
-    let mut sessions: Vec<_> = (0..11).map(|i| session(&i.to_string())).collect();
-    let mut world = World::new(Characters::default());
+    let cast = Characters::default();
+    let count = cast.bosses.len();
+    let mut sessions: Vec<_> = (0..count + 3).map(|i| session(&i.to_string())).collect();
+    let mut world = World::new(cast);
     world.sync(&sessions);
-    for i in 0..11 {
-        assert_eq!(world.boss(&i.to_string()), Some(i % 8));
+    for (i, session) in sessions.iter().enumerate() {
+        assert_eq!(world.boss(&session.id), Some(i % count));
     }
     sessions.remove(1);
     sessions.remove(0);
     sessions.push(session("new"));
     world.sync(&sessions);
     assert_eq!(world.boss("0"), None);
-    assert_eq!(world.boss("9"), Some(1));
+    let second_cycle = (count + 1).to_string();
+    assert_eq!(world.boss(&second_cycle), Some(1));
     assert_eq!(world.boss("new"), Some(0));
-    world.set_boss("9", 6);
-    world.set_boss("9", usize::MAX);
+    world.set_boss(&second_cycle, 6);
+    world.set_boss(&second_cycle, usize::MAX);
     world.sync(&sessions);
-    assert_eq!(world.boss("9"), Some(6));
+    assert_eq!(world.boss(&second_cycle), Some(6));
 }
 
 #[test]

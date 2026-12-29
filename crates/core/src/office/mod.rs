@@ -28,6 +28,26 @@ pub enum Hair {
     Bun,
     Curly,
     Shaved,
+    /// Long and straight, parted in the middle, with lighter ends.
+    CenterPart,
+    /// Long, all on one shoulder.
+    OverShoulder,
+    /// Long, held by a band of the clothes' colour.
+    Headband,
+    /// Long curls under a braided band.
+    LongCurls,
+    /// Long waves with light streaks.
+    Waves,
+    /// A bob with a swept fringe and turned-out ends.
+    SweptBob,
+    /// Swept up and to one side over shaved sides.
+    Quiff,
+    /// Brushed up over shaved sides.
+    Fade,
+    /// Very short, with a high forehead.
+    Crew,
+    SideSwept,
+    ShortWaves,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,6 +60,26 @@ pub enum Top {
     LabCoat,
     Overalls,
     Dress,
+    /// Open, over a blouse of the detail colour.
+    Blazer,
+    /// A blazer with a checked skirt.
+    SkirtSuit,
+    /// With a brooch, a belt and striped trousers.
+    Blouse,
+    BeltedBlouse,
+    /// With a belt of the detail colour.
+    Sleeveless,
+    /// Long, with thin straps.
+    StrapDress,
+    /// A shirt with a collar of its own colour, a tie and a belt.
+    DressShirt,
+    /// The same with a pen in its pocket.
+    PocketShirt,
+    /// The same with thin stripes.
+    PinstripeShirt,
+    /// Over a shirt of the detail colour.
+    Pullover,
+    HalfZip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -50,6 +90,32 @@ pub enum Face {
     Serious,
     Freckles,
     Beard,
+    /// A wide smile that shows the teeth.
+    Grin,
+    /// A half smile and a raised eyebrow.
+    Smirk,
+    /// Half-closed eyes.
+    Cool,
+    /// A short trimmed beard and a half smile.
+    Stubble,
+}
+
+/// What the glasses are made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Frames {
+    #[default]
+    Dark,
+    Clear,
+    Gold,
+    Red,
+    CatEye,
+}
+
+impl Frames {
+    fn is_dark(&self) -> bool {
+        *self == Self::Dark
+    }
 }
 
 /// Everything the character creator can change about a person.
@@ -63,11 +129,15 @@ pub struct Look {
     pub top: Top,
     pub top_color: Rgb,
     pub legs_color: Rgb,
-    /// The tie, or what shows under a lab coat.
+    /// The tie, a belt, or what shows under the clothes.
     pub detail_color: Rgb,
     pub glasses: bool,
     pub headphones: bool,
     pub cap: bool,
+    /// How the glasses look. Dark ones aren't written, so files saved before
+    /// there were others stay the same.
+    #[serde(default, skip_serializing_if = "Frames::is_dark")]
+    pub frames: Frames,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

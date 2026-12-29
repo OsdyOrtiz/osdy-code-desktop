@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{CastMember, Characters, Role};
-use crate::office::{Face, Hair, Look, Rgb, Theme, Top};
+use crate::office::{Face, Frames, Hair, Look, Rgb, Theme, Top};
 
 pub(super) const PALETTES: [(Theme, Rgb); 8] = [
     (Theme::Night, rgb(0x58c8d0)),
@@ -204,158 +204,234 @@ impl Default for Characters {
     fn default() -> Self {
         let osdy = Look {
             woman: false,
-            skin: SKIN[1],
-            hair: Hair::Short,
-            hair_color: HAIR[0],
-            face: Face::Beard,
-            top: Top::Suit,
-            top_color: rgb(0x3c4c8c),
-            legs_color: rgb(0x2c3460),
-            detail_color: rgb(0xe8a030),
-            glasses: false,
+            skin: rgb(0xeeae78),
+            hair: Hair::Fade,
+            hair_color: rgb(0x2c2224),
+            face: Face::Grin,
+            top: Top::Pullover,
+            top_color: rgb(0x2e2a2c),
+            legs_color: rgb(0x4c4042),
+            detail_color: rgb(0xf4f0ea),
+            glasses: true,
             headphones: false,
             cap: false,
+            frames: Frames::Gold,
         };
         let lisha = Look {
             woman: true,
-            skin: SKIN[2],
-            hair: Hair::Long,
-            hair_color: HAIR[1],
+            skin: rgb(0xffd4b4),
+            hair: Hair::Headband,
+            hair_color: rgb(0xc4482c),
             face: Face::Smile,
-            top_color: rgb(0xb83c5c),
-            legs_color: rgb(0x5c2440),
-            detail_color: rgb(0xf0d070),
-            ..osdy
-        };
-        let bruno = Look {
-            skin: SKIN[4],
-            hair: Hair::Shaved,
-            face: Face::Smile,
-            top_color: rgb(0x3c7c60),
-            legs_color: rgb(0x28483c),
+            top: Top::SkirtSuit,
+            top_color: rgb(0x8ca8e8),
+            legs_color: rgb(0xe4e8f8),
             detail_color: rgb(0xf4f0ea),
             glasses: true,
-            ..osdy
+            headphones: false,
+            cap: false,
+            frames: Frames::Clear,
         };
-        let explore = Look {
+        let mario = Look {
+            woman: false,
+            skin: rgb(0xf2b67e),
+            hair: Hair::Crew,
+            hair_color: rgb(0x26222a),
+            face: Face::Stubble,
+            top: Top::DressShirt,
+            top_color: rgb(0x8c3430),
+            legs_color: rgb(0x9c94a4),
+            detail_color: rgb(0x2c2a34),
+            glasses: true,
+            headphones: false,
+            cap: false,
+            frames: Frames::Clear,
+        };
+        let ada = Look {
             woman: true,
-            skin: SKIN[3],
-            hair: Hair::Curly,
+            skin: rgb(0xfcc8a4),
+            hair: Hair::Long,
+            hair_color: rgb(0x2a2028),
             face: Face::Smile,
-            top: Top::Hoodie,
-            top_color: rgb(0x4aa06c),
-            legs_color: rgb(0x6c5440),
-            detail_color: rgb(0x4aa06c),
-            ..osdy
+            top: Top::Blazer,
+            top_color: rgb(0x34303a),
+            legs_color: rgb(0xecccc0),
+            detail_color: rgb(0xf4f0ea),
+            glasses: true,
+            headphones: false,
+            cap: false,
+            frames: Frames::Clear,
         };
-        let worker = Look {
-            hair: Hair::Spiky,
-            hair_color: HAIR[3],
+        let romario = Look {
+            woman: false,
+            skin: rgb(0xf8c49c),
+            hair: Hair::Quiff,
+            hair_color: rgb(0x201e28),
+            face: Face::Smirk,
+            top: Top::PinstripeShirt,
+            top_color: rgb(0xc4d4f4),
+            legs_color: rgb(0x2c3060),
+            detail_color: rgb(0x2c3468),
+            glasses: true,
+            headphones: false,
+            cap: false,
+            frames: Frames::Dark,
+        };
+        let nohelia = Look {
+            woman: true,
+            skin: rgb(0xf6c094),
+            hair: Hair::Waves,
+            hair_color: rgb(0x6c4028),
+            face: Face::Smile,
+            top: Top::Blazer,
+            top_color: rgb(0x443230),
+            legs_color: rgb(0x8c7c74),
+            detail_color: rgb(0xf4ecdc),
+            glasses: true,
+            headphones: false,
+            cap: false,
+            frames: Frames::Clear,
+        };
+        let juan = Look {
+            woman: false,
+            skin: rgb(0xeeae78),
+            hair: Hair::ShortWaves,
+            hair_color: rgb(0x302828),
+            face: Face::Smile,
+            top: Top::DressShirt,
+            top_color: rgb(0xf0f0f4),
+            legs_color: rgb(0x445064),
+            detail_color: rgb(0x2c2a34),
+            glasses: false,
+            headphones: false,
+            cap: false,
+            frames: Frames::Dark,
+        };
+        let jeanine = Look {
+            woman: true,
+            skin: rgb(0xf8c49c),
+            hair: Hair::CenterPart,
+            hair_color: rgb(0x5c382c),
+            face: Face::Smile,
+            top: Top::Sleeveless,
+            top_color: rgb(0x3c2c30),
+            legs_color: rgb(0x4c3838),
+            detail_color: rgb(0xb8703c),
+            glasses: true,
+            headphones: false,
+            cap: false,
+            frames: Frames::Gold,
+        };
+        let edgardo = Look {
+            woman: false,
+            skin: rgb(0xeeae78),
+            hair: Hair::Crew,
+            hair_color: rgb(0x3c302e),
+            face: Face::Smile,
+            top: Top::HalfZip,
+            top_color: rgb(0x2c3464),
+            legs_color: rgb(0xc8a07c),
+            detail_color: rgb(0xf4a8b8),
+            glasses: true,
+            headphones: false,
+            cap: false,
+            frames: Frames::Dark,
+        };
+        let maryury = Look {
+            woman: true,
+            skin: rgb(0xfac8a0),
+            hair: Hair::LongCurls,
+            hair_color: rgb(0xd89438),
+            face: Face::Smile,
+            top: Top::StrapDress,
+            top_color: rgb(0x34343c),
+            legs_color: rgb(0x34343c),
+            detail_color: rgb(0x2c6854),
+            glasses: true,
+            headphones: false,
+            cap: false,
+            frames: Frames::Red,
+        };
+        let udaldo = Look {
+            woman: false,
+            skin: rgb(0xeeae78),
+            hair: Hair::SideSwept,
+            hair_color: rgb(0x34303a),
+            face: Face::Smile,
+            top: Top::PocketShirt,
+            top_color: rgb(0x489060),
+            legs_color: rgb(0x50505c),
+            detail_color: rgb(0x2c2a34),
+            glasses: true,
+            headphones: false,
+            cap: false,
+            frames: Frames::Dark,
+        };
+        let daniela = Look {
+            woman: true,
+            skin: rgb(0xf6bc8c),
+            hair: Hair::SweptBob,
+            hair_color: rgb(0x8c4c28),
             face: Face::Calm,
-            top: Top::Overalls,
-            top_color: rgb(0xf0a030),
-            legs_color: rgb(0x3c68b0),
-            detail_color: rgb(0xf0a030),
-            headphones: true,
-            ..osdy
-        };
-        let verify = Look {
-            woman: true,
-            skin: SKIN[0],
-            hair: Hair::Bun,
-            hair_color: HAIR[4],
-            face: Face::Serious,
-            top: Top::LabCoat,
-            top_color: rgb(0xf0f0f8),
-            legs_color: rgb(0x50507c),
-            detail_color: rgb(0x58a8b8),
+            top: Top::Blouse,
+            top_color: rgb(0xf4ecdc),
+            legs_color: rgb(0x40343a),
+            detail_color: rgb(0xc83c50),
             glasses: true,
-            ..osdy
+            headphones: false,
+            cap: false,
+            frames: Frames::CatEye,
         };
-        let reviewer = Look {
-            woman: true,
-            skin: SKIN[4],
-            hair: Hair::Bob,
-            hair_color: HAIR[5],
-            face: Face::Serious,
-            top: Top::Shirt,
-            top_color: rgb(0x8a70d0),
-            legs_color: rgb(0x443458),
-            detail_color: rgb(0xe8b050),
+        let gabriel = Look {
+            woman: false,
+            skin: rgb(0xeeae78),
+            hair: Hair::ShortWaves,
+            hair_color: rgb(0x382c38),
+            face: Face::Cool,
+            top: Top::PinstripeShirt,
+            top_color: rgb(0xf0dcc4),
+            legs_color: rgb(0x4c4048),
+            detail_color: rgb(0x98302c),
             glasses: true,
-            ..osdy
+            headphones: false,
+            cap: false,
+            frames: Frames::Gold,
         };
-        let other = Look {
-            skin: SKIN[2],
-            hair_color: HAIR[2],
-            face: Face::Freckles,
-            top: Top::TShirt,
-            top_color: rgb(0x58a8b8),
-            legs_color: rgb(0x38586c),
-            detail_color: rgb(0x58a8b8),
-            cap: true,
-            ..osdy
+        let fabiola = Look {
+            woman: true,
+            skin: rgb(0xfac49a),
+            hair: Hair::OverShoulder,
+            hair_color: rgb(0x3c2c44),
+            face: Face::Smile,
+            top: Top::BeltedBlouse,
+            top_color: rgb(0x8ca4dc),
+            legs_color: rgb(0xf4e4c4),
+            detail_color: rgb(0x5c3428),
+            glasses: true,
+            headphones: false,
+            cap: false,
+            frames: Frames::Clear,
         };
         Self {
             bosses: vec![
-                osdy,
-                lisha,
-                bruno,
-                Look {
-                    hair: Hair::Bob,
-                    hair_color: HAIR[0],
-                    skin: SKIN[0],
-                    top_color: rgb(0x3a8aa8),
-                    legs_color: rgb(0x284c68),
-                    glasses: true,
-                    ..lisha
-                },
-                Look {
-                    hair: Hair::Spiky,
-                    hair_color: HAIR[4],
-                    face: Face::Freckles,
-                    skin: SKIN[0],
-                    top_color: rgb(0xa84868),
-                    legs_color: rgb(0x5c2c44),
-                    ..osdy
-                },
-                Look {
-                    hair: Hair::Curly,
-                    skin: SKIN[4],
-                    top_color: rgb(0xd08830),
-                    legs_color: rgb(0x6c4424),
-                    ..lisha
-                },
-                Look {
-                    hair: Hair::Short,
-                    hair_color: HAIR[5],
-                    skin: SKIN[1],
-                    top_color: rgb(0x6858a8),
-                    legs_color: rgb(0x3c3464),
-                    ..bruno
-                },
-                Look {
-                    hair: Hair::Ponytail,
-                    hair_color: HAIR[3],
-                    skin: SKIN[1],
-                    top_color: rgb(0x3c8c6c),
-                    legs_color: rgb(0x285444),
-                    ..lisha
-                },
+                osdy, lisha, mario, ada, romario, nohelia, juan, jeanine, edgardo,
             ],
             boss_names: [
-                "Osdy", "Lisha", "Bruno", "Carla", "Nico", "Irene", "Teo", "Mara",
+                "Osdy", "Lisha", "Mario", "Ada", "Romario", "Nohelia", "Juan", "Jeanine", "Edgardo",
             ]
             .map(String::from)
             .to_vec(),
-            roles: [explore, worker, verify, reviewer, other],
-            role_names: ["Malena", "Tomi", "Vera", "Rosa", "Leo"].map(String::from),
+            // The teammates in every office: the most different ones.
+            roles: [maryury, udaldo, daniela, gabriel, fabiola],
+            role_names: ["Maryury", "Udaldo", "Daniela", "Gabriel", "Fabiola"].map(String::from),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use serde_json::json;
 
     use super::*;
@@ -385,6 +461,7 @@ mod tests {
             glasses: true,
             headphones: true,
             cap: true,
+            frames: Frames::Red,
         };
         *edited.look_mut(CastMember::Boss(7)) = look;
         edited.look_mut(WORKER).cap = true;
@@ -395,7 +472,81 @@ mod tests {
         assert_eq!(value["version"], 1);
         assert_eq!(value["bosses"].as_object().unwrap().len(), 1);
         assert_eq!(value["bosses"]["7"]["look"]["top"], "dress");
-        assert_eq!(value["roles"]["worker"]["name"], "Tomi");
+        assert_eq!(value["bosses"]["7"]["look"]["frames"], "red");
+        assert_eq!(value["roles"]["worker"]["name"], "Udaldo");
+    }
+
+    #[test]
+    fn office_starts_with_nine_bosses_and_five_different_helpers() {
+        let cast = Characters::default();
+        let names: Vec<_> = cast.members().map(|m| cast.name(m)).collect();
+        assert_eq!(
+            names,
+            [
+                "Osdy", "Lisha", "Mario", "Ada", "Romario", "Nohelia", "Juan", "Jeanine",
+                "Edgardo", "Maryury", "Udaldo", "Daniela", "Gabriel", "Fabiola",
+            ]
+        );
+        assert_eq!(cast.bosses.len(), 9);
+        let looks: HashSet<_> = cast.members().map(|m| *cast.look(m)).collect();
+        assert_eq!(looks.len(), 14);
+    }
+
+    /// Saved before the new hair, clothes and glasses, with eight bosses.
+    #[test]
+    fn office_keeps_the_characters_saved_by_an_earlier_version() {
+        let old = json!({
+            "version": 1,
+            "bosses": {
+                "2": {"name": "Bru", "look": {
+                    "woman": false, "skin": [138, 82, 52], "hair": "shaved",
+                    "hair_color": [43, 34, 48], "face": "smile", "top": "suit",
+                    "top_color": [60, 124, 96], "legs_color": [40, 72, 60],
+                    "detail_color": [244, 240, 234],
+                    "glasses": true, "headphones": false, "cap": true
+                }},
+                "7": {"name": "Mara", "look": {
+                    "woman": true, "skin": [246, 199, 155], "hair": "ponytail",
+                    "hair_color": [224, 168, 64], "face": "smile", "top": "suit",
+                    "top_color": [60, 140, 108], "legs_color": [40, 84, 68],
+                    "detail_color": [240, 208, 112],
+                    "glasses": false, "headphones": true, "cap": false
+                }}
+            },
+            "roles": {"worker": {"name": "Ana", "look": {
+                "woman": true, "skin": [255, 224, 194], "hair": "bun",
+                "hair_color": [200, 72, 44], "face": "freckles", "top": "lab_coat",
+                "top_color": [240, 240, 248], "legs_color": [80, 80, 124],
+                "detail_color": [88, 168, 184],
+                "glasses": true, "headphones": false, "cap": false
+            }}}
+        });
+        let loaded = Characters::from_saved(&old.to_string()).unwrap();
+        let mut expected = Characters::default();
+        for (member, saved) in [
+            (CastMember::Boss(2), &old["bosses"]["2"]),
+            (CastMember::Boss(7), &old["bosses"]["7"]),
+            (WORKER, &old["roles"]["worker"]),
+        ] {
+            *expected.name_mut(member) = saved["name"].as_str().unwrap().into();
+            *expected.look_mut(member) = Look::deserialize(&saved["look"]).unwrap();
+        }
+        assert_eq!(loaded, expected);
+        assert_eq!(loaded.look(CastMember::Boss(2)).frames, Frames::Dark);
+
+        // Saving the new ninth boss leaves every earlier character as it was.
+        let mut edited = loaded.clone();
+        *edited.name_mut(CastMember::Boss(8)) = "Nueve".into();
+        let (text, saved) =
+            Characters::merge_saved(Some(&old.to_string()), &loaded, &edited).unwrap();
+        assert_eq!(saved, edited);
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["bosses"]
+            .as_object_mut()
+            .unwrap()
+            .remove("8")
+            .unwrap();
+        assert_eq!(value, old);
     }
 
     #[test]
@@ -425,7 +576,7 @@ mod tests {
         };
         change("/version", json!(2));
         change("/theme", json!("night"));
-        change("/bosses/8", good["roles"]["worker"].clone());
+        change("/bosses/9", good["roles"]["worker"].clone());
         change("/bosses/07", good["roles"]["worker"].clone());
         change("/roles/pilot", good["roles"]["worker"].clone());
         change("/roles/worker/name", json!(""));
