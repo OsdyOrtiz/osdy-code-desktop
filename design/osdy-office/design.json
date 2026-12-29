@@ -13,7 +13,7 @@
     {
       "file": "02-tres-despachos.html",
       "title": "Una oficina por sesión",
-      "tradeoff": "Crece con las sesiones y muestra hasta 5 subagentes en cada una, con chat completo; con muchas oficinas hay que acercarse para ver el detalle",
+      "tradeoff": "Cinco ayudantes viven en cada oficina: trabajan en su escritorio o pasan el rato con la cafetera, la impresora y la pizarra; con muchas oficinas hay que acercarse para ver el detalle",
       "width": 1440,
       "height": 900
     },
