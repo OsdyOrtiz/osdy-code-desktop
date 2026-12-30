@@ -53,6 +53,30 @@ impl ResultSet {
         self.rows.len() < self.total
     }
 
+    /// The rows with `text` in some value, whatever its case, as the grid shows
+    /// them: `NULL` is found too. All of them when it is blank.
+    pub fn matching(&self, text: &str) -> Vec<usize> {
+        let text = text.trim().to_lowercase();
+        let holds = |value: &Option<String>| match value {
+            Some(value) => value.to_lowercase().contains(&text),
+            None => "null".contains(&text),
+        };
+        (0..self.rows.len())
+            .filter(|row| text.is_empty() || self.rows[*row].iter().any(holds))
+            .collect()
+    }
+
+    /// Only these rows, as a result of its own.
+    pub fn only(&self, rows: &[usize]) -> Self {
+        Self {
+            columns: self.columns.clone(),
+            numbers: self.numbers.clone(),
+            rows: rows.iter().map(|row| self.rows[*row].clone()).collect(),
+            total: rows.len(),
+            bytes: 0,
+        }
+    }
+
     /// RFC 4180, `NULL` as an empty field and an empty text as `""`.
     pub fn csv(&self) -> String {
         let mut text = String::new();
@@ -153,5 +177,29 @@ mod tests {
         set.skip();
         assert_eq!((set.rows.len(), set.total), (2, 3));
         assert!(set.truncated() && !set.has_room());
+    }
+
+    #[test]
+    fn a_filter_keeps_the_rows_that_show_its_text() {
+        let set = set();
+        assert_eq!(set.matching(" "), [0, 1]);
+        assert_eq!(set.matching("B\"\r"), [1]);
+        assert_eq!(set.matching("Null"), [0]);
+        assert!(set.matching("zz").is_empty());
+        // The columns' names aren't values.
+        assert!(set.matching("no,te").is_empty());
+        let mut accents = ResultSet::new(vec!["a".into()]);
+        accents.push(vec![Some("CAÑÓN".into())]);
+        assert_eq!(accents.matching("cañón"), [0]);
+    }
+
+    #[test]
+    fn what_is_left_is_exported_like_any_result() {
+        let mut set = set();
+        set.numbers = vec![true, false];
+        set.skip();
+        let only = set.only(&[1]);
+        assert_eq!(only.tsv(0..1, true), "id\tno,te\n\ta \"b\" c");
+        assert!(only.is_number(0) && !only.truncated());
     }
 }
