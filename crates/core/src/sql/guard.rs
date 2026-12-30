@@ -1,0 +1,309 @@
+//! What the Database pane asks about before a script runs: statements that
+//! lose data when they are a mistake, and, on a connection marked as
+//! production, anything that isn't only reading. A help against slips, not a
+//! permission system: dynamic SQL and what a procedure does aren't seen, and
+//! the server's permissions stay the only real limit.
+
+use super::batches::{Batch, split};
+use super::tokens::{Kind, Token, tokens};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Danger {
+    /// `DROP TABLE`, with the kind of object.
+    Drop(String),
+    Truncate,
+    DeleteAll,
+    UpdateAll,
+    Restore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub danger: Danger,
+    /// The script's 0-based line.
+    pub line: usize,
+}
+
+const DROPS: &[&str] = &[
+    "ASSEMBLY",
+    "CERTIFICATE",
+    "COLUMN",
+    "DATABASE",
+    "FUNCTION",
+    "LOGIN",
+    "PROC",
+    "PROCEDURE",
+    "ROLE",
+    "SCHEMA",
+    "SEQUENCE",
+    "SERVER",
+    "SYNONYM",
+    "TABLE",
+    "TRIGGER",
+    "TYPE",
+    "USER",
+    "VIEW",
+];
+
+/// Words that can only start another statement.
+const STARTS: &[&str] = &[
+    "ALTER", "BACKUP", "BEGIN", "COMMIT", "CREATE", "DECLARE", "DELETE", "DENY", "DROP", "ELSE",
+    "END", "EXEC", "EXECUTE", "GRANT", "IF", "INSERT", "MERGE", "PRINT", "RESTORE", "RETURN",
+    "REVOKE", "ROLLBACK", "SELECT", "TRUNCATE", "UPDATE", "USE", "WHILE",
+];
+
+const WRITES: &[&str] = &[
+    "ALTER",
+    "BACKUP",
+    "BULK",
+    "CREATE",
+    "DBCC",
+    "DELETE",
+    "DENY",
+    "DISABLE",
+    "DROP",
+    "ENABLE",
+    "EXEC",
+    "EXECUTE",
+    "GRANT",
+    "INSERT",
+    "INTO",
+    "KILL",
+    "MERGE",
+    "OPENQUERY",
+    "OPENROWSET",
+    "RECONFIGURE",
+    "RESTORE",
+    "REVERT",
+    "REVOKE",
+    "SHUTDOWN",
+    "TRUNCATE",
+    "UPDATE",
+    "UPDATETEXT",
+    "WRITETEXT",
+];
+
+/// What a batch that only reads can start with. Any other first word is a
+/// procedure called without `EXEC`.
+const READS: &[&str] = &[
+    "BEGIN",
+    "COMMIT",
+    "DECLARE",
+    "IF",
+    "PRINT",
+    "RAISERROR",
+    "ROLLBACK",
+    "SELECT",
+    "SET",
+    "USE",
+    "WAITFOR",
+    "WHILE",
+    "WITH",
+];
+
+/// The script's dangerous statements, in order.
+pub fn findings(script: &str) -> Vec<Finding> {
+    split(script).iter().flat_map(in_batch).collect()
+}
+
+/// Whether the script does anything besides reading.
+pub fn writes(script: &str) -> bool {
+    split(script).iter().any(|batch| {
+        let tokens = tokens(&batch.sql);
+        let calls = tokens
+            .iter()
+            .find(|token| !token.symbol(";") && !token.symbol("("))
+            .is_some_and(|first| !first.is_any(READS));
+        calls || tokens.iter().any(|token| token.is_any(WRITES))
+    })
+}
+
+fn in_batch(batch: &Batch) -> Vec<Finding> {
+    let tokens = tokens(&batch.sql);
+    if defines_module(&tokens) {
+        return Vec::new();
+    }
+    (0..tokens.len())
+        .filter_map(|at| {
+            let danger = danger(&tokens, at)?;
+            let before = &batch.sql[..tokens[at].start];
+            Some(Finding {
+                danger,
+                line: batch.line + before.matches('\n').count(),
+            })
+        })
+        .collect()
+}
+
+/// A procedure's body is stored, not run.
+fn defines_module(tokens: &[Token]) -> bool {
+    let mut words = tokens.iter();
+    let creates = words
+        .next()
+        .is_some_and(|word| word.is_any(&["CREATE", "ALTER"]));
+    creates
+        && words
+            .find(|word| !word.is_any(&["OR", "ALTER"]))
+            .is_some_and(|word| word.is_any(&["FUNCTION", "PROC", "PROCEDURE", "TRIGGER", "VIEW"]))
+}
+
+fn danger(tokens: &[Token], at: usize) -> Option<Danger> {
+    let token = &tokens[at];
+    let next = tokens.get(at + 1);
+    if token.is("DROP") {
+        let what = next.filter(|next| next.is_any(DROPS))?;
+        let name = tokens[at + 2..]
+            .iter()
+            .find(|word| !word.is_any(&["IF", "EXISTS"]));
+        return (!name.is_some_and(temporary)).then(|| Danger::Drop(what.text.to_uppercase()));
+    }
+    if token.is("TRUNCATE") {
+        next.filter(|next| next.is("TABLE"))?;
+        return (!tokens.get(at + 2).is_some_and(temporary)).then_some(Danger::Truncate);
+    }
+    if token.is("RESTORE") {
+        return next
+            .is_some_and(|next| next.is_any(&["DATABASE", "LOG"]))
+            .then_some(Danger::Restore);
+    }
+    let whole = if token.is("DELETE") {
+        Danger::DeleteAll
+    } else if token.is("UPDATE") {
+        // `UPDATE STATISTICS`, and `UPDATE(column)` in a trigger.
+        if next.is_some_and(|next| next.is("STATISTICS") || next.symbol("(")) {
+            return None;
+        }
+        Danger::UpdateAll
+    } else {
+        return None;
+    };
+    // `ON DELETE CASCADE`, `GRANT SELECT, UPDATE`, `WHEN MATCHED THEN DELETE`.
+    let clause = &[
+        "AFTER", "DENY", "FOR", "GRANT", "OF", "ON", "REVOKE", "THEN",
+    ];
+    let previous = at.checked_sub(1).map(|at| &tokens[at]);
+    if previous.is_some_and(|token| token.is_any(clause) || token.symbol(",")) {
+        return None;
+    }
+    let mut depth = 0;
+    let mut target = None;
+    for token in &tokens[at + 1..] {
+        if token.symbol("(") {
+            depth += 1;
+        } else if token.symbol(")") {
+            depth -= 1;
+        } else if depth == 0 {
+            if token.symbol(";") || token.is_any(STARTS) {
+                break;
+            }
+            if token.is("WHERE") {
+                return None;
+            }
+            if target.is_none() && !token.is_any(&["TOP", "PERCENT", "FROM"]) && !number(token) {
+                target = Some(token);
+            }
+        }
+    }
+    (!target.is_some_and(temporary)).then_some(whole)
+}
+
+fn number(token: &Token) -> bool {
+    token.text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `#temp`, `[#temp]` and `@variable`: gone with the session anyway.
+fn temporary(token: &Token) -> bool {
+    match token.kind {
+        Kind::Word => token.text.starts_with(['#', '@']),
+        Kind::Quoted => token.text[1..].starts_with('#'),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dangers(script: &str) -> Vec<Danger> {
+        findings(script).into_iter().map(|f| f.danger).collect()
+    }
+
+    #[test]
+    fn statements_that_lose_data_are_found() {
+        for (script, danger) in [
+            ("DROP TABLE dbo.a", Danger::Drop("TABLE".into())),
+            (
+                "drop database if exists [a]",
+                Danger::Drop("DATABASE".into()),
+            ),
+            ("ALTER TABLE a DROP COLUMN b", Danger::Drop("COLUMN".into())),
+            ("TRUNCATE TABLE a", Danger::Truncate),
+            ("DELETE FROM a", Danger::DeleteAll),
+            ("DELETE TOP (10) a", Danger::DeleteAll),
+            ("UPDATE a SET b = 1", Danger::UpdateAll),
+            ("RESTORE DATABASE a FROM DISK = N'x'", Danger::Restore),
+            // The next statement's WHERE isn't this one's.
+            ("DELETE a SELECT * FROM b WHERE c = 1", Danger::DeleteAll),
+            (
+                "UPDATE a SET b = (SELECT 1 FROM c WHERE d = 1)",
+                Danger::UpdateAll,
+            ),
+            ("DELETE a -- WHERE b = 1", Danger::DeleteAll),
+            ("UPDATE a SET [where] = 'WHERE'", Danger::UpdateAll),
+        ] {
+            assert_eq!(dangers(script), [danger], "{script}");
+        }
+    }
+
+    #[test]
+    fn everyday_statements_are_not() {
+        for script in [
+            "SELECT * FROM a",
+            "DELETE FROM a WHERE b = 1",
+            "UPDATE a SET b = 1 FROM a JOIN c ON a.i = c.i WHERE c.d = 1",
+            "UPDATE STATISTICS a",
+            "DROP TABLE IF EXISTS #t",
+            "TRUNCATE TABLE #t",
+            "DELETE @t",
+            "DELETE FROM [#t]",
+            "GRANT SELECT, UPDATE, DELETE ON a TO b",
+            "CREATE TABLE a(i int REFERENCES b(i) ON DELETE CASCADE ON UPDATE CASCADE)",
+            "CREATE OR ALTER PROCEDURE p AS DELETE FROM a; DROP TABLE b",
+            "ALTER ROLE r DROP MEMBER m",
+            "MERGE a USING b ON a.i = b.i WHEN MATCHED THEN UPDATE SET i = 1;",
+            "RESTORE FILELISTONLY FROM DISK = N'x'",
+            "SELECT 'DROP TABLE a' /* DELETE a */",
+        ] {
+            assert_eq!(dangers(script), [], "{script}");
+        }
+    }
+
+    #[test]
+    fn a_finding_knows_its_line_in_the_whole_script() {
+        let script = "SELECT 1\nGO\n\nSELECT 2\nDELETE a";
+        assert_eq!(findings(script)[0].line, 4);
+    }
+
+    #[test]
+    fn only_reading_scripts_run_unasked_on_production() {
+        for script in [
+            "SELECT * FROM a",
+            "USE b\nGO\nWITH c AS (SELECT 1 x) SELECT * FROM c",
+            "DECLARE @a int = 1; IF @a = 1 PRINT 'update'",
+            "",
+        ] {
+            assert!(!writes(script), "{script}");
+        }
+        for script in [
+            "INSERT a VALUES (1)",
+            "SELECT * INTO b FROM a",
+            "EXEC p",
+            "sp_rename 'a', 'b'",
+            "SELECT 1\nGO\n[dbo].[p]",
+            "ALTER LOGIN a DISABLE",
+            "CREATE PROCEDURE p AS SELECT 1",
+        ] {
+            assert!(writes(script), "{script}");
+        }
+    }
+}
