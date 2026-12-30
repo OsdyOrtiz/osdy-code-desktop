@@ -17,6 +17,8 @@ use crate::features::workspaces::SavedDatabase;
 pub enum DatabaseEvent {
     /// What is saved, or what works in it, changed.
     Changed,
+    /// To be moved to a window of its own.
+    OwnWindow,
 }
 
 pub struct DatabaseScreen {
@@ -31,6 +33,8 @@ pub struct DatabaseScreen {
     servers: Vec<(Entity<DatabaseView>, Subscription)>,
     /// The one shown.
     active: usize,
+    /// It is in a window of its own.
+    detached: bool,
 }
 
 impl EventEmitter<DatabaseEvent> for DatabaseScreen {}
@@ -64,6 +68,7 @@ impl DatabaseScreen {
             picker: cx.new(|_| ServerPicker::new(screen)),
             servers: Vec::new(),
             active: 0,
+            detached: false,
         };
         for server in &saved.servers {
             let at = this.add(window, cx);
@@ -108,6 +113,18 @@ impl DatabaseScreen {
             self.view()
                 .update(cx, |view, cx| view.focus_content(window, cx));
         }
+    }
+
+    /// It is drawn in `window` from now on. To call before it is, and once the
+    /// one it was in has closed.
+    pub fn move_to_window(&mut self, detached: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.detached = detached;
+        for (view, _) in &self.servers {
+            view.update(cx, |view, cx| view.move_to_window(detached, window, cx));
+        }
+        self.view()
+            .update(cx, |view, cx| view.focus_content(window, cx));
+        cx.notify();
     }
 
     pub fn new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -203,6 +220,7 @@ impl DatabaseScreen {
             let mut view = DatabaseView::with_store(cwd, file, window, cx);
             view.dial = self.dial.clone();
             view.picker = Some(self.picker.clone());
+            view.detached = self.detached;
             view
         });
         let events =
@@ -214,6 +232,7 @@ impl DatabaseScreen {
                         cx.emit(DatabaseEvent::Changed);
                         cx.notify();
                     }
+                    ViewEvent::OwnWindow => cx.emit(DatabaseEvent::OwnWindow),
                     ViewEvent::Open(connection) => this.open(connection.clone(), window, cx),
                     ViewEvent::Edit(connection) => this.edit(connection.clone(), window, cx),
                 },

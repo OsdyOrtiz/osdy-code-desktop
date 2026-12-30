@@ -205,7 +205,8 @@ pub(crate) fn put_to_work(
     cx: &mut App,
 ) {
     let view = screen.read(cx).view();
-    view.update(cx, |view, _| {
+    view.update(cx, |view, cx| {
+        cx.notify();
         let run = running.then(|| Run {
             started: std::time::Instant::now(),
             first: 0,
@@ -235,6 +236,65 @@ pub(crate) fn type_in(
     editor.update(cx, |editor, cx| {
         editor.replace_all(text.to_owned(), window, cx)
     });
+}
+
+/// The connection of a screen's shown query, for the workspace's tests.
+pub(crate) struct Played(Server);
+
+/// Sign in and run a script, as the app does.
+pub(crate) fn sign_in_and_run(
+    screen: &Entity<DatabaseScreen>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Played {
+    let (driver, sent) = Driver::recorded();
+    let (events, received) = async_channel::unbounded();
+    screen.read(cx).view().update(cx, |view, cx| {
+        let opened = (driver, received);
+        view.follow(connection(false), String::new(), opened, None, window, cx);
+    });
+    events.try_send(Event::Connected(session())).unwrap();
+    Played(Server { sent, events })
+}
+
+impl Played {
+    pub(crate) fn run(
+        &mut self,
+        screen: &Entity<DatabaseScreen>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        type_in(screen, "SELECT 1", window, cx);
+        let view = screen.read(cx).view();
+        view.update(cx, |view, cx| view.run_script(&RunScript, window, cx));
+        assert!(self.0.ran().is_some());
+    }
+
+    pub(crate) fn answer(&self) {
+        self.0
+            .events
+            .try_send(Event::Result(set(&["Ana"])))
+            .unwrap();
+    }
+
+    pub(crate) fn finish(&self) {
+        self.0.events.try_send(left_open()).unwrap();
+    }
+
+    /// Whether its connection is still open and nothing was stopped.
+    pub(crate) fn is_untouched(&self) -> bool {
+        !self.0.events.is_closed() && !self.0.sent.cancelled()
+    }
+}
+
+/// Go to a server not signed in to yet, which hides the one shown.
+pub(crate) fn hide_server(screen: &Entity<DatabaseScreen>, window: &mut Window, cx: &mut App) {
+    screen.update(cx, |screen, cx| screen.edit(None, window, cx));
+}
+
+/// How many results the shown query has.
+pub(crate) fn results(screen: &Entity<DatabaseScreen>, cx: &App) -> usize {
+    screen.read(cx).view().read(cx).query().results.sets.len()
 }
 
 /// The scripts of the shown server's queries, by their tab.
@@ -412,14 +472,7 @@ fn a_runs_answers_fill_the_results_the_messages_and_the_right_tab(cx: &mut TestA
             (view.query().results.shown, view.query().results.tab),
             (0, Tab::Results)
         );
-        let grid = view
-            .query()
-            .results
-            .grid
-            .as_ref()
-            .unwrap()
-            .read(cx)
-            .delegate();
+        let grid = view.query().results.grid().unwrap().read(cx).delegate();
         // Column 0 is the row's number.
         assert_eq!(grid.value(1, 1), Some("José\nLuis"));
         assert_eq!(grid.value(1, 0), None);
@@ -434,7 +487,7 @@ fn a_runs_answers_fill_the_results_the_messages_and_the_right_tab(cx: &mut TestA
 
     // ⌘C copies the selected cell whole.
     view.update_in(cx, |view, window, cx| {
-        let grid = view.query().results.grid.clone().unwrap();
+        let grid = view.query().results.grid().unwrap().clone();
         grid.update(cx, |grid, cx| {
             grid.set_selected_cell(1, 1, cx);
             grid.focus_handle(cx).focus(window, cx);
@@ -463,7 +516,7 @@ fn a_runs_answers_fill_the_results_the_messages_and_the_right_tab(cx: &mut TestA
     run(&view, cx);
     server.answer(cx, [Event::Affected(1), finished(false)]);
     view.read_with(cx, |view, _| {
-        assert!(view.query().results.sets.is_empty() && view.query().results.grid.is_none());
+        assert!(view.query().results.sets.is_empty() && view.query().results.grid().is_none());
         assert_eq!(view.query().results.tab, Tab::Messages);
     });
 }

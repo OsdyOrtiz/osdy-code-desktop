@@ -61,6 +61,7 @@ mod badge;
 mod closed;
 mod commands;
 mod database;
+mod database_window;
 pub(crate) mod last_tab;
 mod layout;
 mod menu;

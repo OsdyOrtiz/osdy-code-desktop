@@ -77,6 +77,10 @@ impl Workspace {
             return false;
         }
         cx.set_global(Asking(true));
+        // Asked from the Database's own window, which is over this one.
+        if self.database.window.is_some() {
+            window.activate_window();
+        }
         window.open_alert_dialog(cx, move |alert, _, _| {
             alert
                 .title(t("Quit Osdy Code?"))

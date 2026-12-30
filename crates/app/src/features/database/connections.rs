@@ -384,10 +384,10 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Err(error) = work.await {
                 let text = Message::with_error(text, format!("{error:#}")).render();
-                let _ = cx.update(|window, cx| warn(text, window, cx));
+                let _ = this.update_in(cx, |_, window, cx| warn(text, window, cx));
             }
         })
         .detach();

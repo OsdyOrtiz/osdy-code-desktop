@@ -239,10 +239,14 @@ async fn left_done(
     matches!(driver.query(sql).recv().await, Ok(Ok(_)))
 }
 
-/// `STILL_CLOSED` without the dialog that would show it.
-fn warn_closed(sql: &str, cx: &mut AsyncWindowContext) {
+/// `STILL_CLOSED` without the dialog that would show it, in the window the
+/// screen is in by now.
+fn warn_closed(view: &WeakEntity<DatabaseView>, sql: &str, cx: &mut AsyncWindowContext) {
     let text = format!("{}\n{sql}", t(STILL_CLOSED));
-    let _ = cx.update(|window, cx| warn(text, window, cx));
+    let told = view.update_in(cx, |_, window, cx| warn(text.clone(), window, cx));
+    if told.is_err() {
+        let _ = cx.update(|window, cx| warn(text, window, cx));
+    }
 }
 
 impl<F: Page> Runner<F> {
@@ -356,7 +360,7 @@ impl<F: Page> Runner<F> {
                 });
                 // The dialog was closed meanwhile.
                 if told.is_err() {
-                    warn_closed(&sql, cx);
+                    warn_closed(&view, &sql, cx);
                 }
             }
             // Until here, so that quitting still asks.
@@ -531,7 +535,7 @@ impl<F: Page> Runner<F> {
             if let Some(sql) = left
                 && !left_done(answer, &origin, sql.clone()).await
             {
-                warn_closed(&sql, cx);
+                warn_closed(&view, &sql, cx);
             }
             // Until here, so that quitting still asks.
             drop(at_work);

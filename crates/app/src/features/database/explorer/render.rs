@@ -166,7 +166,7 @@ impl DatabaseView {
             .map(|column| {
                 if self.link.is_on() {
                     column
-                        .child(self.render_filter(cx))
+                        .child(self.render_search(cx))
                         .children(self.render_explorer_trouble(cx))
                         .child(self.render_tree(cx))
                 } else {
@@ -227,7 +227,7 @@ impl DatabaseView {
             .on_click(cx.listener(|this, _, _, cx| this.cancel_link(cx)))
     }
 
-    fn render_filter(&self, cx: &mut Context<Self>) -> Div {
+    fn render_search(&self, cx: &mut Context<Self>) -> Div {
         let explorer = &self.explorer;
         let filter = ui::field()
             .debug_selector(|| "database-explorer-filter".into())

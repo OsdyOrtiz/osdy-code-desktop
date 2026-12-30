@@ -5,15 +5,18 @@
 //!
 //! `screen` holds a `view` per server, switched in `servers`. A server has its
 //! saved list and form (`connections`), its objects (`explorer`), its `forms`
-//! and its queries (`query`): each with a connection of its own, its `script`,
-//! its `results`, what shares them (`export`) and its current database
+//! and its queries (`query`): each with a connection of its own, its `script` with
+//! what edits it (`editing`),
+//! its `results`, the `filter` over them, what shares them (`export`) and its current database
 //! (`databases`). `tabs` draws the queries' tabs and toolbar.
 
 mod connections;
 mod databases;
 mod driver;
+mod editing;
 mod explorer;
 mod export;
+mod filter;
 mod forms;
 mod query;
 mod results;

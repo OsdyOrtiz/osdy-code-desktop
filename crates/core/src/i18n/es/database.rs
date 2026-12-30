@@ -12,6 +12,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "SQL Server · a script is running or a transaction is open ({shortcut})" => {
             "SQL Server · hay un script en ejecución o una transacción abierta ({shortcut})"
         }
+        "The window couldn't be opened: {error}" => "No se pudo abrir la ventana: {error}",
+        "Bring back" => "Devolver",
+        "Show it in the main window again" => "Mostrarla otra vez en la ventana principal",
         // Connections.
         "New connection…" => "Nueva conexión…",
         "Connecting…" => "Conectando…",
@@ -139,6 +142,16 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "it isn't UTF-8 or UTF-16 text" => "no es texto UTF-8 ni UTF-16",
         "Discard the unsaved script?" => "¿Descartar el script sin guardar?",
         "Opening another file replaces it." => "Al abrir otro archivo se reemplaza.",
+        // Editing it.
+        "Edit the script" => "Editar el script",
+        "Comment / uncomment" => "Comentar / descomentar",
+        "Find and replace" => "Buscar y reemplazar",
+        "Run the selection" => "Ejecutar la selección",
+        "Run everything" => "Ejecutar todo",
+        "Indent" => "Aumentar sangría",
+        "Outdent" => "Reducir sangría",
+        "Find…" => "Buscar…",
+        "Replace…" => "Reemplazar…",
         // The question before running.
         "Run this script?" => "¿Ejecutar este script?",
         "Run anyway" => "Ejecutar igualmente",
@@ -180,6 +193,11 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Export CSV…" => "Exportar CSV…",
         "Export Excel…" => "Exportar Excel…",
         "Copy every row with the headers" => "Copiar todas las filas con los encabezados",
+        "{shown} of {count} rows" => "{shown} de {count} filas",
+        "No rows contain “{text}”" => "Ninguna fila contiene “{text}”",
+        "The filter only saw the first {shown} of {total} rows." => {
+            "El filtro solo vio las primeras {shown} de {total} filas."
+        }
         "Export to a CSV file" => "Exportar a un archivo CSV",
         "Export to an Excel workbook" => "Exportar a un libro de Excel",
         "Only the first {shown} of {total} rows were exported." => {

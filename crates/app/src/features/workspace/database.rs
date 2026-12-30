@@ -4,6 +4,7 @@
 
 use gpui_kit::component::Selectable as _;
 
+use super::database_window::DatabaseWindow;
 use super::*;
 use crate::features::database::{DatabaseEvent, DatabaseScreen, Work};
 use crate::features::workspaces::SavedDatabase;
@@ -15,12 +16,15 @@ pub(super) struct Database {
     pub(super) screen: Option<Entity<DatabaseScreen>>,
     /// It is in the workspace's place.
     pub(super) shown: bool,
+    /// It is in this window of its own.
+    pub(super) window: Option<AnyWindowHandle>,
     /// Something runs in it, or a transaction is open. Kept here so that
     /// drawing the title bar never reads the screen.
     working: bool,
     /// As it was saved, until the screen is made.
     saved: Option<SavedDatabase>,
     _events: Option<Subscription>,
+    _window_closed: Option<Subscription>,
 }
 
 impl Database {
@@ -55,7 +59,7 @@ impl Database {
             None => self.saved.clone()?,
         };
         let saved = SavedDatabase {
-            shown: self.shown,
+            shown: self.shown || self.window.is_some(),
             ..saved
         };
         (saved != SavedDatabase::default()).then_some(saved)
@@ -66,12 +70,16 @@ impl Workspace {
     /// Go to the Database screen. It never connects by itself.
     pub(super) fn show_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popups(window, cx);
+        if let Some(own) = self.database.window {
+            let _ = own.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
         if self.database.screen.is_none() {
             let cwd = self.active_cwd(cx).or_else(dirs::home_dir);
             let saved = self.database.saved.take().unwrap_or_default();
             let screen =
                 cx.new(|cx| DatabaseScreen::new(cwd.unwrap_or_default(), &saved, window, cx));
-            self.set_database_screen(screen, cx);
+            self.set_database_screen(screen, window, cx);
         }
         self.database.shown = true;
         self.focus_active(window, cx);
@@ -82,11 +90,14 @@ impl Workspace {
     pub(super) fn set_database_screen(
         &mut self,
         screen: Entity<DatabaseScreen>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.database._events = Some(cx.subscribe(
+        self.database._events = Some(cx.subscribe_in(
             &screen,
-            |this, _, event: &DatabaseEvent, cx| match event {
+            window,
+            |this, _, event: &DatabaseEvent, window, cx| match event {
+                DatabaseEvent::OwnWindow => this.open_database_window(window, cx),
                 DatabaseEvent::Changed => {
                     if this.database.sync(cx) {
                         cx.notify();
@@ -96,6 +107,50 @@ impl Workspace {
             },
         ));
         self.database.screen = Some(screen);
+    }
+
+    /// Move the live screen to a window of its own.
+    fn open_database_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(screen) = self.database.screen.clone() else {
+            return;
+        };
+        if self.database.window.is_some() {
+            return;
+        }
+        let own = match DatabaseWindow::open(screen.clone(), cx) {
+            Ok(own) => own,
+            Err(error) => {
+                let text = crate::shared::i18n::Message::with_error(
+                    "The window couldn't be opened: {error}",
+                    error,
+                );
+                window.push_notification(Notification::warning(text.render()), cx);
+                return screen.update(cx, |screen, cx| screen.move_to_window(false, window, cx));
+            }
+        };
+        self.database.window = Some(own);
+        let (home, workspace) = (window.window_handle(), cx.weak_entity());
+        self.database._window_closed = Some(cx.on_window_closed(move |cx, closed| {
+            if closed == own.window_id() {
+                let _ = home.update(cx, |_, window, cx| {
+                    let _ = workspace.update(cx, |this, cx| this.dock_database(window, cx));
+                });
+            } else if closed == home.window_id() {
+                let _ = own.update(cx, |_, window, _| window.remove_window());
+            }
+        }));
+        self.show_projects(cx);
+        cx.notify();
+    }
+
+    /// Its window closed: the screen is here again, as it was there.
+    fn dock_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.database.window = None;
+        if let Some(screen) = &self.database.screen {
+            screen.update(cx, |screen, cx| screen.move_to_window(false, window, cx));
+        }
+        window.activate_window();
+        self.show_database(window, cx);
     }
 
     /// Back to the workspaces, for whoever opens or focuses something there.
@@ -110,7 +165,7 @@ impl Workspace {
     /// The switch: also closes a screen that covers both places, unless it is
     /// at work.
     fn switch_place(&mut self, database: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
+        if self.overlay.is_some() && self.database.window.is_none() {
             self.on_close_overlay(&CloseOverlay, window, cx);
         }
         if database {
@@ -133,7 +188,7 @@ impl Workspace {
     /// "Projects | Database", always in the same place of the title bar.
     pub(super) fn render_place_switch(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let shown = self.database.shown;
-        let working = !shown && self.database.working;
+        let working = !shown && self.database.window.is_none() && self.database.working;
         let shortcut = ui::shortcut_shift("L");
         let place = |id: &'static str, database: bool, icon, label: &'static str| {
             let tip = t(if !database {
@@ -220,7 +275,9 @@ mod tests {
         NewTerminalTab, NextTab, OpenDatabase, PaletteAction, PrevTab, SavedDatabase, SavedState,
         Workspace,
     };
-    use crate::features::database::tests::{put_to_work, screen, scripts, type_in};
+    use crate::features::database::tests::{
+        hide_server, put_to_work, results, screen, scripts, sign_in_and_run, type_in,
+    };
     use crate::features::workspaces::{SavedQuery, SavedServer};
 
     /// A folder removed when dropped.
@@ -269,9 +326,14 @@ mod tests {
         let dir = temp.0.clone();
         workspace.update_in(&mut cx, |ws, window, cx| {
             let screen = screen(&dir, &saved, window, cx);
-            ws.set_database_screen(screen, cx);
+            ws.set_database_screen(screen, window, cx);
             ws.activate(0, window, cx);
         });
+        cx.run_until_parked();
+        // About the tab's folder, which isn't there: it covers a corner.
+        cx.update(|window, cx| window.clear_notifications(cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
         (workspace, cx)
     }
@@ -477,7 +539,7 @@ mod tests {
         ws.update_in(cx, |ws, window, cx| {
             configure_responsive_docks(cx);
             let screen = screen(&temp.0, &SavedDatabase::default(), window, cx);
-            ws.set_database_screen(screen, cx);
+            ws.set_database_screen(screen, window, cx);
             ws.open_blank_card(window, cx);
             ws.devices.update(cx, |panel, cx| {
                 panel.show(cx);
@@ -586,5 +648,132 @@ mod tests {
                 assert!(!phone.contains(told), "{phone}");
             }
         });
+    }
+
+    /// The screen's window, once opened from its button.
+    fn detach(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> VisualTestContext {
+        click(cx, "database-own-window");
+        let popup = ws.read_with(cx, |ws, _| ws.database.window.unwrap());
+        let popup = VisualTestContext::from_window(popup, cx);
+        popup.simulate_resize(size(px(1180.), px(760.)));
+        popup.run_until_parked();
+        popup
+    }
+
+    /// The window's own close button.
+    fn close(popup: &mut VisualTestContext) {
+        assert!(popup.simulate_close());
+        popup.update(|window, _| window.remove_window());
+    }
+
+    #[gpui::test]
+    fn a_running_script_answers_across_windows(cx: &mut TestAppContext) {
+        let temp = Temp::new();
+        let (ws, mut cx) = open(cx, &temp, SavedDatabase::default());
+        let cx = &mut cx;
+        click(cx, "place-database");
+        let screen = the_screen(&ws, cx);
+        let mut server = cx.update(|window, cx| sign_in_and_run(&screen, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| server.run(&screen, window, cx));
+        cx.run_until_parked();
+        let work = |cx: &mut VisualTestContext| cx.update(|_, cx| screen.read(cx).work(cx));
+
+        let mut popup = detach(&ws, cx);
+        // One of them is where `open` made the workspace.
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), 3);
+        assert!(drawn(&mut popup, "database-screen") && !drawn(cx, "database-screen"));
+        assert!(drawn(cx, "workspace-chip"));
+        server.answer();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| results(&screen, cx)), 1);
+        assert!(drawn(&mut popup, "database-cell-0-1"));
+        // It isn't hidden, and the switch only brings it forward.
+        assert!(!drawn(cx, "place-database-working"));
+        click(cx, "place-database");
+        assert!(!drawn(cx, "database-screen"));
+        // Saved as on Database, not as in a window.
+        let saved = ws.update_in(cx, |ws, _, cx| ws.snapshot(cx).database.unwrap());
+        assert!(saved.shown);
+
+        // Its shortcuts are the screen's, and its questions are asked there.
+        act(&mut popup, ClosePane);
+        assert!(asks(&mut popup) && !asks(cx));
+        // A window that is asking something doesn't close.
+        assert!(!popup.simulate_close());
+        popup.simulate_keystrokes("escape");
+        popup.run_until_parked();
+        act(&mut popup, NewTab);
+        cx.update(|_, cx| assert_eq!(scripts(&screen, cx), ["SELECT 1", ""]));
+        assert_eq!(tabs(&ws, cx), [1, 0]);
+
+        // Back, with the script still running behind another query.
+        click(&mut popup, "database-window-dock");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), 2);
+        assert!(drawn(cx, "database-screen"));
+        assert!(server.is_untouched());
+        click(cx, "place-projects");
+        assert_eq!(work(cx).running, 1);
+        server.finish();
+        cx.run_until_parked();
+        assert_eq!((work(cx).running, work(cx).transactions), (0, 1));
+        cx.update(|_, cx| assert_eq!(scripts(&screen, cx), ["SELECT 1", ""]));
+
+        // Again, closed as any window; what answers right then arrives.
+        click(cx, "place-database");
+        click(cx, "database-query-0");
+        cx.update(|window, cx| server.run(&screen, window, cx));
+        let mut popup = detach(&ws, cx);
+        server.answer();
+        close(&mut popup);
+        cx.run_until_parked();
+        server.finish();
+        cx.run_until_parked();
+        assert_eq!(work(cx).running, 0);
+        assert_eq!(cx.update(|_, cx| results(&screen, cx)), 1);
+        assert!(drawn(cx, "database-cell-0-1"));
+    }
+
+    #[gpui::test]
+    fn a_hidden_server_answers_across_windows(cx: &mut TestAppContext) {
+        let temp = Temp::new();
+        let (ws, mut cx) = open(cx, &temp, SavedDatabase::default());
+        let cx = &mut cx;
+        click(cx, "place-database");
+        let screen = the_screen(&ws, cx);
+        let mut server = cx.update(|window, cx| sign_in_and_run(&screen, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| server.run(&screen, window, cx));
+        let mut popup = detach(&ws, cx);
+        // Made and hidden in the window, and drawn in none after it.
+        popup.update(|window, cx| hide_server(&screen, window, cx));
+        popup.run_until_parked();
+        close(&mut popup);
+        cx.run_until_parked();
+        click(cx, "place-projects");
+        server.answer();
+        server.finish();
+        cx.run_until_parked();
+        let work = cx.update(|_, cx| screen.read(cx).work(cx));
+        assert_eq!((work.running, work.transactions), (0, 1));
+    }
+
+    #[gpui::test]
+    fn the_main_window_takes_the_databases_along(cx: &mut TestAppContext) {
+        let temp = Temp::new();
+        let (ws, mut cx) = open(cx, &temp, SavedDatabase::default());
+        let cx = &mut cx;
+        click(cx, "place-database");
+        let screen = the_screen(&ws, cx);
+        cx.update(|_, cx| put_to_work(&screen, true, false, cx));
+        cx.run_until_parked();
+        let popup = detach(&ws, cx);
+        // Quitting asks in the main window.
+        assert!(!ws.update_in(cx, |ws, window, cx| ws.may_close(window, cx)));
+        assert!(asks(cx));
+        cx.update(|window, _| window.remove_window());
+        let left = popup.cx.update(|cx| cx.windows().len());
+        assert_eq!(left, 1, "its own is still open");
     }
 }

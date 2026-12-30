@@ -146,15 +146,19 @@ impl DatabaseView {
             return;
         }
         let database = self.query().database.clone();
-        let id = self.push_query(database, window, cx);
-        self.reconnect(id, window, cx);
-        self.focus_content(window, cx);
-        cx.emit(ViewEvent::Changed);
-        cx.notify();
+        self.push_query(database, window, cx);
+        self.show_query(self.active, window, cx);
     }
 
+    /// It connects now if it never did, once the server is signed in: a
+    /// restored one waits until then. One whose connection ended waits for its
+    /// button.
     pub(super) fn show_query(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = at.min(self.queries.len() - 1);
+        let query = self.query();
+        if query.link.is_none() && query.trouble.is_none() {
+            self.reconnect(query.id, window, cx);
+        }
         self.close_databases(window, cx);
         self.focus_content(window, cx);
         cx.emit(ViewEvent::Changed);
@@ -220,8 +224,7 @@ impl DatabaseView {
         };
         let closed = self.queries.remove(at);
         if self.queries.is_empty() {
-            let id = self.push_query(closed.database, window, cx);
-            self.reconnect(id, window, cx);
+            self.push_query(closed.database, window, cx);
         }
         let active = self.active - usize::from(at < self.active);
         self.show_query(active, window, cx);

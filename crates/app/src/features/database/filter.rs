@@ -1,0 +1,164 @@
+//! The filter over a result's grid: the rows that contain its text, looked for
+//! off the window's thread, as there can be a hundred thousand.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gentle_core::i18n::Language;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::table::TableState;
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::*;
+
+use super::results::Grid;
+use super::view::{DatabaseView, GRID};
+use crate::shared::i18n::{language, sync_placeholder, t};
+use crate::shared::ui;
+
+actions!(database_filter, [FindRows, ClearFilter]);
+
+const CONTEXT: &str = "GentleDatabaseFilter";
+const HINT: &str = "Filter rows…";
+/// How long typing rests before the rows are looked for.
+const REST: Duration = Duration::from_millis(150);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    cx.bind_keys([
+        KeyBinding::new(find, FindRows, Some(GRID)),
+        KeyBinding::new("escape", ClearFilter, Some("GentleDatabaseFilter > Input")),
+    ]);
+}
+
+/// The rows that are left, by their place in the result, and for what text.
+#[derive(Clone)]
+pub(super) struct Left {
+    pub(super) text: String,
+    pub(super) rows: Arc<Vec<usize>>,
+}
+
+pub(super) struct Filter {
+    pub(super) field: Entity<InputState>,
+    hint_language: Language,
+    /// Dropping it ignores the answer.
+    looking: Option<Task<()>>,
+    _typed: Subscription,
+}
+
+impl Filter {
+    /// Over the result `at` of the query `id`.
+    pub(super) fn new(
+        id: usize,
+        at: usize,
+        window: &mut Window,
+        cx: &mut Context<DatabaseView>,
+    ) -> Self {
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder(t(HINT)));
+        Self {
+            hint_language: language(),
+            looking: None,
+            _typed: cx.subscribe(&field, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.look_for_rows(id, at, cx);
+                }
+            }),
+            field,
+        }
+    }
+
+    pub(super) fn sync_language(&mut self, window: &mut Window, cx: &mut App) {
+        let seen = &mut self.hint_language;
+        sync_placeholder(&self.field, HINT, seen, window, cx);
+    }
+}
+
+/// Show only what is left in the grid, from its start.
+fn leave(grid: &Entity<TableState<Grid>>, left: Option<Left>, cx: &mut App) {
+    grid.update(cx, |grid, cx| {
+        grid.delegate_mut().leave(left);
+        grid.clear_selection(cx);
+        grid.scroll_to_row(0, cx);
+        cx.notify();
+    });
+}
+
+impl DatabaseView {
+    fn look_for_rows(&mut self, id: usize, at: usize, cx: &mut Context<Self>) {
+        let Some(drawn) = (self.query_by_id(id)).and_then(|query| query.results.drawn(at)) else {
+            return;
+        };
+        let (grid, filter) = (drawn.grid.clone(), &mut drawn.filter);
+        let text = filter.field.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            filter.looking = None;
+            leave(&grid, None, cx);
+            return cx.notify();
+        }
+        let set = grid.read(cx).delegate().part().set;
+        // The one before, still looking, is dropped with its answer.
+        filter.looking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REST).await;
+            let found = cx.background_spawn(async move {
+                let rows = Arc::new(set.matching(&text));
+                Left { text, rows }
+            });
+            let left = found.await;
+            let _ = this.update(cx, |_, cx| {
+                leave(&grid, Some(left), cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn clear_filter(
+        &mut self,
+        _: &ClearFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.query();
+        let (id, at) = (query.id, query.results.shown);
+        let Some(field) = query.results.filter_field() else {
+            return;
+        };
+        field.update(cx, |field, cx| field.set_value("", window, cx));
+        self.look_for_rows(id, at, cx);
+        if let Some(grid) = self.query().results.grid() {
+            grid.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    pub(super) fn find_rows(&mut self, _: &FindRows, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.query().results.filter_field() {
+            field.update(cx, |field, cx| field.focus(window, cx));
+        }
+    }
+
+    pub(super) fn render_filter(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let field = self.query().results.filter_field()?;
+        let width = if self.is_tight() { 120. } else { 180. };
+        Some(
+            ui::field()
+                .debug_selector(|| "database-filter".into())
+                .key_context(CONTEXT)
+                .on_action(cx.listener(Self::clear_filter))
+                .flex_shrink(1.)
+                .min_w(rems(80. / 16.))
+                .w(rems(width / 16.))
+                .h(rems(26. / 16.))
+                .px_2()
+                .child(Icon::new(IconName::Search).xsmall().text_color(ui::faint()))
+                .child(
+                    Input::new(&field)
+                        .appearance(false)
+                        .xsmall()
+                        .cleanable(true),
+                ),
+        )
+    }
+}

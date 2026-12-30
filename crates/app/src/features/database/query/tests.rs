@@ -201,7 +201,7 @@ fn the_picker_changes_only_its_querys_database_and_keeps_the_results(cx: &mut Te
         view.read_with(cx, |view, _| {
             let results = &view.query().results;
             assert_eq!(results.sets.len(), 1);
-            assert!(results.grid.is_some() && results.finished.is_some());
+            assert!(results.grid().is_some() && results.finished.is_some());
             results.tab
         })
     };
@@ -315,7 +315,7 @@ fn a_lost_query_goes_back_to_its_database_when_asked(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn restored_queries_open_in_their_databases_once_connected(cx: &mut TestAppContext) {
+fn a_restored_query_connects_when_it_is_first_shown(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx) = open(cx, &temp);
     let dialed = Dialed::default();
@@ -357,13 +357,32 @@ fn restored_queries_open_in_their_databases_once_connected(cx: &mut TestAppConte
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
 
-    // The shown one takes the connection that signs in.
+    // Showing one before signing in connects nothing.
+    view.update_in(cx, |view, window, cx| view.show_query(0, window, cx));
     view.update_in(cx, |view, window, cx| view.show_query(1, window, cx));
+    assert_eq!(dialed.count(), 0);
+    // The shown one takes the connection that signs in, and the other waits.
     let mut shown = Server::connect(&view, cx, false);
     assert!(shown.ran().is_none());
+    assert_eq!(dialed.count(), 1, "only the explorer's");
+    assert_eq!(databases(&view, cx)[0].as_deref(), Some("ventas"));
+    click(cx, "database-query-0");
+    assert_eq!(dialed.count(), 2);
     let mut other = dialed.take_last();
     other.answer(cx, [Event::Connected(session())]);
     assert_eq!(other.ran().unwrap(), ["USE [ventas]\n"]);
+    other.answer(cx, [ended("ventas", false)]);
+    // Once: coming back doesn't connect again.
+    click(cx, "database-query-1");
+    click(cx, "database-query-0");
+    assert_eq!(dialed.count(), 1);
+    // A lost one waits for its button.
+    other.answer(cx, [lost()]);
+    click(cx, "database-query-1");
+    click(cx, "database-query-0");
+    assert_eq!(dialed.count(), 1);
+    click(cx, "database-reconnect");
+    assert_eq!(dialed.count(), 2);
 }
 
 #[gpui_kit::test]
@@ -432,9 +451,9 @@ fn the_shown_result_is_copied_and_exported(cx: &mut TestAppContext) {
         view.show_result(view.query().id, 1, window, cx);
     });
     cx.run_until_parked();
-    let status = view.read_with(cx, |view, _| {
+    let status = view.read_with(cx, |view, cx| {
         let results = &view.query().results;
-        crate::features::database::results::outcome(results.finished.as_ref().unwrap(), results)
+        crate::features::database::results::outcome(results.finished.as_ref().unwrap(), results, cx)
     });
     assert!(
         status.ends_with("0.02 s") && status.starts_with('4'),
@@ -471,4 +490,224 @@ fn the_shown_result_is_copied_and_exported(cx: &mut TestAppContext) {
     file.read_exact(&mut magic).unwrap();
     assert_eq!(&magic, b"PK");
     assert_eq!(notices(cx), 2);
+}
+
+fn key(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
+
+#[gpui_kit::test]
+fn a_comment_goes_in_and_out_in_one_step_of_undo(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, _dialed) = start(cx, &temp);
+    let script = "SELECT 1\n  FROM a -- ñ\n\nGO";
+    let commented = "-- SELECT 1\n--   FROM a -- ñ\n\nGO";
+    write(&view, cx, script);
+    let select = |cx: &mut VisualTestContext, range: std::ops::Range<usize>| {
+        view.update_in(cx, |view, window, cx| {
+            let editor = view.query().script.editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_selected_range(range, cx);
+                editor.focus(window, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    let selected = |cx: &VisualTestContext| {
+        view.read_with(cx, |view, cx| {
+            view.query().script.editor.read(cx).selected_range()
+        })
+    };
+    let undo = key("cmd-z", "ctrl-z");
+    let toggle = key("cmd-/", "ctrl-/");
+    // From "LECT 1" to "  FROM": both lines, and only them.
+    select(cx, 2..15);
+    cx.simulate_keystrokes(toggle);
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), commented);
+    assert_eq!(&commented[selected(cx)], "LECT 1\n--   FROM");
+    cx.simulate_keystrokes(undo);
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), script, "undone in one step");
+    cx.simulate_keystrokes(key("cmd-shift-z", "ctrl-y"));
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), commented);
+    select(cx, 0..commented.find("\n\n").unwrap());
+    cx.simulate_keystrokes(toggle);
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), script);
+
+    // The buttons.
+    select(cx, 0..0);
+    click(cx, "database-comment");
+    assert_eq!(text(&view, cx), "-- SELECT 1\n  FROM a -- ñ\n\nGO");
+    click(cx, "database-undo");
+    assert_eq!(text(&view, cx), script);
+    click(cx, "database-redo");
+    assert_eq!(text(&view, cx), "-- SELECT 1\n  FROM a -- ñ\n\nGO");
+    click(cx, "database-find");
+    view.read_with(cx, |view, cx| {
+        let editor = view.query().script.editor.read(cx);
+        assert!(editor.search_session().is_active());
+    });
+}
+
+/// A run with two results, the first of 3 rows out of 5.
+fn answered(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, server: &Server) {
+    write(view, cx, "SELECT 1");
+    run(view, cx);
+    let mut first = ResultSet::new(vec!["id".into(), "nombre".into()]);
+    first.numbers = vec![true, false];
+    for (id, name) in [("1", Some("Ana")), ("2", Some("José")), ("3", None)] {
+        first.push(vec![Some(id.into()), name.map(String::from)]);
+    }
+    first.skip();
+    first.skip();
+    let events = [
+        Event::Result(first),
+        Event::Result(set(&["Ana", "Eva"])),
+        finished(false),
+    ];
+    server.answer(cx, events);
+}
+
+/// Type in the filter and let it answer.
+fn filter(cx: &mut VisualTestContext, text: &str) {
+    click(cx, "database-filter");
+    cx.simulate_input(text);
+    settle(cx);
+}
+
+fn settle(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+}
+
+fn copied(cx: &mut VisualTestContext, button: &'static str) -> String {
+    click(cx, button);
+    let item = cx.read_from_clipboard().unwrap();
+    item.text().unwrap()
+}
+
+#[gpui_kit::test]
+fn what_is_shared_is_what_the_filter_leaves(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    assert!(
+        cx.debug_bounds("database-filter").is_none(),
+        "no result yet"
+    );
+    answered(&view, cx, &server);
+    assert_eq!(
+        copied(cx, "database-copy"),
+        "id\tnombre\n1\tAna\n2\tJosé\n3\tNULL"
+    );
+    filter(cx, "JOSÉ");
+    assert!(cx.debug_bounds("1 of 3 rows · 0.02 s").is_some());
+    assert_eq!(copied(cx, "database-copy"), "id\tnombre\n2\tJosé");
+    let folder = temp.connections().parent().unwrap().to_owned();
+    let to = folder.join("r.csv");
+    click(cx, "database-csv");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&to).unwrap(),
+        "\u{feff}id,nombre\r\n2,José\r\n"
+    );
+
+    // The menu's Copy row, the second one, takes the row that is seen.
+    let cell = cx.debug_bounds("database-cell-0-2").unwrap().center();
+    cx.simulate_mouse_down(cell, gpui_kit::MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(cell, gpui_kit::MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    let row = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(row.as_deref(), Some("2\tJosé"));
+
+    // Another result has its own filter, and going back keeps this one's.
+    let show = |cx: &mut VisualTestContext, at: usize| {
+        view.update_in(cx, |view, window, cx| {
+            view.show_result(view.query().id, at, window, cx);
+        });
+        cx.run_until_parked();
+    };
+    show(cx, 1);
+    assert_eq!(copied(cx, "database-copy"), "name\nAna\nEva");
+    show(cx, 0);
+    assert_eq!(copied(cx, "database-copy"), "id\tnombre\n2\tJosé");
+
+    // Esc clears it, and a new run starts without one.
+    click(cx, "database-filter");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(copied(cx, "database-copy").contains("Ana"));
+    filter(cx, "zzz");
+    assert!(cx.debug_bounds("database-no-matches").is_some());
+    click(cx, "database-no-matches-clear");
+    settle(cx);
+    assert!(cx.debug_bounds("database-no-matches").is_none());
+    filter(cx, "José");
+    answered(&view, cx, &server);
+    assert!(copied(cx, "database-copy").contains("Ana"));
+}
+
+#[gpui_kit::test]
+fn an_older_filter_never_replaces_a_newer_one(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    answered(&view, cx, &server);
+    // The older one is looking when the newer one is typed.
+    for text in ["Ana", "José"] {
+        view.update_in(cx, |view, window, cx| {
+            let field = view.query().results.filter_field().unwrap();
+            field.update(cx, |field, cx| field.replace_all(text, window, cx));
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+    }
+    settle(cx);
+    assert_eq!(copied(cx, "database-copy"), "id\tnombre\n2\tJosé");
+    // Emptied while it looks, its answer doesn't come back.
+    for text in ["Ana", ""] {
+        view.update_in(cx, |view, window, cx| {
+            let field = view.query().results.filter_field().unwrap();
+            field.update(cx, |field, cx| field.replace_all(text, window, cx));
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+    }
+    settle(cx);
+    assert!(copied(cx, "database-copy").contains("José\n3"));
+    // Typing again before it looks: nothing of the text in between is shown.
+    filter(cx, "zz");
+    assert!(cx.debug_bounds("database-no-matches").is_some());
+
+    // ⌘F in the grid goes to the field; in the editor it is the editor's.
+    view.update_in(cx, |view, window, cx| {
+        let grid = view.query().results.grid().unwrap().clone();
+        gpui_kit::Focusable::focus_handle(&grid, cx).focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(key("cmd-f", "ctrl-f"));
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        let field = view.query().results.filter_field().unwrap();
+        let focus = gpui_kit::Focusable::focus_handle(&field, cx);
+        assert!(focus.is_focused(window));
+        assert!(
+            !view
+                .query()
+                .script
+                .editor
+                .read(cx)
+                .search_session()
+                .is_active()
+        );
+    });
 }

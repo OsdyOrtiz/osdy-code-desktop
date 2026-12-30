@@ -1,5 +1,6 @@
 //! Sharing the shown result: the clipboard, CSV and Excel.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,14 +43,35 @@ impl Format {
     }
 }
 
+/// A result, or some of its rows.
+pub(super) struct Part {
+    pub(super) set: Arc<ResultSet>,
+    /// By their place; `None`: all of them.
+    pub(super) rows: Option<Arc<Vec<usize>>>,
+}
+
+impl Part {
+    /// Not on the window's thread: it copies the rows.
+    fn taken(&self) -> Cow<'_, ResultSet> {
+        match &self.rows {
+            Some(rows) => Cow::Owned(self.set.only(rows)),
+            None => Cow::Borrowed(&self.set),
+        }
+    }
+}
+
 /// How long the button says "Copied".
 const COPIED: Duration = Duration::from_millis(1500);
 
 /// What of the result the file doesn't have, in words.
-fn missing(set: &ResultSet, cut: usize) -> Vec<String> {
+fn missing(Part { set, rows }: &Part, cut: usize) -> Vec<String> {
     let mut lines = Vec::new();
     if set.truncated() {
-        let text = t("Only the first {shown} of {total} rows were exported.");
+        let text = t(if rows.is_some() {
+            "The filter only saw the first {shown} of {total} rows."
+        } else {
+            "Only the first {shown} of {total} rows were exported."
+        });
         lines.push(
             text.replace("{shown}", &set.rows.len().to_string())
                 .replace("{total}", &set.total.to_string()),
@@ -67,14 +89,12 @@ fn missing(set: &ResultSet, cut: usize) -> Vec<String> {
 }
 
 impl DatabaseView {
-    fn shown_set(&self) -> Option<Arc<ResultSet>> {
-        let results = &self.query().results;
-        results.sets.get(results.shown).cloned()
-    }
-
-    /// Every row with the headers, to paste into a spreadsheet.
-    pub(super) fn copy_all(&mut self, set: Arc<ResultSet>, cx: &mut Context<Self>) {
-        let text = cx.background_spawn(async move { set.tsv(0..set.rows.len(), true) });
+    /// Every row that is left with the headers, to paste into a spreadsheet.
+    pub(super) fn copy_all(&mut self, part: Part, cx: &mut Context<Self>) {
+        let text = cx.background_spawn(async move {
+            let set = part.taken();
+            set.tsv(0..set.rows.len(), true)
+        });
         self.copied = Some(cx.spawn(async move |this, cx| {
             let text = text.await;
             let shown = this.update(cx, |this, cx| {
@@ -95,7 +115,7 @@ impl DatabaseView {
 
     pub(super) fn export(
         &mut self,
-        set: Arc<ResultSet>,
+        part: Part,
         format: Format,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -112,9 +132,9 @@ impl DatabaseView {
             let (path, written) = cx
                 .background_executor()
                 .spawn(async move {
-                    let written = (format.write(&set)).and_then(|(bytes, cut)| {
+                    let written = (format.write(&part.taken())).and_then(|(bytes, cut)| {
                         std::fs::write(&path, bytes)?;
-                        Ok(missing(&set, cut))
+                        Ok(missing(&part, cut))
                     });
                     (path.display().to_string(), written)
                 })
@@ -145,7 +165,7 @@ impl DatabaseView {
 
     /// The buttons at the end of the results' header.
     pub(super) fn render_share(&self, cx: &mut Context<Self>) -> Div {
-        let set = self.shown_set();
+        let shares = self.query().results.part(cx).is_some();
         let tight = self.is_tight();
         let button = |id: &'static str, icon, label: &'static str, tip: &'static str| {
             Button::new(id)
@@ -154,7 +174,7 @@ impl DatabaseView {
                 .xsmall()
                 .icon(Icon::new(icon))
                 .tooltip(t(tip))
-                .disabled(set.is_none())
+                .disabled(!shares)
                 .map(|button| match tight {
                     true => button,
                     false => button.label(label),
@@ -167,8 +187,8 @@ impl DatabaseView {
         };
         let export = |format| {
             cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
-                if let Some(set) = this.shown_set() {
-                    this.export(set, format, window, cx);
+                if let Some(part) = this.query().results.part(cx) {
+                    this.export(part, format, window, cx);
                 }
             })
         };
@@ -183,8 +203,8 @@ impl DatabaseView {
                     "Copy every row with the headers",
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(set) = this.shown_set() {
-                        this.copy_all(set, cx);
+                    if let Some(part) = this.query().results.part(cx) {
+                        this.copy_all(part, cx);
                     }
                 })),
             )

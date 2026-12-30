@@ -12,8 +12,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::editing;
 use super::query::Query;
-use super::view::{DatabaseView, Divider, RunScript, SaveScript, panel, trouble_card};
+use super::view::{DatabaseView, Divider, RunScript, SaveScript, ViewEvent, panel, trouble_card};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -67,7 +68,10 @@ impl DatabaseView {
                 .w_full()
                 .child(child)
         };
+        let (selection, ready) = (query.script.editor.clone(), query.is_ready());
         let editor = div()
+            .key_context(editing::CONTEXT)
+            .on_action(cx.listener(Self::on_toggle_comment))
             .relative()
             .size_full()
             .mx_3()
@@ -79,6 +83,10 @@ impl DatabaseView {
                     .appearance(false)
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(12.5))
+                    .context_menu(move |menu, _, cx| {
+                        let selected = !selection.read(cx).selected_range().is_empty();
+                        editing::script_menu(menu, ready, selected)
+                    })
                     .size_full(),
             )
             .child(level_gutter(query.script.editor.clone()));
@@ -132,10 +140,28 @@ impl DatabaseView {
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
+        let own_window = (!self.detached).then(|| {
+            Button::new("database-own-window")
+                .debug_selector(|| "database-own-window".into())
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::ExternalLink))
+                .tooltip(t("Open in its own window"))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ViewEvent::OwnWindow)))
+        });
         h_flex()
             .flex_none()
             .px_3()
             .pt_2()
+            .gap_1()
+            .child(self.render_query_tabs(cx))
+            .children(own_window)
+    }
+
+    fn render_query_tabs(&self, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .flex_1()
+            .min_w_0()
             .gap_1()
             .overflow_hidden()
             .children(
@@ -292,6 +318,7 @@ impl DatabaseView {
                     .on_click(cx.listener(|this, _, _, cx| this.stop_script(cx))),
             )
             .child(self.render_database_picker(cx))
+            .child(self.render_tools(cx))
             .child(div().flex_1())
             .child(
                 Button::new("database-explorer-toggle")

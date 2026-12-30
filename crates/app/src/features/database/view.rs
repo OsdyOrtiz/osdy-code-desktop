@@ -20,6 +20,7 @@ use super::driver::{Driver, Event, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
 use super::query::Query;
 use super::servers::ServerPicker;
+use super::{editing, filter};
 use crate::features::workspaces::{SavedQuery, SavedServer};
 use crate::shared::i18n::t;
 use crate::shared::{floating, ui};
@@ -58,6 +59,8 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     explorer::bind_keys(cx);
     databases::bind_keys(cx);
+    filter::bind_keys(cx);
+    editing::bind_keys(cx);
 }
 
 /// What a server's view asks of the screen.
@@ -68,6 +71,8 @@ pub(super) enum ViewEvent {
     Open(Connection),
     /// The form on a connection, or on a new one.
     Edit(Option<Connection>),
+    /// Move the screen to a window of its own.
+    OwnWindow,
 }
 
 /// What closing would stop, undo or lose.
@@ -207,6 +212,8 @@ pub struct DatabaseView {
     pub(super) picker: Option<Entity<ServerPicker>>,
     /// As last drawn, in px at 100 %.
     pub(super) width: f32,
+    /// The screen is in a window of its own.
+    pub(super) detached: bool,
     _focused: Subscription,
 }
 
@@ -241,11 +248,33 @@ impl DatabaseView {
             copied: None,
             picker: None,
             width: f32::MAX,
-            _focused: cx.on_focus(&focus, window, |this, window, cx| {
-                this.focus_content(window, cx);
-            }),
+            detached: false,
+            _focused: Self::follow_focus(&focus, window, cx),
             focus,
         }
+    }
+
+    fn follow_focus(
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.on_focus(focus, window, |this, window, cx| {
+            this.focus_content(window, cx);
+        })
+    }
+
+    /// What was tied to the window it was in is to `window` now.
+    pub(super) fn move_to_window(
+        &mut self,
+        detached: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.detached = detached;
+        self.databases.open = false;
+        self._focused = Self::follow_focus(&self.focus.clone(), window, cx);
+        cx.notify();
     }
 
     /// The active query's editor, or the page of connections.
@@ -414,7 +443,7 @@ impl DatabaseView {
     }
 
     /// The active query takes the connection that signed in; the others open
-    /// their own.
+    /// their own when they are shown.
     fn connected(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
         let Link::Connecting {
             connection,
@@ -444,10 +473,6 @@ impl DatabaseView {
         let active = self.query().id;
         self.attach(active, opened, window, cx);
         self.arrived(active, database, cx);
-        let others: Vec<_> = self.queries.iter().map(|query| query.id).collect();
-        for id in others.into_iter().filter(|id| *id != active) {
-            self.reconnect(id, window, cx);
-        }
         if focused {
             self.focus_content(window, cx);
         }
@@ -642,6 +667,9 @@ impl Render for DatabaseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.explorer.sync_language(window, cx);
         self.databases.sync_language(window, cx);
+        if let Some(filter) = self.query_mut().results.filter() {
+            filter.sync_language(window, cx);
+        }
         let page = if self.picking {
             panel().size_full().child(self.render_connections(cx))
         } else {
