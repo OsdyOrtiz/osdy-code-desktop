@@ -25,9 +25,21 @@ fn browser_tab_saved_pane_reads_legacy_panes_without_browser_payload() {
     assert_eq!(serde_json::to_value(saved).unwrap(), json);
 }
 
+#[test]
+fn a_database_pane_saves_its_connections_id_and_its_file() {
+    let json = serde_json::json!({
+        "kind": "database",
+        "cwd": ".",
+        "database": {"connection": "a1", "file": "report.sql"}
+    });
+    let saved: SavedPane = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), json);
+}
+
 fn sample() -> SavedState {
     let agent = SavedPane {
         browser: None,
+        database: None,
         kind: PaneKind::Agent,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
@@ -35,6 +47,7 @@ fn sample() -> SavedState {
     };
     let terminal = SavedPane {
         browser: None,
+        database: None,
         kind: PaneKind::Terminal,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
@@ -42,6 +55,7 @@ fn sample() -> SavedState {
     };
     let file = SavedPane {
         browser: None,
+        database: None,
         kind: PaneKind::File,
         cwd: PathBuf::from("/tmp/project"),
         path: Some(PathBuf::from("/tmp/project/README.md")),

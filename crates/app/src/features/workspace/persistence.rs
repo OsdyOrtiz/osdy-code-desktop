@@ -99,6 +99,7 @@ impl Workspace {
                 }
                 saved
             }),
+            database: (self.database_view(id)).map(|view| view.read(cx).snapshot()),
             // A canvas or browser keeps its floating agent's conversation.
             session: match &pane.session {
                 Some(session) => session.read(cx).session_file(),
@@ -218,6 +219,7 @@ mod tests {
     fn pane(kind: PaneKind, folder: &str) -> SavedPane {
         SavedPane {
             browser: None,
+            database: None,
             kind,
             cwd: PathBuf::from(folder),
             path: None,

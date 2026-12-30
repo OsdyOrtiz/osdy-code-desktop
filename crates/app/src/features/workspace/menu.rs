@@ -202,6 +202,7 @@ impl Workspace {
         let terminal = weak.clone();
         let canvas = weak.clone();
         let browser = weak.clone();
+        let database = weak.clone();
         let office = weak.clone();
         let new_space = weak.clone();
         let delete = weak.clone();
@@ -287,6 +288,17 @@ impl Workspace {
                         let _ = browser.update(cx, |this, cx| {
                             this.switch_workspace(index, window, cx);
                             this.open_browser_tab(window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(t("New database tab"))
+                    .icon(Icon::new(PaneKind::Database.icon()))
+                    .on_click(move |_, window, cx| {
+                        let _ = database.update(cx, |this, cx| {
+                            this.switch_workspace(index, window, cx);
+                            let root = this.space().root.clone();
+                            this.open_tab(PaneKind::Database, root, None, None, window, cx);
                         });
                     }),
             )

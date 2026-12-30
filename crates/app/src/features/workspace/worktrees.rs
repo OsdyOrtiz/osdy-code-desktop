@@ -2,6 +2,7 @@
 
 use gentle_core::git::refs::worktree_index;
 
+use super::panes::Closing;
 use super::*;
 use crate::features::files::Text;
 use crate::features::git::{self, WorktreeRemoval};
@@ -78,7 +79,10 @@ impl Workspace {
             && tabs
                 .iter()
                 .flat_map(|&(space, index)| self.spaces[space].tabs[index].leaves())
-                .all(|id| self.busy_agent_title(id, cx).is_none())
+                .all(|id| {
+                    self.busy_agent_title(id, cx).is_none()
+                        && self.query_titles([id], cx).is_empty()
+                })
     }
 
     pub(crate) fn close_remote_worktree_tabs(
@@ -218,12 +222,21 @@ impl Workspace {
         let Some((preview, _)) = view.read(cx).removal() else {
             return;
         };
-        let (warned, titles): (Vec<_>, Vec<_>) = self
+        let leaves: Vec<_> = self
             .worktree_removal_tabs(preview)
             .into_iter()
             .flat_map(|(space, index)| self.spaces[space].tabs[index].leaves())
+            .collect();
+        let (warned, titles): (Vec<_>, Vec<_>) = leaves
+            .iter()
+            .copied()
             .filter_map(|id| self.busy_agent_title(id, cx).map(|title| (id, title)))
             .unzip();
+        let stops = Closing {
+            busy: titles,
+            queries: self.query_titles(leaves, cx),
+            ..Closing::default()
+        };
         let remove = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             if this.is_worktree_overlay(&view) {
                 this.remove_reviewed_worktree(
@@ -236,10 +249,10 @@ impl Workspace {
                 );
             }
         };
-        if titles.is_empty() {
+        if stops.is_empty() {
             remove(self, window, cx);
         } else {
-            self.confirm_close(Vec::new(), titles, window, cx, remove);
+            self.confirm_close(stops, window, cx, remove);
         }
     }
 

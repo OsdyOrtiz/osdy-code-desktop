@@ -19,6 +19,8 @@ pub struct Running {
     pub jobs: usize,
     /// Terminals with a command running at their prompt.
     pub terminals: usize,
+    /// Scripts running in a Database pane.
+    pub queries: usize,
     /// Files with edits not saved.
     pub unsaved: usize,
 }
@@ -88,6 +90,11 @@ impl Running {
                 "{count} command running in a terminal",
                 "{count} commands running in terminals",
             ),
+            (
+                self.queries,
+                "{count} script running in a database",
+                "{count} scripts running in databases",
+            ),
         ]
         .into_iter()
         .filter(|(n, ..)| *n > 0)
@@ -126,6 +133,7 @@ mod tests {
             subagents: 3,
             jobs: 1,
             terminals: 1,
+            queries: 0,
             unsaved: 0,
         };
         assert_eq!(
@@ -145,6 +153,7 @@ mod tests {
             subagents: 1,
             jobs: 1,
             terminals: 1,
+            queries: 0,
             unsaved: 1,
         };
         assert_eq!(
@@ -161,6 +170,7 @@ mod tests {
             subagents: 2,
             jobs: 2,
             terminals: 2,
+            queries: 0,
             unsaved: 2,
         };
         assert_eq!(
@@ -170,6 +180,33 @@ mod tests {
                  2 tareas en segundo plano y 2 comandos en ejecución en terminales. \
                  Se perderán los cambios sin guardar en 2 archivos. Las conversaciones se conservan en el disco."
             )
+        );
+    }
+
+    #[test]
+    fn scripts_running_in_a_database_stop_too() {
+        let warning = |queries, language| {
+            let running = Running {
+                queries,
+                ..Running::default()
+            };
+            running.warning(language).unwrap()
+        };
+        assert_eq!(
+            warning(1, Language::English),
+            "Quitting stops 1 script running in a database."
+        );
+        assert_eq!(
+            warning(2, Language::English),
+            "Quitting stops 2 scripts running in databases."
+        );
+        assert_eq!(
+            warning(1, Language::Spanish),
+            "Salir detiene 1 script en ejecución en una base de datos."
+        );
+        assert_eq!(
+            warning(2, Language::Spanish),
+            "Salir detiene 2 scripts en ejecución en bases de datos."
         );
     }
 

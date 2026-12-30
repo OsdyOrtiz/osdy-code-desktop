@@ -72,6 +72,17 @@ impl Workspace {
         }
     }
 
+    pub(super) fn on_new_database_tab(
+        &mut self,
+        _: &NewDatabaseTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cwd) = self.active_cwd(cx) {
+            self.open_tab(PaneKind::Database, cwd, None, None, window, cx);
+        }
+    }
+
     pub(super) fn on_new_browser_tab(
         &mut self,
         _: &NewBrowserTab,

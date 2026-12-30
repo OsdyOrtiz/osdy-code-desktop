@@ -3,6 +3,7 @@
 //! build's lints reject; the first table that knows a text wins.
 
 mod agent_session;
+mod database;
 mod files_git;
 mod genui;
 mod office_creator;
@@ -27,6 +28,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         .or_else(|| setup_signin::lookup(en))
         .or_else(|| remote::lookup(en))
         .or_else(|| office_creator::lookup(en))
+        .or_else(|| database::lookup(en))
 }
 
 fn common(en: &str) -> Option<&'static str> {

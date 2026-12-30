@@ -149,6 +149,7 @@ impl Workspace {
             }
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
             PaletteAction::NewCanvasTab => self.on_new_canvas_tab(&NewCanvasTab, window, cx),
+            PaletteAction::NewDatabaseTab => self.on_new_database_tab(&NewDatabaseTab, window, cx),
             PaletteAction::NewBrowserTab => self.open_browser_tab(window, cx),
             PaletteAction::Office => self.open_office(None, window, cx),
             PaletteAction::NewBrowserCard => self.open_blank_card(window, cx),

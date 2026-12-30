@@ -408,6 +408,7 @@ mod tests {
         let saved = |kind, cwd, path| SavedTab {
             layout: PaneTree::Leaf(SavedPane {
                 browser: None,
+                database: None,
                 kind,
                 cwd,
                 path,

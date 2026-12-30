@@ -1,0 +1,181 @@
+//! Spanish text of the Database pane.
+
+pub(super) fn lookup(en: &str) -> Option<&'static str> {
+    Some(match en {
+        "New database tab" => "Nueva pestaña de base de datos",
+        "Database tab" => "Pestaña de base de datos",
+        "Connect to a SQL Server and run scripts" => "Conéctate a un SQL Server y ejecuta scripts",
+        // Connections.
+        "SQL Server connections" => "Conexiones a SQL Server",
+        "New connection" => "Nueva conexión",
+        "Connections…" => "Conexiones…",
+        "Back to the script" => "Volver al script",
+        "No connections yet. Create one with New connection." => {
+            "Todavía no hay conexiones. Crea una con Nueva conexión."
+        }
+        "Connect" => "Conectar",
+        "Connecting to {server}…" => "Conectando con {server}…",
+        "Production" => "Producción",
+        "Delete the connection “{name}”?" => "¿Eliminar la conexión “{name}”?",
+        "Its saved password is deleted too. The server isn't touched." => {
+            "También se elimina la contraseña guardada. El servidor no cambia."
+        }
+        "The saved connections can't be read. Nothing is saved over them." => {
+            "No se pueden leer las conexiones guardadas. No se guardará nada encima."
+        }
+        "The connection wasn't saved: {error}" => "No se guardó la conexión: {error}",
+        "The connection wasn't deleted: {error}" => "No se eliminó la conexión: {error}",
+        "The credential store didn't take the change to the password: {error}" => {
+            "El almacén de credenciales no aceptó el cambio de contraseña: {error}"
+        }
+        "The saved password wasn't deleted: {error}" => {
+            "No se eliminó la contraseña guardada: {error}"
+        }
+        "The saved password can't be read: {error}. Type it to connect." => {
+            "No se puede leer la contraseña guardada: {error}. Escríbela para conectar."
+        }
+        // The connect form.
+        "Optional: the login's default" => "Opcional: la predeterminada del inicio de sesión",
+        "host, host,1433 or host\\instance" => "host, host,1433 o host\\instancia",
+        "SQL login" => "Usuario de SQL",
+        "Windows / Active Directory" => "Windows / Active Directory",
+        "User" => "Usuario",
+        "Password" => "Contraseña",
+        "Save the password in this computer's credential store" => {
+            "Guardar la contraseña en el almacén de credenciales de este equipo"
+        }
+        "Uses the Windows account you are signed in with." => {
+            "Usa la cuenta de Windows con la que iniciaste sesión."
+        }
+        "Uses this computer's current Kerberos ticket: get one with “kinit user@DOMAIN” in a terminal." => {
+            "Usa el ticket de Kerberos actual de este equipo: consíguelo con “kinit usuario@DOMINIO” en un terminal."
+        }
+        "Encryption" => "Cifrado",
+        "Mandatory" => "Obligatorio",
+        "Strict" => "Estricto",
+        "Trust the server certificate" => "Confiar en el certificado del servidor",
+        "Someone on the network could pose as the server and read the password and the data." => {
+            "Alguien en la red podría hacerse pasar por el servidor y leer la contraseña y los datos."
+        }
+        "Production: ask before changing anything" => "Producción: preguntar antes de cambiar algo",
+        "Type the server's name or address." => "Escribe el nombre o la dirección del servidor.",
+        "The port is a number from 1 to 65535." => "El puerto es un número del 1 al 65535.",
+        "Type the user." => "Escribe el usuario.",
+        "Type the password." => "Escribe la contraseña.",
+        // Why there is no connection.
+        "The server refused the sign-in. Check the user, the password and the database." => {
+            "El servidor rechazó el inicio de sesión. Revisa el usuario, la contraseña y la base de datos."
+        }
+        "This computer can't verify the server's certificate. If you know the server, edit the connection and turn on “Trust the server certificate”." => {
+            "Este equipo no puede verificar el certificado del servidor. Si conoces el servidor, edita la conexión y activa “Confiar en el certificado del servidor”."
+        }
+        "The server can't be reached. Check its name and port, that it accepts remote TCP/IP connections and that no firewall blocks them." => {
+            "No se puede llegar al servidor. Revisa el nombre y el puerto, que acepte conexiones remotas por TCP/IP y que ningún firewall las bloquee."
+        }
+        "Windows couldn't sign you in to this server. Check that your account can use it." => {
+            "Windows no pudo iniciar sesión en este servidor. Comprueba que tu cuenta tenga acceso."
+        }
+        "There is no valid Kerberos ticket for this server. Get one with “kinit user@DOMAIN” in a terminal and connect again." => {
+            "No hay un ticket de Kerberos válido para este servidor. Consíguelo con “kinit usuario@DOMINIO” en un terminal y vuelve a conectar."
+        }
+        "The server took too long to answer." => "El servidor tardó demasiado en responder.",
+        "The connection failed." => "Falló la conexión.",
+        "The connection closed: the driver stops a script after 10,000 statements in a row that answer nothing, like a loop of assignments. Changes made outside a transaction stay." => {
+            "La conexión se cerró: el controlador detiene un script tras 10.000 instrucciones seguidas que no responden nada, como un bucle de asignaciones. Los cambios hechos fuera de una transacción se conservan."
+        }
+        "The connection was lost. Changes made outside a transaction stay; an open transaction was undone." => {
+            "Se perdió la conexión. Los cambios hechos fuera de una transacción se conservan; una transacción abierta se deshizo."
+        }
+        "Reconnect" => "Reconectar",
+        "Stop the script and disconnect?" => "¿Detener el script y desconectar?",
+        "Stop and disconnect" => "Detener y desconectar",
+        "What it already did outside a transaction stays." => {
+            "Lo que ya hizo fuera de una transacción se conserva."
+        }
+        // The script.
+        "Run the selection, or everything ({shortcut} or F5)" => {
+            "Ejecutar la selección, o todo ({shortcut} o F5)"
+        }
+        "Connect to a server to run the script." => {
+            "Conéctate a un servidor para ejecutar el script."
+        }
+        "Open a SQL script" => "Abrir un script SQL",
+        "Couldn't open {path}: {error}" => "No se pudo abrir {path}: {error}",
+        "it is too large for the editor" => "es demasiado grande para el editor",
+        "it isn't UTF-8 or UTF-16 text" => "no es texto UTF-8 ni UTF-16",
+        "Discard the unsaved script?" => "¿Descartar el script sin guardar?",
+        "Opening another file replaces it." => "Al abrir otro archivo se reemplaza.",
+        // The question before running.
+        "Run this script?" => "¿Ejecutar este script?",
+        "Run anyway" => "Ejecutar igualmente",
+        "Server {server}, database {database}." => "Servidor {server}, base de datos {database}.",
+        "This connection is marked as production, and the script doesn't only read." => {
+            "Esta conexión está marcada como producción y el script no es solo de lectura."
+        }
+        "Line {line}: DROP {kind} deletes it for good" => {
+            "Línea {line}: DROP {kind} lo elimina para siempre"
+        }
+        "Line {line}: TRUNCATE TABLE deletes every row" => {
+            "Línea {line}: TRUNCATE TABLE elimina todas las filas"
+        }
+        "Line {line}: DELETE without WHERE deletes every row" => {
+            "Línea {line}: DELETE sin WHERE elimina todas las filas"
+        }
+        "Line {line}: UPDATE without WHERE changes every row" => {
+            "Línea {line}: UPDATE sin WHERE cambia todas las filas"
+        }
+        "Line {line}: RESTORE replaces what the database holds now" => {
+            "Línea {line}: RESTORE reemplaza el contenido actual de la base de datos"
+        }
+        "…and {count} more" => "…y {count} más",
+        // Results.
+        "Results" => "Resultados",
+        "Waiting for results…" => "Esperando resultados…",
+        "Run a script to see its results here." => {
+            "Ejecuta un script para ver aquí sus resultados."
+        }
+        "The script returned no rows." => "El script no devolvió filas.",
+        "No rows." => "Sin filas.",
+        "Result {at} of {count}" => "Resultado {at} de {count}",
+        "Showing the first {shown} of {total} rows" => {
+            "Se muestran las primeras {shown} de {total} filas"
+        }
+        "Copy value" => "Copiar valor",
+        "Copy row" => "Copiar fila",
+        "Copy all with headers" => "Copiar todo con encabezados",
+        "Export CSV…" => "Exportar CSV…",
+        "{count} row affected" => "{count} fila afectada",
+        "{count} rows affected" => "{count} filas afectadas",
+        "Msg {number}, Level {level}, State {state}" => {
+            "Mensaje {number}, nivel {level}, estado {state}"
+        }
+        ", Procedure {procedure}" => ", procedimiento {procedure}",
+        ", Line {line}" => ", línea {line}",
+        "Running…" => "Ejecutando…",
+        "Stopping…" => "Deteniendo…",
+        "Finished with errors" => "Finalizado con errores",
+        // Closing and quitting.
+        "{count} script running in a database" => {
+            "{count} script en ejecución en una base de datos"
+        }
+        "{count} scripts running in databases" => "{count} scripts en ejecución en bases de datos",
+        "Stop the script in {names} and close it?" => "¿Detener el script de {names} y cerrarlo?",
+        "Stop {count} scripts and close their tabs?" => {
+            "¿Detener {count} scripts y cerrar sus pestañas?"
+        }
+        "Close with work running or unsaved?" => "¿Cerrar con trabajo en curso o sin guardar?",
+        "{names} is running a script in a database; closing stops it. What it already did outside a transaction stays." => {
+            "{names} está ejecutando un script en una base de datos. Si lo cierras, se detendrá. Lo que ya hizo fuera de una transacción se conserva."
+        }
+        "{names} are running scripts in a database; closing stops them. What they already did outside a transaction stays." => {
+            "{names} están ejecutando scripts en una base de datos. Si los cierras, se detendrán. Lo que ya hicieron fuera de una transacción se conserva."
+        }
+        "1 script is running in a database and will stop." => {
+            "1 script se está ejecutando en una base de datos y se detendrá."
+        }
+        "{count} scripts are running in databases and will stop." => {
+            "{count} scripts se están ejecutando en bases de datos y se detendrán."
+        }
+        _ => return None,
+    })
+}

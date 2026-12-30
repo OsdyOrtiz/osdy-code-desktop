@@ -599,6 +599,13 @@ pub fn apply_theme(cx: &mut App) {
         // Tern has no rule under the title bar; panes start right below it.
         c.title_bar_border = clear;
         c.overlay = color(0x000000, if p.light { 0.3 } else { 0.48 });
+        // The data grid (DataTable). Not `table_head*`: Markdown tables use them.
+        c.table = clear;
+        c.table_hover = p.surface_hover;
+        // Drawn over the selected cell's text.
+        c.table_active = p.accent.opacity(0.18);
+        c.table_active_border = p.accent;
+        c.table_row_border = p.border;
         c.switch = p.border_strong;
         c.progress_bar = p.accent;
         c.slider_bar = p.accent;

@@ -4170,6 +4170,7 @@ mod tests {
                 path: None,
                 session: None,
                 browser: None,
+                database: None,
             }),
             pinned: false,
             focused: 0,

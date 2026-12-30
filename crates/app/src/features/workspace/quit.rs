@@ -35,6 +35,12 @@ impl Workspace {
             {
                 running.terminals += 1;
             }
+            if self
+                .database_view(id)
+                .is_some_and(|view| view.read(cx).is_running())
+            {
+                running.queries += 1;
+            }
             if let Some(agent) = self.closing_agent(id, cx)
                 && seen_agents.insert(agent.entity_id())
             {

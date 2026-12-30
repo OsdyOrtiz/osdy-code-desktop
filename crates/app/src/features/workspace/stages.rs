@@ -7539,6 +7539,7 @@ pub(super) mod tests {
                 session: Some(self.0.join("session.jsonl")),
                 path: None,
                 browser: None,
+                database: None,
             }
         }
     }

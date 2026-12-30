@@ -36,6 +36,19 @@ pub struct SavedPane {
     pub session: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<SavedBrowser>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<SavedDatabase>,
+}
+
+/// A Database pane: never its script's text, which may hold passwords.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedDatabase {
+    /// The saved connection's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    /// The `.sql` file it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

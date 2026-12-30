@@ -1067,8 +1067,14 @@ pub(super) fn new_tab_menu(
     let item = |icon: IconName, label: &'static str, detail: &'static str, keys: &'static str| {
         PopupMenuItem::element(move |_, _| menu_row(icon, label, detail, keys))
     };
-    let (agent, terminal, canvas, browser, office) =
-        (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
+    let (agent, terminal, canvas, browser, database, office) = (
+        weak.clone(),
+        weak.clone(),
+        weak.clone(),
+        weak.clone(),
+        weak.clone(),
+        weak,
+    );
     menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
         .item(
             item(
@@ -1116,6 +1122,19 @@ pub(super) fn new_tab_menu(
             )
             .on_click(move |_, window, cx| {
                 let _ = browser.update(cx, |this, cx| this.open_browser_tab(window, cx));
+            }),
+        )
+        .item(
+            item(
+                PaneKind::Database.icon(),
+                t("Database tab"),
+                t("Connect to a SQL Server and run scripts"),
+                "",
+            )
+            .on_click(move |_, window, cx| {
+                let _ = database.update(cx, |this, cx| {
+                    this.on_new_database_tab(&NewDatabaseTab, window, cx)
+                });
             }),
         )
         .item(

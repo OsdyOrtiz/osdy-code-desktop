@@ -11,6 +11,7 @@ use gpui_kit::*;
 
 use crate::features::browser::BrowserView;
 use crate::features::canvas::CanvasView;
+use crate::features::database::DatabaseView;
 use crate::features::files::{FileTreeView, FileView};
 use crate::features::history::HistoryView;
 use crate::features::office::OfficeView;
@@ -140,6 +141,7 @@ pub fn register(cx: &mut App) {
         canvas: Some(canvas),
         office: Some(office),
         browser: Some(browser),
+        database: Some(Rc::new(DatabaseView::pane)),
     });
 }
 

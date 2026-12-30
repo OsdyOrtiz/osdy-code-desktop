@@ -175,6 +175,12 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
             PaletteAction::NewBrowserTab,
         ),
         row(
+            IconName::Database,
+            "New database tab",
+            t("Connect to a SQL Server and run scripts"),
+            PaletteAction::NewDatabaseTab,
+        ),
+        row(
             IconName::Globe,
             "New browser card",
             &shortcut(

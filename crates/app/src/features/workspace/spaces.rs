@@ -366,6 +366,7 @@ impl Workspace {
         let name = space.name.clone();
         let title = t("Delete workspace “{name}”?").replace("{name}", &name);
         let closing = space.tabs.iter().flat_map(Tab::leaves);
+        let queries = self.query_titles(closing.clone(), cx).len();
         let busy = self.busy_titles(closing, cx).len();
         let tabs = space.tabs.len();
         let tab_warning = t(if tabs == 1 {
@@ -381,6 +382,15 @@ impl Workspace {
                 t("{count} agents are working and will stop.").replace("{count}", &n.to_string()),
             ),
         };
+        let queries_warning = match queries {
+            0 => None,
+            1 => Some(t("1 script is running in a database and will stop.").to_string()),
+            n => Some(
+                t("{count} scripts are running in databases and will stop.")
+                    .replace("{count}", &n.to_string()),
+            ),
+        };
+        let warnings: Vec<_> = busy_warning.into_iter().chain(queries_warning).collect();
         let description = format!(
             "{tab_warning} {}",
             t("Files and conversations stay on disk.")
@@ -391,15 +401,13 @@ impl Workspace {
             alert
                 .title(title.clone())
                 .description(description.clone())
-                .when_some(busy_warning.clone(), |alert, warning| {
-                    alert.child(
-                        div()
-                            .debug_selector(|| warning.clone())
-                            .text_sm()
-                            .text_color(ui::warning())
-                            .child(warning),
-                    )
-                })
+                .children(warnings.iter().cloned().map(|warning| {
+                    div()
+                        .debug_selector(|| warning.clone())
+                        .text_sm()
+                        .text_color(ui::warning())
+                        .child(warning)
+                }))
                 .ok_text(t("Delete"))
                 .cancel_text(t("Cancel"))
                 .ok_variant(ButtonVariant::Danger)

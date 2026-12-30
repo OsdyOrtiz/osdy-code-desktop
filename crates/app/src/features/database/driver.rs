@@ -51,6 +51,7 @@ pub struct Session {
     pub version: String,
     pub database: String,
     /// `@@SPID`.
+    #[allow(dead_code, reason = "a backup's progress is polled by it (T5)")]
     pub id: i32,
     pub login: String,
 }
@@ -112,6 +113,7 @@ pub enum OnError {
     Continue,
     /// For the forms' scripts, whose batches depend on the ones before: after a
     /// failed `USE` they would run in another database.
+    #[allow(dead_code, reason = "the forms (T5, T6) run with it")]
     Stop,
 }
 
@@ -183,6 +185,7 @@ impl Driver {
 
     /// The first result of `sql`, for the pane's own queries: none of it is an
     /// event. The channel closes empty if the connection dies first.
+    #[allow(dead_code, reason = "the explorer (T4b) reads the catalog with it")]
     pub fn query(&self, sql: String) -> Receiver<Result<ResultSet, Message>> {
         let (reply, answer) = async_channel::bounded(1);
         let cancel = self.cancel_handle();
@@ -239,6 +242,52 @@ impl Driver {
             emit(&refused, Event::Refused(other(error.to_string())));
         }
         (driver, received)
+    }
+}
+
+/// What a `Driver::recorded` was asked to do.
+#[cfg(test)]
+pub(super) struct Sent {
+    commands: UnboundedReceiver<Command>,
+    last: Option<Arc<Cancel>>,
+}
+
+#[cfg(test)]
+impl Driver {
+    /// A driver without a server: the test reads its commands and plays its
+    /// events.
+    pub(super) fn recorded() -> (Self, Sent) {
+        let (commands, queue) = unbounded_channel();
+        let driver = Self {
+            commands,
+            cancel: Mutex::default(),
+        };
+        let sent = Sent {
+            commands: queue,
+            last: None,
+        };
+        (driver, sent)
+    }
+}
+
+#[cfg(test)]
+impl Sent {
+    /// The next script sent, if any.
+    pub(super) fn run(&mut self) -> Option<Vec<Batch>> {
+        match self.commands.try_recv().ok()? {
+            Command::Run {
+                batches, cancel, ..
+            } => {
+                self.last = Some(cancel);
+                Some(batches)
+            }
+            Command::Query { .. } => panic!("a query, not a script"),
+        }
+    }
+
+    /// Whether the last script was asked to stop.
+    pub(super) fn cancelled(&self) -> bool {
+        self.last.as_ref().is_some_and(|cancel| cancel.requested())
     }
 }
 

@@ -9,21 +9,22 @@ use gpui_kit::{App, Task};
 
 use crate::shared::data_dir;
 
-pub fn load() -> Result<Vec<Connection>> {
-    load_from(&path()?)
-}
-
-pub fn save(connections: &[Connection]) -> Result<()> {
-    save_to(&path()?, connections)
-}
-
-fn path() -> Result<PathBuf> {
+pub fn path() -> Result<PathBuf> {
     let dir = data_dir::app().context("this system has no data directory")?;
     Ok(dir.join("database-connections.json"))
 }
 
+/// Apply `change` to the list as it is on disk now, so two panes don't undo
+/// each other, and return the saved list.
+pub fn update(path: &Path, change: impl FnOnce(&mut Vec<Connection>)) -> Result<Vec<Connection>> {
+    let mut connections = load(path)?;
+    change(&mut connections);
+    save(path, &connections)?;
+    Ok(connections)
+}
+
 /// A missing file is an empty list; one that can't be read is an error.
-fn load_from(path: &Path) -> Result<Vec<Connection>> {
+pub fn load(path: &Path) -> Result<Vec<Connection>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -34,8 +35,8 @@ fn load_from(path: &Path) -> Result<Vec<Connection>> {
 
 /// Written to a sibling and renamed over, and never over a file that can't be
 /// read: it may still be recovered by hand.
-fn save_to(path: &Path, connections: &[Connection]) -> Result<()> {
-    load_from(path)?;
+fn save(path: &Path, connections: &[Connection]) -> Result<()> {
+    load(path)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -127,10 +128,10 @@ mod tests {
     fn saved_connections_come_back_and_none_is_an_empty_list() {
         let dir = Folder::new("saved");
         let path = dir.0.join("data").join("database-connections.json");
-        assert_eq!(load_from(&path).unwrap(), []);
-        save_to(&path, &[connection("a"), connection("b")]).unwrap();
-        save_to(&path, &[connection("b")]).unwrap();
-        assert_eq!(load_from(&path).unwrap(), [connection("b")]);
+        assert_eq!(load(&path).unwrap(), []);
+        save(&path, &[connection("a"), connection("b")]).unwrap();
+        save(&path, &[connection("b")]).unwrap();
+        assert_eq!(load(&path).unwrap(), [connection("b")]);
         let files = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(files, 1, "no temporary file is left");
     }
@@ -140,8 +141,8 @@ mod tests {
         let dir = Folder::new("damaged");
         let path = dir.0.join("database-connections.json");
         std::fs::write(&path, "[{\"id\":").unwrap();
-        assert!(load_from(&path).is_err());
-        assert!(save_to(&path, &[connection("a")]).is_err());
+        assert!(load(&path).is_err());
+        assert!(save(&path, &[connection("a")]).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[{\"id\":");
     }
 }

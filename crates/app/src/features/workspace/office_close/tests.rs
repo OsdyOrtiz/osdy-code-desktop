@@ -18,6 +18,7 @@ fn leaf(kind: PaneKind, cwd: &Path, session: Option<&Path>) -> PaneTree<SavedPan
         path: None,
         session: session.map(Path::to_path_buf),
         browser: None,
+        database: None,
     })
 }
 

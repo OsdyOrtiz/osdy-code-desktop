@@ -383,6 +383,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_terminal_at))
             .on_action(cx.listener(Self::on_new_terminal_tab))
             .on_action(cx.listener(Self::on_new_canvas_tab))
+            .on_action(cx.listener(Self::on_new_database_tab))
             .on_action(cx.listener(Self::on_new_browser_tab))
             .on_action(cx.listener(Self::on_new_browser_card))
             .on_action(cx.listener(Self::on_close_tab))

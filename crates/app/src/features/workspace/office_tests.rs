@@ -25,6 +25,7 @@ fn saved(kind: PaneKind, cwd: &Path) -> SavedTab {
             path: None,
             session: None,
             browser: None,
+            database: None,
         }),
         focused: 0,
         pinned: false,
@@ -321,6 +322,7 @@ fn agent_on(cwd: &Path, session: &Path) -> PaneTree<SavedPane> {
         path: None,
         session: Some(session.to_path_buf()),
         browser: None,
+        database: None,
     })
 }
 
@@ -849,6 +851,7 @@ fn office_goes_to_the_restored_pane_that_will_resume_the_session(cx: &mut TestAp
             path: (kind == PaneKind::Canvas).then(|| dir.join("page.json")),
             session: Some(file.clone()),
             browser: None,
+            database: None,
         });
         let office = OfficeWindow::open(cx, &dir, 1, vec![lazy]);
         let cx = &mut office.visual(cx, 1200.);

@@ -11,8 +11,8 @@ use gpui_kit::*;
 
 use crate::features::workspace::{
     ClosePane, CloseTab, FocusNextPane, FocusPrevPane, NewBrowserCard, NewBrowserTab, NewCanvasTab,
-    NewTab, NewTerminalTab, NextTab, PrevTab, Quit, ReopenClosed, SplitDown, SplitRight, TilePane,
-    ToggleSidebar, Workspace,
+    NewDatabaseTab, NewTab, NewTerminalTab, NextTab, PrevTab, Quit, ReopenClosed, SplitDown,
+    SplitRight, TilePane, ToggleSidebar, Workspace,
 };
 use crate::{
     features::app_update, features::files, features::session, features::workspace,
@@ -287,6 +287,7 @@ fn bind_keys(cx: &mut App) {
     ]);
     files::FileView::bind_keys(cx);
     crate::features::canvas::bind_keys(cx);
+    crate::features::database::bind_keys(cx);
 }
 
 pub(crate) fn set_menus(cx: &mut App) {
@@ -301,6 +302,7 @@ pub(crate) fn set_menus(cx: &mut App) {
                 MenuItem::action(t("New Canvas Tab"), NewCanvasTab),
                 MenuItem::action(t("New browser tab"), NewBrowserTab),
                 MenuItem::action(t("New Browser Card"), NewBrowserCard),
+                MenuItem::action(t("New database tab"), NewDatabaseTab),
                 MenuItem::action(t("New Pane (Tiled)"), TilePane),
                 MenuItem::action(t("Split Right"), SplitRight),
                 MenuItem::action(t("Split Down"), SplitDown),

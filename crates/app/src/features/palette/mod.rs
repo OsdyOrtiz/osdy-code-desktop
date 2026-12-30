@@ -58,6 +58,7 @@ pub enum PaletteAction {
     NewWorktree,
     NewTerminalTab,
     NewCanvasTab,
+    NewDatabaseTab,
     NewBrowserTab,
     Office,
     /// An empty browser card, shown at once.

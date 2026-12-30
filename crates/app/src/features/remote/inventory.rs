@@ -2061,6 +2061,7 @@ mod tests {
                 path: None,
                 session: Some(file.clone()),
                 browser: None,
+                database: None,
             }),
             pinned: false,
             focused: 0,

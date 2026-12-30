@@ -20,6 +20,7 @@ use gpui_kit::*;
 
 use crate::features::canvas::{CanvasEvent, CanvasView};
 use crate::features::codex_accounts::{AccountsView, PickerEvent};
+use crate::features::database::{DatabaseEvent, DatabaseView};
 use crate::features::docs::{DocsEvent, DocsView};
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::memory::{MemoryEvent, MemoryView};
@@ -118,6 +119,7 @@ actions!(
         NewTab,
         NewTerminalTab,
         NewCanvasTab,
+        NewDatabaseTab,
         NewBrowserTab,
         NewBrowserCard,
         CloseTab,

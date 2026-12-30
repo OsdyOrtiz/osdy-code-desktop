@@ -445,13 +445,11 @@ impl Workspace {
             return;
         }
 
-        let unsaved = self.unsaved_titles(built_leaves.clone(), cx);
-        let busy = self.busy_titles(built_leaves, cx);
-
-        if unsaved.is_empty() && busy.is_empty() {
+        let stops = self.closing(built_leaves, cx);
+        if stops.is_empty() {
             self.close_tab_ids_now(space, &to_close, window, cx);
         } else {
-            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
+            self.confirm_close(stops, window, cx, move |this, window, cx| {
                 // Recompute which selected tabs still exist; the dialog may
                 // have stayed open across other changes.
                 let mut remaining: Vec<usize> = Vec::new();
@@ -805,6 +803,7 @@ pub(super) mod tests {
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
                     browser: None,
+                    database: None,
                     kind: PaneKind::Terminal,
                     cwd: PathBuf::from("/x"),
                     path: None,
