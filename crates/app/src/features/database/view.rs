@@ -19,6 +19,7 @@ use gpui_kit::*;
 
 use super::connections::{Connections, Secret};
 use super::driver::{Driver, Event, Problem, ProblemKind, Session};
+use super::explorer::{self, Explorer};
 use super::results::{Entry, Results};
 use super::script::{Encoding, Script};
 use super::store;
@@ -59,6 +60,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(key("cmd-s", "ctrl-s"), SaveScript, Some(CONTEXT)),
         KeyBinding::new(key("cmd-c", "ctrl-c"), CopyCell, Some(GRID)),
     ]);
+    explorer::bind_keys(cx);
 }
 
 pub enum DatabaseEvent {
@@ -119,8 +121,31 @@ pub(super) enum Trouble {
     Lost(Problem),
 }
 
-/// Dragging the divider between the script and its results.
-struct Divider(EntityId);
+/// Dragging a divider of the pane: between the script and its results
+/// (`Vertical`), or between the explorer and both (`Horizontal`).
+#[derive(Clone, Copy)]
+pub(super) struct Divider {
+    pub(super) view: EntityId,
+    pub(super) along: Axis,
+}
+
+impl Divider {
+    pub(super) fn handle(self, id: &'static str) -> Stateful<Div> {
+        let side = self.along == Axis::Horizontal;
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .group(id)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(side, |d| d.w(px(6.)).h_full().cursor_col_resize())
+            .when(!side, |d| d.h(px(6.)).w_full().cursor_row_resize())
+            .on_drag(self, |drag, _, _, cx| cx.new(|_| *drag))
+            .child(floating::divider_handle(id, side))
+    }
+}
 
 impl Render for Divider {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -147,6 +172,7 @@ pub struct DatabaseView {
     pub(super) dial: Dial,
     /// The script's share of the height it splits with the results.
     share: f32,
+    pub(super) explorer: Explorer,
     _focused: Subscription,
 }
 
@@ -196,6 +222,7 @@ impl DatabaseView {
             run: None,
             dial: Rc::new(Driver::connect),
             share: 0.5,
+            explorer: Explorer::new(window, cx),
             _focused: cx.on_focus(&focus, window, |this, window, cx| {
                 if !this.picking {
                     this.focus_editor(window, cx);
@@ -302,6 +329,7 @@ impl DatabaseView {
             }
         });
         self.trouble = None;
+        self.close_explorer();
         self.link = Link::Connecting {
             connection,
             driver: Some(driver),
@@ -335,6 +363,7 @@ impl DatabaseView {
             }
             Event::Lost(problem) => {
                 self.link = Link::Off;
+                self.close_explorer();
                 self.run = None;
                 self.trouble = Some(Trouble::Lost(problem));
             }
@@ -360,6 +389,7 @@ impl DatabaseView {
             password,
             _work,
         };
+        self.open_explorer(window, cx);
         self.select(&connection, cx);
         self.picking = false;
         // With it goes the password that was typed.
@@ -402,6 +432,7 @@ impl DatabaseView {
 
     fn disconnect_now(&mut self, cx: &mut Context<Self>) {
         self.link = Link::Off;
+        self.close_explorer();
         self.run = None;
         self.pick(cx);
     }
@@ -521,6 +552,7 @@ impl DatabaseView {
             .py_2()
             .gap_1()
             .overflow_hidden()
+            .children(self.render_explorer_toggle(cx))
             .child(
                 Button::new("database-run")
                     .debug_selector(|| "database-run".into())
@@ -622,7 +654,8 @@ impl DatabaseView {
     }
 
     fn render_script(&self, cx: &mut Context<Self>) -> Div {
-        let id = cx.entity_id();
+        let view = cx.entity_id();
+        let along = Axis::Vertical;
         let part = |share: f32, child: AnyElement| {
             div()
                 .flex()
@@ -638,46 +671,34 @@ impl DatabaseView {
             .font_family(ui::mono())
             .text_size(ui::code_rems(12.5))
             .size_full();
+        let script = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<Divider>, _, cx| {
+                    let drag = event.drag(cx);
+                    if drag.view == view && drag.along == along {
+                        let at = event.event.position.y - event.bounds.top();
+                        let share = at / event.bounds.size.height;
+                        this.share = share.clamp(0.1, 0.9);
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(part(self.share, editor.into_any_element()))
+            .child(Divider { view, along }.handle("database-divider"))
+            .child(part(
+                1. - self.share,
+                self.render_results(cx).into_any_element(),
+            ));
         v_flex()
             .size_full()
             .min_h_0()
             .child(self.render_header(cx))
             .children(self.render_trouble().map(|card| card.mx_4().mt_2()))
             .child(self.render_toolbar(cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .on_drag_move(cx.listener(
-                        move |this, event: &DragMoveEvent<Divider>, _, cx| {
-                            if event.drag(cx).0 == id {
-                                let at = event.event.position.y - event.bounds.top();
-                                let share = at / event.bounds.size.height;
-                                this.share = share.clamp(0.1, 0.9);
-                                cx.notify();
-                            }
-                        },
-                    ))
-                    .child(part(self.share, editor.into_any_element()))
-                    .child(
-                        div()
-                            .id("database-divider")
-                            .group("database-divider")
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(6.))
-                            .w_full()
-                            .cursor_row_resize()
-                            .on_drag(Divider(id), |drag, _, _, cx| cx.new(|_| Divider(drag.0)))
-                            .child(floating::divider_handle("database-divider", false)),
-                    )
-                    .child(part(
-                        1. - self.share,
-                        self.render_results(cx).into_any_element(),
-                    )),
-            )
+            .child(self.beside_explorer(script, cx))
     }
 }
 
@@ -749,7 +770,8 @@ impl Focusable for DatabaseView {
 }
 
 impl Render for DatabaseView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.explorer.sync_language(window, cx);
         let page = if self.picking {
             self.render_connections(cx)
         } else {
@@ -760,8 +782,10 @@ impl Render for DatabaseView {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::save_script))
+            .relative()
             .size_full()
             .min_h_0()
+            .child(self.explorer.measure(cx))
             .child(page)
     }
 }

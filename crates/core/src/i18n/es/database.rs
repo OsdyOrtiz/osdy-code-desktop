@@ -154,6 +154,63 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Running…" => "Ejecutando…",
         "Stopping…" => "Deteniendo…",
         "Finished with errors" => "Finalizado con errores",
+        // The object explorer.
+        "Databases" => "Bases de datos",
+        "System Databases" => "Bases de datos del sistema",
+        "Security" => "Seguridad",
+        "Logins" => "Inicios de sesión",
+        "Server Roles" => "Roles de servidor",
+        "Tables" => "Tablas",
+        "Views" => "Vistas",
+        "Synonyms" => "Sinónimos",
+        "Programmability" => "Programación",
+        "Stored Procedures" => "Procedimientos almacenados",
+        "Functions" => "Funciones",
+        "Database Triggers" => "Desencadenadores de base de datos",
+        "Types" => "Tipos",
+        "Sequences" => "Secuencias",
+        "Users" => "Usuarios",
+        "Roles" => "Roles",
+        "Schemas" => "Esquemas",
+        "Columns" => "Columnas",
+        "Keys" => "Claves",
+        "Constraints" => "Restricciones",
+        "Triggers" => "Desencadenadores",
+        "Indexes" => "Índices",
+        "Parameters" => "Parámetros",
+        "no access" => "sin acceso",
+        "disabled" => "deshabilitado",
+        "Filter" => "Filtrar",
+        "Nothing here" => "No hay nada aquí",
+        "Nothing open here matches the filter." => {
+            "Nada de lo abierto aquí coincide con el filtro."
+        }
+        "Click to retry" => "Haz clic para reintentar",
+        "Hide the object explorer" => "Ocultar el explorador de objetos",
+        "Show the object explorer" => "Mostrar el explorador de objetos",
+        "The explorer has no connection to the server. The script keeps its own." => {
+            "El explorador no tiene conexión con el servidor. El script conserva la suya."
+        }
+        "Select top 1000 rows" => "Seleccionar las primeras 1000 filas",
+        "Script as CREATE" => "Script como CREATE",
+        "Script as ALTER" => "Script como ALTER",
+        "Script as DROP" => "Script como DROP",
+        "Script as INSERT" => "Script como INSERT",
+        "Script as UPDATE" => "Script como UPDATE",
+        "Script as DELETE" => "Script como DELETE",
+        "Script as EXECUTE" => "Script como EXECUTE",
+        "“{name}” can't be scripted: its definition is encrypted or not visible to this login." => {
+            "No se puede generar el script de “{name}”: su definición está cifrada o este inicio de sesión no puede verla."
+        }
+        "Copy name" => "Copiar nombre",
+        "Use this database" => "Usar esta base de datos",
+        "New database…" => "Nueva base de datos…",
+        "Restore…" => "Restaurar…",
+        "Back up…" => "Hacer copia de seguridad…",
+        "New login…" => "Nuevo inicio de sesión…",
+        "New user…" => "Nuevo usuario…",
+        "Properties…" => "Propiedades…",
+        "Permissions…" => "Permisos…",
         // Closing and quitting.
         "{count} script running in a database" => {
             "{count} script en ejecución en una base de datos"

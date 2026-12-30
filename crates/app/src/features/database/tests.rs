@@ -1,7 +1,9 @@
 //! The pane in a headless window, with a driver that records what it is asked
 //! and whose events the test plays.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use async_channel::Sender;
@@ -23,10 +25,10 @@ use super::{DatabaseView, store};
 use crate::shared::pane::PaneItem;
 
 /// A temporary folder, removed when dropped.
-struct Temp(PathBuf);
+pub(super) struct Temp(PathBuf);
 
 impl Temp {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let name = format!("osdy-database-pane-{:x}", getrandom::u64().unwrap());
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -57,7 +59,9 @@ fn connection(production: bool) -> Connection {
     }
 }
 
-fn open<'a>(
+/// Connecting reaches a server that never answers, unless the test plays one
+/// (`view.dial`).
+pub(super) fn open<'a>(
     cx: &'a mut TestAppContext,
     temp: &Temp,
 ) -> (Entity<DatabaseView>, &'a mut VisualTestContext) {
@@ -69,7 +73,17 @@ fn open<'a>(
     let mut view = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let file = Ok(temp.connections());
-        let pane = cx.new(|cx| DatabaseView::with_store(temp.0.clone(), file, window, cx));
+        let pane = cx.new(|cx| {
+            let mut view = DatabaseView::with_store(temp.0.clone(), file, window, cx);
+            let silent = RefCell::new(Vec::new());
+            view.dial = Rc::new(move |_, _| {
+                let (driver, sent) = Driver::recorded();
+                let (events, received) = async_channel::unbounded();
+                silent.borrow_mut().push((sent, events));
+                (driver, received)
+            });
+            view
+        });
         pane.focus_handle(cx).focus(window, cx);
         view = Some(pane.clone());
         gpui_kit::base::Root::new(pane, window, cx)
@@ -79,13 +93,17 @@ fn open<'a>(
 }
 
 /// A pane connected to a server the test plays.
-struct Server {
-    sent: Sent,
-    events: Sender<Event>,
+pub(super) struct Server {
+    pub(super) sent: Sent,
+    pub(super) events: Sender<Event>,
 }
 
 impl Server {
-    fn connect(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, production: bool) -> Self {
+    pub(super) fn connect(
+        view: &Entity<DatabaseView>,
+        cx: &mut VisualTestContext,
+        production: bool,
+    ) -> Self {
         let (driver, sent) = Driver::recorded();
         let (events, received) = async_channel::unbounded();
         view.update_in(cx, |view, window, cx| {
@@ -103,7 +121,11 @@ impl Server {
         this
     }
 
-    fn answer(&self, cx: &mut VisualTestContext, events: impl IntoIterator<Item = Event>) {
+    pub(super) fn answer(
+        &self,
+        cx: &mut VisualTestContext,
+        events: impl IntoIterator<Item = Event>,
+    ) {
         for event in events {
             self.events.try_send(event).unwrap();
         }
@@ -111,13 +133,13 @@ impl Server {
     }
 
     /// The text of the next script sent, batch by batch.
-    fn ran(&mut self) -> Option<Vec<String>> {
+    pub(super) fn ran(&mut self) -> Option<Vec<String>> {
         let batches = self.sent.run()?;
         Some(batches.into_iter().map(|batch: Batch| batch.sql).collect())
     }
 }
 
-fn finished(failed: bool) -> Event {
+pub(super) fn finished(failed: bool) -> Event {
     Event::Finished(Finished {
         elapsed: Duration::from_millis(20),
         cancelled: false,
@@ -126,7 +148,7 @@ fn finished(failed: bool) -> Event {
     })
 }
 
-fn error(line: usize) -> Message {
+pub(super) fn error(line: usize) -> Message {
     Message {
         text: "Invalid object name 'a'.".into(),
         number: 208,
@@ -170,7 +192,7 @@ pub(crate) fn start_running(view: &mut DatabaseView) {
     });
 }
 
-fn session() -> Session {
+pub(super) fn session() -> Session {
     Session {
         version: "16.0".into(),
         database: "master".into(),
@@ -180,7 +202,7 @@ fn session() -> Session {
 }
 
 /// Leave `text` in the editor, as typing it does.
-fn write(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, text: &str) {
+pub(super) fn write(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, text: &str) {
     view.update_in(cx, |view, window, cx| {
         let editor = view.script.editor.clone();
         editor.update(cx, |editor, cx| {
@@ -190,13 +212,13 @@ fn write(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, text: &str) {
     cx.run_until_parked();
 }
 
-fn text(view: &Entity<DatabaseView>, cx: &VisualTestContext) -> String {
+pub(super) fn text(view: &Entity<DatabaseView>, cx: &VisualTestContext) -> String {
     view.read_with(cx, |view, cx| {
         view.script.editor.read(cx).text().to_string()
     })
 }
 
-fn run(view: &Entity<DatabaseView>, cx: &mut VisualTestContext) {
+pub(super) fn run(view: &Entity<DatabaseView>, cx: &mut VisualTestContext) {
     view.update_in(cx, |view, window, cx| {
         view.run_script(&RunScript, window, cx)
     });
@@ -207,7 +229,7 @@ fn asks(cx: &mut VisualTestContext) -> bool {
     cx.update(|window, cx| window.has_active_dialog(cx))
 }
 
-fn click(cx: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx.debug_bounds(selector);
     let at = bounds.unwrap_or_else(|| panic!("{selector} is not drawn"));
     cx.simulate_click(at.center(), Modifiers::none());

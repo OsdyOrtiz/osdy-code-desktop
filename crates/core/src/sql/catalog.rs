@@ -211,6 +211,23 @@ impl Node {
         }
     }
 
+    /// Its name as a script writes it, to copy; empty for a folder.
+    pub fn sql_name(&self) -> String {
+        match self.kind {
+            Kind::Folder(_) => String::new(),
+            // A variable, which is not delimited.
+            Kind::Parameter => self.name.clone(),
+            _ if self.schema.is_empty() || self.parent.is_some() => ident(&self.name),
+            _ => self.qualified(),
+        }
+    }
+
+    /// Makes an open database the connection's current one.
+    pub fn use_script(&self) -> Option<String> {
+        let database = self.database.as_deref().filter(|_| self.open)?;
+        Some(format!("USE {}\n", ident(database)))
+    }
+
     pub fn children(&self) -> Children {
         use Folder::*;
         let database = self.database.as_deref();
@@ -985,6 +1002,24 @@ mod tests {
         assert_eq!(trigger.label(), "t");
         assert_eq!(trigger.parent.as_deref(), Some(&table));
         assert_eq!(trigger.database.as_deref(), Some("d]b"));
+    }
+
+    #[test]
+    fn a_copied_name_is_delimited_and_only_an_open_database_is_used() {
+        let table = object(Folder::Tables);
+        assert_eq!(table.sql_name(), "[s'x].[o]]y]");
+        let column = &folder(&table, Folder::Columns).parse(&set(&[&["s'x", "c]"]]))[0];
+        assert_eq!(column.sql_name(), "[c]]]");
+        let procedure = object(Folder::Procedures);
+        let id = &folder(&procedure, Folder::Parameters).parse(&set(&[&["s'x", "@id"]]))[0];
+        assert_eq!(id.sql_name(), "@id");
+        assert_eq!(database().sql_name(), "[d]]b]");
+        assert_eq!(root()[0].sql_name(), "");
+
+        assert_eq!(database().use_script().unwrap(), "USE [d]]b]\n");
+        assert_eq!(table.use_script(), None);
+        let closed = &root()[0].parse(&set(&[&["NULL", "a", "OFFLINE", "0"]]))[1];
+        assert_eq!(closed.use_script(), None);
     }
 
     #[test]

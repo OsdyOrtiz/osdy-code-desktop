@@ -1,0 +1,464 @@
+//! The explorer's column: its filter, its rows and their menu.
+
+use gentle_core::i18n::tr;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+
+use super::super::results::preview;
+use super::super::view::Divider;
+use super::*;
+use crate::shared::ui;
+
+fn icon(kind: Kind, open: bool) -> (IconName, Hsla) {
+    match kind {
+        Kind::Folder(_) if open => (IconName::FolderOpen, ui::muted()),
+        Kind::Folder(_) => (IconName::Folder, ui::muted()),
+        Kind::Database => (IconName::Database, ui::champagne()),
+        Kind::Table => (IconName::Table, ui::info()),
+        Kind::View => (IconName::Eye, ui::info()),
+        Kind::Synonym => (IconName::Link, ui::muted()),
+        Kind::Procedure => (IconName::SquareTerminal, ui::purple()),
+        Kind::Function => (IconName::SquareFunction, ui::purple()),
+        Kind::Trigger | Kind::DatabaseTrigger => (IconName::Zap, ui::warning()),
+        Kind::Type => (IconName::Type, ui::muted()),
+        Kind::Sequence => (IconName::Hash, ui::muted()),
+        Kind::Login | Kind::User => (IconName::User, ui::teal()),
+        Kind::ServerRole | Kind::Role => (IconName::Users, ui::teal()),
+        Kind::Schema => (IconName::Layers, ui::muted()),
+        Kind::Column => (IconName::Columns2, ui::muted()),
+        Kind::Key => (IconName::KeyRound, ui::champagne()),
+        Kind::Constraint => (IconName::ShieldCheck, ui::muted()),
+        Kind::Index => (IconName::ListTree, ui::muted()),
+        Kind::Parameter => (IconName::Braces, ui::muted()),
+    }
+}
+
+/// Only where the whole detail is a word and never holds a name: "disabled",
+/// or a database's "no access".
+fn detail(node: &Node) -> &str {
+    match node.kind() {
+        Kind::Database | Kind::Login | Kind::Trigger | Kind::DatabaseTrigger => {
+            tr(language(), &node.detail)
+        }
+        _ => &node.detail,
+    }
+}
+
+fn label(action: Action) -> &'static str {
+    match action {
+        Action::SelectTop => "Select top 1000 rows",
+        Action::ScriptCreate => "Script as CREATE",
+        Action::ScriptAlter => "Script as ALTER",
+        Action::ScriptDrop => "Script as DROP",
+        Action::ScriptInsert => "Script as INSERT",
+        Action::ScriptUpdate => "Script as UPDATE",
+        Action::ScriptDelete => "Script as DELETE",
+        Action::Execute => "Script as EXECUTE",
+    }
+}
+
+/// The frame every row shares, as the file tree's.
+fn shell(id: SharedString, depth: usize, selected: bool) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(rems(26. / 16.))
+        .w_full()
+        .pl(rems((6. + depth as f32 * 14.) / 16.))
+        .pr_2()
+        .gap_1p5()
+        .rounded_md()
+        .text_size(rems(13. / 16.))
+        .when(selected, |d| d.bg(ui::raised()))
+        .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
+}
+
+type Act = Box<dyn Fn(&mut DatabaseView, &mut Window, &mut Context<DatabaseView>)>;
+
+impl Explorer {
+    /// Follows the pane's width, which decides whether the column starts
+    /// shown.
+    pub(in super::super) fn measure(&self, cx: &Context<DatabaseView>) -> impl IntoElement + use<> {
+        let (narrow, view) = (self.narrow, cx.weak_entity());
+        canvas(
+            move |bounds, window, cx| {
+                let now = bounds.size.width / window.rem_size() * 16. < NARROW;
+                if now != narrow {
+                    window.defer(cx, move |_, cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            view.explorer.narrow = now;
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn is_shown(&self) -> bool {
+        self.shown.unwrap_or(!self.narrow)
+    }
+}
+
+impl DatabaseView {
+    pub(in super::super) fn render_explorer_toggle(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        self.link.session()?;
+        let shown = self.explorer.is_shown();
+        Some(
+            Button::new("database-explorer-toggle")
+                .debug_selector(|| "database-explorer-toggle".into())
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::PanelLeft))
+                .selected(shown)
+                .tooltip(if shown {
+                    t("Hide the object explorer")
+                } else {
+                    t("Show the object explorer")
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.explorer.shown = Some(!shown);
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// `script` with the explorer on its left, while there is a connection.
+    pub(in super::super) fn beside_explorer(&self, script: Div, cx: &mut Context<Self>) -> Div {
+        let body = div().flex().flex_1().min_h_0().w_full();
+        if self.link.session().is_none() || !self.explorer.is_shown() {
+            return body.child(script);
+        }
+        let view = cx.entity_id();
+        let along = Axis::Horizontal;
+        body.on_drag_move(
+            cx.listener(move |this, event: &DragMoveEvent<Divider>, _, cx| {
+                let drag = event.drag(cx);
+                if drag.view == view && drag.along == along {
+                    let most = event.bounds.size.width * MAX_SHARE;
+                    let width = event.event.position.x - event.bounds.left();
+                    this.explorer.width = width.min(most).max(px(MIN_WIDTH));
+                    cx.notify();
+                }
+            }),
+        )
+        .child(self.render_explorer(cx))
+        .child(Divider { view, along }.handle("database-explorer-divider"))
+        .child(script)
+    }
+
+    fn render_explorer(&self, cx: &mut Context<Self>) -> Div {
+        let explorer = &self.explorer;
+        let filter = ui::field()
+            .debug_selector(|| "database-explorer-filter".into())
+            .flex_1()
+            .min_w_0()
+            .h(rems(30. / 16.))
+            .px_2()
+            .child(Icon::new(IconName::Search).xsmall().text_color(ui::faint()))
+            .child(
+                Input::new(&explorer.filter)
+                    .appearance(false)
+                    .xsmall()
+                    .cleanable(true),
+            );
+        let refresh = Button::new("database-explorer-refresh")
+            .debug_selector(|| "database-explorer-refresh".into())
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::RefreshCw))
+            .tooltip(t("Refresh"))
+            .disabled(explorer.link.is_none())
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_explorer(None, cx)));
+        v_flex()
+            .debug_selector(|| "database-explorer".into())
+            .flex_none()
+            .w(explorer.width)
+            .max_w(relative(MAX_SHARE))
+            .min_h_0()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .pl_4()
+                    .pr_1()
+                    .pb_1()
+                    .child(filter)
+                    .child(refresh),
+            )
+            .children(self.render_explorer_trouble(cx))
+            .child(self.render_tree(cx))
+    }
+
+    fn render_explorer_trouble(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let problem = self.explorer.trouble.as_ref()?;
+        let reconnect = Button::new("database-explorer-reconnect")
+            .debug_selector(|| "database-explorer-reconnect".into())
+            .outline()
+            .xsmall()
+            .label(t("Reconnect"))
+            .on_click(cx.listener(|this, _, _, cx| this.connect_explorer(cx)));
+        Some(
+            ui::card()
+                .flex_none()
+                .ml_4()
+                .mr_1()
+                .mb_1()
+                .p_2()
+                .gap_1()
+                .text_xs()
+                .border_color(ui::warning().opacity(0.35))
+                .child(t(
+                    "The explorer has no connection to the server. The script keeps its own.",
+                ))
+                .child(
+                    div()
+                        .id("database-explorer-problem")
+                        .max_h(rems(6.))
+                        .overflow_y_scroll()
+                        .text_color(ui::muted())
+                        .child(problem.detail.clone()),
+                )
+                .child(h_flex().child(reconnect)),
+        )
+    }
+
+    fn render_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+        let explorer = &self.explorer;
+        let view = cx.weak_entity();
+        let body = if explorer.rows.is_empty() {
+            div()
+                .debug_selector(|| "database-tree-unmatched".into())
+                .p_4()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(t("Nothing open here matches the filter."))
+                .into_any_element()
+        } else {
+            uniform_list(
+                "database-tree-rows",
+                explorer.rows.len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    let rows = this.explorer.rows.clone();
+                    range
+                        .map(|at| this.render_tree_row(at, &rows[at], cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .pl_2()
+            .pr_1()
+            .pb_2()
+            .track_scroll(&explorer.scroll)
+            .into_any_element()
+        };
+        div()
+            .id("database-tree")
+            .track_focus(&explorer.focus)
+            .key_context(CONTEXT)
+            .on_action(cx.listener(Self::select_prev))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::fold))
+            .on_action(cx.listener(Self::unfold))
+            .on_action(cx.listener(Self::open_selected))
+            .relative()
+            .flex_1()
+            .min_h_0()
+            // Off the nodes there is no menu; a node's own handler, later in
+            // the bubble phase, takes it back.
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if event.button == MouseButton::Right {
+                    this.explorer.selected = None;
+                    cx.notify();
+                }
+            }))
+            .child(body)
+            .vertical_scrollbar(&explorer.scroll)
+            .context_menu(move |menu, window, cx| match view.upgrade() {
+                Some(pane) => pane.read(cx).node_menu(menu, &view, window.rem_size()),
+                None => menu,
+            })
+            .into_any_element()
+    }
+
+    fn render_tree_row(&self, at: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let say = |name: &'static str| {
+            shell(format!("{name}-{at}").into(), row.depth, false)
+                .debug_selector(move || name.into())
+                .text_color(ui::muted())
+        };
+        let entry = match &row.item {
+            Item::Node(entry) => entry,
+            Item::Loading => {
+                return say("database-tree-loading")
+                    .child(Spinner::new().xsmall())
+                    .child(t("Loading…"))
+                    .into_any_element();
+            }
+            Item::Empty => {
+                return say("database-tree-empty")
+                    .text_color(ui::faint())
+                    .child(t("Nothing here"))
+                    .into_any_element();
+            }
+            Item::Failed(error) => {
+                let folder = row.parent.clone();
+                let tip = format!("{error}\n{}", t("Click to retry"));
+                return say("database-tree-failed")
+                    .text_color(ui::danger())
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::RefreshCw).xsmall())
+                    .child(div().flex_1().min_w_0().truncate().child(preview(error)))
+                    .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(folder) = &folder {
+                            this.retry(folder, cx);
+                        }
+                    }))
+                    .into_any_element();
+            }
+        };
+        let opens = entry.opens();
+        let open = opens && self.explorer.expanded.contains(&entry.key);
+        let selected = self.explorer.selected.as_ref() == Some(&entry.key);
+        let (icon, tint) = icon(entry.node.kind(), open);
+        let (text, detail) = (preview(&entry.text()), preview(detail(&entry.node)));
+        let tip = if detail.is_empty() {
+            text.clone()
+        } else {
+            format!("{text}\n{detail}")
+        };
+        let selector = |part: &str| {
+            let selector = format!("database-{part}-{}", entry.node.label());
+            move || selector
+        };
+        let (chevron, click, menu) = (entry.clone(), entry.clone(), entry.key.clone());
+        shell(entry.key.clone().into(), row.depth, selected)
+            .debug_selector(selector("node"))
+            .cursor_pointer()
+            .child(
+                div()
+                    .id("chevron")
+                    .debug_selector(selector("chevron"))
+                    .flex_none()
+                    .w(rems(14. / 16.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(opens, |d| {
+                        d.child(
+                            Icon::new(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .xsmall()
+                            .text_color(ui::faint()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.explorer.selected = Some(chevron.key.clone());
+                            this.toggle(&chevron, cx);
+                        }))
+                    }),
+            )
+            .child(Icon::new(icon).small().text_color(tint))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(ui::fg())
+                    .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                    .child(text),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(ui::muted())
+                    .child(detail),
+            )
+            .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    this.explorer.selected = Some(menu.clone());
+                    this.explorer.focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.click_row(&click, event.click_count(), window, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// What can be done with the selected node.
+    fn node_menu(&self, menu: PopupMenu, view: &WeakEntity<Self>, rem: Pixels) -> PopupMenu {
+        let Some(row) = (self.explorer.selected_row()).map(|at| &self.explorer.rows[at]) else {
+            return menu;
+        };
+        let Some(entry) = row.entry() else {
+            return menu;
+        };
+        let node = &entry.node;
+        let unread = self.explorer.link.is_none();
+        let item = |label: &'static str, act: Act| {
+            let view = view.clone();
+            PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
+                let _ = view.update(cx, |view, cx| act(view, window, cx));
+            })
+        };
+        let mut menu = menu
+            .action_context(self.explorer.focus.clone())
+            .min_w(rems(220. / 16.).to_pixels(rem));
+        if node.use_script().is_some() {
+            let node = node.clone();
+            let act: Act = Box::new(move |this, _, cx| this.use_database(&node, cx));
+            menu = menu.item(item("Use this database", act).disabled(self.run.is_some()));
+        }
+        for action in node.actions() {
+            let ready = matches!(node.script(*action), Script::Ready(_));
+            let (node, action) = (node.clone(), *action);
+            let act: Act =
+                Box::new(move |this, window, cx| this.script_node(&node, action, window, cx));
+            menu = menu.item(item(label(action), act).disabled(!ready && unread));
+        }
+        let name = node.sql_name();
+        if !name.is_empty() {
+            let act: Act = Box::new(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+            });
+            menu = menu.separator().item(item("Copy name", act));
+        }
+        for (at, (label, form)) in forms(node, row.is_system()).into_iter().enumerate() {
+            if at == 0 {
+                menu = menu.separator();
+            }
+            let act: Act =
+                Box::new(move |this, window, cx| this.open_form(form.clone(), window, cx));
+            menu = menu.item(item(label, act));
+        }
+        if matches!(node.kind(), Kind::Folder(_)) {
+            let folder = entry.clone();
+            let act: Act =
+                Box::new(move |this, _, cx| this.refresh_explorer(Some(&folder.key), cx));
+            menu = menu.separator().item(item("Refresh", act).disabled(unread));
+        }
+        menu
+    }
+}

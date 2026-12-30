@@ -203,7 +203,7 @@ impl DatabaseView {
         }
     }
 
-    fn send(&mut self, batches: Vec<Batch>, first: usize, cx: &mut Context<Self>) {
+    pub(super) fn send(&mut self, batches: Vec<Batch>, first: usize, cx: &mut Context<Self>) {
         let Link::On { driver, .. } = &self.link else {
             return;
         };
@@ -324,10 +324,6 @@ impl DatabaseView {
 
     /// Put `sql` in the editor, selected so that Run runs only it. What the
     /// editor had stays above, in its own batch: nothing is ever replaced.
-    #[allow(
-        dead_code,
-        reason = "the explorer (T4b) and the forms (T5, T6) call it"
-    )]
     pub(super) fn insert_script(
         &mut self,
         sql: String,

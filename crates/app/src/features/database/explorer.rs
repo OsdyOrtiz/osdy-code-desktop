@@ -1,10 +1,613 @@
-//! The object explorer (T4b).
+//! The object explorer: the server's tree beside the script, read on a
+//! connection of its own so that a running script never blocks it. Nothing
+//! here changes the server: its menus write text in the editor or open a form.
 
-use gpui_kit::Context;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use gentle_core::i18n::Language;
+use gentle_core::sql::batches::split;
+use gentle_core::sql::catalog::{self, Action, Children, Folder, Kind, Node, Script};
+use gentle_core::sql::scripts::Securable;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::*;
 
 use super::DatabaseView;
+use super::driver::{Driver, Event, Problem};
+use super::forms::Form;
+use super::view::warn;
+use crate::shared::i18n::{Message, language, sync_placeholder, t};
+
+mod render;
+#[cfg(test)]
+mod tests;
+
+actions!(
+    database_explorer,
+    [SelectPrev, SelectNext, Fold, Unfold, OpenSelected]
+);
+
+const CONTEXT: &str = "GentleDatabaseExplorer";
+/// The column's limits: px, and its share of the pane.
+const MIN_WIDTH: f32 = 180.;
+const MAX_SHARE: f32 = 0.6;
+/// Under this width, in px at 100 %, the pane starts without the column.
+const NARROW: f32 = 640.;
+const FILTER: &str = "Filter";
+
+pub(super) fn bind_keys(cx: &mut App) {
+    let context = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrev, context),
+        KeyBinding::new("down", SelectNext, context),
+        KeyBinding::new("left", Fold, context),
+        KeyBinding::new("right", Unfold, context),
+        KeyBinding::new("enter", OpenSelected, context),
+    ]);
+}
+
+/// A node with its key, which names it across refreshes.
+struct Entry {
+    node: Node,
+    key: String,
+}
+
+impl Entry {
+    fn all(nodes: Vec<Node>) -> Vec<Rc<Self>> {
+        let entry = |node: Node| {
+            let key = node.key();
+            Rc::new(Self { node, key })
+        };
+        nodes.into_iter().map(entry).collect()
+    }
+
+    fn text(&self) -> String {
+        match self.node.kind() {
+            Kind::Folder(folder) => t(folder.label()).into(),
+            _ => self.node.label(),
+        }
+    }
+
+    fn opens(&self) -> bool {
+        self.node.children() != Children::None
+    }
+
+    /// Double-click and Enter write its rows' query instead of opening it.
+    fn has_rows(&self) -> bool {
+        self.node.actions().contains(&Action::SelectTop)
+    }
+}
+
+/// What a folder's query found.
+#[derive(Default)]
+struct Branch {
+    /// The last answer, or the server's error; kept while it is read again.
+    found: Option<Result<Vec<Rc<Entry>>, String>>,
+    /// Dropping it ignores the answer.
+    reading: Option<Task<()>>,
+}
+
+enum Item {
+    Node(Rc<Entry>),
+    Loading,
+    Empty,
+    /// Why its parent couldn't be read.
+    Failed(String),
+}
+
+struct Row {
+    item: Item,
+    depth: usize,
+    parent: Option<Rc<Entry>>,
+}
+
+impl Row {
+    fn entry(&self) -> Option<&Rc<Entry>> {
+        match &self.item {
+            Item::Node(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn is_system(&self) -> bool {
+        let system = Kind::Folder(Folder::SystemDatabases);
+        (self.parent.as_ref()).is_some_and(|parent| parent.node.kind() == system)
+    }
+}
+
+pub(super) struct Explorer {
+    /// Its connection to the server, with the task that follows it.
+    link: Option<(Driver, Task<()>)>,
+    /// Why its connection ended, or didn't open.
+    trouble: Option<Problem>,
+    /// By the key of their folder.
+    branches: HashMap<String, Branch>,
+    expanded: HashSet<String>,
+    selected: Option<String>,
+    /// What the list draws: the open part of the tree, filtered.
+    rows: Rc<Vec<Row>>,
+    filter: Entity<InputState>,
+    filter_language: Language,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    width: Pixels,
+    /// The person's choice; until then, as the pane's width allows.
+    shown: Option<bool>,
+    narrow: bool,
+    _filtered: Subscription,
+}
+
+impl Explorer {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<DatabaseView>) -> Self {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t(FILTER)));
+        Self {
+            link: None,
+            trouble: None,
+            branches: HashMap::new(),
+            expanded: HashSet::new(),
+            selected: None,
+            rows: Rc::default(),
+            filter_language: language(),
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            width: px(240.),
+            shown: None,
+            narrow: false,
+            _filtered: cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.update_tree(cx);
+                }
+            }),
+            filter,
+        }
+    }
+
+    pub(super) fn sync_language(&mut self, window: &mut Window, cx: &mut App) {
+        let seen = &mut self.filter_language;
+        sync_placeholder(&self.filter, FILTER, seen, window, cx);
+    }
+
+    /// The open part of the tree, and the open folders nobody has read.
+    fn flatten(&self) -> (Vec<Row>, Vec<Rc<Entry>>) {
+        let (mut rows, mut unread) = (Vec::new(), Vec::new());
+        let root = Entry::all(catalog::root());
+        self.walk(&root, None, 0, &mut rows, &mut unread);
+        (rows, unread)
+    }
+
+    fn walk(
+        &self,
+        entries: &[Rc<Entry>],
+        parent: Option<&Rc<Entry>>,
+        depth: usize,
+        rows: &mut Vec<Row>,
+        unread: &mut Vec<Rc<Entry>>,
+    ) {
+        for entry in entries {
+            rows.push(Row {
+                item: Item::Node(entry.clone()),
+                depth,
+                parent: parent.cloned(),
+            });
+            if !self.expanded.contains(&entry.key) {
+                continue;
+            }
+            let children = match entry.node.children() {
+                Children::None => continue,
+                Children::Nodes(nodes) => Ok(Entry::all(nodes)),
+                Children::Query(_) => {
+                    let branch = self.branches.get(&entry.key);
+                    if branch.is_none() {
+                        unread.push(entry.clone());
+                    }
+                    match branch.and_then(|branch| branch.found.as_ref()) {
+                        Some(Ok(found)) if found.is_empty() => Err(Item::Empty),
+                        Some(Ok(found)) => Ok(found.clone()),
+                        Some(Err(error)) => Err(Item::Failed(error.clone())),
+                        None if self.link.is_some() => Err(Item::Loading),
+                        // Its connection's trouble says why.
+                        None => continue,
+                    }
+                }
+            };
+            match children {
+                Ok(children) => self.walk(&children, Some(entry), depth + 1, rows, unread),
+                Err(item) => rows.push(Row {
+                    item,
+                    depth: depth + 1,
+                    parent: Some(entry.clone()),
+                }),
+            }
+        }
+    }
+
+    fn index(&self, key: &str) -> Option<usize> {
+        let is = |row: &Row| row.entry().is_some_and(|entry| entry.key == key);
+        self.rows.iter().position(is)
+    }
+
+    fn selected_row(&self) -> Option<usize> {
+        self.index(self.selected.as_deref()?)
+    }
+}
+
+/// The rows whose name contains `typed`, with the way to them and, for an
+/// object, what is open inside it. A folder being read, or that couldn't be,
+/// stays: it may hold a match.
+fn filtered(rows: Vec<Row>, typed: &str) -> Vec<Row> {
+    let typed = typed.trim().to_lowercase();
+    if typed.is_empty() {
+        return rows;
+    }
+    let mut keep = vec![false; rows.len()];
+    // The rows over the current one, and the depth of the object it is in.
+    let (mut way, mut inside): (Vec<usize>, Option<usize>) = (Vec::new(), None);
+    for (at, row) in rows.iter().enumerate() {
+        way.truncate(row.depth);
+        way.push(at);
+        inside = inside.filter(|depth| row.depth > *depth);
+        let matches = match &row.item {
+            Item::Node(entry) => entry.text().to_lowercase().contains(&typed),
+            Item::Loading | Item::Failed(_) => true,
+            Item::Empty => false,
+        };
+        if !matches && inside.is_none() {
+            continue;
+        }
+        way.iter().for_each(|row| keep[*row] = true);
+        if let Some(entry) = row.entry()
+            && !matches!(entry.node.kind(), Kind::Folder(_) | Kind::Database)
+        {
+            inside = inside.or(Some(row.depth));
+        }
+    }
+    let kept = rows.into_iter().zip(keep);
+    kept.filter_map(|(row, keep)| keep.then_some(row)).collect()
+}
+
+/// The forms a node opens, with their labels.
+fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
+    const PROPERTIES: &str = "Properties…";
+    let permissions = |on, principal| ("Permissions…", Form::Permissions { on, principal });
+    let name = || node.name.clone();
+    match (node.kind(), node.database.clone()) {
+        (Kind::Folder(Folder::Databases), _) => vec![
+            ("New database…", Form::CreateDatabase),
+            ("Restore…", Form::Restore { database: None }),
+        ],
+        (Kind::Folder(Folder::Logins), _) => vec![("New login…", Form::CreateLogin)],
+        (Kind::Login, _) => vec![
+            (PROPERTIES, Form::Login { login: name() }),
+            permissions(Securable::Server, Some(name())),
+        ],
+        (Kind::Database, Some(database)) if !system && node.use_script().is_some() => {
+            let of = || database.clone();
+            vec![
+                ("Back up…", Form::Backup { database: of() }),
+                (
+                    "Restore…",
+                    Form::Restore {
+                        database: Some(of()),
+                    },
+                ),
+                ("New user…", Form::CreateUser { database: of() }),
+                permissions(Securable::Database(of()), None),
+            ]
+        }
+        (Kind::Folder(Folder::Users), Some(database)) => {
+            vec![("New user…", Form::CreateUser { database })]
+        }
+        (Kind::User, Some(database)) => {
+            let on = Securable::Database(database.clone());
+            let user = name();
+            vec![
+                (PROPERTIES, Form::User { database, user }),
+                permissions(on, Some(name())),
+            ]
+        }
+        (Kind::Role, Some(database)) => {
+            vec![permissions(Securable::Database(database), Some(name()))]
+        }
+        (Kind::Schema, Some(database)) => {
+            let name = name();
+            vec![permissions(Securable::Schema { database, name }, None)]
+        }
+        (Kind::Table | Kind::View | Kind::Procedure | Kind::Function, Some(database)) => {
+            let on = Securable::Object {
+                database,
+                schema: node.schema.clone(),
+                name: name(),
+            };
+            vec![permissions(on, None)]
+        }
+        _ => vec![],
+    }
+}
 
 impl DatabaseView {
+    /// The pane connected: start over, with the databases open.
+    pub(super) fn open_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_explorer();
+        let explorer = &mut self.explorer;
+        explorer.selected = None;
+        let databases = |entry: &Rc<Entry>| entry.node.kind() == Kind::Folder(Folder::Databases);
+        let root = Entry::all(catalog::root()).into_iter().filter(databases);
+        explorer.expanded = root.map(|entry| entry.key.clone()).collect();
+        let filter = explorer.filter.clone();
+        filter.update(cx, |filter, cx| filter.set_value("", window, cx));
+        self.connect_explorer(cx);
+    }
+
+    /// The pane's connection ended, and with it the explorer's.
+    pub(super) fn close_explorer(&mut self) {
+        self.explorer.link = None;
+        self.explorer.trouble = None;
+        self.explorer.branches.clear();
+    }
+
+    /// Never by itself after a failure: only the pane or the person asks.
+    fn connect_explorer(&mut self, cx: &mut Context<Self>) {
+        let Some((driver, events)) = self.dial_again() else {
+            return;
+        };
+        let work = cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                if let Event::Refused(problem) | Event::Lost(problem) = event {
+                    let _ = this.update(cx, |this, cx| this.explorer_lost(problem, cx));
+                    return;
+                }
+            }
+        });
+        // What is asked before it connects waits in the driver.
+        self.explorer.link = Some((driver, work));
+        self.explorer.trouble = None;
+        self.refresh_explorer(None, cx);
+    }
+
+    /// What was read stays; the script goes on.
+    fn explorer_lost(&mut self, problem: Problem, cx: &mut Context<Self>) {
+        self.explorer.link = None;
+        self.explorer.trouble = Some(problem);
+        self.explorer.branches.retain(|_, branch| {
+            branch.reading = None;
+            branch.found.is_some()
+        });
+        self.update_tree(cx);
+    }
+
     /// A form changed the server: read the open folders again.
-    pub(super) fn explorer_changed(&mut self, _cx: &mut Context<Self>) {}
+    pub(super) fn explorer_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_explorer(None, cx);
+    }
+
+    /// Read again the open folders, or only those from `under` down. The
+    /// closed ones are forgotten, so opening them reads them.
+    fn refresh_explorer(&mut self, under: Option<&str>, cx: &mut Context<Self>) {
+        if self.explorer.link.is_none() {
+            return;
+        }
+        let (rows, _) = self.explorer.flatten();
+        let (mut open, mut again) = (HashSet::new(), Vec::new());
+        // The depth of `under`, while its rows go by.
+        let mut inside = None;
+        for row in &rows {
+            let Some(entry) = row.entry() else {
+                continue;
+            };
+            inside = inside.filter(|depth| row.depth > *depth);
+            if under == Some(entry.key.as_str()) {
+                inside = Some(row.depth);
+            }
+            if self.explorer.expanded.contains(&entry.key) {
+                open.insert(entry.key.clone());
+                if under.is_none() || inside.is_some() {
+                    again.push(entry.clone());
+                }
+            }
+        }
+        (self.explorer.branches).retain(|key, _| open.contains(key));
+        for entry in again {
+            self.read(entry, cx);
+        }
+        self.update_tree(cx);
+    }
+
+    /// Ask for what is in `folder`; a newer question replaces this one.
+    fn read(&mut self, folder: Rc<Entry>, cx: &mut Context<Self>) {
+        let (Some((driver, _)), Children::Query(sql)) =
+            (&self.explorer.link, folder.node.children())
+        else {
+            return;
+        };
+        let answer = driver.query(sql);
+        let key = folder.key.clone();
+        let reading = cx.spawn(async move |this, cx| {
+            // Without an answer the connection died, and says so itself.
+            let Ok(answer) = answer.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let found = match answer {
+                    Ok(rows) => Ok(Entry::all(folder.node.parse(&rows))),
+                    Err(error) => Err(error.text),
+                };
+                let branch = Branch {
+                    found: Some(found),
+                    reading: None,
+                };
+                this.explorer.branches.insert(folder.key.clone(), branch);
+                this.update_tree(cx);
+            });
+        });
+        self.explorer.branches.entry(key).or_default().reading = Some(reading);
+    }
+
+    /// Draw the tree as it is now, reading the open folders that nobody has.
+    fn update_tree(&mut self, cx: &mut Context<Self>) {
+        let (rows, unread) = self.explorer.flatten();
+        for folder in unread {
+            self.read(folder, cx);
+        }
+        let typed = self.explorer.filter.read(cx).value();
+        self.explorer.rows = Rc::new(filtered(rows, &typed));
+        cx.notify();
+    }
+
+    fn toggle(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        let explorer = &mut self.explorer;
+        if !explorer.expanded.remove(&entry.key) {
+            if entry.opens() {
+                explorer.expanded.insert(entry.key.clone());
+            }
+        } else if let Some(branch) = explorer.branches.get(&entry.key)
+            && (branch.reading.is_some() || !matches!(branch.found, Some(Ok(_))))
+        {
+            // Opening it again asks again.
+            explorer.branches.remove(&entry.key);
+        }
+        self.update_tree(cx);
+    }
+
+    fn retry(&mut self, folder: &Entry, cx: &mut Context<Self>) {
+        self.explorer.branches.remove(&folder.key);
+        self.update_tree(cx);
+    }
+
+    fn select_row(&mut self, at: usize, cx: &mut Context<Self>) {
+        let explorer = &mut self.explorer;
+        if let Some(entry) = explorer.rows.get(at).and_then(Row::entry) {
+            explorer.selected = Some(entry.key.clone());
+            explorer.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = &self.explorer.rows;
+        let end = self.explorer.selected_row().unwrap_or(rows.len());
+        if let Some(at) = rows[..end].iter().rposition(|row| row.entry().is_some()) {
+            self.select_row(at, cx);
+        }
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = &self.explorer.rows;
+        let from = self.explorer.selected_row().map_or(0, |at| at + 1);
+        if let Some(at) = rows[from..].iter().position(|row| row.entry().is_some()) {
+            self.select_row(from + at, cx);
+        }
+    }
+
+    /// ←: fold what is open, else go to its folder.
+    fn fold(&mut self, _: &Fold, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.explorer.selected_row() else {
+            return;
+        };
+        let rows = self.explorer.rows.clone();
+        let row = &rows[at];
+        match (row.entry(), &row.parent) {
+            (Some(entry), _) if self.explorer.expanded.contains(&entry.key) => {
+                self.toggle(entry, cx);
+            }
+            (_, Some(parent)) => {
+                if let Some(at) = self.explorer.index(&parent.key) {
+                    self.select_row(at, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// →: unfold, else step inside.
+    fn unfold(&mut self, _: &Unfold, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.explorer.selected_row() else {
+            return;
+        };
+        let rows = self.explorer.rows.clone();
+        let Some(entry) = rows[at].entry() else {
+            return;
+        };
+        if !self.explorer.expanded.contains(&entry.key) {
+            self.toggle(entry, cx);
+        } else if (rows.get(at + 1)).is_some_and(|row| row.depth > rows[at].depth) {
+            self.select_row(at + 1, cx);
+        }
+    }
+
+    fn open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.explorer.selected_row() else {
+            return;
+        };
+        let rows = self.explorer.rows.clone();
+        let Some(entry) = rows[at].entry() else {
+            return;
+        };
+        if entry.has_rows() {
+            self.script_node(&entry.node, Action::SelectTop, window, cx);
+        } else {
+            self.toggle(entry, cx);
+        }
+    }
+
+    fn click_row(
+        &mut self,
+        entry: &Entry,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.explorer.selected = Some(entry.key.clone());
+        match clicks {
+            1 if !entry.has_rows() => self.toggle(entry, cx),
+            2 if entry.has_rows() => {
+                self.script_node(&entry.node, Action::SelectTop, window, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Write a node's script in the editor, never run it.
+    fn script_node(
+        &mut self,
+        node: &Node,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = match node.script(action) {
+            Script::Ready(text) => return self.insert_script(text, window, cx),
+            Script::Definition(sql) | Script::Columns(sql) => sql,
+        };
+        let Some((driver, _)) = &self.explorer.link else {
+            return;
+        };
+        let (answer, node) = (driver.query(sql), node.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = answer.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let text = match answer {
+                    Ok(rows) => node.finish(action, &rows).ok_or_else(|| {
+                        let why = "“{name}” can't be scripted: its definition is encrypted or not visible to this login.";
+                        Message::with(why, [("{name}", node.label())]).render()
+                    }),
+                    Err(error) => Err(error.text),
+                };
+                match text {
+                    Ok(text) => this.insert_script(text, window, cx),
+                    Err(why) => warn(why, window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// On the editor's connection, whose end of the run updates the header.
+    fn use_database(&mut self, node: &Node, cx: &mut Context<Self>) {
+        if let Some(sql) = node.use_script() {
+            self.send(split(&sql), 0, cx);
+        }
+    }
 }
