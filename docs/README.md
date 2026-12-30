@@ -41,5 +41,6 @@ crates/
 | [0005](adr/0005-remote-access-over-tailscale.md) | Phones follow and drive agents through a bridge that listens on Tailscale by default, paired by a one-time QR. |
 | [0008](adr/0008-local-network-access.md) | The bridge can listen on the local network instead, unencrypted, when the user picks that route. |
 | [0010](adr/0010-internet-relay-on-cloudflare.md) | Phones can reach the computer over the internet through a relay on Cloudflare that can't read what passes. |
+| [0011](adr/0011-native-sql-server-client.md) | A native SQL Server pane on Microsoft's Rust driver, script first, with a connection per job and no access for agents or phones |
 
 For an AI agent or someone new, the short entry point is [`../AGENTS.md`](../AGENTS.md).

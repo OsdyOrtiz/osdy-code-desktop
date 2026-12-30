@@ -744,6 +744,7 @@ App paths: `dirs::data_dir()/osdy-code-desktop/` (on macOS, `~/Library/Applicati
 | `<data>/osdy-code-desktop/pets/<id>/` (`pet.json` and spritesheet) | App | R/W | `features/pets/` |
 | `<data>/osdy-code-desktop/workspaces.json` | App | R/W | `features/workspaces/store.rs` |
 | `<data>/osdy-code-desktop/remote-devices.json` (paired phones: id, name, platform, token SHA-256, dates, optional `expoToken`, and, for one paired over the internet, `relay` with its public keys and the prefix `relay:` on the token hash) | App | R/W (pairing, revocation, and push registration) | `features/remote/`, `gentle_core::remote::devices` |
+| `<data>/osdy-code-desktop/database-connections.json` (SQL Server connections without their passwords) | App | Read / write | `features/database/store.rs` |
 | `<data>/osdy-code-desktop/app-update.json` | App | R/W | `features/app_update/cache.rs` |
 | `<data>/osdy-code-desktop/engram-update.json` (`checkedAt`, `latest`, `skipped`) | App | R/W | `features/updates/engram.rs` |
 | `<data>/osdy-code-desktop/instance.json` (port and token, 0600) | App | R/W | `platform/instance.rs` |
@@ -854,6 +855,17 @@ A release the automatic startup check finds (`check(false)`, network or cache) i
 **Osdy account language.** The app writes `agent-locale` at startup and when the language setting changes. Local agents get its path in `OSDY_DESKTOP_LOCALE_FILE`; WSL gets the translated path when available. Command backends do not receive the path because the app directory may not be mounted there. The extension reads the file at each command and feed refresh (no tab restart); if unavailable or invalid, it uses the first nonempty value of `LC_ALL`, `LC_MESSAGES` and `LANG` (Spanish for values starting with `es`, English otherwise). Command descriptions are translated at registration.
 
 Anything that needs `sudo` or an interactive login is delivered as `Fix::Terminal`, and `features/onboarding/` opens it in a terminal tab. After installing, `refresh_paths` (= `forget_cached` + `apply_toolchain_path`), and the checklist looks at the machine again: until that look lands, the step just installed shows Checking (`OnboardingView::rechecking`) rather than what it was before the install. A tool that doesn't answer within its deadline is reported as late (`probe::Answer::Late`: "Node 22.23.5 found, but npm didn't answer within 20s"), not as missing. Setup counts as installing (`SetupHold`, `onboarding::hold_setup`) from an install's start until the look after the queue's last install lands, and for as long as an install's own work runs, even when its screen closes meanwhile; agent backends wait for it (see Tab lifecycle).
+
+### SQL Server (`features/database/`, `gentle_core::sql`)
+
+The Database pane talks to SQL Server directly, over TDS, from this computer: a server named `localhost` is this computer's even when agents run in WSL or behind a command. Decisions: [ADR-0011](adr/0011-native-sql-server-client.md).
+
+- **Saved connections:** `database-connections.json` in the app's data folder: name, server, sign-in kind and user, database, encryption, certificate trust and the production mark. Never a password. A file the app can't read is shown as an error and never overwritten.
+- **Passwords:** the system's credential store through GPUI, item `osdy-code-database/<connection id>`, only when the person asks to save them; no file fallback. Deleting a connection deletes its item.
+- **Windows / Active Directory:** SSPI on Windows; on macOS and Linux, the Kerberos ticket `kinit` got.
+- **Connections:** the editor, the object explorer and each open form have their own, named `Osdy Code` on the server. The app never reconnects one by itself.
+- **Workspaces:** a pane saves its connection's id and its script's path in `workspaces.json`, never the script's text, which may hold passwords. A restored pane doesn't connect until asked. An app version from before the pane drops it.
+- **Real server test:** `cargo test -p gentle-shell-gpui real_server -- --ignored` with `OSDY_SQL_SERVER`, `OSDY_SQL_USER` and `OSDY_SQL_PASSWORD` in the environment; it only touches `#temporary` tables.
 
 ### Codegraph (`features/setup/codegraph.rs`)
 
