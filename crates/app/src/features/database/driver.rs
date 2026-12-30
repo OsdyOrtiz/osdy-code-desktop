@@ -1,5 +1,5 @@
 //! One connection to SQL Server on its own thread, with the Tokio runtime the
-//! driver needs. The pane sends it scripts and receives what the server
+//! driver needs. The screen sends it scripts and receives what the server
 //! answers, in order, as events.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -186,7 +186,7 @@ impl Driver {
         });
     }
 
-    /// The first result of `sql`, for the pane's own queries: none of it is an
+    /// The first result of `sql`, for the app's own queries: none of it is an
     /// event. The channel closes empty if the connection dies first.
     pub fn query(&self, sql: String) -> Receiver<Result<ResultSet, Message>> {
         let (reply, answer) = async_channel::bounded(1);

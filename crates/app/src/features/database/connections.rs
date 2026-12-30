@@ -12,7 +12,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::store;
-use super::view::{DatabaseView, Link, connecting_line, production_chip, sign_in, warn};
+use super::view::{
+    DatabaseView, Link, ViewEvent, connecting_line, production_chip, sign_in, trouble_card, warn,
+};
 use crate::shared::i18n::{Message, t};
 use crate::shared::ui;
 
@@ -197,6 +199,7 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.picking = true;
         self.connections.form = Form::new(of, window, cx);
         if let Some(form) = &self.connections.form {
             let first = form.server.clone();
@@ -262,7 +265,7 @@ impl DatabaseView {
         self.trouble = None;
         self.link = Link::Connecting {
             connection: connection.clone(),
-            driver: None,
+            opened: None,
             keep: None,
             password: String::new(),
             _work: cx.spawn_in(window, async move |this, cx| {
@@ -287,6 +290,8 @@ impl DatabaseView {
 
     /// The form's Save, or its Connect, which also saves once connected.
     pub(super) fn submit(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Connected already: what changed waits for the next time.
+        let connect = connect && !self.link.is_on();
         let Some(form) = &mut self.connections.form else {
             return;
         };
@@ -316,6 +321,7 @@ impl DatabaseView {
         if !connect {
             if self.remember(&connection, secret, window, cx) {
                 self.connections.form = None;
+                self.leave_form(window, cx);
             }
         } else if sql && password.is_empty() && !same {
             form.wrong = Some((Field::Password, t("Type the password.").into()));
@@ -324,6 +330,14 @@ impl DatabaseView {
             self.connect(connection, typed, Some(secret), window, cx);
         }
         cx.notify();
+    }
+
+    /// A connected server's queries again.
+    fn leave_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link.is_on() {
+            self.picking = false;
+            self.focus_content(window, cx);
+        }
     }
 
     /// Save the connection, then its password; whether the first was saved.
@@ -413,7 +427,7 @@ impl DatabaseView {
         }
         if self.selected.as_deref() == Some(id) {
             (self.selected, self.connection) = (None, None);
-            cx.emit(super::DatabaseEvent::Changed);
+            cx.emit(ViewEvent::Changed);
         }
         if self.connections.form.as_ref().is_some_and(|f| f.id == id) {
             self.connections.form = None;
@@ -445,7 +459,7 @@ impl DatabaseView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(t("SQL Server connections")),
             )
-            .when(self.has_script(cx), |bar| {
+            .when(self.has_script(cx) || self.link.is_on(), |bar| {
                 bar.child(
                     Button::new("database-back")
                         .ghost()
@@ -453,8 +467,7 @@ impl DatabaseView {
                         .label(t("Back to the script"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.picking = false;
-                            let editor = this.script.editor.clone();
-                            editor.update(cx, |editor, cx| editor.focus(window, cx));
+                            this.focus_content(window, cx);
                             cx.notify();
                         })),
                 )
@@ -467,10 +480,7 @@ impl DatabaseView {
                     .icon(Icon::new(IconName::Plus))
                     .label(t("New connection"))
                     .disabled(busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.trouble = None;
-                        this.edit_connection(None, window, cx);
-                    })),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ViewEvent::Edit(None)))),
             );
         let content = v_flex()
             .w_full()
@@ -478,6 +488,11 @@ impl DatabaseView {
             .mx_auto()
             .p_4()
             .gap_3()
+            .children(
+                self.picker
+                    .clone()
+                    .filter(|picker| picker.read(cx).leads_away(cx)),
+            )
             .child(header)
             .children(
                 self.connections
@@ -491,7 +506,7 @@ impl DatabaseView {
                     .child(connecting_line(&connection.server))
                     .child(self.render_cancel(cx))
             }))
-            .children(self.render_trouble())
+            .children(self.trouble.as_ref().map(trouble_card))
             .children((self.connections.form.as_ref()).map(|form| self.render_form(form, busy, cx)))
             .map(|content| {
                 let list = &self.connections.list;
@@ -576,8 +591,8 @@ impl DatabaseView {
                     .ghost()
                     .icon(Icon::new(IconName::Pencil))
                     .tooltip(t("Edit"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_connection(Some(&edit), window, cx);
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ViewEvent::Edit(Some(edit.clone())));
                     })),
             )
             .child(
@@ -593,9 +608,8 @@ impl DatabaseView {
                 button("database-connect")
                     .outline()
                     .label(t("Connect"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.connections.form = None;
-                        this.connect_saved(open.clone(), window, cx);
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ViewEvent::Open(open.clone()));
                     })),
             )
     }
@@ -705,8 +719,9 @@ impl DatabaseView {
                             .ghost()
                             .small()
                             .label(t("Cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.connections.form = None;
+                                this.leave_form(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -722,7 +737,7 @@ impl DatabaseView {
                                 this.submit(false, window, cx);
                             })),
                     )
-                    .child(
+                    .when(!self.link.is_on(), |row| row.child(
                         Button::new("database-form-connect")
                             .debug_selector(|| "database-form-connect".into())
                             .primary()
@@ -733,7 +748,7 @@ impl DatabaseView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(true, window, cx);
                             })),
-                    ),
+                    )),
             )
     }
 }

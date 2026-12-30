@@ -34,7 +34,7 @@ impl Workspace {
     /// Unlike [`Self::active_session`], never an agent in a hidden tab.
     pub(super) fn visible_session(&self) -> Option<Entity<SessionView>> {
         let session = |id: &PaneId| self.panes.get(id).and_then(|p| p.session.clone());
-        let tab = self.tab()?;
+        let tab = self.tab().filter(|_| !self.database.shown)?;
         tab.focused()
             .and_then(|id| session(&id))
             .or_else(|| tab.leaves().iter().find_map(session))
@@ -99,7 +99,6 @@ impl Workspace {
                 }
                 saved
             }),
-            database: (self.database_view(id)).map(|view| view.read(cx).snapshot()),
             // A canvas or browser keeps its floating agent's conversation.
             session: match &pane.session {
                 Some(session) => session.read(cx).session_file(),
@@ -144,12 +143,14 @@ impl Workspace {
             files_sidebar_width: self.files_sidebar_width,
             sidebar_compact: self.sidebar_compact,
             files_sidebar_compact: self.files_sidebar_compact,
+            database: self.database.snapshot(cx),
         }
     }
 
-    /// Re-renders when a pane's title or busy state changed.
+    /// Re-renders when a pane's title or busy state changed, or whether
+    /// something works in the Database screen.
     pub(super) fn refresh_titles(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
+        let mut changed = self.database.sync(cx);
         for pane in self.panes.values_mut() {
             changed |= pane.sync_chrome(cx);
         }
@@ -219,7 +220,6 @@ mod tests {
     fn pane(kind: PaneKind, folder: &str) -> SavedPane {
         SavedPane {
             browser: None,
-            database: None,
             kind,
             cwd: PathBuf::from(folder),
             path: None,

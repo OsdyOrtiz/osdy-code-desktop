@@ -1,4 +1,4 @@
-//! The pane in a headless window, with a driver that records what it is asked
+//! The screen in a headless window, with a driver that records what it is asked
 //! and whose events the test plays.
 
 use std::cell::RefCell;
@@ -18,11 +18,13 @@ use gpui_kit::{
 };
 
 use super::driver::{Driver, Event, Finished, Message, Problem, ProblemKind, Sent, Session};
+use super::query::{QueryLink, Run};
 use super::results::{Entry, Tab, preview};
+use super::screen::DatabaseScreen;
 use super::script::{Encoding, decode, encode};
-use super::view::{Link, Run, RunScript, SaveScript, Trouble};
-use super::{DatabaseView, store};
-use crate::shared::pane::PaneItem;
+use super::store;
+use super::view::{DatabaseView, Link, RunScript, SaveScript, Trouble};
+use crate::features::workspaces::{SavedDatabase, SavedQuery, SavedServer};
 
 /// A temporary folder, removed when dropped.
 pub(super) struct Temp(PathBuf);
@@ -35,7 +37,7 @@ impl Temp {
         Self(dir)
     }
 
-    fn connections(&self) -> PathBuf {
+    pub(super) fn connections(&self) -> PathBuf {
         self.0.join("database-connections.json")
     }
 }
@@ -46,7 +48,7 @@ impl Drop for Temp {
     }
 }
 
-fn connection(production: bool) -> Connection {
+pub(super) fn connection(production: bool) -> Connection {
     Connection {
         id: "1".into(),
         name: "Ventas".into(),
@@ -151,7 +153,7 @@ pub(super) fn finished(failed: bool) -> Event {
 }
 
 /// A run that ended with a transaction open.
-fn left_open() -> Event {
+pub(super) fn left_open() -> Event {
     let Event::Finished(finished) = finished(false) else {
         unreachable!()
     };
@@ -173,7 +175,7 @@ pub(super) fn error(line: usize) -> Message {
     }
 }
 
-fn set(rows: &[&str]) -> ResultSet {
+pub(super) fn set(rows: &[&str]) -> ResultSet {
     let mut set = ResultSet::new(vec!["name".into()]);
     for row in rows {
         set.push(vec![Some((*row).into())]);
@@ -181,41 +183,67 @@ fn set(rows: &[&str]) -> ResultSet {
     set
 }
 
-/// A pane for the workspace's tests, its connections in `dir`.
-pub(crate) fn pane(dir: PathBuf, window: &mut Window, cx: &mut App) -> PaneItem {
+/// A screen for the workspace's tests, its connections in `dir`. Connecting
+/// reaches a server that never answers.
+pub(crate) fn screen(
+    dir: &std::path::Path,
+    saved: &SavedDatabase,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<DatabaseScreen> {
     let file = Ok(dir.join("database-connections.json"));
-    DatabaseView::pane_with_store(dir, file, window, cx)
+    let dial = Rc::new(|_, _| (Driver::recorded().0, async_channel::unbounded().1));
+    cx.new(|cx| DatabaseScreen::with_store(dir.into(), file, dial, saved, window, cx))
 }
 
-/// Leave `view` connected and running a script, without a server.
-pub(crate) fn start_running(view: &mut DatabaseView) {
-    leave_transaction_open(view);
-    if let Link::On {
-        open_transaction, ..
-    } = &mut view.link
-    {
-        *open_transaction = false;
-    }
-    view.run = Some(Run {
-        started: std::time::Instant::now(),
-        first: 0,
-        stopping: false,
+/// Leave the shown query connected and running a script, or with a
+/// transaction open, without a server.
+pub(crate) fn put_to_work(
+    screen: &Entity<DatabaseScreen>,
+    running: bool,
+    transaction: bool,
+    cx: &mut App,
+) {
+    let view = screen.read(cx).view();
+    view.update(cx, |view, _| {
+        let run = running.then(|| Run {
+            started: std::time::Instant::now(),
+            first: 0,
+            stopping: false,
+            switching: false,
+        });
+        view.picking = false;
+        let query = view.query_mut();
+        query.link = Some(QueryLink {
+            driver: Driver::recorded().0,
+            connected: true,
+            _work: Task::ready(()),
+        });
+        (query.run, query.open_transaction) = (run, transaction);
     });
 }
 
-/// Leave `view` connected with a transaction open, without a server.
-pub(crate) fn leave_transaction_open(view: &mut DatabaseView) {
-    let (driver, _) = Driver::recorded();
-    view.link = Link::On {
-        connection: connection(false),
-        driver,
-        session: session(),
-        open_transaction: true,
-        password: String::new(),
-        _work: Task::ready(()),
-    };
-    view.connection = Some(connection(false));
-    view.run = None;
+/// Leave `text` in the shown query, as typing it does.
+pub(crate) fn type_in(
+    screen: &Entity<DatabaseScreen>,
+    text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = screen.read(cx).view();
+    let editor = view.read(cx).query().script.editor.clone();
+    editor.update(cx, |editor, cx| {
+        editor.replace_all(text.to_owned(), window, cx)
+    });
+}
+
+/// The scripts of the shown server's queries, by their tab.
+pub(crate) fn scripts(screen: &Entity<DatabaseScreen>, cx: &App) -> Vec<String> {
+    let view = screen.read(cx).view();
+    let queries = view.read(cx).queries.iter();
+    queries
+        .map(|query| query.script.editor.read(cx).text().to_string())
+        .collect()
 }
 
 pub(super) fn session() -> Session {
@@ -230,7 +258,7 @@ pub(super) fn session() -> Session {
 /// Leave `text` in the editor, as typing it does.
 pub(super) fn write(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, text: &str) {
     view.update_in(cx, |view, window, cx| {
-        let editor = view.script.editor.clone();
+        let editor = view.query().script.editor.clone();
         editor.update(cx, |editor, cx| {
             editor.replace_all(text.to_owned(), window, cx)
         });
@@ -240,7 +268,7 @@ pub(super) fn write(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, tex
 
 pub(super) fn text(view: &Entity<DatabaseView>, cx: &VisualTestContext) -> String {
     view.read_with(cx, |view, cx| {
-        view.script.editor.read(cx).text().to_string()
+        view.query().script.editor.read(cx).text().to_string()
     })
 }
 
@@ -251,7 +279,12 @@ pub(super) fn run(view: &Entity<DatabaseView>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn asks(cx: &mut VisualTestContext) -> bool {
+pub(super) fn disconnect(view: &Entity<DatabaseView>, cx: &mut VisualTestContext) {
+    view.update_in(cx, |view, window, cx| view.disconnect(window, cx));
+    cx.run_until_parked();
+}
+
+pub(super) fn asks(cx: &mut VisualTestContext) -> bool {
     cx.update(|window, cx| window.has_active_dialog(cx))
 }
 
@@ -326,7 +359,7 @@ fn a_selection_runs_alone_and_its_lines_are_the_editors(cx: &mut TestAppContext)
     write(&view, cx, script);
     let from = script.find("SELECT 2").unwrap();
     view.update(cx, |view, cx| {
-        let editor = view.script.editor.clone();
+        let editor = view.query().script.editor.clone();
         let to = script.find("\nGO\nSELECT 3").unwrap();
         editor.update(cx, |editor, cx| editor.set_selected_range(from..to, cx));
     });
@@ -346,12 +379,12 @@ fn a_selection_runs_alone_and_its_lines_are_the_editors(cx: &mut TestAppContext)
 
     server.answer(cx, [Event::Message(error(1)), finished(true)]);
     view.read_with(cx, |view, _| {
-        assert_eq!(view.results.tab, Tab::Messages);
-        assert_eq!(view.results.messages, [Entry::Said(error(3))]);
+        assert_eq!(view.query().results.tab, Tab::Messages);
+        assert_eq!(view.query().results.messages, [Entry::Said(error(3))]);
     });
     click(cx, "database-message-0");
     let line = view.read_with(cx, |view, cx| {
-        view.script.editor.read(cx).cursor_position().line
+        view.query().script.editor.read(cx).cursor_position().line
     });
     assert_eq!(line, 3);
 }
@@ -374,9 +407,19 @@ fn a_runs_answers_fill_the_results_the_messages_and_the_right_tab(cx: &mut TestA
     );
     view.read_with(cx, |view, cx| {
         assert!(view.is_running());
-        assert_eq!(view.results.sets.len(), 2);
-        assert_eq!((view.results.shown, view.results.tab), (0, Tab::Results));
-        let grid = view.results.grid.as_ref().unwrap().read(cx).delegate();
+        assert_eq!(view.query().results.sets.len(), 2);
+        assert_eq!(
+            (view.query().results.shown, view.query().results.tab),
+            (0, Tab::Results)
+        );
+        let grid = view
+            .query()
+            .results
+            .grid
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .delegate();
         // Column 0 is the row's number.
         assert_eq!(grid.value(1, 1), Some("José\nLuis"));
         assert_eq!(grid.value(1, 0), None);
@@ -384,14 +427,14 @@ fn a_runs_answers_fill_the_results_the_messages_and_the_right_tab(cx: &mut TestA
     server.answer(cx, [finished(false)]);
     view.read_with(cx, |view, _| {
         assert!(!view.is_running());
-        assert_eq!(view.results.tab, Tab::Results);
-        assert_eq!(view.results.messages, [Entry::Affected(3)]);
-        assert_eq!(view.link.session().unwrap().database, "ventas");
+        assert_eq!(view.query().results.tab, Tab::Results);
+        assert_eq!(view.query().results.messages, [Entry::Affected(3)]);
+        assert_eq!(view.query().database.as_deref(), Some("ventas"));
     });
 
     // ⌘C copies the selected cell whole.
     view.update_in(cx, |view, window, cx| {
-        let grid = view.results.grid.clone().unwrap();
+        let grid = view.query().results.grid.clone().unwrap();
         grid.update(cx, |grid, cx| {
             grid.set_selected_cell(1, 1, cx);
             grid.focus_handle(cx).focus(window, cx);
@@ -420,8 +463,8 @@ fn a_runs_answers_fill_the_results_the_messages_and_the_right_tab(cx: &mut TestA
     run(&view, cx);
     server.answer(cx, [Event::Affected(1), finished(false)]);
     view.read_with(cx, |view, _| {
-        assert!(view.results.sets.is_empty() && view.results.grid.is_none());
-        assert_eq!(view.results.tab, Tab::Messages);
+        assert!(view.query().results.sets.is_empty() && view.query().results.grid.is_none());
+        assert_eq!(view.query().results.tab, Tab::Messages);
     });
 }
 
@@ -452,10 +495,10 @@ fn stop_cancels_and_a_lost_connection_keeps_the_script_and_waits(cx: &mut TestAp
     assert_eq!(text(&view, cx), "SELECT 1");
     run(&view, cx);
     view.read_with(cx, |view, _| {
-        assert!(matches!(view.link, Link::Off), "it reconnected by itself");
-        assert!(matches!(view.trouble, Some(Trouble::Lost(_))));
+        assert!(view.query().link.is_none(), "it reconnected by itself");
+        assert!(matches!(view.query().trouble, Some(Trouble::Lost(_))));
         assert!(!view.picking && !view.is_running());
-        assert_eq!(view.results.sets.len(), 1);
+        assert_eq!(view.query().results.sets.len(), 1);
     });
     assert!(cx.debug_bounds("database-reconnect").is_some());
 }
@@ -468,7 +511,7 @@ fn a_transaction_left_open_is_shown_and_asks_before_disconnecting(cx: &mut TestA
     let is_open = |cx: &mut VisualTestContext| {
         cx.run_until_parked();
         let shown = cx.debug_bounds("database-open-transaction").is_some();
-        let known = view.read_with(cx, |view, _| view.has_open_transaction());
+        let known = view.read_with(cx, |view, _| view.work().transactions > 0);
         assert_eq!(shown, known);
         known
     };
@@ -483,7 +526,7 @@ fn a_transaction_left_open_is_shown_and_asks_before_disconnecting(cx: &mut TestA
     assert!(is_open(cx));
     assert!(!view.read_with(cx, |view, _| view.is_running()));
 
-    click(cx, "database-disconnect");
+    disconnect(&view, cx);
     assert!(asks(cx));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -492,7 +535,7 @@ fn a_transaction_left_open_is_shown_and_asks_before_disconnecting(cx: &mut TestA
     runs(cx, "COMMIT", finished(false));
     assert!(!is_open(cx));
     runs(cx, "BEGIN TRAN", left_open());
-    click(cx, "database-disconnect");
+    disconnect(&view, cx);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(!is_open(cx));
@@ -511,7 +554,7 @@ fn a_transaction_left_open_is_shown_and_asks_before_disconnecting(cx: &mut TestA
     server.answer(cx, [Event::Lost(lost)]);
     assert!(!is_open(cx));
     Server::connect(&view, cx, false);
-    click(cx, "database-disconnect");
+    disconnect(&view, cx);
     assert!(!asks(cx));
 }
 
@@ -602,7 +645,7 @@ fn the_form_points_at_what_is_missing_and_saves_no_password(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn saving_keeps_what_another_pane_saved_and_never_a_damaged_file(cx: &mut TestAppContext) {
+fn saving_keeps_what_another_window_saved_and_never_a_damaged_file(cx: &mut TestAppContext) {
     use super::connections::Secret;
 
     let temp = Temp::new();
@@ -629,15 +672,19 @@ fn saving_keeps_what_another_pane_saved_and_never_a_damaged_file(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn what_is_saved_with_the_pane_comes_back_without_text_or_connection(cx: &mut TestAppContext) {
+fn what_is_saved_of_a_server_comes_back_without_text_or_connection(cx: &mut TestAppContext) {
     let temp = Temp::new();
     store::update(&temp.connections(), |list| list.push(connection(false))).unwrap();
     let file = temp.0.join("informe.sql");
     std::fs::write(&file, "SELECT 1").unwrap();
     let (view, cx) = open(cx, &temp);
-    let saved = crate::features::workspaces::SavedDatabase {
-        connection: Some("1".into()),
-        file: Some(file.clone()),
+    let saved = SavedServer {
+        connection: "1".into(),
+        queries: vec![SavedQuery {
+            file: Some(file.clone()),
+            database: Some("ventas".into()),
+        }],
+        active: 0,
     };
     view.update_in(cx, |view, window, cx| view.restore(&saved, window, cx));
     cx.run_until_parked();
@@ -645,25 +692,24 @@ fn what_is_saved_with_the_pane_comes_back_without_text_or_connection(cx: &mut Te
     view.read_with(cx, |view, _| {
         assert!(matches!(view.link, Link::Off), "it connected by itself");
         assert_eq!(view.connection.as_ref().unwrap().id, "1");
-        assert_eq!(view.title(), "informe.sql");
-        assert!(!view.script.unsaved);
+        assert_eq!(view.query().name(), "informe.sql");
+        assert!(!view.query().script.unsaved);
     });
 
     write(&view, cx, "CREATE LOGIN a WITH PASSWORD = 's3cret-word'");
     view.read_with(cx, |view, _| {
-        assert!(view.script.unsaved);
-        assert_eq!(view.title(), "informe.sql •");
-        assert_eq!(view.snapshot(), saved);
+        assert!(view.query().script.unsaved);
+        assert_eq!(view.snapshot().as_ref(), Some(&saved));
         let json = serde_json::to_string(&view.snapshot()).unwrap();
         assert!(!json.contains("s3cret-word"));
     });
     // Emptied, it still differs from its file.
     for blank in [" \n", ""] {
         write(&view, cx, blank);
-        assert!(view.read_with(cx, |view, _| view.script.unsaved));
+        assert!(view.read_with(cx, |view, _| view.query().script.unsaved));
     }
     write(&view, cx, "SELECT 1");
-    assert!(!view.read_with(cx, |view, _| view.script.unsaved));
+    assert!(!view.read_with(cx, |view, _| view.query().script.unsaved));
 }
 
 #[gpui_kit::test]
@@ -674,7 +720,7 @@ fn a_file_is_saved_in_its_encoding_and_opening_asks_before_discarding(cx: &mut T
     std::fs::write(&file, encode("SELECT N'ñ'\r\n", Encoding::Utf16Le)).unwrap();
     let load = |cx: &mut VisualTestContext, file: &PathBuf| {
         let file = file.clone();
-        view.update_in(cx, |view, window, cx| view.load_script(file, window, cx));
+        view.update_in(cx, |view, window, cx| view.load_script(0, file, window, cx));
         cx.run_until_parked();
     };
     load(cx, &file);
@@ -686,7 +732,7 @@ fn a_file_is_saved_in_its_encoding_and_opening_asks_before_discarding(cx: &mut T
     cx.run_until_parked();
     let bytes = std::fs::read(&file).unwrap();
     assert_eq!(bytes, encode("SELECT N'á'\r\n", Encoding::Utf16Le));
-    assert!(!view.read_with(cx, |view, _| view.script.unsaved));
+    assert!(!view.read_with(cx, |view, _| view.query().script.unsaved));
 
     write(&view, cx, "SELECT 2");
     load(cx, &file);
@@ -707,9 +753,9 @@ fn a_new_script_is_saved_where_the_person_picks(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx) = open(cx, &temp);
     write(&view, cx, " \n");
-    assert!(!view.read_with(cx, |view, _| view.script.unsaved));
+    assert!(!view.read_with(cx, |view, _| view.query().script.unsaved));
     write(&view, cx, "SELECT 'ñ'");
-    assert!(view.read_with(cx, |view, _| view.script.unsaved));
+    assert!(view.read_with(cx, |view, _| view.query().script.unsaved));
     view.update_in(cx, |view, window, cx| {
         view.save_script(&SaveScript, window, cx)
     });
@@ -718,8 +764,8 @@ fn a_new_script_is_saved_where_the_person_picks(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(std::fs::read(&file).unwrap(), "SELECT 'ñ'".as_bytes());
     view.read_with(cx, |view, _| {
-        assert!(!view.script.unsaved);
-        assert_eq!(view.snapshot().file.as_ref(), Some(&file));
+        assert!(!view.query().script.unsaved);
+        assert_eq!(view.query().script.file.as_ref(), Some(&file));
     });
 }
 
@@ -744,19 +790,6 @@ fn an_inserted_script_never_replaces_what_was_typed(cx: &mut TestAppContext) {
     // Run takes only what was inserted.
     run(&view, cx);
     assert_eq!(server.ran().unwrap(), ["CREATE VIEW v AS SELECT 1 a"]);
-}
-
-#[gpui_kit::test]
-fn a_result_is_exported_for_excel(cx: &mut TestAppContext) {
-    let temp = Temp::new();
-    let (view, cx) = open(cx, &temp);
-    let result = std::sync::Arc::new(set(&["José"]));
-    view.update_in(cx, |view, window, cx| view.export_csv(result, window, cx));
-    let file = temp.0.join("results.csv");
-    cx.simulate_new_path_selection(|_| Some(file.clone()));
-    cx.run_until_parked();
-    let csv = std::fs::read_to_string(&file).unwrap();
-    assert_eq!(csv, "\u{feff}name\r\nJosé\r\n");
 }
 
 #[test]

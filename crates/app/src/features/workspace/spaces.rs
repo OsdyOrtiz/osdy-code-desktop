@@ -214,6 +214,13 @@ impl Workspace {
         {
             return;
         }
+        self.show_projects(cx);
+        self.select_workspace(index, window, cx);
+    }
+
+    /// [`Self::switch_workspace`] without leaving the Database screen: what a
+    /// workspace deleted meanwhile leaves selected.
+    fn select_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popups(window, cx);
         // Selection belongs to the shown workspace; it does not survive a switch.
         self.clear_tab_selection(cx);
@@ -231,7 +238,7 @@ impl Workspace {
         }
         if !self.space().tabs.is_empty() {
             let active = self.space().active;
-            self.activate(active, window, cx);
+            self.select_tab(active, window, cx);
         } else {
             // An empty workspace has no pane to own the keyboard: keep the
             // root handle focused so the window-level shortcuts stay
@@ -366,8 +373,6 @@ impl Workspace {
         let name = space.name.clone();
         let title = t("Delete workspace “{name}”?").replace("{name}", &name);
         let closing = space.tabs.iter().flat_map(Tab::leaves);
-        let queries = self.query_titles(closing.clone(), cx).len();
-        let transactions = self.transaction_titles(closing.clone(), cx).len();
         let busy = self.busy_titles(closing, cx).len();
         let tabs = space.tabs.len();
         let tab_warning = t(if tabs == 1 {
@@ -383,26 +388,6 @@ impl Workspace {
                 t("{count} agents are working and will stop.").replace("{count}", &n.to_string()),
             ),
         };
-        let queries_warning = match queries {
-            0 => None,
-            1 => Some(t("1 script is running in a database and will stop.").to_string()),
-            n => Some(
-                t("{count} scripts are running in databases and will stop.")
-                    .replace("{count}", &n.to_string()),
-            ),
-        };
-        let transactions_warning = match transactions {
-            0 => None,
-            1 => Some(t("1 transaction is open in a database and will be undone.").to_string()),
-            n => Some(
-                t("{count} transactions are open in databases and will be undone.")
-                    .replace("{count}", &n.to_string()),
-            ),
-        };
-        let warnings: Vec<_> = (busy_warning.into_iter())
-            .chain(queries_warning)
-            .chain(transactions_warning)
-            .collect();
         let description = format!(
             "{tab_warning} {}",
             t("Files and conversations stay on disk.")
@@ -413,13 +398,15 @@ impl Workspace {
             alert
                 .title(title.clone())
                 .description(description.clone())
-                .children(warnings.iter().cloned().map(|warning| {
-                    div()
-                        .debug_selector(|| warning.clone())
-                        .text_sm()
-                        .text_color(ui::warning())
-                        .child(warning)
-                }))
+                .when_some(busy_warning.clone(), |alert, warning| {
+                    alert.child(
+                        div()
+                            .debug_selector(|| warning.clone())
+                            .text_sm()
+                            .text_color(ui::warning())
+                            .child(warning),
+                    )
+                })
                 .ok_text(t("Delete"))
                 .cancel_text(t("Cancel"))
                 .ok_variant(ButtonVariant::Danger)
@@ -448,7 +435,7 @@ impl Workspace {
         self.finish_workspace_rename(false, window, cx);
         if index == self.current && !self.choosing_workspace {
             let next = self.previous_workspace(index).unwrap_or(0);
-            self.switch_workspace(next, window, cx);
+            self.select_workspace(next, window, cx);
         }
         let space = self.spaces.remove(index);
         self.forget_closed_in(index);

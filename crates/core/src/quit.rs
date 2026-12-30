@@ -19,11 +19,11 @@ pub struct Running {
     pub jobs: usize,
     /// Terminals with a command running at their prompt.
     pub terminals: usize,
-    /// Scripts running in a Database pane.
+    /// Scripts running in the Database screen.
     pub queries: usize,
-    /// Database panes whose session has a transaction open.
+    /// Its queries whose session has a transaction open.
     pub transactions: usize,
-    /// Files with edits not saved.
+    /// Files and scripts with edits not saved.
     pub unsaved: usize,
 }
 

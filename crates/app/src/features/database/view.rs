@@ -1,31 +1,27 @@
-//! `DatabaseView`: the pane's state, what the driver tells it and the shape of
-//! the pane. Without a connection it shows the saved ones; with one, or after
-//! losing it, the script over its results.
+//! `DatabaseView`: one server. Its state, signing in to it and its shape:
+//! without a connection the saved ones, else its explorer beside its queries.
 
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
 
 use async_channel::Receiver;
 use gentle_core::sql::connection::{Auth, Connection};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::Editor;
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::connections::{Connections, Secret};
+use super::databases::{self, Databases};
 use super::driver::{Driver, Event, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
-use super::results::{Entry, Results};
-use super::script::{Encoding, Script};
-use super::store;
-use crate::features::workspaces::SavedDatabase;
+use super::query::Query;
+use super::servers::ServerPicker;
+use crate::features::workspaces::{SavedQuery, SavedServer};
 use crate::shared::i18n::t;
-use crate::shared::pane::{PaneItem, PaneKind};
 use crate::shared::{floating, ui};
 
 actions!(
@@ -61,20 +57,37 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(key("cmd-c", "ctrl-c"), CopyCell, Some(GRID)),
     ]);
     explorer::bind_keys(cx);
+    databases::bind_keys(cx);
 }
 
-pub enum DatabaseEvent {
-    /// The connection or the file changed: the title, and what is saved.
+/// What a server's view asks of the screen.
+pub(super) enum ViewEvent {
+    /// What is saved of it, or what works in it.
     Changed,
+    /// Go to this connection's server, and connect to it.
+    Open(Connection),
+    /// The form on a connection, or on a new one.
+    Edit(Option<Connection>),
 }
 
-/// The pane's connection to a server. Dropping it closes it.
+/// What closing would stop, undo or lose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Work {
+    /// Scripts running, the queries' and the forms'.
+    pub running: usize,
+    /// Queries whose session has a transaction open.
+    pub transactions: usize,
+    /// Scripts with changes not saved.
+    pub unsaved: usize,
+}
+
+/// The view's server. Each query has a connection of its own to it.
 pub(super) enum Link {
     Off,
     Connecting {
         connection: Connection,
         /// `None` while the saved password is read.
-        driver: Option<Driver>,
+        opened: Option<(Driver, Receiver<Event>)>,
         /// What to save once it connects.
         keep: Option<Secret>,
         password: String,
@@ -82,21 +95,18 @@ pub(super) enum Link {
     },
     On {
         connection: Connection,
-        driver: Driver,
+        /// The one that signed in.
         session: Session,
-        /// The editor's last run left a transaction open.
-        open_transaction: bool,
-        /// For the pane's other connections to the same server. The driver
-        /// keeps its own copy as long as it is connected.
+        /// For the other connections to the same server. The driver keeps its
+        /// own copy as long as it is connected.
         password: String,
-        _work: Task<()>,
     },
 }
 
 /// Opens a connection; the tests' answers with a server they play.
 pub(super) type Dial = Rc<dyn Fn(Connection, String) -> (Driver, Receiver<Event>)>;
 
-/// Opens connections to one server, wherever the pane goes meanwhile.
+/// Opens connections to one server, wherever the view goes meanwhile.
 #[derive(Clone)]
 pub(super) struct Origin {
     pub(super) connection: Connection,
@@ -121,24 +131,9 @@ impl Origin {
 }
 
 impl Link {
-    pub(super) fn session(&self) -> Option<&Session> {
-        match self {
-            Self::On { session, .. } => Some(session),
-            _ => None,
-        }
+    pub(super) fn is_on(&self) -> bool {
+        matches!(self, Self::On { .. })
     }
-
-    pub(super) fn is_connecting(&self) -> bool {
-        matches!(self, Self::Connecting { .. })
-    }
-}
-
-/// The script that is running.
-pub(super) struct Run {
-    pub(super) started: Instant,
-    /// The editor's line its text started at.
-    pub(super) first: usize,
-    pub(super) stopping: bool,
 }
 
 /// Why there is no connection, when it isn't the person's choice.
@@ -147,8 +142,8 @@ pub(super) enum Trouble {
     Lost(Problem),
 }
 
-/// Dragging a divider of the pane: between the script and its results
-/// (`Vertical`), or between the explorer and both (`Horizontal`).
+/// Dragging a divider: between the script and its results (`Vertical`), or
+/// between the explorer and both (`Horizontal`).
 #[derive(Clone, Copy)]
 pub(super) struct Divider {
     pub(super) view: EntityId,
@@ -184,51 +179,40 @@ pub struct DatabaseView {
     /// Where file dialogs start.
     pub(super) cwd: PathBuf,
     pub(super) connections: Connections,
-    /// The id saved with the pane, kept even while the list can't be read.
+    /// The saved id of its server, kept even while the list can't be read.
     pub(super) selected: Option<String>,
     /// The one `link` uses, or used last.
     pub(super) connection: Option<Connection>,
     pub(super) link: Link,
+    /// Why signing in failed.
     pub(super) trouble: Option<Trouble>,
-    /// Show the saved connections instead of the script.
+    /// Show the saved connections instead of the queries.
     pub(super) picking: bool,
-    pub(super) script: Script,
-    pub(super) results: Results,
-    pub(super) run: Option<Run>,
+    /// Never empty.
+    pub(super) queries: Vec<Query>,
+    /// The one shown.
+    pub(super) active: usize,
+    pub(super) next_query: usize,
     pub(super) dial: Dial,
     /// Each form's running script holds a copy.
     pub(super) forms_at_work: Rc<()>,
     /// The script's share of the height it splits with the results.
-    share: f32,
+    pub(super) share: f32,
     pub(super) explorer: Explorer,
+    pub(super) databases: Databases,
+    /// The Copy button says so for a moment, until the task ends.
+    pub(super) just_copied: bool,
+    pub(super) copied: Option<Task<()>>,
+    /// Over the explorer; `None` in the tests of a view alone.
+    pub(super) picker: Option<Entity<ServerPicker>>,
+    /// As last drawn, in px at 100 %.
+    pub(super) width: f32,
     _focused: Subscription,
 }
 
-impl EventEmitter<DatabaseEvent> for DatabaseView {}
+impl EventEmitter<ViewEvent> for DatabaseView {}
 
 impl DatabaseView {
-    pub fn pane(cwd: PathBuf, window: &mut Window, cx: &mut App) -> PaneItem {
-        let file = store::path().map_err(|e| e.to_string());
-        Self::pane_with_store(cwd, file, window, cx)
-    }
-
-    pub(super) fn pane_with_store(
-        cwd: PathBuf,
-        file: Result<PathBuf, String>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> PaneItem {
-        let view = cx.new(|cx| Self::with_store(cwd, file, window, cx));
-        let (title, unsaved) = (view.clone(), view.clone());
-        PaneItem {
-            kind: PaneKind::Database,
-            focus: view.focus_handle(cx),
-            view: view.into(),
-            title: Rc::new(move |cx| title.read(cx).title()),
-            unsaved: Some(Rc::new(move |cx| unsaved.read(cx).script.unsaved)),
-        }
-    }
-
     /// `file` holds the saved connections.
     pub(super) fn with_store(
         cwd: PathBuf,
@@ -245,80 +229,113 @@ impl DatabaseView {
             link: Link::Off,
             trouble: None,
             picking: true,
-            script: Script::new(String::new(), None, Encoding::default(), window, cx),
-            results: Results::new(),
-            run: None,
+            queries: vec![Query::new(0, 1, None, window, cx)],
+            active: 0,
+            next_query: 1,
             dial: Rc::new(Driver::connect),
             forms_at_work: Rc::default(),
             share: 0.5,
             explorer: Explorer::new(window, cx),
+            databases: Databases::new(window, cx),
+            just_copied: false,
+            copied: None,
+            picker: None,
+            width: f32::MAX,
             _focused: cx.on_focus(&focus, window, |this, window, cx| {
-                if !this.picking {
-                    this.focus_editor(window, cx);
-                }
+                this.focus_content(window, cx);
             }),
             focus,
         }
     }
 
-    fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        (self.script.editor).update(cx, |editor, cx| editor.focus(window, cx));
-    }
-
-    /// The tab's title: the file, else the connection, marked when unsaved.
-    pub fn title(&self) -> SharedString {
-        let file = self.script.file.as_ref();
-        let name = match (file.and_then(|f| f.file_name()), &self.connection) {
-            (Some(name), _) => name.to_string_lossy().into_owned(),
-            (None, Some(connection)) => format!("{} · {}", connection.title(), t("Database")),
-            (None, None) => t("Database").to_owned(),
-        };
-        if self.script.unsaved {
-            format!("{name} •").into()
-        } else {
-            name.into()
-        }
-    }
-
-    /// Whether a script, the editor's or a form's, is running, which closing
-    /// the pane would stop.
-    pub fn is_running(&self) -> bool {
-        self.run.is_some() || Rc::strong_count(&self.forms_at_work) > 1
-    }
-
-    /// Whether the script's session has a transaction open, which closing the
-    /// pane would undo.
-    pub fn has_open_transaction(&self) -> bool {
-        matches!(
-            self.link,
-            Link::On {
-                open_transaction: true,
-                ..
+    /// The active query's editor, or the page of connections.
+    pub(super) fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking {
+            if !self.focus.contains_focused(window, cx) {
+                self.focus.focus(window, cx);
             }
-        )
-    }
-
-    /// Never the script's text: it may hold passwords.
-    pub fn snapshot(&self) -> SavedDatabase {
-        SavedDatabase {
-            connection: self.selected.clone(),
-            file: self.script.file.clone(),
+        } else {
+            let editor = self.query().script.editor.clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
         }
     }
 
-    /// Select what was saved, without connecting.
-    pub fn restore(&mut self, saved: &SavedDatabase, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = saved.connection.clone();
-        self.connection = (saved.connection.as_deref())
-            .and_then(|id| self.connections.find(id))
-            .cloned();
-        if let Some(path) = saved.file.clone() {
-            self.load_script(path, window, cx);
+    /// Whether a script, a query's or a form's, is running.
+    #[cfg(test)]
+    pub(super) fn is_running(&self) -> bool {
+        self.work().running > 0
+    }
+
+    pub(super) fn work(&self) -> Work {
+        let count = |which: fn(&Query) -> bool| self.queries.iter().filter(|q| which(q)).count();
+        Work {
+            running: count(Query::is_running) + Rc::strong_count(&self.forms_at_work) - 1,
+            transactions: count(|query| query.open_transaction),
+            unsaved: count(|query| query.script.unsaved),
         }
+    }
+
+    /// The saved connection it is on, or connecting to.
+    pub(super) fn server(&self) -> Option<&str> {
+        match &self.link {
+            Link::Connecting { connection, .. } | Link::On { connection, .. } => {
+                Some(&connection.id)
+            }
+            Link::Off => self.selected.as_deref(),
+        }
+    }
+
+    /// Whether dropping it loses nothing.
+    pub(super) fn is_spare(&self, cx: &App) -> bool {
+        matches!(self.link, Link::Off) && self.work() == Work::default() && !self.has_script(cx)
+    }
+
+    /// Never a script's text: it may hold passwords. A query without a file
+    /// has nothing to come back to, unless it is the only one.
+    pub(super) fn snapshot(&self) -> Option<SavedServer> {
+        let saved = |query: &Query| SavedQuery {
+            file: query.script.file.clone(),
+            database: query.database.clone(),
+        };
+        let mut kept: Vec<_> = (self.queries.iter().enumerate())
+            .filter(|(_, query)| query.script.file.is_some())
+            .collect();
+        if kept.is_empty() {
+            kept.push((self.active, self.query()));
+        }
+        Some(SavedServer {
+            connection: self.selected.clone()?,
+            active: (kept.iter().position(|(at, _)| *at == self.active)).unwrap_or_default(),
+            queries: kept.into_iter().map(|(_, query)| saved(query)).collect(),
+        })
+    }
+
+    /// What was saved, without connecting.
+    pub(super) fn restore(
+        &mut self,
+        saved: &SavedServer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection = self.connections.find(&saved.connection).cloned();
+        self.selected = Some(saved.connection.clone());
+        if !saved.queries.is_empty() {
+            self.queries.clear();
+        }
+        for query in &saved.queries {
+            let id = self.push_query(query.database.clone(), window, cx);
+            if let Some(path) = query.file.clone() {
+                self.picking = false;
+                // Named, and saved, before it is read.
+                self.queries[self.active].script.file = Some(path.clone());
+                self.load_script(id, path, window, cx);
+            }
+        }
+        self.active = saved.active.min(self.queries.len() - 1);
         cx.notify();
     }
 
-    /// Connect with `password`; the pane then follows the driver's events.
+    /// Sign in with `password`.
     pub(super) fn open_link(
         &mut self,
         connection: Connection,
@@ -331,7 +348,7 @@ impl DatabaseView {
         self.follow(connection, password, opened, keep, window, cx);
     }
 
-    /// The server the pane is on now.
+    /// The server the view is on now.
     pub(super) fn origin(&self) -> Option<Origin> {
         match &self.link {
             Link::On {
@@ -347,43 +364,48 @@ impl DatabaseView {
         }
     }
 
-    /// Another connection to the server the pane is on, so that what it does
-    /// neither waits for the script nor shares its session.
+    /// Another connection to the server the view is on, so that what it does
+    /// neither waits for a query nor shares its session.
     pub(super) fn dial_again(&self) -> Option<(Driver, Receiver<Event>)> {
         self.origin().map(|origin| origin.dial())
     }
 
+    /// Wait for the first answer of the connection that signs in.
     pub(super) fn follow(
         &mut self,
         connection: Connection,
         password: String,
-        (driver, events): (Driver, Receiver<Event>),
+        opened: (Driver, Receiver<Event>),
         keep: Option<Secret>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let events = opened.1.clone();
         let work = cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = events.recv().await {
-                let mut batch = vec![event];
-                while let Ok(event) = events.try_recv() {
-                    batch.push(event);
-                }
-                let alive = this.update_in(cx, |this, window, cx| {
-                    for event in batch {
-                        this.on_event(event, window, cx);
+            let Ok(event) = events.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match event {
+                    Event::Connected(session) => this.connected(session, window, cx),
+                    Event::Refused(problem) => {
+                        this.link = Link::Off;
+                        this.trouble = Some(Trouble::Refused(problem));
                     }
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
+                    Event::Lost(problem) => {
+                        this.link = Link::Off;
+                        this.trouble = Some(Trouble::Lost(problem));
+                    }
+                    _ => {}
                 }
-            }
+                cx.notify();
+            });
         });
         self.trouble = None;
         self.close_explorer();
         self.link = Link::Connecting {
             connection,
-            driver: Some(driver),
+            opened: Some(opened),
             keep,
             password,
             _work: work,
@@ -391,46 +413,12 @@ impl DatabaseView {
         cx.notify();
     }
 
-    fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        match event {
-            Event::Connected(session) => self.connected(session, window, cx),
-            Event::Refused(problem) => {
-                self.link = Link::Off;
-                self.trouble = Some(Trouble::Refused(problem));
-            }
-            Event::Result(set) => self.add_result(set, window, cx),
-            Event::Affected(rows) => self.results.say(Entry::Affected(rows)),
-            Event::Message(mut message) => {
-                let first = self.run.as_ref().map_or(0, |run| run.first);
-                message.line = message.line.map(|line| first + line);
-                self.results.say(Entry::Said(message));
-            }
-            Event::Finished(finished) => {
-                if let Link::On {
-                    session,
-                    open_transaction,
-                    ..
-                } = &mut self.link
-                {
-                    session.database.clone_from(&finished.database);
-                    *open_transaction = finished.open_transaction;
-                }
-                self.run = None;
-                self.results.finish(finished);
-            }
-            Event::Lost(problem) => {
-                self.link = Link::Off;
-                self.close_explorer();
-                self.run = None;
-                self.trouble = Some(Trouble::Lost(problem));
-            }
-        }
-    }
-
+    /// The active query takes the connection that signed in; the others open
+    /// their own.
     fn connected(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
         let Link::Connecting {
             connection,
-            driver: Some(driver),
+            opened: Some(opened),
             keep,
             password,
             _work,
@@ -439,13 +427,11 @@ impl DatabaseView {
             return;
         };
         let focused = self.focus.contains_focused(window, cx);
+        let database = session.database.clone();
         self.link = Link::On {
             connection: connection.clone(),
-            driver,
             session,
-            open_transaction: false,
             password,
-            _work,
         };
         self.open_explorer(window, cx);
         self.select(&connection, cx);
@@ -455,33 +441,49 @@ impl DatabaseView {
         if let Some(secret) = keep {
             self.remember(&connection, secret, window, cx);
         }
+        let active = self.query().id;
+        self.attach(active, opened, window, cx);
+        self.arrived(active, database, cx);
+        let others: Vec<_> = self.queries.iter().map(|query| query.id).collect();
+        for id in others.into_iter().filter(|id| *id != active) {
+            self.reconnect(id, window, cx);
+        }
         if focused {
-            self.focus_editor(window, cx);
+            self.focus_content(window, cx);
         }
     }
 
     pub(super) fn select(&mut self, connection: &Connection, cx: &mut Context<Self>) {
+        // What only the app reads of it takes effect at once; the rest, when
+        // it connects again.
+        if let Link::On { connection: on, .. } = &mut self.link
+            && on.id == connection.id
+        {
+            on.name.clone_from(&connection.name);
+            on.production = connection.production;
+        }
         self.selected = Some(connection.id.clone());
         self.connection = Some(connection.clone());
-        cx.emit(DatabaseEvent::Changed);
+        cx.emit(ViewEvent::Changed);
     }
 
     /// Asks first when a script is running or left a transaction open.
-    fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (title, text, ok) = if self.run.is_some() {
+    pub(super) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has = |which: fn(&Query) -> bool| self.queries.iter().any(which);
+        let (title, text, ok) = if has(Query::is_running) {
             (
                 "Stop the script and disconnect?",
                 "What it already did outside a transaction stays.",
                 "Stop and disconnect",
             )
-        } else if self.has_open_transaction() {
+        } else if has(|query| query.open_transaction) {
             (
                 "Disconnect with an open transaction?",
                 "Its changes are undone. Run COMMIT first to keep them.",
                 "Disconnect",
             )
         } else {
-            return self.disconnect_now(cx);
+            return self.disconnect_now(window, cx);
         };
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -493,18 +495,20 @@ impl DatabaseView {
                 .cancel_text(t("Cancel"))
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
-                .on_ok(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.disconnect_now(cx));
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.disconnect_now(window, cx));
                     true
                 })
         });
     }
 
-    fn disconnect_now(&mut self, cx: &mut Context<Self>) {
+    fn disconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.link = Link::Off;
         self.close_explorer();
-        self.run = None;
+        self.queries.iter_mut().for_each(Query::disconnect);
         self.pick(cx);
+        self.focus_content(window, cx);
+        cx.emit(ViewEvent::Changed);
     }
 
     /// Show the saved connections, as they are on disk now.
@@ -516,260 +520,45 @@ impl DatabaseView {
 
     /// Whether leaving the connections shows something.
     pub(super) fn has_script(&self, cx: &App) -> bool {
-        self.script.file.is_some() || !self.script.is_blank(cx) || !self.results.sets.is_empty()
+        self.queries.iter().any(|query| !query.is_empty(cx))
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> Div {
-        let bar = h_flex().flex_none().px_4().pt_2().gap_2().overflow_hidden();
-        let name = |connection: &Connection| {
-            div()
-                .flex_none()
-                .max_w(relative(0.5))
-                .truncate()
-                .text_size(rems(13. / 16.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(connection.title().to_owned())
-        };
-        let Link::On {
-            connection,
-            session,
-            ..
-        } = &self.link
-        else {
-            let connecting = self.link.is_connecting();
-            let connect = match self.trouble {
-                Some(Trouble::Lost(_)) => t("Reconnect"),
-                _ => t("Connect"),
-            };
-            return bar
-                .children(self.connection.as_ref().map(name))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(ui::muted())
-                        .child(t("Not connected")),
-                )
-                .child(
-                    Button::new("database-connections")
-                        .ghost()
-                        .xsmall()
-                        .label(t("Connections…"))
-                        .disabled(connecting)
-                        .on_click(cx.listener(|this, _, _, cx| this.pick(cx))),
-                )
-                .children(self.connection.clone().map(|connection| {
-                    Button::new("database-reconnect")
-                        .debug_selector(|| "database-reconnect".into())
-                        .primary()
-                        .xsmall()
-                        .label(connect)
-                        .loading(connecting)
-                        .disabled(connecting)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.connect_saved(connection.clone(), window, cx);
-                        }))
-                }))
-                .children(connecting.then(|| self.render_cancel(cx)));
-        };
-        let about = [&session.login, &session.database, &session.version].map(String::as_str);
-        let about = about.join(" · ");
-        bar.child(name(connection))
-            .when(connection.production, |bar| bar.child(production_chip()))
-            .child(
-                div()
-                    .id("database-session")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .child(about.clone())
-                    .tooltip(move |window, cx| ui::tooltip(about.clone()).build(window, cx)),
-            )
-            .child(
-                Button::new("database-disconnect")
-                    .debug_selector(|| "database-disconnect".into())
-                    .ghost()
-                    .xsmall()
-                    .label(t("Disconnect"))
-                    .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
-            )
+    pub(super) fn cancel_link(&mut self, cx: &mut Context<Self>) {
+        self.link = Link::Off;
+        cx.notify();
     }
+}
 
-    pub(super) fn render_cancel(&self, cx: &mut Context<Self>) -> Button {
-        Button::new("database-connect-cancel")
-            .debug_selector(|| "database-connect-cancel".into())
-            .ghost()
-            .xsmall()
-            .label(t("Cancel"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.link = Link::Off;
-                cx.notify();
-            }))
-    }
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
-        let running = self.run.is_some();
-        let stopping = self.run.as_ref().is_some_and(|run| run.stopping);
-        let keys = ui::platform_shortcut("⌘↩", "Ctrl+Enter");
-        let file = self.script.file.as_ref().and_then(|file| file.file_name());
-        h_flex()
-            .flex_none()
-            .px_4()
-            .py_2()
-            .gap_1()
-            .overflow_hidden()
-            .children(self.render_explorer_toggle(cx))
-            .child(
-                Button::new("database-run")
-                    .debug_selector(|| "database-run".into())
-                    .primary()
-                    .xsmall()
-                    .icon(Icon::new(IconName::Play))
-                    .label(t("Run"))
-                    .tooltip(
-                        t("Run the selection, or everything ({shortcut} or F5)")
-                            .replace("{shortcut}", keys),
-                    )
-                    .disabled(running || self.link.session().is_none())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_script(&RunScript, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("database-stop")
-                    .danger()
-                    .outline()
-                    .xsmall()
-                    .icon(Icon::new(IconName::Square))
-                    .label(t("Stop"))
-                    .disabled(!running || stopping)
-                    .on_click(cx.listener(|this, _, _, cx| this.stop_script(cx))),
-            )
-            .child(
-                Button::new("database-open")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::FolderOpen))
-                    .tooltip(t("Open a SQL script"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_script(window, cx))),
-            )
-            .child(
-                Button::new("database-save")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::Save))
-                    .tooltip(
-                        t("Save ({shortcut})")
-                            .replace("{shortcut}", ui::platform_shortcut("⌘S", "Ctrl+S")),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.save_script(&SaveScript, window, cx);
-                    })),
-            )
-            .children(file.map(|name| {
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .child(name.to_string_lossy().into_owned())
-            }))
-            .when(self.script.unsaved, |bar| {
-                bar.child(
-                    div()
-                        .flex_none()
-                        .size(rems(7. / 16.))
-                        .rounded_full()
-                        .bg(ui::accent()),
-                )
-            })
-    }
-
-    /// Why the connection failed or ended, in plain words, over the server's
-    /// or the driver's own.
-    pub(super) fn render_trouble(&self) -> Option<Div> {
-        let (text, problem) = match self.trouble.as_ref()? {
-            Trouble::Refused(problem) => (refused(problem.kind), problem),
-            Trouble::Lost(problem) => (lost(problem.kind), problem),
-        };
-        Some(
-            ui::card()
-                .flex_none()
-                .p_3()
+/// Why a connection failed or ended, in plain words, over the server's or the
+/// driver's own.
+pub(super) fn trouble_card(trouble: &Trouble) -> Div {
+    let (text, problem) = match trouble {
+        Trouble::Refused(problem) => (refused(problem.kind), problem),
+        Trouble::Lost(problem) => (lost(problem.kind), problem),
+    };
+    ui::card()
+        .flex_none()
+        .p_3()
+        .gap_2()
+        .border_color(ui::danger().opacity(0.35))
+        .child(
+            h_flex()
+                .items_start()
                 .gap_2()
-                .border_color(ui::danger().opacity(0.35))
                 .child(
-                    h_flex()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::CircleAlert)
-                                .small()
-                                .text_color(ui::danger()),
-                        )
-                        .child(div().flex_1().min_w_0().text_sm().child(t(text))),
+                    Icon::new(IconName::CircleAlert)
+                        .small()
+                        .text_color(ui::danger()),
                 )
-                .child(
-                    ui::well_box()
-                        .px_3()
-                        .py_2()
-                        .text_color(ui::muted())
-                        .child(problem.detail.clone()),
-                ),
+                .child(div().flex_1().min_w_0().text_sm().child(t(text))),
         )
-    }
-
-    fn render_script(&self, cx: &mut Context<Self>) -> Div {
-        let view = cx.entity_id();
-        let along = Axis::Vertical;
-        let part = |share: f32, child: AnyElement| {
-            div()
-                .flex()
-                .flex_basis(px(0.))
-                .flex_grow(share)
-                .flex_shrink(1.)
-                .min_h_0()
-                .w_full()
-                .child(child)
-        };
-        let editor = Editor::new(&self.script.editor)
-            .appearance(false)
-            .font_family(ui::mono())
-            .text_size(ui::code_rems(12.5))
-            .size_full();
-        let script = v_flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .on_drag_move(
-                cx.listener(move |this, event: &DragMoveEvent<Divider>, _, cx| {
-                    let drag = event.drag(cx);
-                    if drag.view == view && drag.along == along {
-                        let at = event.event.position.y - event.bounds.top();
-                        let share = at / event.bounds.size.height;
-                        this.share = share.clamp(0.1, 0.9);
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(part(self.share, editor.into_any_element()))
-            .child(Divider { view, along }.handle("database-divider"))
-            .child(part(
-                1. - self.share,
-                self.render_results(cx).into_any_element(),
-            ));
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .child(self.render_header(cx))
-            .children(self.render_trouble().map(|card| card.mx_4().mt_2()))
-            .child(self.render_toolbar(cx))
-            .child(self.beside_explorer(script, cx))
-    }
+        .child(
+            ui::well_box()
+                .px_3()
+                .py_2()
+                .text_color(ui::muted())
+                .child(problem.detail.clone()),
+        )
 }
 
 /// The sign-in of a connection, as its row shows it.
@@ -796,6 +585,16 @@ pub(super) fn connecting_line(server: &str) -> Div {
                 .truncate()
                 .child(t("Connecting to {server}…").replace("{server}", server)),
         )
+}
+
+/// A surface of the screen, as a pane of a workspace.
+pub(super) fn panel() -> Div {
+    div()
+        .min_w_0()
+        .min_h_0()
+        .rounded_xl()
+        .bg(ui::panel())
+        .overflow_hidden()
 }
 
 /// Why connecting failed.
@@ -842,10 +641,11 @@ impl Focusable for DatabaseView {
 impl Render for DatabaseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.explorer.sync_language(window, cx);
+        self.databases.sync_language(window, cx);
         let page = if self.picking {
-            self.render_connections(cx)
+            panel().size_full().child(self.render_connections(cx))
         } else {
-            self.render_script(cx)
+            self.beside_explorer(self.render_query(cx), cx)
         };
         div()
             .key_context(CONTEXT)
@@ -855,12 +655,12 @@ impl Render for DatabaseView {
             .relative()
             .size_full()
             .min_h_0()
-            .child(self.explorer.measure(cx))
+            .child(self.measure(cx))
             .child(page)
     }
 }
 
-/// A notice about the pane, kept out of its content.
+/// A notice about the screen, kept out of its content.
 pub(super) fn warn(text: String, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::warning(text), cx);
 }

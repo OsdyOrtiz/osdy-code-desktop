@@ -1,5 +1,5 @@
-//! What a run answered: the grid of each result, the messages and the status
-//! line.
+//! What a run answered: the grid of each result and the messages, under a
+//! header that says how it went and shares it.
 
 use std::sync::Arc;
 
@@ -7,16 +7,16 @@ use gentle_core::sql::results::ResultSet;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::driver::{self, Finished};
+use super::export::Format;
 use super::view::{CopyCell, DatabaseView, GRID};
-use crate::shared::i18n::{self, t};
+use crate::shared::i18n::t;
 use crate::shared::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +145,12 @@ impl Grid {
                 .max();
             let (least, most) = COLUMN_CHARS;
             let chars = chars.unwrap_or_default().clamp(least, most);
-            column(at.to_string(), preview(name).into(), chars)
+            let column = column(at.to_string(), preview(name).into(), chars);
+            if set.is_number(at) {
+                column.text_right()
+            } else {
+                column
+            }
         }));
         Self {
             set,
@@ -155,10 +160,21 @@ impl Grid {
         }
     }
 
+    /// A cell of `column`, whose text ends where its numbers do.
+    fn cell(&self, column: usize) -> Div {
+        let numbers = column == 0 || self.set.is_number(column - 1);
+        cell().when(numbers, |cell| cell.justify_end())
+    }
+
     /// The whole value of the grid's cell; `None` for the row's number.
     pub(super) fn value(&self, row: usize, column: usize) -> Option<&str> {
         let value = self.set.rows.get(row)?.get(column.checked_sub(1)?)?;
         Some(value.as_deref().unwrap_or("NULL"))
+    }
+
+    fn export(&self, format: Format, window: &mut Window, cx: &mut App) {
+        let set = self.set.clone();
+        let _ = (self.view).update(cx, |view, cx| view.export(set, format, window, cx));
     }
 
     pub(super) fn copy(&self, row: usize, column: usize, cx: &mut App) {
@@ -198,7 +214,7 @@ impl TableDelegate for Grid {
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         self.in_header = true;
-        cell()
+        self.cell(column)
             .bg(ui::popover_bg())
             .text_color(ui::muted())
             .child(div().truncate().child(self.columns[column].name.clone()))
@@ -213,19 +229,23 @@ impl TableDelegate for Grid {
     ) -> impl IntoElement {
         self.in_header = false;
         let Some(at) = column.checked_sub(1) else {
-            let number = cell().text_color(ui::faint()).child((row + 1).to_string());
+            let number = self
+                .cell(column)
+                .text_color(ui::muted())
+                .child((row + 1).to_string());
             return number.into_any_element();
         };
         let value = self.set.rows[row][at].as_deref();
         let state = cx.weak_entity();
-        cell()
+        self.cell(column)
             .id(("database-cell", row * self.columns.len() + column))
             .debug_selector(move || format!("database-cell-{row}-{column}"))
             .text_color(if value.is_some() {
                 ui::fg()
             } else {
-                ui::faint()
+                ui::muted()
             })
+            .when(value.is_none(), |cell| cell.italic())
             .child(div().truncate().child(value.map_or("NULL".into(), preview)))
             .on_mouse_down(
                 MouseButton::Right,
@@ -290,17 +310,14 @@ fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: usize, column
     }))
     .item(item("Copy all with headers", |grid, _, _, _, cx| {
         let set = grid.set.clone();
-        let text = cx.background_spawn(async move { set.tsv(0..set.rows.len(), true) });
-        cx.spawn(async move |cx| {
-            let text = text.await;
-            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
-        })
-        .detach();
+        let _ = grid.view.update(cx, |view, cx| view.copy_all(set, cx));
     }))
     .separator()
     .item(item("Export CSV…", |grid, _, _, window, cx| {
-        let set = grid.set.clone();
-        let _ = (grid.view).update(cx, |view, cx| view.export_csv(set, window, cx));
+        grid.export(Format::Csv, window, cx);
+    }))
+    .item(item("Export Excel…", |grid, _, _, window, cx| {
+        grid.export(Format::Excel, window, cx);
     }))
 }
 
@@ -355,24 +372,38 @@ fn rows_label(rows: usize) -> String {
 impl DatabaseView {
     pub(super) fn add_result(
         &mut self,
+        id: usize,
         set: ResultSet,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.results.sets.push(Arc::new(set));
-        if self.results.sets.len() == 1 {
-            self.results.tab = Tab::Results;
-            self.show_result(0, window, cx);
+        let Some(query) = self.query_by_id(id) else {
+            return;
+        };
+        query.results.sets.push(Arc::new(set));
+        if query.results.sets.len() == 1 {
+            query.results.tab = Tab::Results;
+            self.show_result(id, 0, window, cx);
         }
     }
 
-    pub(super) fn show_result(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(set) = self.results.sets.get(at).cloned() else {
+    pub(super) fn show_result(
+        &mut self,
+        id: usize,
+        at: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.weak_entity();
+        let Some(query) = self.query_by_id(id) else {
             return;
         };
-        let grid = Grid::new(set, cx.weak_entity(), window);
-        self.results.shown = at;
-        self.results.grid = Some(cx.new(|cx| {
+        let Some(set) = query.results.sets.get(at).cloned() else {
+            return;
+        };
+        let grid = Grid::new(set, view, window);
+        query.results.shown = at;
+        query.results.grid = Some(cx.new(|cx| {
             TableState::new(grid, window, cx)
                 .cell_selectable(true)
                 .row_header(false)
@@ -384,7 +415,7 @@ impl DatabaseView {
     }
 
     fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(grid) = self.results.grid.clone() else {
+        let Some(grid) = self.query().results.grid.clone() else {
             return;
         };
         grid.update(cx, |grid, cx| {
@@ -394,46 +425,9 @@ impl DatabaseView {
         });
     }
 
-    /// UTF-8 with its mark: Excel reads accents wrong without it.
-    pub(super) fn export_csv(
-        &mut self,
-        set: Arc<ResultSet>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let picked = cx.prompt_for_new_path(&self.folder(), Some("results.csv"));
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = picked.await else {
-                return;
-            };
-            let (path, written) = cx
-                .background_executor()
-                .spawn(async move {
-                    let written = std::fs::write(&path, format!("\u{feff}{}", set.csv()));
-                    (path.display().to_string(), written)
-                })
-                .await;
-            let _ = this.update_in(cx, |_, window, cx| {
-                let note = match written {
-                    Ok(()) => Notification::success(
-                        i18n::Message::with("Saved {path}", [("{path}", path)]).render(),
-                    ),
-                    Err(error) => Notification::warning(
-                        i18n::Message::with(
-                            "Couldn't save {path}: {error}",
-                            [("{path}", path), ("{error}", error.to_string())],
-                        )
-                        .render(),
-                    ),
-                };
-                window.push_notification(note, cx);
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn render_results(&self, cx: &mut Context<Self>) -> Div {
-        let results = &self.results;
+        let query = self.query();
+        let results = &query.results;
         let view = cx.weak_entity();
         let tabs = ui::segmented(
             "database-results-tabs",
@@ -441,7 +435,7 @@ impl DatabaseView {
             TABS.iter().position(|tab| *tab == results.tab),
             move |at, _, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    this.results.tab = TABS[*at];
+                    this.query_mut().results.tab = TABS[*at];
                     cx.notify();
                 });
             },
@@ -454,7 +448,7 @@ impl DatabaseView {
                     .on_action(cx.listener(Self::copy_cell))
                     .child(DataTable::new(grid).xsmall().bordered(false))
                     .into_any_element(),
-                None if self.run.is_some() => hint(t("Waiting for results…")).into_any_element(),
+                None if query.is_running() => hint(t("Waiting for results…")).into_any_element(),
                 None if results.finished.is_some() => {
                     hint(t("The script returned no rows.")).into_any_element()
                 }
@@ -480,15 +474,27 @@ impl DatabaseView {
                     .child(tabs)
                     .when(results.tab == Tab::Results, |d| {
                         d.children(self.render_picker(cx))
-                    }),
+                    })
+                    .child(div().flex_1())
+                    .child(self.render_status())
+                    .child(self.render_share(cx)),
             )
-            .child(div().flex_1().min_h_0().px_2().child(body))
-            .child(self.render_status())
+            .child(
+                div().flex_1().min_h_0().px_3().pb_2().child(
+                    div()
+                        .size_full()
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .bg(ui::well())
+                        .child(body),
+                ),
+            )
     }
 
     /// Which result of several, and what of it is missing.
     fn render_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let results = &self.results;
+        let id = self.query().id;
+        let results = &self.query().results;
         let set = results.sets.get(results.shown)?;
         let label = |at: usize, rows: usize| {
             t("Result {at} of {count}")
@@ -516,7 +522,7 @@ impl DatabaseView {
                                 .checked(at == shown)
                                 .on_click(move |_, window, cx| {
                                     let _ = view.update(cx, |this, cx| {
-                                        this.show_result(at, window, cx);
+                                        this.show_result(id, at, window, cx);
                                     });
                                 }),
                         )
@@ -545,7 +551,7 @@ impl DatabaseView {
             .rounded_md()
             .font_family(ui::mono())
             .text_size(ui::code_rems(12.));
-        match self.results.messages.get(at) {
+        match self.query().results.messages.get(at) {
             None => row.into_any_element(),
             Some(Entry::Affected(rows)) => row
                 .text_color(ui::muted())
@@ -573,67 +579,67 @@ impl DatabaseView {
         }
     }
 
+    /// How the last run went, or goes.
     fn render_status(&self) -> Div {
-        let results = &self.results;
+        let query = self.query();
+        let results = &query.results;
         let bar = h_flex()
+            .debug_selector(|| "database-status".into())
             .flex_none()
-            .px_3()
-            .py_1()
-            .gap_3()
-            .overflow_hidden()
+            .gap_2()
             .text_xs()
             .text_color(ui::muted());
-        let bar = if let Some(run) = &self.run {
+        let bar = if let Some(run) = &query.run {
             let seconds = run.started.elapsed().as_secs() * 1000;
-            bar.child(
-                h_flex()
-                    .gap_1p5()
-                    .child(Spinner::new().xsmall())
-                    .child(t(if run.stopping {
-                        "Stopping…"
-                    } else {
-                        "Running…"
-                    }))
-                    .child(ui::each_second()),
-            )
-            .child(ui::format_duration(seconds))
+            bar.child(Spinner::new().xsmall())
+                .child(t(if run.stopping {
+                    "Stopping…"
+                } else {
+                    "Running…"
+                }))
+                .child(ui::format_duration(seconds))
+                .child(ui::each_second())
         } else if let Some(finished) = &results.finished {
-            let (icon, tone, text) = if finished.cancelled {
-                (IconName::Ban, ui::warning(), "Cancelled")
+            let (icon, tone) = if finished.cancelled {
+                (IconName::Ban, ui::warning())
             } else if finished.failed {
-                (IconName::CircleAlert, ui::danger(), "Finished with errors")
+                (IconName::CircleAlert, ui::danger())
             } else {
-                (IconName::CircleCheck, ui::success(), "Finished")
+                (IconName::CircleCheck, ui::success())
             };
-            bar.child(
-                h_flex()
-                    .gap_1p5()
-                    .text_color(tone)
-                    .child(Icon::new(icon).xsmall())
-                    .child(t(text)),
-            )
-            .child(ui::format_duration(finished.elapsed.as_millis() as u64))
+            bar.child(Icon::new(icon).xsmall().text_color(tone))
+                .child(outcome(finished, results))
         } else {
             bar
         };
-        bar.when(!results.sets.is_empty(), |bar| {
-            bar.child(rows_label(results.rows()))
-        })
-        .when(self.has_open_transaction(), |bar| {
+        bar.when(query.open_transaction, |bar| {
             let what = t("COMMIT to keep the changes or ROLLBACK to undo them");
             bar.child(
-                div()
+                ui::chip(t("Open transaction"), ui::warning())
                     .id("database-open-transaction")
                     .debug_selector(|| "database-open-transaction".into())
                     .flex_none()
-                    .text_color(ui::warning())
-                    .child(t("Open transaction"))
                     .tooltip(move |window, cx| ui::tooltip(what).build(window, cx)),
             )
         })
-        .child(div().flex_1())
-        .when_some(self.link.session(), |bar, session| {
-            bar.child(div().truncate().child(session.database.clone()))
-        })
     }
+}
+
+/// "10 rows · 0.04 s"
+pub(super) fn outcome(finished: &Finished, results: &Results) -> String {
+    let rows = (!results.sets.is_empty()).then(|| rows_label(results.rows()));
+    let ended = if finished.cancelled {
+        Some(t("Cancelled"))
+    } else if finished.failed {
+        Some(t("Finished with errors"))
+    } else {
+        rows.is_none().then(|| t("Finished"))
+    };
+    let elapsed = if finished.elapsed.as_secs() < 60 {
+        format!("{:.2} s", finished.elapsed.as_secs_f32())
+    } else {
+        ui::format_duration(finished.elapsed.as_millis() as u64)
+    };
+    let parts = [ended.map(str::to_owned), rows, Some(elapsed)];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }

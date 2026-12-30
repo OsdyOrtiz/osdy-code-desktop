@@ -11,8 +11,8 @@ use gpui_kit::*;
 
 use crate::features::workspace::{
     ClosePane, CloseTab, FocusNextPane, FocusPrevPane, NewBrowserCard, NewBrowserTab, NewCanvasTab,
-    NewDatabaseTab, NewTab, NewTerminalTab, NextTab, PrevTab, Quit, ReopenClosed, SplitDown,
-    SplitRight, TilePane, ToggleSidebar, Workspace,
+    NewTab, NewTerminalTab, NextTab, PrevTab, Quit, ReopenClosed, SplitDown, SplitRight, TilePane,
+    ToggleSidebar, Workspace,
 };
 use crate::{
     features::app_update, features::files, features::session, features::workspace,
@@ -272,6 +272,8 @@ fn bind_keys(cx: &mut App) {
             Some(session::CONTEXT),
         ),
         KeyBinding::new(key!("n"), session::NewSession, Some(session::CONTEXT)),
+        // ⌘⇧D, or Ctrl+Shift+D, splits.
+        KeyBinding::new(key!("shift-l"), workspace::OpenDatabase, None),
         KeyBinding::new(key!("k"), workspace::OpenPalette, None),
         KeyBinding::new(key!("o"), workspace::OpenExplorer, None),
         KeyBinding::new(workspaces, workspace::OpenWorkspaces, None),
@@ -302,7 +304,6 @@ pub(crate) fn set_menus(cx: &mut App) {
                 MenuItem::action(t("New Canvas Tab"), NewCanvasTab),
                 MenuItem::action(t("New browser tab"), NewBrowserTab),
                 MenuItem::action(t("New Browser Card"), NewBrowserCard),
-                MenuItem::action(t("New database tab"), NewDatabaseTab),
                 MenuItem::action(t("New Pane (Tiled)"), TilePane),
                 MenuItem::action(t("Split Right"), SplitRight),
                 MenuItem::action(t("Split Down"), SplitDown),
@@ -311,6 +312,7 @@ pub(crate) fn set_menus(cx: &mut App) {
                 MenuItem::action(t("Reopen Closed Pane"), ReopenClosed),
                 MenuItem::separator(),
                 MenuItem::action(t("Toggle Sidebar"), ToggleSidebar),
+                MenuItem::action(t("Database"), workspace::OpenDatabase),
                 MenuItem::action(t("Configuration…"), workspace::OpenSettings),
                 MenuItem::action(t("Osdy Pal"), workspace::OpenOsdyPal),
                 MenuItem::separator(),

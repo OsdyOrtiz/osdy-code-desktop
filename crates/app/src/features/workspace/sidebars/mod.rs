@@ -176,8 +176,7 @@ fn saved_title_in(pane: &SavedPane, language: gentle_core::i18n::Language) -> Sh
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string())
     };
-    let script = pane.database.as_ref().and_then(|saved| saved.file.as_ref());
-    if let Some(path) = pane.path.as_ref().or(script) {
+    if let Some(path) = &pane.path {
         return name(path).into();
     }
     let kind = match pane.kind {
@@ -188,7 +187,6 @@ fn saved_title_in(pane: &SavedPane, language: gentle_core::i18n::Language) -> Sh
         PaneKind::Canvas => "Canvas",
         PaneKind::Office => "Osdy Office",
         PaneKind::Browser => "Browser",
-        PaneKind::Database => "Database",
     };
     format!(
         "{} · {}",

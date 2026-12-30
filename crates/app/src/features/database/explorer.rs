@@ -5,17 +5,17 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use async_channel::Receiver;
 use gentle_core::i18n::Language;
-use gentle_core::sql::batches::split;
 use gentle_core::sql::catalog::{self, Action, Children, Folder, Kind, Node, Script};
+use gentle_core::sql::results::ResultSet;
 use gentle_core::sql::scripts::Securable;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
-use super::DatabaseView;
-use super::driver::{Driver, Event, Problem};
+use super::driver::{self, Driver, Event, Problem};
 use super::forms::Form;
-use super::view::warn;
+use super::view::{DatabaseView, warn};
 use crate::shared::i18n::{Message, language, sync_placeholder, t};
 
 mod render;
@@ -28,12 +28,12 @@ actions!(
 );
 
 const CONTEXT: &str = "GentleDatabaseExplorer";
-/// The column's limits: px, and its share of the pane.
+/// The column's limits: px, and its share of the screen.
 const MIN_WIDTH: f32 = 180.;
 const MAX_SHARE: f32 = 0.6;
-/// Under this width, in px at 100 %, the pane starts without the column.
+/// Under this width, in px at 100 %, the screen starts without the column.
 const NARROW: f32 = 640.;
-const FILTER: &str = "Filter";
+const FILTER: &str = "Filter objects";
 
 pub(super) fn bind_keys(cx: &mut App) {
     let context = Some(CONTEXT);
@@ -131,9 +131,8 @@ pub(super) struct Explorer {
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     width: Pixels,
-    /// The person's choice; until then, as the pane's width allows.
+    /// The person's choice; until then, as the screen's width allows.
     shown: Option<bool>,
-    narrow: bool,
     _filtered: Subscription,
 }
 
@@ -150,9 +149,8 @@ impl Explorer {
             filter_language: language(),
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
-            width: px(240.),
+            width: px(260.),
             shown: None,
-            narrow: false,
             _filtered: cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.update_tree(cx);
@@ -160,6 +158,10 @@ impl Explorer {
             }),
             filter,
         }
+    }
+
+    pub(super) fn width(&self) -> Pixels {
+        self.width
     }
 
     pub(super) fn sync_language(&mut self, window: &mut Window, cx: &mut App) {
@@ -325,7 +327,7 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
 }
 
 impl DatabaseView {
-    /// The pane connected: start over, with the databases open.
+    /// The view connected: start over, with the databases open.
     pub(super) fn open_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_explorer();
         let explorer = &mut self.explorer;
@@ -338,14 +340,14 @@ impl DatabaseView {
         self.connect_explorer(cx);
     }
 
-    /// The pane's connection ended, and with it the explorer's.
+    /// The view disconnected, and with it the explorer.
     pub(super) fn close_explorer(&mut self) {
         self.explorer.link = None;
         self.explorer.trouble = None;
         self.explorer.branches.clear();
     }
 
-    /// Never by itself after a failure: only the pane or the person asks.
+    /// Never by itself after a failure: only the view or the person asks.
     fn connect_explorer(&mut self, cx: &mut Context<Self>) {
         let Some((driver, events)) = self.dial_again() else {
             return;
@@ -604,10 +606,24 @@ impl DatabaseView {
         .detach();
     }
 
-    /// On the editor's connection, whose end of the run updates the header.
+    /// What `sql` answers on the explorer's connection, opened again if it was
+    /// lost.
+    pub(super) fn ask_explorer(
+        &mut self,
+        sql: String,
+        cx: &mut Context<Self>,
+    ) -> Option<Receiver<Result<ResultSet, driver::Message>>> {
+        if self.explorer.link.is_none() {
+            self.connect_explorer(cx);
+        }
+        let (driver, _) = self.explorer.link.as_ref()?;
+        Some(driver.query(sql))
+    }
+
+    /// In the query that is shown.
     fn use_database(&mut self, node: &Node, cx: &mut Context<Self>) {
         if let Some(sql) = node.use_script() {
-            self.send(split(&sql), 0, cx);
+            self.change_database(self.query().id, &sql, cx);
         }
     }
 }

@@ -408,7 +408,6 @@ mod tests {
         let saved = |kind, cwd, path| SavedTab {
             layout: PaneTree::Leaf(SavedPane {
                 browser: None,
-                database: None,
                 kind,
                 cwd,
                 path,
@@ -475,6 +474,7 @@ mod tests {
                     agent_worktrees: HashMap::new(),
                     next_id: 3,
                     overlay: None,
+                    database: Default::default(),
                     web_shown: Default::default(),
                     sidebar: None,
                     sidebar_visible: false,

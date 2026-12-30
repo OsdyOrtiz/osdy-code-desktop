@@ -24,7 +24,7 @@ use self::permissions::Permissions;
 use self::restore::Restore;
 use self::runner::open;
 use self::user::{CreateUser, User};
-use super::DatabaseView;
+use super::view::DatabaseView;
 
 /// What a form is about, chosen in the object explorer.
 #[derive(Debug, Clone, PartialEq)]

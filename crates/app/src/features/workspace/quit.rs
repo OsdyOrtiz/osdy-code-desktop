@@ -1,8 +1,8 @@
 //! Quitting (⌘Q / Ctrl+Q, the menu, the window's close button) asks first
 //! when it would interrupt work ([`Running`]): agents at work or waiting
 //! for an answer, subagents, background jobs, commands running in
-//! terminals, scripts running or transactions open in a database, unsaved
-//! files. Otherwise the app quits at once, as before.
+//! terminals, scripts running or transactions open in the Database screen,
+//! unsaved files. Otherwise the app quits at once, as before.
 
 use std::collections::HashSet;
 
@@ -18,9 +18,16 @@ struct Asking(bool);
 impl Global for Asking {}
 
 impl Workspace {
-    /// What quitting now would interrupt or lose, in every workspace.
+    /// What quitting now would interrupt or lose, in every workspace and in the
+    /// Database screen.
     fn running_work(&self, cx: &App) -> Running {
-        let mut running = Running::default();
+        let database = self.database.work(cx);
+        let mut running = Running {
+            queries: database.running,
+            transactions: database.transactions,
+            unsaved: database.unsaved,
+            ..Running::default()
+        };
         let mut seen_agents = HashSet::new();
         for (&id, pane) in &self.panes {
             if pane
@@ -35,11 +42,6 @@ impl Workspace {
                 && terminal.read(cx).running_command()
             {
                 running.terminals += 1;
-            }
-            if let Some(view) = self.database_view(id) {
-                let view = view.read(cx);
-                running.queries += usize::from(view.is_running());
-                running.transactions += usize::from(view.has_open_transaction());
             }
             if let Some(agent) = self.closing_agent(id, cx)
                 && seen_agents.insert(agent.entity_id())

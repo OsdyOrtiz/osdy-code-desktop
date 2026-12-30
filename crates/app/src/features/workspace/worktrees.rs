@@ -2,20 +2,10 @@
 
 use gentle_core::git::refs::worktree_index;
 
-use super::panes::Closing;
 use super::*;
 use crate::features::files::Text;
 use crate::features::git::{self, WorktreeRemoval};
 use crate::features::worktrees::WorktreeEvent;
-
-/// What closing a pane would stop or undo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Work {
-    Agent,
-    /// Running in a database.
-    Script,
-    Transaction,
-}
 
 impl Workspace {
     pub(crate) fn open_create_worktree(
@@ -88,7 +78,7 @@ impl Workspace {
             && tabs
                 .iter()
                 .flat_map(|&(space, index)| self.spaces[space].tabs[index].leaves())
-                .all(|id| self.work_at_stake([id], cx).is_empty())
+                .all(|id| self.busy_agent_title(id, cx).is_none())
     }
 
     pub(crate) fn close_remote_worktree_tabs(
@@ -216,32 +206,6 @@ impl Workspace {
             .is_empty()
     }
 
-    /// What closing `leaves` would stop or undo, pane by pane.
-    pub(super) fn work_at_stake(
-        &self,
-        leaves: impl IntoIterator<Item = PaneId>,
-        cx: &App,
-    ) -> Vec<(PaneId, Work)> {
-        let mut found = Vec::new();
-        for id in leaves {
-            let works = [
-                (Work::Agent, self.busy_agent_title(id, cx).is_some()),
-                (Work::Script, !self.query_titles([id], cx).is_empty()),
-                (
-                    Work::Transaction,
-                    !self.transaction_titles([id], cx).is_empty(),
-                ),
-            ];
-            found.extend(
-                works
-                    .into_iter()
-                    .filter(|(_, on)| *on)
-                    .map(|(work, _)| (id, work)),
-            );
-        }
-        found
-    }
-
     fn confirm_worktree_removal(
         &mut self,
         view: Entity<WorktreeView>,
@@ -254,20 +218,12 @@ impl Workspace {
         let Some((preview, _)) = view.read(cx).removal() else {
             return;
         };
-        let leaves: Vec<_> = self
+        let (warned, titles): (Vec<_>, Vec<_>) = self
             .worktree_removal_tabs(preview)
             .into_iter()
             .flat_map(|(space, index)| self.spaces[space].tabs[index].leaves())
-            .collect();
-        let warned = self.work_at_stake(leaves.clone(), cx);
-        let stops = Closing {
-            busy: (leaves.iter())
-                .filter_map(|id| self.busy_agent_title(*id, cx))
-                .collect(),
-            queries: self.query_titles(leaves.clone(), cx),
-            transactions: self.transaction_titles(leaves, cx),
-            ..Closing::default()
-        };
+            .filter_map(|id| self.busy_agent_title(id, cx).map(|title| (id, title)))
+            .unzip();
         let remove = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             if this.is_worktree_overlay(&view) {
                 this.remove_reviewed_worktree(
@@ -280,10 +236,10 @@ impl Workspace {
                 );
             }
         };
-        if stops.is_empty() {
+        if titles.is_empty() {
             remove(self, window, cx);
         } else {
-            self.confirm_close(stops, window, cx, remove);
+            self.confirm_close(Vec::new(), titles, window, cx, remove);
         }
     }
 
@@ -292,7 +248,7 @@ impl Workspace {
         view: Entity<WorktreeView>,
         (root, path): (PathBuf, PathBuf),
         delete_branch: bool,
-        warned: Vec<(PaneId, Work)>,
+        warned: Vec<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -343,24 +299,15 @@ impl Workspace {
                     });
                     return false;
                 }
-                let leaves = tabs
+                let newly_busy = tabs
                     .iter()
-                    .flat_map(|&(space, index)| this.spaces[space].tabs[index].leaves());
-                let new = this.work_at_stake(leaves, cx);
-                let new = new.into_iter().find(|work| !warned.contains(work));
-                if let Some((_, work)) = new {
+                    .flat_map(|&(space, index)| this.spaces[space].tabs[index].leaves())
+                    .any(|id| !warned.contains(&id) && this.busy_agent_title(id, cx).is_some());
+                if newly_busy {
                     this.show_worktree_removal(&view, preview, cx);
                     view.update(cx, |view, cx| {
                         view.fail(
-                            t(match work {
-                                Work::Agent => {
-                                    "An agent started working. Review the tabs and try again."
-                                }
-                                Work::Script | Work::Transaction => {
-                                    "A database tab has new work: a script running or a transaction open. Review the tabs and try again."
-                                }
-                            })
-                            .into(),
+                            t("An agent started working. Review the tabs and try again.").into(),
                             cx,
                         )
                     });

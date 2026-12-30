@@ -1,4 +1,4 @@
-//! The pane's script: its editor, the `.sql` file it is saved in and running
+//! A query's script: its editor, the `.sql` file it is saved in and running
 //! it, with the question before a dangerous one.
 
 use std::path::{Path, PathBuf};
@@ -15,7 +15,8 @@ use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::driver::OnError;
-use super::view::{DatabaseEvent, DatabaseView, Link, Run, RunScript, SaveScript};
+use super::query::Run;
+use super::view::{DatabaseView, Link, RunScript, SaveScript, ViewEvent};
 use crate::features::files::atomic_write;
 use crate::shared::i18n::{Message, t};
 use crate::shared::ui;
@@ -101,7 +102,9 @@ pub(super) struct Script {
 }
 
 impl Script {
+    /// Of the query `id`.
     pub(super) fn new(
+        id: usize,
         text: String,
         file: Option<PathBuf>,
         encoding: Encoding,
@@ -122,9 +125,11 @@ impl Script {
             encoding,
             unsaved: false,
             saving: false,
-            _changes: cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.script.refresh_unsaved(cx);
+            _changes: cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(query) = this.query_by_id(id)
+                {
+                    query.script.refresh_unsaved(cx);
                     cx.notify();
                 }
             }),
@@ -183,14 +188,16 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.run.is_some() {
+        let query = self.query();
+        if query.run.is_some() {
             return;
         }
-        let Link::On { connection, .. } = &self.link else {
+        let (Link::On { connection, .. }, Some(_)) = (&self.link, query.driver()) else {
             let note = Notification::info(t("Connect to a server to run the script."));
             return window.push_notification(note, cx);
         };
-        let (sql, first) = self.script.to_run(cx);
+        let id = query.id;
+        let (sql, first) = query.script.to_run(cx);
         let batches = split(&sql);
         if batches.is_empty() {
             return;
@@ -198,50 +205,48 @@ impl DatabaseView {
         let findings = guard::findings(&sql);
         let writes = connection.production && guard::writes(&sql);
         if findings.is_empty() && !writes {
-            self.send(batches, first, cx);
+            self.send(id, batches, first, cx);
         } else {
-            self.ask_to_run(batches, first, &findings, writes, window, cx);
+            self.ask_to_run(id, (batches, first), &findings, writes, window, cx);
         }
     }
 
-    pub(super) fn send(&mut self, batches: Vec<Batch>, first: usize, cx: &mut Context<Self>) {
-        let Link::On { driver, .. } = &self.link else {
+    fn send(&mut self, id: usize, batches: Vec<Batch>, first: usize, cx: &mut Context<Self>) {
+        let Some(query) = self.query_by_id(id) else {
             return;
         };
-        if self.run.is_some() {
+        let Some(driver) = query.driver().filter(|_| query.run.is_none()) else {
             return;
-        }
+        };
         driver.run(batches, OnError::Continue);
-        self.run = Some(Run {
+        query.run = Some(Run {
             started: Instant::now(),
             first,
             stopping: false,
+            switching: false,
         });
-        self.results.clear();
+        query.results.clear();
+        cx.emit(ViewEvent::Changed);
         cx.notify();
     }
 
     /// Enter and Esc cancel: only the danger button runs it.
     fn ask_to_run(
         &mut self,
-        batches: Vec<Batch>,
-        first: usize,
+        id: usize,
+        (batches, first): (Vec<Batch>, usize),
         findings: &[Finding],
         writes: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Link::On {
-            connection,
-            session,
-            ..
-        } = &self.link
-        else {
+        let Link::On { connection, .. } = &self.link else {
             return;
         };
+        let database = self.query().database.clone().unwrap_or_default();
         let place = t("Server {server}, database {database}.")
             .replace("{server}", &connection.server)
-            .replace("{database}", &session.database);
+            .replace("{database}", &database);
         let mut lines = Vec::new();
         if writes {
             lines.push(
@@ -258,7 +263,7 @@ impl DatabaseView {
         let default = cancel.clone();
         let this = cx.weak_entity();
         let send: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
-            let _ = this.update(cx, |this, cx| this.send(batches.clone(), first, cx));
+            let _ = this.update(cx, |this, cx| this.send(id, batches.clone(), first, cx));
         });
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (send, by_key, run) = (send.clone(), send.clone(), run.clone());
@@ -309,8 +314,9 @@ impl DatabaseView {
     }
 
     pub(super) fn stop_script(&mut self, cx: &mut Context<Self>) {
-        if let (Link::On { driver, .. }, Some(run)) = (&self.link, &mut self.run) {
-            driver.cancel();
+        let query = self.query_mut();
+        if let (Some(link), Some(run)) = (&query.link, &mut query.run) {
+            link.driver.cancel();
             run.stopping = true;
             cx.notify();
         }
@@ -318,12 +324,13 @@ impl DatabaseView {
 
     /// Show the cursor at the start of the editor's 0-based `line`.
     pub(super) fn go_to_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.script.editor.update(cx, |editor, cx| {
+        let editor = self.query().script.editor.clone();
+        editor.update(cx, |editor, cx| {
             editor.set_cursor_position(Position::new(line as u32, 0), window, cx);
         });
     }
 
-    /// Put `sql` in the editor, selected so that Run runs only it. What the
+    /// Put `sql` in the shown query, selected so that Run runs only it. What the
     /// editor had stays above, in its own batch: nothing is ever replaced.
     pub(super) fn insert_script(
         &mut self,
@@ -332,8 +339,9 @@ impl DatabaseView {
         cx: &mut Context<Self>,
     ) {
         self.picking = false;
-        let blank = self.script.is_blank(cx);
-        self.script.editor.update(cx, |editor, cx| {
+        let script = &self.query().script;
+        let (blank, editor) = (script.is_blank(cx), script.editor.clone());
+        editor.update(cx, |editor, cx| {
             let mut text = String::new();
             if !blank {
                 text = editor.text().to_string();
@@ -352,11 +360,12 @@ impl DatabaseView {
 
     /// Where a file dialog starts.
     pub(super) fn folder(&self) -> PathBuf {
-        let file = self.script.file.as_deref();
+        let file = self.query().script.file.as_deref();
         file.and_then(Path::parent).unwrap_or(&self.cwd).into()
     }
 
     pub(super) fn open_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.query().id;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -368,7 +377,9 @@ impl DatabaseView {
                 return;
             };
             if let Some(path) = paths.into_iter().next() {
-                let _ = this.update_in(cx, |this, window, cx| this.load_script(path, window, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.load_script(id, path, window, cx);
+                });
             }
         })
         .detach();
@@ -376,6 +387,7 @@ impl DatabaseView {
 
     pub(super) fn load_script(
         &mut self,
+        id: usize,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -389,8 +401,16 @@ impl DatabaseView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match read {
-                Ok((text, encoding)) => this.show_script(path, text, encoding, window, cx),
+                Ok((text, encoding)) => this.show_script(id, path, (text, encoding), window, cx),
                 Err(error) => {
+                    // What it had, or was restored with, isn't there any more.
+                    if let Some(query) = this.query_by_id(id)
+                        && query.script.file.as_ref() == Some(&path)
+                    {
+                        query.script.file = None;
+                        query.script.refresh_unsaved(cx);
+                        cx.notify();
+                    }
                     let text = Message::with(
                         "Couldn't open {path}: {error}",
                         [("{path}", path.display().to_string()), ("{error}", error)],
@@ -406,18 +426,21 @@ impl DatabaseView {
     /// counts too.
     fn show_script(
         &mut self,
+        id: usize,
         path: PathBuf,
-        text: String,
-        encoding: Encoding,
+        read: (String, Encoding),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.script.unsaved {
-            return self.replace_script(path, text, encoding, window, cx);
+        let Some(query) = self.query_by_id(id) else {
+            return;
+        };
+        if !query.script.unsaved {
+            return self.replace_script(id, path, read, window, cx);
         }
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, path, text) = (this.clone(), path.clone(), text.clone());
+            let (this, path, read) = (this.clone(), path.clone(), read.clone());
             alert
                 .title(t("Discard the unsaved script?"))
                 .description(t("Opening another file replaces it."))
@@ -427,7 +450,7 @@ impl DatabaseView {
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        this.replace_script(path.clone(), text.clone(), encoding, window, cx);
+                        this.replace_script(id, path.clone(), read.clone(), window, cx);
                     });
                     true
                 })
@@ -436,16 +459,19 @@ impl DatabaseView {
 
     fn replace_script(
         &mut self,
+        id: usize,
         path: PathBuf,
-        text: String,
-        encoding: Encoding,
+        (text, encoding): (String, Encoding),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.script = Script::new(text, Some(path), encoding, window, cx);
-        self.picking = false;
-        cx.emit(DatabaseEvent::Changed);
-        cx.notify();
+        let script = Script::new(id, text, Some(path), encoding, window, cx);
+        if let Some(query) = self.query_by_id(id) {
+            query.script = script;
+            self.picking = false;
+            cx.emit(ViewEvent::Changed);
+            cx.notify();
+        }
     }
 
     pub(super) fn save_script(
@@ -454,32 +480,46 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.script.editor.read(cx).text();
-        if self.script.saving || (self.script.file.is_some() && *text == self.script.saved) {
+        let folder = self.folder();
+        let query = self.query_mut();
+        let (id, script) = (query.id, &mut query.script);
+        let text = script.editor.read(cx).text();
+        if script.saving || (script.file.is_some() && *text == script.saved) {
             return;
         }
-        self.script.saving = true;
-        if let Some(path) = self.script.file.clone() {
-            return self.write_script(path, window, cx);
+        script.saving = true;
+        if let Some(path) = script.file.clone() {
+            return self.write_script(id, path, window, cx);
         }
-        let picked = cx.prompt_for_new_path(&self.folder(), Some("script.sql"));
+        let picked = cx.prompt_for_new_path(&folder, Some("script.sql"));
         cx.spawn_in(window, async move |this, cx| {
             let picked = picked.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let Ok(Ok(Some(path))) = picked else {
-                    this.script.saving = false;
+                    if let Some(query) = this.query_by_id(id) {
+                        query.script.saving = false;
+                    }
                     return;
                 };
-                this.write_script(path, window, cx);
+                this.write_script(id, path, window, cx);
             });
         })
         .detach();
     }
 
-    fn write_script(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.script.editor.read(cx).text().clone();
-        let encoding = self.script.encoding;
-        let editor = self.script.editor.entity_id();
+    fn write_script(
+        &mut self,
+        id: usize,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(query) = self.query_by_id(id) else {
+            return;
+        };
+        let text = query.script.editor.read(cx).text().clone();
+        let encoding = query.script.encoding;
+        let editor = query.script.editor.entity_id();
         cx.spawn_in(window, async move |this, cx| {
             let (path, text, written) = cx
                 .background_executor()
@@ -490,8 +530,14 @@ impl DatabaseView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // It may have been closed, or have another file, by now.
+                let script = (this.query_by_id(id))
+                    .map(|query| &mut query.script)
+                    .filter(|script| script.editor.entity_id() == editor);
                 if let Err(error) = written {
-                    this.script.saving = false;
+                    if let Some(script) = script {
+                        script.saving = false;
+                    }
                     let text = Message::with(
                         "Couldn't save {path}: {error}",
                         [
@@ -501,13 +547,12 @@ impl DatabaseView {
                     );
                     return window.push_notification(Notification::warning(text.render()), cx);
                 }
-                // Another file may have been opened meanwhile.
-                if this.script.editor.entity_id() == editor {
-                    this.script.saving = false;
-                    this.script.saved = text;
-                    this.script.file = Some(path);
-                    this.script.refresh_unsaved(cx);
-                    cx.emit(DatabaseEvent::Changed);
+                if let Some(script) = script {
+                    script.saving = false;
+                    script.saved = text;
+                    script.file = Some(path);
+                    script.refresh_unsaved(cx);
+                    cx.emit(ViewEvent::Changed);
                     cx.notify();
                 }
             });

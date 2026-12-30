@@ -8,28 +8,6 @@ use super::*;
 use crate::features::sessions::discovery::same_file;
 use crate::shared::i18n::t;
 
-/// What closing some panes loses or stops, as their titles.
-#[derive(Default)]
-pub(super) struct Closing {
-    /// Files and scripts with edits not yet saved.
-    pub(super) unsaved: Vec<SharedString>,
-    /// Agents working or waiting for an answer.
-    pub(super) busy: Vec<SharedString>,
-    /// Database panes with a script running.
-    pub(super) queries: Vec<SharedString>,
-    /// Database panes with a transaction open.
-    pub(super) transactions: Vec<SharedString>,
-}
-
-impl Closing {
-    pub(super) fn is_empty(&self) -> bool {
-        self.unsaved.is_empty()
-            && self.busy.is_empty()
-            && self.queries.is_empty()
-            && self.transactions.is_empty()
-    }
-}
-
 impl Workspace {
     /// The browser and Office occupy whole tabs, whether already there or incoming.
     fn allows_tiling(kinds: impl IntoIterator<Item = PaneKind>) -> bool {
@@ -569,7 +547,6 @@ impl Workspace {
             PaneKind::History => factories.history,
             PaneKind::Canvas => factories.canvas,
             PaneKind::Browser => factories.browser,
-            PaneKind::Database => factories.database,
             PaneKind::Office => factories.office,
             PaneKind::Agent => None,
         };
@@ -585,7 +562,6 @@ impl Workspace {
                                 PaneKind::Canvas => "Canvas",
                                 PaneKind::Office => "Osdy Office",
                                 PaneKind::Browser => "Browser",
-                                PaneKind::Database => "Database",
                                 _ => "Terminal",
                             }),
                         ),
@@ -726,23 +702,8 @@ impl Workspace {
                 },
             ));
         }
-        if let Ok(database) = pane.item.view.clone().downcast::<DatabaseView>() {
-            pane._subscriptions.push(cx.subscribe(
-                &database,
-                |this, _, event: &DatabaseEvent, cx| match event {
-                    DatabaseEvent::Changed => {
-                        this.refresh_titles(cx);
-                        this.schedule_save(cx);
-                    }
-                },
-            ));
-        }
         self.panes.insert(id, pane);
         id
-    }
-
-    pub(super) fn database_view(&self, id: PaneId) -> Option<Entity<DatabaseView>> {
-        self.panes.get(&id)?.item.view.clone().downcast().ok()
     }
 
     pub(super) fn terminal_view(&self, id: PaneId) -> Option<Entity<TerminalView>> {
@@ -803,8 +764,7 @@ impl Workspace {
             | PaneKind::History
             | PaneKind::Canvas
             | PaneKind::Office
-            | PaneKind::Browser
-            | PaneKind::Database => self.new_factory_pane(kind, target, window, cx),
+            | PaneKind::Browser => self.new_factory_pane(kind, target, window, cx),
         }
     }
 
@@ -941,17 +901,6 @@ impl Workspace {
                 }
                 id
             }
-            PaneKind::Database => {
-                PaneFactories::get(cx).database.as_ref()?;
-                // Its folder only starts the file dialogs: a missing one costs
-                // nothing.
-                let cwd = saved.cwd.clone();
-                let id = self.new_factory_pane_at(PaneKind::Database, cwd, &root, window, cx)?;
-                if let (Some(view), Some(saved)) = (self.database_view(id), &saved.database) {
-                    view.update(cx, |view, cx| view.restore(saved, window, cx));
-                }
-                id
-            }
             PaneKind::History => {
                 PaneFactories::get(cx).history.as_ref()?;
                 let cwd = opened_in(cx, window);
@@ -1058,7 +1007,15 @@ impl Workspace {
         self.normalize_browser_tab(space_index, tab_index);
     }
 
+    /// Show tab `index` of the shown workspace.
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_projects(cx);
+        self.select_tab(index, window, cx);
+    }
+
+    /// [`Self::activate`] without leaving the Database screen: what a tab that
+    /// closes by itself leaves selected.
+    pub(super) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let space_index = self.current;
         let Some(space) = self.current_space_mut() else {
             return;
@@ -1227,11 +1184,7 @@ impl Workspace {
             self.browser_view(*pane)
                 .is_some_and(|browser| browser.read(cx).manual_draft().is_dirty())
         });
-        if draft
-            || !self.unsaved_titles(leaves.clone(), cx).is_empty()
-            || !self.query_titles(leaves.clone(), cx).is_empty()
-            || !self.transaction_titles(leaves, cx).is_empty()
-        {
+        if draft || !self.unsaved_titles(leaves, cx).is_empty() {
             return Err(ErrorCode::NotReady);
         }
         self.close_built_tab(space, index, false, true, window, cx);
@@ -1286,9 +1239,12 @@ impl Workspace {
 
     /// Focus the active tab's focused pane, or the workspace's own root
     /// handle when there is no pane (an empty workspace): the root handle is
-    /// what keeps the window-level shortcuts reachable there.
+    /// what keeps the window-level shortcuts reachable there. While the Database
+    /// screen shows, what it shows.
     pub(super) fn focus_active(&self, window: &mut Window, cx: &mut App) {
-        if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
+        if let Some(screen) = self.database.screen() {
+            screen.update(cx, |screen, cx| screen.focus_content(window, cx));
+        } else if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
             pane.item.focus.focus(window, cx);
         } else {
             self.focus.focus(window, cx);
@@ -1296,6 +1252,7 @@ impl Workspace {
     }
 
     pub(super) fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_projects(cx);
         if let Some(tab) = self.tab_mut()
             && tab.state.contains(&pane)
         {
@@ -1308,7 +1265,7 @@ impl Workspace {
 
     /// The selected pane is only being viewed in an active, uncovered workspace.
     fn viewed_pane(&self, window: &Window) -> Option<PaneId> {
-        if window.is_window_active() && self.overlay.is_none() {
+        if window.is_window_active() && self.overlay.is_none() && !self.database.shown {
             self.focused_pane()
         } else {
             None
@@ -1673,58 +1630,13 @@ impl Workspace {
         cx: &mut Context<Self>,
         close: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let stops = self.closing([pane], cx);
-        if stops.is_empty() {
+        let unsaved = self.unsaved_titles([pane], cx);
+        let busy = self.busy_titles([pane], cx);
+        if unsaved.is_empty() && busy.is_empty() {
             close(self, window, cx);
         } else {
-            self.confirm_close(stops, window, cx, close);
+            self.confirm_close(unsaved, busy, window, cx, close);
         }
-    }
-
-    /// What closing `panes` loses or stops.
-    pub(super) fn closing(
-        &self,
-        panes: impl IntoIterator<Item = PaneId> + Clone,
-        cx: &App,
-    ) -> Closing {
-        Closing {
-            unsaved: self.unsaved_titles(panes.clone(), cx),
-            queries: self.query_titles(panes.clone(), cx),
-            transactions: self.transaction_titles(panes.clone(), cx),
-            busy: self.busy_titles(panes, cx),
-        }
-    }
-
-    /// Titles of the Database panes among `panes` with a script running.
-    pub(super) fn query_titles(
-        &self,
-        panes: impl IntoIterator<Item = PaneId>,
-        cx: &App,
-    ) -> Vec<SharedString> {
-        self.database_titles(panes, DatabaseView::is_running, cx)
-    }
-
-    /// Titles of the Database panes among `panes` with a transaction open.
-    pub(super) fn transaction_titles(
-        &self,
-        panes: impl IntoIterator<Item = PaneId>,
-        cx: &App,
-    ) -> Vec<SharedString> {
-        self.database_titles(panes, DatabaseView::has_open_transaction, cx)
-    }
-
-    fn database_titles(
-        &self,
-        panes: impl IntoIterator<Item = PaneId>,
-        which: fn(&DatabaseView) -> bool,
-        cx: &App,
-    ) -> Vec<SharedString> {
-        panes
-            .into_iter()
-            .filter_map(|id| self.database_view(id))
-            .filter(|view| which(view.read(cx)))
-            .map(|view| view.read(cx).title())
-            .collect()
     }
 
     /// Titles of the file panes among `panes` with edits not yet saved.
@@ -1788,17 +1700,12 @@ impl Workspace {
         (agent.busy() || agent.needs_you()).then(|| SharedString::from(agent.title()))
     }
 
-    /// "Close anyway?" for files with unsaved edits, agents at work, and
-    /// scripts running or transactions open in a database; `then` runs only on
-    /// confirm.
+    /// "Close anyway?" for files with unsaved edits and agents at work;
+    /// `then` runs only on confirm.
     pub(super) fn confirm_close(
         &mut self,
-        Closing {
-            unsaved,
-            busy,
-            queries,
-            transactions,
-        }: Closing,
+        unsaved: Vec<SharedString>,
+        busy: Vec<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -1811,23 +1718,6 @@ impl Workspace {
                 .join(", ")
         };
         let title = match (unsaved.len(), busy.len()) {
-            (0, 0) if queries.is_empty() => match transactions.as_slice() {
-                [_] => t("Close {names} with an open transaction?")
-                    .replace("{names}", &names(&transactions)),
-                all => t("Close {count} tabs with open transactions?")
-                    .replace("{count}", &all.len().to_string()),
-            },
-            (0, 0) if !transactions.is_empty() => {
-                t("Close with work running or unsaved?").to_string()
-            }
-            (0, 0) if queries.len() == 1 => {
-                t("Stop the script in {names} and close it?").replace("{names}", &names(&queries))
-            }
-            (0, 0) => t("Stop {count} scripts and close their tabs?")
-                .replace("{count}", &queries.len().to_string()),
-            _ if !queries.is_empty() || !transactions.is_empty() => {
-                t("Close with work running or unsaved?").to_string()
-            }
             (0, 1) => crate::shared::i18n::t("Stop {names} and close it?")
                 .replace("{names}", &names(&busy)),
             (0, n) => crate::shared::i18n::t("Stop {count} agents and close them?")
@@ -1855,27 +1745,11 @@ impl Workspace {
                 "{names} are working or waiting for your answer; closing stops them. The conversation is kept: {shortcut} reopens it."
             }).replace("{shortcut}", closed::REOPEN_KEY).replace("{names}", &names(&busy)));
         }
-        if !queries.is_empty() {
-            lines.push(t(if queries.len() == 1 {
-                "{names} is running a script in a database; closing stops it. What it already did outside a transaction stays."
-            } else {
-                "{names} are running scripts in a database; closing stops them. What they already did outside a transaction stays."
-            }).replace("{names}", &names(&queries)));
-        }
-        if !transactions.is_empty() {
-            lines.push(t(if transactions.len() == 1 {
-                "{names} has an open transaction in a database; closing undoes its changes. Run COMMIT first to keep them."
-            } else {
-                "{names} have open transactions in databases; closing undoes their changes. Run COMMIT first to keep them."
-            }).replace("{names}", &names(&transactions)));
-        }
         let description = lines.join(" ");
-        let ok = crate::shared::i18n::t(if !busy.is_empty() || !queries.is_empty() {
-            "Stop and close"
-        } else if !transactions.is_empty() {
-            "Close anyway"
-        } else {
+        let ok = crate::shared::i18n::t(if busy.is_empty() {
             "Close without saving"
+        } else {
+            "Stop and close"
         });
         let this = cx.entity().downgrade();
         let then = Rc::new(then);
@@ -2001,26 +1875,24 @@ impl Workspace {
                                 }
                                 this.close_tab_now_in_space(space, index, window, cx);
                             };
-                        let stops = Closing {
-                            busy: this.busy_titles([pane], cx),
-                            ..Closing::default()
-                        };
-                        if stops.is_empty() {
+                        let busy = this.busy_titles([pane], cx);
+                        if busy.is_empty() {
                             finish(this, window, cx);
                         } else {
-                            this.confirm_close(stops, window, cx, finish);
+                            this.confirm_close(Vec::new(), busy, window, cx, finish);
                         }
                     });
                 },
             );
             return;
         }
-        let stops = self.closing(leaves, cx);
-        if stops.is_empty() {
+        let unsaved = self.unsaved_titles(leaves.clone(), cx);
+        let busy = self.busy_titles(leaves, cx);
+        if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_now_in_space(space, index, window, cx);
         } else {
             let id = tab.id;
-            self.confirm_close(stops, window, cx, move |this, window, cx| {
+            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
                 // The tab may have moved while the dialog was open.
                 let index = this
                     .spaces
@@ -2135,7 +2007,7 @@ impl Workspace {
             self.announce_close(window, cx);
         }
         if space == self.current && !self.space().tabs.is_empty() {
-            self.activate(self.space().active, window, cx);
+            self.select_tab(self.space().active, window, cx);
         } else {
             // Closing the last tab leaves an empty workspace with no pane to
             // own the keyboard: keep the root handle focused so the
@@ -2192,7 +2064,6 @@ mod tests {
             path: None,
             session: Some(conversation),
             browser: None,
-            database: None,
         };
         let space = Space::new("shop".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -2227,92 +2098,6 @@ mod tests {
         });
     }
 
-    /// A Database pane is saved with its connection and file, comes back
-    /// without connecting, tiles like any other and asks before a close or a
-    /// quit stops its script; a phone can't close it then.
-    #[gpui::test]
-    fn a_database_pane_is_saved_and_a_running_script_asks_first(cx: &mut TestAppContext) {
-        use super::super::worktrees::Work;
-        use crate::features::database::tests::{leave_transaction_open, pane, start_running};
-        use crate::features::workspaces::SavedDatabase;
-        use crate::shared::pane::PaneFactories;
-        use gentle_core::remote::protocol::ErrorCode;
-
-        let name = format!("gs-database-pane-{:x}", getrandom::u64().unwrap());
-        let root = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&root).unwrap();
-        let dir = root.clone();
-        let space = Space::new("ventas".into(), root.clone());
-        let other = Space::new("otro".into(), root.clone());
-        let shown = std::rc::Rc::new(std::cell::Cell::new(None));
-        let handle = shown.clone();
-        with_workspace(cx, vec![space, other], 0, move |ws, window, cx| {
-            let folder = dir.clone();
-            let factories = PaneFactories::get(cx);
-            cx.set_global(PaneFactories {
-                database: Some(std::rc::Rc::new(move |_, window, cx| {
-                    pane(folder.clone(), window, cx)
-                })),
-                ..factories
-            });
-            let saved = SavedPane {
-                kind: PaneKind::Database,
-                cwd: dir.clone(),
-                path: None,
-                session: None,
-                browser: None,
-                database: Some(SavedDatabase {
-                    connection: Some("a1".into()),
-                    file: None,
-                }),
-            };
-            let id = ws
-                .restore_pane_in_space(0, &saved, std::iter::empty(), window, cx)
-                .unwrap();
-            assert_eq!(ws.saved_pane(id, cx).as_ref(), Some(&saved));
-            ws.push_pane_tab(id, window, cx);
-            assert!(ws.can_tile_current(Some(PaneKind::Terminal)));
-            assert!(ws.closing([id], cx).is_empty() && ws.may_close(window, cx));
-
-            let view = ws.database_view(id).unwrap();
-            // Running, or with a transaction that closing would undo.
-            for work in [Work::Script, Work::Transaction] {
-                view.update(cx, |view, _| match work {
-                    Work::Script => start_running(view),
-                    _ => leave_transaction_open(view),
-                });
-                // Told apart: agreeing to stop a script isn't agreeing to undo
-                // the transaction it leaves.
-                assert_eq!(ws.work_at_stake([id], cx), [(id, work)]);
-                assert!(!ws.closing([id], cx).is_empty());
-                ws.close_pane(id, window, cx);
-                assert!(window.has_active_dialog(cx));
-                window.close_all_dialogs(cx);
-                ws.close_tab(0, window, cx);
-                assert!(window.has_active_dialog(cx));
-                window.close_all_dialogs(cx);
-                assert!(!ws.may_close(window, cx));
-                window.close_all_dialogs(cx);
-                let scope = window.window_handle().window_id().as_u64();
-                let tab = ws.remote_workspaces(scope, cx)[0].tabs[0].clone();
-                assert!(tab.agents.is_empty() && tab.terminals.is_empty());
-                assert_eq!(
-                    ws.close_remote_tab(&tab.id, window, cx),
-                    Err(ErrorCode::NotReady)
-                );
-                assert!(ws.panes.contains_key(&id));
-            }
-            ws.confirm_delete_workspace(0, window, cx);
-            handle.set(Some(window.window_handle()));
-        });
-        let mut cx = gpui_kit::VisualTestContext::from_window(shown.get().unwrap(), cx);
-        cx.run_until_parked();
-        let warning =
-            crate::shared::i18n::t("1 transaction is open in a database and will be undone.");
-        assert!(cx.debug_bounds(warning).is_some());
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
     /// The phone can't see edits not yet saved on the desktop: a remote
     /// close keeps such a tab, and asks nothing on the desktop.
     #[gpui::test]
@@ -2334,7 +2119,6 @@ mod tests {
                 path: None,
                 session: None,
                 browser: None,
-                database: None,
             }),
             pinned: false,
             focused: 0,

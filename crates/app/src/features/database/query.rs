@@ -1,0 +1,379 @@
+//! A query: its script and results, on a connection of its own to the view's
+//! server, so that two run at once and a transaction belongs to one. Its
+//! current database is always the one the server says.
+
+use std::time::Instant;
+
+use async_channel::Receiver;
+use gentle_core::sql::batches::split;
+use gentle_core::sql::catalog::{self, Node};
+use gentle_core::sql::results::ResultSet;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::*;
+
+use super::driver::{Driver, Event, OnError};
+use super::results::{Entry, Results, Tab};
+use super::script::{Encoding, Script};
+use super::view::{DatabaseView, Trouble, ViewEvent};
+use crate::shared::i18n::t;
+
+/// The script that is running.
+pub(super) struct Run {
+    pub(super) started: Instant,
+    /// The editor's line its text started at.
+    pub(super) first: usize,
+    pub(super) stopping: bool,
+    /// It only changes the database: what the last script answered stays.
+    pub(super) switching: bool,
+}
+
+/// Dropping it closes the connection.
+pub(super) struct QueryLink {
+    pub(super) driver: Driver,
+    pub(super) connected: bool,
+    pub(super) _work: Task<()>,
+}
+
+pub(super) struct Query {
+    pub(super) id: usize,
+    /// Its name while it has no file.
+    number: usize,
+    pub(super) script: Script,
+    pub(super) results: Results,
+    pub(super) run: Option<Run>,
+    pub(super) link: Option<QueryLink>,
+    /// The one it is on or, without a connection, the one it will open in.
+    /// `None`: the login's.
+    pub(super) database: Option<String>,
+    /// Its last run left a transaction open.
+    pub(super) open_transaction: bool,
+    /// Why its connection ended, or didn't open.
+    pub(super) trouble: Option<Trouble>,
+}
+
+impl Query {
+    pub(super) fn new(
+        id: usize,
+        number: usize,
+        database: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<DatabaseView>,
+    ) -> Self {
+        Self {
+            id,
+            number,
+            script: Script::new(id, String::new(), None, Encoding::default(), window, cx),
+            results: Results::new(),
+            run: None,
+            link: None,
+            database,
+            open_transaction: false,
+            trouble: None,
+        }
+    }
+
+    /// The file's name, else "Query 1".
+    pub(super) fn name(&self) -> String {
+        match self.script.file.as_ref().and_then(|file| file.file_name()) {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => t("Query {number}").replace("{number}", &self.number.to_string()),
+        }
+    }
+
+    /// Whether a script runs in it: stopping a change of database loses
+    /// nothing.
+    pub(super) fn is_running(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| !run.switching)
+    }
+
+    /// Its driver, once connected.
+    pub(super) fn driver(&self) -> Option<&Driver> {
+        let link = self.link.as_ref().filter(|link| link.connected)?;
+        Some(&link.driver)
+    }
+
+    /// Whether it can be asked for something now.
+    pub(super) fn is_ready(&self) -> bool {
+        self.run.is_none() && self.driver().is_some()
+    }
+
+    pub(super) fn is_empty(&self, cx: &App) -> bool {
+        self.script.file.is_none() && self.script.is_blank(cx) && self.results.sets.is_empty()
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        self.link = None;
+        self.run = None;
+        self.open_transaction = false;
+        self.trouble = None;
+    }
+}
+
+/// `database` as the explorer reads one the login can open, whose script makes
+/// it the current one.
+fn open_node(database: &str) -> Option<Node> {
+    let mut row = ResultSet::default();
+    let text = |text: &str| Some(text.to_owned());
+    row.push(vec![None, text(database), text("ONLINE"), text("1")]);
+    let [databases, ..] = &catalog::root()[..] else {
+        return None;
+    };
+    databases.parse(&row).pop()
+}
+
+impl DatabaseView {
+    pub(super) fn query(&self) -> &Query {
+        &self.queries[self.active]
+    }
+
+    pub(super) fn query_mut(&mut self) -> &mut Query {
+        &mut self.queries[self.active]
+    }
+
+    pub(super) fn query_by_id(&mut self, id: usize) -> Option<&mut Query> {
+        self.queries.iter_mut().find(|query| query.id == id)
+    }
+
+    /// Add a query and show it; its id.
+    pub(super) fn push_query(
+        &mut self,
+        database: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let id = self.next_query;
+        self.next_query += 1;
+        let taken = |number| self.queries.iter().any(|query| query.number == number);
+        let number = (1..).find(|number| !taken(*number)).unwrap_or_default();
+        self.queries
+            .push(Query::new(id, number, database, window, cx));
+        self.active = self.queries.len() - 1;
+        id
+    }
+
+    /// A new query on the shown one's database.
+    pub(super) fn new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Behind the connections nobody would see it.
+        if self.picking {
+            return;
+        }
+        let database = self.query().database.clone();
+        let id = self.push_query(database, window, cx);
+        self.reconnect(id, window, cx);
+        self.focus_content(window, cx);
+        cx.emit(ViewEvent::Changed);
+        cx.notify();
+    }
+
+    pub(super) fn show_query(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = at.min(self.queries.len() - 1);
+        self.close_databases(window, cx);
+        self.focus_content(window, cx);
+        cx.emit(ViewEvent::Changed);
+        cx.notify();
+    }
+
+    /// The tab before or after the shown one, coming round.
+    pub(super) fn cycle_query(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.picking {
+            let count = self.queries.len();
+            let step = if forward { 1 } else { count - 1 };
+            self.show_query((self.active + step) % count, window, cx);
+        }
+    }
+
+    /// Asks first when it would lose, stop or undo something.
+    pub(super) fn close_query(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(query) = self.query_by_id(id) else {
+            return;
+        };
+        let mut lines = Vec::new();
+        if query.script.unsaved {
+            lines.push(t("Its script has changes that aren't saved."));
+        }
+        if query.is_running() {
+            lines.push(t("Its script is running and will stop."));
+            lines.push(t("What it already did outside a transaction stays."));
+        }
+        if query.open_transaction {
+            lines.push(t(
+                "Its open transaction is undone. Run COMMIT first to keep the changes.",
+            ));
+        }
+        if lines.is_empty() {
+            return self.close_query_now(id, window, cx);
+        }
+        let title = t("Close “{name}”?").replace("{name}", &query.name());
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title(title.clone())
+                .description(lines.join(" "))
+                .ok_text(t("Close anyway"))
+                .cancel_text(t("Cancel"))
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.close_query_now(id, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn close_query_now(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.queries.iter().position(|query| query.id == id) else {
+            return;
+        };
+        let closed = self.queries.remove(at);
+        if self.queries.is_empty() {
+            let id = self.push_query(closed.database, window, cx);
+            self.reconnect(id, window, cx);
+        }
+        let active = self.active - usize::from(at < self.active);
+        self.show_query(active, window, cx);
+    }
+
+    /// Give a query another connection to the view's server, if it has one.
+    pub(super) fn reconnect(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(opened) = self.dial_again() {
+            self.attach(id, opened, window, cx);
+        }
+    }
+
+    /// The query then follows the driver's events.
+    pub(super) fn attach(
+        &mut self,
+        id: usize,
+        (driver, events): (Driver, Receiver<Event>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let work = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let mut batch = vec![event];
+                while let Ok(event) = events.try_recv() {
+                    batch.push(event);
+                }
+                let alive = this.update_in(cx, |this, window, cx| {
+                    for event in batch {
+                        this.on_query_event(id, event, window, cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let Some(query) = self.query_by_id(id) else {
+            return;
+        };
+        query.disconnect();
+        query.link = Some(QueryLink {
+            driver,
+            connected: false,
+            _work: work,
+        });
+        cx.notify();
+    }
+
+    /// The query's connection opened in `database`: go on to the one it was
+    /// on.
+    pub(super) fn arrived(&mut self, id: usize, database: String, cx: &mut Context<Self>) {
+        let Some(query) = self.query_by_id(id) else {
+            return;
+        };
+        if let Some(link) = &mut query.link {
+            link.connected = true;
+        }
+        match query.database.clone().filter(|kept| *kept != database) {
+            Some(kept) => {
+                if let Some(sql) = open_node(&kept).and_then(|node| node.use_script()) {
+                    self.change_database(id, &sql, cx);
+                }
+            }
+            None => query.database = Some(database),
+        }
+    }
+
+    /// Run `USE` on the query's own connection. Its results and messages stay,
+    /// and so does the name until the server says another.
+    pub(super) fn change_database(&mut self, id: usize, sql: &str, cx: &mut Context<Self>) {
+        let Some(query) = self.query_by_id(id) else {
+            return;
+        };
+        let Some(driver) = query.driver().filter(|_| query.run.is_none()) else {
+            return;
+        };
+        driver.run(split(sql), OnError::Continue);
+        query.run = Some(Run {
+            started: Instant::now(),
+            first: 0,
+            stopping: false,
+            switching: true,
+        });
+        cx.notify();
+    }
+
+    fn on_query_event(
+        &mut self,
+        id: usize,
+        event: Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Event::Connected(session) = event {
+            return self.arrived(id, session.database, cx);
+        }
+        let Some(query) = self.query_by_id(id) else {
+            return;
+        };
+        match event {
+            Event::Connected(_) => {}
+            Event::Result(set) => self.add_result(id, set, window, cx),
+            Event::Affected(rows) => query.results.say(Entry::Affected(rows)),
+            Event::Message(mut message) => {
+                // The lines of a change of database aren't the editor's.
+                let first = match &query.run {
+                    Some(run) if run.switching => None,
+                    run => Some(run.as_ref().map_or(0, |run| run.first)),
+                };
+                message.line = first.and_then(|first| Some(first + message.line?));
+                query.results.say(Entry::Said(message));
+            }
+            Event::Finished(finished) => {
+                if !finished.database.is_empty() {
+                    query.database = Some(finished.database.clone());
+                }
+                query.open_transaction = finished.open_transaction;
+                match query.run.take() {
+                    Some(run) if run.switching => {
+                        if finished.failed {
+                            query.results.tab = Tab::Messages;
+                        }
+                    }
+                    _ => query.results.finish(finished),
+                }
+                cx.emit(ViewEvent::Changed);
+            }
+            Event::Refused(problem) => {
+                query.disconnect();
+                query.trouble = Some(Trouble::Refused(problem));
+            }
+            Event::Lost(problem) => {
+                query.disconnect();
+                query.trouble = Some(Trouble::Lost(problem));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

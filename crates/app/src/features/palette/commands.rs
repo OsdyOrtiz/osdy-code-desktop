@@ -70,6 +70,15 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
             PaletteAction::Devices,
         ),
         row(
+            IconName::Database,
+            "Database",
+            &shortcut(
+                "SQL Server: queries and objects ({shortcut})",
+                &ui::shortcut_shift("L"),
+            ),
+            PaletteAction::Database,
+        ),
+        row(
             IconName::Gauge,
             "Usage & stats",
             t("Subscription windows and local token/cost stats"),
@@ -173,12 +182,6 @@ pub(super) fn screen_rows(tab_layout: TabLayout, language: Language) -> Vec<Row>
                 ui::platform_shortcut("⌘⌥⇧B", "Ctrl+Alt+Shift+B"),
             ),
             PaletteAction::NewBrowserTab,
-        ),
-        row(
-            IconName::Database,
-            "New database tab",
-            t("Connect to a SQL Server and run scripts"),
-            PaletteAction::NewDatabaseTab,
         ),
         row(
             IconName::Globe,

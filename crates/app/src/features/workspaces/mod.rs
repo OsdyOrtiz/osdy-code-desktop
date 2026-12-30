@@ -36,19 +36,39 @@ pub struct SavedPane {
     pub session: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<SavedBrowser>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub database: Option<SavedDatabase>,
 }
 
-/// A Database pane: never its script's text, which may hold passwords.
+/// The window's Database screen: never a script's text, which may hold
+/// passwords, nor a connection's.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SavedDatabase {
+    /// The window showed it instead of the workspaces.
+    pub shown: bool,
+    pub servers: Vec<SavedServer>,
+    /// Index of the server shown.
+    pub active: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedServer {
     /// The saved connection's id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection: Option<String>,
+    pub connection: String,
+    #[serde(default)]
+    pub queries: Vec<SavedQuery>,
+    /// Index of the query shown.
+    #[serde(default)]
+    pub active: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedQuery {
     /// The `.sql` file it shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<PathBuf>,
+    /// The database it was on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -575,6 +595,9 @@ pub struct SavedState {
     /// Whether the right Files sidebar uses its narrow icon rail.
     #[serde(default)]
     pub files_sidebar_compact: bool,
+    /// `None` until the Database screen is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<SavedDatabase>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -602,6 +625,8 @@ struct SavedStateOnDisk {
     sidebar_compact: bool,
     #[serde(default)]
     files_sidebar_compact: bool,
+    #[serde(default, deserialize_with = "known_or_none")]
+    database: Option<SavedDatabase>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -626,6 +651,7 @@ impl From<SavedStateOnDisk> for SavedState {
             files_sidebar_width: state.files_sidebar_width,
             sidebar_compact: state.sidebar_compact,
             files_sidebar_compact: state.files_sidebar_compact,
+            database: state.database,
         }
     }
 }
@@ -653,6 +679,7 @@ impl Default for SavedState {
             files_sidebar_width: default_sidebar_width(),
             sidebar_compact: false,
             files_sidebar_compact: false,
+            database: None,
         }
     }
 }

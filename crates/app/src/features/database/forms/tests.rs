@@ -14,12 +14,13 @@ use gpui_kit::{
     Context, Entity, Modifiers, TestAppContext, VisualTestContext, WeakEntity, Window, point, px,
 };
 
-use super::super::DatabaseView;
 use super::super::driver::{
     Asked, Driver, Event, Finished, Message, OnError, Problem, ProblemKind, Sent,
 };
-use super::super::tests::{Server, Temp, click, finished, open as open_pane, session, text};
-use super::super::view::Link;
+use super::super::tests::{
+    Server, Temp, click, connection, finished, open as open_pane, session, text,
+};
+use super::super::view::{DatabaseView, Link};
 use super::Form;
 use super::backup::Backup;
 use super::create_database::CreateDatabase;
@@ -810,16 +811,19 @@ fn a_database_is_given_back_on_its_own_server_whatever_the_pane_does(cx: &mut Te
         let form = replacing(&view, &opened, cx);
         opened.borrow_mut().clear();
         dialed.borrow_mut().clear();
-        // The editor's connection ends, or is to another server by now.
+        // The view disconnected, or is on another server by now.
         let before = view.update(cx, |view, _| {
-            let before = std::mem::replace(&mut view.link, Link::Off);
-            if elsewhere {
-                super::super::tests::leave_transaction_open(view);
-                if let Link::On { connection, .. } = &mut view.link {
-                    connection.server = "other.example.com".into();
-                }
-            }
-            before
+            let mut other = connection(false);
+            other.server = "other.example.com".into();
+            let link = match elsewhere {
+                true => Link::On {
+                    connection: other,
+                    session: session(),
+                    password: String::new(),
+                },
+                false => Link::Off,
+            };
+            std::mem::replace(&mut view.link, link)
         });
         lose(&form, cx);
         // Not in the restored database, which may refuse to open.

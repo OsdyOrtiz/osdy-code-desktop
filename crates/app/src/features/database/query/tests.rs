@@ -1,0 +1,474 @@
+//! Several queries of a server the test plays, each on its connection.
+
+use std::cell::RefCell;
+use std::io::Read as _;
+use std::rc::Rc;
+
+use gentle_core::sql::connection::Connection;
+use gentle_core::sql::results::ResultSet;
+use gpui_kit::component::WindowExt as _;
+// Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
+use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
+
+use crate::features::database::driver::{
+    Asked, Driver, Event, Finished, Message, Problem, ProblemKind,
+};
+use crate::features::database::results::Tab;
+use crate::features::database::tests::{
+    Server, Temp, asks, click, error, finished, left_open, open, run, session, set, text, write,
+};
+use crate::features::database::view::{DatabaseView, Trouble, Work};
+use crate::features::workspaces::{SavedQuery, SavedServer};
+
+/// The connections opened after the one that signed in, in order: the first is
+/// the explorer's.
+#[derive(Clone, Default)]
+struct Dialed(Rc<RefCell<Vec<(Connection, Server)>>>);
+
+impl Dialed {
+    fn play(&self, view: &Entity<DatabaseView>, cx: &mut VisualTestContext) {
+        let dialed = self.0.clone();
+        view.update(cx, |view, _| {
+            view.dial = Rc::new(move |connection, _| {
+                let (driver, sent) = Driver::recorded();
+                let (events, received) = async_channel::unbounded();
+                dialed
+                    .borrow_mut()
+                    .push((connection, Server { sent, events }));
+                (driver, received)
+            });
+        });
+    }
+
+    fn count(&self) -> usize {
+        self.0.borrow().len()
+    }
+
+    fn take_last(&self) -> Server {
+        self.0.borrow_mut().pop().unwrap().1
+    }
+
+    /// Answer the explorer's next question, which must contain `part`.
+    fn answer(&self, cx: &mut VisualTestContext, part: &str, rows: &[&[&str]]) {
+        let asked = self.0.borrow_mut()[0].1.sent.next();
+        let Some(Asked::Query(sql, reply)) = asked else {
+            panic!("nobody asked {part}");
+        };
+        assert!(sql.contains(part), "{sql}");
+        let mut set = ResultSet::default();
+        for row in rows {
+            set.push(row.iter().map(|value| Some(value.to_string())).collect());
+        }
+        reply.try_send(Ok(set)).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+fn start<'a>(
+    cx: &'a mut TestAppContext,
+    temp: &Temp,
+) -> (
+    Entity<DatabaseView>,
+    &'a mut VisualTestContext,
+    Server,
+    Dialed,
+) {
+    let (view, cx) = open(cx, temp);
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    let dialed = Dialed::default();
+    dialed.play(&view, cx);
+    let server = Server::connect(&view, cx, false);
+    (view, cx, server, dialed)
+}
+
+/// Another query, connected.
+fn add(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, dialed: &Dialed) -> Server {
+    click(cx, "database-new-query");
+    let server = dialed.take_last();
+    server.answer(cx, [Event::Connected(session())]);
+    view.read_with(cx, |view, _| assert!(view.query().is_ready()));
+    server
+}
+
+fn ended(database: &str, failed: bool) -> Event {
+    let Event::Finished(of) = finished(failed) else {
+        unreachable!()
+    };
+    Event::Finished(Finished {
+        database: database.into(),
+        ..of
+    })
+}
+
+fn work(view: &Entity<DatabaseView>, cx: &VisualTestContext) -> Work {
+    view.read_with(cx, |view, _| view.work())
+}
+
+fn databases(view: &Entity<DatabaseView>, cx: &VisualTestContext) -> Vec<Option<String>> {
+    view.read_with(cx, |view, _| {
+        view.queries.iter().map(|q| q.database.clone()).collect()
+    })
+}
+
+fn lost() -> Event {
+    Event::Lost(Problem {
+        kind: ProblemKind::Unreachable,
+        detail: "reset by peer".into(),
+    })
+}
+
+const USER: &[&[&str]] = &[
+    &["", "contabilidad", "ONLINE", "1"],
+    &["", "old]", "ONLINE", "1"],
+    &["", "ventas_2024", "RESTORING", "0"],
+];
+const SYSTEM: &[&[&str]] = &[&["", "master", "ONLINE", "1"]];
+
+/// The picker open, with its databases read.
+fn pick(cx: &mut VisualTestContext, dialed: &Dialed) {
+    while dialed.0.borrow_mut()[0].1.sent.next().is_some() {}
+    click(cx, "database-picker");
+    dialed.answer(cx, "NOT IN", USER);
+    dialed.answer(cx, "d.name IN", SYSTEM);
+}
+
+#[gpui_kit::test]
+fn two_queries_run_at_once_and_a_transaction_is_of_one(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut first, dialed) = start(cx, &temp);
+    assert_eq!(dialed.count(), 1, "only the explorer's");
+    write(&view, cx, "BEGIN TRAN");
+    run(&view, cx);
+    assert_eq!(first.ran().unwrap(), ["BEGIN TRAN"]);
+
+    let mut second = add(&view, cx, &dialed);
+    assert_eq!(text(&view, cx), "");
+    write(&view, cx, "SELECT 2");
+    run(&view, cx);
+    assert_eq!(second.ran().unwrap(), ["SELECT 2"]);
+    assert!(first.ran().is_none());
+    assert_eq!(work(&view, cx).running, 2);
+
+    first.answer(cx, [left_open()]);
+    let now = work(&view, cx);
+    assert_eq!((now.running, now.transactions), (1, 1));
+    assert!(cx.debug_bounds("database-open-transaction").is_none());
+    second.answer(cx, [Event::Result(set(&["2"])), finished(false)]);
+    view.read_with(cx, |view, _| {
+        assert!(view.queries[0].open_transaction && !view.queries[1].open_transaction);
+        assert!(view.queries[0].results.sets.is_empty());
+    });
+
+    // Back to the first: its text, its transaction and its own answers.
+    click(cx, "database-query-0");
+    assert_eq!(text(&view, cx), "BEGIN TRAN");
+    assert!(cx.debug_bounds("database-open-transaction").is_some());
+    view.update_in(cx, |view, window, cx| view.cycle_query(true, window, cx));
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), "SELECT 2");
+
+    // Losing one leaves the other.
+    second.answer(cx, [lost()]);
+    assert_eq!(work(&view, cx).transactions, 1);
+    write(&view, cx, "SELECT 3");
+    run(&view, cx);
+    assert!(first.ran().is_none());
+}
+
+#[gpui_kit::test]
+fn the_picker_changes_only_its_querys_database_and_keeps_the_results(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut first, dialed) = start(cx, &temp);
+    let mut second = add(&view, cx, &dialed);
+    write(&view, cx, "SELECT 1");
+    run(&view, cx);
+    second.ran().unwrap();
+    // Not while it runs.
+    click(cx, "database-picker");
+    assert!(!view.read_with(cx, |view, _| view.databases.open));
+    second.answer(cx, [Event::Result(set(&["1"])), ended("master", false)]);
+
+    pick(cx, &dialed);
+    // One that is being restored can't be chosen.
+    click(cx, "database-option-ventas_2024");
+    assert!(second.ran().is_none());
+    assert!(view.read_with(cx, |view, _| view.databases.open));
+    click(cx, "database-option-old]");
+    assert!(!view.read_with(cx, |view, _| view.databases.open));
+    assert_eq!(second.ran().unwrap(), ["USE [old]]]\n"]);
+    assert!(first.ran().is_none(), "the other query's connection");
+    let kept = |cx: &VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let results = &view.query().results;
+            assert_eq!(results.sets.len(), 1);
+            assert!(results.grid.is_some() && results.finished.is_some());
+            results.tab
+        })
+    };
+    // Until the server says, the name is the one it had.
+    assert_eq!(databases(&view, cx)[1].as_deref(), Some("master"));
+    assert_eq!(work(&view, cx).running, 0);
+    run(&view, cx);
+    assert!(second.ran().is_none(), "it ran in the wrong database");
+    second.answer(cx, [ended("old]", false)]);
+    assert_eq!(kept(cx), Tab::Results);
+    let names = [Some("master".to_owned()), Some("old]".to_owned())];
+    assert_eq!(databases(&view, cx), names);
+
+    // Refused: the error is told and the name stays.
+    pick(cx, &dialed);
+    click(cx, "database-option-contabilidad");
+    assert_eq!(second.ran().unwrap(), ["USE [contabilidad]\n"]);
+    second.answer(cx, [Event::Message(error(0)), ended("old]", true)]);
+    assert_eq!(kept(cx), Tab::Messages);
+    assert_eq!(databases(&view, cx), names);
+    view.read_with(cx, |view, _| {
+        let messages = &view.query().results.messages;
+        // Its line isn't the editor's.
+        let expected = Message {
+            line: None,
+            ..error(0)
+        };
+        assert_eq!(
+            messages[..],
+            [crate::features::database::results::Entry::Said(expected)]
+        );
+    });
+
+    // A `USE` in the script says it too.
+    write(&view, cx, "USE master");
+    run(&view, cx);
+    second.answer(cx, [ended("master", false)]);
+    assert_eq!(databases(&view, cx)[1].as_deref(), Some("master"));
+}
+
+#[gpui_kit::test]
+fn the_picker_is_used_from_the_keyboard(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    server.answer(cx, []);
+    pick(cx, &dialed);
+    let is_open = |cx: &VisualTestContext| view.read_with(cx, |view, _| view.databases.open);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!is_open(cx));
+    // The keyboard goes back to the script.
+    cx.simulate_input("x");
+    assert_eq!(text(&view, cx), "x");
+
+    // It starts at the current one, the last, and comes round.
+    pick(cx, &dialed);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(server.ran().unwrap(), ["USE [contabilidad]\n"]);
+    server.answer(cx, [ended("contabilidad", false)]);
+
+    pick(cx, &dialed);
+    cx.simulate_input("OLD");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("database-option-contabilidad").is_none(),
+        "it doesn't match"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(server.ran().unwrap(), ["USE [old]]]\n"]);
+    assert_eq!(text(&view, cx), "x");
+}
+
+#[gpui_kit::test]
+fn a_lost_query_goes_back_to_its_database_when_asked(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    write(&view, cx, "USE ventas");
+    run(&view, cx);
+    server.ran().unwrap();
+    server.answer(cx, [Event::Result(set(&["1"])), ended("ventas", false)]);
+    server.answer(cx, [lost()]);
+    assert_eq!(dialed.count(), 1, "it reconnected by itself");
+    assert!(view.read_with(cx, |view, _| matches!(
+        view.query().trouble,
+        Some(Trouble::Lost(_))
+    )));
+
+    click(cx, "database-reconnect");
+    let mut again = dialed.take_last();
+    again.answer(cx, [Event::Connected(session())]);
+    assert_eq!(again.ran().unwrap(), ["USE [ventas]\n"]);
+    run(&view, cx);
+    assert!(again.ran().is_none(), "it ran before going back");
+    again.answer(cx, [ended("ventas", false)]);
+    view.read_with(cx, |view, _| {
+        assert!(view.query().is_ready() && view.query().trouble.is_none());
+        assert_eq!(view.query().results.sets.len(), 1);
+        assert_eq!(view.query().database.as_deref(), Some("ventas"));
+    });
+    // Nothing to change where it already is.
+    again.answer(cx, [lost()]);
+    view.update(cx, |view, _| {
+        view.query_mut().database = Some("master".into())
+    });
+    click(cx, "database-reconnect");
+    let mut again = dialed.take_last();
+    again.answer(cx, [Event::Connected(session())]);
+    assert!(again.ran().is_none());
+}
+
+#[gpui_kit::test]
+fn restored_queries_open_in_their_databases_once_connected(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    let dialed = Dialed::default();
+    dialed.play(&view, cx);
+    let folder = temp.connections().parent().unwrap().to_owned();
+    let query = |name: &str, database: &str| {
+        let file = folder.join(name);
+        std::fs::write(&file, format!("-- {name}")).unwrap();
+        SavedQuery {
+            file: Some(file),
+            database: Some(database.into()),
+        }
+    };
+    let saved = SavedServer {
+        connection: "1".into(),
+        queries: vec![query("a.sql", "ventas"), query("b.sql", "master")],
+        active: 1,
+    };
+    view.update_in(cx, |view, window, cx| view.restore(&saved, window, cx));
+    cx.run_until_parked();
+    assert_eq!(dialed.count(), 0, "it connected by itself");
+    assert_eq!(text(&view, cx), "-- b.sql");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.snapshot().as_ref(), Some(&saved))
+    });
+
+    // One without a file isn't saved beside others.
+    view.update_in(cx, |view, window, cx| view.new_query(window, cx));
+    write(&view, cx, "SELECT 's3cret-word'");
+    let json = view.read_with(cx, |view, _| {
+        let now = view.snapshot().unwrap();
+        assert_eq!(now.queries, saved.queries);
+        serde_json::to_string(&now).unwrap()
+    });
+    assert!(!json.contains("s3cret-word"));
+    view.update_in(cx, |view, window, cx| {
+        view.close_query(view.query().id, window, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    // The shown one takes the connection that signs in.
+    view.update_in(cx, |view, window, cx| view.show_query(1, window, cx));
+    let mut shown = Server::connect(&view, cx, false);
+    assert!(shown.ran().is_none());
+    let mut other = dialed.take_last();
+    other.answer(cx, [Event::Connected(session())]);
+    assert_eq!(other.ran().unwrap(), ["USE [ventas]\n"]);
+}
+
+#[gpui_kit::test]
+fn closing_a_query_asks_only_when_it_loses_something(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, first, dialed) = start(cx, &temp);
+    let mut second = add(&view, cx, &dialed);
+    let count = |cx: &VisualTestContext| view.read_with(cx, |view, _| view.queries.len());
+    let refuse = |cx: &mut VisualTestContext, why: &str| {
+        click(cx, "database-query-close-1");
+        assert!(asks(cx), "{why}");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(count(cx), 2, "{why}");
+    };
+    write(&view, cx, "SELECT 1");
+    assert!(cx.debug_bounds("database-unsaved-1").is_some());
+    refuse(cx, "unsaved");
+    run(&view, cx);
+    second.ran().unwrap();
+    write(&view, cx, "");
+    refuse(cx, "running");
+    second.answer(cx, [left_open()]);
+    refuse(cx, "transaction");
+    assert!(!second.events.is_closed());
+
+    click(cx, "database-query-close-1");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(count(cx), 1);
+    assert!(second.events.is_closed() && !first.events.is_closed());
+
+    // The last one leaves another, connected, in its place.
+    let dials = dialed.count();
+    click(cx, "database-query-close-0");
+    assert!(!asks(cx));
+    assert!(first.events.is_closed());
+    assert_eq!((count(cx), dialed.count()), (1, dials + 1));
+}
+
+#[gpui_kit::test]
+fn the_shown_result_is_copied_and_exported(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, server, _dialed) = start(cx, &temp);
+    // Without a result there is nothing to share.
+    click(cx, "database-copy");
+    click(cx, "database-csv");
+    assert!(cx.read_from_clipboard().is_none() && !cx.did_prompt_for_new_path());
+
+    write(&view, cx, "SELECT 1");
+    run(&view, cx);
+    let mut wide = ResultSet::new(vec!["id".into(), "nombre".into()]);
+    wide.numbers = vec![true, false];
+    wide.push(vec![Some("7".into()), Some("José".into())]);
+    wide.push(vec![None, Some("a".repeat(40_000))]);
+    wide.skip();
+    server.answer(
+        cx,
+        [
+            Event::Result(set(&["other"])),
+            Event::Result(wide),
+            finished(false),
+        ],
+    );
+    view.update_in(cx, |view, window, cx| {
+        view.show_result(view.query().id, 1, window, cx);
+    });
+    cx.run_until_parked();
+    let status = view.read_with(cx, |view, _| {
+        let results = &view.query().results;
+        crate::features::database::results::outcome(results.finished.as_ref().unwrap(), results)
+    });
+    assert!(
+        status.ends_with("0.02 s") && status.starts_with('4'),
+        "{status}"
+    );
+
+    click(cx, "database-copy");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    let copied = copied.unwrap();
+    assert!(copied.starts_with("id\tnombre\n7\tJosé\nNULL\taaa"));
+    assert!(view.read_with(cx, |view, _| view.just_copied));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.just_copied));
+
+    let folder = temp.connections().parent().unwrap().to_owned();
+    let notices =
+        |cx: &mut VisualTestContext| cx.update(|window, cx| window.notifications(cx).len());
+    click(cx, "database-csv");
+    let to = folder.join("r.csv");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    let csv = std::fs::read_to_string(&to).unwrap();
+    assert!(csv.starts_with("\u{feff}id,nombre\r\n7,José\r\n,aaa"));
+    assert_eq!(notices(cx), 1);
+
+    click(cx, "database-excel");
+    let to = folder.join("r.xlsx");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    let mut magic = [0; 2];
+    let mut file = std::fs::File::open(&to).unwrap();
+    file.read_exact(&mut magic).unwrap();
+    assert_eq!(&magic, b"PK");
+    assert_eq!(notices(cx), 2);
+}

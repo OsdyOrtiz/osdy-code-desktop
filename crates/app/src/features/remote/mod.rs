@@ -900,7 +900,6 @@ mod tests {
             path: None,
             session: None,
             browser: None,
-            database: None,
         };
         let split = SavedTab {
             layout: PaneTree::Split {
@@ -1132,7 +1131,6 @@ mod tests {
                 path: None,
                 session: None,
                 browser: None,
-                database: None,
             }),
             pinned: false,
             focused: 0,

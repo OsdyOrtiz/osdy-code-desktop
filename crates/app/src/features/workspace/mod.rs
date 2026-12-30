@@ -20,7 +20,6 @@ use gpui_kit::*;
 
 use crate::features::canvas::{CanvasEvent, CanvasView};
 use crate::features::codex_accounts::{AccountsView, PickerEvent};
-use crate::features::database::{DatabaseEvent, DatabaseView};
 use crate::features::docs::{DocsEvent, DocsView};
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::memory::{MemoryEvent, MemoryView};
@@ -61,6 +60,7 @@ mod actions;
 mod badge;
 mod closed;
 mod commands;
+mod database;
 pub(crate) mod last_tab;
 mod layout;
 mod menu;
@@ -119,7 +119,6 @@ actions!(
         NewTab,
         NewTerminalTab,
         NewCanvasTab,
-        NewDatabaseTab,
         NewBrowserTab,
         NewBrowserCard,
         CloseTab,
@@ -143,6 +142,8 @@ actions!(
         OpenOsdyPal,
         OpenWhatsNew,
         OpenExplorer,
+        /// The Database screen, or back to the workspaces.
+        OpenDatabase,
         CloseOverlay,
         Quit
     ]
@@ -586,6 +587,8 @@ pub struct Workspace {
     agent_worktrees: HashMap<PathBuf, Option<(PathBuf, Option<String>)>>,
     next_id: usize,
     overlay: Option<(Overlay, Subscription)>,
+    /// The Database screen and whether it is in the workspace's place.
+    database: database::Database,
     /// Agent panes last told their web views may show (see
     /// `sync_web_views`).
     web_shown: std::collections::HashSet<PaneId>,
@@ -717,6 +720,7 @@ impl Workspace {
     ) -> Self {
         crate::shared::agent_chat::init(cx);
         let saved = workspaces::load();
+        let show_database = (saved.database.as_ref()).is_some_and(|saved| saved.shown);
         let mut restored = Vec::new();
         let spaces: Vec<Space> = saved
             .workspaces
@@ -805,6 +809,7 @@ impl Workspace {
             agent_worktrees: HashMap::new(),
             next_id: 0,
             overlay: None,
+            database: database::Database::saved(saved.database),
             web_shown: Default::default(),
             sidebar: None,
             sidebar_visible: saved.sidebar,
@@ -880,7 +885,12 @@ impl Workspace {
             space.active = active.min(tabs.len().saturating_sub(1));
             space.tabs = tabs;
         }
+        // What the launch asks for is in the workspaces.
+        let show_database = show_database && folder.is_none() && prompt.is_none() && url.is_none();
         this.open_startup(folder, launch_folder, prompt, url, window, cx);
+        if show_database {
+            this.show_database(window, cx);
+        }
         // First run: the welcome screen, from the very first frame (it looks
         // at the machine itself while its banner writes in), so the chat
         // never flashes underneath. Later, something required missing: the

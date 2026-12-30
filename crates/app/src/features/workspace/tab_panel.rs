@@ -445,11 +445,13 @@ impl Workspace {
             return;
         }
 
-        let stops = self.closing(built_leaves, cx);
-        if stops.is_empty() {
+        let unsaved = self.unsaved_titles(built_leaves.clone(), cx);
+        let busy = self.busy_titles(built_leaves, cx);
+
+        if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_ids_now(space, &to_close, window, cx);
         } else {
-            self.confirm_close(stops, window, cx, move |this, window, cx| {
+            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
                 // Recompute which selected tabs still exist; the dialog may
                 // have stayed open across other changes.
                 let mut remaining: Vec<usize> = Vec::new();
@@ -570,7 +572,7 @@ impl Workspace {
             self.schedule_save(cx);
             cx.notify();
         } else if space == self.current {
-            self.activate(self.space().active, window, cx);
+            self.select_tab(self.space().active, window, cx);
         } else {
             self.schedule_save(cx);
             cx.notify();
@@ -803,7 +805,6 @@ pub(super) mod tests {
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
                     browser: None,
-                    database: None,
                     kind: PaneKind::Terminal,
                     cwd: PathBuf::from("/x"),
                     path: None,
@@ -1041,7 +1042,7 @@ pub(super) mod tests {
         assert_eq!(space.active, 1);
     }
 
-    fn space_with(name: &str, ids: &[usize]) -> Space {
+    pub(in crate::features::workspace) fn space_with(name: &str, ids: &[usize]) -> Space {
         let mut space = Space::new(name.into(), std::env::temp_dir());
         space.tabs = ids.iter().map(|id| unbuilt(*id, false)).collect();
         space
@@ -1049,7 +1050,7 @@ pub(super) mod tests {
 
     /// A workspace without startup, saving or a real PTY (terminals are inert views).
     /// The window has the app's root, so notifications show (and can be counted).
-    fn test_workspace(
+    pub(in crate::features::workspace) fn test_workspace(
         cx: &mut TestAppContext,
         spaces: Vec<Space>,
         current: usize,
@@ -1091,6 +1092,7 @@ pub(super) mod tests {
                         agent_worktrees: HashMap::new(),
                         next_id: 100,
                         overlay: None,
+                        database: Default::default(),
                         web_shown: Default::default(),
                         sidebar: None,
                         sidebar_visible: false,
@@ -3189,7 +3191,7 @@ pub(super) mod tests {
         });
     }
 
-    fn test_workspace_row(
+    pub(in crate::features::workspace) fn test_workspace_row(
         cx: &mut TestAppContext,
     ) -> (gpui_kit::Entity<Workspace>, gpui_kit::VisualTestContext) {
         let (_, workspace) = test_workspace(cx, vec![space_with("A", &[1])], 0);
@@ -3224,7 +3226,10 @@ pub(super) mod tests {
         gpui_kit::VisualTestContext::from_window(handle, cx)
     }
 
-    fn draw_workspace_row(cx: &mut gpui_kit::VisualTestContext, width: f32) {
+    pub(in crate::features::workspace) fn draw_workspace_row(
+        cx: &mut gpui_kit::VisualTestContext,
+        width: f32,
+    ) {
         cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(700.)));
         cx.update(|window, cx| {
             let _ = window.draw(cx);
@@ -3434,7 +3439,7 @@ pub(super) mod tests {
         assert_eq!(cx.update(|_, cx| history::test_walks_started(cx)), 2);
     }
 
-    fn configure_responsive_docks(cx: &mut gpui_kit::App) {
+    pub(in crate::features::workspace) fn configure_responsive_docks(cx: &mut gpui_kit::App) {
         crate::features::devices::hub(cx).update(cx, |hub, cx| {
             let mut prefs = hub.prefs();
             prefs.enabled = false;

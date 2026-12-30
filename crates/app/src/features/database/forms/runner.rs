@@ -1,4 +1,4 @@
-//! What every form shares: its own connection to the pane's server, the script
+//! What every form shares: its own connection to the view's server, the script
 //! its fields write, running it and what the server says.
 
 use std::rc::Rc;
@@ -19,12 +19,11 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::super::DatabaseView;
 use super::super::driver::{
     Driver, Event, Finished, Message as DriverMessage, OnError, Problem, Session,
 };
 use super::super::results::{Entry, affected, heading};
-use super::super::view::{Origin, connecting_line, production_chip, warn};
+use super::super::view::{DatabaseView, Origin, connecting_line, production_chip, warn};
 use super::fields::line;
 use crate::shared::i18n::t;
 use crate::shared::ui;
@@ -79,7 +78,7 @@ struct Run {
     if_stopped: String,
     /// From 0 to 100, when the server says.
     percent: Option<f32>,
-    /// Tells the pane that something runs; `None` if the pane is gone.
+    /// Tells the view that something runs; `None` if the view is gone.
     at_work: Option<Rc<()>>,
     /// Asks for `percent`, on a connection that closes with it.
     _progress: Option<Task<()>>,
@@ -541,7 +540,7 @@ impl<F: Page> Runner<F> {
         .detach();
     }
 
-    /// The script with its passwords masked goes to the pane's editor.
+    /// The script with its passwords masked goes to the shown query.
     fn send_to_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(script) = self.form.script(Secret::Masked, cx) else {
             return;

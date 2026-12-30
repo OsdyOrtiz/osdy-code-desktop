@@ -61,7 +61,6 @@ fn dormant(cx: &mut TestAppContext, dir: &TestDir, count: usize) -> AnyWindowHan
             path: None,
             session: Some(file),
             browser: None,
-            database: None,
         }),
         pinned: false,
         focused: 0,

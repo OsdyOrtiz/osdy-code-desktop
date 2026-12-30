@@ -7,11 +7,11 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::super::results::preview;
-use super::super::view::Divider;
+use super::super::view::{Divider, Link, Trouble, connecting_line, panel, production_chip};
 use super::*;
 use crate::shared::ui;
 
@@ -80,18 +80,18 @@ fn shell(id: SharedString, depth: usize, selected: bool) -> Stateful<Div> {
 
 type Act = Box<dyn Fn(&mut DatabaseView, &mut Window, &mut Context<DatabaseView>)>;
 
-impl Explorer {
-    /// Follows the pane's width, which decides whether the column starts
-    /// shown.
-    pub(in super::super) fn measure(&self, cx: &Context<DatabaseView>) -> impl IntoElement + use<> {
-        let (narrow, view) = (self.narrow, cx.weak_entity());
+impl DatabaseView {
+    /// Follows the screen's width, which decides whether the column starts
+    /// shown and which buttons have a label.
+    pub(in super::super) fn measure(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (before, view) = (self.width, cx.weak_entity());
         canvas(
             move |bounds, window, cx| {
-                let now = bounds.size.width / window.rem_size() * 16. < NARROW;
-                if now != narrow {
+                let now = bounds.size.width / window.rem_size() * 16.;
+                if (now - before).abs() > 0.5 {
                     window.defer(cx, move |_, cx| {
                         let _ = view.update(cx, |view, cx| {
-                            view.explorer.narrow = now;
+                            view.width = now;
                             cx.notify();
                         });
                     });
@@ -103,42 +103,29 @@ impl Explorer {
         .inset_0()
     }
 
-    fn is_shown(&self) -> bool {
-        self.shown.unwrap_or(!self.narrow)
-    }
-}
-
-impl DatabaseView {
-    pub(in super::super) fn render_explorer_toggle(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<Button> {
-        self.link.session()?;
-        let shown = self.explorer.is_shown();
-        Some(
-            Button::new("database-explorer-toggle")
-                .debug_selector(|| "database-explorer-toggle".into())
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(IconName::PanelLeft))
-                .selected(shown)
-                .tooltip(if shown {
-                    t("Hide the object explorer")
-                } else {
-                    t("Show the object explorer")
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.explorer.shown = Some(!shown);
-                    cx.notify();
-                })),
-        )
+    pub(in super::super) fn is_column_shown(&self) -> bool {
+        self.explorer.shown.unwrap_or(self.width >= NARROW)
     }
 
-    /// `script` with the explorer on its left, while there is a connection.
-    pub(in super::super) fn beside_explorer(&self, script: Div, cx: &mut Context<Self>) -> Div {
-        let body = div().flex().flex_1().min_h_0().w_full();
-        if self.link.session().is_none() || !self.explorer.is_shown() {
-            return body.child(script);
+    pub(in super::super) fn toggle_column(&mut self, cx: &mut Context<Self>) {
+        self.explorer.shown = Some(!self.is_column_shown());
+        cx.notify();
+    }
+
+    /// Of the column, 0 while it is hidden.
+    pub(in super::super) fn column_width(&self) -> f32 {
+        if self.is_column_shown() {
+            self.explorer.width.as_f32()
+        } else {
+            0.
+        }
+    }
+
+    /// `queries` with the server's column on its left.
+    pub(in super::super) fn beside_explorer(&self, queries: Div, cx: &mut Context<Self>) -> Div {
+        let body = div().flex().size_full().min_h_0();
+        if !self.is_column_shown() {
+            return body.child(queries);
         }
         let view = cx.entity_id();
         let along = Axis::Horizontal;
@@ -153,12 +140,94 @@ impl DatabaseView {
                 }
             }),
         )
-        .child(self.render_explorer(cx))
+        .child(self.render_column(cx))
         .child(Divider { view, along }.handle("database-explorer-divider"))
-        .child(script)
+        .child(queries)
     }
 
-    fn render_explorer(&self, cx: &mut Context<Self>) -> Div {
+    /// The server, and its objects while there is a connection.
+    fn render_column(&self, cx: &mut Context<Self>) -> Div {
+        let production = match &self.link {
+            Link::On { connection, .. } => connection.production,
+            _ => (self.connection.as_ref()).is_some_and(|connection| connection.production),
+        };
+        panel()
+            .debug_selector(|| "database-explorer".into())
+            .flex_none()
+            .flex()
+            .flex_col()
+            .w(self.explorer.width)
+            .max_w(relative(MAX_SHARE))
+            .pt_2()
+            .children(self.picker.clone().map(|picker| div().px_2().child(picker)))
+            .when(production, |column| {
+                column.child(h_flex().px_2().pt_2().child(production_chip()))
+            })
+            .map(|column| {
+                if self.link.is_on() {
+                    column
+                        .child(self.render_filter(cx))
+                        .children(self.render_explorer_trouble(cx))
+                        .child(self.render_tree(cx))
+                } else {
+                    column.child(self.render_offline(cx))
+                }
+            })
+    }
+
+    /// Without a connection: how to have one.
+    fn render_offline(&self, cx: &mut Context<Self>) -> Div {
+        let column = v_flex().px_4().py_3().gap_2();
+        if let Link::Connecting { connection, .. } = &self.link {
+            return column
+                .child(connecting_line(&connection.server))
+                .child(h_flex().child(self.render_cancel(cx)));
+        }
+        let connect = match self.trouble {
+            Some(Trouble::Lost(_)) => t("Reconnect"),
+            _ => t("Connect"),
+        };
+        column
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(ui::muted())
+                    .child(t("Not connected")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .children(self.connection.clone().map(|connection| {
+                        Button::new("database-connect-server")
+                            .debug_selector(|| "database-connect-server".into())
+                            .primary()
+                            .xsmall()
+                            .label(connect)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.connect_saved(connection.clone(), window, cx);
+                            }))
+                    }))
+                    .child(
+                        Button::new("database-connections")
+                            .debug_selector(|| "database-connections".into())
+                            .ghost()
+                            .xsmall()
+                            .label(t("Connections…"))
+                            .on_click(cx.listener(|this, _, _, cx| this.pick(cx))),
+                    ),
+            )
+    }
+
+    pub(in super::super) fn render_cancel(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("database-connect-cancel")
+            .debug_selector(|| "database-connect-cancel".into())
+            .ghost()
+            .xsmall()
+            .label(t("Cancel"))
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_link(cx)))
+    }
+
+    fn render_filter(&self, cx: &mut Context<Self>) -> Div {
         let explorer = &self.explorer;
         let filter = ui::field()
             .debug_selector(|| "database-explorer-filter".into())
@@ -181,24 +250,13 @@ impl DatabaseView {
             .tooltip(t("Refresh"))
             .disabled(explorer.link.is_none())
             .on_click(cx.listener(|this, _, _, cx| this.refresh_explorer(None, cx)));
-        v_flex()
-            .debug_selector(|| "database-explorer".into())
+        h_flex()
             .flex_none()
-            .w(explorer.width)
-            .max_w(relative(MAX_SHARE))
-            .min_h_0()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_1()
-                    .pl_4()
-                    .pr_1()
-                    .pb_1()
-                    .child(filter)
-                    .child(refresh),
-            )
-            .children(self.render_explorer_trouble(cx))
-            .child(self.render_tree(cx))
+            .gap_1()
+            .px_2()
+            .py_2()
+            .child(filter)
+            .child(refresh)
     }
 
     fn render_explorer_trouble(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -212,8 +270,7 @@ impl DatabaseView {
         Some(
             ui::card()
                 .flex_none()
-                .ml_4()
-                .mr_1()
+                .mx_2()
                 .mb_1()
                 .p_2()
                 .gap_1()
@@ -257,8 +314,7 @@ impl DatabaseView {
                 }),
             )
             .size_full()
-            .pl_2()
-            .pr_1()
+            .px_2()
             .pb_2()
             .track_scroll(&explorer.scroll)
             .into_any_element()
@@ -429,7 +485,7 @@ impl DatabaseView {
         if node.use_script().is_some() {
             let node = node.clone();
             let act: Act = Box::new(move |this, _, cx| this.use_database(&node, cx));
-            menu = menu.item(item("Use this database", act).disabled(self.run.is_some()));
+            menu = menu.item(item("Use this database", act).disabled(!self.query().is_ready()));
         }
         for action in node.actions() {
             let ready = matches!(node.script(*action), Script::Ready(_));

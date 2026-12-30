@@ -1,20 +1,31 @@
-//! The Database pane: SQL Server through Microsoft's TDS driver. One thread per
-//! connection (`driver`), its values as text (`values`) and the saved
-//! connections (`store`), whose passwords only live in the system's
-//! credential store. The pane is `view` (its state and the driver's events),
-//! `connections` (the saved list and the connect form), `script` (the editor,
-//! its file and running it) and `results` (the grid and the messages).
+//! The Database screen: SQL Server through Microsoft's TDS driver, one for the
+//! window and outside every workspace. One thread per connection (`driver`),
+//! its values as text (`values`) and the saved connections (`store`), whose
+//! passwords only live in the system's credential store.
+//!
+//! `screen` holds a `view` per server, switched in `servers`. A server has its
+//! saved list and form (`connections`), its objects (`explorer`), its `forms`
+//! and its queries (`query`): each with a connection of its own, its `script`,
+//! its `results`, what shares them (`export`) and its current database
+//! (`databases`). `tabs` draws the queries' tabs and toolbar.
 
 mod connections;
+mod databases;
 mod driver;
 mod explorer;
+mod export;
 mod forms;
+mod query;
 mod results;
+mod screen;
 mod script;
+mod servers;
 mod store;
+mod tabs;
 #[cfg(test)]
 pub(crate) mod tests;
 mod values;
 mod view;
 
-pub use view::{DatabaseEvent, DatabaseView, bind_keys};
+pub use screen::{DatabaseEvent, DatabaseScreen};
+pub use view::{Work, bind_keys};

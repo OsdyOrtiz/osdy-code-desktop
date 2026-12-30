@@ -1,14 +1,20 @@
-//! Spanish text of the Database pane.
+//! Spanish text of the Database screen.
 
 pub(super) fn lookup(en: &str) -> Option<&'static str> {
     Some(match en {
-        "New database tab" => "Nueva pestaña de base de datos",
-        "Database tab" => "Pestaña de base de datos",
-        "A database tab has new work: a script running or a transaction open. Review the tabs and try again." => {
-            "Una pestaña de base de datos tiene trabajo nuevo: un script en ejecución o una transacción abierta. Revisa las pestañas y vuelve a intentarlo."
+        // Its place in the window.
+        "Workspaces and their tabs ({shortcut})" => {
+            "Espacios de trabajo y sus pestañas ({shortcut})"
         }
-        "Connect to a SQL Server and run scripts" => "Conéctate a un SQL Server y ejecuta scripts",
+        "SQL Server: queries and objects ({shortcut})" => {
+            "SQL Server: consultas y objetos ({shortcut})"
+        }
+        "SQL Server · a script is running or a transaction is open ({shortcut})" => {
+            "SQL Server · hay un script en ejecución o una transacción abierta ({shortcut})"
+        }
         // Connections.
+        "New connection…" => "Nueva conexión…",
+        "Connecting…" => "Conectando…",
         "SQL Server connections" => "Conexiones a SQL Server",
         "New connection" => "Nueva conexión",
         "Connections…" => "Conexiones…",
@@ -99,6 +105,27 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "What it already did outside a transaction stays." => {
             "Lo que ya hizo fuera de una transacción se conserva."
         }
+        // The queries.
+        "Query {number}" => "Consulta {number}",
+        "New query ({shortcut})" => "Consulta nueva ({shortcut})",
+        "Close “{name}”?" => "¿Cerrar “{name}”?",
+        "Its script has changes that aren't saved." => "Su script tiene cambios sin guardar.",
+        "Its script is running and will stop." => "Su script se está ejecutando y se detendrá.",
+        "Its open transaction is undone. Run COMMIT first to keep the changes." => {
+            "Su transacción abierta se deshace. Ejecuta antes COMMIT para conservar los cambios."
+        }
+        // The database of a query.
+        "The database this query runs in" => "La base de datos en la que se ejecuta esta consulta",
+        "The login's own" => "La del inicio de sesión",
+        "Search databases" => "Buscar base de datos",
+        "No database matches." => "Ninguna base de datos coincide.",
+        "The databases couldn't be read." => "No se pudieron leer las bases de datos.",
+        "OFFLINE" => "Fuera de línea",
+        "RESTORING" => "Restaurando",
+        "RECOVERING" => "Recuperando",
+        "RECOVERY_PENDING" => "Recuperación pendiente",
+        "SUSPECT" => "Sospechosa",
+        "EMERGENCY" => "Emergencia",
         // The script.
         "Run the selection, or everything ({shortcut} or F5)" => {
             "Ejecutar la selección, o todo ({shortcut} o F5)"
@@ -151,6 +178,19 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Copy row" => "Copiar fila",
         "Copy all with headers" => "Copiar todo con encabezados",
         "Export CSV…" => "Exportar CSV…",
+        "Export Excel…" => "Exportar Excel…",
+        "Copy every row with the headers" => "Copiar todas las filas con los encabezados",
+        "Export to a CSV file" => "Exportar a un archivo CSV",
+        "Export to an Excel workbook" => "Exportar a un libro de Excel",
+        "Only the first {shown} of {total} rows were exported." => {
+            "Solo se exportaron las primeras {shown} de {total} filas."
+        }
+        "{count} text was longer than an Excel cell and was cut." => {
+            "{count} texto no cabía en una celda de Excel y se recortó."
+        }
+        "{count} texts were longer than an Excel cell and were cut." => {
+            "{count} textos no cabían en una celda de Excel y se recortaron."
+        }
         "{count} row affected" => "{count} fila afectada",
         "{count} rows affected" => "{count} filas afectadas",
         "Msg {number}, Level {level}, State {state}" => {
@@ -190,8 +230,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Indexes" => "Índices",
         "Parameters" => "Parámetros",
         "no access" => "sin acceso",
+        "Filter objects" => "Filtrar objetos",
         "disabled" => "deshabilitado",
-        "Filter" => "Filtrar",
         "Nothing here" => "No hay nada aquí",
         "Nothing open here matches the filter." => {
             "Nada de lo abierto aquí coincide con el filtro."
@@ -227,23 +267,6 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "{count} script en ejecución en una base de datos"
         }
         "{count} scripts running in databases" => "{count} scripts en ejecución en bases de datos",
-        "Stop the script in {names} and close it?" => "¿Detener el script de {names} y cerrarlo?",
-        "Stop {count} scripts and close their tabs?" => {
-            "¿Detener {count} scripts y cerrar sus pestañas?"
-        }
-        "Close with work running or unsaved?" => "¿Cerrar con trabajo en curso o sin guardar?",
-        "{names} is running a script in a database; closing stops it. What it already did outside a transaction stays." => {
-            "{names} está ejecutando un script en una base de datos. Si lo cierras, se detendrá. Lo que ya hizo fuera de una transacción se conserva."
-        }
-        "{names} are running scripts in a database; closing stops them. What they already did outside a transaction stays." => {
-            "{names} están ejecutando scripts en una base de datos. Si los cierras, se detendrán. Lo que ya hicieron fuera de una transacción se conserva."
-        }
-        "1 script is running in a database and will stop." => {
-            "1 script se está ejecutando en una base de datos y se detendrá."
-        }
-        "{count} scripts are running in databases and will stop." => {
-            "{count} scripts se están ejecutando en bases de datos y se detendrán."
-        }
         "What a database script did outside a transaction stays, and a restore stopped halfway leaves its database unusable until it is restored again." => {
             "Lo que un script de base de datos hizo fuera de una transacción se conserva, y una restauración interrumpida a medias deja su base de datos inutilizable hasta que se vuelva a restaurar."
         }
@@ -253,23 +276,7 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{count} open transactions in databases are undone." => {
             "Se deshacen {count} transacciones abiertas en bases de datos."
         }
-        "Close {names} with an open transaction?" => "¿Cerrar {names} con una transacción abierta?",
-        "Close {count} tabs with open transactions?" => {
-            "¿Cerrar {count} pestañas con transacciones abiertas?"
-        }
-        "{names} has an open transaction in a database; closing undoes its changes. Run COMMIT first to keep them." => {
-            "{names} tiene una transacción abierta en una base de datos. Si lo cierras, sus cambios se deshacen. Ejecuta antes COMMIT para conservarlos."
-        }
-        "{names} have open transactions in databases; closing undoes their changes. Run COMMIT first to keep them." => {
-            "{names} tienen transacciones abiertas en bases de datos. Si los cierras, sus cambios se deshacen. Ejecuta antes COMMIT para conservarlos."
-        }
         "Close anyway" => "Cerrar igualmente",
-        "1 transaction is open in a database and will be undone." => {
-            "1 transacción está abierta en una base de datos y se deshará."
-        }
-        "{count} transactions are open in databases and will be undone." => {
-            "{count} transacciones están abiertas en bases de datos y se desharán."
-        }
         _ => return None,
     })
 }

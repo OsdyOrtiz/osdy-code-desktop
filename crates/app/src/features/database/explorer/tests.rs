@@ -12,12 +12,12 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
 use super::forms;
-use crate::features::database::DatabaseView;
 use crate::features::database::driver::{Asked, Driver, Event, Message, Problem, ProblemKind};
 use crate::features::database::forms::Form;
 use crate::features::database::tests::{
-    Server, Temp, click, error, finished, open, run, session, text, write,
+    Server, Temp, click, disconnect, error, finished, open, run, session, text, write,
 };
+use crate::features::database::view::DatabaseView;
 
 type Reply = Sender<Result<ResultSet, Message>>;
 
@@ -390,7 +390,7 @@ fn using_a_database_is_a_run_of_the_editors_connection(cx: &mut TestAppContext) 
     assert_eq!(copied.as_deref(), Some("[ventas]"));
     server.answer(cx, [finished(false)]);
     view.read_with(cx, |view, _| {
-        assert_eq!(view.link.session().unwrap().database, "ventas");
+        assert_eq!(view.query().database.as_deref(), Some("ventas"));
     });
 }
 
@@ -408,7 +408,8 @@ fn losing_the_explorers_connection_leaves_the_script_running(cx: &mut TestAppCon
         detail: "reset by peer".into(),
     };
     dialed.tell(cx, Event::Lost(lost.clone()));
-    assert!(view.read_with(cx, |view, _| view.is_running() && view.trouble.is_none()));
+    assert!(view.read_with(cx, |view, _| view.is_running()
+        && view.query().trouble.is_none()));
     assert!(!server.sent.cancelled());
     assert!(shown(cx, "database-node-dbo.clientes"));
     assert_eq!(dialed.count(), 1, "it reconnected by itself");
@@ -428,12 +429,13 @@ fn losing_the_explorers_connection_leaves_the_script_running(cx: &mut TestAppCon
     // It ends with the pane's connection.
     let ended = |dialed: &Dialed| dialed.0.borrow().last().unwrap().events.is_closed();
     assert!(!ended(&dialed));
-    click(cx, "database-disconnect");
+    disconnect(&view, cx);
     assert!(ended(&dialed));
 }
 
+/// A query's connection is its own: the explorer goes on.
 #[gpui_kit::test]
-fn the_explorer_ends_with_a_lost_connection(cx: &mut TestAppContext) {
+fn the_explorer_outlives_a_lost_query(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (_view, cx, server, dialed) = connect(cx, &temp);
     dialed.answer(cx, "sys.databases", DATABASES);
@@ -442,13 +444,13 @@ fn the_explorer_ends_with_a_lost_connection(cx: &mut TestAppContext) {
         detail: String::new(),
     };
     server.answer(cx, [Event::Lost(lost)]);
-    assert!(dialed.0.borrow()[0].events.is_closed());
-    assert!(!shown(cx, "database-node-ventas"));
+    assert!(!dialed.0.borrow()[0].events.is_closed());
+    assert!(shown(cx, "database-node-ventas"));
     assert_eq!(dialed.count(), 1);
 }
 
 #[gpui_kit::test]
-fn a_narrow_pane_starts_without_the_column(cx: &mut TestAppContext) {
+fn a_narrow_screen_starts_without_the_column(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (_view, cx, _server, _dialed) = connect(cx, &temp);
     assert!(shown(cx, "database-node-Databases"));

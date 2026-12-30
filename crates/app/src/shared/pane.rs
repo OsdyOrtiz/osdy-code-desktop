@@ -69,8 +69,6 @@ pub enum PaneKind {
     Office,
     /// A workspace browser tab.
     Browser,
-    /// A SQL Server client ([`crate::features::database::DatabaseView`]).
-    Database,
 }
 
 impl PaneKind {
@@ -83,7 +81,6 @@ impl PaneKind {
             PaneKind::Canvas => IconName::PenTool,
             PaneKind::Office => IconName::House,
             PaneKind::Browser => IconName::Globe,
-            PaneKind::Database => IconName::Database,
         }
     }
 }
@@ -125,7 +122,6 @@ pub struct PaneFactories {
     pub canvas: Option<PaneFactory>,
     pub office: Option<PaneFactory>,
     pub browser: Option<PaneFactory>,
-    pub database: Option<PaneFactory>,
 }
 
 impl Global for PaneFactories {}

@@ -25,21 +25,9 @@ fn browser_tab_saved_pane_reads_legacy_panes_without_browser_payload() {
     assert_eq!(serde_json::to_value(saved).unwrap(), json);
 }
 
-#[test]
-fn a_database_pane_saves_its_connections_id_and_its_file() {
-    let json = serde_json::json!({
-        "kind": "database",
-        "cwd": ".",
-        "database": {"connection": "a1", "file": "report.sql"}
-    });
-    let saved: SavedPane = serde_json::from_value(json.clone()).unwrap();
-    assert_eq!(serde_json::to_value(saved).unwrap(), json);
-}
-
 fn sample() -> SavedState {
     let agent = SavedPane {
         browser: None,
-        database: None,
         kind: PaneKind::Agent,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
@@ -47,7 +35,6 @@ fn sample() -> SavedState {
     };
     let terminal = SavedPane {
         browser: None,
-        database: None,
         kind: PaneKind::Terminal,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
@@ -55,7 +42,6 @@ fn sample() -> SavedState {
     };
     let file = SavedPane {
         browser: None,
-        database: None,
         kind: PaneKind::File,
         cwd: PathBuf::from("/tmp/project"),
         path: Some(PathBuf::from("/tmp/project/README.md")),
@@ -114,6 +100,7 @@ fn sample() -> SavedState {
         files_sidebar_width: 350.,
         sidebar_compact: true,
         files_sidebar_compact: true,
+        database: None,
     }
 }
 
@@ -134,6 +121,16 @@ fn unknown_badge_values_read_as_unset() {
     // A workspace without a chosen badge doesn't write one.
     let plain = serde_json::to_value(&state.workspaces[0]).unwrap();
     assert!(plain.get("badge").is_none());
+}
+
+/// What this build can't read of the Database screen costs only that.
+#[test]
+fn an_unreadable_database_screen_keeps_the_workspaces() {
+    let mut json = serde_json::to_value(sample()).unwrap();
+    assert!(json.get("database").is_none());
+    json["database"] = serde_json::json!({"servers": 3});
+    let state: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(state, sample());
 }
 
 #[test]
