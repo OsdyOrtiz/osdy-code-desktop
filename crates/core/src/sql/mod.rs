@@ -6,6 +6,7 @@
 pub mod batches;
 pub mod catalog;
 pub mod connection;
+pub mod edit;
 pub mod guard;
 pub mod results;
 pub mod scripts;
