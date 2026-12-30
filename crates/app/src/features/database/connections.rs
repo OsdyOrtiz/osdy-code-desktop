@@ -264,6 +264,7 @@ impl DatabaseView {
             connection: connection.clone(),
             driver: None,
             keep: None,
+            password: String::new(),
             _work: cx.spawn_in(window, async move |this, cx| {
                 let read = read.await;
                 let _ = this.update_in(cx, |this, window, cx| match read {
@@ -687,7 +688,7 @@ impl DatabaseView {
                     ))
                     .child(line(
                         t("Someone on the network could pose as the server and read the password and the data."),
-                        ui::warning(),
+                        if form.trust { ui::warning() } else { ui::muted() },
                     )),
             )
             .child(check(

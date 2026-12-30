@@ -89,7 +89,14 @@ impl Server {
         let (driver, sent) = Driver::recorded();
         let (events, received) = async_channel::unbounded();
         view.update_in(cx, |view, window, cx| {
-            view.follow(connection(production), driver, received, None, window, cx);
+            view.follow(
+                connection(production),
+                String::new(),
+                (driver, received),
+                None,
+                window,
+                cx,
+            );
         });
         let this = Self { sent, events };
         this.answer(cx, [Event::Connected(session())]);
@@ -152,6 +159,7 @@ pub(crate) fn start_running(view: &mut DatabaseView) {
         connection: connection(false),
         driver,
         session: session(),
+        password: String::new(),
         _work: Task::ready(()),
     };
     view.connection = Some(connection(false));
@@ -411,7 +419,14 @@ fn a_refusal_is_shown_and_never_retried(cx: &mut TestAppContext) {
     let (driver, _sent) = Driver::recorded();
     let (events, received) = async_channel::unbounded();
     view.update_in(cx, |view, window, cx| {
-        view.follow(connection(false), driver, received, None, window, cx);
+        view.follow(
+            connection(false),
+            String::new(),
+            (driver, received),
+            None,
+            window,
+            cx,
+        );
     });
     let problem = Problem {
         kind: ProblemKind::Certificate,

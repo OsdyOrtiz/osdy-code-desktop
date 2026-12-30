@@ -75,15 +75,22 @@ pub(super) enum Link {
         driver: Option<Driver>,
         /// What to save once it connects.
         keep: Option<Secret>,
+        password: String,
         _work: Task<()>,
     },
     On {
         connection: Connection,
         driver: Driver,
         session: Session,
+        /// For the pane's other connections to the same server. The driver
+        /// keeps its own copy as long as it is connected.
+        password: String,
         _work: Task<()>,
     },
 }
+
+/// Opens a connection; the tests' answers with a server they play.
+pub(super) type Dial = Rc<dyn Fn(Connection, String) -> (Driver, Receiver<Event>)>;
 
 impl Link {
     pub(super) fn session(&self) -> Option<&Session> {
@@ -137,6 +144,7 @@ pub struct DatabaseView {
     pub(super) script: Script,
     pub(super) results: Results,
     pub(super) run: Option<Run>,
+    pub(super) dial: Dial,
     /// The script's share of the height it splits with the results.
     share: f32,
     _focused: Subscription,
@@ -186,6 +194,7 @@ impl DatabaseView {
             script: Script::new(String::new(), None, Encoding::default(), window, cx),
             results: Results::new(),
             run: None,
+            dial: Rc::new(Driver::connect),
             share: 0.5,
             _focused: cx.on_focus(&focus, window, |this, window, cx| {
                 if !this.picking {
@@ -249,15 +258,28 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (driver, events) = Driver::connect(connection.clone(), password);
-        self.follow(connection, driver, events, keep, window, cx);
+        let opened = (self.dial)(connection.clone(), password.clone());
+        self.follow(connection, password, opened, keep, window, cx);
+    }
+
+    /// Another connection to the server the pane is on, so that what it does
+    /// neither waits for the script nor shares its session.
+    pub(super) fn dial_again(&self) -> Option<(Driver, Receiver<Event>)> {
+        match &self.link {
+            Link::On {
+                connection,
+                password,
+                ..
+            } => Some((self.dial)(connection.clone(), password.clone())),
+            _ => None,
+        }
     }
 
     pub(super) fn follow(
         &mut self,
         connection: Connection,
-        driver: Driver,
-        events: Receiver<Event>,
+        password: String,
+        (driver, events): (Driver, Receiver<Event>),
         keep: Option<Secret>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -284,6 +306,7 @@ impl DatabaseView {
             connection,
             driver: Some(driver),
             keep,
+            password,
             _work: work,
         };
         cx.notify();
@@ -323,6 +346,7 @@ impl DatabaseView {
             connection,
             driver: Some(driver),
             keep,
+            password,
             _work,
         } = std::mem::replace(&mut self.link, Link::Off)
         else {
@@ -333,6 +357,7 @@ impl DatabaseView {
             connection: connection.clone(),
             driver,
             session,
+            password,
             _work,
         };
         self.select(&connection, cx);

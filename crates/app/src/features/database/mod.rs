@@ -7,6 +7,8 @@
 
 mod connections;
 mod driver;
+mod explorer;
+mod forms;
 mod results;
 mod script;
 mod store;
