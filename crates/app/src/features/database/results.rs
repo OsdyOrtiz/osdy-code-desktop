@@ -111,6 +111,8 @@ pub(super) fn preview(value: &str) -> String {
 pub(super) struct Grid {
     set: Arc<ResultSet>,
     columns: Vec<Column>,
+    /// Whether the cells being drawn are the header's.
+    in_header: bool,
     view: WeakEntity<DatabaseView>,
 }
 
@@ -145,7 +147,12 @@ impl Grid {
             let chars = chars.unwrap_or_default().clamp(least, most);
             column(at.to_string(), preview(name).into(), chars)
         }));
-        Self { set, columns, view }
+        Self {
+            set,
+            columns,
+            in_header: false,
+            view,
+        }
     }
 
     /// The whole value of the grid's cell; `None` for the row's number.
@@ -190,8 +197,9 @@ impl TableDelegate for Grid {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        self.in_header = true;
         cell()
-            .bg(ui::surface())
+            .bg(ui::popover_bg())
             .text_color(ui::muted())
             .child(div().truncate().child(self.columns[column].name.clone()))
     }
@@ -203,6 +211,7 @@ impl TableDelegate for Grid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        self.in_header = false;
         let Some(at) = column.checked_sub(1) else {
             let number = cell().text_color(ui::faint()).child((row + 1).to_string());
             return number.into_any_element();
@@ -224,6 +233,20 @@ impl TableDelegate for Grid {
             )
             .context_menu(move |menu, _, _| cell_menu(menu, state.clone(), row, column))
             .into_any_element()
+    }
+
+    /// The kit draws it after each row's last column, the header's too, whose
+    /// own color isn't the app's.
+    fn render_last_empty_col(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .h_full()
+            .min_w_3()
+            .flex_1()
+            .when(self.in_header, |rest| rest.bg(ui::popover_bg()))
     }
 
     fn render_empty(
@@ -251,6 +274,7 @@ fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: usize, column
                 let grid = Grid {
                     set: grid.set.clone(),
                     columns: Vec::new(),
+                    in_header: false,
                     view: grid.view.clone(),
                 };
                 act(&grid, row, column, window, cx);

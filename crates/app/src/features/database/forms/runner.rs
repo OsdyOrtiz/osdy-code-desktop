@@ -176,6 +176,8 @@ pub(super) fn open<F: Page>(
         dialog
             .title(title)
             .width(rems(640. / 16.).to_pixels(window.rem_size()))
+            // Solid: the grid behind it would show through the fields.
+            .bg(ui::popover_bg())
             // A stray click would lose what was typed.
             .overlay_closable(false)
             .child(runner.clone())
