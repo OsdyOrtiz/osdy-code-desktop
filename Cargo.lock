@@ -2850,7 +2850,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-core"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "image",
  "markdown",
@@ -2866,7 +2866,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-shell-gpui"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -6513,7 +6513,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rpc"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
