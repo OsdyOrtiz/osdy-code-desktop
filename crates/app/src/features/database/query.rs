@@ -6,8 +6,7 @@ use std::time::Instant;
 
 use async_channel::Receiver;
 use gentle_core::sql::batches::split;
-use gentle_core::sql::catalog::{self, Node};
-use gentle_core::sql::results::ResultSet;
+use gentle_core::sql::catalog;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::*;
@@ -108,18 +107,6 @@ impl Query {
         self.open_transaction = false;
         self.trouble = None;
     }
-}
-
-/// `database` as the explorer reads one the login can open, whose script makes
-/// it the current one.
-fn open_node(database: &str) -> Option<Node> {
-    let mut row = ResultSet::default();
-    let text = |text: &str| Some(text.to_owned());
-    row.push(vec![None, text(database), text("ONLINE"), text("1")]);
-    let [databases, ..] = &catalog::root()[..] else {
-        return None;
-    };
-    databases.parse(&row).pop()
 }
 
 impl DatabaseView {
@@ -295,9 +282,7 @@ impl DatabaseView {
         }
         match query.database.clone().filter(|kept| *kept != database) {
             Some(kept) => {
-                if let Some(sql) = open_node(&kept).and_then(|node| node.use_script()) {
-                    self.change_database(id, &sql, cx);
-                }
+                self.change_database(id, &catalog::use_database(&kept), cx);
             }
             None => query.database = Some(database),
         }

@@ -169,6 +169,11 @@ impl Folder {
     }
 }
 
+/// Makes `database` the connection's current one, if the login can open it.
+pub fn use_database(database: &str) -> String {
+    format!("USE {}\n", ident(database))
+}
+
 /// The server's folders.
 pub fn root() -> Vec<Node> {
     folders(None, None, &[Folder::Databases, Folder::Security])
@@ -225,7 +230,7 @@ impl Node {
     /// Makes an open database the connection's current one.
     pub fn use_script(&self) -> Option<String> {
         let database = self.database.as_deref().filter(|_| self.open)?;
-        Some(format!("USE {}\n", ident(database)))
+        Some(use_database(database))
     }
 
     pub fn children(&self) -> Children {
