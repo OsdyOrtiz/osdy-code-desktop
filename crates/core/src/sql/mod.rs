@@ -11,6 +11,7 @@ pub mod results;
 pub mod scripts;
 pub mod table_script;
 mod tokens;
+pub mod xlsx;
 
 /// `name` as a delimited identifier: `[name]`, with `]` doubled.
 pub fn ident(name: &str) -> String {

@@ -17,6 +17,7 @@ use mssql_tds::connection::tds_client::{
 };
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::{CancelHandle, EncryptionSetting};
+use mssql_tds::datatypes::sqldatatypes::TdsDataType;
 use mssql_tds::error::{Error, SqlErrorInfo, SqlInfoMessage};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -571,8 +572,12 @@ async fn execute(
 
 /// The rows of the current result, and the error that cut it.
 async fn rows(client: &mut TdsClient) -> (ResultSet, Option<Error>) {
-    let columns = client.get_metadata().iter();
-    let mut set = ResultSet::new(columns.map(|column| column.column_name.clone()).collect());
+    let metadata = client.get_metadata();
+    let names = metadata.iter().map(|column| column.column_name.clone());
+    let mut set = ResultSet::new(names.collect());
+    set.numbers = (metadata.iter())
+        .map(|column| is_number(column.data_type))
+        .collect();
     loop {
         match client.next_row().await {
             Ok(Some(row)) if set.has_room() => {
@@ -583,6 +588,28 @@ async fn rows(client: &mut TdsClient) -> (ResultSet, Option<Error>) {
             Err(error) => return (set, Some(error)),
         }
     }
+}
+
+/// Whether its values add up; a `bit` doesn't.
+fn is_number(kind: TdsDataType) -> bool {
+    use TdsDataType::*;
+    matches!(
+        kind,
+        Int1 | Int2
+            | Int4
+            | Int8
+            | IntN
+            | Decimal
+            | DecimalN
+            | Numeric
+            | NumericN
+            | Flt4
+            | Flt8
+            | FltN
+            | Money
+            | Money4
+            | MoneyN
+    )
 }
 
 /// The server sends both with the same fields.
@@ -723,6 +750,7 @@ mod tests {
 
     fn set(rows: &[i32]) -> ResultSet {
         let mut set = ResultSet::new(vec!["c1".into()]);
+        set.numbers = vec![true];
         for row in rows {
             set.push(vec![Some(row.to_string())]);
         }

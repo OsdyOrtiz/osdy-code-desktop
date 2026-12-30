@@ -3,6 +3,8 @@
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResultSet {
     pub columns: Vec<String>,
+    /// Which columns the server sent as numbers; none when empty.
+    pub numbers: Vec<bool>,
     /// `None` is `NULL`.
     pub rows: Vec<Vec<Option<String>>>,
     /// Rows the server sent, kept or not.
@@ -21,6 +23,10 @@ impl ResultSet {
             columns,
             ..Self::default()
         }
+    }
+
+    pub fn is_number(&self, column: usize) -> bool {
+        self.numbers.get(column).copied().unwrap_or_default()
     }
 
     /// Whether the next row may be kept: the caller needn't build its text
