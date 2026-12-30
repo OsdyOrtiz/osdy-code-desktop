@@ -30,7 +30,7 @@ The editor, the object explorer and each open form have their own connection. A 
 
 ### Guards are a help, not a permission system
 
-The editor asks before running a script with any `DROP` (except of temporary objects), a `TRUNCATE`, a `RESTORE`, or a `DELETE` or `UPDATE` without `WHERE`, and, on a connection marked as production, anything that isn't only reading. The restore form asks for the database's name when it would replace one. The editor's guard reads the script's text, so it can't see inside dynamic SQL or a procedure. The server's permissions are the real limit.
+The editor asks before running a script with a `DROP`, a `TRUNCATE`, a `RESTORE`, or a `DELETE` or `UPDATE` without `WHERE`, except on temporary tables and procedures and for `DROP MEMBER`, which only takes someone out of a role; and, on a connection marked as production, anything that isn't only reading. The restore form asks for the database's name when it would replace one. The editor's guard reads the script's text, so it can't see inside dynamic SQL or a procedure. The server's permissions are the real limit.
 
 ### An open transaction is work
 

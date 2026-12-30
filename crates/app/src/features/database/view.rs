@@ -96,6 +96,30 @@ pub(super) enum Link {
 /// Opens a connection; the tests' answers with a server they play.
 pub(super) type Dial = Rc<dyn Fn(Connection, String) -> (Driver, Receiver<Event>)>;
 
+/// Opens connections to one server, wherever the pane goes meanwhile.
+#[derive(Clone)]
+pub(super) struct Origin {
+    pub(super) connection: Connection,
+    password: String,
+    dial: Dial,
+}
+
+impl Origin {
+    pub(super) fn dial(&self) -> (Driver, Receiver<Event>) {
+        (self.dial)(self.connection.clone(), self.password.clone())
+    }
+
+    /// In `master`: the login's own database may be the one that can't be
+    /// opened.
+    pub(super) fn dial_master(&self) -> (Driver, Receiver<Event>) {
+        let connection = Connection {
+            database: "master".into(),
+            ..self.connection.clone()
+        };
+        (self.dial)(connection, self.password.clone())
+    }
+}
+
 impl Link {
     pub(super) fn session(&self) -> Option<&Session> {
         match self {
@@ -307,17 +331,26 @@ impl DatabaseView {
         self.follow(connection, password, opened, keep, window, cx);
     }
 
-    /// Another connection to the server the pane is on, so that what it does
-    /// neither waits for the script nor shares its session.
-    pub(super) fn dial_again(&self) -> Option<(Driver, Receiver<Event>)> {
+    /// The server the pane is on now.
+    pub(super) fn origin(&self) -> Option<Origin> {
         match &self.link {
             Link::On {
                 connection,
                 password,
                 ..
-            } => Some((self.dial)(connection.clone(), password.clone())),
+            } => Some(Origin {
+                connection: connection.clone(),
+                password: password.clone(),
+                dial: self.dial.clone(),
+            }),
             _ => None,
         }
+    }
+
+    /// Another connection to the server the pane is on, so that what it does
+    /// neither waits for the script nor shares its session.
+    pub(super) fn dial_again(&self) -> Option<(Driver, Receiver<Event>)> {
+        self.origin().map(|origin| origin.dial())
     }
 
     pub(super) fn follow(

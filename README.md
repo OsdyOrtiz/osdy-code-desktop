@@ -178,7 +178,7 @@ Open **Database** from the **+** menu or ⌘K, and connect to a SQL Server on th
 - **Scripts:** an editor with `GO` batches that runs the selection or everything (⌘↩ or F5), with results in a grid, messages that jump to the error's line, Stop, and CSV export. It opens and saves `.sql` files.
 - **Object explorer:** databases, tables, views, procedures, functions and triggers. Right-click one to write its `SELECT`, `CREATE`, `ALTER`, `DROP` or `EXECUTE` script in the editor.
 - **Databases and security:** forms to create, back up and restore databases, and to manage logins, users, roles and permissions. Each shows the script before running it, with its passwords masked.
-- **Guards:** the editor asks before a script with a `DROP` (temporary objects aside), `TRUNCATE`, `RESTORE`, or a `DELETE` or `UPDATE` without `WHERE`; on a connection marked as **Production**, before anything that isn't only reading. Restoring over a database asks for its name. Closing, disconnecting or quitting with a transaction open asks too.
+- **Guards:** the editor asks before a script that drops or truncates something, restores a database, or deletes or updates without `WHERE` (temporary tables aside); on a connection marked as **Production**, before anything that isn't only reading. Restoring over a database asks for its name. Closing, disconnecting or quitting with a transaction open asks too.
 
 Backup files are on the server's disk, not on your computer. Agents and paired phones can't reach your databases.
 

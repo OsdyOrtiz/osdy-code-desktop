@@ -8,6 +8,15 @@ use crate::features::files::Text;
 use crate::features::git::{self, WorktreeRemoval};
 use crate::features::worktrees::WorktreeEvent;
 
+/// What closing a pane would stop or undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Work {
+    Agent,
+    /// Running in a database.
+    Script,
+    Transaction,
+}
+
 impl Workspace {
     pub(crate) fn open_create_worktree(
         &mut self,
@@ -79,11 +88,7 @@ impl Workspace {
             && tabs
                 .iter()
                 .flat_map(|&(space, index)| self.spaces[space].tabs[index].leaves())
-                .all(|id| {
-                    self.busy_agent_title(id, cx).is_none()
-                        && self.query_titles([id], cx).is_empty()
-                        && self.transaction_titles([id], cx).is_empty()
-                })
+                .all(|id| self.work_at_stake([id], cx).is_empty())
     }
 
     pub(crate) fn close_remote_worktree_tabs(
@@ -211,6 +216,32 @@ impl Workspace {
             .is_empty()
     }
 
+    /// What closing `leaves` would stop or undo, pane by pane.
+    pub(super) fn work_at_stake(
+        &self,
+        leaves: impl IntoIterator<Item = PaneId>,
+        cx: &App,
+    ) -> Vec<(PaneId, Work)> {
+        let mut found = Vec::new();
+        for id in leaves {
+            let works = [
+                (Work::Agent, self.busy_agent_title(id, cx).is_some()),
+                (Work::Script, !self.query_titles([id], cx).is_empty()),
+                (
+                    Work::Transaction,
+                    !self.transaction_titles([id], cx).is_empty(),
+                ),
+            ];
+            found.extend(
+                works
+                    .into_iter()
+                    .filter(|(_, on)| *on)
+                    .map(|(work, _)| (id, work)),
+            );
+        }
+        found
+    }
+
     fn confirm_worktree_removal(
         &mut self,
         view: Entity<WorktreeView>,
@@ -228,13 +259,11 @@ impl Workspace {
             .into_iter()
             .flat_map(|(space, index)| self.spaces[space].tabs[index].leaves())
             .collect();
-        let (warned, titles): (Vec<_>, Vec<_>) = leaves
-            .iter()
-            .copied()
-            .filter_map(|id| self.busy_agent_title(id, cx).map(|title| (id, title)))
-            .unzip();
+        let warned = self.work_at_stake(leaves.clone(), cx);
         let stops = Closing {
-            busy: titles,
+            busy: (leaves.iter())
+                .filter_map(|id| self.busy_agent_title(*id, cx))
+                .collect(),
             queries: self.query_titles(leaves.clone(), cx),
             transactions: self.transaction_titles(leaves, cx),
             ..Closing::default()
@@ -263,7 +292,7 @@ impl Workspace {
         view: Entity<WorktreeView>,
         (root, path): (PathBuf, PathBuf),
         delete_branch: bool,
-        warned: Vec<PaneId>,
+        warned: Vec<(PaneId, Work)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -314,15 +343,24 @@ impl Workspace {
                     });
                     return false;
                 }
-                let newly_busy = tabs
+                let leaves = tabs
                     .iter()
-                    .flat_map(|&(space, index)| this.spaces[space].tabs[index].leaves())
-                    .any(|id| !warned.contains(&id) && this.busy_agent_title(id, cx).is_some());
-                if newly_busy {
+                    .flat_map(|&(space, index)| this.spaces[space].tabs[index].leaves());
+                let new = this.work_at_stake(leaves, cx);
+                let new = new.into_iter().find(|work| !warned.contains(work));
+                if let Some((_, work)) = new {
                     this.show_worktree_removal(&view, preview, cx);
                     view.update(cx, |view, cx| {
                         view.fail(
-                            t("An agent started working. Review the tabs and try again.").into(),
+                            t(match work {
+                                Work::Agent => {
+                                    "An agent started working. Review the tabs and try again."
+                                }
+                                Work::Script | Work::Transaction => {
+                                    "A database tab has new work: a script running or a transaction open. Review the tabs and try again."
+                                }
+                            })
+                            .into(),
                             cx,
                         )
                     });

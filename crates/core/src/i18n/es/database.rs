@@ -4,6 +4,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
     Some(match en {
         "New database tab" => "Nueva pestaña de base de datos",
         "Database tab" => "Pestaña de base de datos",
+        "A database tab has new work: a script running or a transaction open. Review the tabs and try again." => {
+            "Una pestaña de base de datos tiene trabajo nuevo: un script en ejecución o una transacción abierta. Revisa las pestañas y vuelve a intentarlo."
+        }
         "Connect to a SQL Server and run scripts" => "Conéctate a un SQL Server y ejecuta scripts",
         // Connections.
         "SQL Server connections" => "Conexiones a SQL Server",

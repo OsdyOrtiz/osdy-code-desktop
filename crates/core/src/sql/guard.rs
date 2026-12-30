@@ -137,16 +137,19 @@ fn danger(tokens: &[Token], at: usize) -> Option<Danger> {
         // `ALTER ROLE … DROP MEMBER` loses no object.
         let what = next
             .filter(|next| matches!(next.kind, Kind::Word | Kind::Quoted) && !next.is("MEMBER"))?;
-        // `DROP TABLE #a, b`: one that isn't temporary is enough.
-        let mut names = tokens[at + 2..]
-            .iter()
-            .filter(|word| !word.is_any(&["IF", "EXISTS"]))
-            .take_while(|token| !token.symbol(";") && !token.is_any(STARTS))
-            .peekable();
-        let mut all_temporary = names.peek().is_some();
+        // Only these can be temporary. `DROP TABLE #a, b`: one that isn't is
+        // enough.
+        let mut all_temporary = what.is_any(&["TABLE", "PROC", "PROCEDURE"]);
         let mut starts = true;
-        for token in names {
-            all_temporary &= !starts || temporary(token);
+        for at in at + 2..tokens.len() {
+            let token = &tokens[at];
+            if token.symbol(";") || token.is_any(STARTS) {
+                break;
+            }
+            if token.is_any(&["IF", "EXISTS"]) {
+                continue;
+            }
+            all_temporary &= !starts || temporary(tokens, at);
             starts = token.symbol(",");
         }
         let word = match what.kind {
@@ -157,7 +160,7 @@ fn danger(tokens: &[Token], at: usize) -> Option<Danger> {
     }
     if token.is("TRUNCATE") {
         next.filter(|next| next.is("TABLE"))?;
-        return (!tokens.get(at + 2).is_some_and(temporary)).then_some(Danger::Truncate);
+        return (!temporary(tokens, at + 2)).then_some(Danger::Truncate);
     }
     if token.is("RESTORE") {
         return next
@@ -185,7 +188,7 @@ fn danger(tokens: &[Token], at: usize) -> Option<Danger> {
     }
     let mut depth = 0;
     let mut target = None;
-    for token in &tokens[at + 1..] {
+    for (at, token) in tokens.iter().enumerate().skip(at + 1) {
         if token.symbol("(") {
             depth += 1;
         } else if token.symbol(")") {
@@ -198,11 +201,11 @@ fn danger(tokens: &[Token], at: usize) -> Option<Danger> {
                 return None;
             }
             if target.is_none() && !token.is_any(&["TOP", "PERCENT", "FROM"]) && !number(token) {
-                target = Some(token);
+                target = Some(at);
             }
         }
     }
-    (!target.is_some_and(temporary)).then_some(whole)
+    (!target.is_some_and(|at| temporary(tokens, at))).then_some(whole)
 }
 
 fn number(token: &Token) -> bool {
@@ -210,7 +213,14 @@ fn number(token: &Token) -> bool {
 }
 
 /// `#temp`, `[#temp]` and `@variable`: gone with the session anyway.
-fn temporary(token: &Token) -> bool {
+/// Not the `[#database]` a longer name starts with.
+fn temporary(tokens: &[Token], at: usize) -> bool {
+    let Some(token) = tokens.get(at) else {
+        return false;
+    };
+    if tokens.get(at + 1).is_some_and(|next| next.symbol(".")) {
+        return false;
+    }
     match token.kind {
         Kind::Word => token.text.starts_with(['#', '@']),
         Kind::Quoted => token.text[1..].starts_with('#'),
@@ -242,6 +252,12 @@ mod tests {
             ),
             ("ALTER TABLE a DROP [PK_a]", Danger::Drop("[PK_a]".into())),
             ("DROP TABLE #a, dbo.b", Danger::Drop("TABLE".into())),
+            // Only tables and procedures can be temporary, by their own name.
+            ("DROP DATABASE [#a]", Danger::Drop("DATABASE".into())),
+            ("DROP INDEX [#a] ON b", Danger::Drop("INDEX".into())),
+            ("DROP TABLE #a, [#b].dbo.c", Danger::Drop("TABLE".into())),
+            ("TRUNCATE TABLE [#a].dbo.b", Danger::Truncate),
+            ("DELETE [#a].dbo.b", Danger::DeleteAll),
             ("TRUNCATE TABLE a", Danger::Truncate),
             ("DELETE FROM a", Danger::DeleteAll),
             ("DELETE TOP (10) a", Danger::DeleteAll),

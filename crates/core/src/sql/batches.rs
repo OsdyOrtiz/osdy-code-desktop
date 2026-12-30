@@ -59,8 +59,8 @@ pub fn split(script: &str) -> Vec<Batch> {
 /// How many times a `GO` line runs the batch above it; `None` for a line that
 /// isn't one.
 fn separator(line: &str) -> Option<u32> {
-    let word = line.trim_start().get(..2)?;
-    if !word.eq_ignore_ascii_case("go") {
+    let mut pairs = line.as_bytes().windows(2);
+    if !pairs.any(|pair| pair.eq_ignore_ascii_case(b"go")) {
         return None;
     }
     // The `;` is missing when a comment stays open past the line.
@@ -136,5 +136,12 @@ mod tests {
     #[test]
     fn a_batch_repeated_zero_times_or_blank_does_not_run() {
         assert!(cut("SELECT 1\nGO 0\n\nGO\n").is_empty());
+    }
+
+    #[test]
+    fn a_comment_can_come_before_go_on_its_line() {
+        assert_eq!(cut("SELECT 1\n/* a */ GO 3 -- b\nSELECT 2")[0].2, 3);
+        assert_eq!(cut("SELECT 1\n/* a */ GO\nSELECT 2")[1].1, 2);
+        assert_eq!(cut("SELECT 1\n/* GO */ SELECT 2\n/* a */ GOTO x").len(), 1);
     }
 }

@@ -2232,6 +2232,7 @@ mod tests {
     /// quit stops its script; a phone can't close it then.
     #[gpui::test]
     fn a_database_pane_is_saved_and_a_running_script_asks_first(cx: &mut TestAppContext) {
+        use super::super::worktrees::Work;
         use crate::features::database::tests::{leave_transaction_open, pane, start_running};
         use crate::features::workspaces::SavedDatabase;
         use crate::shared::pane::PaneFactories;
@@ -2275,8 +2276,14 @@ mod tests {
 
             let view = ws.database_view(id).unwrap();
             // Running, or with a transaction that closing would undo.
-            for leave in [start_running, leave_transaction_open] {
-                view.update(cx, |view, _| leave(view));
+            for work in [Work::Script, Work::Transaction] {
+                view.update(cx, |view, _| match work {
+                    Work::Script => start_running(view),
+                    _ => leave_transaction_open(view),
+                });
+                // Told apart: agreeing to stop a script isn't agreeing to undo
+                // the transaction it leaves.
+                assert_eq!(ws.work_at_stake([id], cx), [(id, work)]);
                 assert!(!ws.closing([id], cx).is_empty());
                 ws.close_pane(id, window, cx);
                 assert!(window.has_active_dialog(cx));

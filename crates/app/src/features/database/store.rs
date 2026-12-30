@@ -55,13 +55,14 @@ fn item(id: &str) -> String {
     format!("osdy-code-database/{id}")
 }
 
-/// Who a password is for, and where: saved with it as the item's user.
+/// Where a password is for, and whose: saved with it as the item's user. A
+/// server has no spaces, so the two can't be confused.
 fn destination(connection: &Connection) -> String {
     let user = match &connection.auth {
         Auth::Sql { user } => user,
         Auth::Windows => "",
     };
-    format!("{user}@{}", connection.server)
+    format!("{} {user}", connection.server)
 }
 
 /// The password of a `saved` item, if it is for `connection` as it is now: its
@@ -166,7 +167,7 @@ mod tests {
         let of = connection("a");
         let saved = || (destination(&of), b"s3cret-word".to_vec());
         let given = |to: &Connection| password_for(to, saved()).is_some();
-        assert_eq!(destination(&of), "sa@db.example.com,1433");
+        assert_eq!(destination(&of), "db.example.com,1433 sa");
         assert!(given(&of));
         // What the password isn't about can change.
         let renamed = Connection {
@@ -188,6 +189,15 @@ mod tests {
             ..of.clone()
         };
         assert!(!given(&server) && !given(&user) && !given(&windows));
+        // The two parts can't run into each other.
+        let at = |user: &str, server: &str| {
+            destination(&Connection {
+                auth: Auth::Sql { user: user.into() },
+                server: server.into(),
+                ..of.clone()
+            })
+        };
+        assert_ne!(at("ana@a", "b"), at("ana", "a@b"));
     }
 
     #[test]

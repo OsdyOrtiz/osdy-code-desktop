@@ -20,9 +20,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::DatabaseView;
-use super::super::driver::{Driver, Event, Finished, OnError, Problem, Session};
+use super::super::driver::{
+    Driver, Event, Finished, Message as DriverMessage, OnError, Problem, Session,
+};
 use super::super::results::{Entry, affected, heading};
-use super::super::view::{connecting_line, production_chip, warn};
+use super::super::view::{Origin, connecting_line, production_chip, warn};
 use super::fields::line;
 use crate::shared::i18n::t;
 use crate::shared::ui;
@@ -85,8 +87,8 @@ struct Run {
 
 pub(super) struct Runner<F: Page> {
     view: WeakEntity<DatabaseView>,
-    server: String,
-    production: bool,
+    /// The server the form was opened on.
+    origin: Origin,
     /// `None` once the connection was refused or lost.
     driver: Option<Driver>,
     /// `None` until connected.
@@ -121,12 +123,12 @@ pub(super) fn open<F: Page>(
     window: &mut Window,
     cx: &mut Context<DatabaseView>,
 ) -> Option<WeakEntity<Runner<F>>> {
-    let (Some((driver, events)), Some(connection)) = (view.dial_again(), &view.connection) else {
+    let Some(origin) = view.origin() else {
         let note = Notification::info(t("Connect to a server to run the script."));
         window.push_notification(note, cx);
         return None;
     };
-    let (server, production) = (connection.server.clone(), connection.production);
+    let (driver, events) = origin.dial();
     let pane = cx.weak_entity();
     let runner = cx.new(|cx| {
         let form = form(window, cx);
@@ -138,8 +140,7 @@ pub(super) fn open<F: Page>(
         });
         let mut runner = Runner {
             view: pane,
-            server,
-            production,
+            origin,
             driver: Some(driver),
             session: None,
             _work: follow(events.clone(), window, cx),
@@ -174,9 +175,11 @@ pub(super) fn open<F: Page>(
                     .text_xs()
                     .font_weight(FontWeight::NORMAL)
                     .text_color(ui::muted())
-                    .child(this.server.clone()),
+                    .child(this.origin.connection.server.clone()),
             )
-            .when(this.production, |row| row.child(production_chip()));
+            .when(this.origin.connection.production, |row| {
+                row.child(production_chip())
+            });
         let (by_key, closing) = (runner.clone(), runner.clone());
         dialog
             .title(title)
@@ -219,12 +222,20 @@ fn follow<F: Page>(
 
 const STILL_CLOSED: &str = "The database may still accept only one connection. Run this on the server to open it to everyone again:";
 
-/// Run `sql`, what a script that lost its connection left to do, on another
-/// one: once, and the connection closes with the answer. Whether it ran.
-async fn run_apart(view: &WeakEntity<DatabaseView>, sql: String, cx: &mut AsyncApp) -> bool {
-    let Ok(Some((driver, _))) = view.read_with(cx, |view, _| view.dial_again()) else {
-        return false;
-    };
+/// What a stopped script left to do: `answer` is the server's, on the script's
+/// own connection. If that one is gone, `sql` runs once on another. Whether it
+/// ran.
+async fn left_done(
+    answer: Option<Receiver<Result<ResultSet, DriverMessage>>>,
+    origin: &Origin,
+    sql: String,
+) -> bool {
+    if let Some(answer) = answer
+        && let Ok(answer) = answer.recv().await
+    {
+        return answer.is_ok();
+    }
+    let (driver, _) = origin.dial_master();
     // Closed without an answer if it can't connect.
     matches!(driver.query(sql).recv().await, Ok(Ok(_)))
 }
@@ -303,7 +314,7 @@ impl<F: Page> Runner<F> {
             Event::Lost(problem) => {
                 if let Some(run) = self.run.take() {
                     self.left = Some(run.if_stopped);
-                    self.reopen(run.after_cancel, run.at_work, window, cx);
+                    self.reopen(None, run.after_cancel, run.at_work, window, cx);
                 }
                 let text = "The connection was lost. Changes made outside a transaction stay; an open transaction was undone.";
                 self.disconnected(text, problem);
@@ -322,18 +333,23 @@ impl<F: Page> Runner<F> {
         self.gone = Some((text, problem.detail));
     }
 
-    /// Without its connection, the script's `after_cancel` runs on another.
+    /// Run the script's `after_cancel`, on its connection or, without it, on
+    /// another.
     fn reopen(
         &self,
+        driver: Option<&Driver>,
         after_cancel: Option<String>,
         at_work: Option<Rc<()>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = self.view.clone();
+        let (view, origin) = (self.view.clone(), self.origin.clone());
+        let answer = after_cancel
+            .as_ref()
+            .and_then(|sql| Some(driver?.query(sql.clone())));
         cx.spawn_in(window, async move |this, cx| {
             if let Some(sql) = after_cancel
-                && !run_apart(&view, sql.clone(), cx).await
+                && !left_done(answer, &origin, sql.clone()).await
             {
                 let told = this.update(cx, |this, cx| {
                     this.closed = Some(sql.clone());
@@ -361,8 +377,14 @@ impl<F: Page> Runner<F> {
             return;
         };
         let done = !finished.cancelled && !finished.failed;
-        if let Some(sql) = run.after_cancel.filter(|_| finished.cancelled) {
-            self.ask(sql, window, cx, |_, _, _, _| {});
+        if finished.cancelled {
+            self.reopen(
+                self.driver.as_ref(),
+                run.after_cancel,
+                run.at_work,
+                window,
+                cx,
+            );
         }
         self.finished = Some(finished);
         if done {
@@ -384,13 +406,13 @@ impl<F: Page> Runner<F> {
             return;
         };
         let batches = split(&script);
-        if !self.production {
+        if !self.origin.connection.production {
             return self.send(batches, window, cx);
         }
         let database = self.form.database(cx);
         let lines = vec![
             t("Server {server}, database {database}.")
-                .replace("{server}", &self.server)
+                .replace("{server}", &self.origin.connection.server)
                 .replace("{database}", database.as_ref().unwrap_or(&session.database)),
             t("This connection is marked as production, and the script doesn't only read.").into(),
         ];
@@ -432,7 +454,7 @@ impl<F: Page> Runner<F> {
     /// another connection. Whoever can't see it gets just the elapsed time.
     fn measure(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Task<()>> {
         let session = self.session.as_ref()?.id;
-        let (driver, _) = self.view.upgrade()?.read(cx).dial_again()?;
+        let (driver, _) = self.origin.dial();
         Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(Ok(answer)) = driver.query(progress_query(session)).recv().await {
                 let alive = this.update(cx, |this, cx| {
@@ -487,30 +509,30 @@ impl<F: Page> Runner<F> {
         driver.cancel();
         self._work = Task::ready(());
         let (events, view) = (self.events.clone(), self.view.clone());
+        let origin = self.origin.clone();
         let Run {
             after_cancel,
             at_work,
             ..
         } = run;
         cx.spawn_in(window, async move |_, cx| {
+            let mut answer = None;
+            let mut left = after_cancel;
             while let Ok(event) = events.recv().await {
                 match event {
                     Event::Finished(finished) if !finished.lost => {
-                        if let Some(sql) = after_cancel.filter(|_| finished.cancelled) {
-                            let _ = driver.query(sql).recv().await;
-                        }
+                        left = left.filter(|_| finished.cancelled);
+                        answer = left.clone().map(|sql| driver.query(sql));
                         break;
                     }
-                    Event::Lost(_) => {
-                        if let Some(sql) = after_cancel
-                            && !run_apart(&view, sql.clone(), cx).await
-                        {
-                            warn_closed(&sql, cx);
-                        }
-                        break;
-                    }
+                    Event::Lost(_) => break,
                     _ => {}
                 }
+            }
+            if let Some(sql) = left
+                && !left_done(answer, &origin, sql.clone()).await
+            {
+                warn_closed(&sql, cx);
             }
             // Until here, so that quitting still asks.
             drop(at_work);
@@ -743,7 +765,7 @@ impl<F: Page> Render for Runner<F> {
                     .max_h(room.max(px(160.)))
                     .overflow_y_scroll()
                     .gap_3()
-                    .children(connecting.then(|| connecting_line(&self.server)))
+                    .children(connecting.then(|| connecting_line(&self.origin.connection.server)))
                     .children(gone)
                     .children(unread)
                     .child(fields)

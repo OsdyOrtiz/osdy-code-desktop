@@ -70,11 +70,16 @@ impl Restore {
         }
     }
 
+    /// The name to restore as: a space before it is part of it, one after isn't.
+    fn target(&self, cx: &App) -> String {
+        self.target.read(cx).value().trim_end().to_owned()
+    }
+
     /// The database the restore would replace: the one with that exact name,
     /// or else by name as most servers compare it, without case: one that is
     /// missed could be overwritten in silence.
     fn replaced(&self, cx: &App) -> Option<&String> {
-        let target = typed(&self.target, cx);
+        let target = self.target(cx);
         let databases = self.databases.as_ref()?;
         let named = |same: &dyn Fn(&str) -> bool| databases.iter().find(|n| same(n.trim_end()));
         named(&|name| name == target)
@@ -88,7 +93,7 @@ impl Restore {
 
     fn restore(&self, cx: &App) -> scripts::Restore {
         scripts::Restore {
-            target: typed(&self.target, cx),
+            target: self.target(cx),
             path: typed(&self.path, cx),
             position: self.position.unwrap_or_default(),
             moves: self
@@ -224,7 +229,7 @@ impl Page for Restore {
     }
 
     fn database(&self, cx: &App) -> Option<String> {
-        Some(typed(&self.target, cx))
+        Some(self.target(cx))
     }
 
     fn load(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
@@ -244,7 +249,7 @@ impl Page for Restore {
         let (Some(files), Some(folders)) = (&self.files, &self.folders) else {
             return;
         };
-        let target = typed(&self.target, cx);
+        let target = self.target(cx);
         let paths = move_files(files, &target, &folders.data, &folders.log);
         for (file, (_, path)) in self.moves.iter_mut().zip(paths) {
             suggest(&file.physical, &mut file.suggested, path, window, cx);
@@ -286,7 +291,7 @@ impl Page for Restore {
 
     fn if_stopped(&self, cx: &App) -> String {
         t("Stopped halfway, “{name}” may stay in the “restoring” state: nobody can use it until another restore finishes or it is deleted.")
-            .replace("{name}", &typed(&self.target, cx))
+            .replace("{name}", &self.target(cx))
     }
 
     fn done(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {

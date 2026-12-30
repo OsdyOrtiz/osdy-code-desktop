@@ -19,6 +19,7 @@ use super::super::driver::{
     Asked, Driver, Event, Finished, Message, OnError, Problem, ProblemKind, Sent,
 };
 use super::super::tests::{Server, Temp, click, finished, open as open_pane, session, text};
+use super::super::view::Link;
 use super::Form;
 use super::backup::Backup;
 use super::create_database::CreateDatabase;
@@ -790,4 +791,92 @@ fn every_form_opens_on_its_own_connection(cx: &mut TestAppContext) {
         cx.run_until_parked();
         assert!(form.closed() && !has_dialog(cx), "{name}");
     }
+}
+
+#[gpui_kit::test]
+fn a_database_is_given_back_on_its_own_server_whatever_the_pane_does(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let dialed = Rc::new(RefCell::new(Vec::new()));
+    view.update(cx, |view, _| {
+        let (dial, to) = (view.dial.clone(), dialed.clone());
+        view.dial = Rc::new(move |connection, password| {
+            to.borrow_mut()
+                .push((connection.server.clone(), connection.database.clone()));
+            dial(connection, password)
+        });
+    });
+    for elsewhere in [false, true] {
+        let form = replacing(&view, &opened, cx);
+        opened.borrow_mut().clear();
+        dialed.borrow_mut().clear();
+        // The editor's connection ends, or is to another server by now.
+        let before = view.update(cx, |view, _| {
+            let before = std::mem::replace(&mut view.link, Link::Off);
+            if elsewhere {
+                super::super::tests::leave_transaction_open(view);
+                if let Link::On { connection, .. } = &mut view.link {
+                    connection.server = "other.example.com".into();
+                }
+            }
+            before
+        });
+        lose(&form, cx);
+        // Not in the restored database, which may refuse to open.
+        let expected = ("db.example.com".to_owned(), "master".to_owned());
+        assert_eq!(*dialed.borrow(), [expected]);
+        reopens(&mut opened.borrow_mut().pop().unwrap());
+        cx.run_until_parked();
+        view.update(cx, |view, _| view.link = before);
+        click(cx, "database-form-close");
+    }
+}
+
+#[gpui_kit::test]
+fn a_connection_lost_while_giving_the_database_back_is_replaced(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let running = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.is_running());
+    for close in [false, true] {
+        let form = replacing(&view, &opened, cx);
+        opened.borrow_mut().clear();
+        if close {
+            click(cx, "database-form-close");
+            click(cx, "database-form-yes");
+        } else {
+            click(cx, "database-form-stop");
+        }
+        form.say(cx, cancelled());
+        assert!(running(cx));
+        // It closes without an answer.
+        drop(form);
+        cx.run_until_parked();
+        assert!(running(cx));
+        reopens(&mut opened.borrow_mut().pop().expect("nobody tried again"));
+        cx.run_until_parked();
+        assert!(!running(cx));
+        if !close {
+            click(cx, "database-form-close");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_name_that_starts_with_a_space_is_another_database(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let new = |w: &mut Window, cx: &mut Context<_>| Restore::new(Some(" Ventas".into()), w, cx);
+    let (runner, mut form) = show(&view, &opened, cx, new);
+    let names: Answer = ("sys.databases", &["name"], &[&[" Ventas"], &["Ventas"]]);
+    form.answer(cx, &[FOLDERS, names]);
+    fill(&runner, cx, |form| &form.path, "D:\\v.bak");
+    click(cx, "database-form-read");
+    form.answer(cx, &[SETS]);
+    choose(cx, "database-form-set", 2);
+    form.answer(cx, &[FILES]);
+    fill(&runner, cx, |form| &form.confirmed, "Ventas");
+    assert!(!can_run(&runner, cx));
+    fill(&runner, cx, |form| &form.confirmed, " Ventas");
+    assert!(can_run(&runner, cx));
+    assert!(script(&runner, cx).contains("RESTORE DATABASE [ Ventas]"));
 }
