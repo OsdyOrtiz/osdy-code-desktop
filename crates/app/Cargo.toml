@@ -76,6 +76,8 @@ tokio = { version = "1.48", features = ["rt", "net", "time", "sync"] }
 # whose pinned dependencies Cargo would then resolve into the lockfile.
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"] }
+# A client that replays scripted server responses (features/database).
+mssql-tds = { version = "0.5", features = ["test-util"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"

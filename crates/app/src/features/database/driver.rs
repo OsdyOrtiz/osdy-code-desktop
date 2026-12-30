@@ -1,0 +1,1111 @@
+//! One connection to SQL Server on its own thread, with the Tokio runtime the
+//! driver needs. The pane sends it scripts and receives what the server
+//! answers, in order, as events.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_channel::{Receiver, Sender};
+use gentle_core::sql::batches::Batch;
+use gentle_core::sql::connection::{Auth, Connection, Encryption};
+use gentle_core::sql::results::ResultSet;
+use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
+use mssql_tds::connection::tds_client::{
+    BatchErrorMode, ExecuteOptions, ResultSet as _, StatementResult, TdsClient,
+};
+use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+use mssql_tds::core::{CancelHandle, EncryptionSetting};
+use mssql_tds::error::{Error, SqlErrorInfo, SqlInfoMessage};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use super::values;
+
+/// What SSMS sets on every connection, so a script does here what it does there.
+const DEFAULTS: &str = "SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, \
+     CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON; \
+     SET NUMERIC_ROUNDABORT OFF; SET TEXTSIZE 2147483647;";
+
+const SESSION: &str = "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)) + N' ' \
+     + CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), DB_NAME(), @@SPID, SUSER_SNAME();";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Connected(Session),
+    /// Connecting failed; the connection's thread ended.
+    Refused(Problem),
+    Result(ResultSet),
+    /// Rows a statement changed.
+    Affected(u64),
+    Message(Message),
+    /// The end of a `run`.
+    Finished(Finished),
+    /// The connection died; its thread ended.
+    Lost(Problem),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// Product version and edition.
+    pub version: String,
+    pub database: String,
+    /// `@@SPID`.
+    pub id: i32,
+    pub login: String,
+}
+
+/// `PRINT`, a warning or an error, as the server sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    pub number: u32,
+    pub severity: i32,
+    pub state: u8,
+    pub procedure: Option<String>,
+    /// The 0-based line in the whole script; `None` inside a procedure, whose
+    /// lines are its own.
+    pub line: Option<usize>,
+    pub error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub elapsed: Duration,
+    /// `cancel` left something undone.
+    pub cancelled: bool,
+    /// The server reported an error, or the connection died.
+    pub failed: bool,
+    /// The current one, after any `USE`.
+    pub database: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub kind: ProblemKind,
+    /// The server's or the driver's own words.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProblemKind {
+    /// The server refused the login or its database.
+    Login,
+    /// The encrypted channel could not be set up, nearly always because this
+    /// computer can't verify the server's certificate.
+    Certificate,
+    Unreachable,
+    /// Windows / Active Directory authentication failed on this computer.
+    Kerberos,
+    Timeout,
+    /// The TDS driver gives up on a batch past 10,000 statements in a row that
+    /// answer nothing (mssql-tds 0.5.0, `advance_to_result_boundary`): a loop
+    /// of assignments. What it had done stays, unless it was in a transaction.
+    SilentLoop,
+    Other,
+}
+
+/// Whether the batches after one with an error still run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnError {
+    /// As in SSMS.
+    Continue,
+    /// For the forms' scripts, whose batches depend on the ones before: after a
+    /// failed `USE` they would run in another database.
+    Stop,
+}
+
+/// Dropping it cancels what is running, closes the connection and ends the
+/// thread.
+pub struct Driver {
+    commands: UnboundedSender<Command>,
+    cancel: Mutex<Arc<Cancel>>,
+}
+
+enum Command {
+    Run {
+        batches: Vec<Batch>,
+        on_error: OnError,
+        cancel: Arc<Cancel>,
+    },
+    Query {
+        sql: String,
+        cancel: Arc<Cancel>,
+        reply: Sender<Result<ResultSet, Message>>,
+    },
+}
+
+/// Shared by everything sent between two `cancel` calls. The driver's handle
+/// stops the request on the wire; it can't be asked, so the flag stops the
+/// batches after it.
+#[derive(Default)]
+struct Cancel {
+    handle: CancelHandle,
+    requested: AtomicBool,
+}
+
+impl Cancel {
+    fn cancel(&self) {
+        self.requested.store(true, Ordering::Relaxed);
+        self.handle.cancel();
+    }
+
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::Relaxed)
+    }
+}
+
+impl Driver {
+    /// The first event is `Connected` or `Refused` (`Lost` if the TDS driver
+    /// itself broke). The channel closes when the connection's thread ends.
+    pub fn connect(connection: Connection, password: String) -> (Self, Receiver<Event>) {
+        Self::start(move |cancel, commands, events| async move {
+            match open(connection, password, &cancel).await {
+                Ok((client, session)) => {
+                    emit(&events, Event::Connected(session));
+                    serve(client, commands, &events).await;
+                }
+                Err(problem) => emit(&events, Event::Refused(problem)),
+            }
+        })
+    }
+
+    /// Run `batches` in order, until `cancel`.
+    pub fn run(&self, batches: Vec<Batch>, on_error: OnError) {
+        let cancel = self.cancel_handle();
+        // Fails only once the thread ended, which its events already told.
+        let _ = self.commands.send(Command::Run {
+            batches,
+            on_error,
+            cancel,
+        });
+    }
+
+    /// The first result of `sql`, for the pane's own queries: none of it is an
+    /// event. The channel closes empty if the connection dies first.
+    pub fn query(&self, sql: String) -> Receiver<Result<ResultSet, Message>> {
+        let (reply, answer) = async_channel::bounded(1);
+        let cancel = self.cancel_handle();
+        let _ = self.commands.send(Command::Query { sql, cancel, reply });
+        answer
+    }
+
+    /// Stop everything sent so far that hasn't finished; what is sent later
+    /// runs.
+    pub fn cancel(&self) {
+        std::mem::take(&mut *self.current()).cancel();
+    }
+
+    fn cancel_handle(&self) -> Arc<Cancel> {
+        self.current().clone()
+    }
+
+    fn current(&self) -> std::sync::MutexGuard<'_, Arc<Cancel>> {
+        self.cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn start<F, W>(work: F) -> (Self, Receiver<Event>)
+    where
+        F: FnOnce(Arc<Cancel>, UnboundedReceiver<Command>, Sender<Event>) -> W + Send + 'static,
+        W: Future<Output = ()>,
+    {
+        // Unbounded: a result is already capped, and a full channel would leave
+        // the thread waiting for the window instead of for `cancel`.
+        let (events, received) = async_channel::unbounded();
+        let (commands, queue) = unbounded_channel();
+        let cancel = Arc::<Cancel>::default();
+        let driver = Self {
+            commands,
+            cancel: Mutex::new(cancel.clone()),
+        };
+        let refused = events.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sql-server".into())
+            .spawn(move || {
+                contained(
+                    &events,
+                    || match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime.block_on(work(cancel, queue, events.clone())),
+                        Err(error) => emit(&events, Event::Refused(other(error.to_string()))),
+                    },
+                );
+            });
+        if let Err(error) = spawned {
+            emit(&refused, Event::Refused(other(error.to_string())));
+        }
+        (driver, received)
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// A panic inside the driver ends the connection with an event: the window
+/// must never wait for a thread that is gone.
+fn contained(events: &Sender<Event>, work: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(work)).is_err() {
+        let detail = "The SQL Server driver stopped unexpectedly.";
+        emit(events, Event::Lost(other(detail.into())));
+    }
+}
+
+fn emit(events: &Sender<Event>, event: Event) {
+    // Closed only when nobody listens any more.
+    let _ = events.try_send(event);
+}
+
+fn other(detail: String) -> Problem {
+    Problem {
+        kind: ProblemKind::Other,
+        detail,
+    }
+}
+
+async fn open(
+    connection: Connection,
+    password: String,
+    cancel: &Cancel,
+) -> Result<(TdsClient, Session), Problem> {
+    let mut context = ClientContext::with_data_source(&connection.server);
+    context.application_name = "Osdy Code".into();
+    context.database = connection.database;
+    // The login's own language, as SSMS: the driver's default would change how
+    // the server reads dates.
+    context.language = String::new();
+    context.connect_timeout = 15;
+    context.login_timeout = Some(30);
+    // Reconnecting in silence would lose an open transaction.
+    context.connect_retry_count = 0;
+    context.encryption_options.mode = match connection.encryption {
+        Encryption::Optional => EncryptionSetting::PreferOff,
+        Encryption::Mandatory => EncryptionSetting::On,
+        Encryption::Strict => EncryptionSetting::Strict,
+    };
+    context.encryption_options.trust_server_certificate = connection.trust_certificate;
+    match connection.auth {
+        Auth::Sql { user } => {
+            context.user_name = user;
+            context.password = password;
+        }
+        Auth::Windows => context.tds_authentication_method = TdsAuthenticationMethod::SSPI,
+    }
+    let mut client = TdsConnectionProvider::new()
+        .create_client(context, &connection.server, Some(&cancel.handle))
+        .await
+        .map_err(|error| problem(&error))?;
+    let set = match first_result(&mut client, format!("{DEFAULTS} {SESSION}"), cancel).await {
+        Ok(Ok(set)) => set,
+        Ok(Err(message)) => return Err(other(message.text)),
+        Err(problem) => return Err(problem),
+    };
+    let mut row = set.rows.into_iter().next().unwrap_or_default().into_iter();
+    let mut next = || row.next().flatten().unwrap_or_default();
+    let session = Session {
+        version: next(),
+        database: next(),
+        id: next().parse().unwrap_or_default(),
+        login: next(),
+    };
+    Ok((client, session))
+}
+
+/// Run commands until the `Driver` is dropped or the connection dies.
+async fn serve(
+    mut client: TdsClient,
+    mut commands: UnboundedReceiver<Command>,
+    events: &Sender<Event>,
+) {
+    while let Some(command) = commands.recv().await {
+        let lost = match command {
+            Command::Run {
+                batches,
+                on_error,
+                cancel,
+            } => run(&mut client, &batches, on_error, &cancel, events).await,
+            Command::Query { sql, cancel, reply } => {
+                match first_result(&mut client, sql, &cancel).await {
+                    Ok(answer) => {
+                        let _ = reply.try_send(answer);
+                        None
+                    }
+                    Err(problem) => Some(problem),
+                }
+            }
+        };
+        if let Some(problem) = lost {
+            emit(events, Event::Lost(problem));
+            return;
+        }
+    }
+    let _ = client.close_connection().await;
+}
+
+/// What killed the connection, if something did.
+async fn run(
+    client: &mut TdsClient,
+    batches: &[Batch],
+    on_error: OnError,
+    cancel: &Cancel,
+    events: &Sender<Event>,
+) -> Option<Problem> {
+    let started = Instant::now();
+    let (mut cancelled, mut failed, mut lost) = (false, false, None);
+    let times = batches
+        .iter()
+        .flat_map(|batch| std::iter::repeat_n(batch, batch.count as usize));
+    for batch in times {
+        let end = if cancel.requested() {
+            End::Cancelled
+        } else {
+            execute(client, &batch.sql, batch.line, cancel, &mut |event| {
+                failed |= matches!(&event, Event::Message(message) if message.error);
+                emit(events, event);
+            })
+            .await
+        };
+        match end {
+            End::Done if failed && on_error == OnError::Stop => {}
+            End::Done => continue,
+            End::Cancelled => cancelled = true,
+            End::Lost(problem) => {
+                failed = true;
+                cancelled = cancel.requested();
+                lost = Some(problem);
+            }
+        }
+        break;
+    }
+    emit(
+        events,
+        Event::Finished(Finished {
+            elapsed: started.elapsed(),
+            cancelled,
+            failed,
+            database: client.database().to_owned(),
+        }),
+    );
+    lost
+}
+
+/// `Err` only when the connection died.
+async fn first_result(
+    client: &mut TdsClient,
+    sql: String,
+    cancel: &Cancel,
+) -> Result<Result<ResultSet, Message>, Problem> {
+    let (mut first, mut error) = (None, None);
+    let end = execute(client, &sql, 0, cancel, &mut |event| match event {
+        Event::Result(set) if first.is_none() => first = Some(set),
+        Event::Message(message) if message.error && error.is_none() => error = Some(message),
+        _ => {}
+    })
+    .await;
+    Ok(match end {
+        End::Lost(problem) => return Err(problem),
+        End::Cancelled => Err(own_error("Cancelled".into())),
+        End::Done => error.map_or(Ok(first.unwrap_or_default()), Err),
+    })
+}
+
+enum End {
+    Done,
+    Cancelled,
+    Lost(Problem),
+}
+
+/// Send one batch and hand over everything it answers.
+async fn execute(
+    client: &mut TdsClient,
+    sql: &str,
+    line: usize,
+    cancel: &Cancel,
+    out: &mut impl FnMut(Event),
+) -> End {
+    let options = ExecuteOptions::new()
+        .cancel(&cancel.handle)
+        .on_error(BatchErrorMode::Continue);
+    let mut step = client.execute(sql.to_owned(), options).await;
+    loop {
+        let (event, error) = match step {
+            Ok(StatementResult::Rows) => {
+                let (set, cut) = rows(client).await;
+                (Some(Event::Result(set)), cut)
+            }
+            Ok(StatementResult::NoRows { rows_affected }) => {
+                (rows_affected.map(Event::Affected), None)
+            }
+            Ok(StatementResult::End) => (None, None),
+            Err(error) => (None, Some(error)),
+        };
+        // "Changed database context" and "Changed language setting" are for
+        // clients, as SSMS takes them.
+        let said = client.take_info_messages().into_iter();
+        let said = said.filter(|info| !matches!(info.number, 5701 | 5703));
+        let said = said.map(|info| (info, false));
+        let Some(error) = error else {
+            for (info, error) in said {
+                out(Event::Message(message(info, error, line)));
+            }
+            event.into_iter().for_each(&mut *out);
+            if !client.has_open_batch() {
+                return End::Done;
+            }
+            step = client.advance().await;
+            continue;
+        };
+        // What a result had before it was cut, then why.
+        event.into_iter().for_each(&mut *out);
+        let mut said: Vec<_> = said.collect();
+        let dead = client.is_connection_dead().then(|| problem(&error));
+        let cancelled = matches!(error, Error::OperationCancelledError(_));
+        match error {
+            Error::SqlServerError { diagnostics } => {
+                said.extend(diagnostics.errors.into_iter().map(|e| (as_info(e), true)));
+            }
+            error if dead.is_none() && !cancelled => {
+                let info = SqlInfoMessage {
+                    diagnostic_ordinal: u64::MAX,
+                    message: error.to_string(),
+                    ..Default::default()
+                };
+                said.push((info, true));
+            }
+            _ => {}
+        }
+        said.sort_by_key(|(info, _)| info.diagnostic_ordinal);
+        for (info, error) in said {
+            out(Event::Message(message(info, error, line)));
+        }
+        if let Some(problem) = dead {
+            return End::Lost(problem);
+        }
+        if cancelled {
+            return End::Cancelled;
+        }
+        // Still open: the statements after the failed one.
+        if !client.has_open_batch() {
+            return End::Done;
+        }
+        step = client.advance().await;
+    }
+}
+
+/// The rows of the current result, and the error that cut it.
+async fn rows(client: &mut TdsClient) -> (ResultSet, Option<Error>) {
+    let columns = client.get_metadata().iter();
+    let mut set = ResultSet::new(columns.map(|column| column.column_name.clone()).collect());
+    loop {
+        match client.next_row().await {
+            Ok(Some(row)) if set.has_room() => {
+                set.push(row.into_iter().map(values::text).collect());
+            }
+            Ok(Some(_)) => set.skip(),
+            Ok(None) => return (set, None),
+            Err(error) => return (set, Some(error)),
+        }
+    }
+}
+
+/// The server sends both with the same fields.
+fn as_info(error: SqlErrorInfo) -> SqlInfoMessage {
+    SqlInfoMessage {
+        diagnostic_ordinal: error.diagnostic_ordinal,
+        message: error.message,
+        state: error.state,
+        class: error.class,
+        number: error.number,
+        proc_name: error.proc_name,
+        line_number: error.line_number,
+        ..Default::default()
+    }
+}
+
+/// `first` is the script's line its batch starts at.
+fn message(from: SqlInfoMessage, error: bool, first: usize) -> Message {
+    let procedure = from.proc_name.filter(|name| !name.is_empty());
+    let line = from
+        .line_number
+        .and_then(|line| usize::try_from(line).ok()?.checked_sub(1))
+        .filter(|_| procedure.is_none())
+        .map(|line| first + line);
+    Message {
+        text: from.message,
+        number: from.number,
+        severity: from.class,
+        state: from.state,
+        procedure,
+        line,
+        error,
+    }
+}
+
+/// An error that isn't the server's.
+fn own_error(text: String) -> Message {
+    message(
+        SqlInfoMessage {
+            message: text,
+            ..Default::default()
+        },
+        true,
+        0,
+    )
+}
+
+fn problem(error: &Error) -> Problem {
+    use std::io::ErrorKind::TimedOut;
+    let kind = match error {
+        // The 184xx family is the login's; 4060 and 4064, its database's.
+        Error::SqlServerError { diagnostics } => {
+            let text = diagnostics.errors.iter().map(|e| e.message.as_str());
+            let login = |e: &SqlErrorInfo| matches!(e.number, 18400..=18499 | 4060 | 4064);
+            return Problem {
+                kind: if diagnostics.errors.iter().any(login) {
+                    ProblemKind::Login
+                } else {
+                    ProblemKind::Other
+                },
+                detail: text.collect::<Vec<_>>().join("\n"),
+            };
+        }
+        Error::TlsError(_)
+        | Error::TlsHandshakeError { .. }
+        | Error::CertificateExpired
+        | Error::CertificateMismatch
+        | Error::NoServerCertificate => ProblemKind::Certificate,
+        Error::Security(_) => ProblemKind::Kerberos,
+        Error::TimeoutError(_) => ProblemKind::Timeout,
+        Error::Io(error) if error.kind() == TimedOut => ProblemKind::Timeout,
+        Error::UsageError(text) if text.starts_with("Too many Done tokens") => {
+            ProblemKind::SilentLoop
+        }
+        Error::Io(_) | Error::ConnectionError(_) | Error::ConnectionClosed(_) => {
+            ProblemKind::Unreachable
+        }
+        _ => ProblemKind::Other,
+    };
+    Problem {
+        kind,
+        detail: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mssql_tds::error::TimeoutErrorType;
+    use mssql_tds::security::SecurityError;
+    use mssql_tds::test_client_support::{
+        ScriptedToken, col_metadata, done_more, done_more_select_with_count, done_more_with_count,
+        done_no_more, done_select_no_more, info, int_columns, sql_error,
+        tds_client_from_tokens_with_int_rowsets,
+    };
+
+    use super::*;
+
+    fn batch(sql: &str, line: usize, count: u32) -> Batch {
+        Batch {
+            sql: sql.into(),
+            line,
+            count,
+        }
+    }
+
+    /// A connection whose server answers `tokens`, with `rows` for each
+    /// result in them. Past the last token the connection drops.
+    fn server(tokens: Vec<ScriptedToken>, rows: Vec<Vec<Vec<i32>>>) -> (Driver, Receiver<Event>) {
+        let client = tds_client_from_tokens_with_int_rowsets(tokens, rows);
+        Driver::start(move |_, commands, events| async move {
+            serve(client, commands, &events).await;
+        })
+    }
+
+    /// The events up to the end of one run, that end included.
+    fn until_finished(events: &Receiver<Event>) -> (Vec<Event>, Finished) {
+        let mut seen = Vec::new();
+        loop {
+            match events.recv_blocking().expect("the run never finished") {
+                Event::Finished(finished) => return (seen, finished),
+                event => seen.push(event),
+            }
+        }
+    }
+
+    fn said(text: &str, number: u32, severity: i32, line: usize, error: bool) -> Event {
+        Event::Message(Message {
+            text: text.into(),
+            number,
+            severity,
+            state: 1,
+            procedure: None,
+            line: Some(line),
+            error,
+        })
+    }
+
+    fn set(rows: &[i32]) -> ResultSet {
+        let mut set = ResultSet::new(vec!["c1".into()]);
+        for row in rows {
+            set.push(vec![Some(row.to_string())]);
+        }
+        set
+    }
+
+    #[test]
+    fn messages_results_and_counts_arrive_in_order() {
+        let (driver, events) = server(
+            vec![
+                info(0, 0, "before"),
+                done_more(),
+                col_metadata(int_columns(1)),
+                info(8153, 10, "a warning"),
+                done_more_select_with_count(2),
+                done_more_with_count(3),
+                info(0, 0, "after"),
+                done_no_more(),
+            ],
+            vec![vec![vec![1], vec![2]]],
+        );
+        driver.run(vec![batch("...", 4, 1)], OnError::Continue);
+        let (seen, finished) = until_finished(&events);
+        assert_eq!(
+            seen,
+            [
+                said("before", 0, 0, 4, false),
+                said("a warning", 8153, 10, 4, false),
+                Event::Result(set(&[1, 2])),
+                Event::Affected(3),
+                said("after", 0, 0, 4, false),
+            ]
+        );
+        assert!(!finished.failed && !finished.cancelled);
+    }
+
+    #[test]
+    fn after_an_error_the_rest_of_the_batch_and_the_next_ones_run() {
+        let (driver, events) = server(
+            vec![
+                col_metadata(int_columns(1)),
+                sql_error(8134, 16, "Divide by zero error encountered."),
+                done_more_select_with_count(1),
+                done_more_with_count(1),
+                sql_error(208, 16, "Invalid object name 'a'."),
+                sql_error(3621, 16, "The statement has been terminated."),
+                done_no_more(),
+                // The second batch, twice.
+                done_more_with_count(2),
+                done_no_more(),
+                done_more_with_count(2),
+                done_no_more(),
+            ],
+            vec![vec![vec![7]]],
+        );
+        driver.run(vec![batch("a", 0, 1), batch("b", 10, 2)], OnError::Continue);
+        let (seen, finished) = until_finished(&events);
+        assert_eq!(
+            seen,
+            [
+                // The rows it had when it failed.
+                Event::Result(set(&[7])),
+                said("Divide by zero error encountered.", 8134, 16, 0, true),
+                Event::Affected(1),
+                said("Invalid object name 'a'.", 208, 16, 0, true),
+                said("The statement has been terminated.", 3621, 16, 0, true),
+                Event::Affected(2),
+                Event::Affected(2),
+            ]
+        );
+        assert!(finished.failed && !finished.cancelled);
+    }
+
+    #[test]
+    fn a_forms_script_stops_at_the_first_batch_that_fails() {
+        let (driver, events) = server(
+            vec![
+                info(5701, 10, "Changed database context to 'a'."),
+                done_no_more(),
+                sql_error(911, 16, "Database 'b' does not exist."),
+                done_no_more(),
+                done_more_with_count(1),
+                done_no_more(),
+            ],
+            vec![],
+        );
+        let batches = vec![batch("a", 0, 1), batch("b", 2, 1), batch("c", 4, 1)];
+        driver.run(batches, OnError::Stop);
+        let (seen, finished) = until_finished(&events);
+        let error = said("Database 'b' does not exist.", 911, 16, 2, true);
+        assert_eq!(seen, [error]);
+        assert!(finished.failed && !finished.cancelled);
+        driver.run(vec![batch("d", 0, 1)], OnError::Stop);
+        assert_eq!(until_finished(&events).0, [Event::Affected(1)]);
+    }
+
+    #[test]
+    fn a_loop_too_quiet_for_the_driver_says_so() {
+        let (driver, events) = server((0..10_002).map(|_| done_more()).collect(), vec![]);
+        driver.run(vec![batch("a", 0, 1)], OnError::Continue);
+        assert!(until_finished(&events).1.failed);
+        let Ok(Event::Lost(problem)) = events.recv_blocking() else {
+            panic!("the connection's end was not told");
+        };
+        assert_eq!(problem.kind, ProblemKind::SilentLoop);
+    }
+
+    #[test]
+    fn a_dead_connection_ends_the_run_and_the_thread() {
+        let (driver, events) = server(vec![done_more_with_count(1)], vec![]);
+        driver.run(vec![batch("a", 0, 1), batch("b", 1, 1)], OnError::Continue);
+        let (seen, finished) = until_finished(&events);
+        assert_eq!(seen, [Event::Affected(1)]);
+        assert!(finished.failed && !finished.cancelled);
+        let Ok(Event::Lost(problem)) = events.recv_blocking() else {
+            panic!("the connection's end was not told");
+        };
+        assert_eq!(problem.kind, ProblemKind::Unreachable);
+        assert!(events.recv_blocking().is_err());
+        assert!(driver.query("SELECT 1".into()).recv_blocking().is_err());
+    }
+
+    #[test]
+    fn cancel_stops_what_was_sent_but_not_a_later_run() {
+        let client = tds_client_from_tokens_with_int_rowsets(
+            vec![
+                done_more_with_count(5),
+                done_no_more(),
+                done_more_with_count(6),
+                done_no_more(),
+            ],
+            vec![],
+        );
+        let (release, held) = async_channel::bounded::<()>(1);
+        let (driver, events) = Driver::start(move |_, commands, events| async move {
+            let _ = held.recv().await;
+            serve(client, commands, &events).await;
+        });
+        driver.run(vec![batch("a", 0, 3), batch("b", 1, 1)], OnError::Continue);
+        let answer = driver.query("...".into());
+        driver.cancel();
+        driver.run(vec![batch("c", 0, 1)], OnError::Continue);
+        release.send_blocking(()).unwrap();
+
+        let (seen, finished) = until_finished(&events);
+        assert!(seen.is_empty() && finished.cancelled && !finished.failed);
+        assert_eq!(
+            answer.recv_blocking().unwrap().unwrap_err().text,
+            "Cancelled"
+        );
+        let (seen, finished) = until_finished(&events);
+        assert_eq!(seen, [Event::Affected(5)]);
+        assert!(!finished.cancelled);
+
+        // Idle: nothing to cancel.
+        driver.cancel();
+        driver.run(vec![batch("d", 0, 1)], OnError::Continue);
+        let (seen, finished) = until_finished(&events);
+        assert_eq!(seen, [Event::Affected(6)]);
+        assert!(!finished.cancelled);
+    }
+
+    #[test]
+    fn rows_past_the_limit_are_counted_and_the_batch_goes_on() {
+        let rows = gentle_core::sql::results::MAX_ROWS;
+        let (driver, events) = server(
+            vec![
+                col_metadata(int_columns(1)),
+                done_more_select_with_count(0),
+                done_more_with_count(1),
+                done_no_more(),
+            ],
+            vec![vec![vec![0]; rows + 2]],
+        );
+        driver.run(vec![batch("a", 0, 1)], OnError::Continue);
+        let (seen, _) = until_finished(&events);
+        let [Event::Result(set), Event::Affected(1)] = seen.as_slice() else {
+            panic!("the statement after the result was lost");
+        };
+        assert_eq!((set.rows.len(), set.total), (rows, rows + 2));
+    }
+
+    #[test]
+    fn a_query_answers_its_first_result_or_its_error() {
+        let (driver, events) = server(
+            vec![
+                col_metadata(int_columns(1)),
+                done_more_select_with_count(1),
+                col_metadata(int_columns(1)),
+                done_select_no_more(),
+                sql_error(208, 16, "Invalid object name 'a'."),
+                done_no_more(),
+                done_no_more(),
+            ],
+            vec![vec![vec![1]], vec![vec![2]]],
+        );
+        let ask = || driver.query("...".into()).recv_blocking().unwrap();
+        assert_eq!(ask(), Ok(set(&[1])));
+        assert_eq!(ask().unwrap_err().number, 208);
+        assert_eq!(ask(), Ok(ResultSet::default()));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn a_line_is_the_scripts_unless_it_is_a_procedures() {
+        let at = |procedure: &str, line| {
+            let from = SqlInfoMessage {
+                proc_name: Some(procedure.into()),
+                line_number: Some(line),
+                ..Default::default()
+            };
+            let message = message(from, true, 10);
+            (message.procedure, message.line)
+        };
+        assert_eq!(at("", 1), (None, Some(10)));
+        assert_eq!(at("", 3), (None, Some(12)));
+        assert_eq!(at("", 0), (None, None));
+        assert_eq!(at("dbo.p", 3), (Some("dbo.p".into()), None));
+    }
+
+    #[test]
+    fn problems_are_told_apart() {
+        let server = |number, text: &str| {
+            Error::from_sql_error(SqlErrorInfo {
+                number,
+                message: text.into(),
+                ..Default::default()
+            })
+        };
+        let io = |kind| Error::Io(std::io::Error::from(kind));
+        for (error, kind) in [
+            (
+                server(18456, "Login failed for user 'x'."),
+                ProblemKind::Login,
+            ),
+            (
+                server(4060, "Cannot open database \"x\"."),
+                ProblemKind::Login,
+            ),
+            (
+                server(40613, "Not currently available."),
+                ProblemKind::Other,
+            ),
+            (Error::CertificateExpired, ProblemKind::Certificate),
+            (
+                Error::TlsHandshakeError {
+                    source: "self-signed".into(),
+                    expected_host: "db".into(),
+                },
+                ProblemKind::Certificate,
+            ),
+            (
+                io(std::io::ErrorKind::ConnectionRefused),
+                ProblemKind::Unreachable,
+            ),
+            (io(std::io::ErrorKind::TimedOut), ProblemKind::Timeout),
+            (
+                Error::TimeoutError(TimeoutErrorType::String("slow".into())),
+                ProblemKind::Timeout,
+            ),
+            (
+                Error::ConnectionError("no such instance".into()),
+                ProblemKind::Unreachable,
+            ),
+            (
+                Error::Security(SecurityError::NoCredentials),
+                ProblemKind::Kerberos,
+            ),
+            (Error::ProtocolError("odd".into()), ProblemKind::Other),
+            (Error::UsageError("odd".into()), ProblemKind::Other),
+        ] {
+            assert_eq!(problem(&error).kind, kind, "{error}");
+        }
+        assert_eq!(
+            problem(&server(18456, "Login failed for user 'x'.")).detail,
+            "Login failed for user 'x'."
+        );
+    }
+
+    fn unanswered(server: String) -> (Driver, Receiver<Event>) {
+        let connection = Connection {
+            id: "1".into(),
+            name: String::new(),
+            server,
+            auth: Auth::Sql { user: "sa".into() },
+            database: String::new(),
+            encryption: Encryption::Mandatory,
+            trust_certificate: false,
+            production: false,
+        };
+        Driver::connect(connection, "s3cret-word".into())
+    }
+
+    #[test]
+    fn a_closed_port_is_refused_without_naming_the_password() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (_driver, events) = unanswered(format!("127.0.0.1,{port}"));
+        let event = events.recv_blocking().unwrap();
+        assert!(!format!("{event:?}").contains("s3cret-word"));
+        assert!(
+            matches!(&event, Event::Refused(problem) if problem.kind == ProblemKind::Unreachable),
+            "{event:?}"
+        );
+        assert!(events.recv_blocking().is_err());
+    }
+
+    #[test]
+    fn dropping_the_driver_stops_connecting() {
+        // Accepts and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (driver, events) = unanswered(format!("127.0.0.1,{port}"));
+        let _client = listener.accept().unwrap();
+        let started = Instant::now();
+        drop(driver);
+        assert!(matches!(events.recv_blocking(), Ok(Event::Refused(_))));
+        assert!(events.recv_blocking().is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_panic_in_the_driver_is_told_and_closes_the_channel() {
+        let (_driver, events) = Driver::start(|_, _, _| async { panic!("bad encoding") });
+        assert!(matches!(events.recv_blocking(), Ok(Event::Lost(_))));
+        assert!(events.recv_blocking().is_err());
+    }
+
+    /// Everything the scripted server can't show. It only touches `tempdb`:
+    /// `OSDY_SQL_SERVER=… OSDY_SQL_USER=… OSDY_SQL_PASSWORD=… cargo test -p
+    /// gentle-shell-gpui real_server -- --ignored`.
+    #[test]
+    #[ignore = "needs a SQL Server"]
+    fn real_server() {
+        let var = |name: &str| std::env::var(name).expect(name);
+        let connection = Connection {
+            id: "1".into(),
+            name: String::new(),
+            server: var("OSDY_SQL_SERVER"),
+            auth: Auth::Sql {
+                user: var("OSDY_SQL_USER"),
+            },
+            database: "tempdb".into(),
+            encryption: Encryption::Mandatory,
+            trust_certificate: true,
+            production: false,
+        };
+        let (driver, events) = Driver::connect(connection, var("OSDY_SQL_PASSWORD"));
+        let Event::Connected(session) = events.recv_blocking().unwrap() else {
+            panic!("could not connect");
+        };
+        assert_eq!(session.database, "tempdb");
+        assert!(session.id > 0 && !session.version.is_empty() && !session.login.is_empty());
+
+        let run = |script: &str| {
+            driver.run(gentle_core::sql::batches::split(script), OnError::Continue);
+            until_finished(&events)
+        };
+        let results = |seen: &[Event]| -> Vec<ResultSet> {
+            let sets = seen.iter().filter_map(|event| match event {
+                Event::Result(set) => Some(set.clone()),
+                _ => None,
+            });
+            sets.collect()
+        };
+
+        let (seen, finished) = run("PRINT 'hello'\nSELECT 1 AS a; SELECT 2 AS b, NULL AS c");
+        assert!(!finished.failed);
+        assert!(matches!(&seen[0], Event::Message(m) if m.text == "hello" && !m.error));
+        let sets = results(&seen);
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[1].columns, ["b", "c"]);
+        assert_eq!(sets[1].rows, [[Some("2".to_owned()), None]]);
+
+        let (seen, finished) = run("CREATE TABLE #t (i int PRIMARY KEY)\n\
+             INSERT #t VALUES (1), (2)\nGO\n\n\
+             INSERT #t VALUES (1)\nSELECT COUNT(*) FROM #t\nGO\nSELECT 3");
+        assert!(finished.failed);
+        assert!(seen.contains(&Event::Affected(2)));
+        let error = seen.iter().find_map(|event| match event {
+            Event::Message(message) if message.error => Some(message),
+            _ => None,
+        });
+        assert_eq!(error.map(|e| (e.number, e.line)), Some((2627, Some(4))));
+        assert_eq!(results(&seen).len(), 2);
+
+        let started = Instant::now();
+        driver.run(
+            gentle_core::sql::batches::split("WAITFOR DELAY '00:01:00'\nGO\nSELECT 1"),
+            OnError::Continue,
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        driver.cancel();
+        let (seen, finished) = until_finished(&events);
+        assert!(finished.cancelled && results(&seen).is_empty());
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // The same connection: its temporary table is still there.
+        let set = driver.query("SELECT COUNT(*) FROM #t".into());
+        assert_eq!(
+            set.recv_blocking().unwrap().unwrap().rows,
+            [[Some("2".to_owned())]]
+        );
+
+        for (sql, expected) in [
+            ("CAST(1 AS bit)", "1"),
+            ("CAST(255 AS tinyint)", "255"),
+            ("CAST(-5 AS smallint)", "-5"),
+            ("CAST(-5 AS int)", "-5"),
+            ("CAST(9223372036854775807 AS bigint)", "9223372036854775807"),
+            ("CAST(0.1 AS real)", "0.1"),
+            ("CAST(1E300 AS float)", "1E+300"),
+            ("CAST(-12.50 AS decimal(10, 2))", "-12.50"),
+            ("CAST(-0.5 AS money)", "-0.5000"),
+            (
+                "CAST(922337203685477.5807 AS money)",
+                "922337203685477.5807",
+            ),
+            ("CAST(12.3 AS smallmoney)", "12.3000"),
+            ("CAST('2024-01-31' AS date)", "2024-01-31"),
+            ("CAST('10:20:30.12' AS time(3))", "10:20:30.120"),
+            (
+                "CAST('2024-01-31T10:20:30.123' AS datetime)",
+                "2024-01-31 10:20:30.123",
+            ),
+            (
+                "CAST('2024-01-31T10:20:00' AS smalldatetime)",
+                "2024-01-31 10:20:00",
+            ),
+            (
+                "CAST('2024-01-31T10:20:30.5' AS datetime2(1))",
+                "2024-01-31 10:20:30.5",
+            ),
+            (
+                "CAST('2024-02-01T01:30:00+02:00' AS datetimeoffset(0))",
+                "2024-02-01 01:30:00 +02:00",
+            ),
+            (
+                "CAST('6F9619FF-8B86-D011-B42D-00C04FC964FF' AS uniqueidentifier)",
+                "6F9619FF-8B86-D011-B42D-00C04FC964FF",
+            ),
+            ("0x00AB1F", "0x00AB1F"),
+            ("CAST('abc' AS varchar(10))", "abc"),
+            ("REPLICATE(CAST(N'ñ' AS nvarchar(max)), 3)", "ñññ"),
+            ("CAST('<a>1</a>' AS xml)", "<a>1</a>"),
+            ("CAST(CAST(7 AS int) AS sql_variant)", "7"),
+        ] {
+            let answer = driver.query(format!("SELECT {sql}")).recv_blocking();
+            let set = answer.unwrap().unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert_eq!(set.rows[0][0].as_deref(), Some(expected), "{sql}");
+        }
+
+        // The driver gives up past 10,000 statements that answer nothing.
+        let (_, finished) = run("SET NOCOUNT ON\nDECLARE @i int = 0\n\
+             WHILE @i < 20000 SET @i += 1");
+        assert!(!finished.failed);
+    }
+}
