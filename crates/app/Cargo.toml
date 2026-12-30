@@ -64,7 +64,7 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # The version another dependency already locks.
 sys-locale = "0.3"
 qrcode = { version = "0.15.0", default-features = false }
-# The Database pane (features/database): Microsoft's SQL Server driver and the
+# The Database screen (features/database): Microsoft's SQL Server driver and the
 # Tokio runtime it needs, one current-thread runtime per connection. TLS comes
 # from the system (Schannel, Security.framework, OpenSSL on Linux).
 mssql-tds = "0.5"

@@ -1,4 +1,4 @@
-//! What the Database pane asks about before a script runs: statements that
+//! What the Database screen asks about before a script runs: statements that
 //! lose data when they are a mistake, and, on a connection marked as
 //! production, anything that isn't only reading. A help against slips, not a
 //! permission system: dynamic SQL and what a procedure does aren't seen, and

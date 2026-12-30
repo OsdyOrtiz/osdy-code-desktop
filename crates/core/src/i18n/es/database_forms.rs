@@ -1,4 +1,4 @@
-//! Spanish text of the Database pane's forms.
+//! Spanish text of the Database screen's forms.
 
 pub(super) fn lookup(en: &str) -> Option<&'static str> {
     Some(match en {

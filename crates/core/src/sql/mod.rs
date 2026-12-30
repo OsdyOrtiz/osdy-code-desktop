@@ -1,5 +1,5 @@
 //! SQL Server, pure side: cutting a script into its `GO` batches, what in it
-//! deserves a question before it runs, the T-SQL the Database pane's forms
+//! deserves a question before it runs, the T-SQL the Database screen's forms
 //! write, the object explorer's queries and tree, saved connections and the
 //! results' text forms. The app connects and runs.
 

@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-30
-- Affects: `core::sql`, `features/database`, the Linux build and runtime libraries
+- Affects: `core::sql`, `features/database`, the title bar and the window's layout, the Linux build and runtime libraries
 
 ## Context
 
@@ -24,9 +24,13 @@ It needs Tokio, and the app doesn't use it: each connection has a thread with it
 
 Every form writes a script, shows it and runs that text. Passwords are the one difference: masked in what is shown, real in what is sent. The SQL is written by pure functions in `core::sql`, where names and values can only enter quoted, and tested as exact text.
 
+### One place for the app, not a tab of a project
+
+A server belongs to no project, so Database is a screen of the window, outside every workspace, that a switch in the title bar shows instead of the projects. It was first built as a workspace pane: closing a tab, a workspace or a worktree then had to ask about databases, and a phone could see it. The screen stays alive while hidden, and can move to a window of its own.
+
 ### A connection per job
 
-The editor, the object explorer and each open form have their own connection. A long script never blocks the tree, a form never changes the script's session, and closing a form ends only its work. The driver never reconnects by itself: that would silently lose an open transaction.
+Each query, the object explorer and each open form have their own connection. Two scripts run at once, a transaction belongs to one query, a long script never blocks the tree, a form never changes a script's session, and closing a form ends only its work. The driver never reconnects by itself: that would silently lose an open transaction.
 
 ### Guards are a help, not a permission system
 
@@ -34,7 +38,7 @@ The editor asks before running a script with a `DROP`, a `TRUNCATE`, a `RESTORE`
 
 ### An open transaction is work
 
-The pane shows when a script leaves a transaction open. Closing the pane, disconnecting or quitting would undo it, so they ask first, and a phone can't close that tab.
+The screen shows when a script leaves a transaction open. Closing its query, disconnecting or quitting would undo it, so they ask first.
 
 ### Nothing for agents or phones
 
@@ -42,10 +46,10 @@ Agents and paired phones get no database access. Giving it needs its own decisio
 
 ## Consequences
 
-- **Good:** the same pane on macOS, Windows and Linux, with SQL and Windows / Active Directory sign-ins.
+- **Good:** the same screen on macOS, Windows and Linux, with SQL and Windows / Active Directory sign-ins.
 - **Good:** TLS comes from the system on macOS and Windows.
 - **Bad:** Linux builds need OpenSSL's headers and running needs OpenSSL 3.
-- **Bad:** the driver is young (0.5). It closes the connection when a batch runs more than 10,000 statements in a row that answer nothing; the pane says so.
+- **Bad:** the driver is young (0.5). It closes the connection when a batch runs more than 10,000 statements in a row that answer nothing; the screen says so.
 - **Bad:** it hands over messages when a statement ends, not while it runs, so the progress of a backup is asked for on another connection.
 - **Bad:** it keeps the password in memory while a connection is open.
 

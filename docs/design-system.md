@@ -342,6 +342,8 @@ Workspaces can also be gathered into named **workspace groups** (the navigator's
 
 A workspace group header reuses the workspace row's activity dot. It stays visible when the group is folded and reflects all members, even when search hides some of them. The most urgent activity wins: needs you, running, background subagents, then background jobs. Idle groups show no dot.
 
+While the title bar's **Projects | Database** switch shows Database, neither presentation is drawn: the workspaces are hidden whole, and come back as they were. The switch keeps its place, after the window controls, in both presentations and becomes two icons under 900 px.
+
 ### Workspace chooser
 
 When startup has no workspace to show, the body asks **Select a workspace**. The primary **Open folder…** button opens the native directory picker. Saved workspaces with existing folders appear as selectable name-and-path rows. No tab navigator or Files sidebar appears until a workspace is selected; first-run Welcome still takes precedence.

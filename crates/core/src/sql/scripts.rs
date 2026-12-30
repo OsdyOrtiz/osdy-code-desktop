@@ -1,4 +1,4 @@
-//! The T-SQL behind the Database pane's forms. Each function returns the text
+//! The T-SQL behind the Database screen's forms. Each function returns the text
 //! the form shows before it runs, so it reads as someone would write it by
 //! hand; every name and value goes in quoted. The queries that fill the forms
 //! are here too.
