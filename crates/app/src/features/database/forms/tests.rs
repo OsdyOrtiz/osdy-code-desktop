@@ -188,8 +188,29 @@ fn cancelled() -> Event {
         elapsed: Duration::from_millis(20),
         cancelled: true,
         failed: false,
+        lost: false,
+        open_transaction: false,
         database: "master".into(),
     })
+}
+
+/// The connection dies while a script runs, as the driver tells it.
+fn lose(form: &Played, cx: &mut VisualTestContext) {
+    let Event::Finished(finished) = finished(true) else {
+        unreachable!()
+    };
+    form.say(
+        cx,
+        Event::Finished(Finished {
+            lost: true,
+            ..finished
+        }),
+    );
+    let problem = Problem {
+        kind: ProblemKind::Unreachable,
+        detail: "reset by peer".into(),
+    };
+    form.say(cx, Event::Lost(problem));
 }
 
 fn has_dialog(cx: &mut VisualTestContext) -> bool {
@@ -522,6 +543,27 @@ fn replacing_a_database_needs_its_name_typed(cx: &mut TestAppContext) {
     assert!(!can_run(&runner, cx));
 }
 
+/// Two databases can differ only in case: the one typed is the one confirmed.
+#[gpui_kit::test]
+fn replacing_asks_for_the_exact_database_of_two_that_differ_in_case(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let (runner, mut form) = restoring(&view, &opened, cx, None);
+    fill(&runner, cx, |form| &form.target, "Copia");
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    form.say(cx, finished(false));
+    let both: &[&[&str]] = &[&["Ventas"], &["ventas"]];
+    form.answer(cx, &[("sys.databases", &["name"], both)]);
+    for (target, other) in [("ventas", "Ventas"), ("Ventas", "ventas")] {
+        fill(&runner, cx, |form| &form.target, target);
+        fill(&runner, cx, |form| &form.confirmed, other);
+        assert!(!can_run(&runner, cx), "{target}");
+        fill(&runner, cx, |form| &form.confirmed, target);
+        assert!(can_run(&runner, cx), "{target}");
+    }
+}
+
 /// A restore that closed the connections, running.
 fn replacing(view: &Entity<DatabaseView>, opened: &Opened, cx: &mut VisualTestContext) -> Played {
     let (runner, mut form) = restoring(view, opened, cx, Some("Ventas"));
@@ -574,6 +616,95 @@ fn closing_while_it_runs_asks_and_still_gives_the_database_back(cx: &mut TestApp
     reopens(&mut form);
     cx.run_until_parked();
     assert!(form.closed() && !running(cx));
+}
+
+#[gpui_kit::test]
+fn a_restore_that_loses_its_connection_reopens_the_database_on_another(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let running = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.is_running());
+    let form = replacing(&view, &opened, cx);
+    // The one that asks how far it is.
+    opened.borrow_mut().clear();
+    lose(&form, cx);
+    assert_eq!(opened.borrow().len(), 1);
+    let mut other = opened.borrow_mut().pop().unwrap();
+    assert!(running(cx) && !other.sent.cancelled());
+    reopens(&mut other);
+    cx.run_until_parked();
+    assert!(!running(cx) && other.events.is_closed());
+    assert!(cx.debug_bounds("database-form-gone").is_some());
+    assert!(cx.debug_bounds("database-form-closed").is_none());
+}
+
+#[gpui_kit::test]
+fn a_database_that_could_not_be_reopened_is_told_and_not_tried_again(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let running = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.is_running());
+    for refused in [true, false] {
+        let form = replacing(&view, &opened, cx);
+        opened.borrow_mut().clear();
+        lose(&form, cx);
+        let mut other = opened.borrow_mut().pop().unwrap();
+        if !refused {
+            let Some(Asked::Query(_, reply)) = other.sent.next() else {
+                panic!("nothing was sent");
+            };
+            let denied = super::super::tests::error(0);
+            reply.try_send(Err(denied)).unwrap();
+        }
+        drop(other);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("database-form-closed").is_some());
+        assert!(!running(cx) && opened.borrow().is_empty());
+        click(cx, "database-form-copy-reopen");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert!(copied.unwrap().contains("[Ventas] SET MULTI_USER;"));
+        click(cx, "database-form-close");
+        assert!(!has_dialog(cx));
+    }
+}
+
+#[gpui_kit::test]
+fn a_restore_that_closed_nothing_reopens_nothing(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let (runner, mut form) = restoring(&view, &opened, cx, Some("Ventas"));
+    fill(&runner, cx, |form| &form.confirmed, "Ventas");
+    click(cx, "database-form-run");
+    assert!(form.ran().is_some());
+    opened.borrow_mut().clear();
+    lose(&form, cx);
+    assert!(opened.borrow().is_empty());
+    assert!(!view.read_with(cx, |view, _| view.is_running()));
+    assert!(cx.debug_bounds("database-form-closed").is_none());
+}
+
+#[gpui_kit::test]
+fn a_closed_forms_restore_that_loses_its_connection_reopens_it_too(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    let running = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.is_running());
+    let notes = |cx: &mut VisualTestContext| cx.update(|w, cx| w.notifications(cx).len());
+    for reopened in [true, false] {
+        let form = replacing(&view, &opened, cx);
+        click(cx, "database-form-close");
+        click(cx, "database-form-yes");
+        assert!(!has_dialog(cx));
+        opened.borrow_mut().clear();
+        lose(&form, cx);
+        let mut other = opened.borrow_mut().pop().unwrap();
+        assert!(running(cx));
+        if reopened {
+            reopens(&mut other);
+        }
+        drop(other);
+        cx.run_until_parked();
+        assert!(!running(cx) && opened.borrow().is_empty());
+        // Without the dialog, the window says it.
+        assert_eq!(notes(cx), usize::from(!reopened));
+    }
 }
 
 #[gpui_kit::test]

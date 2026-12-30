@@ -82,6 +82,7 @@ impl Workspace {
                 .all(|id| {
                     self.busy_agent_title(id, cx).is_none()
                         && self.query_titles([id], cx).is_empty()
+                        && self.transaction_titles([id], cx).is_empty()
                 })
     }
 
@@ -234,7 +235,8 @@ impl Workspace {
             .unzip();
         let stops = Closing {
             busy: titles,
-            queries: self.query_titles(leaves, cx),
+            queries: self.query_titles(leaves.clone(), cx),
+            transactions: self.transaction_titles(leaves, cx),
             ..Closing::default()
         };
         let remove = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {

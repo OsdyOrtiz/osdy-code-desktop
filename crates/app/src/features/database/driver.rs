@@ -76,6 +76,10 @@ pub struct Finished {
     pub cancelled: bool,
     /// The server reported an error, or the connection died.
     pub failed: bool,
+    /// The connection died: `Lost` comes next.
+    pub lost: bool,
+    /// The session has a transaction open.
+    pub open_transaction: bool,
     /// The current one, after any `USE`.
     pub database: String,
 }
@@ -452,6 +456,10 @@ async fn run(
             elapsed: started.elapsed(),
             cancelled,
             failed,
+            lost: lost.is_some(),
+            // The driver follows what the server says of its transactions. A
+            // dead connection's was undone.
+            open_transaction: lost.is_none() && client.has_active_transaction(),
             database: client.database().to_owned(),
         }),
     );
@@ -666,8 +674,9 @@ mod tests {
     use mssql_tds::security::SecurityError;
     use mssql_tds::test_client_support::{
         ScriptedToken, col_metadata, done_more, done_more_select_with_count, done_more_with_count,
-        done_no_more, done_select_no_more, info, int_columns, sql_error,
-        tds_client_from_tokens_with_int_rowsets,
+        done_no_more, done_select_no_more, env_change_begin_transaction,
+        env_change_commit_transaction, env_change_rollback_transaction, info, int_columns,
+        sql_error, tds_client_from_tokens_with_int_rowsets,
     };
 
     use super::*;
@@ -827,13 +836,42 @@ mod tests {
         driver.run(vec![batch("a", 0, 1), batch("b", 1, 1)], OnError::Continue);
         let (seen, finished) = until_finished(&events);
         assert_eq!(seen, [Event::Affected(1)]);
-        assert!(finished.failed && !finished.cancelled);
+        assert!(finished.failed && !finished.cancelled && finished.lost);
         let Ok(Event::Lost(problem)) = events.recv_blocking() else {
             panic!("the connection's end was not told");
         };
         assert_eq!(problem.kind, ProblemKind::Unreachable);
         assert!(events.recv_blocking().is_err());
         assert!(driver.query("SELECT 1".into()).recv_blocking().is_err());
+    }
+
+    #[test]
+    fn a_run_tells_whether_it_leaves_a_transaction_open() {
+        let (driver, events) = server(
+            vec![
+                env_change_begin_transaction(7),
+                done_no_more(),
+                // The error doesn't end it.
+                sql_error(208, 16, "Invalid object name 'a'."),
+                done_no_more(),
+                env_change_commit_transaction(),
+                done_no_more(),
+                env_change_begin_transaction(8),
+                done_more(),
+                env_change_rollback_transaction(),
+                done_no_more(),
+                env_change_begin_transaction(9),
+                done_no_more(),
+            ],
+            vec![],
+        );
+        // The last one finds the connection dead: the server undid it.
+        for open in [true, true, false, false, true, false] {
+            driver.run(vec![batch("a", 0, 1)], OnError::Continue);
+            let finished = until_finished(&events).1;
+            assert_eq!(finished.open_transaction, open);
+            assert!(!finished.lost || !open);
+        }
     }
 
     #[test]

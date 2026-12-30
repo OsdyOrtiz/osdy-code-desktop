@@ -23,15 +23,19 @@ impl ResultSet {
         }
     }
 
-    /// Whether the next row would be kept: the caller needn't build its text
+    /// Whether the next row may be kept: the caller needn't build its text
     /// otherwise.
     pub fn has_room(&self) -> bool {
         self.rows.len() < MAX_ROWS && self.bytes < MAX_BYTES && self.rows.len() == self.total
     }
 
+    /// Kept if it fits, counted anyway.
     pub fn push(&mut self, row: Vec<Option<String>>) {
-        self.bytes += row.iter().flatten().map(String::len).sum::<usize>();
-        self.rows.push(row);
+        let bytes = self.bytes + row.iter().flatten().map(String::len).sum::<usize>();
+        if self.has_room() && bytes <= MAX_BYTES {
+            self.bytes = bytes;
+            self.rows.push(row);
+        }
         self.total += 1;
     }
 
@@ -115,6 +119,25 @@ mod tests {
         assert_eq!(set().tsv(0..2, true), "id\tno,te\n1\tNULL\n\ta \"b\" c");
         assert_eq!(set().tsv(1..2, false), "\ta \"b\" c");
         assert_eq!(set().tsv(5..9, false), "");
+    }
+
+    #[test]
+    fn a_row_that_would_pass_the_byte_limit_is_counted_not_kept() {
+        let mut set = ResultSet::new(vec!["a".into()]);
+        let row = |text: &str| vec![Some(text.to_owned())];
+        set.bytes = MAX_BYTES - 3;
+        set.push(row("abc"));
+        assert_eq!((set.rows.len(), set.total, set.bytes), (1, 1, MAX_BYTES));
+
+        set.bytes = MAX_BYTES - 3;
+        assert!(set.has_room());
+        set.push(row("abcd"));
+        assert_eq!((set.rows.len(), set.total), (1, 2));
+        assert_eq!(set.bytes, MAX_BYTES - 3);
+        // One that would fit doesn't take its place.
+        assert!(!set.has_room());
+        set.push(row("a"));
+        assert_eq!((set.rows.len(), set.total), (1, 3));
     }
 
     #[test]

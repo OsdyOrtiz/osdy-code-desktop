@@ -89,6 +89,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Reconnect" => "Reconectar",
         "Stop the script and disconnect?" => "¿Detener el script y desconectar?",
         "Stop and disconnect" => "Detener y desconectar",
+        "Disconnect with an open transaction?" => "¿Desconectar con una transacción abierta?",
+        "Its changes are undone. Run COMMIT first to keep them." => {
+            "Sus cambios se deshacen. Ejecuta antes COMMIT para conservarlos."
+        }
         "What it already did outside a transaction stays." => {
             "Lo que ya hizo fuera de una transacción se conserva."
         }
@@ -154,6 +158,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Running…" => "Ejecutando…",
         "Stopping…" => "Deteniendo…",
         "Finished with errors" => "Finalizado con errores",
+        "Open transaction" => "Transacción abierta",
+        "COMMIT to keep the changes or ROLLBACK to undo them" => {
+            "COMMIT para conservar los cambios o ROLLBACK para deshacerlos"
+        }
         // The object explorer.
         "Databases" => "Bases de datos",
         "System Databases" => "Bases de datos del sistema",
@@ -232,6 +240,32 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "{count} scripts are running in databases and will stop." => {
             "{count} scripts se están ejecutando en bases de datos y se detendrán."
+        }
+        "What a database script did outside a transaction stays, and a restore stopped halfway leaves its database unusable until it is restored again." => {
+            "Lo que un script de base de datos hizo fuera de una transacción se conserva, y una restauración interrumpida a medias deja su base de datos inutilizable hasta que se vuelva a restaurar."
+        }
+        "{count} open transaction in a database is undone." => {
+            "Se deshace {count} transacción abierta en una base de datos."
+        }
+        "{count} open transactions in databases are undone." => {
+            "Se deshacen {count} transacciones abiertas en bases de datos."
+        }
+        "Close {names} with an open transaction?" => "¿Cerrar {names} con una transacción abierta?",
+        "Close {count} tabs with open transactions?" => {
+            "¿Cerrar {count} pestañas con transacciones abiertas?"
+        }
+        "{names} has an open transaction in a database; closing undoes its changes. Run COMMIT first to keep them." => {
+            "{names} tiene una transacción abierta en una base de datos. Si lo cierras, sus cambios se deshacen. Ejecuta antes COMMIT para conservarlos."
+        }
+        "{names} have open transactions in databases; closing undoes their changes. Run COMMIT first to keep them." => {
+            "{names} tienen transacciones abiertas en bases de datos. Si los cierras, sus cambios se deshacen. Ejecuta antes COMMIT para conservarlos."
+        }
+        "Close anyway" => "Cerrar igualmente",
+        "1 transaction is open in a database and will be undone." => {
+            "1 transacción está abierta en una base de datos y se deshará."
+        }
+        "{count} transactions are open in databases and will be undone." => {
+            "{count} transacciones están abiertas en bases de datos y se desharán."
         }
         _ => return None,
     })

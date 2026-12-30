@@ -13,6 +13,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The server didn't give what this form needs: {error}" => {
             "El servidor no entregó lo que este formulario necesita: {error}"
         }
+        "The database may still accept only one connection. Run this on the server to open it to everyone again:" => {
+            "Es posible que la base de datos siga aceptando una sola conexión. Ejecuta esto en el servidor para volver a abrirla a todos:"
+        }
         "Server default" => "Predeterminado del servidor",
         "Full" => "Completa",
         // What is missing.

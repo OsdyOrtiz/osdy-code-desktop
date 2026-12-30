@@ -84,6 +84,8 @@ pub(super) enum Link {
         connection: Connection,
         driver: Driver,
         session: Session,
+        /// The editor's last run left a transaction open.
+        open_transaction: bool,
         /// For the pane's other connections to the same server. The driver
         /// keeps its own copy as long as it is connected.
         password: String,
@@ -260,6 +262,18 @@ impl DatabaseView {
         self.run.is_some() || Rc::strong_count(&self.forms_at_work) > 1
     }
 
+    /// Whether the script's session has a transaction open, which closing the
+    /// pane would undo.
+    pub fn has_open_transaction(&self) -> bool {
+        matches!(
+            self.link,
+            Link::On {
+                open_transaction: true,
+                ..
+            }
+        )
+    }
+
     /// Never the script's text: it may hold passwords.
     pub fn snapshot(&self) -> SavedDatabase {
         SavedDatabase {
@@ -359,8 +373,14 @@ impl DatabaseView {
                 self.results.say(Entry::Said(message));
             }
             Event::Finished(finished) => {
-                if let Link::On { session, .. } = &mut self.link {
+                if let Link::On {
+                    session,
+                    open_transaction,
+                    ..
+                } = &mut self.link
+                {
                     session.database.clone_from(&finished.database);
+                    *open_transaction = finished.open_transaction;
                 }
                 self.run = None;
                 self.results.finish(finished);
@@ -390,6 +410,7 @@ impl DatabaseView {
             connection: connection.clone(),
             driver,
             session,
+            open_transaction: false,
             password,
             _work,
         };
@@ -412,18 +433,30 @@ impl DatabaseView {
         cx.emit(DatabaseEvent::Changed);
     }
 
-    /// Asks first when a script is running.
+    /// Asks first when a script is running or left a transaction open.
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.run.is_none() {
+        let (title, text, ok) = if self.run.is_some() {
+            (
+                "Stop the script and disconnect?",
+                "What it already did outside a transaction stays.",
+                "Stop and disconnect",
+            )
+        } else if self.has_open_transaction() {
+            (
+                "Disconnect with an open transaction?",
+                "Its changes are undone. Run COMMIT first to keep them.",
+                "Disconnect",
+            )
+        } else {
             return self.disconnect_now(cx);
-        }
+        };
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
             alert
-                .title(t("Stop the script and disconnect?"))
-                .description(t("What it already did outside a transaction stays."))
-                .ok_text(t("Stop and disconnect"))
+                .title(t(title))
+                .description(t(text))
+                .ok_text(t(ok))
                 .cancel_text(t("Cancel"))
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)

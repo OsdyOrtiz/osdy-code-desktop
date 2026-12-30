@@ -21,6 +21,8 @@ pub struct Running {
     pub terminals: usize,
     /// Scripts running in a Database pane.
     pub queries: usize,
+    /// Database panes whose session has a transaction open.
+    pub transactions: usize,
     /// Files with edits not saved.
     pub unsaved: usize,
 }
@@ -41,6 +43,24 @@ impl Running {
             sentences.push(
                 tr(language, "Quitting stops {items}.").replace("{items}", &join(language, &stops)),
             );
+        }
+        if self.queries > 0 {
+            sentences.push(
+                tr(
+                    language,
+                    "What a database script did outside a transaction stays, and a restore stopped halfway leaves its database unusable until it is restored again.",
+                )
+                .to_string(),
+            );
+        }
+        if self.transactions > 0 {
+            let template = if self.transactions == 1 {
+                "{count} open transaction in a database is undone."
+            } else {
+                "{count} open transactions in databases are undone."
+            };
+            sentences
+                .push(tr(language, template).replace("{count}", &self.transactions.to_string()));
         }
         if self.unsaved > 0 {
             let template = if self.unsaved == 1 {
@@ -134,6 +154,7 @@ mod tests {
             jobs: 1,
             terminals: 1,
             queries: 0,
+            transactions: 0,
             unsaved: 0,
         };
         assert_eq!(
@@ -154,6 +175,7 @@ mod tests {
             jobs: 1,
             terminals: 1,
             queries: 0,
+            transactions: 0,
             unsaved: 1,
         };
         assert_eq!(
@@ -171,6 +193,7 @@ mod tests {
             jobs: 2,
             terminals: 2,
             queries: 0,
+            transactions: 0,
             unsaved: 2,
         };
         assert_eq!(
@@ -192,22 +215,59 @@ mod tests {
             };
             running.warning(language).unwrap()
         };
+        let stays = "What a database script did outside a transaction stays, and a restore \
+            stopped halfway leaves its database unusable until it is restored again.";
+        let queda = "Lo que un script de base de datos hizo fuera de una transacción se \
+            conserva, y una restauración interrumpida a medias deja su base de datos \
+            inutilizable hasta que se vuelva a restaurar.";
         assert_eq!(
             warning(1, Language::English),
-            "Quitting stops 1 script running in a database."
+            format!("Quitting stops 1 script running in a database. {stays}")
         );
         assert_eq!(
             warning(2, Language::English),
-            "Quitting stops 2 scripts running in databases."
+            format!("Quitting stops 2 scripts running in databases. {stays}")
         );
         assert_eq!(
             warning(1, Language::Spanish),
-            "Salir detiene 1 script en ejecución en una base de datos."
+            format!("Salir detiene 1 script en ejecución en una base de datos. {queda}")
         );
         assert_eq!(
             warning(2, Language::Spanish),
-            "Salir detiene 2 scripts en ejecución en bases de datos."
+            format!("Salir detiene 2 scripts en ejecución en bases de datos. {queda}")
         );
+    }
+
+    #[test]
+    fn an_open_transaction_is_undone_and_stops_nothing() {
+        let running = |transactions| Running {
+            transactions,
+            ..Running::default()
+        };
+        for (count, language, text) in [
+            (
+                1,
+                Language::English,
+                "1 open transaction in a database is undone.",
+            ),
+            (
+                2,
+                Language::English,
+                "2 open transactions in databases are undone.",
+            ),
+            (
+                1,
+                Language::Spanish,
+                "Se deshace 1 transacción abierta en una base de datos.",
+            ),
+            (
+                2,
+                Language::Spanish,
+                "Se deshacen 2 transacciones abiertas en bases de datos.",
+            ),
+        ] {
+            assert_eq!(running(count).warning(language).as_deref(), Some(text));
+        }
     }
 
     #[test]

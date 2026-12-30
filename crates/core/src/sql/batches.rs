@@ -1,7 +1,7 @@
 //! `GO`: the line that ends a batch. It is the client's word, not the
 //! server's, so the script is cut here before anything is sent.
 
-use super::tokens::skip_quoted;
+use super::tokens::{skip_quoted, tokens};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
@@ -59,13 +59,20 @@ pub fn split(script: &str) -> Vec<Batch> {
 /// How many times a `GO` line runs the batch above it; `None` for a line that
 /// isn't one.
 fn separator(line: &str) -> Option<u32> {
-    let line = line.split("--").next().unwrap_or_default();
-    let mut words = line.split_whitespace();
-    if !words.next()?.eq_ignore_ascii_case("go") {
+    let word = line.trim_start().get(..2)?;
+    if !word.eq_ignore_ascii_case("go") {
         return None;
     }
-    let count = words.next().map_or(Some(1), |count| count.parse().ok())?;
-    words.next().is_none().then_some(count)
+    // The `;` is missing when a comment stays open past the line.
+    let line = format!("{line}\n;");
+    match tokens(&line).as_slice() {
+        [go, count @ .., end] if go.is("GO") && end.symbol(";") => match count {
+            [] => Some(1),
+            [count] => count.text.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -102,6 +109,23 @@ mod tests {
         ] {
             assert_eq!(cut(script).len(), 1, "{script}");
         }
+    }
+
+    #[test]
+    fn a_comment_after_go_only_joins_it_when_it_closes_there() {
+        assert_eq!(
+            cut("SELECT 1\nGO /* done */\nSELECT 2\nGO 2 /* x */ -- y\nSELECT 3"),
+            [
+                ("SELECT 1".to_owned(), 0, 1),
+                ("SELECT 2".to_owned(), 2, 2),
+                ("SELECT 3".to_owned(), 4, 1),
+            ]
+        );
+        let open = "SELECT 1\nGO /* a /* b */\nGO\n*/";
+        assert_eq!(
+            cut(&format!("{open}\nGO\nSELECT 2")),
+            [(open.to_owned(), 0, 1), ("SELECT 2".to_owned(), 5, 1)]
+        );
     }
 
     #[test]

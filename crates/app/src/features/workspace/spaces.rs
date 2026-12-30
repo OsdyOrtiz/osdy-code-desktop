@@ -367,6 +367,7 @@ impl Workspace {
         let title = t("Delete workspace “{name}”?").replace("{name}", &name);
         let closing = space.tabs.iter().flat_map(Tab::leaves);
         let queries = self.query_titles(closing.clone(), cx).len();
+        let transactions = self.transaction_titles(closing.clone(), cx).len();
         let busy = self.busy_titles(closing, cx).len();
         let tabs = space.tabs.len();
         let tab_warning = t(if tabs == 1 {
@@ -390,7 +391,18 @@ impl Workspace {
                     .replace("{count}", &n.to_string()),
             ),
         };
-        let warnings: Vec<_> = busy_warning.into_iter().chain(queries_warning).collect();
+        let transactions_warning = match transactions {
+            0 => None,
+            1 => Some(t("1 transaction is open in a database and will be undone.").to_string()),
+            n => Some(
+                t("{count} transactions are open in databases and will be undone.")
+                    .replace("{count}", &n.to_string()),
+            ),
+        };
+        let warnings: Vec<_> = (busy_warning.into_iter())
+            .chain(queries_warning)
+            .chain(transactions_warning)
+            .collect();
         let description = format!(
             "{tab_warning} {}",
             t("Files and conversations stay on disk.")

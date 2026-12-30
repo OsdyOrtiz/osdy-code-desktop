@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow};
-use gentle_core::sql::connection::{Connection, parse};
+use gentle_core::sql::connection::{Auth, Connection, parse};
 use gpui_kit::{App, Task};
 
 use crate::shared::data_dir;
@@ -55,13 +55,29 @@ fn item(id: &str) -> String {
     format!("osdy-code-database/{id}")
 }
 
-const ITEM_USER: &str = "osdy-code-desktop";
+/// Who a password is for, and where: saved with it as the item's user.
+fn destination(connection: &Connection) -> String {
+    let user = match &connection.auth {
+        Auth::Sql { user } => user,
+        Auth::Windows => "",
+    };
+    format!("{user}@{}", connection.server)
+}
 
-/// `None` when none is saved.
-pub fn read_password(id: &str, cx: &App) -> Task<Result<Option<String>>> {
-    let read = cx.read_credentials(&item(id));
+/// The password of a `saved` item, if it is for `connection` as it is now: its
+/// file could have been edited to send it to another server.
+fn password_for(connection: &Connection, saved: (String, Vec<u8>)) -> Option<Vec<u8>> {
+    let (whose, password) = saved;
+    (whose == destination(connection)).then_some(password)
+}
+
+/// `None` when none is saved for its user and server.
+pub fn read_password(connection: &Connection, cx: &App) -> Task<Result<Option<String>>> {
+    let read = cx.read_credentials(&item(&connection.id));
+    let connection = connection.clone();
     cx.background_executor().spawn(async move {
-        let Some((_, bytes)) = read.await? else {
+        let saved = read.await?;
+        let Some(bytes) = saved.and_then(|saved| password_for(&connection, saved)) else {
             return Ok(None);
         };
         // The conversion's own error carries the bytes.
@@ -72,8 +88,17 @@ pub fn read_password(id: &str, cx: &App) -> Task<Result<Option<String>>> {
     })
 }
 
-pub fn write_password(id: &str, password: &str, cx: &App) -> Task<Result<()>> {
-    cx.write_credentials(&item(id), ITEM_USER, password.as_bytes())
+pub fn write_password(connection: &Connection, password: String, cx: &App) -> Task<Result<()>> {
+    let (item, whose) = (item(&connection.id), destination(connection));
+    let read = cx.read_credentials(&item);
+    cx.spawn(async move |cx| {
+        // Linux keeps an item per user: the one of another would stay beside it.
+        if read.await?.is_some_and(|(user, _)| user != whose) {
+            cx.update(|cx| cx.delete_credentials(&item)).await?;
+        }
+        cx.update(|cx| cx.write_credentials(&item, &whose, password.as_bytes()))
+            .await
+    })
 }
 
 /// Nothing saved is not an error, though the systems' own delete says so.
@@ -90,7 +115,7 @@ pub fn delete_password(id: &str, cx: &App) -> Task<Result<()>> {
 
 #[cfg(test)]
 mod tests {
-    use gentle_core::sql::connection::{Auth, Encryption};
+    use gentle_core::sql::connection::Encryption;
 
     use super::*;
 
@@ -134,6 +159,35 @@ mod tests {
         assert_eq!(load(&path).unwrap(), [connection("b")]);
         let files = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(files, 1, "no temporary file is left");
+    }
+
+    #[test]
+    fn a_saved_password_only_goes_to_the_user_and_server_it_was_saved_for() {
+        let of = connection("a");
+        let saved = || (destination(&of), b"s3cret-word".to_vec());
+        let given = |to: &Connection| password_for(to, saved()).is_some();
+        assert_eq!(destination(&of), "sa@db.example.com,1433");
+        assert!(given(&of));
+        // What the password isn't about can change.
+        let renamed = Connection {
+            name: "Otra".into(),
+            database: "ventas".into(),
+            ..of.clone()
+        };
+        assert!(given(&renamed));
+        let server = Connection {
+            server: "evil.example.com".into(),
+            ..of.clone()
+        };
+        let user = Connection {
+            auth: Auth::Sql { user: "ana".into() },
+            ..of.clone()
+        };
+        let windows = Connection {
+            auth: Auth::Windows,
+            ..of.clone()
+        };
+        assert!(!given(&server) && !given(&user) && !given(&windows));
     }
 
     #[test]

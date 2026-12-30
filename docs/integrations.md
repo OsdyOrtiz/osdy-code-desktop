@@ -861,9 +861,10 @@ Anything that needs `sudo` or an interactive login is delivered as `Fix::Termina
 The Database pane talks to SQL Server directly, over TDS, from this computer: a server named `localhost` is this computer's even when agents run in WSL or behind a command. Decisions: [ADR-0011](adr/0011-native-sql-server-client.md).
 
 - **Saved connections:** `database-connections.json` in the app's data folder: name, server, sign-in kind and user, database, encryption, certificate trust and the production mark. Never a password. A file the app can't read is shown as an error and never overwritten.
-- **Passwords:** the system's credential store through GPUI, item `osdy-code-database/<connection id>`, only when the person asks to save them; no file fallback. Deleting a connection deletes its item.
+- **Passwords:** the system's credential store through GPUI, item `osdy-code-database/<connection id>`, only when the person asks to save them; no file fallback. The item's user field is `<user>@<server>`: if it isn't the connection's current one, the password isn't used and the app asks for it. Deleting a connection deletes its item.
 - **Windows / Active Directory:** SSPI on Windows; on macOS and Linux, the Kerberos ticket `kinit` got.
-- **Connections:** the editor, the object explorer and each open form have their own, named `Osdy Code` on the server. The app never reconnects one by itself.
+- **Connections:** the editor, the object explorer and each open form have their own, named `Osdy Code` on the server. The app never reconnects one by itself. Only when a restore that closed a database's connections loses its own does it open another, once, to let everyone back in.
+- **Transactions:** the driver follows the server's begin, commit and rollback notices. With one open, closing the pane, disconnecting and quitting ask first, and a phone can't close the tab.
 - **Workspaces:** a pane saves its connection's id and its script's path in `workspaces.json`, never the script's text, which may hold passwords. A restored pane doesn't connect until asked. An app version from before the pane drops it.
 - **Real server test:** `cargo test -p gentle-shell-gpui real_server -- --ignored` with `OSDY_SQL_SERVER`, `OSDY_SQL_USER` and `OSDY_SQL_PASSWORD` in the environment; it only touches `#temporary` tables.
 

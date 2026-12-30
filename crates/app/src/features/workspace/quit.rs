@@ -1,7 +1,8 @@
 //! Quitting (⌘Q / Ctrl+Q, the menu, the window's close button) asks first
 //! when it would interrupt work ([`Running`]): agents at work or waiting
 //! for an answer, subagents, background jobs, commands running in
-//! terminals, unsaved files. Otherwise the app quits at once, as before.
+//! terminals, scripts running or transactions open in a database, unsaved
+//! files. Otherwise the app quits at once, as before.
 
 use std::collections::HashSet;
 
@@ -35,11 +36,10 @@ impl Workspace {
             {
                 running.terminals += 1;
             }
-            if self
-                .database_view(id)
-                .is_some_and(|view| view.read(cx).is_running())
-            {
-                running.queries += 1;
+            if let Some(view) = self.database_view(id) {
+                let view = view.read(cx);
+                running.queries += usize::from(view.is_running());
+                running.transactions += usize::from(view.has_open_transaction());
             }
             if let Some(agent) = self.closing_agent(id, cx)
                 && seen_agents.insert(agent.entity_id())

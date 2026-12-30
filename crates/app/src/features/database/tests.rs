@@ -144,7 +144,20 @@ pub(super) fn finished(failed: bool) -> Event {
         elapsed: Duration::from_millis(20),
         cancelled: false,
         failed,
+        lost: false,
+        open_transaction: false,
         database: "ventas".into(),
+    })
+}
+
+/// A run that ended with a transaction open.
+fn left_open() -> Event {
+    let Event::Finished(finished) = finished(false) else {
+        unreachable!()
+    };
+    Event::Finished(Finished {
+        open_transaction: true,
+        ..finished
     })
 }
 
@@ -176,20 +189,33 @@ pub(crate) fn pane(dir: PathBuf, window: &mut Window, cx: &mut App) -> PaneItem 
 
 /// Leave `view` connected and running a script, without a server.
 pub(crate) fn start_running(view: &mut DatabaseView) {
-    let (driver, _) = Driver::recorded();
-    view.link = Link::On {
-        connection: connection(false),
-        driver,
-        session: session(),
-        password: String::new(),
-        _work: Task::ready(()),
-    };
-    view.connection = Some(connection(false));
+    leave_transaction_open(view);
+    if let Link::On {
+        open_transaction, ..
+    } = &mut view.link
+    {
+        *open_transaction = false;
+    }
     view.run = Some(Run {
         started: std::time::Instant::now(),
         first: 0,
         stopping: false,
     });
+}
+
+/// Leave `view` connected with a transaction open, without a server.
+pub(crate) fn leave_transaction_open(view: &mut DatabaseView) {
+    let (driver, _) = Driver::recorded();
+    view.link = Link::On {
+        connection: connection(false),
+        driver,
+        session: session(),
+        open_transaction: true,
+        password: String::new(),
+        _work: Task::ready(()),
+    };
+    view.connection = Some(connection(false));
+    view.run = None;
 }
 
 pub(super) fn session() -> Session {
@@ -435,6 +461,61 @@ fn stop_cancels_and_a_lost_connection_keeps_the_script_and_waits(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_transaction_left_open_is_shown_and_asks_before_disconnecting(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    let mut server = Server::connect(&view, cx, false);
+    let is_open = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let shown = cx.debug_bounds("database-open-transaction").is_some();
+        let known = view.read_with(cx, |view, _| view.has_open_transaction());
+        assert_eq!(shown, known);
+        known
+    };
+    let mut runs = |cx: &mut VisualTestContext, sql: &str, end: Event| {
+        write(&view, cx, sql);
+        run(&view, cx);
+        assert_eq!(server.ran().unwrap(), [sql]);
+        server.answer(cx, [end]);
+    };
+    assert!(!is_open(cx));
+    runs(cx, "BEGIN TRAN", left_open());
+    assert!(is_open(cx));
+    assert!(!view.read_with(cx, |view, _| view.is_running()));
+
+    click(cx, "database-disconnect");
+    assert!(asks(cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(is_open(cx));
+
+    runs(cx, "COMMIT", finished(false));
+    assert!(!is_open(cx));
+    runs(cx, "BEGIN TRAN", left_open());
+    click(cx, "database-disconnect");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!is_open(cx));
+    assert!(view.read_with(cx, |view, _| matches!(view.link, Link::Off)));
+
+    // A lost connection undid it; without one, disconnecting doesn't ask.
+    let mut server = Server::connect(&view, cx, false);
+    run(&view, cx);
+    server.ran().unwrap();
+    server.answer(cx, [left_open()]);
+    assert!(is_open(cx));
+    let lost = Problem {
+        kind: ProblemKind::Unreachable,
+        detail: "reset by peer".into(),
+    };
+    server.answer(cx, [Event::Lost(lost)]);
+    assert!(!is_open(cx));
+    Server::connect(&view, cx, false);
+    click(cx, "database-disconnect");
+    assert!(!asks(cx));
+}
+
+#[gpui_kit::test]
 fn a_refusal_is_shown_and_never_retried(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx) = open(cx, &temp);
@@ -576,7 +657,12 @@ fn what_is_saved_with_the_pane_comes_back_without_text_or_connection(cx: &mut Te
         let json = serde_json::to_string(&view.snapshot()).unwrap();
         assert!(!json.contains("s3cret-word"));
     });
-    write(&view, cx, " \n");
+    // Emptied, it still differs from its file.
+    for blank in [" \n", ""] {
+        write(&view, cx, blank);
+        assert!(view.read_with(cx, |view, _| view.script.unsaved));
+    }
+    write(&view, cx, "SELECT 1");
     assert!(!view.read_with(cx, |view, _| view.script.unsaved));
 }
 
@@ -620,6 +706,8 @@ fn a_file_is_saved_in_its_encoding_and_opening_asks_before_discarding(cx: &mut T
 fn a_new_script_is_saved_where_the_person_picks(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx) = open(cx, &temp);
+    write(&view, cx, " \n");
+    assert!(!view.read_with(cx, |view, _| view.script.unsaved));
     write(&view, cx, "SELECT 'ñ'");
     assert!(view.read_with(cx, |view, _| view.script.unsaved));
     view.update_in(cx, |view, window, cx| {

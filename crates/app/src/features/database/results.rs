@@ -619,6 +619,18 @@ impl DatabaseView {
         bar.when(!results.sets.is_empty(), |bar| {
             bar.child(rows_label(results.rows()))
         })
+        .when(self.has_open_transaction(), |bar| {
+            let what = t("COMMIT to keep the changes or ROLLBACK to undo them");
+            bar.child(
+                div()
+                    .id("database-open-transaction")
+                    .debug_selector(|| "database-open-transaction".into())
+                    .flex_none()
+                    .text_color(ui::warning())
+                    .child(t("Open transaction"))
+                    .tooltip(move |window, cx| ui::tooltip(what).build(window, cx)),
+            )
+        })
         .child(div().flex_1())
         .when_some(self.link.session(), |bar, session| {
             bar.child(div().truncate().child(session.database.clone()))

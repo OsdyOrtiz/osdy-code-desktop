@@ -22,7 +22,7 @@ It needs Tokio, and the app doesn't use it: each connection has a thread with it
 
 ### Script first
 
-Every form writes a script, shows it and runs that text. The SQL is written by pure functions in `core::sql`, where names and values can only enter quoted, and tested as exact text.
+Every form writes a script, shows it and runs that text. Passwords are the one difference: masked in what is shown, real in what is sent. The SQL is written by pure functions in `core::sql`, where names and values can only enter quoted, and tested as exact text.
 
 ### A connection per job
 
@@ -30,7 +30,11 @@ The editor, the object explorer and each open form have their own connection. A 
 
 ### Guards are a help, not a permission system
 
-The pane asks before a `DROP`, a `TRUNCATE`, a `RESTORE`, or a `DELETE` or `UPDATE` without `WHERE`, and before any change on a connection marked as production. It reads the script's text, so it can't see inside dynamic SQL or a procedure. The server's permissions are the real limit.
+The editor asks before running a script with any `DROP` (except of temporary objects), a `TRUNCATE`, a `RESTORE`, or a `DELETE` or `UPDATE` without `WHERE`, and, on a connection marked as production, anything that isn't only reading. The restore form asks for the database's name when it would replace one. The editor's guard reads the script's text, so it can't see inside dynamic SQL or a procedure. The server's permissions are the real limit.
+
+### An open transaction is work
+
+The pane shows when a script leaves a transaction open. Closing the pane, disconnecting or quitting would undo it, so they ask first, and a phone can't close that tab.
 
 ### Nothing for agents or phones
 

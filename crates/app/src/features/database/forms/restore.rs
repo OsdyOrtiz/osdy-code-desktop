@@ -70,12 +70,15 @@ impl Restore {
         }
     }
 
-    /// The database the restore would replace. By name as most servers compare
-    /// it, without case: one that is missed could be overwritten in silence.
+    /// The database the restore would replace: the one with that exact name,
+    /// or else by name as most servers compare it, without case: one that is
+    /// missed could be overwritten in silence.
     fn replaced(&self, cx: &App) -> Option<&String> {
-        let target = typed(&self.target, cx).to_lowercase();
-        let mut databases = self.databases.iter().flatten();
-        databases.find(|name| name.trim_end().to_lowercase() == target)
+        let target = typed(&self.target, cx);
+        let databases = self.databases.as_ref()?;
+        let named = |same: &dyn Fn(&str) -> bool| databases.iter().find(|n| same(n.trim_end()));
+        named(&|name| name == target)
+            .or_else(|| named(&|name| name.to_lowercase() == target.to_lowercase()))
     }
 
     fn chosen(&self) -> Option<&BackupSet> {

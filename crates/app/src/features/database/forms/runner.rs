@@ -22,13 +22,15 @@ use gpui_kit::*;
 use super::super::DatabaseView;
 use super::super::driver::{Driver, Event, Finished, OnError, Problem, Session};
 use super::super::results::{Entry, affected, heading};
-use super::super::view::{connecting_line, production_chip};
+use super::super::view::{connecting_line, production_chip, warn};
 use super::fields::line;
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
 /// How tall what the server says can be before it scrolls.
 const ANSWERS: Rems = rems(120. / 16.);
+/// About what `render_closed` takes.
+const CLOSED: Rems = rems(130. / 16.);
 
 /// One form: its fields and the script they write.
 pub(super) trait Page: Sized + 'static {
@@ -105,6 +107,8 @@ pub(super) struct Runner<F: Page> {
     finished: Option<Finished>,
     /// What the last script may have left behind, stopped or failed.
     left: Option<String>,
+    /// What would open to everyone a database that may still be closed.
+    closed: Option<String>,
     run_focus: FocusHandle,
     _work: Task<()>,
 }
@@ -150,6 +154,7 @@ pub(super) fn open<F: Page>(
             said: Vec::new(),
             finished: None,
             left: None,
+            closed: None,
             run_focus: cx.focus_handle(),
         };
         runner.changed(window, cx);
@@ -210,6 +215,24 @@ fn follow<F: Page>(
             }
         }
     })
+}
+
+const STILL_CLOSED: &str = "The database may still accept only one connection. Run this on the server to open it to everyone again:";
+
+/// Run `sql`, what a script that lost its connection left to do, on another
+/// one: once, and the connection closes with the answer. Whether it ran.
+async fn run_apart(view: &WeakEntity<DatabaseView>, sql: String, cx: &mut AsyncApp) -> bool {
+    let Ok(Some((driver, _))) = view.read_with(cx, |view, _| view.dial_again()) else {
+        return false;
+    };
+    // Closed without an answer if it can't connect.
+    matches!(driver.query(sql).recv().await, Ok(Ok(_)))
+}
+
+/// `STILL_CLOSED` without the dialog that would show it.
+fn warn_closed(sql: &str, cx: &mut AsyncWindowContext) {
+    let text = format!("{}\n{sql}", t(STILL_CLOSED));
+    let _ = cx.update(|window, cx| warn(text, window, cx));
 }
 
 impl<F: Page> Runner<F> {
@@ -280,6 +303,7 @@ impl<F: Page> Runner<F> {
             Event::Lost(problem) => {
                 if let Some(run) = self.run.take() {
                     self.left = Some(run.if_stopped);
+                    self.reopen(run.after_cancel, run.at_work, window, cx);
                 }
                 let text = "The connection was lost. Changes made outside a transaction stay; an open transaction was undone.";
                 self.disconnected(text, problem);
@@ -298,7 +322,41 @@ impl<F: Page> Runner<F> {
         self.gone = Some((text, problem.detail));
     }
 
+    /// Without its connection, the script's `after_cancel` runs on another.
+    fn reopen(
+        &self,
+        after_cancel: Option<String>,
+        at_work: Option<Rc<()>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.view.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(sql) = after_cancel
+                && !run_apart(&view, sql.clone(), cx).await
+            {
+                let told = this.update(cx, |this, cx| {
+                    this.closed = Some(sql.clone());
+                    cx.notify();
+                });
+                // The dialog was closed meanwhile.
+                if told.is_err() {
+                    warn_closed(&sql, cx);
+                }
+            }
+            // Until here, so that quitting still asks.
+            drop(at_work);
+            let _ = view.update(cx, |view, cx| view.explorer_changed(cx));
+        })
+        .detach();
+    }
+
     fn finished(&mut self, finished: Finished, window: &mut Window, cx: &mut Context<Self>) {
+        if finished.lost {
+            // The script ends with `Lost`, which comes next.
+            self.finished = Some(finished);
+            return;
+        }
         let Some(run) = self.run.take() else {
             return;
         };
@@ -411,7 +469,7 @@ impl<F: Page> Runner<F> {
             vec![run.if_stopped.clone()],
             t("Stop and close"),
             move |window, cx| {
-                let _ = this.update(cx, |this, cx| this.abandon(cx));
+                let _ = this.update(cx, |this, cx| this.abandon(window, cx));
                 window.close_dialog(cx);
             },
             window,
@@ -422,7 +480,7 @@ impl<F: Page> Runner<F> {
 
     /// Stop the script and, without the dialog, wait for its end: what has to
     /// run after stopping it still does.
-    fn abandon(&mut self, cx: &mut Context<Self>) {
+    fn abandon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(run), Some(driver)) = (self.run.take(), self.driver.take()) else {
             return;
         };
@@ -434,15 +492,25 @@ impl<F: Page> Runner<F> {
             at_work,
             ..
         } = run;
-        cx.spawn(async move |_, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             while let Ok(event) = events.recv().await {
-                let Event::Finished(finished) = event else {
-                    continue;
-                };
-                if let Some(sql) = after_cancel.filter(|_| finished.cancelled) {
-                    let _ = driver.query(sql).recv().await;
+                match event {
+                    Event::Finished(finished) if !finished.lost => {
+                        if let Some(sql) = after_cancel.filter(|_| finished.cancelled) {
+                            let _ = driver.query(sql).recv().await;
+                        }
+                        break;
+                    }
+                    Event::Lost(_) => {
+                        if let Some(sql) = after_cancel
+                            && !run_apart(&view, sql.clone(), cx).await
+                        {
+                            warn_closed(&sql, cx);
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
-                break;
             }
             // Until here, so that quitting still asks.
             drop(at_work);
@@ -492,6 +560,28 @@ impl<F: Page> Runner<F> {
             }))
             .children(self.left.clone().map(|text| line(text, ui::warning())));
         Some(answers)
+    }
+
+    /// The statement that lets everyone back into the database, to run by hand.
+    fn render_closed(&self) -> Option<Div> {
+        let sql = self.closed.clone()?;
+        let copied = sql.clone();
+        let copy = Button::new("database-form-copy-reopen")
+            .debug_selector(|| "database-form-copy-reopen".into())
+            .outline()
+            .xsmall()
+            .label(t("Copy"))
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+            });
+        Some(
+            v_flex()
+                .debug_selector(|| "database-form-closed".into())
+                .gap_1()
+                .child(line(t(STILL_CLOSED), ui::warning()))
+                .child(ui::well_box().px_3().py_2().child(sql))
+                .child(h_flex().child(copy)),
+        )
     }
 
     /// Running, or how the last run ended.
@@ -613,6 +703,11 @@ impl<F: Page> Render for Runner<F> {
             Some(_) => room - ANSWERS.to_pixels(rem),
             None => room,
         };
+        let closed = self.render_closed();
+        let room = match closed {
+            Some(_) => room - CLOSED.to_pixels(rem),
+            None => room,
+        };
         let connecting = self.session.is_none() && self.gone.is_none();
         let gone = self.gone.as_ref().map(|(text, detail)| {
             v_flex()
@@ -676,6 +771,7 @@ impl<F: Page> Render for Runner<F> {
                     .overflow_y_scroll()
                     .child(answers)
             }))
+            .children(closed)
             .children(self.render_status())
             .children(missing.map(|text| line(text, ui::warning())))
             .child(self.render_footer(cx))

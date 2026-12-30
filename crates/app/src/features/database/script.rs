@@ -92,7 +92,8 @@ pub(super) struct Script {
     saved: Rope,
     pub(super) file: Option<PathBuf>,
     encoding: Encoding,
-    /// The text differs from `saved` and isn't blank.
+    /// The text differs from `saved`; without a file, blank text loses
+    /// nothing.
     pub(super) unsaved: bool,
     /// Asking where to save, or writing.
     saving: bool,
@@ -137,7 +138,7 @@ impl Script {
 
     fn refresh_unsaved(&mut self, cx: &App) {
         let text = self.editor.read(cx).text();
-        self.unsaved = *text != self.saved && !blank(text);
+        self.unsaved = *text != self.saved && (self.file.is_some() || !blank(text));
     }
 
     /// The selection when there is one, else everything, and the editor's

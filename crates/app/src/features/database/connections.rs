@@ -258,7 +258,7 @@ impl DatabaseView {
         if let Some(password) = password {
             return self.open_link(connection, password, keep, window, cx);
         }
-        let read = store::read_password(&connection.id, cx);
+        let read = store::read_password(&connection, cx);
         self.trouble = None;
         self.link = Link::Connecting {
             connection: connection.clone(),
@@ -351,7 +351,7 @@ impl DatabaseView {
         }
         let written = match secret {
             Secret::Keep => return true,
-            Secret::Save(password) => store::write_password(&connection.id, &password, cx),
+            Secret::Save(password) => store::write_password(connection, password, cx),
             Secret::Forget => store::delete_password(&connection.id, cx),
         };
         self.tell_failure(

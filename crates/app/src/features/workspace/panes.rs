@@ -17,11 +17,16 @@ pub(super) struct Closing {
     pub(super) busy: Vec<SharedString>,
     /// Database panes with a script running.
     pub(super) queries: Vec<SharedString>,
+    /// Database panes with a transaction open.
+    pub(super) transactions: Vec<SharedString>,
 }
 
 impl Closing {
     pub(super) fn is_empty(&self) -> bool {
-        self.unsaved.is_empty() && self.busy.is_empty() && self.queries.is_empty()
+        self.unsaved.is_empty()
+            && self.busy.is_empty()
+            && self.queries.is_empty()
+            && self.transactions.is_empty()
     }
 }
 
@@ -1224,7 +1229,8 @@ impl Workspace {
         });
         if draft
             || !self.unsaved_titles(leaves.clone(), cx).is_empty()
-            || !self.query_titles(leaves, cx).is_empty()
+            || !self.query_titles(leaves.clone(), cx).is_empty()
+            || !self.transaction_titles(leaves, cx).is_empty()
         {
             return Err(ErrorCode::NotReady);
         }
@@ -1684,6 +1690,7 @@ impl Workspace {
         Closing {
             unsaved: self.unsaved_titles(panes.clone(), cx),
             queries: self.query_titles(panes.clone(), cx),
+            transactions: self.transaction_titles(panes.clone(), cx),
             busy: self.busy_titles(panes, cx),
         }
     }
@@ -1694,10 +1701,28 @@ impl Workspace {
         panes: impl IntoIterator<Item = PaneId>,
         cx: &App,
     ) -> Vec<SharedString> {
+        self.database_titles(panes, DatabaseView::is_running, cx)
+    }
+
+    /// Titles of the Database panes among `panes` with a transaction open.
+    pub(super) fn transaction_titles(
+        &self,
+        panes: impl IntoIterator<Item = PaneId>,
+        cx: &App,
+    ) -> Vec<SharedString> {
+        self.database_titles(panes, DatabaseView::has_open_transaction, cx)
+    }
+
+    fn database_titles(
+        &self,
+        panes: impl IntoIterator<Item = PaneId>,
+        which: fn(&DatabaseView) -> bool,
+        cx: &App,
+    ) -> Vec<SharedString> {
         panes
             .into_iter()
             .filter_map(|id| self.database_view(id))
-            .filter(|view| view.read(cx).is_running())
+            .filter(|view| which(view.read(cx)))
             .map(|view| view.read(cx).title())
             .collect()
     }
@@ -1763,14 +1788,16 @@ impl Workspace {
         (agent.busy() || agent.needs_you()).then(|| SharedString::from(agent.title()))
     }
 
-    /// "Close anyway?" for files with unsaved edits, agents at work and
-    /// scripts running in a database; `then` runs only on confirm.
+    /// "Close anyway?" for files with unsaved edits, agents at work, and
+    /// scripts running or transactions open in a database; `then` runs only on
+    /// confirm.
     pub(super) fn confirm_close(
         &mut self,
         Closing {
             unsaved,
             busy,
             queries,
+            transactions,
         }: Closing,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1784,12 +1811,23 @@ impl Workspace {
                 .join(", ")
         };
         let title = match (unsaved.len(), busy.len()) {
+            (0, 0) if queries.is_empty() => match transactions.as_slice() {
+                [_] => t("Close {names} with an open transaction?")
+                    .replace("{names}", &names(&transactions)),
+                all => t("Close {count} tabs with open transactions?")
+                    .replace("{count}", &all.len().to_string()),
+            },
+            (0, 0) if !transactions.is_empty() => {
+                t("Close with work running or unsaved?").to_string()
+            }
             (0, 0) if queries.len() == 1 => {
                 t("Stop the script in {names} and close it?").replace("{names}", &names(&queries))
             }
             (0, 0) => t("Stop {count} scripts and close their tabs?")
                 .replace("{count}", &queries.len().to_string()),
-            _ if !queries.is_empty() => t("Close with work running or unsaved?").to_string(),
+            _ if !queries.is_empty() || !transactions.is_empty() => {
+                t("Close with work running or unsaved?").to_string()
+            }
             (0, 1) => crate::shared::i18n::t("Stop {names} and close it?")
                 .replace("{names}", &names(&busy)),
             (0, n) => crate::shared::i18n::t("Stop {count} agents and close them?")
@@ -1824,11 +1862,20 @@ impl Workspace {
                 "{names} are running scripts in a database; closing stops them. What they already did outside a transaction stays."
             }).replace("{names}", &names(&queries)));
         }
+        if !transactions.is_empty() {
+            lines.push(t(if transactions.len() == 1 {
+                "{names} has an open transaction in a database; closing undoes its changes. Run COMMIT first to keep them."
+            } else {
+                "{names} have open transactions in databases; closing undoes their changes. Run COMMIT first to keep them."
+            }).replace("{names}", &names(&transactions)));
+        }
         let description = lines.join(" ");
-        let ok = crate::shared::i18n::t(if busy.is_empty() && queries.is_empty() {
-            "Close without saving"
-        } else {
+        let ok = crate::shared::i18n::t(if !busy.is_empty() || !queries.is_empty() {
             "Stop and close"
+        } else if !transactions.is_empty() {
+            "Close anyway"
+        } else {
+            "Close without saving"
         });
         let this = cx.entity().downgrade();
         let then = Rc::new(then);
@@ -2185,7 +2232,7 @@ mod tests {
     /// quit stops its script; a phone can't close it then.
     #[gpui::test]
     fn a_database_pane_is_saved_and_a_running_script_asks_first(cx: &mut TestAppContext) {
-        use crate::features::database::tests::{pane, start_running};
+        use crate::features::database::tests::{leave_transaction_open, pane, start_running};
         use crate::features::workspaces::SavedDatabase;
         use crate::shared::pane::PaneFactories;
         use gentle_core::remote::protocol::ErrorCode;
@@ -2195,7 +2242,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let dir = root.clone();
         let space = Space::new("ventas".into(), root.clone());
-        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+        let other = Space::new("otro".into(), root.clone());
+        let shown = std::rc::Rc::new(std::cell::Cell::new(None));
+        let handle = shown.clone();
+        with_workspace(cx, vec![space, other], 0, move |ws, window, cx| {
             let folder = dir.clone();
             let factories = PaneFactories::get(cx);
             cx.set_global(PaneFactories {
@@ -2224,20 +2274,35 @@ mod tests {
             assert!(ws.closing([id], cx).is_empty() && ws.may_close(window, cx));
 
             let view = ws.database_view(id).unwrap();
-            view.update(cx, |view, _| start_running(view));
-            ws.close_pane(id, window, cx);
-            assert!(window.has_active_dialog(cx));
-            assert!(ws.panes.contains_key(&id));
-            assert!(!ws.may_close(window, cx));
-            let scope = window.window_handle().window_id().as_u64();
-            let tab = ws.remote_workspaces(scope, cx)[0].tabs[0].clone();
-            assert!(tab.agents.is_empty() && tab.terminals.is_empty());
-            assert_eq!(
-                ws.close_remote_tab(&tab.id, window, cx),
-                Err(ErrorCode::NotReady)
-            );
-            assert!(ws.panes.contains_key(&id));
+            // Running, or with a transaction that closing would undo.
+            for leave in [start_running, leave_transaction_open] {
+                view.update(cx, |view, _| leave(view));
+                assert!(!ws.closing([id], cx).is_empty());
+                ws.close_pane(id, window, cx);
+                assert!(window.has_active_dialog(cx));
+                window.close_all_dialogs(cx);
+                ws.close_tab(0, window, cx);
+                assert!(window.has_active_dialog(cx));
+                window.close_all_dialogs(cx);
+                assert!(!ws.may_close(window, cx));
+                window.close_all_dialogs(cx);
+                let scope = window.window_handle().window_id().as_u64();
+                let tab = ws.remote_workspaces(scope, cx)[0].tabs[0].clone();
+                assert!(tab.agents.is_empty() && tab.terminals.is_empty());
+                assert_eq!(
+                    ws.close_remote_tab(&tab.id, window, cx),
+                    Err(ErrorCode::NotReady)
+                );
+                assert!(ws.panes.contains_key(&id));
+            }
+            ws.confirm_delete_workspace(0, window, cx);
+            handle.set(Some(window.window_handle()));
         });
+        let mut cx = gpui_kit::VisualTestContext::from_window(shown.get().unwrap(), cx);
+        cx.run_until_parked();
+        let warning =
+            crate::shared::i18n::t("1 transaction is open in a database and will be undone.");
+        assert!(cx.debug_bounds(warning).is_some());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
