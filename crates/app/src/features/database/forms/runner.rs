@@ -1,0 +1,757 @@
+//! What every form shares: its own connection to the pane's server, the script
+//! its fields write, running it and what the server says.
+
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use async_channel::Receiver;
+use gentle_core::sql::batches::{Batch, split};
+use gentle_core::sql::guard;
+use gentle_core::sql::results::ResultSet;
+use gentle_core::sql::scripts::{Missing, Secret, parse_progress, progress_query};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::super::DatabaseView;
+use super::super::driver::{Driver, Event, Finished, OnError, Problem, Session};
+use super::super::results::{Entry, affected, heading};
+use super::super::view::{connecting_line, production_chip};
+use super::fields::line;
+use crate::shared::i18n::t;
+use crate::shared::ui;
+
+/// How tall what the server says can be before it scrolls.
+const ANSWERS: Rems = rems(120. / 16.);
+
+/// One form: its fields and the script they write.
+pub(super) trait Page: Sized + 'static {
+    /// Whether the server says how far its script is.
+    const MEASURED: bool = false;
+
+    fn title(&self) -> String;
+
+    /// The database the script changes; `None`: the connection's.
+    fn database(&self, _: &App) -> Option<String> {
+        None
+    }
+
+    /// Ask the server for what the fields offer, once connected.
+    fn load(_: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {}
+
+    /// Bring what is suggested up to date with what was typed or read.
+    fn settle(&mut self, _: &mut Window, _: &mut Context<Runner<Self>>) {}
+
+    /// The script, or what it still needs, in words.
+    fn script(&self, secret: Secret, cx: &App) -> Result<String, String>;
+
+    /// What to run after stopping the script.
+    fn after_cancel(&self, _: &App) -> Option<String> {
+        None
+    }
+
+    /// What stopping the script may leave behind.
+    fn if_stopped(&self, _: &App) -> String {
+        t("What it already did outside a transaction stays.").into()
+    }
+
+    /// The script ran without errors.
+    fn done(_: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {}
+
+    fn fields(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Div;
+}
+
+/// Taken when the script was sent: the fields may change while it runs.
+struct Run {
+    started: Instant,
+    stopping: bool,
+    after_cancel: Option<String>,
+    if_stopped: String,
+    /// From 0 to 100, when the server says.
+    percent: Option<f32>,
+    /// Tells the pane that something runs; `None` if the pane is gone.
+    at_work: Option<Rc<()>>,
+    /// Asks for `percent`, on a connection that closes with it.
+    _progress: Option<Task<()>>,
+}
+
+pub(super) struct Runner<F: Page> {
+    view: WeakEntity<DatabaseView>,
+    server: String,
+    production: bool,
+    /// `None` once the connection was refused or lost.
+    driver: Option<Driver>,
+    /// `None` until connected.
+    session: Option<Session>,
+    events: Receiver<Event>,
+    /// Why there is no connection.
+    gone: Option<(&'static str, String)>,
+    /// Why something the fields need couldn't be read.
+    pub(super) unread: Option<String>,
+    pub(super) form: F,
+    /// Always with the passwords masked.
+    pub(super) preview: Entity<EditorState>,
+    /// Why there is no script to run.
+    pub(super) missing: Option<String>,
+    danger: bool,
+    run: Option<Run>,
+    said: Vec<Entry>,
+    finished: Option<Finished>,
+    /// What the last script may have left behind, stopped or failed.
+    left: Option<String>,
+    run_focus: FocusHandle,
+    _work: Task<()>,
+}
+
+/// Open the form in a dialog, which owns it: closing the dialog closes the
+/// form's connection.
+pub(super) fn open<F: Page>(
+    view: &DatabaseView,
+    form: impl FnOnce(&mut Window, &mut Context<Runner<F>>) -> F,
+    window: &mut Window,
+    cx: &mut Context<DatabaseView>,
+) -> Option<WeakEntity<Runner<F>>> {
+    let (Some((driver, events)), Some(connection)) = (view.dial_again(), &view.connection) else {
+        let note = Notification::info(t("Connect to a server to run the script."));
+        window.push_notification(note, cx);
+        return None;
+    };
+    let (server, production) = (connection.server.clone(), connection.production);
+    let pane = cx.weak_entity();
+    let runner = cx.new(|cx| {
+        let form = form(window, cx);
+        let preview = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(true)
+                .soft_wrap(false)
+                .language("sql")
+        });
+        let mut runner = Runner {
+            view: pane,
+            server,
+            production,
+            driver: Some(driver),
+            session: None,
+            _work: follow(events.clone(), window, cx),
+            events,
+            gone: None,
+            unread: None,
+            form,
+            preview,
+            missing: None,
+            danger: false,
+            run: None,
+            said: Vec::new(),
+            finished: None,
+            left: None,
+            run_focus: cx.focus_handle(),
+        };
+        runner.changed(window, cx);
+        runner
+    });
+    let weak = runner.downgrade();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let this = runner.read(cx);
+        let title = h_flex()
+            .gap_2()
+            .pr_6()
+            .child(div().min_w_0().truncate().child(this.form.title()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(ui::muted())
+                    .child(this.server.clone()),
+            )
+            .when(this.production, |row| row.child(production_chip()));
+        let (by_key, closing) = (runner.clone(), runner.clone());
+        dialog
+            .title(title)
+            .width(rems(640. / 16.).to_pixels(window.rem_size()))
+            // A stray click would lose what was typed.
+            .overlay_closable(false)
+            .child(runner.clone())
+            // Enter anywhere in the dialog: it only runs from the button.
+            .on_ok(move |_, window, cx| {
+                by_key.update(cx, |this, cx| {
+                    if this.run_focus.is_focused(window) {
+                        this.ask_to_run(window, cx);
+                    }
+                });
+                false
+            })
+            .on_cancel(move |_, window, cx| {
+                closing.update(cx, |this, cx| this.may_close(window, cx))
+            })
+    });
+    Some(weak)
+}
+
+fn follow<F: Page>(
+    events: Receiver<Event>,
+    window: &mut Window,
+    cx: &mut Context<Runner<F>>,
+) -> Task<()> {
+    cx.spawn_in(window, async move |this, cx| {
+        while let Ok(event) = events.recv().await {
+            let alive = this.update_in(cx, |this, window, cx| this.on_event(event, window, cx));
+            if alive.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+impl<F: Page> Runner<F> {
+    pub(super) fn is_running(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub(super) fn can_run(&self) -> bool {
+        self.driver.is_some()
+            && self.session.is_some()
+            && self.run.is_none()
+            && self.missing.is_none()
+    }
+
+    /// Write the script again. To call after any change to the form.
+    pub(super) fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form.settle(window, cx);
+        let (text, missing) = match self.form.script(Secret::Masked, cx) {
+            Ok(script) => (script, None),
+            Err(missing) => (String::new(), Some(missing)),
+        };
+        self.missing = missing;
+        self.danger = !guard::findings(&text).is_empty();
+        self.preview.update(cx, |preview, cx| {
+            if preview.value() != text {
+                preview.replace_all(text, window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// What `sql` answers, for the fields, given to `then`.
+    pub(super) fn ask(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, ResultSet, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(driver) = &self.driver else {
+            return;
+        };
+        let answer = driver.query(sql);
+        cx.spawn_in(window, async move |this, cx| {
+            // Closed without an answer: the connection's own event says why.
+            let Ok(answer) = answer.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match answer {
+                    Ok(set) => then(this, set, window, cx),
+                    Err(message) => this.unread = Some(message.text),
+                }
+                this.changed(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Connected(session) => {
+                self.session = Some(session);
+                F::load(self, window, cx);
+                self.changed(window, cx);
+            }
+            Event::Refused(problem) => self.disconnected("The connection failed.", problem),
+            Event::Lost(problem) => {
+                if let Some(run) = self.run.take() {
+                    self.left = Some(run.if_stopped);
+                }
+                let text = "The connection was lost. Changes made outside a transaction stay; an open transaction was undone.";
+                self.disconnected(text, problem);
+            }
+            // No form's script returns rows.
+            Event::Result(_) => {}
+            Event::Affected(rows) => self.said.push(Entry::Affected(rows)),
+            Event::Message(message) => self.said.push(Entry::Said(message)),
+            Event::Finished(finished) => self.finished(finished, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn disconnected(&mut self, text: &'static str, problem: Problem) {
+        self.driver = None;
+        self.gone = Some((text, problem.detail));
+    }
+
+    fn finished(&mut self, finished: Finished, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        let done = !finished.cancelled && !finished.failed;
+        if let Some(sql) = run.after_cancel.filter(|_| finished.cancelled) {
+            self.ask(sql, window, cx, |_, _, _, _| {});
+        }
+        self.finished = Some(finished);
+        if done {
+            F::done(self, window, cx);
+        } else {
+            self.left = Some(run.if_stopped);
+        }
+        // Failed or stopped, it may have done a part.
+        let _ = self.view.update(cx, |view, cx| view.explorer_changed(cx));
+        self.changed(window, cx);
+    }
+
+    /// Run the script; on a production connection, once confirmed.
+    fn ask_to_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (true, Some(session)) = (self.can_run(), &self.session) else {
+            return;
+        };
+        let Ok(script) = self.form.script(Secret::Shown, cx) else {
+            return;
+        };
+        let batches = split(&script);
+        if !self.production {
+            return self.send(batches, window, cx);
+        }
+        let database = self.form.database(cx);
+        let lines = vec![
+            t("Server {server}, database {database}.")
+                .replace("{server}", &self.server)
+                .replace("{database}", database.as_ref().unwrap_or(&session.database)),
+            t("This connection is marked as production, and the script doesn't only read.").into(),
+        ];
+        let this = cx.weak_entity();
+        confirm(
+            t("Run this script?"),
+            lines,
+            t("Run anyway"),
+            move |window, cx| {
+                let batches = batches.clone();
+                let _ = this.update(cx, |this, cx| this.send(batches, window, cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn send(&mut self, batches: Vec<Batch>, window: &mut Window, cx: &mut Context<Self>) {
+        let (None, Some(driver)) = (&self.run, &self.driver) else {
+            return;
+        };
+        driver.run(batches, OnError::Stop);
+        self.run = Some(Run {
+            started: Instant::now(),
+            stopping: false,
+            after_cancel: self.form.after_cancel(cx),
+            if_stopped: self.form.if_stopped(cx),
+            percent: None,
+            at_work: (self.view.upgrade()).map(|view| view.read(cx).forms_at_work.clone()),
+            _progress: F::MEASURED.then(|| self.measure(window, cx)).flatten(),
+        });
+        self.said.clear();
+        self.finished = None;
+        self.left = None;
+        cx.notify();
+    }
+
+    /// Ask how far the script is, once a second: the server only says it to
+    /// another connection. Whoever can't see it gets just the elapsed time.
+    fn measure(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let session = self.session.as_ref()?.id;
+        let (driver, _) = self.view.upgrade()?.read(cx).dial_again()?;
+        Some(cx.spawn_in(window, async move |this, cx| {
+            while let Ok(Ok(answer)) = driver.query(progress_query(session)).recv().await {
+                let alive = this.update(cx, |this, cx| {
+                    if let Some(run) = &mut this.run {
+                        run.percent = parse_progress(&answer);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+                let second = Duration::from_secs(1);
+                cx.background_executor().timer(second).await;
+            }
+        }))
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let (Some(driver), Some(run)) = (&self.driver, &mut self.run) {
+            driver.cancel();
+            run.stopping = true;
+            cx.notify();
+        }
+    }
+
+    /// Whether the dialog can close now. While the script runs it asks.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(run) = &self.run else {
+            return true;
+        };
+        let this = cx.weak_entity();
+        confirm(
+            t("Stop the script and close?"),
+            vec![run.if_stopped.clone()],
+            t("Stop and close"),
+            move |window, cx| {
+                let _ = this.update(cx, |this, cx| this.abandon(cx));
+                window.close_dialog(cx);
+            },
+            window,
+            cx,
+        );
+        false
+    }
+
+    /// Stop the script and, without the dialog, wait for its end: what has to
+    /// run after stopping it still does.
+    fn abandon(&mut self, cx: &mut Context<Self>) {
+        let (Some(run), Some(driver)) = (self.run.take(), self.driver.take()) else {
+            return;
+        };
+        driver.cancel();
+        self._work = Task::ready(());
+        let (events, view) = (self.events.clone(), self.view.clone());
+        let Run {
+            after_cancel,
+            at_work,
+            ..
+        } = run;
+        cx.spawn(async move |_, cx| {
+            while let Ok(event) = events.recv().await {
+                let Event::Finished(finished) = event else {
+                    continue;
+                };
+                if let Some(sql) = after_cancel.filter(|_| finished.cancelled) {
+                    let _ = driver.query(sql).recv().await;
+                }
+                break;
+            }
+            // Until here, so that quitting still asks.
+            drop(at_work);
+            let _ = view.update(cx, |view, cx| view.explorer_changed(cx));
+        })
+        .detach();
+    }
+
+    /// The script with its passwords masked goes to the pane's editor.
+    fn send_to_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(script) = self.form.script(Secret::Masked, cx) else {
+            return;
+        };
+        let masked = self.form.script(Secret::Shown, cx).as_ref() != Ok(&script);
+        window.close_dialog(cx);
+        let _ = self.view.update(cx, |view, cx| {
+            view.insert_script(script, window, cx);
+        });
+        if masked {
+            let note = t(
+                "The password isn't in the script: type it in place of the asterisks before running it.",
+            );
+            window.push_notification(Notification::info(note), cx);
+        }
+    }
+
+    fn render_answers(&self) -> Option<Div> {
+        if self.said.is_empty() && self.left.is_none() {
+            return None;
+        }
+        let answers = v_flex()
+            .gap_1()
+            .children(self.said.iter().map(|entry| match entry {
+                Entry::Affected(rows) => line(affected(*rows), ui::muted()),
+                Entry::Said(message) => {
+                    let tone = if message.error {
+                        ui::danger()
+                    } else {
+                        ui::fg()
+                    };
+                    v_flex()
+                        .text_xs()
+                        .text_color(tone)
+                        .children(heading(message).filter(|_| message.error))
+                        .child(message.text.clone())
+                }
+            }))
+            .children(self.left.clone().map(|text| line(text, ui::warning())));
+        Some(answers)
+    }
+
+    /// Running, or how the last run ended.
+    fn render_status(&self) -> Option<Div> {
+        let row = h_flex().gap_2().text_xs();
+        if let Some(run) = &self.run {
+            let text = if run.stopping {
+                "Stopping…"
+            } else {
+                "Running…"
+            };
+            let seconds = run.started.elapsed().as_secs() * 1000;
+            let percent = run.percent;
+            return Some(
+                v_flex()
+                    .gap_1()
+                    .children(percent.map(|percent| {
+                        div()
+                            .debug_selector(|| "database-form-progress".into())
+                            .child(
+                                Progress::new("database-form-progress")
+                                    .small()
+                                    .value(percent),
+                            )
+                    }))
+                    .child(
+                        row.text_color(ui::muted())
+                            .child(Spinner::new().xsmall())
+                            .child(t(text))
+                            .children(percent.map(|percent| format!("{percent:.0} %")))
+                            .child(ui::format_duration(seconds))
+                            .child(ui::each_second()),
+                    ),
+            );
+        }
+        let finished = self.finished.as_ref()?;
+        let (icon, tone, text) = if finished.cancelled {
+            (IconName::Ban, ui::warning(), "Cancelled")
+        } else if finished.failed {
+            (IconName::CircleAlert, ui::danger(), "Finished with errors")
+        } else {
+            (
+                IconName::CircleCheck,
+                ui::success(),
+                "Done: the server ran the script.",
+            )
+        };
+        Some(
+            row.text_color(tone)
+                .child(Icon::new(icon).xsmall())
+                .child(t(text))
+                .child(ui::format_duration(finished.elapsed.as_millis() as u64)),
+        )
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> Div {
+        let stopping = self.run.as_ref().is_some_and(|run| run.stopping);
+        let run = Button::new("database-form-run")
+            .debug_selector(|| "database-form-run".into())
+            .track_focus(&self.run_focus)
+            .small()
+            .icon(Icon::new(IconName::Play))
+            .label(t("Run"))
+            .disabled(!self.can_run())
+            .on_click(cx.listener(|this, _, window, cx| this.ask_to_run(window, cx)));
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("database-form-close")
+                    .debug_selector(|| "database-form-close".into())
+                    .ghost()
+                    .small()
+                    .label(t("Close"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.may_close(window, cx) {
+                            window.close_dialog(cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("database-form-to-editor")
+                    .debug_selector(|| "database-form-to-editor".into())
+                    .ghost()
+                    .small()
+                    .label(t("Open in the editor"))
+                    .disabled(self.missing.is_some() || self.run.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.send_to_editor(window, cx))),
+            )
+            .child(div().flex_1())
+            .when(self.run.is_some(), |row| {
+                row.child(
+                    Button::new("database-form-stop")
+                        .debug_selector(|| "database-form-stop".into())
+                        .danger()
+                        .outline()
+                        .small()
+                        .icon(Icon::new(IconName::Square))
+                        .label(t("Stop"))
+                        .disabled(stopping)
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                )
+            })
+            .child(if self.danger {
+                run.danger()
+            } else {
+                run.primary()
+            })
+    }
+}
+
+impl<F: Page> Render for Runner<F> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.is_running();
+        // What the window leaves after the dialog's title, footer and margins.
+        let rem = window.rem_size();
+        let room = window.viewport_size().height * 0.9 - rems(190. / 16.).to_pixels(rem);
+        let answers = self.render_answers();
+        let room = match answers {
+            Some(_) => room - ANSWERS.to_pixels(rem),
+            None => room,
+        };
+        let connecting = self.session.is_none() && self.gone.is_none();
+        let gone = self.gone.as_ref().map(|(text, detail)| {
+            v_flex()
+                .debug_selector(|| "database-form-gone".into())
+                .gap_2()
+                .child(div().text_sm().text_color(ui::danger()).child(t(text)))
+                .child(
+                    ui::well_box()
+                        .px_3()
+                        .py_2()
+                        .text_color(ui::muted())
+                        .child(detail.clone()),
+                )
+        });
+        let unread = self.unread.as_ref().map(|error| {
+            let text = t("The server didn't give what this form needs: {error}");
+            line(text.replace("{error}", error), ui::danger())
+        });
+        let fields = F::fields(self, cx).when(running, |fields| {
+            // What runs was already sent.
+            fields
+                .relative()
+                .opacity(0.6)
+                .child(div().absolute().inset_0().occlude())
+        });
+        let missing = self.missing.clone();
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                v_flex()
+                    .id("database-form")
+                    .max_h(room.max(px(160.)))
+                    .overflow_y_scroll()
+                    .gap_3()
+                    .children(connecting.then(|| connecting_line(&self.server)))
+                    .children(gone)
+                    .children(unread)
+                    .child(fields)
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .gap_1()
+                            .child(line(t("The script that will run"), ui::muted()))
+                            .child(
+                                ui::well_box().h(rems(150. / 16.)).child(
+                                    Editor::new(&self.preview)
+                                        .readonly(true)
+                                        .appearance(false)
+                                        .font_family(ui::mono())
+                                        .text_size(ui::code_rems(12.))
+                                        .size_full(),
+                                ),
+                            ),
+                    ),
+            )
+            .children(answers.map(|answers| {
+                div()
+                    .id("database-form-answers")
+                    .max_h(ANSWERS)
+                    .overflow_y_scroll()
+                    .child(answers)
+            }))
+            .children(self.render_status())
+            .children(missing.map(|text| line(text, ui::warning())))
+            .child(self.render_footer(cx))
+    }
+}
+
+/// What a script can't be written without, in words.
+pub(super) fn explain(missing: Missing) -> String {
+    t(match missing {
+        Missing::Name => "Type the name.",
+        Missing::Database => "Choose the database.",
+        Missing::Schema => "Choose the schema.",
+        Missing::Path => "Type the file's path on the server.",
+        Missing::Position => "Choose which of the file's backups to restore.",
+        Missing::Password => "Type the password.",
+        Missing::Collation => "A collation only has letters, digits and underscores.",
+        Missing::Login => "Choose the login.",
+        Missing::Principal => "Choose who the permissions are for.",
+        Missing::Permission => "Change at least one permission.",
+    })
+    .into()
+}
+
+/// A question whose Enter and Esc cancel: only the danger button says yes.
+fn confirm(
+    title: &'static str,
+    lines: Vec<String>,
+    yes: &'static str,
+    then: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (cancel, accept) = (cx.focus_handle(), cx.focus_handle());
+    let default = cancel.clone();
+    let then = Rc::new(then);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let (then, by_key, focused) = (then.clone(), then.clone(), accept.clone());
+        alert
+            .title(title)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .text_sm()
+                    .text_color(ui::warning())
+                    .children(lines.iter().cloned()),
+            )
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("database-form-no")
+                            .debug_selector(|| "database-form-no".into())
+                            .track_focus(&cancel)
+                            .label(t("Cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("database-form-yes")
+                            .debug_selector(|| "database-form-yes".into())
+                            .track_focus(&accept)
+                            .danger()
+                            .label(yes)
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                then(window, cx);
+                            }),
+                    ),
+            )
+            .on_ok(move |_, window, cx| {
+                if focused.is_focused(window) {
+                    window.close_dialog(cx);
+                    by_key(window, cx);
+                    return false;
+                }
+                true
+            })
+    });
+    window.focus(&default, cx);
+}

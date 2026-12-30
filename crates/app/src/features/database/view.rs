@@ -170,6 +170,8 @@ pub struct DatabaseView {
     pub(super) results: Results,
     pub(super) run: Option<Run>,
     pub(super) dial: Dial,
+    /// Each form's running script holds a copy.
+    pub(super) forms_at_work: Rc<()>,
     /// The script's share of the height it splits with the results.
     share: f32,
     pub(super) explorer: Explorer,
@@ -221,6 +223,7 @@ impl DatabaseView {
             results: Results::new(),
             run: None,
             dial: Rc::new(Driver::connect),
+            forms_at_work: Rc::default(),
             share: 0.5,
             explorer: Explorer::new(window, cx),
             _focused: cx.on_focus(&focus, window, |this, window, cx| {
@@ -251,9 +254,10 @@ impl DatabaseView {
         }
     }
 
-    /// Whether a script is running, which closing the pane would stop.
+    /// Whether a script, the editor's or a form's, is running, which closing
+    /// the pane would stop.
     pub fn is_running(&self) -> bool {
-        self.run.is_some()
+        self.run.is_some() || Rc::strong_count(&self.forms_at_work) > 1
     }
 
     /// Never the script's text: it may hold passwords.

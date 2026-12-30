@@ -74,6 +74,16 @@ pub struct BackupSet {
     pub finished: String,
 }
 
+/// Where the server keeps its files by default; empty when it doesn't say.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultPaths {
+    pub data: String,
+    pub log: String,
+    pub backup: String,
+    /// The server's clock, `yyyymmdd_hhmm`.
+    pub now: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Restore {
     pub target: String,
@@ -285,8 +295,54 @@ pub fn parse_backup_sets(set: &ResultSet) -> Vec<BackupSet> {
 pub fn default_paths_query() -> String {
     "SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(4000)) AS [data],
     CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(4000)) AS [log],
-    CAST(SERVERPROPERTY('InstanceDefaultBackupPath') AS nvarchar(4000)) AS [backup];"
+    CAST(SERVERPROPERTY('InstanceDefaultBackupPath') AS nvarchar(4000)) AS [backup],
+    CONVERT(char(8), SYSDATETIME(), 112)
+        + '_' + REPLACE(CONVERT(char(5), SYSDATETIME(), 108), ':', '') AS [now];"
         .to_owned()
+}
+
+pub fn parse_default_paths(set: &ResultSet) -> DefaultPaths {
+    let row = columns(set, ["data", "log", "backup", "now"]).pop();
+    let [data, log, backup, now] = row.unwrap_or_default();
+    DefaultPaths {
+        data,
+        log,
+        backup,
+        now,
+    }
+}
+
+/// A new backup's file, in the server's folder for them and named after its
+/// database, its kind and the server's time.
+pub fn backup_path(paths: &DefaultPaths, database: &str, kind: BackupKind) -> String {
+    let extension = match kind {
+        BackupKind::Full | BackupKind::Differential => "bak",
+        BackupKind::Log => "trn",
+    };
+    let name = file_name(database);
+    in_folder(&paths.backup, &format!("{name}_{}.{extension}", paths.now))
+}
+
+/// `name` without what a file's name can't have.
+fn file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect()
+}
+
+/// With the server's separator, not this computer's. Without a folder the
+/// server puts it in its own.
+fn in_folder(folder: &str, file: &str) -> String {
+    if folder.is_empty() {
+        return file.to_owned();
+    }
+    let separator = if folder.contains('\\') { '\\' } else { '/' };
+    let folder = folder.trim_end_matches(separator);
+    format!("{folder}{separator}{file}")
 }
 
 /// Where each file of a backup goes when it is restored as `target`: the paths
@@ -297,14 +353,7 @@ pub fn move_files(
     data_dir: &str,
     log_dir: &str,
 ) -> Vec<(String, String)> {
-    let name: String = target
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect();
+    let name = file_name(target);
     let (mut data, mut logs) = (0, 0);
     files
         .iter()
@@ -319,10 +368,7 @@ pub fn move_files(
                 n => format!("{stem}_{n}.{rest}"),
             };
             *count += 1;
-            // The server's separator, not this computer's.
-            let separator = if dir.contains('\\') { '\\' } else { '/' };
-            let dir = dir.trim_end_matches(separator);
-            (file.logical.clone(), format!("{dir}{separator}{file_name}"))
+            (file.logical.clone(), in_folder(dir, &file_name))
         })
         .collect()
 }
@@ -650,6 +696,57 @@ REVOKE {what} FROM {principal} CASCADE;"
     Ok(in_database(database, &sql))
 }
 
+/// How `permissions_query` names a permission that can be passed on.
+pub const WITH_GRANT_OPTION: &str = "GRANT_WITH_GRANT_OPTION";
+
+/// Several changes in one script, from what `current` (`parse_permissions`)
+/// says. A permission that can be passed on is revoked before it is denied or
+/// given without that option: the server refuses the first and ignores the
+/// second.
+pub fn change_permissions(
+    current: &[(String, String)],
+    changes: &[(&str, Change)],
+    securable: &Securable,
+    principal: &str,
+) -> Result<String, Missing> {
+    let passes_on = |name: &str| {
+        let mut current = current.iter();
+        current.any(|(given, state)| given == name && state == WITH_GRANT_OPTION)
+    };
+    let kinds = [
+        Change::Revoke,
+        Change::Grant,
+        Change::GrantWithGrantOption,
+        Change::Deny,
+    ];
+    let mut scripts = Vec::new();
+    for kind in kinds {
+        let permissions: Vec<_> = changes
+            .iter()
+            .filter(|(name, change)| {
+                let first = matches!(change, Change::Grant | Change::Deny) && passes_on(name);
+                *change == kind || (kind == Change::Revoke && first)
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        if !permissions.is_empty() {
+            scripts.push(permission_script(kind, &permissions, securable, principal)?);
+        }
+    }
+    if scripts.is_empty() {
+        return Err(Missing::Permission);
+    }
+    Ok(scripts.join("\nGO\n"))
+}
+
+/// Name and state (`GRANT`, `DENY`, `WITH_GRANT_OPTION`) of each.
+pub fn parse_permissions(set: &ResultSet) -> Vec<(String, String)> {
+    columns(set, ["permission", "state"])
+        .into_iter()
+        .map(|[name, state]| (name, state))
+        .collect()
+}
+
 /// The permissions given to `principal` itself on `securable`, not the ones it
 /// has through a role or a wider securable.
 pub fn permissions_query(securable: &Securable, principal: &str) -> String {
@@ -705,6 +802,12 @@ fn names(from: &str, condition: &str) -> String {
     format!("SELECT name\nFROM {from}\nWHERE {condition}\nORDER BY name;")
 }
 
+/// What a query of names answered.
+pub fn parse_names(set: &ResultSet) -> Vec<String> {
+    let names = columns(set, ["name"]).into_iter();
+    names.map(|[name]| name).collect()
+}
+
 pub fn logins_query() -> String {
     names("sys.server_principals", PEOPLE)
 }
@@ -758,6 +861,12 @@ pub fn progress_query(session: i32) -> String {
     format!(
         "SELECT percent_complete, command FROM sys.dm_exec_requests WHERE session_id = {session};"
     )
+}
+
+/// From 0 to 100; `None` when the session isn't there, or can't be seen.
+pub fn parse_progress(set: &ResultSet) -> Option<f32> {
+    let [percent] = columns(set, ["percent_complete"]).pop()?;
+    percent.parse().ok()
 }
 
 #[cfg(test)]
@@ -929,7 +1038,43 @@ WITH COPY_ONLY,
             default_paths_query(),
             "SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(4000)) AS [data],
     CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(4000)) AS [log],
-    CAST(SERVERPROPERTY('InstanceDefaultBackupPath') AS nvarchar(4000)) AS [backup];"
+    CAST(SERVERPROPERTY('InstanceDefaultBackupPath') AS nvarchar(4000)) AS [backup],
+    CONVERT(char(8), SYSDATETIME(), 112)
+        + '_' + REPLACE(CONVERT(char(5), SYSDATETIME(), 108), ':', '') AS [now];"
+        );
+        let answer = |backup| {
+            parse_default_paths(&result(
+                &["data", "log", "backup", "now"],
+                &[&[
+                    Some("D:\\d\\"),
+                    Some("D:\\l"),
+                    backup,
+                    Some("20250131_0905"),
+                ]],
+            ))
+        };
+        let paths = answer(Some("D:\\b\\"));
+        assert_eq!((&*paths.data, &*paths.log), ("D:\\d\\", "D:\\l"));
+        assert_eq!(
+            backup_path(&paths, "Sa:les", BackupKind::Full),
+            "D:\\b\\Sa_les_20250131_0905.bak"
+        );
+        let linux = DefaultPaths {
+            backup: "/var/opt/mssql/data".into(),
+            ..paths
+        };
+        assert_eq!(
+            backup_path(&linux, "Sales", BackupKind::Log),
+            "/var/opt/mssql/data/Sales_20250131_0905.trn"
+        );
+        // Older servers don't say, and take a bare name in their own folder.
+        assert_eq!(
+            backup_path(&answer(None), "Sales", BackupKind::Differential),
+            "Sales_20250131_0905.bak"
+        );
+        assert_eq!(
+            parse_default_paths(&ResultSet::default()),
+            DefaultPaths::default()
         );
     }
 
@@ -1238,6 +1383,55 @@ REVOKE SELECT, EXECUTE ON OBJECT::[it's].[Orders] FROM [ana]]] CASCADE;"
     }
 
     #[test]
+    fn a_permission_that_can_be_passed_on_is_revoked_before_it_is_reduced() {
+        let [_, database, ..] = securables();
+        let current = parse_permissions(&result(
+            &["permission", "state"],
+            &[
+                &[Some("SELECT"), Some("GRANT_WITH_GRANT_OPTION")],
+                &[Some("INSERT"), Some("GRANT_WITH_GRANT_OPTION")],
+                &[Some("UPDATE"), Some("GRANT")],
+                &[Some("EXECUTE"), Some("GRANT_WITH_GRANT_OPTION")],
+            ],
+        ));
+        let changes = [
+            ("SELECT", Change::Deny),
+            ("INSERT", Change::Grant),
+            ("UPDATE", Change::Deny),
+            ("EXECUTE", Change::GrantWithGrantOption),
+            ("DELETE", Change::Revoke),
+        ];
+        assert_eq!(
+            change_permissions(&current, &changes, &database, "ana").unwrap(),
+            "USE [Sa]]les]
+GO
+-- CASCADE: also from whoever got it from them. A permission given with
+-- GRANT OPTION can't be revoked without it.
+REVOKE SELECT, INSERT, DELETE FROM [ana] CASCADE;
+GO
+USE [Sa]]les]
+GO
+GRANT INSERT TO [ana];
+GO
+USE [Sa]]les]
+GO
+GRANT EXECUTE TO [ana] WITH GRANT OPTION;
+GO
+USE [Sa]]les]
+GO
+DENY SELECT, UPDATE TO [ana];"
+        );
+        assert_eq!(
+            change_permissions(&current, &[], &database, "ana"),
+            Err(Missing::Permission)
+        );
+        assert_eq!(
+            change_permissions(&current, &changes, &database, ""),
+            Err(Missing::Principal)
+        );
+    }
+
+    #[test]
     fn only_a_levels_own_permissions_are_accepted() {
         let refused = |permissions: &[&str], on: &Securable| {
             permission_script(Change::Grant, permissions, on, "ana")
@@ -1381,6 +1575,8 @@ ORDER BY r.name;",
         ] {
             assert_eq!(query, expected);
         }
+        let answer = result(&["name"], &[&[Some("a")], &[Some("b")]]);
+        assert_eq!(parse_names(&answer), ["a", "b"]);
     }
 
     #[test]
@@ -1389,6 +1585,10 @@ ORDER BY r.name;",
             progress_query(53),
             "SELECT percent_complete, command FROM sys.dm_exec_requests WHERE session_id = 53;"
         );
+        let columns = &["percent_complete", "command"];
+        let answer = result(columns, &[&[Some("41.5"), Some("BACKUP DATABASE")]]);
+        assert_eq!(parse_progress(&answer), Some(41.5));
+        assert_eq!(parse_progress(&result(columns, &[])), None);
     }
 
     #[test]
