@@ -150,6 +150,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         // Editing it.
         "Edit the script" => "Editar el script",
         "Comment / uncomment" => "Comentar / descomentar",
+        "Format" => "Dar formato",
+        "The script stays as it was: a quote, a comment or a parenthesis without its other end can't be formatted safely." => {
+            "El script queda como estaba: no se le puede dar formato con seguridad si a una comilla, un comentario o un paréntesis le falta su otro extremo."
+        }
         "Find and replace" => "Buscar y reemplazar",
         "Run the selection" => "Ejecutar la selección",
         "Run everything" => "Ejecutar todo",
@@ -157,6 +161,50 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Outdent" => "Reducir sangría",
         "Find…" => "Buscar…",
         "Replace…" => "Reemplazar…",
+        // What the completions are.
+        "table" => "tabla",
+        "view" => "vista",
+        "schema" => "esquema",
+        "procedure" => "procedimiento",
+        "table function" => "función de tabla",
+        "scalar function" => "función escalar",
+        // The history and the favorites.
+        "History and favorites" => "Historial y favoritos",
+        "Favorites" => "Favoritos",
+        "Search scripts" => "Buscar scripts",
+        "No script matches." => "Ningún script coincide.",
+        "The scripts you run are kept here, on this computer only." => {
+            "Aquí se guardan los scripts que ejecutas, solo en este equipo."
+        }
+        "Save a script with the star over the editor to have it here." => {
+            "Guarda un script con la estrella que está sobre el editor para tenerlo aquí."
+        }
+        "Error {number}" => "Error {number}",
+        "Connection lost" => "Conexión perdida",
+        "Open in a new query" => "Abrir en una consulta nueva",
+        "Insert in this query" => "Insertar en esta consulta",
+        "Save as favorite" => "Guardar como favorito",
+        "Save as favorite…" => "Guardar como favorito…",
+        "Rename…" => "Cambiar nombre…",
+        "Rename the favorite" => "Cambiar el nombre del favorito",
+        "Replace with this script" => "Reemplazar por este script",
+        "Type a name for it." => "Escribe un nombre.",
+        "Open in {database}" => "Abrir en {database}",
+        "The passwords in this script aren't saved: asterisks go in their place." => {
+            "Las contraseñas de este script no se guardan: en su lugar quedan asteriscos."
+        }
+        "Clear history" => "Borrar historial",
+        "Clear the history of scripts?" => "¿Borrar el historial de scripts?",
+        "The favorites stay. This can't be undone." => {
+            "Los favoritos se conservan. Esta acción no se puede deshacer."
+        }
+        "This list can't be read. Nothing is saved over it." => {
+            "No se puede leer esta lista. No se guardará nada encima."
+        }
+        "The scripts weren't saved: {error}" => "No se guardaron los scripts: {error}",
+        "The history of scripts isn't being kept: {error}" => {
+            "No se está guardando el historial de scripts: {error}"
+        }
         // The question before running.
         "Run this script?" => "¿Ejecutar este script?",
         "Run anyway" => "Ejecutar igualmente",

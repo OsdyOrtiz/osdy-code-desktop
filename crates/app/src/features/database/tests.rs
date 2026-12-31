@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 
 use super::driver::{Driver, Event, Finished, Message, Problem, ProblemKind, Sent, Session};
+use super::library;
 use super::query::{QueryLink, Run};
 use super::results::{Entry, Tab, preview};
 use super::screen::DatabaseScreen;
@@ -209,9 +210,9 @@ pub(crate) fn put_to_work(
         cx.notify();
         let run = running.then(|| Run {
             started: std::time::Instant::now(),
+            sent: Some(library::Sent::default()),
             first: 0,
             stopping: false,
-            switching: false,
         });
         view.picking = false;
         let query = view.query_mut();

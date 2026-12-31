@@ -7,12 +7,14 @@ use std::time::Instant;
 
 use async_channel::Receiver;
 use gentle_core::sql::batches::split;
-use gentle_core::sql::catalog;
+use gentle_core::sql::library::Outcome;
+use gentle_core::sql::{catalog, guard};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::*;
 
 use super::driver::{Driver, Event, OnError};
+use super::library::{self, Sent};
 use super::results::{Entry, Results, Tab};
 use super::script::{Encoding, Script};
 use super::view::{DatabaseView, Trouble, ViewEvent};
@@ -21,11 +23,18 @@ use crate::shared::i18n::t;
 /// The script that is running.
 pub(super) struct Run {
     pub(super) started: Instant,
+    /// `None` when it only changes the database: what the last script answered
+    /// stays, and nobody asked for it.
+    pub(super) sent: Option<Sent>,
     /// The editor's line its text started at.
     pub(super) first: usize,
     pub(super) stopping: bool,
-    /// It only changes the database: what the last script answered stays.
-    pub(super) switching: bool,
+}
+
+impl Run {
+    pub(super) fn is_switching(&self) -> bool {
+        self.sent.is_none()
+    }
 }
 
 /// Dropping it closes the connection.
@@ -86,7 +95,7 @@ impl Query {
     /// Whether a script runs in it: stopping a change of database loses
     /// nothing.
     pub(super) fn is_running(&self) -> bool {
-        self.run.as_ref().is_some_and(|run| !run.switching)
+        self.run.as_ref().is_some_and(|run| !run.is_switching())
     }
 
     /// Its driver, once connected.
@@ -225,6 +234,7 @@ impl DatabaseView {
         let Some(at) = self.queries.iter().position(|query| query.id == id) else {
             return;
         };
+        self.keep_stopped(Some(id), window, cx);
         let closed = self.queries.remove(at);
         if self.queries.is_empty() {
             self.push_query(closed.database, window, cx);
@@ -293,6 +303,7 @@ impl DatabaseView {
             }
             None => query.database = Some(database),
         }
+        self.read_names(cx);
     }
 
     /// Run `USE` on the query's own connection. Its results and messages stay,
@@ -307,9 +318,9 @@ impl DatabaseView {
         driver.run(split(sql), OnError::Continue);
         query.run = Some(Run {
             started: Instant::now(),
+            sent: None,
             first: 0,
             stopping: false,
-            switching: true,
         });
         cx.notify();
     }
@@ -334,7 +345,7 @@ impl DatabaseView {
             Event::Message(mut message) => {
                 // The lines of a change of database aren't the editor's.
                 let first = match &query.run {
-                    Some(run) if run.switching => None,
+                    Some(run) if run.is_switching() => None,
                     run => Some(run.as_ref().map_or(0, |run| run.first)),
                 };
                 message.line = first.and_then(|first| Some(first + message.line?));
@@ -345,14 +356,25 @@ impl DatabaseView {
                     query.database = Some(finished.database.clone());
                 }
                 query.open_transaction = finished.open_transaction;
-                match query.run.take() {
-                    Some(run) if run.switching => {
-                        if finished.failed {
-                            query.results.tab = Tab::Messages;
-                        }
+                let run = query.run.take();
+                if run.as_ref().is_some_and(Run::is_switching) {
+                    if finished.failed {
+                        query.results.tab = Tab::Messages;
                     }
-                    _ => query.results.finish(finished),
+                } else {
+                    let (elapsed, outcome) = (
+                        finished.elapsed,
+                        library::outcome(&finished, &query.results),
+                    );
+                    query.results.finish(finished);
+                    if let Some(sent) = run.and_then(|run| run.sent) {
+                        if guard::defines(&sent.sql) {
+                            self.refresh_names(cx);
+                        }
+                        self.keep_run(sent, elapsed, outcome, window, cx);
+                    }
                 }
+                self.read_names(cx);
                 cx.emit(ViewEvent::Changed);
             }
             Event::Refused(problem) => {
@@ -360,12 +382,18 @@ impl DatabaseView {
                 query.trouble = Some(Trouble::Refused(problem));
             }
             Event::Lost(problem) => {
+                let run = query.run.take();
                 query.disconnect();
                 query.trouble = Some(Trouble::Lost(problem));
+                if let Some(run) = run
+                    && let Some(sent) = run.sent
+                {
+                    self.keep_run(sent, run.started.elapsed(), Outcome::Lost, window, cx);
+                }
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

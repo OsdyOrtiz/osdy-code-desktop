@@ -14,6 +14,7 @@ use gpui_kit::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext
 use super::forms;
 use crate::features::database::driver::{Asked, Driver, Event, Message, Problem, ProblemKind};
 use crate::features::database::forms::Form;
+use crate::features::database::names::tests::is_about_names;
 use crate::features::database::tests::{
     Server, Temp, click, disconnect, error, finished, open, run, session, text, write,
 };
@@ -30,11 +31,14 @@ impl Dialed {
         self.0.borrow().len()
     }
 
-    /// The next query on the last connection.
+    /// The next query on the last connection, but for what a database holds.
     fn asked(&self) -> Option<(String, Reply)> {
-        match self.0.borrow_mut().last_mut()?.sent.next()? {
-            Asked::Query(sql, reply) => Some((sql, reply)),
-            Asked::Run(..) => panic!("the explorer ran a script"),
+        loop {
+            match self.0.borrow_mut().last_mut()?.sent.next()? {
+                Asked::Query(sql, _) if is_about_names(&sql) => {}
+                Asked::Query(sql, reply) => return Some((sql, reply)),
+                Asked::Run(..) => panic!("the explorer ran a script"),
+            }
         }
     }
 

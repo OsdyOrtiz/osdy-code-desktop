@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gentle_core::preview;
-use gentle_core::sql::batches::{Batch, split};
+use gentle_core::sql::batches::split;
 use gentle_core::sql::guard::{self, Danger, Finding};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{EditorState, InputEvent, Position, Rope, RopeExt as _};
@@ -14,7 +14,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
+use super::completion;
 use super::driver::OnError;
+use super::library::Sent;
 use super::query::Run;
 use super::view::{DatabaseView, Link, RunScript, SaveScript, ViewEvent, warn};
 use crate::features::files::atomic_write;
@@ -119,6 +121,7 @@ impl Script {
             let state = if colors { state.language("sql") } else { state };
             state.default_value(text)
         });
+        completion::attach(&editor, id, window, cx);
         Self {
             saved: editor.read(cx).text().clone(),
             file,
@@ -148,7 +151,7 @@ impl Script {
 
     /// The selection when there is one, else everything, and the editor's
     /// line it starts at.
-    fn to_run(&self, cx: &App) -> (String, usize) {
+    pub(super) fn to_run(&self, cx: &App) -> (String, usize) {
         let editor = self.editor.read(cx);
         let range = editor.selected_range();
         if range.is_empty() {
@@ -198,32 +201,35 @@ impl DatabaseView {
         };
         let id = query.id;
         let (sql, first) = query.script.to_run(cx);
-        let batches = split(&sql);
-        if batches.is_empty() {
+        if split(&sql).is_empty() {
             return;
         }
         let findings = guard::findings(&sql);
         let writes = connection.production && guard::writes(&sql);
         if findings.is_empty() && !writes {
-            self.send(id, batches, first, cx);
+            self.send(id, sql, first, cx);
         } else {
-            self.ask_to_run(id, (batches, first), &findings, writes, window, cx);
+            self.ask_to_run(id, (sql, first), &findings, writes, window, cx);
         }
     }
 
-    fn send(&mut self, id: usize, batches: Vec<Batch>, first: usize, cx: &mut Context<Self>) {
-        let Some(query) = self.query_by_id(id) else {
+    fn send(&mut self, id: usize, sql: String, first: usize, cx: &mut Context<Self>) {
+        let Link::On { connection, .. } = &self.link else {
+            return;
+        };
+        let Some(query) = self.queries.iter_mut().find(|query| query.id == id) else {
             return;
         };
         let Some(driver) = query.driver().filter(|_| query.run.is_none()) else {
             return;
         };
-        driver.run(batches, OnError::Continue);
+        driver.run(split(&sql), OnError::Continue);
+        let sent = Sent::now(sql, connection, query.database.as_deref());
         query.run = Some(Run {
             started: Instant::now(),
+            sent: Some(sent),
             first,
             stopping: false,
-            switching: false,
         });
         query.results.clear();
         cx.emit(ViewEvent::Changed);
@@ -249,7 +255,7 @@ impl DatabaseView {
     fn ask_to_run(
         &mut self,
         id: usize,
-        (batches, first): (Vec<Batch>, usize),
+        (sql, first): (String, usize),
         findings: &[Finding],
         writes: bool,
         window: &mut Window,
@@ -279,7 +285,7 @@ impl DatabaseView {
                 // The yes was for the place the question named.
                 let now = this.place(id);
                 if now.is_some_and(|(place, on)| place == asked && Rc::ptr_eq(&on, &session)) {
-                    this.send(id, batches.clone(), first, cx);
+                    this.send(id, sql.clone(), first, cx);
                 } else {
                     let text = "The script didn't run: its query changed database or lost its connection while the question was open. Run it again.";
                     warn(t(text).into(), window, cx);

@@ -96,6 +96,15 @@ impl<'a> Offers<'a> {
         self.add(group, name, Offer::Item(item));
     }
 
+    /// A word where an alias can go too: only one that is being written, and an
+    /// alias is often a letter.
+    pub(super) fn follower(&mut self, word: &'static str) {
+        let alias = self.typed.chars().count() == 1;
+        if !alias && starts_with(word, &self.typed) {
+            self.text(6, word, word.into(), "", ItemKind::Keyword);
+        }
+    }
+
     pub(super) fn column(&mut self, group: u8, name: &str, insert: String, detail: &str) {
         self.text(group, name, insert, detail, ItemKind::Column);
     }

@@ -24,6 +24,9 @@ serde_json.workspace = true
 gentle-core = { path = "../core" }
 pi-rpc = { path = "../pi-rpc" }
 gpui-kit = { version = "0.9.0", features = ["syntect"] }
+# What the editor's completions are made of (features/database): the version
+# gpui-kit already locks.
+lsp-types = "0.97"
 smol = "2"
 dirs = "7"
 regex.workspace = true

@@ -117,7 +117,7 @@ impl Results {
         Some(self.grid()?.read(cx).delegate().part())
     }
 
-    fn rows(&self) -> usize {
+    pub(super) fn rows(&self) -> usize {
         self.sets.iter().map(|set| set.total).sum()
     }
 }
@@ -459,7 +459,7 @@ pub(super) fn affected(rows: u64) -> String {
     .replace("{count}", &rows.to_string())
 }
 
-fn rows_label(rows: usize) -> String {
+pub(super) fn rows_label(rows: usize) -> String {
     t(if rows == 1 {
         "{count} row"
     } else {
@@ -740,6 +740,15 @@ impl DatabaseView {
     }
 }
 
+/// "0.04 s"
+pub(super) fn seconds(ms: u64) -> String {
+    if ms < 60_000 {
+        format!("{:.2} s", ms as f64 / 1000.)
+    } else {
+        ui::format_duration(ms)
+    }
+}
+
 /// "10 rows · 0.04 s"
 pub(super) fn outcome(finished: &Finished, results: &Results, cx: &App) -> String {
     let left = results.part(cx).filter(|_| results.tab == Tab::Results);
@@ -759,11 +768,7 @@ pub(super) fn outcome(finished: &Finished, results: &Results, cx: &App) -> Strin
     } else {
         rows.is_none().then(|| t("Finished"))
     };
-    let elapsed = if finished.elapsed.as_secs() < 60 {
-        format!("{:.2} s", finished.elapsed.as_secs_f32())
-    } else {
-        ui::format_duration(finished.elapsed.as_millis() as u64)
-    };
+    let elapsed = seconds(finished.elapsed.as_millis() as u64);
     let parts = [ended.map(str::to_owned), rows, Some(elapsed)];
     parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }

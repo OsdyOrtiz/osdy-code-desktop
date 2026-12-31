@@ -1,4 +1,3 @@
-
 use super::*;
 
 /// Formats to exactly `after`, which is already formatted.

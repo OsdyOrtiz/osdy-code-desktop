@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use super::tokens::{Kind, Token, pieces};
+use super::tokens::{Kind, Token, pieces, skip_quoted};
 
 /// A run, and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,9 +668,40 @@ fn checked(name: &str) -> Result<String, BlankName> {
     Ok(name.to_owned())
 }
 
+/// What names a script in a list: its first line with SQL on it, from there
+/// on, or its first words when it is only comments.
+pub fn headline(sql: &str) -> &str {
+    let mut at = 0;
+    let rest = loop {
+        let rest = sql[at..].trim_start();
+        at = sql.len() - rest.len();
+        if !rest.starts_with("--") && !rest.starts_with("/*") {
+            break rest;
+        }
+        at = skip_quoted(sql, at).unwrap_or(sql.len());
+    };
+    let text = if rest.is_empty() { sql.trim() } else { rest };
+    text.lines().next().unwrap_or_default().trim_end()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_is_named_by_its_first_line_of_sql() {
+        for (script, line) in [
+            ("SELECT 1", "SELECT 1"),
+            ("\r\n  \n\tSELECT a \r\nFROM t", "SELECT a"),
+            ("-- Ventas\n/* a\n b */ SELECT 1 -- x\n", "SELECT 1 -- x"),
+            ("\n -- Ventas \n-- b", "-- Ventas"),
+            ("ñandú", "ñandú"),
+            (" \n", ""),
+            ("", ""),
+        ] {
+            assert_eq!(headline(script), line, "{script:?}");
+        }
+    }
 
     /// `•` stands for the mask in what is expected.
     fn check(script: &str, expected: &str) {

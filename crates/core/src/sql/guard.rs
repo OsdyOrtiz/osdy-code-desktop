@@ -101,6 +101,26 @@ pub fn writes(script: &str) -> bool {
     })
 }
 
+/// Whether the script may change which objects a database holds, or their
+/// columns: `CREATE`, `ALTER`, `DROP`, `SELECT … INTO` and `sp_rename`.
+pub fn defines(script: &str) -> bool {
+    split(script).iter().any(|batch| {
+        let tokens = tokens(&batch.sql);
+        // Whose `INTO` it would be: an `INSERT` fills what is there.
+        let mut selects = false;
+        tokens.iter().enumerate().any(|(at, token)| {
+            if token.is_any(&["SELECT", "INSERT", "MERGE", "UPDATE", "DELETE", "FETCH"]) {
+                selects = token.is("SELECT");
+            }
+            let renames = matches!(token.kind, Kind::Word | Kind::Quoted)
+                && (token.text.trim_matches(['[', ']', '"'])).eq_ignore_ascii_case("sp_rename");
+            token.is_any(&["CREATE", "ALTER", "DROP"])
+                || renames
+                || (selects && token.is("INTO") && !temporary(&tokens, at + 1))
+        })
+    })
+}
+
 fn in_batch(batch: &Batch) -> Vec<Finding> {
     let tokens = tokens(&batch.sql);
     if defines_module(&tokens) {
@@ -297,6 +317,30 @@ mod tests {
             "SELECT 'DROP TABLE a' /* DELETE a */",
         ] {
             assert_eq!(dangers(script), [], "{script}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_changes_what_the_database_holds_is_told() {
+        for script in [
+            "CREATE TABLE a(i int)",
+            "SELECT 1\nGO\nalter table a ADD b int",
+            "IF 1 = 1 DROP VIEW v",
+            "SELECT * INTO b FROM a",
+            "EXEC sp_rename 'a', 'b'",
+            "sys.[sp_rename] 'a', 'b'",
+        ] {
+            assert!(defines(script), "{script}");
+        }
+        for script in [
+            "",
+            "INSERT INTO a SELECT * FROM b",
+            "SELECT [create], 'DROP TABLE a' FROM a -- ALTER",
+            "SELECT * INTO #t FROM a",
+            "SELECT 1; UPDATE a SET b = 1 OUTPUT deleted.b INTO @t WHERE c = 1",
+            "MERGE INTO a USING b ON a.i = b.i WHEN MATCHED THEN DELETE;",
+        ] {
+            assert!(!defines(script), "{script}");
         }
     }
 

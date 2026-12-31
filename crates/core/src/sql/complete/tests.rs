@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::sql::schema::{Column, Kind, Link, Object, Schema};
 
@@ -446,4 +445,120 @@ fn a_large_script_and_schema_stay_quick() {
     }
     // Milliseconds in release; loose, for a busy debug run.
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[test]
+fn where_an_alias_can_go_only_what_follows_is_offered() {
+    for (marked, expected) in [
+        ("SELECT * FROM clientes c|", &[][..]),
+        ("SELECT * FROM clientes cl|", &[]),
+        ("SELECT * FROM clientes AS cr|", &[]),
+        ("SELECT * FROM clientes AS |", &[]),
+        ("SELECT * FROM clientes cr|", &["CROSS JOIN", "CROSS APPLY"]),
+        ("SELECT * FROM clientes c wh|", &["WHERE"]),
+        ("SELECT * FROM clientes [wh|", &[]),
+        (
+            "SELECT * FROM (SELECT 1 a) in|",
+            &["INNER JOIN", "INTERSECT"],
+        ),
+        ("SELECT * FROM recientes(3) wi|", &["WITH"]),
+        ("SELECT * FROM clientes c JOIN ordenes o|", &[]),
+        ("SELECT * FROM clientes c JOIN ordenes on|", &["ON"]),
+        ("SELECT id n|", &[]),
+        ("SELECT id ne|", &[]),
+        ("SELECT id AS ne|", &[]),
+        ("SELECT * fr|", &["FROM"]),
+        ("SELECT COUNT(*) fr|", &["FROM"]),
+        ("SELECT CASE WHEN 1 = 1 th|", &["THEN"]),
+        ("SELECT CASE id WHEN 1 THEN 2 el|", &["ELSE"]),
+        ("SELECT id FROM clientes ORDER BY id de|", &["DESC"]),
+        ("SELECT id FROM clientes ORDER BY id DESC of|", &["OFFSET"]),
+        (
+            "SELECT id FROM clientes WHERE id = 1 or|",
+            &["OR", "ORDER BY"],
+        ),
+        (
+            "SELECT id FROM clientes WHERE id is|",
+            &["IS NULL", "IS NOT NULL"],
+        ),
+        ("SELECT id FROM clientes GROUP BY id ha|", &["HAVING"]),
+        (
+            "SELECT ROW_NUMBER() OVER (PARTITION BY id or|",
+            &["ORDER BY"],
+        ),
+        ("UPDATE clientes se|", &["SET"]),
+        ("UPDATE clientes SET id = 1 wh|", &["WHERE"]),
+        ("INSERT INTO clientes va|", &["VALUES"]),
+        ("INSERT INTO clientes (id) se|", &["SELECT"]),
+        ("DELETE clientes wh|", &["WHERE"]),
+        ("MERGE clientes us|", &["USING"]),
+    ] {
+        assert_eq!(inserts(marked), expected, "{marked}");
+    }
+    assert!(inserts("SELECT * FROM clientes |").contains(&"WHERE".into()));
+}
+
+#[test]
+fn a_value_is_still_offered_where_one_goes() {
+    for (marked, first) in [
+        ("SELECT nom| FROM clientes", "nombre"),
+        ("SELECT TOP 10 nom| FROM clientes", "nombre"),
+        ("SELECT TOP (10) nom| FROM clientes", "nombre"),
+        ("SELECT DISTINCT nom| FROM clientes", "nombre"),
+        ("SELECT id, nom| FROM clientes", "nombre"),
+        ("SELECT id * can| FROM lineas", "cantidad"),
+        ("SELECT * FROM clientes WHERE nom|", "nombre"),
+        ("SELECT CASE WHEN nom| FROM clientes", "nombre"),
+        ("UPDATE clientes SET nom|", "nombre"),
+        ("DECLARE @a nvar|", "NVARCHAR"),
+        ("SELECT CAST(1 AS nvar|", "NVARCHAR"),
+        ("SELECT id FROM clientes ORDER BY nom|", "nombre"),
+        ("CREATE VIEW v AS sel|", "SELECT"),
+    ] {
+        assert_eq!(inserts(marked).first().unwrap(), first, "{marked}");
+    }
+}
+
+#[test]
+fn a_new_line_can_start_a_statement() {
+    let first = |marked: &str| inserts(marked).first().cloned();
+    assert_eq!(first("SELECT * FROM clientes\nsel|").unwrap(), "SELECT");
+    assert_eq!(first("SELECT id\nfr|").unwrap(), "FROM");
+    assert_eq!(
+        first("SELECT id FROM clientes\nWHERE id = 1\n  upd|").unwrap(),
+        "UPDATE"
+    );
+    assert_eq!(first("SELECT * FROM clientes sel|"), None);
+    // Still no function, nor from one letter.
+    assert_eq!(first("SELECT * FROM clientes\nc|"), None);
+    assert_eq!(first("SELECT * FROM clientes\ncoal|"), None);
+}
+
+#[test]
+fn a_word_already_whole_is_told() {
+    let whole = |marked: &str| {
+        let (script, found) = at(marked);
+        is_whole(&script[found.range.clone()], &found)
+    };
+    for marked in [
+        "SELECT * from|",
+        "SELECT * FROM Clientes|",
+        "SELECT * FROM facturas|",
+        "SELECT * FROM [Order Details|]",
+        "SELECT o.id FROM clientes c JOIN ordenes o ON 1 = 1 ORDER BY id|",
+        "BEGIN TRAN|",
+        "SELECT Order|",
+        "SELECT 1|",
+        "SELECT * FROM nada|",
+    ] {
+        assert!(whole(marked), "{marked}");
+    }
+    for marked in [
+        "SELECT * FROM cli|",
+        "sel|",
+        "SELECT * FROM |",
+        "SELECT * FROM [cli|",
+    ] {
+        assert!(!whole(marked), "{marked}");
+    }
 }

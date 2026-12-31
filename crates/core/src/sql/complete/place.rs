@@ -22,6 +22,8 @@ pub(super) struct Typed {
     /// It has them: only a name can be meant.
     pub(super) quoted: bool,
     pub(super) range: Range<usize>,
+    /// Nothing is before it in its line.
+    pub(super) starts_line: bool,
 }
 
 impl Typed {
@@ -40,10 +42,13 @@ impl Typed {
         );
 
         let pieces = pieces(&before[batch..]);
-        let here = |text: &str, range| Self {
+        let here = |text: &str, range: Range<usize>| Self {
             batch,
             text: text.to_owned(),
             quoted: false,
+            starts_line: script[..range.start]
+                .trim_end_matches([' ', '\t'])
+                .ends_with('\n'),
             range,
         };
         let nothing = here("", cursor..cursor);
@@ -199,10 +204,17 @@ pub(super) struct Place<'a> {
     trigger: Option<&'a Object>,
     /// The queries named in the statement's `WITH`.
     queries: Vec<(String, Columns<'a>)>,
+    /// See [`Typed::starts_line`].
+    starts_line: bool,
 }
 
 impl<'a> Place<'a> {
-    pub(super) fn new(mut tokens: Vec<Token<'a>>, after: &'a str, schema: &'a Schema) -> Self {
+    pub(super) fn new(
+        mut tokens: Vec<Token<'a>>,
+        after: &'a str,
+        schema: &'a Schema,
+        starts_line: bool,
+    ) -> Self {
         let at = tokens.len();
         tokens.push(Token {
             kind: Kind::Symbol,
@@ -221,6 +233,7 @@ impl<'a> Place<'a> {
             schema,
             trigger: None,
             queries: Vec::new(),
+            starts_line,
         };
         place.trigger = place.trigger_table();
         place.name_queries();
@@ -584,6 +597,14 @@ impl<'a> Place<'a> {
         }
         let wanted = self.wanted(start);
         if path.is_empty() {
+            if wanted == Wanted::Any
+                && let Some(words) = self.followers()
+            {
+                for word in words {
+                    offers.follower(word);
+                }
+                return;
+            }
             match wanted {
                 Wanted::Nothing => {}
                 Wanted::Tables => self.offer_tables(offers),
@@ -596,6 +617,124 @@ impl<'a> Place<'a> {
             }
         } else {
             self.offer_members(offers, &path, wanted);
+        }
+    }
+
+    /// The words that can come next where a value or a table has just ended,
+    /// and so an alias, a name nobody knows, can too. `None` anywhere else.
+    fn followers(&self) -> Option<Vec<&'static str>> {
+        let query = self.queries_around().into_iter().next()?;
+        #[rustfmt::skip]
+        let reads = &[
+            "SELECT", "UPDATE", "DELETE", "INSERT", "MERGE", "WITH", "PARTITION", "ORDER",
+        ];
+        if !self.is(query.start, reads) || self.at <= query.start {
+            return None;
+        }
+        let previous = self.at - 1;
+        let mut words = Vec::new();
+        let mut cases = 0;
+        let mut clause = None;
+        for at in self.outside(query.start..self.at).into_iter().rev() {
+            if self.is(at, &["END"]) {
+                cases += 1;
+            } else if self.is(at, &["CASE"]) {
+                cases -= 1;
+            } else if let Some(token) = self.token(at).filter(|token| token.is_any(CLAUSES)) {
+                clause = Some((at, token));
+                break;
+            }
+        }
+        let (at, clause) = clause?;
+        if self.is(previous, &["AS"]) {
+            return Some(words);
+        }
+        if !self.ends_something(previous) || previous == at {
+            return None;
+        }
+        if cases < 0 {
+            words.extend(["WHEN", "THEN", "ELSE", "END"]);
+            words.extend(CONDITION);
+        } else if clause.is_any(&["FROM", "JOIN", "APPLY"]) {
+            words.extend(["AS", "ON", "WITH", "PIVOT", "UNPIVOT"]);
+            words.extend(JOINS);
+            words.extend(ENDINGS);
+        } else if clause.is_any(&["WHERE", "HAVING", "ON"]) {
+            words.extend(CONDITION);
+            words.extend(JOINS);
+            words.extend(ENDINGS);
+            words.push("OUTPUT");
+        } else {
+            words.extend(match clause.text.to_ascii_uppercase().as_str() {
+                "SELECT" => &["AS", "FROM", "INTO", "OVER", "COLLATE"][..],
+                "GROUP" => &["WITH"],
+                "ORDER" => &[
+                    "ASC",
+                    "DESC",
+                    "OFFSET",
+                    "ROWS",
+                    "FETCH NEXT",
+                    "ONLY",
+                    "COLLATE",
+                ],
+                "PARTITION" => &["ORDER BY"],
+                "SET" => &["FROM", "WHERE", "OUTPUT", "OPTION"],
+                "UPDATE" => &["SET", "WITH", "OUTPUT"],
+                "INSERT" | "INTO" => &[
+                    "VALUES", "SELECT", "OUTPUT", "DEFAULT", "EXEC", "WITH", "FROM", "AS", "USING",
+                ],
+                "DELETE" => &["FROM", "WHERE", "OUTPUT", "OPTION", "WITH"],
+                "MERGE" => &["AS", "USING", "WITH"],
+                "USING" => &["AS", "ON", "WITH"],
+                _ => return None,
+            });
+            if clause.is_any(&["SELECT", "GROUP", "ORDER"]) {
+                words.extend(ENDINGS);
+            }
+        }
+        if self.is(self.statement.start, &["MERGE"]) {
+            words.push("WHEN");
+        }
+        if self.starts_line {
+            words.extend(STARTERS);
+        }
+        let mut seen = HashSet::new();
+        words.retain(|word| seen.insert(*word));
+        Some(words)
+    }
+
+    /// Whether a value, a table or an alias ends at `at`.
+    fn ends_something(&self, at: usize) -> bool {
+        let Some(token) = self.token(at) else {
+            return false;
+        };
+        // `TOP 10`, `TOP (10)`.
+        let mut start = at;
+        if token.symbol(")") {
+            let mut depth = 0;
+            for before in (self.statement.start..=at).rev() {
+                depth += i32::from(self.symbol(before, ")"));
+                depth -= i32::from(self.symbol(before, "("));
+                if depth == 0 {
+                    start = before;
+                    break;
+                }
+            }
+        }
+        if start > 0 && self.is(start - 1, &["TOP"]) {
+            return false;
+        }
+        match token.kind {
+            Kind::Symbol if token.symbol("*") => {
+                let before = at.wrapping_sub(1);
+                self.is(before, &["SELECT", "DISTINCT", "ALL"])
+                    || self.symbol(before, ",")
+                    || self.symbol(before, ".")
+            }
+            Kind::Symbol => token.symbol(")"),
+            Kind::Word if reserved(token.text) => token.is_any(&["NULL", "END", "ASC", "DESC"]),
+            Kind::Word => !token.is_any(&["OUTPUT", "MATCHED", "APPLY", "USING", "PARTITION"]),
+            _ => true,
         }
     }
 
@@ -824,6 +963,42 @@ impl<'a> Place<'a> {
         kind
     }
 }
+
+/// The words that tell what part of its query a place is in.
+#[rustfmt::skip]
+const CLAUSES: &[&str] = &[
+    "SELECT", "FROM", "JOIN", "APPLY", "ON", "WHERE", "GROUP", "HAVING", "ORDER", "PARTITION",
+    "SET", "UPDATE", "INSERT", "INTO", "DELETE", "MERGE", "USING", "VALUES", "OPTION", "OUTPUT",
+    "MATCHED", "FOR", "OFFSET", "FETCH",
+];
+
+#[rustfmt::skip]
+const JOINS: &[&str] = &[
+    "JOIN", "INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN", "CROSS APPLY",
+    "OUTER APPLY",
+];
+
+/// What can come after any part of a query.
+#[rustfmt::skip]
+const ENDINGS: &[&str] = &[
+    "WHERE", "GROUP BY", "HAVING", "ORDER BY", "UNION", "UNION ALL", "EXCEPT", "INTERSECT", "FOR",
+    "OPTION",
+];
+
+#[rustfmt::skip]
+const CONDITION: &[&str] = &[
+    "AND", "OR", "NOT", "IN", "IS NULL", "IS NOT NULL", "LIKE", "BETWEEN", "COLLATE", "ESCAPE",
+];
+
+/// What starts a statement.
+#[rustfmt::skip]
+const STARTERS: &[&str] = &[
+    "SELECT", "INSERT INTO", "UPDATE", "DELETE FROM", "MERGE", "TRUNCATE TABLE", "WITH", "DECLARE",
+    "SET", "IF", "ELSE", "BEGIN", "END", "WHILE", "BREAK", "CONTINUE", "RETURN", "GOTO", "PRINT",
+    "RAISERROR", "THROW", "BEGIN TRY", "END TRY", "BEGIN CATCH", "END CATCH", "BEGIN TRANSACTION",
+    "COMMIT", "ROLLBACK", "SAVE TRANSACTION", "EXEC", "CREATE", "ALTER", "DROP", "GRANT", "REVOKE",
+    "DENY", "USE", "GO", "OPEN", "CLOSE", "FETCH NEXT", "DEALLOCATE", "WAITFOR DELAY",
+];
 
 /// Words that end a list of variables or parameters.
 const VARIABLES_END: &[&str] = &[

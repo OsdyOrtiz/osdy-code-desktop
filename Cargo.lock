@@ -2984,6 +2984,7 @@ dependencies = [
  "image",
  "imagesize 0.15.0",
  "libc",
+ "lsp-types",
  "lzma-rs",
  "mssql-tds",
  "objc2 0.6.5",

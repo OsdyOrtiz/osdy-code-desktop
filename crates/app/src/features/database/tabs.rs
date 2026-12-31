@@ -18,9 +18,10 @@ use super::view::{DatabaseView, Divider, RunScript, SaveScript, ViewEvent, panel
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
-/// Under this width, in px at 100 %, the toolbar and the results' buttons are
-/// only icons.
+/// Under this width, in px at 100 %, the results' buttons are only icons.
 const TIGHT: f32 = 620.;
+/// The same for the toolbar, which has more of them.
+const TIGHT_TOOLBAR: f32 = 700.;
 
 /// The kit draws the line numbers on a band of its own color. Placed after
 /// `editor`, this gives the band the surface's color before it is painted: a
@@ -54,6 +55,16 @@ impl DatabaseView {
         self.width - self.column_width() < TIGHT
     }
 
+    pub(super) fn is_toolbar_tight(&self) -> bool {
+        self.width - self.column_width() < TIGHT_TOOLBAR
+    }
+
+    /// What the toolbar's buttons leave to the database's name, in px at 100 %.
+    pub(super) fn picker_width(&self) -> f32 {
+        let buttons = if self.is_toolbar_tight() { 375. } else { 572. };
+        (self.width - self.column_width() - buttons).clamp(48., 200.)
+    }
+
     pub(super) fn render_query(&self, cx: &mut Context<Self>) -> Div {
         let query = self.query();
         let view = cx.entity_id();
@@ -72,6 +83,8 @@ impl DatabaseView {
         let editor = div()
             .key_context(editing::CONTEXT)
             .on_action(cx.listener(Self::on_toggle_comment))
+            .on_action(cx.listener(Self::on_format_script))
+            .on_action(cx.listener(Self::accept_completion))
             .relative()
             .size_full()
             .mx_3()
@@ -91,6 +104,7 @@ impl DatabaseView {
             )
             .child(level_gutter(query.script.editor.clone()));
         let body = v_flex()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -110,7 +124,8 @@ impl DatabaseView {
             .child(part(
                 1. - self.share,
                 self.render_results(cx).into_any_element(),
-            ));
+            ))
+            .children(self.render_library(cx));
         panel()
             .flex_1()
             .flex()
@@ -310,7 +325,7 @@ impl DatabaseView {
                     .small()
                     .icon(Icon::new(IconName::Square))
                     .when(running, |stop| stop.danger())
-                    .map(|stop| match self.is_tight() {
+                    .map(|stop| match self.is_toolbar_tight() {
                         true => stop.tooltip(t("Stop")),
                         false => stop.label(t("Stop")),
                     })
@@ -334,6 +349,22 @@ impl DatabaseView {
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_column(cx))),
             )
+            .child(self.render_library_button(cx))
+            // Else among the script's tools.
+            .when(!self.is_toolbar_tight(), |bar| {
+                bar.child(
+                    Button::new("database-favorite")
+                        .debug_selector(|| "database-favorite".into())
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::Star))
+                        .tooltip(t("Save as favorite"))
+                        .disabled(query.script.is_blank(cx))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_favorite(window, cx)),
+                        ),
+                )
+            })
             .child(
                 Button::new("database-open")
                     .ghost()

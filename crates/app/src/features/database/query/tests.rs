@@ -13,6 +13,7 @@ use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
 use crate::features::database::driver::{
     Asked, Driver, Event, Finished, Message, Problem, ProblemKind,
 };
+use crate::features::database::names::tests::is_about_names;
 use crate::features::database::results::Tab;
 use crate::features::database::tests::{
     Server, Temp, asks, click, disconnect, error, finished, left_open, open, run, session, set,
@@ -24,7 +25,9 @@ use crate::features::workspaces::{SavedQuery, SavedServer};
 /// The connections opened after the one that signed in, in order: the first is
 /// the explorer's.
 #[derive(Clone, Default)]
-struct Dialed(Rc<RefCell<Vec<(Connection, Server)>>>);
+pub(in crate::features::database) struct Dialed(
+    pub(in crate::features::database) Rc<RefCell<Vec<(Connection, Server)>>>,
+);
 
 impl Dialed {
     fn play(&self, view: &Entity<DatabaseView>, cx: &mut VisualTestContext) {
@@ -41,19 +44,25 @@ impl Dialed {
         });
     }
 
-    fn count(&self) -> usize {
+    pub(in crate::features::database) fn count(&self) -> usize {
         self.0.borrow().len()
     }
 
-    fn take_last(&self) -> Server {
+    pub(in crate::features::database) fn take_last(&self) -> Server {
         self.0.borrow_mut().pop().unwrap().1
     }
 
-    /// Answer the explorer's next question, which must contain `part`.
+    /// Answer the explorer's next question, which must contain `part`. What a
+    /// database holds is asked there too, and goes without an answer.
     fn answer(&self, cx: &mut VisualTestContext, part: &str, rows: &[&[&str]]) {
-        let asked = self.0.borrow_mut()[0].1.sent.next();
-        let Some(Asked::Query(sql, reply)) = asked else {
-            panic!("nobody asked {part}");
+        let (sql, reply) = loop {
+            let asked = self.0.borrow_mut()[0].1.sent.next();
+            let Some(Asked::Query(sql, reply)) = asked else {
+                panic!("nobody asked {part}");
+            };
+            if !is_about_names(&sql) {
+                break (sql, reply);
+            }
         };
         assert!(sql.contains(part), "{sql}");
         let mut set = ResultSet::default();
@@ -65,7 +74,7 @@ impl Dialed {
     }
 }
 
-fn start<'a>(
+pub(in crate::features::database) fn start<'a>(
     cx: &'a mut TestAppContext,
     temp: &Temp,
 ) -> (
@@ -83,7 +92,11 @@ fn start<'a>(
 }
 
 /// Another query, connected.
-fn add(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, dialed: &Dialed) -> Server {
+pub(in crate::features::database) fn add(
+    view: &Entity<DatabaseView>,
+    cx: &mut VisualTestContext,
+    dialed: &Dialed,
+) -> Server {
     click(cx, "database-new-query");
     let server = dialed.take_last();
     server.answer(cx, [Event::Connected(session())]);
@@ -91,7 +104,7 @@ fn add(view: &Entity<DatabaseView>, cx: &mut VisualTestContext, dialed: &Dialed)
     server
 }
 
-fn ended(database: &str, failed: bool) -> Event {
+pub(in crate::features::database) fn ended(database: &str, failed: bool) -> Event {
     let Event::Finished(of) = finished(failed) else {
         unreachable!()
     };
@@ -111,7 +124,7 @@ fn databases(view: &Entity<DatabaseView>, cx: &VisualTestContext) -> Vec<Option<
     })
 }
 
-fn lost() -> Event {
+pub(in crate::features::database) fn lost() -> Event {
     Event::Lost(Problem {
         kind: ProblemKind::Unreachable,
         detail: "reset by peer".into(),
@@ -493,7 +506,7 @@ fn the_shown_result_is_copied_and_exported(cx: &mut TestAppContext) {
     assert_eq!(notices(cx), 2);
 }
 
-fn key(mac: &'static str, other: &'static str) -> &'static str {
+pub(in crate::features::database) fn key(mac: &'static str, other: &'static str) -> &'static str {
     if cfg!(target_os = "macos") {
         mac
     } else {
@@ -555,6 +568,62 @@ fn a_comment_goes_in_and_out_in_one_step_of_undo(cx: &mut TestAppContext) {
         let editor = view.query().script.editor.read(cx);
         assert!(editor.search_session().is_active());
     });
+}
+
+#[gpui_kit::test]
+fn formatting_is_one_step_of_undo_and_refuses_what_it_cannot_read(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, _dialed) = start(cx, &temp);
+    let notes = |cx: &mut VisualTestContext| cx.update(|w, cx| w.notifications(cx).len());
+    let select = |cx: &mut VisualTestContext, range: std::ops::Range<usize>| {
+        view.update_in(cx, |view, window, cx| {
+            let editor = view.query().script.editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.set_selected_range(range, cx);
+                editor.focus(window, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    let selected = |cx: &VisualTestContext| {
+        view.read_with(cx, |view, cx| {
+            view.query().script.editor.read(cx).selected_range()
+        })
+    };
+    let script = "select a,b from t\nselect  2";
+    let whole = "SELECT\n    a,\n    b\nFROM t\n\nSELECT 2";
+    write(&view, cx, script);
+    // After the `b`.
+    select(cx, 10..10);
+    cx.simulate_keystrokes("shift-alt-f");
+    cx.run_until_parked();
+    let formatted = text(&view, cx);
+    assert!(formatted.starts_with(&whole[..26]), "{formatted}");
+    assert_eq!(selected(cx), 19..19);
+    let undo = key("cmd-z", "ctrl-z");
+    cx.simulate_keystrokes(undo);
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), script, "undone in one step");
+
+    // Already formatted: nothing to undo, so it undoes the step before.
+    click(cx, "database-format");
+    assert_eq!(text(&view, cx), formatted);
+    click(cx, "database-format");
+    click(cx, "database-undo");
+    assert_eq!(text(&view, cx), script);
+    assert_eq!(notes(cx), 0);
+
+    // Only the lines selected.
+    select(cx, 25..27);
+    click(cx, "database-format");
+    assert_eq!(text(&view, cx), "select a,b from t\nSELECT 2");
+    assert_eq!(selected(cx), 18..26);
+
+    write(&view, cx, "select 'a");
+    click(cx, "database-format");
+    assert_eq!(text(&view, cx), "select 'a");
+    assert_eq!(notes(cx), 1);
+    assert!(server.sent.next().is_none());
 }
 
 /// A run with two results, the first of 3 rows out of 5.

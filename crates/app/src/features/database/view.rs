@@ -18,9 +18,11 @@ use super::connections::{Connections, Secret};
 use super::databases::{self, Databases};
 use super::driver::{Driver, Event, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
+use super::library::{self, Library};
+use super::names::AllNames;
 use super::query::Query;
 use super::servers::ServerPicker;
-use super::{editing, filter};
+use super::{completion, editing, filter};
 use crate::features::workspaces::{SavedQuery, SavedServer};
 use crate::shared::i18n::t;
 use crate::shared::{floating, ui};
@@ -61,6 +63,8 @@ pub fn bind_keys(cx: &mut App) {
     databases::bind_keys(cx);
     filter::bind_keys(cx);
     editing::bind_keys(cx);
+    completion::bind_keys(cx);
+    library::bind_keys(cx);
 }
 
 /// What a server's view asks of the screen.
@@ -205,6 +209,8 @@ pub struct DatabaseView {
     pub(super) share: f32,
     pub(super) explorer: Explorer,
     pub(super) databases: Databases,
+    pub(super) names: AllNames,
+    pub(super) library: Library,
     /// The Copy button says so for a moment, until the task ends.
     pub(super) just_copied: bool,
     pub(super) copied: Option<Task<()>>,
@@ -228,6 +234,8 @@ impl DatabaseView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
+        let folder = file.as_ref().ok().and_then(|file| file.parent());
+        let library = Library::new(folder.map(Into::into), window, cx);
         Self {
             cwd,
             connections: Connections::new(file),
@@ -244,6 +252,8 @@ impl DatabaseView {
             share: 0.5,
             explorer: Explorer::new(window, cx),
             databases: Databases::new(window, cx),
+            names: AllNames::default(),
+            library,
             just_copied: false,
             copied: None,
             picker: None,
@@ -273,6 +283,7 @@ impl DatabaseView {
     ) {
         self.detached = detached;
         self.databases.open = false;
+        self.library.close();
         self._focused = Self::follow_focus(&self.focus.clone(), window, cx);
         cx.notify();
     }
@@ -535,6 +546,7 @@ impl DatabaseView {
     fn disconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.link = Link::Off;
         self.close_explorer();
+        self.keep_stopped(None, window, cx);
         self.queries.iter_mut().for_each(Query::disconnect);
         self.pick(cx);
         self.focus_content(window, cx);
@@ -545,6 +557,7 @@ impl DatabaseView {
     pub(super) fn pick(&mut self, cx: &mut Context<Self>) {
         self.connections.reload();
         self.picking = true;
+        self.library.close();
         cx.notify();
     }
 
@@ -672,6 +685,7 @@ impl Render for DatabaseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.explorer.sync_language(window, cx);
         self.databases.sync_language(window, cx);
+        self.library.sync_language(window, cx);
         if let Some(filter) = self.query_mut().results.filter() {
             filter.sync_language(window, cx);
         }

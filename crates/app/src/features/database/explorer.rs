@@ -345,6 +345,7 @@ impl DatabaseView {
         self.explorer.link = None;
         self.explorer.trouble = None;
         self.explorer.branches.clear();
+        self.names.clear();
     }
 
     /// Never by itself after a failure: only the view or the person asks.
@@ -410,6 +411,9 @@ impl DatabaseView {
         (self.explorer.branches).retain(|key, _| open.contains(key));
         for entry in again {
             self.read(entry, cx);
+        }
+        if under.is_none() {
+            self.refresh_names(cx);
         }
         self.update_tree(cx);
     }
@@ -616,6 +620,14 @@ impl DatabaseView {
         if self.explorer.link.is_none() {
             self.connect_explorer(cx);
         }
+        self.query_explorer(sql)
+    }
+
+    /// The same, only while it has a connection.
+    pub(super) fn query_explorer(
+        &self,
+        sql: String,
+    ) -> Option<Receiver<Result<ResultSet, driver::Message>>> {
         let (driver, _) = self.explorer.link.as_ref()?;
         Some(driver.query(sql))
     }

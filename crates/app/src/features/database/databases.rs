@@ -221,7 +221,10 @@ impl DatabaseView {
 
     pub(super) fn render_database_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.query();
-        let switching = query.run.as_ref().is_some_and(|run| run.switching);
+        let switching = query
+            .run
+            .as_ref()
+            .is_some_and(super::query::Run::is_switching);
         let name = match &query.database {
             Some(name) => name.clone(),
             None => t("The login's own").into(),
@@ -236,7 +239,7 @@ impl DatabaseView {
             .disabled(!query.is_ready() && !switching)
             .child(
                 div()
-                    .max_w(rems(200. / 16.))
+                    .max_w(rems(self.picker_width() / 16.))
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .child(name),

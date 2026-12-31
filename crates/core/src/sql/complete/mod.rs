@@ -12,7 +12,7 @@ mod words;
 
 use super::batches::split;
 use super::schema::Schema;
-use super::tokens::tokens;
+use super::tokens::{reserved, tokens};
 use offers::Offers;
 use place::{Place, Typed};
 use std::ops::Range;
@@ -80,7 +80,7 @@ pub fn complete(script: &str, cursor: usize, schema: &Schema, limit: usize) -> C
     let after = &script[typed.range.end..];
     let after = split(after).into_iter().next().filter(|b| b.line == 0);
     let after = after.map(|batch| batch.sql).unwrap_or_default();
-    let place = Place::new(before, &after, schema);
+    let place = Place::new(before, &after, schema, typed.starts_line);
     let mut offers = Offers {
         typed: typed.text.to_lowercase(),
         quoted: typed.quoted,
@@ -90,4 +90,18 @@ pub fn complete(script: &str, cursor: usize, schema: &Schema, limit: usize) -> C
     found.range = typed.range;
     found.items = offers.best(limit);
     found
+}
+
+/// Whether `typed`, the word that `found` is about, needs nothing more: it
+/// names the first item, is one of the language's words, or nothing fits it.
+/// The key that accepts an item is then the person's own.
+pub fn is_whole(typed: &str, found: &Completions) -> bool {
+    let Some(first) = found.items.first() else {
+        return true;
+    };
+    let name = typed.trim_matches(['[', ']', '"']);
+    // A name's label can have its schema before it.
+    let label = first.label.rsplit('.').next().unwrap_or_default();
+    let names = [&first.label, &first.insert, label];
+    reserved(typed) || !name.is_empty() && names.iter().any(|own| place::same(own, name))
 }
