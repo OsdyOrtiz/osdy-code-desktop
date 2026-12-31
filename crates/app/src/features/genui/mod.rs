@@ -61,10 +61,6 @@ pub use html::HtmlView;
 use live::SharedEnv;
 pub use live::todo_records;
 pub use panel::PanelView;
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "the Database screen's diagram")
-)]
 pub use panel::TableEvent;
 pub use templates::{TemplatesEvent, TemplatesView};
 

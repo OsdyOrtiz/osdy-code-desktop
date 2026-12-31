@@ -506,7 +506,6 @@ impl PanelView {
     /// Tables to look at outside any conversation: they are moved, selected,
     /// panned and zoomed but never edited, nothing is asked of an agent, and
     /// the canvas fills the space it gets. Emits [`TableEvent`].
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Database screen's diagram"))]
     pub fn read_only_erd(erd: erd::Erd, cx: &mut Context<Self>) -> Self {
         let snapshot = Snapshot {
             id: "app:erd".into(),

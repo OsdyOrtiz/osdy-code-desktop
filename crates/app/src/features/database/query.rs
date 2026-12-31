@@ -160,7 +160,10 @@ impl DatabaseView {
         if self.picking {
             return;
         }
-        let database = self.query().database.clone();
+        let database = match self.diagram() {
+            Some(diagram) => Some(diagram.database.clone()),
+            None => self.query().database.clone(),
+        };
         self.push_query(database, window, cx);
         self.show_query(self.active, window, cx);
     }
@@ -169,6 +172,7 @@ impl DatabaseView {
     /// restored one waits until then. One whose connection ended waits for its
     /// button.
     pub(super) fn show_query(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.shown_diagram = None;
         self.active = at.min(self.queries.len() - 1);
         let query = self.query();
         if query.link.is_none() && query.trouble.is_none() {
@@ -180,7 +184,7 @@ impl DatabaseView {
         cx.notify();
     }
 
-    /// The tab before or after the shown one, coming round.
+    /// The tab before or after the shown one, coming round, the diagrams' too.
     pub(super) fn cycle_query(
         &mut self,
         forward: bool,
@@ -188,9 +192,19 @@ impl DatabaseView {
         cx: &mut Context<Self>,
     ) {
         if !self.picking {
-            let count = self.queries.len();
+            let queries = self.queries.len();
+            let count = queries + self.diagrams.len();
+            let diagram = |id| self.diagrams.iter().position(|d| d.id == id);
+            let now = match self.shown_diagram.and_then(diagram) {
+                Some(at) => queries + at,
+                None => self.active,
+            };
             let step = if forward { 1 } else { count - 1 };
-            self.show_query((self.active + step) % count, window, cx);
+            let to = (now + step) % count;
+            match to.checked_sub(queries) {
+                Some(at) => self.show_diagram(self.diagrams[at].id, window, cx),
+                None => self.show_query(to, window, cx),
+            }
         }
     }
 
@@ -247,7 +261,11 @@ impl DatabaseView {
             self.push_query(closed.database, window, cx);
         }
         let active = self.active - usize::from(at < self.active);
+        let shown = self.shown_diagram;
         self.show_query(active, window, cx);
+        if let Some(diagram) = shown {
+            self.show_diagram(diagram, window, cx);
+        }
     }
 
     /// Give a query another connection to the view's server, if it has one.

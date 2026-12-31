@@ -54,7 +54,12 @@ impl Dialed {
 
     /// Answer the explorer's next question, which must contain `part`. What a
     /// database holds is asked there too, and goes without an answer.
-    fn answer(&self, cx: &mut VisualTestContext, part: &str, rows: &[&[&str]]) {
+    pub(in crate::features::database) fn answer(
+        &self,
+        cx: &mut VisualTestContext,
+        part: &str,
+        rows: &[&[&str]],
+    ) {
         let (sql, reply) = loop {
             let asked = self.0.borrow_mut()[0].1.sent.next();
             let Some(Asked::Query(sql, reply)) = asked else {

@@ -8,14 +8,16 @@
 //! and its queries (`query`): each with a connection of its own, its `script`
 //! with what edits it (`editing`) and completes it (`completion`, from the
 //! `names` its database holds), its `results`, the `filter` over them, what
-//! shares them (`export`) and its current database (`databases`). `tabs` draws
-//! the queries' tabs and toolbar, and `library` keeps the scripts that ran and
-//! the favorites.
+//! shares them (`export`), the changes to its rows (`edits`) and its current
+//! database (`databases`). `tabs` draws the queries' tabs and toolbar, `diagram`
+//! a database's tables in one of those tabs, and `library` keeps the scripts
+//! that ran and the favorites.
 
 mod agent;
 mod completion;
 mod connections;
 mod databases;
+mod diagram;
 mod driver;
 mod editing;
 mod edits;

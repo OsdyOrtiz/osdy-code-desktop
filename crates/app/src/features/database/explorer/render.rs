@@ -501,6 +501,22 @@ impl DatabaseView {
             });
             menu = menu.separator().item(item("Copy name", act));
         }
+        if let (Kind::Database, true, Some(database)) =
+            (node.kind(), node.use_script().is_some(), &node.database)
+        {
+            let database = database.clone();
+            let act: Act = Box::new(move |this, window, cx| {
+                this.open_diagram(database.clone(), None, window, cx);
+            });
+            menu = menu.item(item("Diagram…", act).disabled(unread));
+        }
+        if let (Kind::Table, Some(database)) = (node.kind(), &node.database) {
+            let (database, table) = (database.clone(), (node.schema.clone(), node.name.clone()));
+            let act: Act = Box::new(move |this, window, cx| {
+                this.open_diagram(database.clone(), Some(table.clone()), window, cx);
+            });
+            menu = menu.item(item("Diagram of its relations", act).disabled(unread));
+        }
         for (at, (label, form)) in forms(node, row.is_system()).into_iter().enumerate() {
             if at == 0 {
                 menu = menu.separator();

@@ -48,7 +48,19 @@ impl DatabaseView {
 
     fn databases_in_use(&self) -> HashSet<String> {
         let connected = self.queries.iter().filter(|query| query.driver().is_some());
-        connected.filter_map(|q| q.database.clone()).collect()
+        let queries = connected.filter_map(|q| q.database.clone());
+        let diagrams = self.diagrams.iter().map(|d| d.database.clone());
+        queries.chain(diagrams).collect()
+    }
+
+    /// The person asks for what couldn't be read.
+    pub(super) fn ask_names_again(&mut self, cx: &mut Context<Self>) {
+        if self.has_explorer() {
+            self.refresh_names(cx);
+        } else {
+            // Which reads them too.
+            self.connect_explorer(cx);
+        }
     }
 
     /// Read the databases of the queries that nobody has.

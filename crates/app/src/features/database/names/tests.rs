@@ -36,6 +36,23 @@ pub(in crate::features::database) fn tell_names(
     database: &str,
     tables: &[(&str, &[&str])],
 ) {
+    tell_schema(dialed, cx, database, tables, &[]);
+}
+
+/// The same, with foreign keys from a table to another's `id`.
+pub(in crate::features::database) fn tell_schema(
+    dialed: &Dialed,
+    cx: &mut VisualTestContext,
+    database: &str,
+    tables: &[(&str, &[&str])],
+    links: &[(&str, &str)],
+) {
+    let mut keys = ResultSet::default();
+    for (from, to) in links {
+        let name = format!("FK_{from}_{to}");
+        let row = [&*name, "dbo", from, "id", "dbo", to, "id"];
+        keys.push(row.map(|value| Some(value.to_owned())).to_vec());
+    }
     let mut objects = ResultSet::default();
     for (table, columns) in tables {
         for column in *columns {
@@ -45,7 +62,7 @@ pub(in crate::features::database) fn tell_names(
             objects.push(row.map(|value| Some(value.to_owned())).to_vec());
         }
     }
-    let mut answers = vec![ResultSet::default(), objects];
+    let mut answers = vec![keys, objects];
     let of = format!("[{database}].sys.");
     while let Some(answer) = answers.pop() {
         loop {

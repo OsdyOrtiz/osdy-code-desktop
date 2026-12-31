@@ -12,6 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::diagram::Diagram;
 use super::editing;
 use super::query::Query;
 use super::view::{DatabaseView, Divider, RunScript, SaveScript, ViewEvent, panel, trouble_card};
@@ -49,6 +50,48 @@ fn level_gutter(editor: Entity<EditorState>) -> impl IntoElement {
     .size_0()
 }
 
+/// A tab, as the workspace's own.
+fn tab_frame(id: ElementId, active: bool) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .group("database-query")
+        .min_w_0()
+        .h(rems(28. / 16.))
+        .pl(rems(10. / 16.))
+        .pr(rems(4. / 16.))
+        .gap(rems(7. / 16.))
+        .rounded(rems(8. / 16.))
+        .text_size(rems(12.5 / 16.))
+        .cursor_pointer()
+        .when(active, |tab| {
+            tab.bg(ui::raised())
+                .text_color(ui::fg())
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!active, |tab| {
+            tab.text_color(ui::muted())
+                .hover(|tab| tab.bg(ui::surface_hover()).text_color(ui::fg()))
+        })
+}
+
+/// Its ×, seen on the shown one and under the pointer.
+fn tab_close(id: ElementId, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .size(rems(18. / 16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(rems(5. / 16.))
+        .text_color(ui::faint())
+        .invisible()
+        .when(active, |close| close.visible())
+        .group_hover("database-query", |close| close.visible())
+        .hover(|close| close.bg(ui::surface_hover()).text_color(ui::fg()))
+        .child(Icon::new(IconName::X).xsmall())
+}
+
 impl DatabaseView {
     /// Whether the query's side has no room for its buttons' labels.
     pub(super) fn is_tight(&self) -> bool {
@@ -66,6 +109,12 @@ impl DatabaseView {
     }
 
     pub(super) fn render_query(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(diagram) = self.diagram() {
+            let page = panel().flex_1().flex().flex_col();
+            return page
+                .child(self.render_tabs(cx))
+                .child(self.render_diagram(diagram, cx));
+        }
         let query = self.query();
         let view = cx.entity_id();
         let along = Axis::Vertical;
@@ -182,6 +231,10 @@ impl DatabaseView {
             .children(
                 (self.queries.iter().enumerate()).map(|(at, query)| self.render_tab(at, query, cx)),
             )
+            .children(
+                (self.diagrams.iter().enumerate())
+                    .map(|(at, diagram)| self.render_diagram_tab(at, diagram, cx)),
+            )
             .child(
                 Button::new("database-new-query")
                     .debug_selector(|| "database-new-query".into())
@@ -193,9 +246,8 @@ impl DatabaseView {
             )
     }
 
-    /// As the workspace's own tabs.
     fn render_tab(&self, at: usize, query: &Query, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = at == self.active;
+        let active = at == self.active && self.shown_diagram.is_none();
         let (id, name) = (query.id, query.name());
         let database = query.database.clone();
         let tip = match &database {
@@ -210,30 +262,11 @@ impl DatabaseView {
                 .text_color(if active { ui::petal() } else { ui::faint() })
                 .into_any_element()
         };
-        h_flex()
-            .id(("database-query", id))
+        tab_frame(("database-query", id).into(), active)
             .debug_selector(move || format!("database-query-{at}"))
-            .group("database-query")
-            .min_w_0()
-            .h(rems(28. / 16.))
-            .pl(rems(10. / 16.))
-            .pr(rems(4. / 16.))
-            .gap(rems(7. / 16.))
-            .rounded(rems(8. / 16.))
-            .text_size(rems(12.5 / 16.))
-            .cursor_pointer()
-            .when(active, |tab| {
-                tab.bg(ui::raised())
-                    .text_color(ui::fg())
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(!active, |tab| {
-                tab.text_color(ui::muted())
-                    .hover(|tab| tab.bg(ui::surface_hover()).text_color(ui::fg()))
-            })
             .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
-                if this.active != at {
+                if this.active != at || this.shown_diagram.is_some() {
                     this.show_query(at, window, cx);
                 }
             }))
@@ -267,25 +300,49 @@ impl DatabaseView {
                 )
             })
             .child(
-                div()
-                    .id(("database-query-close", id))
+                tab_close(("database-query-close", id).into(), active)
                     .debug_selector(move || format!("database-query-close-{at}"))
-                    .flex_none()
-                    .size(rems(18. / 16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(rems(5. / 16.))
-                    .text_color(ui::faint())
-                    .invisible()
-                    .when(active, |close| close.visible())
-                    .group_hover("database-query", |close| close.visible())
-                    .hover(|close| close.bg(ui::surface_hover()).text_color(ui::fg()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.close_query(id, window, cx);
-                    }))
-                    .child(Icon::new(IconName::X).xsmall()),
+                    })),
+            )
+    }
+
+    fn render_diagram_tab(
+        &self,
+        at: usize,
+        diagram: &Diagram,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (id, active) = (diagram.id, self.shown_diagram == Some(diagram.id));
+        let name = t("Diagram · {database}").replace("{database}", &diagram.database);
+        let tip = name.clone();
+        tab_frame(("database-diagram", id).into(), active)
+            .debug_selector(move || format!("database-diagram-{at}"))
+            .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.show_diagram(id, window, cx);
+            }))
+            .child(
+                Icon::new(IconName::Workflow)
+                    .xsmall()
+                    .text_color(if active { ui::petal() } else { ui::faint() }),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(rems(220. / 16.))
+                    .truncate()
+                    .child(name),
+            )
+            .child(
+                tab_close(("database-diagram-close", id).into(), active)
+                    .debug_selector(move || format!("database-diagram-close-{at}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_diagram(id, window, cx);
+                    })),
             )
     }
 

@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use super::connections::{Connections, Secret};
 use super::databases::{self, Databases};
+use super::diagram::{self, Diagram};
 use super::driver::{Driver, Event, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
 use super::library::{self, Library};
@@ -65,6 +66,7 @@ pub fn bind_keys(cx: &mut App) {
     editing::bind_keys(cx);
     completion::bind_keys(cx);
     edits::bind_keys(cx);
+    diagram::bind_keys(cx);
     library::bind_keys(cx);
 }
 
@@ -213,6 +215,11 @@ pub struct DatabaseView {
     /// The one shown.
     pub(super) active: usize,
     pub(super) next_query: usize,
+    /// Tabs after the queries', one for each database.
+    pub(super) diagrams: Vec<Diagram>,
+    /// Over the active query.
+    pub(super) shown_diagram: Option<usize>,
+    pub(super) next_diagram: usize,
     pub(super) dial: Dial,
     /// Each form's running script holds a copy.
     pub(super) forms_at_work: Rc<()>,
@@ -258,6 +265,9 @@ impl DatabaseView {
             queries: vec![Query::new(0, 1, None, window, cx)],
             active: 0,
             next_query: 1,
+            diagrams: Vec::new(),
+            shown_diagram: None,
+            next_diagram: 0,
             dial: Rc::new(Driver::connect),
             forms_at_work: Rc::default(),
             share: 0.5,
@@ -305,6 +315,8 @@ impl DatabaseView {
             if !self.focus.contains_focused(window, cx) {
                 self.focus.focus(window, cx);
             }
+        } else if self.shown_diagram.is_some() {
+            self.focus_diagram(window, cx);
         } else {
             let editor = self.query().script.editor.clone();
             editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -568,6 +580,8 @@ impl DatabaseView {
         self.link = Link::Off;
         self.close_explorer();
         self.keep_stopped(None, window, cx);
+        self.diagrams.clear();
+        self.shown_diagram = None;
         for query in &mut self.queries {
             query.disconnect();
             query.results.stop_editing(cx);
@@ -710,6 +724,7 @@ impl Render for DatabaseView {
         self.explorer.sync_language(window, cx);
         self.databases.sync_language(window, cx);
         self.library.sync_language(window, cx);
+        self.draw_diagrams(window, cx);
         if let Some(filter) = self.query_mut().results.filter() {
             filter.sync_language(window, cx);
         }

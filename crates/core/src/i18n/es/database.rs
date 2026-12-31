@@ -445,6 +445,33 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "New user…" => "Nuevo usuario…",
         "Properties…" => "Propiedades…",
         "Permissions…" => "Permisos…",
+        // The diagram.
+        "Diagram…" => "Diagrama…",
+        "Diagram of its relations" => "Diagrama de sus relaciones",
+        "Diagram · {database}" => "Diagrama · {database}",
+        "Tables…" => "Tablas…",
+        "Search a table and choose which are drawn" => {
+            "Buscar una tabla y elegir cuáles se dibujan"
+        }
+        "Search tables" => "Buscar tablas",
+        "No table matches." => "Ninguna tabla coincide.",
+        "{count} column" => "{count} columna",
+        "Every table" => "Todas las tablas",
+        "Related" => "Relacionadas",
+        "Only the selected table and the ones related to it" => {
+            "Solo la tabla seleccionada y las relacionadas con ella"
+        }
+        "Copy as Mermaid" => "Copiar como Mermaid",
+        "Showing {shown} of {count} tables." => "Se muestran {shown} de {count} tablas.",
+        "A diagram takes {count} at most." => "Un diagrama admite {count} como máximo.",
+        "{count} relations don't fit." => "{count} relaciones no caben.",
+        "The database has more than what could be read." => {
+            "La base de datos tiene más de lo que se pudo leer."
+        }
+        "This database has no tables." => "Esta base de datos no tiene tablas.",
+        "No tables" => "Sin tablas",
+        "Reading the tables…" => "Leyendo las tablas…",
+        "The tables couldn't be read." => "No se pudieron leer las tablas.",
         // Closing and quitting.
         "{count} script running in a database" => {
             "{count} script en ejecución en una base de datos"

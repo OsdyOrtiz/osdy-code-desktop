@@ -391,7 +391,7 @@ impl DatabaseView {
     }
 
     /// A row at the end, with its first cell selected.
-    pub(in super::super) fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_cell(true, window, cx);
         let mut first = 0;
         self.edit_with(cx, |edits, _| {

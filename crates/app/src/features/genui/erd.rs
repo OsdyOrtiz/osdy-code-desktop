@@ -207,7 +207,6 @@ impl PanelView {
     /// Draw `erd` instead. The tables that stay keep where the person moved
     /// them, and the selection if it is still there; the view stays put unless
     /// every table is another.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Database screen's diagram"))]
     pub fn set_erd(&mut self, erd: Erd, cx: &mut Context<Self>) {
         let Some(s) = state(self) else { return };
         if erd == *s.edits.base() {
@@ -227,7 +226,6 @@ impl PanelView {
     /// Select a table and bring it to the middle, large enough to read;
     /// `false` when it isn't drawn. Emits nothing: the owner asked for it.
     /// Before the panel's first frame there is no middle: it only selects.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Database screen's diagram"))]
     pub fn show_table(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) -> bool {
         let Some(s) = state(self) else { return false };
         let Some(ix) = s.edits.working().table_index(id) else {

@@ -512,7 +512,7 @@ impl DatabaseView {
 
     /// Show the script that writes the changes, or the cell that needs another
     /// value.
-    pub(super) fn review_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn review_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_cell(true, window, cx);
         let can = self.drawn().is_some_and(|drawn| drawn.mode.can_change());
         let results = &self.query().results;

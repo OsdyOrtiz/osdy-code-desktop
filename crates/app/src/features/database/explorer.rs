@@ -133,6 +133,8 @@ pub(super) struct Explorer {
     width: Pixels,
     /// The person's choice; until then, as the screen's width allows.
     shown: Option<bool>,
+    /// The table on the way to be selected: its database, schema and name.
+    reveal: Option<[String; 3]>,
     _filtered: Subscription,
 }
 
@@ -151,6 +153,7 @@ impl Explorer {
             scroll: UniformListScrollHandle::new(),
             width: px(260.),
             shown: None,
+            reveal: None,
             _filtered: cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.update_tree(cx);
@@ -221,6 +224,47 @@ impl Explorer {
                 }),
             }
         }
+    }
+
+    /// Take the next step to the table that is looked for: whether it opened
+    /// something, and there are other rows now. Without one to take, it waits
+    /// for what is being read or gives up.
+    fn go_on(&mut self, rows: &[Row]) -> bool {
+        let Some([database, schema, name]) = &self.reveal else {
+            return false;
+        };
+        let is_in = |entry: &&Rc<Entry>| entry.node.database.as_ref() == Some(database);
+        let entries = || rows.iter().filter_map(Row::entry);
+        let table = entries().filter(is_in).find(|entry| {
+            let node = &entry.node;
+            node.kind() == Kind::Table && (&node.schema, &node.name) == (schema, name)
+        });
+        if let Some(table) = table {
+            self.selected = Some(table.key.clone());
+            self.reveal = None;
+            return false;
+        }
+        let folder = |of: Folder| entries().filter(move |e| e.node.kind() == Kind::Folder(of));
+        let closed = |entry: &&Rc<Entry>| !self.expanded.contains(&entry.key);
+        let own = entries().filter(is_in);
+        let steps = folder(Folder::Tables)
+            .filter(is_in)
+            .chain(own.filter(|entry| entry.node.kind() == Kind::Database))
+            .chain(folder(Folder::Databases));
+        // The nearest first; a system database is a folder further.
+        let mut steps: Vec<_> = steps.collect();
+        if !entries().any(|entry| entry.node.kind() == Kind::Database && is_in(&entry)) {
+            steps.extend(folder(Folder::SystemDatabases));
+        }
+        if let Some(step) = steps.into_iter().find(closed).map(|step| step.key.clone()) {
+            self.expanded.insert(step);
+            return true;
+        }
+        let loading = rows.iter().any(|row| matches!(row.item, Item::Loading));
+        if !loading {
+            self.reveal = None;
+        }
+        false
     }
 
     fn index(&self, key: &str) -> Option<usize> {
@@ -345,11 +389,16 @@ impl DatabaseView {
         self.explorer.link = None;
         self.explorer.trouble = None;
         self.explorer.branches.clear();
+        self.explorer.reveal = None;
         self.names.clear();
     }
 
     /// Never by itself after a failure: only the view or the person asks.
-    fn connect_explorer(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn has_explorer(&self) -> bool {
+        self.explorer.link.is_some()
+    }
+
+    pub(super) fn connect_explorer(&mut self, cx: &mut Context<Self>) {
         let Some((driver, events)) = self.dial_again() else {
             return;
         };
@@ -450,13 +499,54 @@ impl DatabaseView {
 
     /// Draw the tree as it is now, reading the open folders that nobody has.
     fn update_tree(&mut self, cx: &mut Context<Self>) {
-        let (rows, unread) = self.explorer.flatten();
-        for folder in unread {
-            self.read(folder, cx);
-        }
+        let rows = loop {
+            let (rows, unread) = self.explorer.flatten();
+            for folder in unread {
+                self.read(folder, cx);
+            }
+            if !self.explorer.go_on(&rows) {
+                break rows;
+            }
+        };
         let typed = self.explorer.filter.read(cx).value();
         self.explorer.rows = Rc::new(filtered(rows, &typed));
         cx.notify();
+    }
+
+    /// Open the way to a table and select it, reading what isn't read.
+    pub(super) fn reveal_table(
+        &mut self,
+        database: String,
+        schema: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.explorer.shown = Some(true);
+        self.explorer.reveal = Some([database, schema, name]);
+        self.filter_explorer("", window, cx);
+        self.update_tree(cx);
+        if let Some(at) = self.explorer.selected_row() {
+            self.select_row(at, cx);
+        }
+    }
+
+    pub(super) fn filter_explorer(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let filter = self.explorer.filter.clone();
+        filter.update(cx, |filter, cx| {
+            filter.set_value(text.to_owned(), window, cx)
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn selected_node(&self) -> Option<&Node> {
+        let at = self.explorer.selected_row()?;
+        Some(&self.explorer.rows[at].entry()?.node)
     }
 
     fn toggle(&mut self, entry: &Entry, cx: &mut Context<Self>) {

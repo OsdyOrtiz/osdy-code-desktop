@@ -138,7 +138,7 @@ impl DatabaseScreen {
         self.view().update(cx, |view, cx| {
             // The connections cover it.
             if !view.picking {
-                view.close_query(view.query().id, window, cx);
+                view.close_shown(window, cx);
             }
         });
     }
