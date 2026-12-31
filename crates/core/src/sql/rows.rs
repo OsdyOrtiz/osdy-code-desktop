@@ -569,6 +569,19 @@ impl Changes {
     }
 }
 
+/// How a script that is all or nothing starts: it refuses a session with a
+/// transaction open, because stopping halfway would undo that one too.
+pub(super) const BEGIN: &str = "IF @@TRANCOUNT > 0 OR (@@OPTIONS & 2) <> 0
+BEGIN
+    -- Stopping halfway would undo that transaction too.
+    RAISERROR(N'Nothing was written: this session has a transaction open, \
+         or IMPLICIT_TRANSACTIONS on.', 16, 1);
+    RETURN;
+END;
+SET XACT_ABORT ON;
+BEGIN TRANSACTION;
+";
+
 /// What the script says once everything is written. Without it, nothing was;
 /// with it, an error it also gave (a trigger's `RAISERROR`, which doesn't stop
 /// anything) undid nothing.
@@ -644,18 +657,7 @@ pub fn script(
             one_line(&unchecked.collect::<Vec<_>>().join(", "))
         ));
     }
-    script.push_str(
-        "IF @@TRANCOUNT > 0 OR (@@OPTIONS & 2) <> 0
-BEGIN
-    -- Stopping halfway would undo that transaction too.
-    RAISERROR(N'Nothing was written: this session has a transaction open, \
-         or IMPLICIT_TRANSACTIONS on.', 16, 1);
-    RETURN;
-END;
-SET XACT_ABORT ON;
-BEGIN TRANSACTION;
-",
-    );
+    script.push_str(BEGIN);
     script.push_str(&writer.statements);
     script.push_str(&format!(
         "\nCOMMIT TRANSACTION;\nPRINT {};",
@@ -838,7 +840,7 @@ impl<'a> Writer<'a> {
 }
 
 /// Ends the batch and, with `XACT_ABORT`, undoes the transaction.
-fn throw(message: &str) -> String {
+pub(super) fn throw(message: &str) -> String {
     // A lone % would start a mark, as in RAISERROR.
     let message = format!("{message} Nothing was written.").replace('%', "%%");
     format!("THROW 50000, {}, 1;\n", literal(&message))
