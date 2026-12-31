@@ -44,7 +44,7 @@ pub(in super::super) fn open_changes(
 }
 
 impl Page for RowChanges {
-    const WRITES_ROWS: bool = true;
+    const SAYS_WRITTEN: bool = true;
     /// Its fields are two lines.
     const SCRIPT_SHARE: f32 = 0.8;
 

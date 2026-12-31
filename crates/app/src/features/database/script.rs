@@ -199,7 +199,7 @@ impl DatabaseView {
     ) {
         let query = self.query();
         // Behind a diagram nobody would see what runs.
-        if query.run.is_some() || self.shown_diagram.is_some() {
+        if query.run.is_some() || self.shown_page.is_some() {
             return;
         }
         let (Link::On { connection, .. }, Some(_)) = (&self.link, query.driver()) else {
@@ -429,7 +429,7 @@ impl DatabaseView {
         cx: &mut Context<Self>,
     ) {
         self.picking = false;
-        self.shown_diagram = None;
+        self.shown_page = None;
         let script = &self.query().script;
         let (blank, editor) = (script.is_blank(cx), script.editor.clone());
         editor.update(cx, |editor, cx| {
@@ -571,7 +571,7 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.shown_diagram.is_some() {
+        if self.shown_page.is_some() {
             return;
         }
         let folder = self.folder();

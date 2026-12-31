@@ -16,7 +16,7 @@ use super::super::view::{Divider, Link, Trouble, connecting_line, panel, product
 use super::*;
 use crate::shared::ui;
 
-fn icon(kind: Kind, open: bool) -> (IconName, Hsla) {
+pub(in super::super) fn icon(kind: Kind, open: bool) -> (IconName, Hsla) {
     match kind {
         Kind::Folder(_) if open => (IconName::FolderOpen, ui::muted()),
         Kind::Folder(_) => (IconName::Folder, ui::muted()),
@@ -273,6 +273,7 @@ impl DatabaseView {
             .px_2()
             .py_2()
             .child(filter)
+            .child(self.render_search_button(cx))
             .child(refresh)
     }
 
@@ -554,6 +555,14 @@ fn node_menu(
         });
         menu = menu.item(item("Edit top 200 rows", act).disabled(unread));
     }
+    if let (Kind::Table, Some(database)) = (node.kind(), &node.database) {
+        let (database, table) = (database.clone(), node.clone());
+        let act: Act = Box::new(move |this, window, cx| {
+            let (schema, name) = (table.schema.clone(), table.name.clone());
+            this.open_design(database.clone(), schema, name, window, cx);
+        });
+        menu = menu.item(item("Design…", act));
+    }
     if !node.script_as().is_empty() {
         let (node, item) = (node.clone(), item.clone());
         menu = menu.submenu(t("Script as"), window, cx, move |menu, _, _| {
@@ -582,6 +591,11 @@ fn node_menu(
             this.open_diagram(database.clone(), None, window, cx);
         });
         menu = menu.item(item("Diagram…", act).disabled(unread));
+        let database = node.database.clone();
+        let act: Act = Box::new(move |this, window, cx| {
+            this.open_search(database.clone(), None, window, cx);
+        });
+        menu = menu.item(item("Search in the code…", act));
     }
     if let (Kind::Table, Some(database)) = (node.kind(), &node.database) {
         let (database, table) = (database.clone(), (node.schema.clone(), node.name.clone()));

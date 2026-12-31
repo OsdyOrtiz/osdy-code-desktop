@@ -139,6 +139,7 @@ impl DatabaseScreen {
             transactions: all.transactions + work.transactions,
             unsaved: all.unsaved + work.unsaved,
             changes: all.changes + work.changes,
+            designs: all.designs + work.designs,
         })
     }
 

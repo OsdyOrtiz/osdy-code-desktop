@@ -365,7 +365,7 @@ fn a_menu_only_writes_in_the_editor(cx: &mut TestAppContext) {
     write(&view, cx, "");
 
     // DELETE needs the columns first.
-    script_as(cx, "database-node-dbo.clientes", 3, 8);
+    script_as(cx, "database-node-dbo.clientes", 4, 8);
     assert_eq!(text(&view, cx), "");
     let column: &[&str] = &[
         "dbo", "id", "sys", "int", "0", "4", "10", "0", "0", "1", "NULL", "NULL", "1", "0",
@@ -393,6 +393,20 @@ fn a_menu_only_writes_in_the_editor(cx: &mut TestAppContext) {
     assert_eq!(copied.as_deref(), Some("[dbo].[v]]]"));
     assert!(server.sent.next().is_none(), "something ran");
     assert!(!view.read_with(cx, |view, _| view.is_running()));
+}
+
+#[gpui_kit::test]
+fn a_table_opens_its_design(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = connect(cx, &temp);
+    with_tables(cx, &dialed);
+    pick(cx, "database-node-dbo.clientes", 3);
+    let design = view.read_with(cx, |view, _| {
+        let design = view.design().unwrap();
+        (design.database.clone(), design.table.clone())
+    });
+    assert_eq!(design, ("ventas".into(), "clientes".into()));
+    assert!(server.sent.next().is_none(), "something ran");
 }
 
 #[gpui_kit::test]

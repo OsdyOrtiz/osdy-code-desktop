@@ -17,12 +17,14 @@ use gpui_kit::*;
 use super::agent::{DatabaseAgent, Shared};
 use super::connections::{Connections, Secret};
 use super::databases::{self, Databases};
+use super::design::{self, LOST_DESIGN, TableDesign};
 use super::diagram::{self, Diagram};
 use super::driver::{Driver, Event, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
 use super::library::{self, Library};
 use super::names::AllNames;
 use super::query::{LOST_CHANGES, Query};
+use super::search::{self, CodeSearch};
 use super::servers::ServerPicker;
 use super::{completion, editing, edits, filter};
 use crate::features::workspaces::{SavedQuery, SavedServer};
@@ -68,7 +70,9 @@ pub fn bind_keys(cx: &mut App) {
     completion::bind_keys(cx);
     edits::bind_keys(cx);
     diagram::bind_keys(cx);
+    design::bind_keys(cx);
     library::bind_keys(cx);
+    search::bind_keys(cx);
 }
 
 /// What a server's view asks of the screen.
@@ -98,6 +102,8 @@ pub struct Work {
     pub unsaved: usize,
     /// Results with changes to their rows not written.
     pub changes: usize,
+    /// Tables with changes to their design not made.
+    pub designs: usize,
 }
 
 /// The view's server. Each query has a connection of its own to it.
@@ -222,9 +228,11 @@ pub struct DatabaseView {
     pub(super) next_query: usize,
     /// Tabs after the queries', one for each database.
     pub(super) diagrams: Vec<Diagram>,
-    /// Over the active query.
-    pub(super) shown_diagram: Option<usize>,
-    pub(super) next_diagram: usize,
+    /// Tabs after those, one for each table.
+    pub(super) designs: Vec<TableDesign>,
+    /// The diagram or the design over the active query.
+    pub(super) shown_page: Option<usize>,
+    pub(super) next_page: usize,
     pub(super) dial: Dial,
     /// Each form's running script holds a copy.
     pub(super) forms_at_work: Rc<()>,
@@ -234,6 +242,7 @@ pub struct DatabaseView {
     pub(super) databases: Databases,
     pub(super) names: AllNames,
     pub(super) library: Library,
+    pub(super) search: CodeSearch,
     /// The Copy button says so for a moment, until the task ends.
     pub(super) just_copied: bool,
     pub(super) copied: Option<Task<()>>,
@@ -273,8 +282,9 @@ impl DatabaseView {
             active: 0,
             next_query: 1,
             diagrams: Vec::new(),
-            shown_diagram: None,
-            next_diagram: 0,
+            designs: Vec::new(),
+            shown_page: None,
+            next_page: 0,
             dial: Rc::new(Driver::connect),
             forms_at_work: Rc::default(),
             share: 0.5,
@@ -282,6 +292,7 @@ impl DatabaseView {
             databases: Databases::new(window, cx),
             names: AllNames::default(),
             library,
+            search: CodeSearch::new(window, cx),
             just_copied: false,
             copied: None,
             picker: None,
@@ -323,8 +334,8 @@ impl DatabaseView {
             if !self.focus.contains_focused(window, cx) {
                 self.focus.focus(window, cx);
             }
-        } else if self.shown_diagram.is_some() {
-            self.focus_diagram(window, cx);
+        } else if self.shown_page.is_some() {
+            self.focus_page(window, cx);
         } else {
             let editor = self.query().script.editor.clone();
             editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -344,6 +355,7 @@ impl DatabaseView {
             transactions: count(|query| query.open_transaction),
             unsaved: count(|query| query.script.unsaved),
             changes: self.changes(cx),
+            designs: self.designs.iter().filter(|d| d.is_changed()).count(),
         }
     }
 
@@ -582,6 +594,9 @@ impl DatabaseView {
         if self.changes(cx) > 0 {
             lines.push(t(LOST_CHANGES));
         }
+        if self.designs.iter().any(TableDesign::is_changed) {
+            lines.push(t(LOST_DESIGN));
+        }
         lines
     }
 
@@ -612,8 +627,10 @@ impl DatabaseView {
         self.link = Link::Off;
         self.close_explorer();
         self.keep_stopped(None, window, cx);
+        self.search.clear();
         self.diagrams.clear();
-        self.shown_diagram = None;
+        self.designs.clear();
+        self.shown_page = None;
         for query in &mut self.queries {
             query.disconnect();
             query.results.stop_editing(cx);
@@ -756,6 +773,7 @@ impl Render for DatabaseView {
         self.explorer.sync_language(window, cx);
         self.databases.sync_language(window, cx);
         self.library.sync_language(window, cx);
+        self.search.sync_language(window, cx);
         self.draw_diagrams(window, cx);
         if let Some(filter) = self.query_mut().results.filter() {
             filter.sync_language(window, cx);

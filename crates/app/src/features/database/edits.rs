@@ -33,7 +33,7 @@ mod compose;
 #[cfg(test)]
 mod tests;
 
-pub(super) use bar::mark;
+pub(super) use bar::{line, mark};
 pub(super) use cell::{
     KeepAndDown, KeepAndLeft, KeepAndNext, KeepAndPrevious, KeepAndRight, KeepAndUp, Typing,
     bind_keys, read_only,
@@ -94,7 +94,7 @@ impl Edits {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tone {
+pub(super) enum Tone {
     Quiet,
     Good,
     Warning,
@@ -103,8 +103,8 @@ enum Tone {
 
 /// What there is to say about the changes, until something else is.
 pub(super) struct Note {
-    text: String,
-    tone: Tone,
+    pub(super) text: String,
+    pub(super) tone: Tone,
 }
 
 /// Whether the grid has what the server has.
@@ -258,14 +258,14 @@ pub(super) fn check_database(now: &str, database: &str) -> Result<(), String> {
 }
 
 /// A connection for one question or two.
-struct Apart {
+pub(super) struct Apart {
     driver: Driver,
     events: Receiver<Event>,
     database: String,
 }
 
 impl Apart {
-    fn open(origin: &Origin, database: &str) -> Self {
+    pub(super) fn open(origin: &Origin, database: &str) -> Self {
         let (driver, events) = origin.at(database).dial();
         Self {
             driver,
@@ -275,7 +275,7 @@ impl Apart {
     }
 
     /// Wait until it is where it should.
-    async fn ready(&self) -> Result<(), String> {
+    pub(super) async fn ready(&self) -> Result<(), String> {
         match self.events.recv().await {
             Ok(Event::Connected(session)) => check_database(&session.database, &self.database),
             Ok(Event::Refused(problem) | Event::Lost(problem)) => Err(problem.detail),
@@ -283,7 +283,7 @@ impl Apart {
         }
     }
 
-    async fn ask(&self, sql: String) -> Result<ResultSet, String> {
+    pub(super) async fn ask(&self, sql: String) -> Result<ResultSet, String> {
         match self.driver.query(sql).recv().await {
             Ok(Ok(set)) => Ok(set),
             Ok(Err(message)) => Err(message.text),

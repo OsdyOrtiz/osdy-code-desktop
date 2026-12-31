@@ -6,6 +6,7 @@
 mod backup;
 mod changes;
 mod create_database;
+mod design;
 mod fields;
 mod login;
 mod permissions;
@@ -22,6 +23,7 @@ use gpui_kit::{Context, Window};
 use self::backup::Backup;
 pub(super) use self::changes::{RowChanges, open_changes};
 use self::create_database::CreateDatabase;
+pub(super) use self::design::open_design_changes;
 use self::login::{CreateLogin, Login};
 use self::permissions::Permissions;
 use self::restore::Restore;
