@@ -111,103 +111,120 @@ fn work(what: Work) -> &'static str {
     }
 }
 
-pub(in super::super) fn warning(what: &Warning) -> String {
-    let of = |text: &'static str, column: &str| t(text).replace("{column}", column);
-    let change = |text, column: &str, from: &str, to: &str| {
-        of(text, column).replace("{from}", from).replace("{to}", to)
-    };
+/// The column it is about.
+pub(in super::super) fn column_of(what: &Warning) -> Option<&str> {
+    match what {
+        Warning::Fixed { column, .. }
+        | Warning::NoConversion { column, .. }
+        | Warning::HeldBy { column, .. }
+        | Warning::NeedsDefault { column, .. }
+        | Warning::Drops { column, .. }
+        | Warning::ChangesValues { column, .. }
+        | Warning::MayNotFit { column, .. }
+        | Warning::ReadsDates { column }
+        | Warning::Renames { column, .. }
+        | Warning::ForbidsNull { column }
+        | Warning::FillsNulls { column, .. }
+        | Warning::RemovesDefault { column, .. }
+        | Warning::DefaultForNewRows { column }
+        | Warning::Does { column, .. } => Some(column),
+        Warning::Table(_)
+        | Warning::TableHeldBy(_)
+        | Warning::RenamesTable { .. }
+        | Warning::Rebuilds(_)
+        | Warning::Follows(_)
+        | Warning::Locks { .. } => None,
+    }
+}
+
+/// What the whole of it takes, and the columns that make it take that.
+pub(in super::super) fn cost(
+    rows: Option<u64>,
+    kilobytes: Option<u64>,
+    what: Work,
+    columns: &[&str],
+) -> String {
+    let mut text = t("Nobody else can use the table until it ends.").to_owned();
+    if let Some(rows) = rows {
+        let about = match kilobytes {
+            Some(kilobytes) => {
+                t("It has about {rows} rows and takes {size}.").replace("{size}", &size(kilobytes))
+            }
+            None => t("It has about {rows} rows.").to_owned(),
+        };
+        text = format!("{text} {}", about.replace("{rows}", &grouped(rows)));
+    }
+    text = format!("{text} {}", t(work(what)));
+    if !columns.is_empty() {
+        let why = t("It is because of {columns}.").replace("{columns}", &columns.join(", "));
+        text = format!("{text} {why}");
+    }
+    text
+}
+
+pub(super) fn warning(what: &Warning) -> String {
+    let column = column_of(what).unwrap_or_default();
+    template(what).replacen("{column}", column, 1)
+}
+
+/// What it says, with `{column}` where its column's name goes.
+pub(in super::super) fn template(what: &Warning) -> String {
+    let change = |text, from: &str, to: &str| t(text).replace("{from}", from).replace("{to}", to);
     match what {
         Warning::Table(what) => table(*what).into(),
-        Warning::Fixed { column, why } => of(fixed(*why), column),
-        Warning::NoConversion { column, from, to } => change(
+        Warning::Fixed { why, .. } => t(fixed(*why)).to_owned(),
+        Warning::NoConversion { from, to, .. } => change(
             "{column}: the server doesn't turn a {from} into a {to}.",
-            column,
             from,
             to,
         ),
-        Warning::HeldBy { column, by } => {
+        Warning::HeldBy { by, .. } => {
             let text = "These depend on {column} and would have to go or couldn't be put back: {list}.";
-            of(text, column).replace("{list}", &dependents(by))
+            t(text).replace("{list}", &dependents(by))
         }
         Warning::TableHeldBy(by) => {
             t("These need the table's name: {list}.").replace("{list}", &dependents(by))
         }
-        Warning::NeedsDefault { column, rows } => {
+        Warning::NeedsDefault { rows, .. } => {
             match rows {
-                Some(rows) => of(
-                    "{column} doesn't take NULL and the table has about {rows} rows: it needs a default to give them.",
-                    column,
-                )
+                Some(rows) => t("{column} doesn't take NULL and the table has about {rows} rows: it needs a default to give them.")
                 .replace("{rows}", &grouped(*rows)),
-                None => of(
-                    "{column} doesn't take NULL and the table may have rows: it needs a default to give them.",
-                    column,
-                ),
+                None => t("{column} doesn't take NULL and the table may have rows: it needs a default to give them.").to_owned(),
             }
         }
         Warning::Drops {
-            column,
-            computed: false,
-        } => of("Everything {column} holds is deleted. There is no undo.", column),
+            computed: false, ..
+        } => t("Everything {column} holds is deleted. There is no undo.").to_owned(),
         Warning::Drops {
-            column,
-            computed: true,
-        } => of(
-            "{column} is dropped. It was calculated, so no data goes with it.",
-            column,
-        ),
-        Warning::ChangesValues { column, from, to } => change(
+            computed: true, ..
+        } => t("{column} is dropped. It was calculated, so no data goes with it.").to_owned(),
+        Warning::ChangesValues { from, to, .. } => change(
             "{column}, from {from} to {to}: the server may keep something other than what was there, rounded or without a part, and says nothing.",
-            column,
             from,
             to,
         ),
-        Warning::MayNotFit { column, from, to } => change(
+        Warning::MayNotFit { from, to, .. } => change(
             "{column}, from {from} to {to}: with one value that doesn't fit, the server refuses and nothing changes.",
-            column,
             from,
             to,
         ),
-        Warning::ReadsDates { column } => of(
-            "{column}: dates written as text are read in the order of the login's language: 03/04 can be two dates.",
-            column,
-        ),
-        Warning::Renames { column, to } => of(
-            "{column} becomes {to}: the procedures, views, reports and applications that say the old name break. None of them is changed.",
-            column,
-        )
+        Warning::ReadsDates { .. } => t("{column}: dates written as text are read in the order of the login's language: 03/04 can be two dates.").to_owned(),
+        Warning::Renames { to, .. } => t("{column} becomes {to}: the procedures, views, reports and applications that say the old name break. None of them is changed.")
         .replace("{to}", to),
         Warning::RenamesTable { to } => t(
             "The table becomes {to}: the procedures, views, reports and applications that say the old name break. None of them is changed.",
         )
         .replace("{to}", to),
-        Warning::ForbidsNull { column } => of(
-            "{column} stops taking NULL: with one row that has it, the server refuses and nothing changes.",
-            column,
-        ),
-        Warning::FillsNulls { column, value } => of(
-            "The rows with NULL in {column} get {value}, and then nobody can tell which they were. The table's UPDATE triggers run.",
-            column,
-        )
+        Warning::ForbidsNull { .. } => t("{column} stops taking NULL: with one row that has it, the server refuses and nothing changes.").to_owned(),
+        Warning::FillsNulls { value, .. } => t("The rows with NULL in {column} get {value}, and then nobody can tell which they were. The table's UPDATE triggers run.")
         .replace("{value}", value),
         Warning::RemovesDefault {
-            column,
-            nullable: true,
-        } => of(
-            "{column} is left without a default: an INSERT that doesn't give it leaves NULL.",
-            column,
-        ),
+            nullable: true, ..
+        } => t("{column} is left without a default: an INSERT that doesn't give it leaves NULL.").to_owned(),
         Warning::RemovesDefault {
-            column,
-            nullable: false,
-        } => of(
-            "{column} is left without a default: an INSERT that doesn't give it fails.",
-            column,
-        ),
-        Warning::DefaultForNewRows { column } => of(
-            "The default of {column} is only for the rows added from now on.",
-            column,
-        ),
+            nullable: false, ..
+        } => t("{column} is left without a default: an INSERT that doesn't give it fails.").to_owned(),
+        Warning::DefaultForNewRows { .. } => t("The default of {column} is only for the rows added from now on.").to_owned(),
         Warning::Rebuilds(what) => t(
             "Taken away and made again, which reads the table: {list}.",
         )
@@ -219,25 +236,12 @@ pub(in super::super) fn warning(what: &Warning) -> String {
         Warning::Follows(_) => {
             t("The change also reaches the replication's subscribers.").into()
         }
-        Warning::Does { column, work: what } => format!("{column}: {}", t(work(*what))),
+        Warning::Does { work: what, .. } => format!("{{column}}: {}", t(work(*what))),
         Warning::Locks {
             rows,
             kilobytes,
-            work: what,
-        } => {
-            let mut text = t("Nobody else can use the table until it ends.").to_owned();
-            if let Some(rows) = rows {
-                let about = t("It has about {rows} rows.").replace("{rows}", &grouped(*rows));
-                let about = match kilobytes {
-                    Some(size_of) => t("It has about {rows} rows and takes {size}.")
-                        .replace("{rows}", &grouped(*rows))
-                        .replace("{size}", &size(*size_of)),
-                    None => about,
-                };
-                text = format!("{text} {about}");
-            }
-            format!("{text} {}", t(work(*what)))
-        }
+            work,
+        } => cost(*rows, *kilobytes, *work, &[]),
     }
 }
 

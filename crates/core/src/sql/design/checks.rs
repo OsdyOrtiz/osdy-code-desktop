@@ -2,8 +2,8 @@
 //! refuse or spoil. They only read.
 
 use super::changes::{Base, Size};
-use super::warnings::{Altered, Family, family, unicode};
-use super::{Changes, Design, Severity};
+use super::warnings::{Altered, Family, altered, family, unicode};
+use super::{Changes, Design, Severity, Warning, warnings};
 use crate::sql::results::ResultSet;
 use crate::sql::table_script::cell;
 use crate::sql::{ident, qualified};
@@ -63,6 +63,62 @@ impl Finding {
             Meaning::Changes | Meaning::Blank => Severity::LosesData,
         }
     }
+}
+
+impl Finding {
+    /// Whether the server refuses the change because of it, and changes nothing.
+    pub fn refuses(&self) -> bool {
+        self.severity() == Severity::Careful
+    }
+}
+
+/// The [`warnings`] that `findings` don't answer better, as of when the data was
+/// read: rows can change before the script runs. That values may change goes
+/// only when a look at all of them found none that does; that they may not fit,
+/// or be `NULL`, also when some was counted.
+pub fn unanswered(design: &Design, changes: &Changes, findings: &[Finding]) -> Vec<Warning> {
+    let altered = altered(design, changes);
+    let answered = |warning: &Warning| {
+        let (Warning::ChangesValues { column, .. }
+        | Warning::MayNotFit { column, .. }
+        | Warning::ForbidsNull { column }) = warning
+        else {
+            return false;
+        };
+        let of = |meaning: fn(&Meaning) -> bool| {
+            let of_column = findings.iter().filter(|one| one.column == *column);
+            of_column.filter(move |one| meaning(&one.meaning))
+        };
+        let none = |meaning| of(meaning).any(|one| one.whole && one.count == 0);
+        let some = |meaning| of(meaning).any(|one| one.count > 0);
+        let null = |of: &Meaning| *of == Meaning::Null;
+        let long = |of: &Meaning| matches!(of, Meaning::TooLong(_));
+        let other = |of: &Meaning| *of == Meaning::DoesNotConvert;
+        if matches!(warning, Warning::ForbidsNull { .. }) {
+            return none(null) || some(null);
+        }
+        let mut changed = altered.iter();
+        let Some(altered) = changed.find(|altered| altered.column.name == *column) else {
+            return false;
+        };
+        let Some(conversion) = &altered.conversion else {
+            return false;
+        };
+        match warning {
+            Warning::ChangesValues { .. } => {
+                let bases = altered.column.declared.base.zip(altered.to.base);
+                let all = bases.is_some_and(|(from, to)| finds_all(from, to));
+                (!conversion.changes || all && none(|of| *of == Meaning::Changes))
+                    && (!conversion.blank || none(|of| *of == Meaning::Blank))
+            }
+            _ => {
+                let fits = (!conversion.cuts || none(long)) && (!conversion.fails || none(other));
+                fits || some(long) || some(other)
+            }
+        }
+    };
+    let found = warnings(design, changes).into_iter();
+    found.filter(|warning| !answered(warning)).collect()
 }
 
 impl Check {
@@ -190,6 +246,15 @@ fn text_length(column: &str, from: Base, to: Base) -> String {
         };
         format!("DATALENGTH(CONVERT({bare}(max), {value}))")
     }
+}
+
+/// Whether [`differs`] sees every value that changes. Not a text it can't read
+/// as the wider type it compares with, nor the thousandths of a `datetime`.
+fn finds_all(from: Base, to: Base) -> bool {
+    !matches!(
+        (family(from), family(to)),
+        (Family::Text, Family::Exact | Family::Moment)
+    )
 }
 
 /// The condition for a value to come out as something else: by going there and

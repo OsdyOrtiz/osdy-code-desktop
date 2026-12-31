@@ -25,8 +25,9 @@ use crate::shared::ui;
 
 /// In px at 100 %.
 const ROW: f32 = 32.;
-/// Under this the grid scrolls sideways.
-const LEAST: f32 = 600.;
+/// Under this the grid scrolls sideways, without the rows' actions.
+const LEAST: f32 = 566.;
+const HEAD: f32 = 26.;
 const MARK: f32 = 26.;
 const NULL: f32 = 48.;
 const ABOUT: f32 = 118.;
@@ -40,6 +41,12 @@ fn wide(width: f32) -> Div {
 
 fn share(grow: f32) -> Div {
     div().flex_basis(px(0.)).flex_grow(grow).min_w_0()
+}
+
+fn is_changed(design: &TableDesign, line: Line) -> bool {
+    let fields = [Field::Name, Field::Type, Field::Null, Field::Default];
+    let mut cells = fields.into_iter().map(|field| Cell { line, field });
+    cells.any(|cell| design.is_cell_changed(cell))
 }
 
 impl DatabaseView {
@@ -221,7 +228,7 @@ impl DatabaseView {
         let count = found.columns.len() + design.changes.added().count();
         let head = h_flex()
             .flex_none()
-            .h(rems(26. / 16.))
+            .h(rems(HEAD / 16.))
             .px_1()
             .gap_1()
             .text_xs()
@@ -231,43 +238,65 @@ impl DatabaseView {
             .child(share(1.1).px_2().child(t("Type")))
             .child(wide(NULL).text_center().child("NULL"))
             .child(share(1.).px_2().truncate().child(t("Default value")))
-            .child(wide(ABOUT))
-            .child(wide(ACTS));
+            .child(wide(ABOUT));
         let rows = uniform_list(
             "database-design-rows",
             count,
             cx.processor(|this, range: Range<usize>, _, cx| this.render_design_rows(range, cx)),
         );
+        // On the same scroll as the rows, but never out of view.
+        let acts = uniform_list(
+            "database-design-acts",
+            count,
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let Some(design) = this.design() else {
+                    return Vec::new();
+                };
+                let lines = design.lines().into_iter().enumerate();
+                let lines = lines.skip(range.start).take(range.len());
+                lines
+                    .map(|(at, line)| this.render_design_act(design, at, line, cx))
+                    .collect()
+            }),
+        );
+        let columns = div()
+            .id("database-design-across")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_x_scroll()
+            .child(
+                v_flex()
+                    .size_full()
+                    .min_w(rems(LEAST / 16.))
+                    .child(head)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(rows.size_full().track_scroll(&design.scroll)),
+                    ),
+            );
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .mx_3()
             .mb_3()
+            .px_1()
+            .pt_1()
+            .flex()
             .rounded_lg()
             .overflow_hidden()
             .bg(ui::popover_bg())
+            .child(columns)
             .child(
-                div()
-                    .id("database-design-across")
-                    .size_full()
-                    .overflow_x_scroll()
-                    .child(
-                        v_flex()
-                            .size_full()
-                            .min_w(rems(LEAST / 16.))
-                            .px_1()
-                            .pt_1()
-                            .child(head)
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .child(rows.size_full().track_scroll(&design.scroll))
-                                    .vertical_scrollbar(&design.scroll),
-                            ),
-                    ),
+                wide(ACTS)
+                    .h_full()
+                    .pt(rems(HEAD / 16.))
+                    .child(acts.size_full().track_scroll(&design.scroll)),
             )
+            .vertical_scrollbar(&design.scroll)
     }
 
     fn render_design_rows(
@@ -299,11 +328,7 @@ impl DatabaseView {
         let dropped = design.is_dropped(line);
         let added = matches!(line, Line::Added(_));
         let cell = |field| Cell { line, field };
-        let fields = [Field::Name, Field::Type, Field::Null, Field::Default];
-        let changed = fields
-            .into_iter()
-            .any(|field| design.is_cell_changed(cell(field)));
-        let mark = match (added, dropped, changed) {
+        let mark = match (added, dropped, is_changed(design, line)) {
             (true, ..) => Some((IconName::Plus, ui::success(), "New column")),
             (_, true, _) => Some((IconName::Trash, ui::danger(), "This column is dropped")),
             (_, _, true) => Some((IconName::Pencil, ui::accent(), "Changed column")),
@@ -316,21 +341,6 @@ impl DatabaseView {
                 .child(Icon::new(icon).xsmall().text_color(tone))
                 .tooltip(move |window, cx| ui::tooltip(t(tip)).build(window, cx))
         });
-        let undo = changed || dropped;
-        let act = if undo {
-            self.render_undo(line, "database-design-undo", cx)
-        } else {
-            let lock = design.drop_lock(line);
-            Button::new("drop")
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(IconName::Trash))
-                .disabled(lock.is_some() || !design.can_change())
-                .tooltip(lock.unwrap_or_else(|| t("Drop this column").into()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.drop_in_design(line, window, cx);
-                }))
-        };
         h_flex()
             .id(("database-design-row", at))
             .debug_selector(move || format!("database-design-row-{at}"))
@@ -360,11 +370,37 @@ impl DatabaseView {
                     .child(div().flex_1())
                     .children(self.render_dependents(design, line, at)),
             )
-            .child(
-                wide(ACTS)
-                    .debug_selector(move || format!("database-design-act-{at}"))
-                    .child(act),
-            )
+    }
+
+    /// Undo what a row has, or else drop its column.
+    fn render_design_act(
+        &self,
+        design: &TableDesign,
+        at: usize,
+        line: Line,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let act = if is_changed(design, line) || design.is_dropped(line) {
+            self.render_undo(line, "database-design-undo", cx)
+        } else {
+            let lock = design.drop_lock(line);
+            Button::new("drop")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::Trash))
+                .disabled(lock.is_some() || !design.can_change())
+                .tooltip(lock.unwrap_or_else(|| t("Drop this column").into()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.drop_in_design(line, window, cx);
+                }))
+        };
+        h_flex()
+            .id(("database-design-act", at))
+            .debug_selector(move || format!("database-design-act-{at}"))
+            .w_full()
+            .h(rems(ROW / 16.))
+            .justify_center()
+            .child(act)
     }
 
     fn render_undo(&self, line: Line, id: &'static str, cx: &mut Context<Self>) -> Button {

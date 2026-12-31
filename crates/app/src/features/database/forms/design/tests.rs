@@ -12,7 +12,7 @@ use gentle_core::sql::rows::WRITTEN;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use gpui_kit::{Context, Entity, TestAppContext, VisualTestContext, WeakEntity, Window};
 
-use super::{DesignChanges, Look, Runner, open_on};
+use super::{DesignChanges, Group, Item, Look, Runner, open_on};
 use crate::features::database::design::tests::{on, read};
 use crate::features::database::driver::{Asked, Event, Message, OnError};
 use crate::features::database::query::tests::{Dialed, ended, start};
@@ -94,7 +94,12 @@ impl Review {
         self.runner
             .read_with(cx, |runner, _| {
                 let looks = runner.form.looks.iter();
-                looks.map(|look: &Look| runner.form.words(look)).collect()
+                looks
+                    .map(|look: &Look| {
+                        let column = &look.check.for_column;
+                        runner.form.words(look).replacen("{column}", column, 1)
+                    })
+                    .collect()
             })
             .unwrap()
     }
@@ -103,6 +108,21 @@ impl Review {
         self.runner
             .read_with(cx, |runner, _| {
                 runner.form.looks.iter().map(Look::severity).collect()
+            })
+            .unwrap()
+    }
+
+    /// What is said, in order: its group, its column and its text.
+    fn items(&self, cx: &VisualTestContext) -> Vec<(Group, String, String)> {
+        self.runner
+            .read_with(cx, |runner, _| {
+                let items = runner.form.items().into_iter();
+                let item = |item: Item| {
+                    let column = item.column.unwrap_or_default();
+                    let text = item.text.replacen("{column}", &column, 1);
+                    (item.group, column, text)
+                };
+                items.map(item).collect()
             })
             .unwrap()
     }
@@ -164,10 +184,7 @@ fn the_data_is_looked_at_and_what_was_found_is_said(cx: &mut TestAppContext) {
     review.tell(cx, "longest", Ok(&["142", "35"]));
     assert_eq!(
         review.says(cx),
-        [
-            "nombre: 142 values are longer than 20 characters; the longest has 35. \
-             The server would refuse the change, and nothing would be written."
-        ]
+        ["nombre: 142 values are longer than 20 characters; the longest has 35."]
     );
     assert!(!shown(cx, "database-design-looking"));
     assert!(review.data.as_ref().unwrap().events.is_closed());
@@ -184,7 +201,7 @@ fn nothing_found_is_only_said_of_what_was_all_looked_at(cx: &mut TestAppContext)
     review.tell(cx, "longest", Ok(&["0", "12"]));
     assert_eq!(
         review.says(cx),
-        ["nombre: no value is longer than 20 characters."]
+        ["nombre: no value was longer than 20 characters when it was checked."]
     );
     review
         .runner
@@ -329,11 +346,12 @@ fn the_rows_with_null_are_only_filled_when_asked(cx: &mut TestAppContext) {
     review.data.as_ref().unwrap().answer(cx, [on("master")]);
     review.tell(cx, "IS NULL", Ok(&["3"]));
     assert!(!review.script(cx).0.contains("UPDATE"));
-    assert!(review.says(cx)[0].contains("refuse"));
+    assert!(shown(cx, "database-design-refused"));
     click(cx, "database-design-fill-1");
     let (text, missing) = review.script(cx);
     assert!(text.contains("UPDATE") && missing.is_none(), "{text}");
     assert_eq!(review.says(cx), ["nombre: 3 rows have NULL."]);
+    assert!(!shown(cx, "database-design-refused"));
     click(cx, "database-design-fill-1");
     assert!(!review.script(cx).0.contains("UPDATE"));
 }
@@ -376,4 +394,102 @@ fn the_script_does_not_run_on_another_database(cx: &mut TestAppContext) {
     assert!(shown(cx, "database-form-gone"));
     click(cx, "database-form-run");
     assert!(own.sent.next().is_none());
+}
+
+/// Shorter, in bytes and without `NULL`; with another name, too.
+fn squeeze(design: &Design, changes: &mut Changes) {
+    changes.set_type(design, NOMBRE, valid_type("varchar(20)", &[]).unwrap());
+    changes.set_nullable(design, NOMBRE, false);
+    changes.rename(design, NOMBRE, "otro");
+}
+
+#[gpui_kit::test]
+fn what_the_data_answered_is_not_warned_about_too(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = start(cx, &temp);
+    let mut review = review(&view, cx, &dialed, squeeze);
+    assert!(shown(cx, "database-design-loses"));
+    // Nobody is asked for a name that may not be needed.
+    assert!(!shown(cx, "Type the table's name to confirm"));
+    review.data.as_ref().unwrap().answer(cx, [on("master")]);
+    review.tell(cx, "IS NULL", Ok(&["0"]));
+    review.tell(cx, "longest", Ok(&["0", "9"]));
+    review.tell(cx, "varbinary", Ok(&["0"]));
+    let items = review.items(cx);
+    assert!(
+        items.iter().all(|item| item.0 >= Group::Careful),
+        "{items:?}"
+    );
+    let has = |text: &str| items.iter().filter(|item| item.2.contains(text)).count();
+    assert_eq!(
+        (has("may keep something other"), has("doesn't fit")),
+        (0, 0)
+    );
+    assert_eq!(
+        (has("stops taking NULL"), has("when it was checked")),
+        (0, 3)
+    );
+    assert_eq!(review.script(cx).1, None, "and it takes no name");
+    click(cx, "database-form-close");
+}
+
+#[gpui_kit::test]
+fn a_refusal_is_said_first_and_what_it_takes_once(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = start(cx, &temp);
+    let mut review = review(&view, cx, &dialed, |design, changes| {
+        squeeze(design, changes);
+        changes.set_type(design, ID, valid_type("bigint", &[]).unwrap());
+    });
+    review.data.as_ref().unwrap().answer(cx, [on("master")]);
+    review.tell(cx, "IS NULL", Ok(&["7"]));
+    review.tell(cx, "longest", Ok(&["142", "35"]));
+    review.tell(cx, "varbinary", Ok(&["2"]));
+    let items = review.items(cx);
+    let refused = items.iter().filter(|item| item.0 == Group::Refused);
+    let refused: Vec<_> = refused.map(|item| &*item.2).collect();
+    assert_eq!(
+        refused,
+        [
+            "nombre: 7 rows have NULL.",
+            "nombre: 142 values are longer than 20 bytes; the longest has 35.",
+        ]
+    );
+    assert_eq!(items[0].0, Group::Refused);
+    let has = |text: &str| items.iter().filter(|item| item.2.contains(text)).count();
+    assert_eq!((has("doesn't fit"), has("stops taking NULL")), (0, 0));
+    // The loss that was found keeps its warning, and the name.
+    assert_eq!(
+        (
+            has("may keep something other"),
+            has("kept as something else")
+        ),
+        (1, 1)
+    );
+    // What it does to the rows, once, and whose fault it is.
+    assert_eq!(has("writes every row again"), 1, "{items:?}");
+    let cost = items
+        .iter()
+        .find(|item| item.2.contains("writes every"))
+        .unwrap();
+    assert!(
+        cost.2.contains("12,000") && cost.2.contains("2 MB"),
+        "{}",
+        cost.2
+    );
+    assert!(cost.2.ends_with("because of nombre."), "{}", cost.2);
+    // Each column's things together, in the table's order.
+    for group in items.chunk_by(|a, b| a.0 == b.0) {
+        let mut columns: Vec<_> = group.iter().map(|item| &*item.1).collect();
+        columns.dedup();
+        let known = ["id", "nombre", ""];
+        let order: Vec<_> = known
+            .into_iter()
+            .filter(|name| columns.contains(name))
+            .collect();
+        assert_eq!(columns, order);
+    }
+    // Whoever wants to, can: nothing would be written.
+    confirm(cx, "clientes");
+    assert!(review.ran(cx).is_some());
 }

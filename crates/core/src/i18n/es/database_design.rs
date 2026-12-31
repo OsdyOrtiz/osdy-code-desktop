@@ -273,6 +273,13 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "It can't be done" => "No se puede hacer",
         "Data is lost" => "Se pierden datos",
+        "It is because of {columns}." => "Es por {columns}.",
+        "Leave room for at least {longest}, or shorten those values first." => {
+            "Deja lugar para al menos {longest}, o acorta antes esos valores."
+        }
+        "Correct those values first, or choose another type." => {
+            "Corrige antes esos valores, o elige otro tipo."
+        }
         "Careful" => "Cuidado",
         "Good to know" => "Para tener en cuenta",
         "Looking at the table's data…" => "Revisando los datos de la tabla…",
@@ -313,15 +320,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "{column}: {count} row has NULL." => "{column}: {count} fila tiene NULL.",
         "{column}: {count} rows have NULL." => "{column}: {count} filas tienen NULL.",
-        "{column}: no row has NULL." => "{column}: ninguna fila tiene NULL.",
+        "{column}: no row had NULL when it was checked." => {
+            "{column}: al revisar, ninguna fila tenía NULL."
+        }
         "{column}: {count} value is longer than {limit} characters; it has {longest}." => {
             "{column}: {count} valor pasa de {limit} caracteres; tiene {longest}."
         }
         "{column}: {count} values are longer than {limit} characters; the longest has {longest}." => {
             "{column}: {count} valores pasan de {limit} caracteres; el más largo tiene {longest}."
         }
-        "{column}: no value is longer than {limit} characters." => {
-            "{column}: ningún valor pasa de {limit} caracteres."
+        "{column}: no value was longer than {limit} characters when it was checked." => {
+            "{column}: al revisar, ningún valor pasaba de {limit} caracteres."
         }
         "{column}: {count} value is longer than {limit} bytes; it has {longest}." => {
             "{column}: {count} valor pasa de {limit} bytes; tiene {longest}."
@@ -329,8 +338,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{column}: {count} values are longer than {limit} bytes; the longest has {longest}." => {
             "{column}: {count} valores pasan de {limit} bytes; el más largo tiene {longest}."
         }
-        "{column}: no value is longer than {limit} bytes." => {
-            "{column}: ningún valor pasa de {limit} bytes."
+        "{column}: no value was longer than {limit} bytes when it was checked." => {
+            "{column}: al revisar, ningún valor pasaba de {limit} bytes."
         }
         "{column}: {count} value can't be a {type}." => {
             "{column}: {count} valor no puede ser {type}."
@@ -338,8 +347,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{column}: {count} values can't be a {type}." => {
             "{column}: {count} valores no pueden ser {type}."
         }
-        "{column}: every value can be a {type}." => {
-            "{column}: todos los valores pueden ser {type}."
+        "{column}: every value could be a {type} when it was checked." => {
+            "{column}: al revisar, todos los valores podían ser {type}."
         }
         "{column}: {count} value would be kept as something else in a {type}, and what it was is lost." => {
             "{column}: {count} valor se guardaría distinto en {type}, y se pierde lo que era."
@@ -347,8 +356,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{column}: {count} values would be kept as something else in a {type}, and what they were is lost." => {
             "{column}: {count} valores se guardarían distintos en {type}, y se pierde lo que eran."
         }
-        "{column}: every value stays the same as a {type}." => {
-            "{column}: todos los valores quedan igual en {type}."
+        "{column}: every value stayed the same as a {type} when it was checked." => {
+            "{column}: al revisar, todos los valores quedaban igual en {type}."
         }
         "{column}: {count} empty text would become 0 or 1900-01-01." => {
             "{column}: {count} texto vacío pasaría a ser 0 o 1900-01-01."
@@ -356,10 +365,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "{column}: {count} empty texts would become 0 or 1900-01-01." => {
             "{column}: {count} textos vacíos pasarían a ser 0 o 1900-01-01."
         }
-        "{column}: there are no empty texts." => "{column}: no hay textos vacíos.",
+        "{column}: there were no empty texts when it was checked." => {
+            "{column}: al revisar, no había textos vacíos."
+        }
         "{column}: nothing found" => "{column}: no se encontró nada",
-        "The server would refuse the change, and nothing would be written." => {
-            "El servidor se negaría al cambio, y no se escribiría nada."
+        "As it is, the server will refuse it, and nothing will be written" => {
+            "Así como está, el servidor lo va a rechazar, y no se escribirá nada"
         }
         "Only the first {rows} rows were looked at: there can be more in the rest." => {
             "Solo se revisaron las primeras {rows} filas: puede haber más en el resto."

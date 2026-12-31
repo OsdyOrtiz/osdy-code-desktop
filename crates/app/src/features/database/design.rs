@@ -31,7 +31,7 @@ mod words;
 
 pub(super) use cell::bind_keys;
 use cell::{Cell, Field, Line, Typing};
-pub(super) use words::{grouped, warning as say_warning};
+pub(super) use words::{column_of, cost, grouped, template};
 
 pub(super) const LOST_DESIGN: &str =
     "The changes to the design of a table that aren't made are lost.";

@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gentle_core::sql::design::{
-    Changes, Check, Design, Finding, Meaning, Problem, SCANNED, Severity, Warning, checks, script,
-    warnings,
+    Changes, Check, Design, Finding, Meaning, Problem, SCANNED, Severity, Warning, Work, checks,
+    script, unanswered, warnings,
 };
 use gentle_core::sql::library::Outcome;
 use gentle_core::sql::scripts::Secret;
@@ -21,7 +21,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::super::design::{grouped, say_warning};
+use super::super::design::{column_of, cost, grouped, template};
 use super::super::edits::Apart;
 use super::super::view::{DatabaseView, Origin};
 use super::fields::{check, field, line, text};
@@ -63,6 +63,54 @@ impl Look {
             Is::Found(finding) => Some(finding.severity()),
             Is::Failed(_) | Is::Stopped => Some(feared().severity()),
         }
+    }
+}
+
+/// How what was found is told, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Blocked,
+    /// The data says that the server won't do it.
+    Refused,
+    Loses,
+    Careful,
+    Info,
+}
+
+impl From<Severity> for Group {
+    fn from(severity: Severity) -> Self {
+        match severity {
+            Severity::Blocked => Self::Blocked,
+            Severity::LosesData => Self::Loses,
+            Severity::Careful => Self::Careful,
+            Severity::Info => Self::Info,
+        }
+    }
+}
+
+struct Item {
+    group: Group,
+    column: Option<String>,
+    /// With `{column}` where its name goes.
+    text: String,
+    /// The question to the data it answers.
+    look: Option<usize>,
+    /// A name that changes, to search where it is used.
+    renamed: Option<String>,
+}
+
+impl Item {
+    /// The column's name stands out.
+    fn render(&self) -> Div {
+        let around = (self.column.as_ref()).zip(self.text.split_once("{column}"));
+        let Some((column, (before, after))) = around else {
+            return line(self.text.clone(), ui::fg());
+        };
+        let name = before.len()..before.len() + column.len();
+        let text = StyledText::new(format!("{before}{column}{after}"));
+        let strong = HighlightStyle::from(FontWeight::SEMIBOLD);
+        let text = text.with_highlights([(name, strong)]);
+        div().text_xs().text_color(ui::fg()).child(text)
     }
 }
 
@@ -136,8 +184,90 @@ impl DesignChanges {
         }
     }
 
+    /// What the design says that the data hasn't said better.
+    fn known(&self) -> Vec<Warning> {
+        let findings = self.looks.iter().filter_map(|look| match &look.is {
+            Is::Found(finding) => Some(finding.clone()),
+            _ => None,
+        });
+        let findings: Vec<_> = findings.collect();
+        unanswered(&self.design, &self.changes, &findings)
+    }
+
+    /// All there is to say, by how serious it is and then by column.
+    fn items(&self) -> Vec<Item> {
+        let known = self.known();
+        let mut items = Vec::new();
+        for (at, look) in self.looks.iter().enumerate() {
+            let Some(severity) = look.severity() else {
+                continue;
+            };
+            let column = &look.check.for_column;
+            let mut group = Group::from(severity);
+            if let Is::Found(finding) = &look.is {
+                // Not all that could change was seen: the warning says it.
+                let still = |one: &Warning| matches!(one, Warning::ChangesValues { column: of, .. } if of == column);
+                let same = finding.meaning == Meaning::Changes && finding.count == 0;
+                if same && known.iter().any(still) {
+                    continue;
+                }
+                if finding.refuses() && !self.is_filled(look) {
+                    group = Group::Refused;
+                }
+            }
+            items.push(Item {
+                group,
+                column: Some(column.clone()),
+                text: self.words(look),
+                look: Some(at),
+                renamed: None,
+            });
+        }
+        for warning in &known {
+            let text = match warning {
+                // Said once, with what all of it takes.
+                Warning::Does { .. } => continue,
+                Warning::Locks {
+                    rows,
+                    kilobytes,
+                    work,
+                } => {
+                    let because = known.iter().filter_map(|one| match one {
+                        Warning::Does { column, work: of } if of == work => Some(&**column),
+                        _ => None,
+                    });
+                    let because: Vec<_> = because.filter(|_| *work != Work::Metadata).collect();
+                    cost(*rows, *kilobytes, *work, &because)
+                }
+                _ => template(warning),
+            };
+            items.push(Item {
+                group: warning.severity().into(),
+                column: column_of(warning).map(str::to_owned),
+                text,
+                look: None,
+                renamed: match warning {
+                    Warning::Renames { column, .. } => Some(column.clone()),
+                    Warning::RenamesTable { .. } => Some(self.design.table.clone()),
+                    _ => None,
+                },
+            });
+        }
+        items.sort_by_key(|item| (item.group, self.place(item.column.as_deref())));
+        items
+    }
+
+    /// Of a column, the new ones after; the table's own things go last.
+    fn place(&self, column: Option<&str>) -> usize {
+        let columns = self.design.columns.iter().map(|column| &*column.name);
+        let added = self.changes.added().map(|(_, column)| &*column.name);
+        let mut all = columns.chain(added);
+        let at = column.and_then(|column| all.position(|other| other == column));
+        at.unwrap_or(usize::MAX)
+    }
+
     fn has(&self, severity: Severity) -> bool {
-        let known = warnings(&self.design, &self.changes);
+        let known = self.known();
         known.iter().any(|warning| warning.severity() == severity)
             || (self.looks.iter()).any(|look| look.severity() == Some(severity))
     }
@@ -149,6 +279,14 @@ impl DesignChanges {
 
     fn fills(&self, column: usize) -> bool {
         (self.changes.edit(column)).is_some_and(|edit| edit.fill_nulls)
+    }
+
+    /// Whether it is about `NULL`s that get a value.
+    fn is_filled(&self, look: &Look) -> bool {
+        look.check.meaning == Meaning::Null
+            && self
+                .index(&look.check.for_column)
+                .is_some_and(|at| self.fills(at))
     }
 
     /// What the rows with `NULL` would get, if they were given the default.
@@ -177,7 +315,8 @@ impl DesignChanges {
         (to, characters)
     }
 
-    /// What a question looks for, as the words of its answer.
+    /// What a question looks for, as the words of its answer, with `{column}`
+    /// where the name goes.
     fn words(&self, look: &Look) -> String {
         let column = &look.check.for_column;
         let (to, characters) = self.becomes(column);
@@ -186,10 +325,7 @@ impl DesignChanges {
                 Meaning::TooLong(limit) => grouped(limit.into()),
                 _ => String::new(),
             };
-            t(text)
-                .replace("{column}", column)
-                .replace("{limit}", &limit)
-                .replace("{type}", &to)
+            t(text).replace("{limit}", &limit).replace("{type}", &to)
         };
         let finding = match &look.is {
             Is::Found(finding) => finding,
@@ -221,32 +357,32 @@ impl DesignChanges {
             (Meaning::Null, _) => (
                 "{column}: {count} row has NULL.",
                 "{column}: {count} rows have NULL.",
-                "{column}: no row has NULL.",
+                "{column}: no row had NULL when it was checked.",
             ),
             (Meaning::TooLong(_), true) => (
                 "{column}: {count} value is longer than {limit} characters; it has {longest}.",
                 "{column}: {count} values are longer than {limit} characters; the longest has {longest}.",
-                "{column}: no value is longer than {limit} characters.",
+                "{column}: no value was longer than {limit} characters when it was checked.",
             ),
             (Meaning::TooLong(_), false) => (
                 "{column}: {count} value is longer than {limit} bytes; it has {longest}.",
                 "{column}: {count} values are longer than {limit} bytes; the longest has {longest}.",
-                "{column}: no value is longer than {limit} bytes.",
+                "{column}: no value was longer than {limit} bytes when it was checked.",
             ),
             (Meaning::DoesNotConvert, _) => (
                 "{column}: {count} value can't be a {type}.",
                 "{column}: {count} values can't be a {type}.",
-                "{column}: every value can be a {type}.",
+                "{column}: every value could be a {type} when it was checked.",
             ),
             (Meaning::Changes, _) => (
                 "{column}: {count} value would be kept as something else in a {type}, and what it was is lost.",
                 "{column}: {count} values would be kept as something else in a {type}, and what they were is lost.",
-                "{column}: every value stays the same as a {type}.",
+                "{column}: every value stayed the same as a {type} when it was checked.",
             ),
             (Meaning::Blank, _) => (
                 "{column}: {count} empty text would become 0 or 1900-01-01.",
                 "{column}: {count} empty texts would become 0 or 1900-01-01.",
-                "{column}: there are no empty texts.",
+                "{column}: there were no empty texts when it was checked.",
             ),
         };
         let mut words = fill(match finding.count {
@@ -256,12 +392,6 @@ impl DesignChanges {
         })
         .replace("{count}", &grouped(finding.count))
         .replace("{longest}", &grouped(finding.longest.unwrap_or_default()));
-        let filled =
-            finding.meaning == Meaning::Null && self.index(column).is_some_and(|at| self.fills(at));
-        if finding.count > 0 && finding.severity() == Severity::Careful && !filled {
-            let refused = t("The server would refuse the change, and nothing would be written.");
-            words = format!("{words} {refused}");
-        }
         if !finding.whole {
             let text = match finding.count {
                 0 => fill("{column}: nothing found"),
@@ -273,6 +403,26 @@ impl DesignChanges {
                 format!("{text}. {}", only.replace("{rows}", &grouped(SCANNED))).replace("..", ".");
         }
         words
+    }
+
+    /// What to do about values the server won't take.
+    fn advice(&self, look: &Look) -> Option<String> {
+        let Is::Found(finding) = &look.is else {
+            return None;
+        };
+        if !finding.refuses() {
+            return None;
+        }
+        match finding.meaning {
+            Meaning::TooLong(_) => Some(
+                t("Leave room for at least {longest}, or shorten those values first.")
+                    .replace("{longest}", &grouped(finding.longest.unwrap_or_default())),
+            ),
+            Meaning::DoesNotConvert => {
+                Some(t("Correct those values first, or choose another type.").into())
+            }
+            _ => None,
+        }
     }
 
     /// The choice of giving the default to the rows with `NULL`.
@@ -301,13 +451,8 @@ impl DesignChanges {
     }
 
     /// The way to what still says a name that changes.
-    fn render_uses(&self, warning: &Warning, cx: &mut Context<Runner<Self>>) -> Option<Div> {
-        let old = match warning {
-            Warning::Renames { column, .. } => column,
-            Warning::RenamesTable { .. } => &self.design.table,
-            _ => return None,
-        };
-        let (database, old) = (self.design.database.clone(), old.clone());
+    fn render_uses(&self, old: &str, cx: &mut Context<Runner<Self>>) -> Div {
+        let (database, old) = (self.design.database.clone(), old.to_owned());
         let id = format!("database-design-uses-{old}");
         let selector = id.clone();
         let search = Button::new(SharedString::from(id))
@@ -324,66 +469,56 @@ impl DesignChanges {
                     cx,
                 );
             }));
-        Some(h_flex().child(search))
+        h_flex().child(search)
     }
 
-    /// What was found of a severity, the data's own first.
-    fn render_group(
-        &self,
-        severity: Severity,
-        known: &[Warning],
-        cx: &mut Context<Runner<Self>>,
-    ) -> Option<Div> {
-        let (icon, tone, title, selector) = match severity {
-            Severity::Blocked => (
+    fn render_group(&self, group: Group, items: &[Item], cx: &mut Context<Runner<Self>>) -> Div {
+        let (icon, tone, title, selector) = match group {
+            Group::Blocked => (
                 IconName::Ban,
                 ui::danger(),
                 "It can't be done",
                 "database-design-blocked",
             ),
-            Severity::LosesData => (
+            Group::Refused => (
+                IconName::CircleX,
+                ui::danger(),
+                "As it is, the server will refuse it, and nothing will be written",
+                "database-design-refused",
+            ),
+            Group::Loses => (
                 IconName::TriangleAlert,
                 ui::danger(),
                 "Data is lost",
                 "database-design-loses",
             ),
-            Severity::Careful => (
+            Group::Careful => (
                 IconName::CircleAlert,
                 ui::warning(),
                 "Careful",
                 "database-design-careful",
             ),
-            Severity::Info => (
+            Group::Info => (
                 IconName::Info,
                 ui::muted(),
                 "Good to know",
                 "database-design-info",
             ),
         };
-        let mut items = Vec::new();
-        for look in &self.looks {
-            if look.severity() == Some(severity) {
-                let item = v_flex().gap_1().child(line(self.words(look), ui::fg()));
-                items.push(item.children(self.render_fill(look, cx)));
-            }
-        }
-        for warning in known.iter().filter(|known| known.severity() == severity) {
-            // The data has answered that one.
-            let asked = |column: &String| {
-                let mut looks = self.looks.iter();
-                looks.any(|look| {
-                    look.check.meaning == Meaning::Null && look.check.for_column == *column
-                })
-            };
-            if matches!(warning, Warning::ForbidsNull { column } if asked(column)) {
-                continue;
-            }
-            let item = v_flex().gap_1().child(line(say_warning(warning), ui::fg()));
-            items.push(item.children(self.render_uses(warning, cx)));
-        }
-        if items.is_empty() {
-            return None;
-        }
+        let items: Vec<_> = (items.iter())
+            .map(|item| {
+                let look = item.look.map(|at| &self.looks[at]);
+                let advice = look.and_then(|look| self.advice(look));
+                let fill = look.and_then(|look| self.render_fill(look, cx));
+                let uses = item.renamed.as_ref().map(|old| self.render_uses(old, cx));
+                v_flex()
+                    .gap_1()
+                    .child(item.render())
+                    .children(advice.map(|text| line(text, ui::muted())))
+                    .children(fill)
+                    .children(uses)
+            })
+            .collect();
         let head = h_flex()
             .gap_1p5()
             .text_xs()
@@ -391,13 +526,11 @@ impl DesignChanges {
             .text_color(tone)
             .child(Icon::new(icon).xsmall())
             .child(t(title));
-        Some(
-            v_flex()
-                .debug_selector(move || selector.into())
-                .gap_1()
-                .child(head)
-                .child(v_flex().pl(rems(20. / 16.)).gap_1().children(items)),
-        )
+        v_flex()
+            .debug_selector(move || selector.into())
+            .gap_1()
+            .child(head)
+            .child(v_flex().pl(rems(20. / 16.)).gap_1().children(items))
     }
 
     fn render_looking(&self, cx: &mut Context<Runner<Self>>) -> Option<Div> {
@@ -421,7 +554,13 @@ impl DesignChanges {
             .child(Spinner::new().xsmall())
             .child(div().flex_1().child(t("Looking at the table's data…")))
             .child(stop);
-        let waiting = waiting.map(|look| line(self.words(look), ui::muted()));
+        let waiting = waiting.map(|look| {
+            let words = self.words(look);
+            line(
+                words.replacen("{column}", &look.check.for_column, 1),
+                ui::muted(),
+            )
+        });
         Some(
             v_flex()
                 .debug_selector(|| "database-design-looking".into())
@@ -549,19 +688,14 @@ impl Page for DesignChanges {
         if form.made {
             return head;
         }
-        let known = warnings(&form.design, &form.changes);
-        let groups = [
-            Severity::Blocked,
-            Severity::LosesData,
-            Severity::Careful,
-            Severity::Info,
-        ];
-        let asks = form.has(Severity::LosesData) && !form.has(Severity::Blocked);
+        // Not while the data may still say that nothing is lost.
+        let asks =
+            form.has(Severity::LosesData) && !form.has(Severity::Blocked) && !form.is_looking();
         let mut found = Vec::new();
-        for severity in groups {
-            found.extend(form.render_group(severity, &known, cx));
+        for items in form.items().chunk_by(|a, b| a.group == b.group) {
+            found.push(form.render_group(items[0].group, items, cx));
             // Under what is lost: the rest may not fit on the screen.
-            if severity == Severity::LosesData && asks {
+            if items[0].group == Group::Loses && asks {
                 found.push(field(
                     "Type the table's name to confirm",
                     &form.confirmed,

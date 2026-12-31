@@ -1636,3 +1636,93 @@ fn the_query_asks_for_one_table_and_works_on_old_servers() {
         assert_eq!(sql.matches(name).count(), 2, "{name}");
     }
 }
+
+fn finding(column: usize, meaning: Meaning, count: u64, whole: bool) -> Finding {
+    Finding {
+        column: ["Id", "Name", "Age"][column].into(),
+        meaning,
+        count,
+        longest: matches!(meaning, Meaning::TooLong(_)).then_some(count),
+        whole,
+    }
+}
+
+/// Whether the change of values is still warned about, that one may not fit,
+/// and that `NULL` is refused.
+fn left(design: &Design, changes: &Changes, findings: &[Finding]) -> [bool; 3] {
+    let left = unanswered(design, changes, findings);
+    let has = |is: fn(&Warning) -> bool| left.iter().any(is);
+    [
+        has(|one| matches!(one, Warning::ChangesValues { .. })),
+        has(|one| matches!(one, Warning::MayNotFit { .. })),
+        has(|one| matches!(one, Warning::ForbidsNull { .. })),
+    ]
+}
+
+#[test]
+fn only_a_whole_answer_without_losses_takes_the_place_of_a_warning() {
+    let design = with(vec![]);
+    let changes = changes(&design, |design, changes| {
+        changes.set_type(design, NAME, kind("varchar(20)"));
+        changes.set_nullable(design, NAME, false);
+    });
+    let answer = |meaning, count, whole| [finding(NAME, meaning, count, whole)];
+    let long = Meaning::TooLong(20);
+    for (findings, still) in [
+        (vec![], [true; 3]),
+        (
+            answer(Meaning::Changes, 0, true).into(),
+            [false, true, true],
+        ),
+        (answer(Meaning::Changes, 0, false).into(), [true; 3]),
+        (answer(Meaning::Changes, 2, true).into(), [true; 3]),
+        // Of values that don't fit, one is enough to know.
+        (answer(long, 0, true).into(), [true, false, true]),
+        (answer(long, 0, false).into(), [true; 3]),
+        (answer(long, 142, false).into(), [true, false, true]),
+        (answer(Meaning::Null, 0, true).into(), [true, true, false]),
+        (answer(Meaning::Null, 0, false).into(), [true; 3]),
+        (answer(Meaning::Null, 7, false).into(), [true, true, false]),
+        // Another column's answer.
+        (vec![finding(AGE, Meaning::Changes, 0, true)], [true; 3]),
+    ] {
+        assert_eq!(left(&design, &changes, &findings), still, "{findings:?}");
+    }
+    // The rest stays.
+    let all = warnings(&design, &changes).len();
+    let answers = [Meaning::Changes, long, Meaning::Null].map(|of| finding(NAME, of, 0, true));
+    assert_eq!(unanswered(&design, &changes, &answers).len(), all - 3);
+}
+
+#[test]
+fn every_way_to_lose_a_value_has_to_be_answered() {
+    let design = with(vec![]);
+    // Letters into a number: an empty text becomes 0.
+    let int = retype(&design, NAME, "int");
+    let changes = finding(NAME, Meaning::Changes, 0, true);
+    let blank = finding(NAME, Meaning::Blank, 0, true);
+    assert!(left(&design, &int, std::slice::from_ref(&changes))[0]);
+    assert!(!left(&design, &int, &[changes.clone(), blank.clone()])[0]);
+    // Its question leaves out the thousandths, and texts it can't compare.
+    for to in ["datetime", "decimal(10,2)", "date"] {
+        let changed = retype(&design, NAME, to);
+        assert!(
+            left(&design, &changed, &[changes.clone(), blank.clone()])[0],
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_is_what_was_counted_and_stops_the_change() {
+    for (meaning, refuses) in [
+        (Meaning::Null, true),
+        (Meaning::TooLong(5), true),
+        (Meaning::DoesNotConvert, true),
+        (Meaning::Changes, false),
+        (Meaning::Blank, false),
+    ] {
+        assert_eq!(finding(NAME, meaning, 1, false).refuses(), refuses);
+        assert!(!finding(NAME, meaning, 0, true).refuses());
+    }
+}

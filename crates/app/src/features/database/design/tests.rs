@@ -8,7 +8,9 @@ use gentle_core::sql::library::{Entry, History, Outcome};
 use gentle_core::sql::results::ResultSet;
 use gentle_core::sql::rows::WRITTEN;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
+};
 
 use super::TableDesign;
 use crate::features::database::driver::{Asked, Event, Message, OnError, Session};
@@ -622,4 +624,46 @@ fn a_renamed_column_is_searched_where_it_is_used(cx: &mut TestAppContext) {
         sql.contains("'nombre'") && sql.contains("[ventas].sys."),
         "{sql}"
     );
+}
+
+#[gpui_kit::test]
+fn a_rows_actions_stay_in_view_beside_it(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _dialed) = designing(cx, &temp);
+    fill(cx, "database-design-name-1", "otro");
+    let bounds = |cx: &mut VisualTestContext, name: &'static str| {
+        let bounds = cx.debug_bounds(name);
+        bounds.unwrap_or_else(|| panic!("{name} is not drawn"))
+    };
+    for width in [1440., 1120., 820., 700.] {
+        cx.simulate_resize(size(px(width), px(640.)));
+        cx.run_until_parked();
+        for (row, act) in [
+            ("database-design-row-0", "database-design-act-0"),
+            ("database-design-row-1", "database-design-act-1"),
+        ] {
+            let (row, act) = (bounds(cx, row), bounds(cx, act));
+            assert!(act.right() <= px(width), "{width}: {act:?}");
+            assert_eq!(act.center().y, row.center().y, "{width}");
+        }
+    }
+    // A low window scrolls both together.
+    cx.simulate_resize(size(px(700.), px(220.)));
+    cx.run_until_parked();
+    let before = bounds(cx, "database-design-row-1").origin.y;
+    let at = bounds(cx, "database-design-act-0").center();
+    cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let (row, act) = (
+        bounds(cx, "database-design-row-1"),
+        bounds(cx, "database-design-act-1"),
+    );
+    assert!(row.origin.y < before);
+    assert_eq!(act.center().y, row.center().y);
+    click(cx, "database-design-act-1");
+    assert!(changes(&view, cx).is_empty());
 }
