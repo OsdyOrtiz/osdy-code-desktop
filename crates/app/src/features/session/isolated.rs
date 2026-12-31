@@ -28,6 +28,8 @@ struct Ready {
     tools: Vec<String>,
     /// The files its tools and commands come from.
     sources: Vec<String>,
+    /// Pi took `--offline`: it installs no packages.
+    offline: bool,
 }
 
 /// How long it may take: a cold start is a few seconds.
@@ -81,8 +83,8 @@ impl Isolated {
     }
 
     /// Wait for its extension, and refuse a session with any other tool,
-    /// without one of its own, or with something of another extension. What it
-    /// says meanwhile isn't kept.
+    /// without one of its own, with something of another extension, or that
+    /// could install one. What it says meanwhile isn't kept.
     pub(super) async fn confirm(
         &self,
         incoming: &Receiver<Incoming>,
@@ -111,7 +113,11 @@ impl Isolated {
     }
 
     fn check(&self, ready: &str) -> Result<()> {
-        let Ready { mut tools, sources } = serde_json::from_str(ready)?;
+        let Ready {
+            mut tools,
+            sources,
+            offline,
+        } = serde_json::from_str(ready)?;
         tools.sort();
         let mut own = self.tools.to_vec();
         own.sort_unstable();
@@ -128,12 +134,18 @@ impl Isolated {
             .iter()
             .filter(|source| std::fs::canonicalize(source).map_or(true, |source| source != own));
         let others: Vec<_> = others.map(String::as_str).collect();
-        if !others.is_empty() {
+        // Its own tools have a source: without one, what is told isn't enough.
+        if sources.is_empty() || !others.is_empty() {
             bail!(fill(
                 t(
                     "The assistant didn't start: something else is loaded in its session ({sources})."
                 ),
                 &[("sources", &others.join(", "))],
+            ));
+        }
+        if !offline {
+            bail!(t(
+                "The assistant didn't start: Pi could install packages in its session."
             ));
         }
         Ok(())

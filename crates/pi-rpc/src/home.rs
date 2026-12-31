@@ -351,17 +351,46 @@ pub fn pi_package(spec: &LaunchSpec) -> anyhow::Result<PathBuf> {
     ))
 }
 
+/// The first Pi whose options and hooks an isolated session was checked with.
+const ISOLATED_PI: [u32; 3] = [1, 10, 0];
+
 /// Pi's own command, as its package names it: what the launcher starts with
-/// this install's Node.
+/// this install's Node. Only for a session that depends on Pi's options.
 pub(crate) fn pi_cli(spec: &LaunchSpec) -> anyhow::Result<PathBuf> {
     let package = pi_package(spec)?;
-    let cli = || {
+    let manifest = || {
         let manifest = std::fs::read(package.join("package.json")).ok()?;
-        let manifest: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
+        serde_json::from_slice::<serde_json::Value>(&manifest).ok()
+    };
+    let manifest = manifest().unwrap_or_default();
+    let cli = || {
         let cli = package.join(manifest["bin"]["pi"].as_str()?);
         (manifest["name"] == "@earendil-works/pi-coding-agent" && cli.is_file()).then_some(cli)
     };
-    cli().ok_or_else(|| anyhow::anyhow!("Pi's own command isn't in {}", package.display()))
+    let cli =
+        cli().ok_or_else(|| anyhow::anyhow!("Pi's own command isn't in {}", package.display()))?;
+    let version = manifest["version"].as_str().unwrap_or("unknown");
+    if !is_checked(version) {
+        let [major, minor, patch] = ISOLATED_PI;
+        return Err(anyhow::anyhow!(
+            "This needs Pi {major}.{minor}.{patch} or later, and this Gentle Shell has Pi {version}. \
+             Update Gentle Shell and try again."
+        ));
+    }
+    Ok(cli)
+}
+
+/// Whether `version` is [`ISOLATED_PI`] or later; a test version of that one
+/// comes before it.
+fn is_checked(version: &str) -> bool {
+    let (numbers, test) = match version.split_once('-') {
+        Some((numbers, _)) => (numbers, true),
+        None => (version, false),
+    };
+    let numbers: Result<Vec<u32>, _> = numbers.split('.').map(str::parse).collect();
+    numbers.is_ok_and(|numbers| {
+        numbers.len() == 3 && (numbers[..] > ISOLATED_PI[..] || (numbers == ISOLATED_PI && !test))
+    })
 }
 
 #[cfg(test)]

@@ -15,7 +15,6 @@ use serde_json::Value;
 
 use super::edit::Edit;
 use super::library::{self, Outcome, masked};
-use super::results::ResultSet;
 use super::schema::Schema;
 use super::table_script::one_line;
 
@@ -128,36 +127,63 @@ fn head(text: &str, most: usize) -> &str {
     &text[..end]
 }
 
-/// The sample of a result that the person shares: `rows` of it by their place,
-/// or all. A row a line, as JSON, so that no value can pass for a line of ours.
-pub fn share_rows(set: &ResultSet, rows: Option<&[usize]>) -> Arc<str> {
+/// What the person shares of a result, and how many rows it has.
+#[derive(Debug, Clone)]
+pub struct Sample {
+    pub text: Arc<str>,
+    pub rows: usize,
+}
+
+/// The rows a grid shows, which it gives by their place.
+#[derive(Debug, Clone, Copy)]
+pub struct Shown {
+    pub count: usize,
+    /// How many the server sent.
+    pub total: usize,
+    pub filtered: bool,
+    /// Some have changes, or are new, and the database doesn't have that.
+    pub unwritten: bool,
+}
+
+/// The sample of a result that the person shares: the first rows its grid
+/// shows. A row a line, as JSON, so that no value can pass for a line of ours.
+pub fn share_rows<'a>(
+    columns: &[String],
+    shown: Shown,
+    value: impl Fn(usize, usize) -> Option<&'a str>,
+) -> Sample {
     let line = |cells: &mut dyn Iterator<Item = Option<&str>>| {
         let cells: Vec<_> = cells
             .map(|cell| cell.map(|text| short(text, SHARED_CELL)))
             .collect();
         serde_json::to_string(&cells).unwrap_or_default() + "\n"
     };
-    let count = rows.map_or(set.rows.len(), <[usize]>::len);
-    let places = (0..count).map(|at| rows.map_or(at, |rows| rows[at]));
-    let mut text = line(&mut set.columns.iter().map(|name| Some(name.as_str())));
+    let mut text = line(&mut columns.iter().map(|name| Some(name.as_str())));
     let mut told = 0;
-    for row in places.filter_map(|at| set.rows.get(at)).take(SHARED_ROWS) {
-        let row = line(&mut row.iter().map(Option::as_deref));
+    for row in 0..shown.count.min(SHARED_ROWS) {
+        let row = line(&mut (0..columns.len()).map(|column| value(row, column)));
         if text.len() + row.len() > SHARED_BYTES {
             break;
         }
         text.push_str(&row);
         told += 1;
     }
-    let of = if rows.is_some() {
-        format!("{count} that the person's filter leaves")
-    } else {
-        set.total.to_string()
+    let count = shown.count;
+    let mut of = match shown.filtered {
+        true => format!("{count} that the person's filter leaves"),
+        false if shown.unwritten => count.to_string(),
+        false => shown.total.to_string(),
     };
-    format!(
+    if shown.unwritten {
+        of.push_str(", with changes of the person that aren't written in the database");
+    }
+    let text = format!(
         "{told} rows of {of}; values over {SHARED_CELL} characters end in \"…\". Columns first:\n{text}"
-    )
-    .into()
+    );
+    Sample {
+        text: text.into(),
+        rows: told,
+    }
 }
 
 /// The messages that the person shares, a line each, as JSON.
@@ -609,6 +635,7 @@ pub fn schema(database: &str, known: Known, lookup: &Lookup) -> Result<String, S
 mod tests {
     use serde_json::json;
 
+    use super::super::results::ResultSet;
     use super::*;
 
     fn set(columns: &[&str], rows: &[&[Option<&str>]]) -> ResultSet {
@@ -617,6 +644,19 @@ mod tests {
             set.push(row.iter().map(|v| v.map(str::to_owned)).collect());
         }
         set
+    }
+
+    /// The whole of `set`, or what a filter leaves of it.
+    fn shared(set: &ResultSet, rows: Option<&[usize]>) -> Sample {
+        let shown = Shown {
+            count: rows.map_or(set.rows.len(), <[usize]>::len),
+            total: set.total,
+            filtered: rows.is_some(),
+            unwritten: false,
+        };
+        share_rows(&set.columns, shown, |at, column| {
+            set.rows[rows.map_or(at, |rows| rows[at])][column].as_deref()
+        })
     }
 
     fn showing(script: &str, selection: Range<usize>) -> Screen {
@@ -697,7 +737,7 @@ mod tests {
         ));
 
         let mut run = run;
-        run.results[0].shared = Some(share_rows(&rows, None));
+        run.results[0].shared = Some(shared(&rows, None).text);
         run.shared_messages = Some(share_messages(&["Duplicate key (SECRETVALUE).".into()]));
         screen.run = Some(run);
         let text = screen.text();
@@ -716,14 +756,16 @@ mod tests {
         let long = "é".repeat(500);
         let rows: Vec<Vec<Option<&str>>> = (0..80).map(|_| vec![Some("1"), Some("x\ny")]).collect();
         let rows: Vec<&[Option<&str>]> = rows.iter().map(Vec::as_slice).collect();
-        let text = share_rows(&set(&["a", "b"], &rows), None);
+        let Sample { text, rows } = shared(&set(&["a", "b"], &rows), None);
+        assert_eq!(rows, SHARED_ROWS);
         assert!(text.starts_with("50 rows of 80;"), "{text}");
         assert_eq!(text.lines().count(), 1 + 1 + SHARED_ROWS);
 
         let wide: Vec<Option<&str>> = vec![Some(&long); 20];
         let names: Vec<&str> = vec!["c"; 20];
         let many: Vec<&[Option<&str>]> = vec![&wide; 50];
-        let text = share_rows(&set(&names, &many), None);
+        let Sample { text, rows } = shared(&set(&names, &many), None);
+        assert_eq!(rows, 2);
         assert!(text.len() < SHARED_BYTES + 200 && !text.contains(&"é".repeat(201)));
         assert!(
             text.contains(&format!("{}…", "é".repeat(200))) && text.starts_with("2 rows of 50;")
@@ -731,7 +773,7 @@ mod tests {
 
         // Only what a filter leaves.
         let three = set(&["a"], &[&[Some("1")], &[Some("2")], &[Some("3")]]);
-        let text = share_rows(&three, Some(&[2]));
+        let text = shared(&three, Some(&[2])).text;
         assert!(
             text.contains("[\"3\"]") && !text.contains("[\"1\"]"),
             "{text}"

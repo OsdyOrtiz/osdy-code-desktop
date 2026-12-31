@@ -37,11 +37,12 @@ export default function gentleDatabase(pi: ExtensionAPI) {
 
 	// The app sends nothing before it reads which tools this session has, and
 	// which files they and the commands come from: only this one's. An extension
-	// that registers neither can't be told from here.
+	// that registers neither can't be told from here. Pi sets PI_OFFLINE for
+	// --offline, without which it may install the person's missing packages.
 	pi.on("session_start", async () => {
 		const loaded = [...pi.getAllTools(), ...pi.getCommands()];
 		const sources = new Set(loaded.map(({ name, sourceInfo }) => sourceInfo?.path ?? name));
-		await put("ready.json", { tools: pi.getActiveTools(), sources: [...sources] });
+		await put("ready.json", { tools: pi.getActiveTools(), sources: [...sources], offline: process.env.PI_OFFLINE === "1" });
 	});
 
 	pi.on("tool_call", (event) => {

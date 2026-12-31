@@ -383,6 +383,9 @@ fn status(top: &Path, agent: &str, id: &str, page: &Page) -> Reply {
         let path = root.join(&row.path);
         !own.iter().any(|dir| path.starts_with(dir))
     });
+    for row in &mut tree.entries {
+        row.orig.take_if(|old| is_own(top, old));
+    }
     let branch = &tree.branch;
     let total = tree.entries.len();
     let paging = Paging::new(page, json!(["status", agent, top]), total)?;
@@ -624,7 +627,11 @@ fn commit_details(top: &Path, agent: &str, id: &str, selected: Option<&str>, pag
     let message =
         ops::message(top, &hash).ok_or_else(|| not_ready("Could not read the commit message"))?;
     let parents = parents(top, &hash)?;
-    let rows = ops::commit_files(top, &hash, parents.first().map(String::as_str));
+    let mut rows = ops::commit_files(top, &hash, parents.first().map(String::as_str));
+    rows.retain(|row| !is_own(top, &row.path));
+    for row in &mut rows {
+        row.old_path.take_if(|old| is_own(top, old));
+    }
     let paging = Paging::new(
         page,
         json!(["commit", agent, top, selected, hash]),
@@ -798,18 +805,24 @@ fn index_has_path(top: &Path, path: &str) -> bool {
         .is_some_and(|raw| raw.split('\0').any(|entry| entry == path))
 }
 
+/// Whether a path of the repository is in the app's own data folder.
+fn is_own(top: &Path, path: &str) -> bool {
+    super::folders::is_own(&top.join(path))
+}
+
 fn diff(top: &Path, path: &str, mode: DiffMode, selected: Option<&str>) -> Reply {
     let unknown = || missing("No such file in the selected Git view");
-    if super::folders::is_own(&top.join(path)) {
-        return Err(unknown());
-    }
+    // Of a renamed file, the patch has the old one's text too.
+    let hides = |old: Option<&str>| is_own(top, path) || old.is_some_and(|old| is_own(top, old));
     let patch = if mode == DiffMode::Commit {
         let hash = resolve_commit(top, selected)?;
         let parents = parents(top, &hash)?;
         let parent = parents.first().map(String::as_str);
         let rows = ops::commit_files(top, &hash, parent);
         let row = rows.iter().find(|row| row.path == path);
-        if row.is_none() && !tree_has_path(top, &hash, path) {
+        if hides(row.and_then(|row| row.old_path.as_deref()))
+            || (row.is_none() && !tree_has_path(top, &hash, path))
+        {
             return Err(unknown());
         }
         let old = row
@@ -830,6 +843,9 @@ fn diff(top: &Path, path: &str, mode: DiffMode, selected: Option<&str>) -> Reply
         }
         let tree = tree(top)?;
         let row = tree.entries.iter().find(|row| row.path == path);
+        if hides(row.and_then(|row| row.orig.as_deref())) {
+            return Err(unknown());
+        }
         if row.is_some_and(|row| row.kind == EntryKind::Untracked) {
             if mode == DiffMode::Staged {
                 return Err(unknown());
@@ -1386,6 +1402,37 @@ mod tests {
             }
         }
         assert!(patch("plain.txt", DiffMode::Head).contains("two"));
+        // Moved out of it, the patch would have what it was.
+        git(&["mv", "app/kept.txt", "moved.txt"]);
+        for mode in modes {
+            assert_eq!(patch("moved.txt", mode), "", "{mode:?}");
+        }
+        write("moved.txt", "PRIVATE one\n");
+        git(&["add", "moved.txt"]);
+        git(&["commit", "-qm", "moved"]);
+        assert_eq!(patch("moved.txt", DiffMode::Commit), "");
+        let page = || Page {
+            cursor: None,
+            limit: None,
+        };
+        let listed = commit_details(&root, "a", "r", None, &page())
+            .ok()
+            .unwrap()
+            .to_string();
+        assert!(
+            listed.contains("moved.txt") && !listed.contains("app/"),
+            "{listed}"
+        );
+        write("moved.txt", "ours\n");
+        assert!(patch("moved.txt", DiffMode::Unstaged).contains("ours"));
+        // Its history stays its own once the folder is gone.
+        std::fs::remove_dir_all(root.join("app")).unwrap();
+        for mode in modes {
+            assert_eq!(patch("app/kept.txt", mode), "", "{mode:?}");
+        }
+        let first = git::git(&root, &["rev-parse", "HEAD~1"]).unwrap();
+        let old = diff(&root, "app/kept.txt", DiffMode::Commit, Some(first.trim()));
+        assert!(old.is_err(), "the folder isn't there now");
         let page = Page {
             cursor: None,
             limit: None,

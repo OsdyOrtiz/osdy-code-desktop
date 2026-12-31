@@ -40,7 +40,7 @@ struct Envelope {
 }
 
 /// Where they are in the assistant's folder.
-fn all(home: &Path) -> PathBuf {
+pub(super) fn all(home: &Path) -> PathBuf {
     home.join("mail")
 }
 

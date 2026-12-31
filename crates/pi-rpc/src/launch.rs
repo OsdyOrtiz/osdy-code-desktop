@@ -321,12 +321,15 @@ fn isolated_spec(
     let mut spec = launch_spec(launcher, cwd, path, None, &[]);
     spec.args = vec![crate::home::pi_cli(&spec)?.to_string_lossy().into_owned()];
     spec.program = spec.node()?;
-    // An unknown option stops Pi. Without the two empty prompts it would read
+    // Even with `--no-extensions` Pi installs the packages missing from the
+    // person's settings, running their scripts: `--offline` stops that, and
+    // its own catalog downloads, but not the provider. Without the two empty prompts it would read
     // `SYSTEM.md` and `APPEND_SYSTEM.md`.
     spec.args.extend(
         [
             "--mode",
             "rpc",
+            "--offline",
             "--no-extensions",
             "--no-mcp",
             "--no-skills",
@@ -1582,7 +1585,7 @@ mod tests {
             (&format!("{PI}/dist/bundle/cli.js"), ""),
             (
                 &format!("{PI}/package.json"),
-                r#"{"name":"@earendil-works/pi-coding-agent","bin":{"pi":"dist/bundle/cli.js"}}"#,
+                r#"{"name":"@earendil-works/pi-coding-agent","version":"1.10.0","bin":{"pi":"dist/bundle/cli.js"}}"#,
             ),
             ("agent/settings.json", "{}"),
         ] {
@@ -1621,6 +1624,7 @@ mod tests {
                 &*cli.to_string_lossy(),
                 "--mode",
                 "rpc",
+                "--offline",
                 "--no-extensions",
                 "--no-mcp",
                 "--no-skills",
@@ -1669,6 +1673,22 @@ mod tests {
         ] {
             std::fs::write(&manifest, text).unwrap();
             assert!(why(&agent).contains("Pi's own command"), "{text}");
+        }
+        // One it wasn't checked with may not know an option, or not say so.
+        let version = |version: &str| {
+            let text = format!(
+                r#"{{"name":"@earendil-works/pi-coding-agent",{version}"bin":{{"pi":"dist/bundle/cli.js"}}}}"#
+            );
+            std::fs::write(&manifest, text).unwrap();
+            isolated_in(&root, &agent).map_err(|error| error.to_string())
+        };
+        for old in ["1.9.9", "0.99.0", "1.10", "next", "1.10.0-beta.1"] {
+            let why = version(&format!(r#""version":"{old}","#)).unwrap_err();
+            assert!(why.contains(old) && why.contains("1.10.0"), "{why}");
+        }
+        assert!(version("").is_err());
+        for new in ["1.10.0", "1.11.2", "2.0.0", "1.12.0-beta.1"] {
+            assert!(version(&format!(r#""version":"{new}","#)).is_ok(), "{new}");
         }
         std::fs::remove_dir_all(root.join(PI)).unwrap();
         assert!(why(&agent).contains("could not locate the Pi package"));

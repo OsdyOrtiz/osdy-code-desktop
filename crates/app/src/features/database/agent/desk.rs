@@ -9,7 +9,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
-use super::shares::{Place, Shares};
+use super::shares::{Place, Share, Shares};
 use crate::features::database::library;
 use crate::features::database::names::Names;
 use crate::features::database::query::Query;
@@ -72,19 +72,20 @@ fn last_run(place: Place, query: &Query, shares: &Shares) -> Option<Run> {
         (None, Some(finished)) => (Some(outcome(finished)), finished.elapsed),
         (None, None) => return None,
     };
-    let [mut rows, messages] = shares.read(place, query);
+    let [rows, messages] = shares.read(place, query);
+    let text = |share: &Share| share.text.clone();
     let answered = results.sets.iter().enumerate().map(|(at, set)| Answered {
         columns: set.columns.clone(),
         total: set.total,
         kept: set.rows.len(),
-        shared: rows.take_if(|_| at == results.shown),
+        shared: rows.filter(|_| at == results.shown).map(text),
     });
     Some(Run {
         outcome,
         elapsed,
         results: answered.collect(),
         messages: results.messages.len(),
-        shared_messages: messages,
+        shared_messages: messages.map(text),
     })
 }
 
@@ -226,6 +227,10 @@ fn change(
         || (write.mode == Mode::ReplaceSelection && selection != read.selection)
     {
         return Err(EDITED.into());
+    }
+    let of = view.read(cx);
+    if read.connection != connection_id(of) || read.database != of.query().database {
+        return Err(ELSEWHERE.into());
     }
     let edit = write.edit(&script, selection)?;
     let written = edit.selection.clone();

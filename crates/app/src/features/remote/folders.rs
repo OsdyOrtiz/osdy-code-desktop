@@ -83,7 +83,16 @@ pub(super) fn own_dirs() -> impl Iterator<Item = PathBuf> {
     let dirs = crate::shared::data_dir::app().into_iter();
     #[cfg(test)]
     let dirs = dirs.chain(OWN.lock().unwrap().clone());
-    dirs.filter_map(|dir| dir.canonicalize().ok())
+    dirs.filter_map(|dir| resolved(&dir))
+}
+
+/// `path` without links, as far as it exists.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    path.ancestors().find_map(|there| {
+        let gone = path.strip_prefix(there).ok()?;
+        Some(there.canonicalize().ok()?.join(gone))
+    })
 }
 
 /// Folders that tests take for the app's.
@@ -95,11 +104,10 @@ pub(super) fn own(dir: &Path) {
     OWN.lock().unwrap().push(dir.to_owned());
 }
 
-/// Whether `path`, without links, is in the app's own data folder; one that is
-/// gone, where it was.
+/// Whether `path`, without links, is in the app's own data folder; what is
+/// gone, the folder too, where it was.
 pub(super) fn is_own(path: &Path) -> bool {
-    let real = path.ancestors().find_map(|path| path.canonicalize().ok());
-    real.is_some_and(|real| own_dirs().any(|dir| real.starts_with(dir)))
+    resolved(path).is_some_and(|path| own_dirs().any(|dir| path.starts_with(dir)))
 }
 
 fn visible(root: &Path, path: &Path, hidden_dirs: &[PathBuf]) -> bool {
@@ -390,6 +398,7 @@ mod tests {
         assert_eq!(read_it(&root, "app/settings.json"), "read");
 
         super::own(&root.join("app"));
+        super::own(&root.join("later"));
         let not_found = json!({"error":"not_found"});
         for folder in [
             "app",
@@ -419,6 +428,8 @@ mod tests {
         for (path, own) in [
             ("app", true),
             ("app/gone/file", true),
+            ("later/a/b", true),
+            ("later-not", false),
             ("app-notes", false),
             ("gone", false),
         ] {

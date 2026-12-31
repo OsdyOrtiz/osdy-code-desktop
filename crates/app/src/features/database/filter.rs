@@ -45,6 +45,8 @@ pub(super) struct Left {
 pub(super) struct Filter {
     pub(super) field: Entity<InputState>,
     hint_language: Language,
+    /// Counts the times its text, or the rows it leaves, changed.
+    pub(super) changes: usize,
     /// Dropping it ignores the answer.
     looking: Option<Task<()>>,
     _typed: Subscription,
@@ -61,6 +63,7 @@ impl Filter {
         let field = cx.new(|cx| InputState::new(window, cx).placeholder(t(HINT)));
         Self {
             hint_language: language(),
+            changes: 0,
             looking: None,
             _typed: cx.subscribe(&field, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -94,10 +97,11 @@ impl DatabaseView {
         };
         let (grid, filter) = (drawn.grid.clone(), &mut drawn.filter);
         let text = filter.field.read(cx).value().trim().to_owned();
+        filter.changes += 1;
+        cx.notify();
         if text.is_empty() {
             filter.looking = None;
-            leave(&grid, None, cx);
-            return cx.notify();
+            return leave(&grid, None, cx);
         }
         let set = grid.read(cx).delegate().part().set;
         // The one before, still looking, is dropped with its answer.
@@ -108,7 +112,11 @@ impl DatabaseView {
                 Left { text, rows }
             });
             let left = found.await;
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |this, cx| {
+                let query = this.query_by_id(id);
+                if let Some(drawn) = query.and_then(|query| query.results.drawn(at)) {
+                    drawn.filter.changes += 1;
+                }
                 leave(&grid, Some(left), cx);
                 cx.notify();
             });

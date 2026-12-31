@@ -26,10 +26,10 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "El asistente cambió el script de «{name}». Con {undo} en el editor se deshace."
         }
         // Sharing.
-        "It can read result {number} and the messages." => {
-            "Puede leer el resultado {number} y los mensajes."
+        "It can read {rows} of result {number}, and the messages." => {
+            "Puede leer {rows} del resultado {number}, y los mensajes."
         }
-        "It can read result {number}." => "Puede leer el resultado {number}.",
+        "It can read {rows} of result {number}." => "Puede leer {rows} del resultado {number}.",
         "It can read the messages." => "Puede leer los mensajes.",
         "It doesn't see rows or messages." => "No ve las filas ni los mensajes.",
         "Share result" => "Compartir resultado",
@@ -64,6 +64,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "The assistant didn't start: something else is loaded in its session ({sources})." => {
             "El asistente no se inició: hay algo más cargado en su sesión ({sources})."
+        }
+        "The assistant didn't start: Pi could install packages in its session." => {
+            "El asistente no se inició: Pi podría instalar paquetes en su sesión."
         }
         "Ask the assistant" => "Preguntar al asistente",
         "The assistant is working" => "El asistente está trabajando",

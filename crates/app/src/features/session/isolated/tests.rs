@@ -274,8 +274,15 @@ fn it_starts_with_its_own_tools_and_no_other(cx: &mut TestAppContext) {
 /// A script that says it has `tools`, all from its own extension, and `more`.
 fn ready(tools: &str, more: &str) -> String {
     let own = r#""'"$1"'/only.ts""#;
+    says(&format!(
+        r#"{{"tools":{tools},"sources":[{own}{more}],"offline":true}}"#
+    ))
+}
+
+/// A script that leaves `ready` and waits.
+fn says(ready: &str) -> String {
     format!(
-        "printf '%s' '{{\"tools\":{tools},\"sources\":[{own}{more}]}}' > \"$1/tmp\"; \
+        "printf '%s' '{ready}' > \"$1/tmp\"; \
          mv \"$1/tmp\" \"$1/{READY}\"; exec cat > /dev/null"
     )
 }
@@ -289,6 +296,16 @@ fn anything_else_loaded_stops_it(cx: &mut TestAppContext) {
             why.contains("something else is loaded") && why.contains(other),
             "{why}"
         );
+    }
+    // Its own tools come from somewhere, and Pi installs no packages.
+    let file = r#""'"$1"'/only.ts""#;
+    for (sources, offline, why) in [
+        ("", true, "something else is loaded"),
+        (file, false, "could install packages"),
+    ] {
+        let ready = format!(r#"{{"tools":{own},"sources":[{sources}],"offline":{offline}}}"#);
+        let told = confirmed(cx, &says(&ready)).unwrap_err();
+        assert!(told.contains(why), "{told}");
     }
     // What it says of an earlier version of the file is no answer.
     assert!(confirmed(cx, &ready("0", "")).is_err());

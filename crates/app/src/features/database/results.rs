@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gentle_core::sql::agent::{self, Sample};
 use gentle_core::sql::batches::split;
 use gentle_core::sql::connection::Connection;
 use gentle_core::sql::results::ResultSet;
@@ -239,6 +240,17 @@ impl Results {
         Some(self.grid()?.read(cx).delegate().part())
     }
 
+    /// The rows that the shown result's grid shows, to share with the
+    /// assistant.
+    pub(super) fn sample(&self, cx: &App) -> Option<Sample> {
+        Some(self.grid()?.read(cx).delegate().sample())
+    }
+
+    /// Tells what the shown result's filter leaves from what it left before.
+    pub(super) fn filtering(&self) -> Option<usize> {
+        Some(self.drawn.get(&self.shown)?.filter.changes)
+    }
+
     /// The same as it is seen, with the changes to its rows.
     pub(super) fn seen(&self, cx: &App) -> Option<Part> {
         Some(self.grid()?.read(cx).delegate().seen())
@@ -410,6 +422,18 @@ impl Grid {
             rows: self.left.as_ref().map(|left| left.rows.clone()),
             changes: None,
         }
+    }
+
+    fn sample(&self) -> Sample {
+        let shown = agent::Shown {
+            count: self.count(),
+            total: self.set.total,
+            filtered: self.left.is_some(),
+            unwritten: (self.edits.as_ref()).is_some_and(|edits| !edits.changes.is_empty()),
+        };
+        agent::share_rows(&self.set.columns, shown, |row, column| {
+            self.current(self.row(row)?, column)
+        })
     }
 
     pub(super) fn seen(&self) -> Part {

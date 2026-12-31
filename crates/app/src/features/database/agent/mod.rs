@@ -27,8 +27,9 @@ use gpui_kit::*;
 
 use self::desk::Seen;
 use self::mailbox::Mailbox;
-use self::shares::Shares;
+use self::shares::{Share, Shares};
 use super::query::Query;
+use super::results::rows_label;
 use super::screen::DatabaseScreen;
 use super::view::warn;
 use crate::features::session::agent_window::AgentWindowEvent;
@@ -115,6 +116,13 @@ fn sessions(home: &Path) -> PathBuf {
 fn install(data: &Path) -> std::io::Result<(PathBuf, Isolated, Mailbox)> {
     static LEFTOVERS: Once = Once::new();
     let home = data.join("database-agent");
+    // Before anything is removed or changed: it would be somewhere else.
+    for dir in [&home, &sessions(&home), &mailbox::all(&home)] {
+        if dir.is_symlink() {
+            let why = format!("{} is a link", dir.display());
+            return Err(std::io::Error::other(why));
+        }
+    }
     if !cfg!(test) {
         LEFTOVERS.call_once(|| Mailbox::clear(&home));
     }
@@ -470,8 +478,8 @@ impl DatabaseAgent {
         cx.notify();
     }
 
-    /// Let it read the shown result, as its filter leaves it, until another one
-    /// shows.
+    /// Let it read the rows that the grid shows, until its filter changes or
+    /// another result shows.
     pub fn share_result(&mut self, cx: &mut Context<Self>) {
         self.share(cx, |shares, place, query, watch, cx| {
             shares.share_result(place, query, watch, cx);
@@ -510,23 +518,29 @@ impl DatabaseAgent {
         cx.notify();
     }
 
+    /// What the card says it can read of a query.
+    fn told(&self, place: shares::Place, query: &Query) -> String {
+        let [rows, messages] = self.shares.read(place, query);
+        let text = match (rows, messages) {
+            (Some(_), Some(_)) => t("It can read {rows} of result {number}, and the messages."),
+            (Some(_), None) => t("It can read {rows} of result {number}."),
+            (None, Some(_)) => t("It can read the messages."),
+            (None, None) => t("It doesn't see rows or messages."),
+        };
+        text.replace("{rows}", &rows_label(rows.map_or(0, Share::count)))
+            .replace("{number}", &(query.results.shown + 1).to_string())
+    }
+
     /// What of the shown query is shared, and what could be.
     fn render_sharing(&self, lacks_model: bool, cx: &mut Context<Self>) -> Option<Div> {
         let view = self.screen.upgrade()?.read(cx).view();
         let place = desk::shown(&view, cx);
         let query = view.read(cx).query();
-        let results = &query.results;
         let [result, messages] = place.map_or([None, None], |place| self.can_read(place, query));
-        let number = (results.shown + 1).to_string();
         let rows_shared = result == Some(true);
         let said_shared = messages == Some(true);
-        let told = match (rows_shared, said_shared) {
-            (true, true) => t("It can read result {number} and the messages."),
-            (true, false) => t("It can read result {number}."),
-            (false, true) => t("It can read the messages."),
-            (false, false) => t("It doesn't see rows or messages."),
-        }
-        .replace("{number}", &number);
+        let told = place.map(|place| self.told(place, query));
+        let told = told.unwrap_or_else(|| t("It doesn't see rows or messages.").into());
 
         type Press = fn(&mut DatabaseAgent, &mut Context<DatabaseAgent>);
         let button = |id: &'static str, label: &'static str, press: Press| {

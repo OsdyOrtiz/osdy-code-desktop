@@ -208,6 +208,138 @@ fn rows_and_messages_leave_only_when_shared_and_until_another_run(cx: &mut TestA
     assert!(!desk.screen(cx).contains("SENTINEL"));
 }
 
+/// What is sent is what the grid shows when Share is pressed.
+#[gpui_kit::test]
+fn a_share_has_the_rows_the_grid_shows_and_ends_with_its_filter(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 1");
+    run(&desk.view, cx);
+    let events = [
+        Event::Result(set(&["Ana", "Eva", "Luis"])),
+        ended("a", false),
+    ];
+    desk.server.answer(cx, events);
+    let filter = |cx: &mut VisualTestContext, text: &str, rests: bool| {
+        desk.view.update_in(cx, |view, window, cx| {
+            let field = view.query().results.filter_field().unwrap();
+            field.update(cx, |field, cx| field.set_value(text, window, cx));
+            let (id, at) = (view.query().id, view.query().results.shown);
+            view.look_for_rows(id, at, cx);
+        });
+        if rests {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(200));
+        }
+        cx.run_until_parked();
+    };
+    let said = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            let query = desk.view.read(cx).query();
+            let place = (desk.view.entity_id(), query.id);
+            desk.agent.read(cx).told(place, query)
+        })
+    };
+    // Reading takes longer than finding the rows.
+    let sent = |cx: &mut VisualTestContext| {
+        let told = desk.screen(cx);
+        let names = ["Ana", "Eva", "Luis"].map(|name| told.contains(&format!("[\"{name}\"]")));
+        (names, said(cx))
+    };
+    let nothing = ([false; 3], "It doesn't see rows or messages.".to_owned());
+    let says = |rows: &str| format!("It can read {rows} of result 1.");
+
+    click(cx, "database-agent-share-result");
+    assert_eq!(sent(cx), ([true; 3], says("3 rows")));
+    // It ends as it is typed, before the rows are found.
+    filter(cx, "eva", false);
+    assert_eq!(said(cx), nothing.1);
+    // What is pressed before they are found has the rows still seen, and ends
+    // when they go.
+    click(cx, "database-agent-share-result");
+    assert_eq!(said(cx), says("3 rows"));
+    filter(cx, "eva", true);
+    assert_eq!(sent(cx), nothing);
+
+    click(cx, "database-agent-share-result");
+    assert_eq!(sent(cx), ([false, true, false], says("1 row")));
+    assert!(
+        desk.screen(cx)
+            .contains("1 rows of 1 that the person's filter leaves")
+    );
+    filter(cx, "", true);
+    assert_eq!(sent(cx), nothing);
+    // The same filter again is another one.
+    filter(cx, "eva", true);
+    assert_eq!(sent(cx), nothing);
+}
+
+#[gpui_kit::test]
+fn a_shared_change_goes_as_the_grid_shows_it(cx: &mut TestAppContext) {
+    use crate::features::database::driver::Asked;
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT name FROM clientes");
+    run(&desk.view, cx);
+    let batch = Event::Batch {
+        at: 0,
+        database: "ventas".into(),
+    };
+    let events = [batch, Event::Result(set(&["Ana"])), ended("ventas", false)];
+    desk.server.answer(cx, events);
+    // What the server says of the column, and of the table's key.
+    let set_of = |row: &[&str]| {
+        let mut set = gentle_core::sql::results::ResultSet::default();
+        let value = |value: &&str| (!value.is_empty()).then(|| (*value).to_owned());
+        set.push(row.iter().map(value).collect());
+        set
+    };
+    let column = [
+        "1",
+        "0",
+        "name",
+        "nvarchar(50)",
+        "",
+        "0",
+        "0",
+        "0",
+        "1",
+        "0",
+        "",
+        "ventas",
+        "dbo",
+        "clientes",
+        "name",
+        "",
+        "1",
+    ];
+    click(cx, "database-edit");
+    let (_, mut own) = desk.dialed.0.borrow_mut().pop().unwrap();
+    let on = crate::features::database::driver::Session {
+        database: "ventas".into(),
+        ..crate::features::database::tests::session()
+    };
+    own.answer(cx, [Event::Connected(on)]);
+    for answer in [set_of(&column), set_of(&["U ", "name"])] {
+        let Some(Asked::Query(_, to)) = own.sent.next() else {
+            panic!("nobody asked");
+        };
+        to.try_send(Ok(answer)).unwrap();
+        cx.run_until_parked();
+    }
+    click(cx, "database-cell-0-1");
+    cx.simulate_input("Olga");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    click(cx, "database-agent-share-result");
+    let told = desk.screen(cx);
+    assert!(
+        told.contains("[\"Olga\"]") && !told.contains("Ana"),
+        "{told}"
+    );
+    assert!(told.contains("aren't written"), "{told}");
+}
+
 /// What the card says of the shown result and messages is what is sent.
 #[gpui_kit::test]
 fn a_share_is_of_one_result_and_one_run(cx: &mut TestAppContext) {
@@ -296,6 +428,25 @@ fn it_does_not_write_in_a_script_that_runs_or_changed(cx: &mut TestAppContext) {
         assert!(error.contains("changed the script"), "{mode}: {error}");
     }
     assert_eq!(text(&desk.view, cx), "SELECT 1, 2");
+}
+
+/// The same text does something else in another database.
+#[gpui_kit::test]
+fn it_does_not_write_after_a_use_until_it_reads_again(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "USE ventas");
+    desk.select(cx, 0..3);
+    assert!(desk.screen(cx).contains("Current database: master"));
+    run(&desk.view, cx);
+    desk.server.answer(cx, [ended("ventas", false)]);
+    for mode in ["insert", "replace_selection", "replace_all"] {
+        let error = desk.write(cx, mode, "DELETE FROM a").unwrap_err();
+        assert!(error.contains("current database isn't the one"), "{error}");
+        assert_eq!(text(&desk.view, cx), "USE ventas");
+    }
+    assert!(desk.screen(cx).contains("Current database: ventas"));
+    desk.write(cx, "replace_all", "SELECT 1").unwrap();
 }
 
 #[gpui_kit::test]
@@ -654,6 +805,43 @@ fn its_files_are_for_this_user_only() {
     assert_eq!(mode(&mailbox.dir().join("1-00000000.res.json")), 0o600);
 }
 
+/// A link could take the permissions, and the conversations, somewhere else.
+#[cfg(unix)]
+#[test]
+fn a_folder_of_its_own_that_is_a_link_stops_it_and_nothing_changes() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let temp = Temp::new();
+    let data = folder(&temp);
+    let home = data.join("database-agent");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (at, linked) in [home.clone(), sessions(&home), home.join("mail")]
+        .into_iter()
+        .enumerate()
+    {
+        let theirs = data.join(format!("theirs-{at}"));
+        std::fs::create_dir_all(theirs.join("sessions")).unwrap();
+        let kept = [theirs.join("a.jsonl"), theirs.join("sessions/b.jsonl")];
+        for file in &kept {
+            std::fs::write(file, "").unwrap();
+            set(file, 0o644);
+        }
+        set(&theirs, 0o755);
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        symlink(&theirs, &linked).unwrap();
+        let error = install(&data).err().map(|error| error.to_string());
+        let error = error.expect("it started");
+        assert!(error.contains("is a link"), "{error}");
+        assert_eq!(mode(&theirs), 0o755, "{}", linked.display());
+        assert!(kept.iter().all(|file| mode(file) == 0o644));
+        std::fs::remove_file(&linked).unwrap();
+    }
+    assert!(install(&data).is_ok());
+}
+
 /// The file the app installs, run by Node with a Pi that only writes down what
 /// it registers. Without a Node that reads TypeScript there is nothing to run.
 #[test]
@@ -699,6 +887,7 @@ fn the_extension_refuses_the_shell_and_other_tools_and_sets_its_prompt() {
         r#"
 import { readFileSync } from "node:fs";
 process.env.GENTLE_DATABASE_DIR = "mail";
+process.env.PI_OFFLINE = "1";
 const { default: load } = await import("./gentle-database.ts");
 const on = {}, tools = [];
 load({
@@ -730,7 +919,7 @@ console.log(JSON.stringify({
     let own = ["db_screen", "db_schema", "db_write"];
     assert_eq!(
         told["ready"],
-        json!({"tools": own, "sources": ["/own.ts", "/other.ts"]})
+        json!({"tools": own, "sources": ["/own.ts", "/other.ts"], "offline": true})
     );
     let shell = &told["shell"]["result"];
     assert_eq!(shell["exitCode"], 1, "the shell would run: {told}");
