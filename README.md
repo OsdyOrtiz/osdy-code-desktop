@@ -177,10 +177,10 @@ The **Projects | Database** switch at the left of the title bar opens it: one pl
 
 - **Queries:** as many as you need, each with its own connection and database. Pick the database beside **Run**, with a search.
 - **Scripts:** an editor with `GO` batches that runs the selection or everything (⌘↩ or F5), and messages that jump to the error's line. Comment lines (⌘/), undo, find and replace from the toolbar or a right-click. It opens and saves `.sql` files.
-- **Results:** filter the rows, then **Copy**, **CSV** or **Excel** takes what is left, with numbers as numbers.
+- **Results:** filter the rows, then **Copy**, **CSV** or **Excel** takes what is left. Excel gets numbers as numbers, except those with more digits than it keeps, which stay whole as text.
 - **Object explorer:** databases, tables, views, procedures, functions and triggers. Right-click one to write its `SELECT`, `CREATE`, `ALTER`, `DROP` or `EXECUTE` script in the editor.
 - **Databases and security:** forms to create, back up and restore databases, and to manage logins, users, roles and permissions. Each shows the script before running it, with its passwords masked.
-- **Guards:** the editor asks before a script that drops or truncates something, restores a database, or deletes or updates without `WHERE` (temporary tables aside); on a connection marked as **Production**, before anything that isn't only reading. Restoring over a database asks for its name. Closing a query, disconnecting or quitting with a transaction open asks too.
+- **Guards:** the editor asks before a script that drops or truncates something, restores a database, or deletes or updates without `WHERE` (temporary tables aside); on a connection marked as **Production**, before anything that isn't only reading. The answer is only for the server and database the question names. Restoring over a database asks for its name. Closing a query, disconnecting or quitting with a transaction open asks too.
 - **Its own window:** the button at the right of the queries moves it out, for a second monitor. Closing that window brings it back with everything alive.
 
 Backup files are on the server's disk, not on your computer. Agents and paired phones can't reach your databases.

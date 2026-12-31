@@ -25,9 +25,17 @@ pub fn toggle_comment(script: &str, selection: Range<usize>) -> Option<Edit> {
     let end = script[last..].find('\n').map_or(script.len(), |n| last + n);
     let lines = || script[start..end].split('\n');
     let indent = |line: &str| line.len() - line.trim_start().len();
+    let shared = |a: &str, b: &str| -> usize {
+        let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b);
+        same.map(|(c, _)| c.len_utf8()).sum()
+    };
     let written = || lines().filter(|line| !line.trim().is_empty());
 
-    let column = written().map(indent).min()?;
+    // The indent they share, character by character: a tab isn't a space.
+    let first = written().next()?;
+    let column = written()
+        .map(|line| shared(first, line).min(indent(line)))
+        .min()?;
     let commented = written().all(|line| line.trim_start().starts_with("--"));
     let (mut text, mut from, mut to) = (String::new(), selection.start, selection.end);
     let mut at = start;
@@ -110,6 +118,9 @@ mod tests {
             "a\nñ|andú",
             "|a",
             "\t|a|",
+            "|\u{a0}a\r\n b\r\n|",
+            "|\ta\n    b\n\t  c|",
+            "|\t a\n\t\tb|",
         ] {
             assert_eq!(toggled(&toggled(marked)), marked);
         }

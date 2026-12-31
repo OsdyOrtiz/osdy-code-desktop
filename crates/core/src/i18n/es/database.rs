@@ -99,11 +99,16 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Se perdió la conexión. Los cambios hechos fuera de una transacción se conservan; una transacción abierta se deshizo."
         }
         "Reconnect" => "Reconectar",
-        "Stop the script and disconnect?" => "¿Detener el script y desconectar?",
-        "Stop and disconnect" => "Detener y desconectar",
-        "Disconnect with an open transaction?" => "¿Desconectar con una transacción abierta?",
-        "Its changes are undone. Run COMMIT first to keep them." => {
-            "Sus cambios se deshacen. Ejecuta antes COMMIT para conservarlos."
+        "Disconnect from the server?" => "¿Desconectar del servidor?",
+        "Disconnect anyway" => "Desconectar igualmente",
+        "A script is running and will stop. What it already did outside a transaction stays." => {
+            "Hay un script en ejecución y se detendrá. Lo que ya hizo fuera de una transacción se conserva."
+        }
+        "The changes of an open transaction are undone. Run COMMIT first to keep them." => {
+            "Los cambios de una transacción abierta se deshacen. Ejecuta antes COMMIT para conservarlos."
+        }
+        "The script didn't run: its query changed database or lost its connection while the question was open. Run it again." => {
+            "El script no se ejecutó: su consulta cambió de base de datos o perdió la conexión mientras la pregunta estaba abierta. Vuelve a ejecutarlo."
         }
         "What it already did outside a transaction stays." => {
             "Lo que ya hizo fuera de una transacción se conserva."

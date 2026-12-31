@@ -85,6 +85,14 @@ pub fn workbook(set: &ResultSet) -> ZipResult<Workbook> {
 /// Whether Excel keeps and shows this number whole: it has 15 digits, and
 /// longer ones, identifiers mostly, would lose the last ones.
 fn is_exact(value: &str) -> bool {
+    // A float's own way to write very large and very small ones.
+    if let Some((digits, exponent)) = value.split_once('E') {
+        // Excel's own limits are a little wider.
+        let held = |n: f64| (1e-307..1e307).contains(&n.abs());
+        return is_exact(digits)
+            && exponent.parse::<i32>().is_ok()
+            && value.parse().is_ok_and(held);
+    }
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
     let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
     let sign = if whole.starts_with('-') { "-" } else { "" };
@@ -99,25 +107,35 @@ fn is_exact(value: &str) -> bool {
     value.parse::<f64>().is_ok_and(|n| n.to_string() == short)
 }
 
+/// Whether a spreadsheet would read `text`'s start, `_x0041_`, as a character.
+fn is_escape(text: &str) -> bool {
+    matches!(text.as_bytes(), [b'_', b'x', code @ .., ] if code.len() > 4
+        && code[..4].iter().all(u8::is_ascii_hexdigit) && code[4] == b'_')
+}
+
 fn text(line: &mut String, value: &str, style: &str, cut: &mut usize) {
     line.push_str("<c t=\"inlineStr\"");
     line.push_str(style);
     line.push_str("><is><t xml:space=\"preserve\">");
     let mut units = 0;
-    for c in value.chars() {
+    for (at, c) in value.char_indices() {
         units += c.len_utf16();
         if units > CELL {
             *cut += 1;
             break;
         }
         match c {
+            // A text that looks like an escape isn't one.
+            '_' if is_escape(&value[at..]) => line.push_str("_x005F_"),
             '&' => line.push_str("&amp;"),
             '<' => line.push_str("&lt;"),
             '>' => line.push_str("&gt;"),
             '\t' | '\n' => line.push(c),
             '\r' => line.push_str("&#13;"),
-            // XML can't hold them.
-            c if c < ' ' || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {}
+            // XML can't hold them; a spreadsheet reads them so.
+            c if c < ' ' || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {
+                line.push_str(&format!("_x{:04X}_", u32::from(c)));
+            }
             c => line.push(c),
         }
     }
@@ -177,7 +195,7 @@ mod tests {
         set.numbers = vec![true, false];
         set.push(row(&[Some("-12.50"), Some("007")]));
         set.push(row(&[None, Some("=1+1")]));
-        set.push(row(&[Some("0"), Some(" <a>\u{1}\r\nñ😀 ")]));
+        set.push(row(&[Some("0"), Some(" <a>\r\nñ😀 ")]));
         let cell = |kind, text: &str| (kind, text.to_owned());
         assert_eq!(
             cells(&set),
@@ -201,6 +219,14 @@ mod tests {
             ("12345678901234567890.12", false),
             ("0.12345678901234567890123", false),
             ("NaN", false),
+            ("1.5E-9", true),
+            ("-1E+300", true),
+            // Past what Excel holds, or so small that it makes it zero.
+            ("1.7E+308", false),
+            ("4.9E-324", false),
+            ("1.5E", false),
+            ("E5", false),
+            ("1E5.0", false),
             ("1e5", false),
             ("", false),
             ("-", false),
@@ -223,5 +249,49 @@ mod tests {
     #[test]
     fn a_result_without_rows_is_still_a_workbook() {
         assert_eq!(cells(&ResultSet::new(vec!["a".into()])).len(), 1);
+    }
+
+    /// What a spreadsheet makes of a text: `_x0041_` is an `A`.
+    fn read(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("_x") {
+            out.push_str(&rest[..at]);
+            let code = rest
+                .get(at + 2..at + 6)
+                .filter(|_| rest[at..].get(6..7) == Some("_"));
+            match code.and_then(|code| u32::from_str_radix(code, 16).ok()) {
+                Some(code) => {
+                    out.push(char::from_u32(code).unwrap());
+                    rest = &rest[at + 7..];
+                }
+                None => {
+                    out.push_str("_x");
+                    rest = &rest[at + 2..];
+                }
+            }
+        }
+        out + rest
+    }
+
+    #[test]
+    fn every_character_of_a_text_comes_back() {
+        let mut set = ResultSet::new(vec!["_x0041_".into()]);
+        let texts = [
+            "a_x000D_b",
+            "_x005F_x0041_",
+            "_x_x0041_",
+            "_x00ñ1_ _x12",
+            "\u{1}\u{1f}\u{fffe}",
+            "\r\n",
+        ];
+        for text in texts {
+            set.push(row(&[Some(text)]));
+        }
+        let cells = cells(&set);
+        assert_eq!(read(&cells[0][0].1), "_x0041_");
+        for (text, cells) in texts.iter().zip(&cells[1..]) {
+            assert_eq!(read(&cells[0].1), *text);
+        }
     }
 }

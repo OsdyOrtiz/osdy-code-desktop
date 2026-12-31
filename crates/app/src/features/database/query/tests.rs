@@ -15,7 +15,8 @@ use crate::features::database::driver::{
 };
 use crate::features::database::results::Tab;
 use crate::features::database::tests::{
-    Server, Temp, asks, click, error, finished, left_open, open, run, session, set, text, write,
+    Server, Temp, asks, click, disconnect, error, finished, left_open, open, run, session, set,
+    text, write,
 };
 use crate::features::database::view::{DatabaseView, Trouble, Work};
 use crate::features::workspaces::{SavedQuery, SavedServer};
@@ -710,4 +711,86 @@ fn an_older_filter_never_replaces_a_newer_one(cx: &mut TestAppContext) {
                 .is_active()
         );
     });
+}
+
+#[gpui_kit::test]
+fn a_yes_is_only_for_the_database_the_question_named(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, _dialed) = start(cx, &temp);
+    let notes = |cx: &mut VisualTestContext| cx.update(|w, cx| w.notifications(cx).len());
+    let change = |cx: &mut VisualTestContext, to: &str| {
+        view.update(cx, |view, cx| {
+            let id = view.query().id;
+            view.change_database(id, &gentle_core::sql::catalog::use_database(to), cx);
+        });
+    };
+    write(&view, cx, "DELETE FROM t");
+    // Already there, or still on its way.
+    for (at, arrives) in [true, false].into_iter().enumerate() {
+        run(&view, cx);
+        assert!(asks(cx));
+        change(cx, "inventario");
+        server.ran().unwrap();
+        if arrives {
+            server.answer(cx, [ended("inventario", false)]);
+        }
+        click(cx, "database-run-anyway");
+        assert!(!asks(cx));
+        assert_eq!(server.ran(), None, "it ran where nobody agreed");
+        assert_eq!(notes(cx), at + 1);
+        server.answer(cx, [ended("inventario", false)]);
+    }
+    // Asked again, about the one it is on now.
+    run(&view, cx);
+    click(cx, "database-run-anyway");
+    assert_eq!(server.ran().unwrap(), ["DELETE FROM t"]);
+    server.answer(cx, [ended("inventario", false)]);
+
+    run(&view, cx);
+    server.answer(cx, [lost()]);
+    click(cx, "database-run-anyway");
+    assert_eq!(notes(cx), 3);
+}
+
+#[gpui_kit::test]
+fn a_result_behind_the_messages_is_not_shared(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, _dialed) = start(cx, &temp);
+    write(&view, cx, "SELECT 1");
+    run(&view, cx);
+    server.ran().unwrap();
+    server.answer(cx, [Event::Result(set(&["1"])), ended("master", false)]);
+    let shared = |cx: &mut VisualTestContext| {
+        ["database-copy", "database-csv", "database-excel"].map(|b| cx.debug_bounds(b).is_some())
+    };
+    assert_eq!(shared(cx), [true; 3]);
+    view.update(cx, |view, cx| {
+        view.query_mut().results.tab = Tab::Messages;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(shared(cx), [false; 3]);
+}
+
+#[gpui_kit::test]
+fn disconnecting_names_everything_it_would_lose(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut first, dialed) = start(cx, &temp);
+    write(&view, cx, "BEGIN TRAN");
+    run(&view, cx);
+    first.ran().unwrap();
+    // It leaves its transaction open where it was, on `master`.
+    let Event::Finished(open) = left_open() else {
+        unreachable!()
+    };
+    let database = "master".into();
+    first.answer(cx, [Event::Finished(Finished { database, ..open })]);
+    let mut second = add(&view, cx, &dialed);
+    write(&view, cx, "SELECT 1");
+    run(&view, cx);
+    second.ran().unwrap();
+    let lines = view.read_with(cx, |view, _| view.at_stake());
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    disconnect(&view, cx);
+    assert!(asks(cx));
 }

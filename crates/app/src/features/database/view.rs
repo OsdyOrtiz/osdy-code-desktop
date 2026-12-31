@@ -492,31 +492,36 @@ impl DatabaseView {
         cx.emit(ViewEvent::Changed);
     }
 
-    /// Asks first when a script is running or left a transaction open.
-    pub(super) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// What disconnecting would stop or undo, in words.
+    pub(super) fn at_stake(&self) -> Vec<&'static str> {
         let has = |which: fn(&Query) -> bool| self.queries.iter().any(which);
-        let (title, text, ok) = if has(Query::is_running) {
-            (
-                "Stop the script and disconnect?",
-                "What it already did outside a transaction stays.",
-                "Stop and disconnect",
-            )
-        } else if has(|query| query.open_transaction) {
-            (
-                "Disconnect with an open transaction?",
-                "Its changes are undone. Run COMMIT first to keep them.",
-                "Disconnect",
-            )
-        } else {
+        let mut lines = Vec::new();
+        if has(Query::is_running) {
+            lines.push(t(
+                "A script is running and will stop. What it already did outside a transaction stays.",
+            ));
+        }
+        if has(|query| query.open_transaction) {
+            lines.push(t(
+                "The changes of an open transaction are undone. Run COMMIT first to keep them.",
+            ));
+        }
+        lines
+    }
+
+    /// Asks first when it would lose something.
+    pub(super) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lines = self.at_stake();
+        if lines.is_empty() {
             return self.disconnect_now(window, cx);
-        };
+        }
         let this = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let this = this.clone();
             alert
-                .title(t(title))
-                .description(t(text))
-                .ok_text(t(ok))
+                .title(t("Disconnect from the server?"))
+                .description(lines.join(" "))
+                .ok_text(t("Disconnect anyway"))
                 .cancel_text(t("Cancel"))
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)

@@ -16,7 +16,7 @@ use gpui_kit::*;
 
 use super::driver::OnError;
 use super::query::Run;
-use super::view::{DatabaseView, Link, RunScript, SaveScript, ViewEvent};
+use super::view::{DatabaseView, Link, RunScript, SaveScript, ViewEvent, warn};
 use crate::features::files::atomic_write;
 use crate::shared::i18n::{Message, t};
 use crate::shared::ui;
@@ -230,6 +230,20 @@ impl DatabaseView {
         cx.notify();
     }
 
+    /// Where a script of the query would run now, in words. `None` while it
+    /// can't run, or is on its way to another database.
+    fn place(&self, id: usize) -> Option<String> {
+        let query = self.queries.iter().find(|query| query.id == id)?;
+        let (Link::On { connection, .. }, true) = (&self.link, query.is_ready()) else {
+            return None;
+        };
+        let database = query.database.as_deref().unwrap_or_default();
+        let place = t("Server {server}, database {database}.")
+            .replace("{server}", &connection.server)
+            .replace("{database}", database);
+        Some(place)
+    }
+
     /// Enter and Esc cancel: only the danger button runs it.
     fn ask_to_run(
         &mut self,
@@ -240,13 +254,9 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Link::On { connection, .. } = &self.link else {
+        let Some(place) = self.place(id) else {
             return;
         };
-        let database = self.query().database.clone().unwrap_or_default();
-        let place = t("Server {server}, database {database}.")
-            .replace("{server}", &connection.server)
-            .replace("{database}", &database);
         let mut lines = Vec::new();
         if writes {
             lines.push(
@@ -262,8 +272,17 @@ impl DatabaseView {
         let (cancel, run) = (cx.focus_handle(), cx.focus_handle());
         let default = cancel.clone();
         let this = cx.weak_entity();
-        let send: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
-            let _ = this.update(cx, |this, cx| this.send(id, batches.clone(), first, cx));
+        let asked = place.clone();
+        let send = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| {
+                // The yes was for the place the question named.
+                if this.place(id).as_ref() == Some(&asked) {
+                    this.send(id, batches.clone(), first, cx);
+                } else {
+                    let text = "The script didn't run: its query changed database or lost its connection while the question was open. Run it again.";
+                    warn(t(text).into(), window, cx);
+                }
+            });
         });
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (send, by_key, run) = (send.clone(), send.clone(), run.clone());
@@ -298,14 +317,14 @@ impl DatabaseView {
                                 .label(t("Run anyway"))
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    send(cx);
+                                    send(window, cx);
                                 }),
                         ),
                 )
                 // Enter anywhere in the dialog, which closes it.
                 .on_ok(move |_, window, cx| {
                     if focused.is_focused(window) {
-                        by_key(cx);
+                        by_key(window, cx);
                     }
                     true
                 })

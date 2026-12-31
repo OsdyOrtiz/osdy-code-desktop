@@ -588,7 +588,9 @@ impl DatabaseView {
                         d.children(self.render_filter(cx))
                     })
                     .child(self.render_status(cx))
-                    .child(self.render_share(cx)),
+                    .when(results.tab == Tab::Results, |d| {
+                        d.child(self.render_share(cx))
+                    }),
             )
             .child(
                 div().flex_1().min_h_0().px_3().pb_2().child(
