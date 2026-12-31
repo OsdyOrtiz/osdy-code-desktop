@@ -1,1 +1,1092 @@
-//! Placeholder.
+//! What the Database screen keeps of the scripts a person runs: the history
+//! and the favorites, on this computer. A password in a script is masked here
+//! before it is kept: they only go to the system's credential store.
+
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+
+use super::tokens::{Kind, Token, pieces};
+
+/// A run, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: String,
+    pub sql: String,
+    pub server: String,
+    pub database: String,
+    /// Unix milliseconds.
+    pub started: i64,
+    pub elapsed_ms: u64,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Outcome {
+    Done {
+        rows: Option<u64>,
+    },
+    /// Only the first error's number: its text can quote values.
+    Failed {
+        number: u32,
+    },
+    Cancelled,
+    /// The connection died.
+    Lost,
+}
+
+pub const MAX_ENTRIES: usize = 1_000;
+/// All of the history's text.
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// A longer script, a data dump more than a query, isn't kept: it would push
+/// out the rest.
+pub const MAX_SCRIPT: usize = 1024 * 1024;
+
+/// Newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct History {
+    entries: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Favorite {
+    pub id: String,
+    pub name: String,
+    pub sql: String,
+    /// The one it is for; `None` for any.
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+/// In the person's order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Favorites {
+    favorites: Vec<Favorite>,
+}
+
+/// A favorite needs a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlankName;
+
+/// What stands for a password, as in the scripts the forms show.
+const MASK: &str = "N'********'";
+
+/// In a name, or in a text, they announce a secret.
+const SECRETS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "secret",
+    "key_source",
+];
+
+/// Procedures that take a password, most without naming it.
+const PROCEDURES: &[&str] = &[
+    "sp_addapprole",
+    "sp_addlinkedsrvlogin",
+    "sp_addlogin",
+    "sp_approlepassword",
+    "sp_change_users_login",
+    "sp_password",
+    "sp_setapprole",
+    "sp_xp_cmdshell_proxy_account",
+];
+
+/// Functions that take one.
+const FUNCTIONS: &[&str] = &[
+    "decryptbyasymkey",
+    "decryptbycert",
+    "decryptbykeyautoasymkey",
+    "decryptbykeyautocert",
+    "decryptbypassphrase",
+    "encryptbypassphrase",
+    "pwdcompare",
+    "pwdencrypt",
+    "signbyasymkey",
+    "signbycert",
+];
+
+/// Words that start another statement.
+const STARTS: &[&str] = &[
+    "ALTER",
+    "BACKUP",
+    "BEGIN",
+    "CLOSE",
+    "COMMIT",
+    "CREATE",
+    "DECLARE",
+    "DELETE",
+    "DENY",
+    "DROP",
+    "ELSE",
+    "END",
+    "EXEC",
+    "EXECUTE",
+    "GO",
+    "GRANT",
+    "IF",
+    "INSERT",
+    "MERGE",
+    "OPEN",
+    "PRINT",
+    "RAISERROR",
+    "RESTORE",
+    "RETURN",
+    "REVOKE",
+    "ROLLBACK",
+    "SELECT",
+    "SET",
+    "TRUNCATE",
+    "UPDATE",
+    "USE",
+    "WHILE",
+];
+
+/// The script with its passwords and secrets replaced by asterisks, and
+/// whether it had any. In doubt it masks more, never less: a text or a comment
+/// with a password inside goes whole. A password that nothing announces (a
+/// procedure of one's own, an unnamed column) can't be told from any text.
+pub fn masked(script: &str) -> (String, bool) {
+    let text = mask(script);
+    let changed = text != script;
+    (text, changed)
+}
+
+fn mask(script: &str) -> String {
+    let pieces = pieces(script);
+    // A missing quote turns what is text and what isn't inside out: the script
+    // ends inside one, a text's end touches what was in the next, or a name has
+    // a whole statement in it.
+    let open = |piece: &Token| !piece.text.starts_with("--") && !piece.closed();
+    let glued = |piece: &Token| {
+        let next = script[piece.end()..].chars().next();
+        piece.kind == Kind::Text
+            && next.is_some_and(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | ')' | '+'))
+            && carries(piece.text)
+    };
+    let swallowed = |piece: &Token| {
+        piece.kind == Kind::Quoted && piece.text.contains('\'') && carries(piece.text)
+    };
+    let broken = |piece: &Token| glued(piece) || swallowed(piece);
+    if pieces.last().is_some_and(open) || pieces.iter().any(broken) {
+        let cut = announced(script).map(|(_, end)| format!("{} {MASK}", &script[..end]));
+        return match cut {
+            // What is before it may read well now.
+            Some(cut) if cut != script => mask(&cut),
+            _ => script.to_owned(),
+        };
+    }
+
+    let mut masks: Vec<(Range<usize>, String)> = pieces
+        .iter()
+        .filter(|piece| piece.kind == Kind::Comment)
+        .filter_map(|comment| in_comment(*comment))
+        .collect();
+    let mut tokens = pieces;
+    tokens.retain(|piece| piece.kind != Kind::Comment);
+    let secrets = Secrets {
+        tokens: &tokens,
+        found: Vec::new(),
+    };
+    masks.extend(secrets.find().into_iter().map(|range| (range, MASK.into())));
+    masks.sort_by_key(|(range, _)| range.start);
+    masks.dedup_by_key(|(range, _)| range.start);
+
+    let mut text = String::new();
+    let mut from = 0;
+    for (range, mask) in masks {
+        text.push_str(&script[from..range.start]);
+        // `LIKE'x'` has no space to spare: `LIKEN'…'` would be another word.
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
+        if mask.starts_with('N') && text.ends_with(word) {
+            text.push(' ');
+        }
+        text.push_str(&mask);
+        if script[range.end..].starts_with('\'') {
+            text.push(' ');
+        }
+        from = range.end;
+    }
+    text.push_str(&script[from..]);
+    text
+}
+
+/// Where the first word that announces a secret starts and ends.
+fn announced(text: &str) -> Option<(usize, usize)> {
+    let text = text.to_ascii_lowercase();
+    let words = [SECRETS, PROCEDURES, FUNCTIONS].into_iter().flatten();
+    let places = words.filter_map(|word| {
+        // A `Secretaria` is no secret.
+        let mut places = text.match_indices(*word);
+        let at =
+            places.find(|(at, _)| *word != "secret" || !text[at + word.len()..].starts_with("ar"));
+        at.map(|(at, _)| (at, at + word.len()))
+    });
+    // The longest of the ones that start there.
+    places.min_by_key(|(start, end)| (*start, usize::MAX - end))
+}
+
+/// Whether a text or a comment looks like it has a password, and not only the
+/// word: something is given to it.
+fn carries(text: &str) -> bool {
+    let Some((start, end)) = announced(text) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    PROCEDURES.iter().any(|name| lower[start..].contains(name))
+        || text[end..].contains(['=', ':', '('])
+        || text[end..].matches('\'').count() > 1
+}
+
+/// What to put over a comment's rest, from the word that announces a secret.
+fn in_comment(comment: Token) -> Option<(Range<usize>, String)> {
+    let text = comment.text;
+    let block = text.starts_with("/*");
+    let end = if block {
+        text.len() - 2
+    } else {
+        text.trim_end_matches('\r').len()
+    };
+    let inside = &text[2..end];
+    let (_, word) = announced(inside).filter(|_| carries(inside))?;
+    // Cut short, one with others inside would never close.
+    let start = if block && inside.contains("/*") {
+        2
+    } else {
+        2 + word
+    };
+    let space = if block { " " } else { "" };
+    Some((
+        comment.start + start..comment.start + end,
+        format!(" {MASK}{space}"),
+    ))
+}
+
+struct Secrets<'a> {
+    tokens: &'a [Token<'a>],
+    found: Vec<Range<usize>>,
+}
+
+impl Secrets<'_> {
+    fn find(mut self) -> Vec<Range<usize>> {
+        // A batch can start with a procedure's name, without `EXEC`.
+        let mut runs = true;
+        for (at, token) in self.tokens.iter().enumerate() {
+            if token.is_any(STARTS) {
+                runs = token.is_any(&["EXEC", "EXECUTE", "GO"]);
+                continue;
+            }
+            if self.is_text(at) {
+                let inside = &token.text[1..token.text.len() - 1];
+                if carries(inside) || (runs && announced(inside).is_some()) {
+                    // What is joined to it can be the password.
+                    self.expression(at);
+                }
+                continue;
+            }
+            let name = match token.kind {
+                Kind::Word => token.text.to_ascii_lowercase(),
+                Kind::Quoted => token.text[1..token.text.len() - 1].to_ascii_lowercase(),
+                _ => continue,
+            };
+            let called = self.symbol(at + 1, "(");
+            if PROCEDURES.contains(&&*name) {
+                self.arguments(at + 1, runs);
+            } else if FUNCTIONS.contains(&&*name) && called {
+                self.expression(at + 1);
+            } else if called && matches!(&*name, "openrowset" | "opendatasource") {
+                self.sign_in(at + 1);
+            } else if name.starts_with("0x") && self.word(at + 1, &["HASHED"]) {
+                self.add(at);
+            } else if announced(&name).is_some() {
+                if let Some(value) = self.given(at) {
+                    let named = runs && name.starts_with('@');
+                    if named && self.is_bare(value) {
+                        self.add(value);
+                    }
+                    self.expression(value);
+                } else if let Some(values) = self.inserted(at + 1) {
+                    self.list(values);
+                }
+            }
+        }
+        self.found
+    }
+
+    fn symbol(&self, at: usize, symbol: &str) -> bool {
+        self.tokens
+            .get(at)
+            .is_some_and(|token| token.symbol(symbol))
+    }
+
+    fn word(&self, at: usize, words: &[&str]) -> bool {
+        self.tokens.get(at).is_some_and(|token| token.is_any(words))
+    }
+
+    /// A `'text'`, or a `"text"` that isn't part of a longer name.
+    fn is_text(&self, at: usize) -> bool {
+        self.tokens.get(at).is_some_and(|token| match token.kind {
+            Kind::Text => true,
+            Kind::Quoted if token.text.starts_with('"') => {
+                let after_dot = at.checked_sub(1).is_some_and(|at| self.symbol(at, "."));
+                !after_dot && !self.symbol(at + 1, ".")
+            }
+            _ => false,
+        })
+    }
+
+    /// The `N` of `N'text'`.
+    fn is_prefix(&self, at: usize) -> bool {
+        let next = self.tokens.get(at + 1);
+        self.word(at, &["N"])
+            && next
+                .is_some_and(|next| next.kind == Kind::Text && next.start == self.tokens[at].end())
+    }
+
+    /// `EXEC p x` passes the text `x`: a word that isn't a variable.
+    fn is_bare(&self, at: usize) -> bool {
+        let kept = ["NULL", "DEFAULT", "OUTPUT", "OUT"];
+        self.tokens.get(at).is_some_and(|token| {
+            matches!(token.kind, Kind::Word | Kind::Quoted)
+                && !token.text.starts_with('@')
+                && !token.is_any(&kept)
+                && !token.is_any(STARTS)
+                && !self.is_prefix(at)
+        })
+    }
+
+    /// Mask the literal at `at`, with its prefix. An empty one is no secret.
+    fn add(&mut self, at: usize) {
+        let token = self.tokens[at];
+        if token.kind == Kind::Text && token.text.len() == 2 {
+            return;
+        }
+        let prefix = at.checked_sub(1).filter(|before| self.is_prefix(*before));
+        let start = self.tokens[prefix.unwrap_or(at)].start;
+        self.found.push(start..token.end());
+    }
+
+    /// Mask the literals of the expression at `at`; returns where it ends.
+    fn expression(&mut self, at: usize) -> usize {
+        let mut depth = 0;
+        let mut at = at;
+        while let Some(token) = self.tokens.get(at) {
+            let word = token.kind == Kind::Word;
+            if token.symbol("(") || token.is("CASE") {
+                depth += 1;
+            } else if token.symbol(")") || token.is("END") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 && (token.symbol(",") || token.symbol(";")) {
+                break;
+            } else if self.is_text(at) {
+                self.add(at);
+            } else if word && token.text.starts_with(|c: char| c.is_ascii_digit()) {
+                // Inside a call it can be a type's length.
+                if depth == 0 || token.text[1..].starts_with(['x', 'X']) {
+                    self.add(at);
+                }
+            } else if depth == 0 && word {
+                let goes_on = token.text.starts_with('@')
+                    || self.is_prefix(at)
+                    || self.symbol(at + 1, "(")
+                    || self.symbol(at + 1, ".")
+                    || self.symbol(at.saturating_sub(1), ".");
+                if !goes_on {
+                    break;
+                }
+            }
+            at += 1;
+        }
+        at
+    }
+
+    /// Mask the literals of expressions with commas between them.
+    fn list(&mut self, mut at: usize) {
+        loop {
+            at = self.expression(at);
+            if !self.symbol(at, ",") {
+                return;
+            }
+            at += 1;
+        }
+    }
+
+    /// Mask everything a procedure is given, up to the next statement.
+    fn arguments(&mut self, from: usize, runs: bool) {
+        for at in from..self.tokens.len() {
+            let token = &self.tokens[at];
+            if token.symbol(";") || token.is_any(STARTS) {
+                return;
+            }
+            let given = at == from || self.symbol(at - 1, ",") || self.symbol(at - 1, "=");
+            // The name of an argument isn't its value.
+            if self.is_text(at) || (runs && given && self.is_bare(at)) {
+                self.add(at);
+            }
+        }
+    }
+
+    /// Mask the user and password of `'server';'user';'password'`.
+    fn sign_in(&mut self, open: usize) {
+        let mut depth = 0;
+        for at in open..self.tokens.len() {
+            if self.symbol(at, "(") {
+                depth += 1;
+            } else if self.symbol(at, ")") {
+                depth -= 1;
+                if depth == 0 {
+                    return;
+                }
+            } else if self.is_text(at) && self.symbol(at - 1, ";") {
+                self.add(at);
+            }
+        }
+    }
+
+    /// Where the value given to, or compared with, the name at `at` starts.
+    fn given(&self, name: usize) -> Option<usize> {
+        const COMPARES: &[&str] = &["LIKE", "IN", "NOT"];
+        let mut at = name + 1;
+        if self.tokens[name].text.starts_with('@') && !self.word(at, COMPARES) {
+            // `@password AS nvarchar(50) = `.
+            let mut end = at + usize::from(self.word(at, &["AS"]));
+            let part = |at: usize| {
+                let token = self.tokens.get(at);
+                token.is_some_and(|token| matches!(token.kind, Kind::Word | Kind::Quoted))
+            };
+            while part(end) || self.symbol(end, ".") {
+                end += 1;
+            }
+            if end > at && self.symbol(end, "(") {
+                while end < self.tokens.len() && !self.symbol(end, ")") {
+                    end += 1;
+                }
+                end += 1;
+            }
+            if self.symbol(end, "=") {
+                at = end;
+            }
+        }
+        let start = at;
+        while ["=", "<", ">", "!"]
+            .iter()
+            .any(|sign| self.symbol(at, sign))
+            || (self.symbol(at, "+") && self.symbol(at + 1, "="))
+            || self.word(at, COMPARES)
+        {
+            at += 1;
+        }
+        (at > start && at < self.tokens.len()).then_some(at)
+    }
+
+    /// Where the values start when what is at `at` ends, or goes on with, the
+    /// columns of an `INSERT`. All are masked, not only the password's.
+    fn inserted(&self, at: usize) -> Option<usize> {
+        let rest = self.tokens.get(at..)?;
+        let name =
+            |token: &Token| matches!(token.kind, Kind::Word | Kind::Quoted) || token.symbol(",");
+        if !(self.symbol(at, ",") || self.symbol(at, ")")) {
+            return None;
+        }
+        let close = at + rest.iter().position(|token| !name(token))?;
+        let values = self.symbol(close, ")") && self.word(close + 1, &["VALUES", "SELECT"]);
+        values.then_some(close + 2)
+    }
+}
+
+/// The items of a saved list that this version can read. A damaged file is an
+/// error, so that nobody writes over it.
+fn readable<T: for<'a> Deserialize<'a>>(json: &str) -> Result<Vec<T>, serde_json::Error> {
+    let items: Vec<serde_json::Value> = serde_json::from_str(json)?;
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect())
+}
+
+/// Whether some of `fields` has `text`, whatever its case; a blank one is in
+/// all.
+fn has<'a>(text: &str, fields: impl IntoIterator<Item = &'a str>) -> bool {
+    let text = text.trim().to_lowercase();
+    let mut fields = fields.into_iter();
+    text.is_empty() || fields.any(|field| field.to_lowercase().contains(&text))
+}
+
+impl Entry {
+    fn size(&self) -> usize {
+        self.sql.len() + self.server.len() + self.database.len()
+    }
+}
+
+impl History {
+    pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        let mut history = Self {
+            entries: readable(json)?,
+        };
+        history.trim();
+        Ok(history)
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Keep a run, with its passwords masked. The same script again on the
+    /// same database updates the run before it, which keeps its id. `false`
+    /// for one over [`MAX_SCRIPT`], which isn't kept.
+    pub fn add(&mut self, mut entry: Entry) -> bool {
+        if entry.sql.len() > MAX_SCRIPT {
+            return false;
+        }
+        entry.sql = masked(&entry.sql).0;
+        // By when they started: a long one can end after the next.
+        let place = (self.entries).partition_point(|other| other.started > entry.started);
+        let same = |other: &&mut Entry| {
+            (&other.sql, &other.server, &other.database)
+                == (&entry.sql, &entry.server, &entry.database)
+        };
+        if let Some(before) = self.entries.get_mut(place).filter(same) {
+            before.started = entry.started;
+            before.elapsed_ms = entry.elapsed_ms;
+            before.outcome = entry.outcome;
+            return true;
+        }
+        self.entries.insert(place, entry);
+        self.trim();
+        true
+    }
+
+    /// Drop the oldest ones past the limits.
+    fn trim(&mut self) {
+        self.entries.truncate(MAX_ENTRIES);
+        let mut size = 0;
+        let fits = self.entries.iter().take_while(|entry| {
+            size += entry.size();
+            size <= MAX_BYTES
+        });
+        let fits = fits.count();
+        self.entries.truncate(fits);
+    }
+
+    /// The runs with `text` in their script, server or database.
+    pub fn search(&self, text: &str) -> Vec<&Entry> {
+        let entries = self.entries.iter();
+        entries
+            .filter(|entry| has(text, [&*entry.sql, &*entry.server, &*entry.database]))
+            .collect()
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.entries.retain(|entry| entry.id != id);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+impl Favorites {
+    pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            favorites: readable(json)?,
+        })
+    }
+
+    pub fn all(&self) -> &[Favorite] {
+        &self.favorites
+    }
+
+    /// Keep a script, last. Whether a password in it was masked, to say so.
+    pub fn add(&mut self, mut favorite: Favorite) -> Result<bool, BlankName> {
+        favorite.name = checked(&favorite.name)?;
+        let (sql, changed) = masked(&favorite.sql);
+        favorite.sql = sql;
+        self.favorites.push(favorite);
+        Ok(changed)
+    }
+
+    pub fn rename(&mut self, id: &str, name: &str) -> Result<(), BlankName> {
+        let name = checked(name)?;
+        if let Some(favorite) = self.find(id) {
+            favorite.name = name;
+        }
+        Ok(())
+    }
+
+    /// Another script under the same name. Whether a password was masked.
+    pub fn replace(&mut self, id: &str, sql: &str, database: Option<String>) -> bool {
+        let (sql, changed) = masked(sql);
+        let Some(favorite) = self.find(id) else {
+            return false;
+        };
+        favorite.sql = sql;
+        favorite.database = database;
+        changed
+    }
+
+    fn find(&mut self, id: &str) -> Option<&mut Favorite> {
+        self.favorites.iter_mut().find(|favorite| favorite.id == id)
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.favorites.retain(|favorite| favorite.id != id);
+    }
+
+    /// Put it at `place`, counted without it; past the end, last.
+    pub fn move_to(&mut self, id: &str, place: usize) {
+        let from = self.favorites.iter().position(|favorite| favorite.id == id);
+        if let Some(from) = from {
+            let favorite = self.favorites.remove(from);
+            let place = place.min(self.favorites.len());
+            self.favorites.insert(place, favorite);
+        }
+    }
+
+    /// The ones with `text` in their name, script or database.
+    pub fn search(&self, text: &str) -> Vec<&Favorite> {
+        let fields = |favorite: &Favorite| {
+            let database = favorite.database.as_deref().unwrap_or_default();
+            has(text, [&*favorite.name, &*favorite.sql, database])
+        };
+        let favorites = self.favorites.iter();
+        favorites.filter(|favorite| fields(favorite)).collect()
+    }
+}
+
+fn checked(name: &str) -> Result<String, BlankName> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(BlankName);
+    }
+    Ok(name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `•` stands for the mask in what is expected.
+    fn check(script: &str, expected: &str) {
+        let expected = expected.replace('•', "N'********'");
+        let (text, changed) = masked(script);
+        assert_eq!(text, expected, "{script}");
+        assert_eq!(changed, text != script);
+        // What was masked stays as it is, and isn't news again.
+        assert_eq!(masked(&text), (text.clone(), false), "again: {script}");
+    }
+
+    #[test]
+    fn passwords_and_secrets_are_masked_wherever_they_are_given() {
+        for (script, expected) in [
+            (
+                "CREATE LOGIN [a] WITH PASSWORD = N'it''s', CHECK_POLICY = OFF;\nSELECT 'b'",
+                "CREATE LOGIN [a] WITH PASSWORD = •, CHECK_POLICY = OFF;\nSELECT 'b'",
+            ),
+            (
+                "alter login a with password='x' old_password = 'y' UNLOCK",
+                "alter login a with password=• old_password = • UNLOCK",
+            ),
+            (
+                "ALTER LOGIN a WITH PASSWORD /* = 1 */ = -- new\n  N'x' MUST_CHANGE",
+                "ALTER LOGIN a WITH PASSWORD /* = 1 */ = -- new\n  • MUST_CHANGE",
+            ),
+            (
+                "CREATE LOGIN a WITH PASSWORD = 0x0200AB HASHED, SID = 0x01",
+                "CREATE LOGIN a WITH PASSWORD = • HASHED, SID = 0x01",
+            ),
+            (
+                "OPEN SYMMETRIC KEY k DECRYPTION BY PASSWORD = 'x'; SELECT 'y'",
+                "OPEN SYMMETRIC KEY k DECRYPTION BY PASSWORD = •; SELECT 'y'",
+            ),
+            (
+                "CREATE CERTIFICATE c FROM FILE = 'f' WITH PRIVATE KEY (FILE = 'p', \
+                 DECRYPTION BY PASSWORD = 'x', ENCRYPTION BY PASSWORD = 'y')",
+                "CREATE CERTIFICATE c FROM FILE = 'f' WITH PRIVATE KEY (FILE = 'p', \
+                 DECRYPTION BY PASSWORD = •, ENCRYPTION BY PASSWORD = •)",
+            ),
+            (
+                "CREATE CREDENTIAL c WITH IDENTITY = 'u', SECRET = 'sig=x'",
+                "CREATE CREDENTIAL c WITH IDENTITY = 'u', SECRET = •",
+            ),
+            (
+                "CREATE SYMMETRIC KEY k WITH KEY_SOURCE = 'x', ALGORITHM = AES_256",
+                "CREATE SYMMETRIC KEY k WITH KEY_SOURCE = •, ALGORITHM = AES_256",
+            ),
+            // Double quotes are a text too with QUOTED_IDENTIFIER off.
+            (
+                "ALTER LOGIN a WITH PASSWORD = \"x\"",
+                "ALTER LOGIN a WITH PASSWORD = •",
+            ),
+            (
+                "SELECT PWDCOMPARE(N'x', h), 'y'",
+                "SELECT PWDCOMPARE(•, h), 'y'",
+            ),
+            (
+                "SELECT DECRYPTBYCERT(CERT_ID('c'), d, N'x')",
+                "SELECT DECRYPTBYCERT(CERT_ID(•), d, •)",
+            ),
+        ] {
+            check(script, expected);
+        }
+    }
+
+    #[test]
+    fn a_password_in_a_column_or_a_variable_is_masked_too() {
+        for (script, expected) in [
+            (
+                "DECLARE @UserPwd AS nvarchar(50) = N'x', @n int = 5",
+                "DECLARE @UserPwd AS nvarchar(50) = •, @n int = 5",
+            ),
+            (
+                "SET @password += 'a' + LOWER('b') + @c SELECT 'd'",
+                "SET @password += • + LOWER(•) + @c SELECT 'd'",
+            ),
+            (
+                "SELECT * FROM u WHERE [Password] <> 'x' AND Name = 'y'",
+                "SELECT * FROM u WHERE [Password] <> • AND Name = 'y'",
+            ),
+            (
+                "SELECT * FROM u WHERE pwd NOT IN ('x', 'y') OR pwd LIKE 'z'",
+                "SELECT * FROM u WHERE pwd NOT IN (•, •) OR pwd LIKE •",
+            ),
+            (
+                "SELECT * FROM u WHERE pwd LIKE'x'AND a = 1",
+                "SELECT * FROM u WHERE pwd LIKE •AND a = 1",
+            ),
+            (
+                "UPDATE u SET Password = CASE WHEN a = 1 THEN 'x' END, Name = 'y'",
+                "UPDATE u SET Password = CASE WHEN a = 1 THEN • END, Name = 'y'",
+            ),
+            (
+                "UPDATE u SET PasswordHash = HASHBYTES('SHA2_256', N'x') WHERE Id = 7",
+                "UPDATE u SET PasswordHash = HASHBYTES(•, •) WHERE Id = 7",
+            ),
+            (
+                "INSERT INTO u (Name, [Password]) VALUES ('ana', 'x'), ('eva', 'y'); PRINT 'z'",
+                "INSERT INTO u (Name, [Password]) VALUES (•, •), (•, •); PRINT 'z'",
+            ),
+            (
+                "INSERT u (Password, Name) SELECT 'x', 'ana' FROM t WHERE a = 'b'",
+                "INSERT u (Password, Name) SELECT •, • FROM t WHERE a = 'b'",
+            ),
+            (
+                "EXEC NewUser 'ana', @password = x1",
+                "EXEC NewUser 'ana', @password = •",
+            ),
+        ] {
+            check(script, expected);
+        }
+    }
+
+    #[test]
+    fn what_the_password_procedures_take_is_masked() {
+        for (script, expected) in [
+            (
+                "EXEC sp_addlogin 'ana', N'x', 'db' SELECT 'y'",
+                "EXEC sp_addlogin •, •, • SELECT 'y'",
+            ),
+            (
+                "sp_password x, 'y', @login\nGO\nPRINT 'z'",
+                "sp_password •, •, @login\nGO\nPRINT 'z'",
+            ),
+            (
+                "exec master..[sp_addlinkedsrvlogin] @rmtsrvname = 's', @rmtpassword = x;",
+                "exec master..[sp_addlinkedsrvlogin] @rmtsrvname = •, @rmtpassword = •;",
+            ),
+            (
+                "EXEC sp_setapprole 'r', {Encrypt N 'x'}, 'odbc'",
+                "EXEC sp_setapprole •, {Encrypt N •}, •",
+            ),
+        ] {
+            check(script, expected);
+        }
+    }
+
+    #[test]
+    fn a_text_with_a_password_inside_is_masked_whole() {
+        for (script, expected) in [
+            (
+                "SELECT * FROM OPENROWSET('MSOLEDBSQL', 'Server=s;UID=u;Pwd = x', 'SELECT 1')",
+                "SELECT * FROM OPENROWSET('MSOLEDBSQL', •, 'SELECT 1')",
+            ),
+            (
+                "SELECT * FROM OPENDATASOURCE('SQLNCLI', 'Data Source=s;Password=x').d.dbo.t",
+                "SELECT * FROM OPENDATASOURCE('SQLNCLI', •).d.dbo.t",
+            ),
+            (
+                "SELECT * FROM OPENROWSET('SQLNCLI', 's';'u';'x', 'SELECT 1')",
+                "SELECT * FROM OPENROWSET('SQLNCLI', 's';•;•, 'SELECT 1')",
+            ),
+            (
+                "EXEC('ALTER LOGIN a WITH PASSWORD = ''x''') AT s",
+                "EXEC(•) AT s",
+            ),
+            (
+                "EXEC sp_executesql N'SELECT 1 WHERE @password LIKE 1', N'@a int'",
+                "EXEC sp_executesql •, N'@a int'",
+            ),
+            ("EXEC ('sp_addlogin a, b')", "EXEC (•)"),
+            (
+                "SET @s = 'WITH PASSWORD = ''' + 'x' + ''''; PRINT 'y'",
+                "SET @s = • + • + •; PRINT 'y'",
+            ),
+            ("SET @j = N'{\"password\":\"x\"}'", "SET @j = •"),
+        ] {
+            check(script, expected);
+        }
+    }
+
+    #[test]
+    fn a_password_in_a_comment_goes_with_the_rest_of_it() {
+        for (script, expected) in [
+            (
+                "-- ALTER LOGIN a WITH PASSWORD = 'x'\r\nSELECT 1",
+                "-- ALTER LOGIN a WITH PASSWORD •\r\nSELECT 1",
+            ),
+            ("/* pwd: x\n */ SELECT 1", "/* pwd • */ SELECT 1"),
+            ("/* a /* pwd = x */ */ SELECT 1", "/* • */ SELECT 1"),
+        ] {
+            check(script, expected);
+        }
+    }
+
+    #[test]
+    fn a_script_that_never_closes_its_quotes_is_cut_at_the_password() {
+        for (script, expected) in [
+            (
+                "SELECT 1; ALTER LOGIN a WITH PASSWORD = 'x",
+                "SELECT 1; ALTER LOGIN a WITH PASSWORD •",
+            ),
+            // The missing quote turns the texts inside out.
+            (
+                "PRINT 'a; ALTER LOGIN a WITH PASSWORD = 'x'; PRINT 1",
+                "PRINT 'a; ALTER LOGIN a WITH PASSWORD •",
+            ),
+            (
+                "SELECT [a; ALTER LOGIN a WITH PASSWORD = 'x'; SELECT [b]",
+                "SELECT [a; ALTER LOGIN a WITH PASSWORD •",
+            ),
+            (
+                "PRINT 'it's; ALTER LOGIN a WITH PASSWORD = 'x'; PRINT 'it's'",
+                "PRINT 'it's; ALTER LOGIN a WITH PASSWORD •",
+            ),
+            ("/* EXEC sp_addlogin a, b", "/* EXEC sp_addlogin •"),
+        ] {
+            check(script, expected);
+        }
+    }
+
+    #[test]
+    fn everything_else_stays_as_it_was() {
+        for script in [
+            "",
+            "SELECT 'it''s', N'ñ', 0x01 FROM a WHERE b = 'c' -- d = 'e'",
+            "SELECT Password, SecretId FROM Passwords p JOIN u ON u.Password = p.Password WHERE a = 'b'",
+            "SELECT u.[Password] AS 'Password' FROM u WHERE Kind = 'Secret'",
+            "UPDATE u SET Password = NULL, Hint = 'a' WHERE Password = '' AND Id = 1",
+            "SELECT * FROM a WHERE Secretaria = 'Ana'",
+            "ALTER LOGIN a WITH PASSWORD = @p",
+            "SELECT 'unclosedñ",
+            "SELECT '",
+            "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=s;Trusted_Connection=yes', 'SELECT 1')",
+            "CREATE TABLE u (Password nvarchar(50) NOT NULL)",
+            "-- the password of each user\nSELECT 1",
+            "EXEC p 'a', b, 1",
+        ] {
+            check(script, script);
+        }
+    }
+
+    fn run(id: &str, sql: &str, started: i64) -> Entry {
+        Entry {
+            id: id.into(),
+            sql: sql.into(),
+            server: "db,1433".into(),
+            database: "Sales".into(),
+            started,
+            elapsed_ms: 5,
+            outcome: Outcome::Done { rows: Some(1) },
+        }
+    }
+
+    fn ids(history: &History) -> Vec<&str> {
+        history.entries().iter().map(|entry| &*entry.id).collect()
+    }
+
+    #[test]
+    fn runs_are_kept_newest_first_and_masked() {
+        let mut history = History::default();
+        assert!(history.add(run("a", "SELECT 1", 10)));
+        assert!(history.add(run("b", "ALTER LOGIN a WITH PASSWORD = 'x'", 30)));
+        // It took longer than the one after it.
+        assert!(history.add(run("c", "SELECT 2", 20)));
+        assert_eq!(ids(&history), ["b", "c", "a"]);
+        assert_eq!(
+            history.entries()[0].sql,
+            "ALTER LOGIN a WITH PASSWORD = N'********'"
+        );
+    }
+
+    #[test]
+    fn the_same_run_again_updates_the_last_one() {
+        let mut history = History::default();
+        let sql = "ALTER LOGIN a WITH PASSWORD = 'x'";
+        history.add(run("a", sql, 10));
+        let mut again = run("b", sql, 20);
+        again.outcome = Outcome::Failed { number: 15151 };
+        again.elapsed_ms = 7;
+        history.add(again);
+        let [entry] = history.entries() else {
+            panic!("{history:?}");
+        };
+        assert_eq!((&*entry.id, entry.started, entry.elapsed_ms), ("a", 20, 7));
+        assert_eq!(entry.outcome, Outcome::Failed { number: 15151 });
+
+        let mut elsewhere = run("c", sql, 30);
+        elsewhere.database = "Other".into();
+        history.add(elsewhere);
+        history.add(run("d", sql, 40));
+        assert_eq!(ids(&history), ["d", "c", "a"]);
+    }
+
+    #[test]
+    fn the_history_has_a_limit_in_runs_and_in_size() {
+        let mut history = History::default();
+        for at in 0..MAX_ENTRIES + 2 {
+            history.add(run(&at.to_string(), &format!("SELECT {at}"), at as i64));
+        }
+        assert_eq!(history.entries().len(), MAX_ENTRIES);
+        assert_eq!(history.entries().last().unwrap().id, "2");
+
+        // One too long doesn't cost the others.
+        assert!(!history.add(run("long", &"x".repeat(MAX_SCRIPT + 1), 9_000)));
+        assert_eq!(history.entries().len(), MAX_ENTRIES);
+        for at in 0..9 {
+            let sql = format!("{at}{}", "x".repeat(MAX_SCRIPT - 1));
+            assert!(history.add(run(&format!("big{at}"), &sql, 10_000 + at)));
+        }
+        // The names of the server and the database count too.
+        assert_eq!(history.entries().len(), 7);
+        assert_eq!(history.entries()[0].id, "big8");
+    }
+
+    #[test]
+    fn runs_are_found_by_script_server_or_database() {
+        let mut history = History::default();
+        history.add(run("a", "SELECT * FROM Órdenes", 10));
+        history.add(run("b", "SELECT 1", 20));
+        let found = |text: &str| {
+            let found = history.search(text).into_iter();
+            found.map(|entry| entry.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(found(" órdenes "), ["a"]);
+        assert_eq!(found("SALES"), ["b", "a"]);
+        assert_eq!(found("1433"), ["b", "a"]);
+        assert_eq!(found(" "), ["b", "a"]);
+        assert!(found("zz").is_empty());
+        history.remove("b");
+        assert_eq!(ids(&history), ["a"]);
+        history.clear();
+        assert!(history.entries().is_empty());
+    }
+
+    #[test]
+    fn what_another_version_wrote_does_not_cost_the_rest() {
+        let mut history = History::default();
+        for (at, outcome) in [
+            Outcome::Done { rows: None },
+            Outcome::Failed { number: 208 },
+            Outcome::Cancelled,
+            Outcome::Lost,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut entry = run(&at.to_string(), &format!("SELECT {at}"), at as i64);
+            entry.outcome = outcome;
+            history.add(entry);
+        }
+        let json = serde_json::to_string(&history).unwrap();
+        assert!(
+            json.contains(r#""outcome":{"kind":"failed","number":208}"#),
+            "{json}"
+        );
+        assert_eq!(History::parse(&json).unwrap(), history);
+        let json = json.replace("cancelled", "paused");
+        assert_eq!(ids(&History::parse(&json).unwrap()), ["3", "1", "0"]);
+        for damaged in ["", "[{", "{}"] {
+            assert!(History::parse(damaged).is_err() && Favorites::parse(damaged).is_err());
+        }
+
+        let one = r#"{"id":"1","name":"a","sql":"SELECT 1"}"#;
+        let favorites = Favorites::parse(&format!(r#"[{{"id":2}},{one}]"#)).unwrap();
+        assert_eq!(favorites.all(), [favorite("1", "a", "SELECT 1")]);
+        let json = serde_json::to_string(&favorites).unwrap();
+        assert_eq!(Favorites::parse(&json).unwrap(), favorites);
+    }
+
+    fn favorite(id: &str, name: &str, sql: &str) -> Favorite {
+        Favorite {
+            id: id.into(),
+            name: name.into(),
+            sql: sql.into(),
+            database: None,
+        }
+    }
+
+    #[test]
+    fn favorites_have_a_name_and_no_passwords() {
+        let mut favorites = Favorites::default();
+        assert_eq!(favorites.add(favorite("1", " a ", "SELECT 1")), Ok(false));
+        let secret = "ALTER LOGIN a WITH PASSWORD = 'x'";
+        assert_eq!(favorites.add(favorite("2", "a", secret)), Ok(true));
+        assert_eq!(
+            favorites.add(favorite("3", " ", "SELECT 1")),
+            Err(BlankName)
+        );
+        assert_eq!(favorites.rename("1", "\t"), Err(BlankName));
+        assert_eq!(favorites.rename("1", " b "), Ok(()));
+        assert!(favorites.replace("1", secret, Some("Sales".into())));
+        let masked = "ALTER LOGIN a WITH PASSWORD = N'********'";
+        let mut first = favorite("1", "b", masked);
+        first.database = Some("Sales".into());
+        assert_eq!(favorites.all(), [first, favorite("2", "a", masked)]);
+        assert!(!favorites.replace("1", "SELECT 1", None));
+        assert_eq!(favorites.all()[0], favorite("1", "b", "SELECT 1"));
+    }
+
+    #[test]
+    fn favorites_are_sorted_found_and_removed() {
+        let mut favorites = Favorites::default();
+        for (id, name) in [("1", "Ventas"), ("2", "Clientes"), ("3", "Stock")] {
+            favorites
+                .add(favorite(id, name, &format!("SELECT {id}")))
+                .unwrap();
+        }
+        favorites.replace("3", "SELECT 3", Some("Almacén".into()));
+        let ids = |favorites: Vec<&Favorite>| {
+            favorites
+                .iter()
+                .map(|favorite| favorite.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(favorites.search("ventas")), ["1"]);
+        assert_eq!(ids(favorites.search("select 2")), ["2"]);
+        assert_eq!(ids(favorites.search("ALMACÉN")), ["3"]);
+        favorites.move_to("1", 2);
+        assert_eq!(ids(favorites.search("")), ["2", "3", "1"]);
+        favorites.move_to("1", 0);
+        favorites.move_to("2", 99);
+        favorites.move_to("no", 0);
+        assert_eq!(ids(favorites.search("")), ["1", "3", "2"]);
+        favorites.remove("3");
+        assert_eq!(ids(favorites.search("")), ["1", "2"]);
+    }
+}
