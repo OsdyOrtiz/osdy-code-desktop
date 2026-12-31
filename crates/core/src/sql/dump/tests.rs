@@ -1,4 +1,3 @@
-
 use super::super::batches::split;
 use super::super::catalog::{Children, Folder, root};
 use super::super::tokens::{Kind as TokenKind, Token, tokens};
