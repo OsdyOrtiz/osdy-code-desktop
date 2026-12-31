@@ -12,6 +12,7 @@ mod diagram;
 mod links;
 mod mode;
 mod panels;
+mod read_only_erd;
 
 /// What a surface asked the conversation for.
 #[derive(Debug, PartialEq)]

@@ -130,17 +130,27 @@ impl Canvas {
         }
         .clamp(floor, 1.);
         let s = zoom * unit;
-        let axis = |view: f32, start: f32, length: f32| {
-            if length * s <= view {
-                view / 2. - (start + length / 2.) * s
-            } else {
-                -start * s
-            }
-        };
-        Some((
-            point(axis(w, content.x, content.w), axis(h, content.y, content.h)),
-            zoom,
-        ))
+        Some((pan_to(content, size, s), zoom))
+    }
+
+    /// Fit the next frame as if it were the first.
+    pub fn refit(&mut self) {
+        self.tween = None;
+        self.touched = false;
+        self.fitted_for = None;
+    }
+
+    /// Bring `rect` to the middle (its top-left if it doesn't fit), zooming
+    /// in when what it says couldn't be read. Nothing before the first frame.
+    pub fn centre(&mut self, rect: Rect, rem: Pixels, cx: &App) {
+        let size = self.bounds.get().size;
+        if size.width < px(1.) || size.height < px(1.) {
+            return;
+        }
+        let zoom = self.zoom.max(READABLE_ZOOM);
+        let pan = pan_to(rect.inflate(24.), size, zoom * f32::from(rem) / 16.);
+        self.touched = true;
+        self.ease_to((pan, zoom), cx);
     }
 
     /// Each frame, before drawing `content`: advance the view's tween, fit
@@ -250,6 +260,23 @@ impl Canvas {
         );
         self.touched = true;
     }
+}
+
+/// The pan showing `content` at `scale` (px per unit) in the middle of
+/// `view`, or from its start along an axis where it doesn't fit.
+fn pan_to(content: Rect, view: Size<Pixels>, scale: f32) -> Point<f32> {
+    let axis = |view: Pixels, start: f32, length: f32| {
+        let view = f32::from(view);
+        if length * scale <= view {
+            view / 2. - (start + length / 2.) * scale
+        } else {
+            -start * scale
+        }
+    };
+    point(
+        axis(view.width, content.x, content.w),
+        axis(view.height, content.y, content.h),
+    )
 }
 
 /// Whether the pointer moved past a click since `from`.
