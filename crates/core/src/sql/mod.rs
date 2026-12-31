@@ -8,6 +8,7 @@ pub mod batches;
 pub mod catalog;
 pub mod complete;
 pub mod connection;
+pub mod design;
 pub mod diagram;
 pub mod dump;
 pub mod edit;
