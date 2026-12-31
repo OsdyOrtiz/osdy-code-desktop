@@ -374,7 +374,8 @@ pub fn query(database: &str, schema: &str, table: &str) -> String {
         ),
     ));
     // Its own checks, defaults and computed columns are in their catalogs. The
-    // newer `sys.sql_expression_dependencies` is only for the database's owners.
+    // newer `sys.sql_expression_dependencies` asks for permissions this doesn't.
+    // One that is missed costs a refusal: the server guards what is bound.
     selects.push(holds(
         "N'bound'",
         "m.object_id",
