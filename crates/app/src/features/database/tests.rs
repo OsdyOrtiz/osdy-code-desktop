@@ -566,7 +566,7 @@ fn a_transaction_left_open_is_shown_and_asks_before_disconnecting(cx: &mut TestA
     let is_open = |cx: &mut VisualTestContext| {
         cx.run_until_parked();
         let shown = cx.debug_bounds("database-open-transaction").is_some();
-        let known = view.read_with(cx, |view, _| view.work().transactions > 0);
+        let known = view.read_with(cx, |view, cx| view.work(cx).transactions > 0);
         assert_eq!(shown, known);
         known
     };

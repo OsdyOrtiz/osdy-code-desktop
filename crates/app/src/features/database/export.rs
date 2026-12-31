@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gentle_core::sql::results::ResultSet;
+use gentle_core::sql::rows::{Changes, Row};
 use gentle_core::sql::xlsx;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -48,11 +49,16 @@ pub(super) struct Part {
     pub(super) set: Arc<ResultSet>,
     /// By their place; `None`: all of them.
     pub(super) rows: Option<Arc<Vec<usize>>>,
+    /// Not written yet.
+    pub(super) changes: Option<Changes>,
 }
 
 impl Part {
     /// Not on the window's thread: it copies the rows.
     fn taken(&self) -> Cow<'_, ResultSet> {
+        if let Some(changes) = &self.changes {
+            return Cow::Owned(self.changed(changes));
+        }
         match &self.rows {
             Some(rows) => Cow::Owned(self.set.only(rows)),
             None => Cow::Borrowed(&self.set),
@@ -60,11 +66,35 @@ impl Part {
     }
 }
 
+impl Part {
+    /// The rows with their changes, the deleted ones out and the new ones last.
+    fn changed(&self, changes: &Changes) -> ResultSet {
+        let mut set = ResultSet::new(self.set.columns.clone());
+        set.numbers.clone_from(&self.set.numbers);
+        let shown: Vec<_> = match &self.rows {
+            Some(rows) => rows.iter().copied().map(Row::Shown).collect(),
+            None => (0..self.set.rows.len()).map(Row::Shown).collect(),
+        };
+        for row in shown.into_iter().chain(changes.added()) {
+            if changes.is_deleted(row) {
+                continue;
+            }
+            let value = |column| match (changes.value(row, column), row) {
+                (Some(value), _) => value.map(str::to_owned),
+                (None, Row::Shown(at)) => self.set.rows[at][column].clone(),
+                (None, Row::Added(_)) => None,
+            };
+            set.push((0..self.set.columns.len()).map(value).collect());
+        }
+        set
+    }
+}
+
 /// How long the button says "Copied".
 const COPIED: Duration = Duration::from_millis(1500);
 
 /// What of the result the file doesn't have, in words.
-fn missing(Part { set, rows }: &Part, cut: usize) -> Vec<String> {
+fn missing(Part { set, rows, .. }: &Part, cut: usize) -> Vec<String> {
     let mut lines = Vec::new();
     if set.truncated() {
         let text = t(if rows.is_some() {
@@ -187,7 +217,7 @@ impl DatabaseView {
         };
         let export = |format| {
             cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
-                if let Some(part) = this.query().results.part(cx) {
+                if let Some(part) = this.query().results.seen(cx) {
                     this.export(part, format, window, cx);
                 }
             })
@@ -203,7 +233,7 @@ impl DatabaseView {
                     "Copy every row with the headers",
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(part) = this.query().results.part(cx) {
+                    if let Some(part) = this.query().results.seen(cx) {
                         this.copy_all(part, cx);
                     }
                 })),

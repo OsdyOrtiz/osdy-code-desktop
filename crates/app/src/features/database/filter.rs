@@ -88,7 +88,7 @@ fn leave(grid: &Entity<TableState<Grid>>, left: Option<Left>, cx: &mut App) {
 }
 
 impl DatabaseView {
-    fn look_for_rows(&mut self, id: usize, at: usize, cx: &mut Context<Self>) {
+    pub(super) fn look_for_rows(&mut self, id: usize, at: usize, cx: &mut Context<Self>) {
         let Some(drawn) = (self.query_by_id(id)).and_then(|query| query.results.drawn(at)) else {
             return;
         };

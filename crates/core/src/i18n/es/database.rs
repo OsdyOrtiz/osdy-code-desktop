@@ -276,6 +276,118 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "COMMIT to keep the changes or ROLLBACK to undo them" => {
             "COMMIT para conservar los cambios o ROLLBACK para deshacerlos"
         }
+        // Editing the rows of a result.
+        "Edit the rows of this result" => "Editar las filas de este resultado",
+        "Editing {table}. Nothing is written until you run the script." => {
+            "Editando {table}. No se escribe nada hasta que ejecutes el script."
+        }
+        "Add row" => "Agregar fila",
+        "Discard all" => "Descartar todo",
+        "Review changes ({count})" => "Revisar cambios ({count})",
+        "default" => "predeterminado",
+        "by the server" => "del servidor",
+        "Edit the value…" => "Editar el valor…",
+        "Set NULL" => "Poner NULL",
+        "Set the value" => "Poner el valor",
+        "Undo this cell" => "Deshacer esta celda",
+        "Undo this row" => "Deshacer esta fila",
+        "Delete the row" => "Eliminar la fila",
+        "{column} isn't a column of {table}: the query calculates it." => {
+            "{column} no es una columna de {table}: la calcula la consulta."
+        }
+        "{column} can't be changed here: the server gives its values, it's twice in the result, or its type ({type}) can't be typed." => {
+            "{column} no se puede cambiar aquí: sus valores los da el servidor, está dos veces en el resultado o su tipo ({type}) no se puede escribir."
+        }
+        "Its columns come from several tables. Select from only one to edit it." => {
+            "Sus columnas vienen de varias tablas. Consulta solo una para editarla."
+        }
+        "It doesn't come straight from a table: a view, a synonym or a function can't be edited here." => {
+            "No viene directamente de una tabla: aquí no se puede editar una vista, un sinónimo ni una función."
+        }
+        "Its table is on another server. Connect to it to edit it." => {
+            "Su tabla está en otro servidor. Conéctate a él para editarla."
+        }
+        "Its columns are calculated. Select the table's own columns to edit them." => {
+            "Sus columnas son calculadas. Selecciona las columnas propias de la tabla para editarlas."
+        }
+        "Its table has no primary key, so a row can't be told from another." => {
+            "Su tabla no tiene clave primaria, así que no se puede distinguir una fila de otra."
+        }
+        "Add the primary key's column {columns} to the SELECT to edit it." => {
+            "Agrega al SELECT la columna {columns} de la clave primaria para editarlo."
+        }
+        "Add the primary key's columns {columns} to the SELECT to edit it." => {
+            "Agrega al SELECT las columnas {columns} de la clave primaria para editarlo."
+        }
+        "The type of the primary key's column {column} can't find its row again." => {
+            "El tipo de la columna {column} de la clave primaria no permite volver a encontrar la fila."
+        }
+        "The server doesn't say where its columns come from." => {
+            "El servidor no dice de dónde vienen sus columnas."
+        }
+        "Only the result of one plain SELECT can be edited. Select only that one and run it." => {
+            "Solo se puede editar el resultado de un SELECT simple. Selecciona solo ese y ejecútalo."
+        }
+        "Connect to its server to edit it." => "Conéctate a su servidor para editarlo.",
+        "Its table has changed since. Run the query again to edit it." => {
+            "Su tabla cambió desde entonces. Vuelve a ejecutar la consulta para editarla."
+        }
+        "The connection opened in {now} and not in {database}, so nothing was done." => {
+            "La conexión se abrió en {now} y no en {database}, así que no se hizo nada."
+        }
+        "The connection was lost." => "Se perdió la conexión.",
+        "it can't be NULL" => "no puede ser NULL",
+        "it isn't written as a {type}" => "no está escrito como un {type}",
+        "it's out of the range of a {type}, or doesn't exist" => {
+            "está fuera del rango de un {type} o no existe"
+        }
+        "a {type} doesn't keep that many decimals" => "un {type} no guarda tantos decimales",
+        "it's longer than the {count} characters it holds" => {
+            "supera los {count} caracteres que admite"
+        }
+        "it has a character that a script can't carry" => {
+            "tiene un carácter que un script no puede llevar"
+        }
+        "There is nothing to write." => "No hay nada que escribir.",
+        "The changes aren't of this result. Run the query again." => {
+            "Los cambios no son de este resultado. Vuelve a ejecutar la consulta."
+        }
+        "{column}: the server gives its values." => "{column}: sus valores los da el servidor.",
+        "{column}: what the server sent isn't all text, so this row can't be found again safely." => {
+            "{column}: lo que envió el servidor no es todo texto, así que no se puede volver a encontrar esta fila con seguridad."
+        }
+        "This row isn't in the table: an outer join added it." => {
+            "Esta fila no está en la tabla: la agregó un JOIN externo."
+        }
+        "This is the same row of the table as another changed one." => {
+            "Es la misma fila de la tabla que otra ya cambiada."
+        }
+        "The changes to the rows that aren't written are lost." => {
+            "Se pierden los cambios en las filas que no se escribieron."
+        }
+        "Lose the changes" => "Perder los cambios",
+        "Stop editing?" => "¿Dejar de editar?",
+        "Discard every change?" => "¿Descartar todos los cambios?",
+        "Refresh the rows?" => "¿Actualizar las filas?",
+        "Written. The query ran again, so these are the server's rows." => {
+            "Escrito. La consulta se volvió a ejecutar: estas son las filas del servidor."
+        }
+        "These are the server's rows now." => "Estas son ahora las filas del servidor.",
+        "Written, but the grid still has the rows from before." => {
+            "Escrito, pero la cuadrícula todavía tiene las filas de antes."
+        }
+        "Nothing was written. The changes are still here." => {
+            "No se escribió nada. Los cambios siguen aquí."
+        }
+        "It isn't known whether the changes were written. Refresh to see what the server has." => {
+            "No se sabe si los cambios se escribieron. Actualiza para ver lo que tiene el servidor."
+        }
+        "The query gives other columns now: run it again." => {
+            "La consulta ahora da otras columnas: vuelve a ejecutarla."
+        }
+        "The rows couldn't be read again: {error}" => {
+            "No se pudieron volver a leer las filas: {error}"
+        }
         // The object explorer.
         "Databases" => "Bases de datos",
         "System Databases" => "Bases de datos del sistema",
@@ -346,6 +458,12 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "{count} open transactions in databases are undone." => {
             "Se deshacen {count} transacciones abiertas en bases de datos."
+        }
+        "Changes to rows not written in {count} result are lost." => {
+            "Se pierden los cambios en filas sin escribir de {count} resultado."
+        }
+        "Changes to rows not written in {count} results are lost." => {
+            "Se pierden los cambios en filas sin escribir de {count} resultados."
         }
         "Close anyway" => "Cerrar igualmente",
         _ => return None,

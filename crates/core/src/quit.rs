@@ -25,6 +25,8 @@ pub struct Running {
     pub transactions: usize,
     /// Files and scripts with edits not saved.
     pub unsaved: usize,
+    /// Results of the Database screen with changes to their rows not written.
+    pub changes: usize,
 }
 
 impl Running {
@@ -69,6 +71,14 @@ impl Running {
                 "Unsaved edits in {count} files are lost."
             };
             sentences.push(tr(language, template).replace("{count}", &self.unsaved.to_string()));
+        }
+        if self.changes > 0 {
+            let template = if self.changes == 1 {
+                "Changes to rows not written in {count} result are lost."
+            } else {
+                "Changes to rows not written in {count} results are lost."
+            };
+            sentences.push(tr(language, template).replace("{count}", &self.changes.to_string()));
         }
         if self.agents_working + self.agents_waiting + self.subagents + self.jobs > 0 {
             sentences.push(tr(language, "Conversations stay on disk.").to_string());
@@ -156,6 +166,7 @@ mod tests {
             queries: 0,
             transactions: 0,
             unsaved: 0,
+            changes: 0,
         };
         assert_eq!(
             running.warning(Language::English).as_deref(),
@@ -177,6 +188,7 @@ mod tests {
             queries: 0,
             transactions: 0,
             unsaved: 1,
+            changes: 0,
         };
         assert_eq!(
             singular.warning(Language::Spanish).as_deref(),
@@ -195,6 +207,7 @@ mod tests {
             queries: 0,
             transactions: 0,
             unsaved: 2,
+            changes: 0,
         };
         assert_eq!(
             plural.warning(Language::Spanish).as_deref(),
@@ -267,6 +280,39 @@ mod tests {
             ),
         ] {
             assert_eq!(running(count).warning(language).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn changes_to_rows_are_lost_and_stop_nothing() {
+        let running = |changes| Running {
+            changes,
+            ..Running::default()
+        };
+        for (count, language, text) in [
+            (
+                1,
+                Language::English,
+                "Changes to rows not written in {count} result are lost.",
+            ),
+            (
+                2,
+                Language::English,
+                "Changes to rows not written in {count} results are lost.",
+            ),
+            (
+                1,
+                Language::Spanish,
+                "Se pierden los cambios en filas sin escribir de {count} resultado.",
+            ),
+            (
+                2,
+                Language::Spanish,
+                "Se pierden los cambios en filas sin escribir de {count} resultados.",
+            ),
+        ] {
+            let text = text.replace("{count}", &count.to_string());
+            assert_eq!(running(count).warning(language), Some(text));
         }
     }
 

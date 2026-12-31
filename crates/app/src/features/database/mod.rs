@@ -18,6 +18,7 @@ mod connections;
 mod databases;
 mod driver;
 mod editing;
+mod edits;
 mod explorer;
 mod export;
 mod filter;

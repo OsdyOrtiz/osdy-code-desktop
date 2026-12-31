@@ -16,7 +16,7 @@ use gpui_kit::*;
 use serde::Serialize;
 
 use super::driver::Finished;
-use super::results::{self, Results};
+use super::results;
 use super::script::{Encoding, Script};
 use super::view::{DatabaseView, warn};
 use crate::features::usage::now_ms;
@@ -59,6 +59,18 @@ impl Sent {
             started: now_ms(),
         }
     }
+
+    /// One that just ended, apart from the queries.
+    pub(super) fn past(
+        sql: String,
+        connection: &Connection,
+        database: &str,
+        elapsed: Duration,
+    ) -> Self {
+        let mut sent = Self::now(sql, connection, Some(database));
+        sent.started -= elapsed.as_millis() as i64;
+        sent
+    }
 }
 
 /// The server as the history names it: `Ventas · db.example.com`.
@@ -75,15 +87,19 @@ fn is_at(server: &str, connection: &Connection) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.ends_with(" · "))
 }
 
-/// How a run ended, from what it answered.
-pub(super) fn outcome(finished: &Finished, results: &Results) -> Outcome {
+/// How a run ended, from what it said and the rows of its results, if it had
+/// any.
+pub(super) fn outcome(
+    finished: &Finished,
+    said: &[results::Entry],
+    rows: Option<usize>,
+) -> Outcome {
     if finished.lost {
         return Outcome::Lost;
     }
     if finished.cancelled {
         return Outcome::Cancelled;
     }
-    let said = &results.messages;
     if finished.failed {
         let number = said.iter().find_map(|entry| match entry {
             results::Entry::Said(message) if message.error => Some(message.number),
@@ -93,15 +109,18 @@ pub(super) fn outcome(finished: &Finished, results: &Results) -> Outcome {
             number: number.unwrap_or_default(),
         };
     }
+    done(said, rows)
+}
+
+pub(super) fn done(said: &[results::Entry], rows: Option<usize>) -> Outcome {
     let affected = said.iter().filter_map(|entry| match entry {
         results::Entry::Affected(rows) => Some(*rows),
         results::Entry::Said(_) => None,
     });
-    let rows = match results.sets.is_empty() {
-        true => affected.reduce(|all, rows| all + rows),
-        false => Some(results.rows() as u64),
-    };
-    Outcome::Done { rows }
+    let affected = affected.reduce(|all, rows| all + rows);
+    Outcome::Done {
+        rows: rows.map(|rows| rows as u64).or(affected),
+    }
 }
 
 /// One of the files, and what it had when it was last read or written.

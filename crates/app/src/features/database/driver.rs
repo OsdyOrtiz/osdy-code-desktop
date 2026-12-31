@@ -36,6 +36,11 @@ pub enum Event {
     Connected(Session),
     /// Connecting failed; the connection's thread ended.
     Refused(Problem),
+    /// The next events are of the script's batch `at`, on `database`.
+    Batch {
+        at: usize,
+        database: String,
+    },
     Result(ResultSet),
     /// Rows a statement changed.
     Affected(u64),
@@ -428,11 +433,14 @@ async fn run(
     let (mut cancelled, mut failed, mut lost) = (false, false, None);
     let times = batches
         .iter()
-        .flat_map(|batch| std::iter::repeat_n(batch, batch.count as usize));
-    for batch in times {
+        .enumerate()
+        .flat_map(|(at, batch)| std::iter::repeat_n((at, batch), batch.count as usize));
+    for (at, batch) in times {
         let end = if cancel.requested() {
             End::Cancelled
         } else {
+            let database = client.database().to_owned();
+            emit(events, Event::Batch { at, database });
             execute(client, &batch.sql, batch.line, cancel, &mut |event| {
                 failed |= matches!(&event, Event::Message(message) if message.error);
                 emit(events, event);
@@ -731,6 +739,7 @@ mod tests {
         loop {
             match events.recv_blocking().expect("the run never finished") {
                 Event::Finished(finished) => return (seen, finished),
+                Event::Batch { .. } => {}
                 event => seen.push(event),
             }
         }
@@ -900,6 +909,30 @@ mod tests {
             assert_eq!(finished.open_transaction, open);
             assert!(!finished.lost || !open);
         }
+    }
+
+    #[test]
+    fn each_batch_says_its_place_before_its_answers() {
+        let tokens = vec![
+            done_more_with_count(1),
+            done_no_more(),
+            done_more_with_count(2),
+            done_no_more(),
+            done_more_with_count(3),
+            done_no_more(),
+        ];
+        let (driver, events) = server(tokens, vec![]);
+        driver.run(vec![batch("a", 0, 1), batch("b", 2, 2)], OnError::Continue);
+        let mut seen = Vec::new();
+        loop {
+            match events.recv_blocking().unwrap() {
+                Event::Batch { at, .. } => seen.push(at),
+                Event::Affected(rows) => seen.push(rows as usize * 10),
+                Event::Finished(_) => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(seen, [0, 10, 1, 20, 1, 30]);
     }
 
     #[test]

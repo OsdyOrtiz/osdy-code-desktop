@@ -137,6 +137,19 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Only what was given to it directly, not what it has through a role." => {
             "Solo lo que se le dio directamente, no lo que tiene a través de un rol."
         }
+        // Writing the changes of a grid.
+        "Write the changes to {table}" => "Escribir los cambios en {table}",
+        "The changes are written." => "Los cambios están escritos.",
+        "It isn't known whether it was written: refresh the grid to see what the server has." => {
+            "No se sabe si se escribió: actualiza la cuadrícula para ver lo que tiene el servidor."
+        }
+        "Rows changed: {changed} · deleted: {deleted} · added: {added}. All of it is written, or nothing." => {
+            "Filas cambiadas: {changed} · eliminadas: {deleted} · agregadas: {added}. Se escribe todo o nada."
+        }
+        "The script can't run here." => "El script no se puede ejecutar aquí.",
+        "The connection was lost before the server said whether it was written." => {
+            "Se perdió la conexión antes de que el servidor dijera si se escribió."
+        }
         _ => return None,
     })
 }

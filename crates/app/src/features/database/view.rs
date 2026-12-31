@@ -20,9 +20,9 @@ use super::driver::{Driver, Event, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
 use super::library::{self, Library};
 use super::names::AllNames;
-use super::query::Query;
+use super::query::{LOST_CHANGES, Query};
 use super::servers::ServerPicker;
-use super::{completion, editing, filter};
+use super::{completion, editing, edits, filter};
 use crate::features::workspaces::{SavedQuery, SavedServer};
 use crate::shared::i18n::t;
 use crate::shared::{floating, ui};
@@ -64,6 +64,7 @@ pub fn bind_keys(cx: &mut App) {
     filter::bind_keys(cx);
     editing::bind_keys(cx);
     completion::bind_keys(cx);
+    edits::bind_keys(cx);
     library::bind_keys(cx);
 }
 
@@ -88,6 +89,8 @@ pub struct Work {
     pub transactions: usize,
     /// Scripts with changes not saved.
     pub unsaved: usize,
+    /// Results with changes to their rows not written.
+    pub changes: usize,
 }
 
 /// The view's server. Each query has a connection of its own to it.
@@ -128,14 +131,22 @@ impl Origin {
         (self.dial)(self.connection.clone(), self.password.clone())
     }
 
+    /// The same server, on `database`.
+    pub(super) fn at(&self, database: &str) -> Self {
+        let connection = Connection {
+            database: database.into(),
+            ..self.connection.clone()
+        };
+        Self {
+            connection,
+            ..self.clone()
+        }
+    }
+
     /// In `master`: the login's own database may be the one that can't be
     /// opened.
     pub(super) fn dial_master(&self) -> (Driver, Receiver<Event>) {
-        let connection = Connection {
-            database: "master".into(),
-            ..self.connection.clone()
-        };
-        (self.dial)(connection, self.password.clone())
+        self.at("master").dial()
     }
 }
 
@@ -303,16 +314,23 @@ impl DatabaseView {
     /// Whether a script, a query's or a form's, is running.
     #[cfg(test)]
     pub(super) fn is_running(&self) -> bool {
-        self.work().running > 0
+        self.queries.iter().any(Query::is_running) || Rc::strong_count(&self.forms_at_work) > 1
     }
 
-    pub(super) fn work(&self) -> Work {
+    pub(super) fn work(&self, cx: &App) -> Work {
         let count = |which: fn(&Query) -> bool| self.queries.iter().filter(|q| which(q)).count();
         Work {
             running: count(Query::is_running) + Rc::strong_count(&self.forms_at_work) - 1,
             transactions: count(|query| query.open_transaction),
             unsaved: count(|query| query.script.unsaved),
+            changes: self.changes(cx),
         }
+    }
+
+    /// The results with changes to their rows not written.
+    fn changes(&self, cx: &App) -> usize {
+        let queries = self.queries.iter();
+        queries.map(|query| query.results.changes(cx)).sum()
     }
 
     /// The saved connection it is on, or connecting to.
@@ -327,7 +345,7 @@ impl DatabaseView {
 
     /// Whether dropping it loses nothing.
     pub(super) fn is_spare(&self, cx: &App) -> bool {
-        matches!(self.link, Link::Off) && self.work() == Work::default() && !self.has_script(cx)
+        matches!(self.link, Link::Off) && self.work(cx) == Work::default() && !self.has_script(cx)
     }
 
     /// Never a script's text: it may hold passwords. A query without a file
@@ -504,7 +522,7 @@ impl DatabaseView {
     }
 
     /// What disconnecting would stop or undo, in words.
-    pub(super) fn at_stake(&self) -> Vec<&'static str> {
+    pub(super) fn at_stake(&self, cx: &App) -> Vec<&'static str> {
         let has = |which: fn(&Query) -> bool| self.queries.iter().any(which);
         let mut lines = Vec::new();
         if has(Query::is_running) {
@@ -517,12 +535,15 @@ impl DatabaseView {
                 "The changes of an open transaction are undone. Run COMMIT first to keep them.",
             ));
         }
+        if self.changes(cx) > 0 {
+            lines.push(t(LOST_CHANGES));
+        }
         lines
     }
 
     /// Asks first when it would lose something.
     pub(super) fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let lines = self.at_stake();
+        let lines = self.at_stake(cx);
         if lines.is_empty() {
             return self.disconnect_now(window, cx);
         }
@@ -547,7 +568,10 @@ impl DatabaseView {
         self.link = Link::Off;
         self.close_explorer();
         self.keep_stopped(None, window, cx);
-        self.queries.iter_mut().for_each(Query::disconnect);
+        for query in &mut self.queries {
+            query.disconnect();
+            query.results.stop_editing(cx);
+        }
         self.pick(cx);
         self.focus_content(window, cx);
         cx.emit(ViewEvent::Changed);

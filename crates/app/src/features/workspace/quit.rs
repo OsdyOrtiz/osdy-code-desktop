@@ -26,6 +26,7 @@ impl Workspace {
             queries: database.running,
             transactions: database.transactions,
             unsaved: database.unsaved,
+            changes: database.changes,
             ..Running::default()
         };
         let mut seen_agents = HashSet::new();

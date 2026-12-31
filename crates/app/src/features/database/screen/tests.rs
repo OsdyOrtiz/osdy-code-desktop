@@ -131,7 +131,8 @@ fn each_server_keeps_its_queries_while_another_shows(cx: &mut TestAppContext) {
         Work {
             running: 1,
             transactions: 1,
-            unsaved: 2
+            unsaved: 2,
+            changes: 0
         }
     );
 

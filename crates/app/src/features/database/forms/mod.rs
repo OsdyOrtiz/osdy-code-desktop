@@ -4,6 +4,7 @@
 //! one form.
 
 mod backup;
+mod changes;
 mod create_database;
 mod fields;
 mod login;
@@ -18,10 +19,12 @@ use gentle_core::sql::scripts::Securable;
 use gpui_kit::{Context, Window};
 
 use self::backup::Backup;
+pub(super) use self::changes::{RowChanges, open_changes};
 use self::create_database::CreateDatabase;
 use self::login::{CreateLogin, Login};
 use self::permissions::Permissions;
 use self::restore::Restore;
+pub(super) use self::runner::confirm;
 use self::runner::open;
 use self::user::{CreateUser, User};
 use super::view::DatabaseView;

@@ -115,7 +115,7 @@ pub(in crate::features::database) fn ended(database: &str, failed: bool) -> Even
 }
 
 fn work(view: &Entity<DatabaseView>, cx: &VisualTestContext) -> Work {
-    view.read_with(cx, |view, _| view.work())
+    view.read_with(cx, |view, cx| view.work(cx))
 }
 
 fn databases(view: &Entity<DatabaseView>, cx: &VisualTestContext) -> Vec<Option<String>> {
@@ -880,7 +880,7 @@ fn disconnecting_names_everything_it_would_lose(cx: &mut TestAppContext) {
     write(&view, cx, "SELECT 1");
     run(&view, cx);
     second.ran().unwrap();
-    let lines = view.read_with(cx, |view, _| view.at_stake());
+    let lines = view.read_with(cx, |view, cx| view.at_stake(cx));
     assert_eq!(lines.len(), 2, "{lines:?}");
     disconnect(&view, cx);
     assert!(asks(cx));

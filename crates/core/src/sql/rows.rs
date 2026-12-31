@@ -67,7 +67,7 @@ pub struct Column {
 
 /// What a type takes, and how its values are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Integer {
         min: i64,
         max: i64,
@@ -569,6 +569,11 @@ impl Changes {
     }
 }
 
+/// What the script says once everything is written. Without it, nothing was;
+/// with it, an error it also gave (a trigger's `RAISERROR`, which doesn't stop
+/// anything) undid nothing.
+pub const WRITTEN: &str = "All of it was written.";
+
 /// The whole script, to read and then run: all of the changes or none.
 ///
 /// - A session with a transaction open is refused before touching anything.
@@ -582,7 +587,8 @@ impl Changes {
 ///   can't be given a value, aren't compared, and the script names them.
 /// - `@@ROWCOUNT` is the statement's own even if the table has triggers: what
 ///   they run counts in their scope. A trigger may still send row counts and
-///   results of its own, so only an error says that this failed.
+///   results of its own, or an error that stops nothing: only [`WRITTEN`]
+///   tells how it ended.
 /// - It leaves `XACT_ABORT` on in its session: better one that isn't an open
 ///   query's.
 pub fn script(
@@ -651,7 +657,10 @@ BEGIN TRANSACTION;
 ",
     );
     script.push_str(&writer.statements);
-    script.push_str("\nCOMMIT TRANSACTION;");
+    script.push_str(&format!(
+        "\nCOMMIT TRANSACTION;\nPRINT {};",
+        literal(WRITTEN)
+    ));
     Ok(script)
 }
 
@@ -944,7 +953,7 @@ fn text_literal(text: &str) -> String {
 }
 
 impl Kind {
-    fn parse(declared: &str) -> Self {
+    pub(super) fn parse(declared: &str) -> Self {
         let (name, arguments) = declared.split_once('(').unwrap_or((declared, ""));
         let mut numbers = arguments.trim_end_matches(')').split(',');
         let mut number = || numbers.next().and_then(|n| n.trim().parse::<usize>().ok());
@@ -987,7 +996,7 @@ impl Kind {
     }
 
     /// `value` as this type's literal.
-    fn write(self, value: &str) -> Result<String, Misfit> {
+    pub(super) fn write(self, value: &str) -> Result<String, Misfit> {
         const ANY_DAY: RangeInclusive<i64> = i64::MIN..=i64::MAX;
         if let Self::Text { unicode, limit } = self {
             // In a `varchar` a character takes a byte or more: the script
@@ -1682,7 +1691,8 @@ DEFAULT VALUES;
 IF @@ROWCOUNT <> 1
     THROW 50000, N'New row 2 was not added. Nothing was written.', 1;
 
-COMMIT TRANSACTION;"
+COMMIT TRANSACTION;
+PRINT N'All of it was written.';"
         );
         assert_eq!(findings(&script), []);
         assert_eq!(split(&script).len(), 1);

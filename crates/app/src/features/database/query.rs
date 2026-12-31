@@ -20,6 +20,9 @@ use super::script::{Encoding, Script};
 use super::view::{DatabaseView, Trouble, ViewEvent};
 use crate::shared::i18n::t;
 
+/// What leaving a grid with changes loses.
+pub(super) const LOST_CHANGES: &str = "The changes to the rows that aren't written are lost.";
+
 /// The script that is running.
 pub(super) struct Run {
     pub(super) started: Instant,
@@ -196,7 +199,11 @@ impl DatabaseView {
         let Some(query) = self.query_by_id(id) else {
             return;
         };
+        let changes = query.results.changes(cx);
         let mut lines = Vec::new();
+        if changes > 0 {
+            lines.push(t(LOST_CHANGES));
+        }
         if query.script.unsaved {
             lines.push(t("Its script has changes that aren't saved."));
         }
@@ -340,6 +347,7 @@ impl DatabaseView {
         };
         match event {
             Event::Connected(_) => {}
+            Event::Batch { at, database } => query.results.batch(at, database),
             Event::Result(set) => self.add_result(id, set, window, cx),
             Event::Affected(rows) => query.results.say(Entry::Affected(rows)),
             Event::Message(mut message) => {
@@ -362,10 +370,10 @@ impl DatabaseView {
                         query.results.tab = Tab::Messages;
                     }
                 } else {
-                    let (elapsed, outcome) = (
-                        finished.elapsed,
-                        library::outcome(&finished, &query.results),
-                    );
+                    let results = &query.results;
+                    let rows = (!results.sets.is_empty()).then(|| results.rows());
+                    let outcome = library::outcome(&finished, &results.messages, rows);
+                    let elapsed = finished.elapsed;
                     query.results.finish(finished);
                     if let Some(sent) = run.and_then(|run| run.sent) {
                         if guard::defines(&sent.sql) {

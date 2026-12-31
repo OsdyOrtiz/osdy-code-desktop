@@ -99,11 +99,12 @@ impl DatabaseScreen {
 
     /// Of every server.
     pub fn work(&self, cx: &App) -> Work {
-        let views = self.servers.iter().map(|(view, _)| view.read(cx).work());
+        let views = self.servers.iter().map(|(view, _)| view.read(cx).work(cx));
         views.fold(Work::default(), |all, work| Work {
             running: all.running + work.running,
             transactions: all.transactions + work.transactions,
             unsaved: all.unsaved + work.unsaved,
+            changes: all.changes + work.changes,
         })
     }
 

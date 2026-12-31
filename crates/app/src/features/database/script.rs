@@ -17,7 +17,8 @@ use gpui_kit::*;
 use super::completion;
 use super::driver::OnError;
 use super::library::Sent;
-use super::query::Run;
+use super::query::{LOST_CHANGES, Run};
+use super::results::Ran;
 use super::view::{DatabaseView, Link, RunScript, SaveScript, ViewEvent, warn};
 use crate::features::files::atomic_write;
 use crate::shared::i18n::{Message, t};
@@ -206,10 +207,21 @@ impl DatabaseView {
         }
         let findings = guard::findings(&sql);
         let writes = connection.production && guard::writes(&sql);
-        if findings.is_empty() && !writes {
+        let loses = query.results.changes(cx) > 0;
+        if findings.is_empty() && !writes && !loses {
             self.send(id, sql, first, cx);
         } else {
-            self.ask_to_run(id, (sql, first), &findings, writes, window, cx);
+            let mut lines = Vec::new();
+            if loses {
+                lines.push(t(LOST_CHANGES).to_owned());
+            }
+            if writes {
+                lines.push(
+                    t("This connection is marked as production, and the script doesn't only read.")
+                        .to_owned(),
+                );
+            }
+            self.ask_to_run(id, (sql, first), &findings, lines, window, cx);
         }
     }
 
@@ -224,6 +236,7 @@ impl DatabaseView {
             return;
         };
         driver.run(split(&sql), OnError::Continue);
+        let script = Ran::new(&sql, connection);
         let sent = Sent::now(sql, connection, query.database.as_deref());
         query.run = Some(Run {
             started: Instant::now(),
@@ -231,7 +244,7 @@ impl DatabaseView {
             first,
             stopping: false,
         });
-        query.results.clear();
+        query.results.start(script);
         cx.emit(ViewEvent::Changed);
         cx.notify();
     }
@@ -257,20 +270,13 @@ impl DatabaseView {
         id: usize,
         (sql, first): (String, usize),
         findings: &[Finding],
-        writes: bool,
+        mut lines: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((place, session)) = self.place(id) else {
             return;
         };
-        let mut lines = Vec::new();
-        if writes {
-            lines.push(
-                t("This connection is marked as production, and the script doesn't only read.")
-                    .to_owned(),
-            );
-        }
         lines.extend(findings.iter().take(LISTED).map(|f| describe(f, first)));
         if findings.len() > LISTED {
             let more = (findings.len() - LISTED).to_string();

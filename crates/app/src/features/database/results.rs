@@ -1,21 +1,29 @@
 //! What a run answered: the grid of each result and the messages, under a
 //! header that says how it went and shares it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 
+use gentle_core::sql::batches::split;
+use gentle_core::sql::connection::Connection;
 use gentle_core::sql::results::ResultSet;
+use gentle_core::sql::rows::Row;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::driver::{self, Finished};
+use super::edits::{
+    Edits, KeepAndDown, KeepAndLeft, KeepAndNext, KeepAndPrevious, KeepAndRight, KeepAndUp, Mode,
+    Typing, mark, read_only,
+};
 use super::export::{Format, Part};
 use super::filter::{ClearFilter, Filter, Left};
 use super::view::{CopyCell, DatabaseView, GRID};
@@ -30,6 +38,43 @@ pub(super) enum Tab {
 
 const TABS: [Tab; 2] = [Tab::Results, Tab::Messages];
 
+/// The script of a run, and the server it ran on.
+#[derive(Clone)]
+pub(super) struct Ran {
+    sql: Rc<str>,
+    connection: String,
+    server: String,
+}
+
+impl Ran {
+    pub(super) fn new(sql: &str, connection: &Connection) -> Self {
+        Self {
+            sql: sql.into(),
+            connection: connection.id.clone(),
+            server: connection.server.clone(),
+        }
+    }
+}
+
+/// What gave a result: a batch of a script that ran, whatever the editor has
+/// now.
+#[derive(Clone)]
+pub(super) struct Source {
+    ran: Rc<str>,
+    batch: usize,
+    /// The saved connection, and its server then.
+    pub(super) connection: String,
+    pub(super) server: String,
+    pub(super) database: String,
+}
+
+impl Source {
+    /// The batch's text.
+    pub(super) fn sql(&self) -> Option<String> {
+        Some(split(&self.ran).into_iter().nth(self.batch)?.sql)
+    }
+}
+
 /// A line of the Messages tab.
 #[derive(Debug, PartialEq)]
 pub(super) enum Entry {
@@ -43,6 +88,11 @@ pub(super) struct Results {
     pub(super) sets: Vec<Arc<ResultSet>>,
     /// Which of `sets` the grid shows.
     pub(super) shown: usize,
+    /// What gave each of `sets`, once the driver said it.
+    sources: Vec<Option<Source>>,
+    ran: Option<Ran>,
+    /// The batch that is answering.
+    batch: Option<Source>,
     /// How each of `sets` that was shown is drawn, by its place.
     drawn: HashMap<usize, Drawn>,
     pub(super) messages: Vec<Entry>,
@@ -54,6 +104,27 @@ pub(super) struct Results {
 pub(super) struct Drawn {
     pub(super) grid: Entity<TableState<Grid>>,
     pub(super) filter: Filter,
+    pub(super) mode: Mode,
+    /// The cell being typed in.
+    pub(super) typing: Option<Typing>,
+    _events: Subscription,
+}
+
+impl Drawn {
+    pub(super) fn has_changes(&self, cx: &App) -> bool {
+        let edits = self.grid.read(cx).delegate().edits.as_ref();
+        edits.is_some_and(|edits| !edits.changes.is_empty())
+            || self.typing.as_ref().is_some_and(Typing::is_change)
+    }
+
+    pub(super) fn stop_editing(&mut self, cx: &mut App) {
+        self.mode = Mode::Off;
+        self.typing = None;
+        self.grid.update(cx, |grid, cx| {
+            grid.delegate_mut().edits = None;
+            cx.notify();
+        });
+    }
 }
 
 impl Results {
@@ -62,6 +133,9 @@ impl Results {
             tab: Tab::Results,
             sets: Vec::new(),
             shown: 0,
+            sources: Vec::new(),
+            ran: None,
+            batch: None,
             drawn: HashMap::new(),
             messages: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
@@ -70,11 +144,58 @@ impl Results {
     }
 
     /// A new run starts; the tab stays until it has something to show.
-    pub(super) fn clear(&mut self) {
+    pub(super) fn start(&mut self, ran: Ran) {
         *self = Self {
             tab: self.tab,
+            ran: Some(ran),
             ..Self::new()
         };
+    }
+
+    /// What comes next is of the script's batch `at`.
+    pub(super) fn batch(&mut self, at: usize, database: String) {
+        self.batch = self.ran.clone().map(|ran| Source {
+            ran: ran.sql,
+            batch: at,
+            connection: ran.connection,
+            server: ran.server,
+            database,
+        });
+    }
+
+    /// What gave the shown result.
+    pub(super) fn source(&self) -> Option<&Source> {
+        self.sources.get(self.shown)?.as_ref()
+    }
+
+    pub(super) fn mode(&self) -> Option<&Mode> {
+        Some(&self.drawn.get(&self.shown)?.mode)
+    }
+
+    pub(super) fn typing(&self) -> Option<&Typing> {
+        self.drawn.get(&self.shown)?.typing.as_ref()
+    }
+
+    /// The place of the result that the grid `id` draws.
+    pub(super) fn place_of(&self, id: EntityId) -> Option<usize> {
+        let mut drawn = self.drawn.iter();
+        let (at, _) = drawn.find(|(_, drawn)| drawn.grid.entity_id() == id)?;
+        Some(*at)
+    }
+
+    pub(super) fn drawn_by(&mut self, id: EntityId) -> Option<&mut Drawn> {
+        self.drawn(self.place_of(id)?)
+    }
+
+    /// How many have changes to their rows not written.
+    pub(super) fn changes(&self, cx: &App) -> usize {
+        let drawn = self.drawn.values();
+        drawn.filter(|drawn| drawn.has_changes(cx)).count()
+    }
+
+    pub(super) fn stop_editing(&mut self, cx: &mut App) {
+        let drawn = self.drawn.values_mut();
+        drawn.for_each(|drawn| drawn.stop_editing(cx));
     }
 
     pub(super) fn say(&mut self, entry: Entry) {
@@ -117,6 +238,11 @@ impl Results {
         Some(self.grid()?.read(cx).delegate().part())
     }
 
+    /// The same as it is seen, with the changes to its rows.
+    pub(super) fn seen(&self, cx: &App) -> Option<Part> {
+        Some(self.grid()?.read(cx).delegate().seen())
+    }
+
     pub(super) fn rows(&self) -> usize {
         self.sets.iter().map(|set| set.total).sum()
     }
@@ -144,13 +270,22 @@ pub(super) fn preview(value: &str) -> String {
 /// The grid's rows. Its first column is the row's number, so the result's
 /// column `n` is the grid's `n + 1`.
 pub(super) struct Grid {
-    set: Arc<ResultSet>,
+    pub(super) set: Arc<ResultSet>,
     columns: Vec<Column>,
     /// Whether the cells being drawn are the header's.
     in_header: bool,
     /// What the filter leaves; `None`: every row.
     left: Option<Left>,
+    /// While its rows can be changed.
+    pub(super) edits: Option<Edits>,
     view: WeakEntity<DatabaseView>,
+}
+
+/// What a cell shows.
+enum Shown<'a> {
+    Value(Option<&'a str>),
+    /// Of a new row: the server gives the column its default.
+    Default,
 }
 
 impl Grid {
@@ -195,19 +330,76 @@ impl Grid {
             columns,
             in_header: false,
             left: None,
+            edits: None,
             view,
         }
     }
 
+    /// What isn't written yet stays, whatever the filter looks for.
     pub(super) fn leave(&mut self, left: Option<Left>) {
         self.left = left;
+        let (Some(left), Some(edits)) = (&mut self.left, &self.edits) else {
+            return;
+        };
+        let all: BTreeSet<usize> = left.rows.iter().copied().chain(edits.changed()).collect();
+        left.rows = Arc::new(all.into_iter().collect());
     }
 
-    /// The place in the result of the grid's `row`.
-    fn place(&self, row: usize) -> Option<usize> {
-        match &self.left {
-            Some(left) => left.rows.get(row).copied(),
-            None => Some(row),
+    /// The result's rows that are shown.
+    fn shown(&self) -> usize {
+        (self.left.as_ref()).map_or(self.set.rows.len(), |left| left.rows.len())
+    }
+
+    fn added(&self) -> impl Iterator<Item = Row> {
+        self.edits.iter().flat_map(|edits| edits.changes.added())
+    }
+
+    /// Those and the new ones.
+    pub(super) fn count(&self) -> usize {
+        self.shown() + self.added().count()
+    }
+
+    /// The grid's row `at`: the new ones go last.
+    pub(super) fn row(&self, at: usize) -> Option<Row> {
+        let shown = self.shown();
+        if at >= shown {
+            return self.added().nth(at - shown);
+        }
+        Some(Row::Shown(match &self.left {
+            Some(left) => *left.rows.get(at)?,
+            None => at,
+        }))
+    }
+
+    /// Where the grid has `row`.
+    pub(super) fn find(&self, row: Row) -> Option<usize> {
+        match (row, &self.left) {
+            (Row::Shown(at), Some(left)) => left.rows.binary_search(&at).ok(),
+            (Row::Shown(at), None) => Some(at),
+            (Row::Added(_), _) => {
+                let at = self.added().position(|added| added == row)?;
+                Some(self.shown() + at)
+            }
+        }
+    }
+
+    /// What a cell shows, by the result's column.
+    fn cell_of(&self, row: Row, column: usize) -> Option<Shown<'_>> {
+        let given = (self.edits.as_ref()).and_then(|edits| edits.changes.value(row, column));
+        if let Some(value) = given {
+            return Some(Shown::Value(value));
+        }
+        match row {
+            Row::Shown(at) => Some(Shown::Value(self.set.rows.get(at)?.get(column)?.as_deref())),
+            Row::Added(_) => Some(Shown::Default),
+        }
+    }
+
+    /// The value a cell shows; `None` also for a default.
+    pub(super) fn current(&self, row: Row, column: usize) -> Option<&str> {
+        match self.cell_of(row, column)? {
+            Shown::Value(value) => value,
+            Shown::Default => None,
         }
     }
 
@@ -215,7 +407,29 @@ impl Grid {
         Part {
             set: self.set.clone(),
             rows: self.left.as_ref().map(|left| left.rows.clone()),
+            changes: None,
         }
+    }
+
+    pub(super) fn seen(&self) -> Part {
+        let changes = self.edits.as_ref().map(|edits| edits.changes.clone());
+        Part {
+            changes: changes.filter(|changes| !changes.is_empty()),
+            ..self.part()
+        }
+    }
+
+    /// A row as text to paste.
+    fn line(&self, row: usize) -> Option<String> {
+        let row = self.row(row)?;
+        let mut line = ResultSet::new(self.set.columns.clone());
+        let columns = 0..self.set.columns.len();
+        line.push(
+            columns
+                .map(|at| self.current(row, at).map(str::to_owned))
+                .collect(),
+        );
+        Some(line.tsv(0..1, false))
     }
 
     /// A cell of `column`, whose text ends where its numbers do.
@@ -226,13 +440,16 @@ impl Grid {
 
     /// The whole value of the grid's cell; `None` for the row's number.
     pub(super) fn value(&self, row: usize, column: usize) -> Option<&str> {
-        let row = self.set.rows.get(self.place(row)?)?;
-        let value = row.get(column.checked_sub(1)?)?;
-        Some(value.as_deref().unwrap_or("NULL"))
+        Some(
+            match self.cell_of(self.row(row)?, column.checked_sub(1)?)? {
+                Shown::Value(value) => value.unwrap_or("NULL"),
+                Shown::Default => "",
+            },
+        )
     }
 
     fn export(&self, format: Format, window: &mut Window, cx: &mut App) {
-        let part = self.part();
+        let part = self.seen();
         let _ = (self.view).update(cx, |view, cx| view.export(part, format, window, cx));
     }
 
@@ -259,7 +476,7 @@ impl TableDelegate for Grid {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        (self.left.as_ref()).map_or(self.set.rows.len(), |left| left.rows.len())
+        self.count()
     }
 
     fn column(&self, column: usize, _: &App) -> Column {
@@ -282,10 +499,19 @@ impl TableDelegate for Grid {
             .left_0()
             .right(rems(-1.))
             .bg(ui::popover_bg());
+        let locked = self.edits.as_ref().and_then(|edits| {
+            let to = edits.editable.columns.get(column.checked_sub(1)?)?;
+            (!to.editable).then(|| read_only(to, &edits.editable.table))
+        });
         self.cell(column)
+            .id(("database-column", column))
             .relative()
             .text_color(ui::muted())
             .child(ground)
+            .when_some(locked, |cell, why| {
+                cell.italic()
+                    .tooltip(move |window, cx| ui::tooltip(why.clone()).build(window, cx))
+            })
             .child(
                 div()
                     .relative()
@@ -302,33 +528,97 @@ impl TableDelegate for Grid {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         self.in_header = false;
-        let Some(place) = self.place(row) else {
+        let Some(at) = self.row(row) else {
             return div().into_any_element();
         };
-        let Some(at) = column.checked_sub(1) else {
-            let number = self
+        let state = cx.weak_entity();
+        let select = cx.listener(move |table, _: &MouseDownEvent, _, cx| {
+            table.set_selected_cell(row, column, cx);
+        });
+        let Some(from) = column.checked_sub(1) else {
+            let mark = self.edits.as_ref().and_then(|edits| mark(edits, at));
+            let number = match at {
+                Row::Shown(place) => (place + 1).to_string(),
+                Row::Added(_) => String::new(),
+            };
+            let cell = self
                 .cell(column)
                 .text_color(ui::muted())
-                .child((place + 1).to_string());
-            return number.into_any_element();
+                .debug_selector(move || format!("database-row-{row}"))
+                .map(|cell| match mark {
+                    Some((icon, tone)) => cell.child(Icon::new(icon).xsmall().text_color(tone)),
+                    None => cell.child(number),
+                });
+            if self.edits.is_none() {
+                return cell.into_any_element();
+            }
+            return cell
+                .id(("database-row", row))
+                .on_mouse_down(MouseButton::Right, select)
+                .context_menu(move |menu, _, cx| row_menu(menu, &state, row, None, cx))
+                .into_any_element();
         };
-        let value = self.set.rows[place][at].as_deref();
-        let state = cx.weak_entity();
+        if let Some((_, _, input)) = (self.edits.as_ref())
+            .and_then(|edits| edits.open.as_ref())
+            .filter(|(open, column, _)| (*open, *column) == (at, from))
+        {
+            return self
+                .cell(column)
+                .debug_selector(|| "database-cell-input".into())
+                .bg(ui::well())
+                .border_1()
+                .border_color(ui::accent())
+                // The table would take the keyboard back.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(Input::new(input).appearance(false).xsmall().p_0())
+                .into_any_element();
+        }
+        let shown = self.cell_of(at, from).unwrap_or(Shown::Value(None));
+        let look = self.edits.as_ref().map(|edits| {
+            let wrong = |(row, column): (Row, Option<usize>)| {
+                row == at && column.is_none_or(|column| column == from)
+            };
+            (
+                edits.changes.is_deleted(at),
+                edits.changes.value(at, from).is_some(),
+                edits.wrong.is_some_and(wrong),
+                edits
+                    .editable
+                    .columns
+                    .get(from)
+                    .is_some_and(|c| !c.editable),
+            )
+        });
+        let (deleted, changed, wrong, locked) = look.unwrap_or_default();
+        let (text, none) = match shown {
+            Shown::Value(Some(value)) => (preview(value), false),
+            Shown::Value(None) => ("NULL".into(), true),
+            Shown::Default if locked => (t("by the server").into(), true),
+            Shown::Default => (t("default").into(), true),
+        };
         self.cell(column)
             .id(("database-cell", row * self.columns.len() + column))
             .debug_selector(move || format!("database-cell-{row}-{column}"))
-            .text_color(if value.is_some() {
-                ui::fg()
-            } else {
+            .text_color(if none || locked || deleted {
                 ui::muted()
+            } else {
+                ui::fg()
             })
-            .when(value.is_none(), |cell| cell.italic())
-            .child(div().truncate().child(value.map_or("NULL".into(), preview)))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |table, _, _, cx| table.set_selected_cell(row, column, cx)),
-            )
-            .context_menu(move |menu, _, _| cell_menu(menu, state.clone(), row, column))
+            .when(none, |cell| cell.italic())
+            .when(changed, |cell| {
+                cell.bg(ui::accent().opacity(0.14))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(deleted, |cell| {
+                cell.bg(ui::danger().opacity(0.08)).line_through()
+            })
+            .when(wrong, |cell| cell.border_1().border_color(ui::danger()))
+            .child(div().truncate().child(text))
+            .on_mouse_down(MouseButton::Right, select)
+            .context_menu(move |menu, _, cx| {
+                let menu = cell_menu(menu, state.clone(), row, column);
+                row_menu(menu, &state, row, Some(from), cx)
+            })
             .into_any_element()
     }
 
@@ -393,6 +683,7 @@ fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: usize, column
                     columns: Vec::new(),
                     in_header: false,
                     left: grid.left.clone(),
+                    edits: grid.edits.clone(),
                     view: grid.view.clone(),
                 };
                 act(&grid, row, column, window, cx);
@@ -403,12 +694,12 @@ fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: usize, column
         grid.copy(row, column, cx)
     }))
     .item(item("Copy row", |grid, row, _, _, cx| {
-        let row = grid.place(row).unwrap_or(usize::MAX);
-        let text = grid.set.tsv(row..row.saturating_add(1), false);
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(text) = grid.line(row) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
     }))
     .item(item("Copy all with headers", |grid, _, _, _, cx| {
-        let part = grid.part();
+        let part = grid.seen();
         let _ = grid.view.update(cx, |view, cx| view.copy_all(part, cx));
     }))
     .separator()
@@ -418,6 +709,57 @@ fn cell_menu(menu: Menu, state: WeakEntity<TableState<Grid>>, row: usize, column
     .item(item("Export Excel…", |grid, _, _, window, cx| {
         grid.export(Format::Excel, window, cx);
     }))
+}
+
+/// What a menu adds while the rows can be changed, for a cell or only for its
+/// row.
+fn row_menu(
+    menu: Menu,
+    state: &WeakEntity<TableState<Grid>>,
+    at: usize,
+    column: Option<usize>,
+    cx: &App,
+) -> Menu {
+    type Act = Box<dyn Fn(&mut DatabaseView, &mut Window, &mut Context<DatabaseView>)>;
+    let Some(state) = state.upgrade() else {
+        return menu;
+    };
+    let grid = state.read(cx).delegate();
+    let (Some(edits), Some(row)) = (&grid.edits, grid.row(at)) else {
+        return menu;
+    };
+    let view = &grid.view;
+    let item = |label: &'static str, act: Act| {
+        let view = view.clone();
+        PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |view, cx| act(view, window, cx));
+        })
+    };
+    let deleted = edits.changes.is_deleted(row);
+    let menu = match column {
+        None => menu,
+        Some(column) => {
+            let to = edits.editable.columns.get(column);
+            let fixed = deleted || to.is_none_or(|to| !to.editable);
+            let same = edits.changes.value(row, column).is_none();
+            let edit: Act = Box::new(move |this, window, cx| {
+                this.edit_in_dialog(row, column, window, cx);
+            });
+            let null: Act = Box::new(move |this, window, cx| {
+                this.nullify(row, column, window, cx);
+            });
+            let undo: Act = Box::new(move |this, _, cx| this.undo_cell(row, column, cx));
+            menu.separator()
+                .item(item("Edit the value…", edit).disabled(fixed))
+                .item(item("Set NULL", null).disabled(fixed || to.is_some_and(|to| !to.nullable)))
+                .item(item("Undo this cell", undo).disabled(same))
+                .separator()
+        }
+    };
+    let turn: Act = Box::new(move |this, window, cx| this.turn_row(row, window, cx));
+    let undo: Act = Box::new(move |this, _, cx| this.undo_row(row, cx));
+    menu.item(item("Delete the row", turn).disabled(deleted))
+        .item(item("Undo this row", undo).disabled(!edits.is_changed(row)))
 }
 
 /// A sentence in the middle of an empty area.
@@ -480,6 +822,8 @@ impl DatabaseView {
             return;
         };
         query.results.sets.push(Arc::new(set));
+        let source = query.results.batch.clone();
+        query.results.sources.push(source);
         if query.results.sets.len() == 1 {
             query.results.tab = Tab::Results;
             self.show_result(id, 0, window, cx);
@@ -512,7 +856,22 @@ impl DatabaseView {
                     .col_movable(false)
             });
             let filter = Filter::new(id, at, window, cx);
-            Drawn { grid, filter }
+            let events = cx.subscribe_in(&grid, window, |this, grid, event, window, cx| {
+                let TableEvent::DoubleClickedCell(at, column) = event else {
+                    return;
+                };
+                let row = grid.read(cx).delegate().row(*at);
+                if let (Some(row), Some(column)) = (row, column.checked_sub(1)) {
+                    this.open_cell(row, column, None, window, cx);
+                }
+            });
+            Drawn {
+                grid,
+                filter,
+                mode: Mode::Off,
+                typing: None,
+                _events: events,
+            }
         });
         cx.notify();
     }
@@ -550,6 +909,34 @@ impl DatabaseView {
                     .key_context(GRID)
                     .on_action(cx.listener(Self::copy_cell))
                     .on_action(cx.listener(Self::find_rows))
+                    .on_action(cx.listener(Self::edit_cell))
+                    .on_action(cx.listener(Self::set_null))
+                    .on_action(cx.listener(Self::delete_selected))
+                    .on_action(cx.listener(Self::cancel_cell))
+                    .map(|grid| {
+                        let go = |down, right| {
+                            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                this.keep_and_move(down, right, window, cx);
+                            }
+                        };
+                        let (down, up) = (go(1, 0), go(-1, 0));
+                        let (next, previous) = (go(0, 1), go(0, -1));
+                        grid.on_action(cx.listener(move |t, _: &KeepAndDown, w, cx| down(t, w, cx)))
+                            .on_action(cx.listener(move |t, _: &KeepAndUp, w, cx| up(t, w, cx)))
+                            .on_action(cx.listener(move |t, _: &KeepAndNext, w, cx| next(t, w, cx)))
+                            .on_action(
+                                cx.listener(move |t, _: &KeepAndPrevious, w, cx| {
+                                    previous(t, w, cx)
+                                }),
+                            )
+                    })
+                    .on_action(cx.listener(|this, _: &KeepAndLeft, window, cx| {
+                        this.keep_or_stay(-1, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &KeepAndRight, window, cx| {
+                        this.keep_or_stay(1, window, cx);
+                    }))
+                    .on_key_down(cx.listener(Self::type_over))
                     .child(DataTable::new(grid).xsmall().bordered(false))
                     .into_any_element(),
                 None if query.is_running() => hint(t("Waiting for results…")).into_any_element(),
@@ -589,9 +976,13 @@ impl DatabaseView {
                     })
                     .child(self.render_status(cx))
                     .when(results.tab == Tab::Results, |d| {
-                        d.child(self.render_share(cx))
+                        d.child(self.render_edit_toggle(cx))
+                            .child(self.render_share(cx))
                     }),
             )
+            .when(results.tab == Tab::Results, |d| {
+                d.children(self.render_edit_bar(cx))
+            })
             .child(
                 div().flex_1().min_h_0().px_3().pb_2().child(
                     div()

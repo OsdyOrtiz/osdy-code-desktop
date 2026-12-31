@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use async_channel::Receiver;
 use gentle_core::sql::batches::{Batch, split};
 use gentle_core::sql::guard;
+use gentle_core::sql::library::Outcome;
 use gentle_core::sql::results::ResultSet;
+use gentle_core::sql::rows::WRITTEN;
 use gentle_core::sql::scripts::{Missing, Secret, parse_progress, progress_query};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,6 +24,8 @@ use gpui_kit::*;
 use super::super::driver::{
     Driver, Event, Finished, Message as DriverMessage, OnError, Problem, Session,
 };
+use super::super::edits::check_database;
+use super::super::library::{done, outcome};
 use super::super::results::{Entry, affected, heading};
 use super::super::view::{DatabaseView, Origin, connecting_line, production_chip, warn};
 use super::fields::line;
@@ -37,6 +41,10 @@ const CLOSED: Rems = rems(130. / 16.);
 pub(super) trait Page: Sized + 'static {
     /// Whether the server says how far its script is.
     const MEASURED: bool = false;
+    /// It writes a table's rows and nothing the explorer shows. Its script ends
+    /// with `rows::WRITTEN`, the only proof that it did, and always is run with
+    /// care.
+    const WRITES_ROWS: bool = false;
 
     fn title(&self) -> String;
 
@@ -64,11 +72,23 @@ pub(super) trait Page: Sized + 'static {
         t("What it already did outside a transaction stays.").into()
     }
 
+    /// The database its connection has to be on.
+    fn opens_in(&self) -> Option<&str> {
+        None
+    }
+
+    /// Who to tell how a run ended, with the dialog or without it.
+    fn ended(&self) -> Option<Ended> {
+        None
+    }
+
     /// The script ran without errors.
     fn done(_: &mut Runner<Self>, _: &mut Window, _: &mut Context<Runner<Self>>) {}
 
     fn fields(runner: &Runner<Self>, cx: &mut Context<Runner<Self>>) -> Div;
 }
+
+pub(super) type Ended = Rc<dyn Fn(Outcome, Duration, &mut Window, &mut App)>;
 
 /// Taken when the script was sent: the fields may change while it runs.
 struct Run {
@@ -76,6 +96,7 @@ struct Run {
     stopping: bool,
     after_cancel: Option<String>,
     if_stopped: String,
+    ended: Option<Ended>,
     /// From 0 to 100, when the server says.
     percent: Option<f32>,
     /// Tells the view that something runs; `None` if the view is gone.
@@ -105,12 +126,15 @@ pub(super) struct Runner<F: Page> {
     danger: bool,
     run: Option<Run>,
     said: Vec<Entry>,
+    /// The script said that everything was written.
+    written: bool,
     finished: Option<Finished>,
     /// What the last script may have left behind, stopped or failed.
     left: Option<String>,
     /// What would open to everyone a database that may still be closed.
     closed: Option<String>,
     run_focus: FocusHandle,
+    close_focus: FocusHandle,
     _work: Task<()>,
 }
 
@@ -127,6 +151,16 @@ pub(super) fn open<F: Page>(
         window.push_notification(note, cx);
         return None;
     };
+    Some(open_on(origin, form, window, cx))
+}
+
+/// The same, on another connection to the view's server.
+pub(super) fn open_on<F: Page>(
+    origin: Origin,
+    form: impl FnOnce(&mut Window, &mut Context<Runner<F>>) -> F,
+    window: &mut Window,
+    cx: &mut Context<DatabaseView>,
+) -> WeakEntity<Runner<F>> {
     let (driver, events) = origin.dial();
     let pane = cx.weak_entity();
     let runner = cx.new(|cx| {
@@ -152,15 +186,18 @@ pub(super) fn open<F: Page>(
             danger: false,
             run: None,
             said: Vec::new(),
+            written: false,
             finished: None,
             left: None,
             closed: None,
             run_focus: cx.focus_handle(),
+            close_focus: cx.focus_handle(),
         };
         runner.changed(window, cx);
         runner
     });
     let weak = runner.downgrade();
+    let close = runner.read(cx).close_focus.clone();
     window.open_dialog(cx, move |dialog, window, cx| {
         let this = runner.read(cx);
         let title = h_flex()
@@ -194,14 +231,31 @@ pub(super) fn open<F: Page>(
                     if this.run_focus.is_focused(window) {
                         this.ask_to_run(window, cx);
                     }
-                });
-                false
+                    this.close_focus.is_focused(window) && this.may_close(window, cx)
+                })
             })
             .on_cancel(move |_, window, cx| {
                 closing.update(cx, |this, cx| this.may_close(window, cx))
             })
     });
-    Some(weak)
+    if F::WRITES_ROWS {
+        window.focus(&close, cx);
+    }
+    weak
+}
+
+/// How a run ended, `finished` or with its connection lost. Once written, no
+/// error undoes it.
+fn how(written: bool, finished: Option<&Finished>, said: &[Entry]) -> Outcome {
+    match finished {
+        _ if written => done(said, None),
+        Some(finished) => outcome(finished, said, None),
+        None => Outcome::Lost,
+    }
+}
+
+fn is_proof<F: Page>(message: &DriverMessage) -> bool {
+    F::WRITES_ROWS && !message.error && message.text == WRITTEN
 }
 
 fn follow<F: Page>(
@@ -250,6 +304,15 @@ fn warn_closed(view: &WeakEntity<DatabaseView>, sql: &str, cx: &mut AsyncWindowC
 }
 
 impl<F: Page> Runner<F> {
+    pub(super) fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// Whether the server had nothing to say but counts.
+    pub(super) fn said_nothing(&self) -> bool {
+        !self.said.iter().any(|said| matches!(said, Entry::Said(_)))
+    }
+
     pub(super) fn is_running(&self) -> bool {
         self.run.is_some()
     }
@@ -269,7 +332,7 @@ impl<F: Page> Runner<F> {
             Err(missing) => (String::new(), Some(missing)),
         };
         self.missing = missing;
-        self.danger = !guard::findings(&text).is_empty();
+        self.danger = F::WRITES_ROWS || !guard::findings(&text).is_empty();
         self.preview.update(cx, |preview, cx| {
             if preview.value() != text {
                 preview.replace_all(text, window, cx);
@@ -309,22 +372,39 @@ impl<F: Page> Runner<F> {
     fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Connected(session) => {
+                if let Some(expected) = self.form.opens_in()
+                    && let Err(why) = check_database(&session.database, expected)
+                {
+                    self.driver = None;
+                    self.gone = Some(("The script can't run here.", why));
+                    return cx.notify();
+                }
                 self.session = Some(session);
                 F::load(self, window, cx);
                 self.changed(window, cx);
             }
             Event::Refused(problem) => self.disconnected("The connection failed.", problem),
             Event::Lost(problem) => {
+                let ran = self.run.is_some();
                 if let Some(run) = self.run.take() {
+                    if let Some(ended) = &run.ended {
+                        let how = how(self.written, None, &self.said);
+                        ended(how, run.started.elapsed(), window, cx);
+                    }
                     self.left = Some(run.if_stopped);
                     self.reopen(None, run.after_cancel, run.at_work, window, cx);
                 }
-                let text = "The connection was lost. Changes made outside a transaction stay; an open transaction was undone.";
+                let text = if F::WRITES_ROWS && ran {
+                    "The connection was lost before the server said whether it was written."
+                } else {
+                    "The connection was lost. Changes made outside a transaction stay; an open transaction was undone."
+                };
                 self.disconnected(text, problem);
             }
             // No form's script returns rows.
-            Event::Result(_) => {}
+            Event::Result(_) | Event::Batch { .. } => {}
             Event::Affected(rows) => self.said.push(Entry::Affected(rows)),
+            Event::Message(message) if is_proof::<F>(&message) => self.written = true,
             Event::Message(message) => self.said.push(Entry::Said(message)),
             Event::Finished(finished) => self.finished(finished, window, cx),
         }
@@ -365,7 +445,9 @@ impl<F: Page> Runner<F> {
             }
             // Until here, so that quitting still asks.
             drop(at_work);
-            let _ = view.update(cx, |view, cx| view.explorer_changed(cx));
+            if !F::WRITES_ROWS {
+                let _ = view.update(cx, |view, cx| view.explorer_changed(cx));
+            }
         })
         .detach();
     }
@@ -379,7 +461,11 @@ impl<F: Page> Runner<F> {
         let Some(run) = self.run.take() else {
             return;
         };
-        let done = !finished.cancelled && !finished.failed;
+        let done = self.written || !finished.cancelled && !finished.failed;
+        if let Some(ended) = &run.ended {
+            let how = how(self.written, Some(&finished), &self.said);
+            ended(how, finished.elapsed, window, cx);
+        }
         if finished.cancelled {
             self.reopen(
                 self.driver.as_ref(),
@@ -396,7 +482,9 @@ impl<F: Page> Runner<F> {
             self.left = Some(run.if_stopped);
         }
         // Failed or stopped, it may have done a part.
-        let _ = self.view.update(cx, |view, cx| view.explorer_changed(cx));
+        if !F::WRITES_ROWS {
+            let _ = (self.view).update(cx, |view, cx| view.explorer_changed(cx));
+        }
         self.changed(window, cx);
     }
 
@@ -443,11 +531,13 @@ impl<F: Page> Runner<F> {
             stopping: false,
             after_cancel: self.form.after_cancel(cx),
             if_stopped: self.form.if_stopped(cx),
+            ended: self.form.ended(),
             percent: None,
             at_work: (self.view.upgrade()).map(|view| view.read(cx).forms_at_work.clone()),
             _progress: F::MEASURED.then(|| self.measure(window, cx)).flatten(),
         });
         self.said.clear();
+        self.written = false;
         self.finished = None;
         self.left = None;
         cx.notify();
@@ -514,23 +604,35 @@ impl<F: Page> Runner<F> {
         let (events, view) = (self.events.clone(), self.view.clone());
         let origin = self.origin.clone();
         let Run {
+            started,
             after_cancel,
+            ended,
             at_work,
             ..
         } = run;
+        let (mut written, mut said) = (self.written, std::mem::take(&mut self.said));
         cx.spawn_in(window, async move |_, cx| {
             let mut answer = None;
             let mut left = after_cancel;
+            let mut end = None;
             while let Ok(event) = events.recv().await {
                 match event {
                     Event::Finished(finished) if !finished.lost => {
                         left = left.filter(|_| finished.cancelled);
                         answer = left.clone().map(|sql| driver.query(sql));
+                        end = Some(finished);
                         break;
                     }
                     Event::Lost(_) => break,
+                    Event::Message(message) if is_proof::<F>(&message) => written = true,
+                    Event::Message(message) => said.push(Entry::Said(message)),
+                    Event::Affected(rows) => said.push(Entry::Affected(rows)),
                     _ => {}
                 }
+            }
+            if let Some(ended) = ended {
+                let how = how(written, end.as_ref(), &said);
+                let _ = cx.update(|window, cx| ended(how, started.elapsed(), window, cx));
             }
             if let Some(sql) = left
                 && !left_done(answer, &origin, sql.clone()).await
@@ -539,7 +641,9 @@ impl<F: Page> Runner<F> {
             }
             // Until here, so that quitting still asks.
             drop(at_work);
-            let _ = view.update(cx, |view, cx| view.explorer_changed(cx));
+            if !F::WRITES_ROWS {
+                let _ = view.update(cx, |view, cx| view.explorer_changed(cx));
+            }
         })
         .detach();
     }
@@ -677,6 +781,7 @@ impl<F: Page> Runner<F> {
             .child(
                 Button::new("database-form-close")
                     .debug_selector(|| "database-form-close".into())
+                    .track_focus(&self.close_focus)
                     .ghost()
                     .small()
                     .label(t("Close"))
@@ -821,7 +926,7 @@ pub(super) fn explain(missing: Missing) -> String {
 }
 
 /// A question whose Enter and Esc cancel: only the danger button says yes.
-fn confirm(
+pub(in super::super) fn confirm(
     title: &'static str,
     lines: Vec<String>,
     yes: &'static str,
