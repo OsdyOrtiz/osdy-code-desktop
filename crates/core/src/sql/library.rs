@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use super::tokens::{Kind, Token, pieces, reserved, skip_quoted};
+use super::tokens::{Kind, Token, closing, pieces, reserved, skip_quoted};
 
 /// A run, and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +234,7 @@ fn mask(script: &str) -> String {
         expressed: 0..0,
         given_to: 0..0,
         listed: 0..0,
+        merged: 0,
         assignment: None,
         calls: Vec::new(),
     };
@@ -327,6 +328,8 @@ struct Secrets<'a> {
     expressed: Range<usize>,
     given_to: Range<usize>,
     listed: Range<usize>,
+    /// Where the last `MERGE` ends.
+    merged: usize,
     /// The last `variable =` of the statement being read, where its value
     /// starts and, once known, ends.
     assignment: Option<(usize, usize, Option<usize>)>,
@@ -349,6 +352,9 @@ impl Secrets<'_> {
         let mut dynamic = Vec::new();
         for (at, token) in self.tokens.iter().enumerate() {
             self.read_on(at);
+            if token.is("MERGE") {
+                self.merge(at);
+            }
             if token.is_any(STARTS) {
                 call = if token.is("GO") {
                     Some(Call {
@@ -375,10 +381,8 @@ impl Secrets<'_> {
                 }
                 continue;
             }
-            let name = match token.kind {
-                Kind::Word => token.text.to_ascii_lowercase(),
-                Kind::Quoted => token.text[1..token.text.len() - 1].to_ascii_lowercase(),
-                _ => continue,
+            let Some(name) = self.name(at) else {
+                continue;
             };
             let called = self.symbol(at + 1, "(");
             if let Some(call) = call.filter(|_| name == "sp_executesql") {
@@ -409,6 +413,221 @@ impl Secrets<'_> {
         }
         self.follow(dynamic);
         self.found
+    }
+
+    /// Mask what the source of the `MERGE` at `at` gives to a password: the
+    /// columns of its `VALUES` or `SELECT` that are named as one, or that one is
+    /// given; all of its literals when the script doesn't tell which they are.
+    fn merge(&mut self, at: usize) {
+        if at < self.merged {
+            return;
+        }
+        let tokens = self.tokens;
+        let mut using = at + 1;
+        while !self.word(using, &["USING"]) {
+            let ends = |token: &Token| token.symbol(";") || token.is_any(STARTS);
+            if tokens.get(using).is_none_or(ends) {
+                return;
+            }
+            using += 1;
+        }
+        let open = using + 1;
+        if !self.symbol(open, "(") {
+            return;
+        }
+        let close = closing(tokens, open).unwrap_or(tokens.len());
+        let rest = tokens.get(close..).unwrap_or_default().iter();
+        let own = rest.take_while(|token| !token.symbol(";") && !token.is_any(&["GO", "MERGE"]));
+        self.merged = close + own.count();
+
+        let passwords = self.given_passwords(open, close);
+        if passwords.is_empty() {
+            return;
+        }
+        let rows = self.source_rows(open + 1, close);
+        // `AS s (Id, Password)`.
+        let list = close + 2 + usize::from(self.word(close + 1, &["AS"]));
+        let columns = match self.listed_at(list) {
+            Some((columns, _)) => Some(columns),
+            None if self.word(open + 1, &["SELECT"]) => {
+                rows.as_ref().and_then(|rows| rows.first()).cloned()
+            }
+            None => None,
+        };
+        let told = rows.zip(columns).filter(|(rows, columns)| {
+            let all = |item: &Range<usize>| !item.is_empty() && self.symbol(item.end - 1, "*");
+            rows.iter()
+                .all(|row| row.len() == columns.len() && !row.iter().any(all))
+        });
+        let Some((rows, columns)) = told else {
+            for at in open..close {
+                if self.is_text(at) || self.is_number(at) && !self.is_length(at) {
+                    self.add(at);
+                } else if self.is_variable(at) {
+                    self.remember(at);
+                }
+            }
+            return;
+        };
+        let named = |item: &Range<usize>| self.label(item).is_some_and(|l| passwords.contains(&l));
+        let places: Vec<_> = (0..columns.len())
+            .filter(|at| named(&columns[*at]))
+            .collect();
+        for row in &rows {
+            for place in &places {
+                self.value(row[*place].start);
+            }
+        }
+    }
+
+    /// The names, in lower case, that announce a password in the `MERGE` whose
+    /// source is between `open` and `close`, and the ones in what it is given.
+    fn given_passwords(&self, open: usize, close: usize) -> HashSet<String> {
+        let mut found = HashSet::new();
+        // Where the last value and the last `INSERT` that were read end.
+        let (mut read, mut inserted) = (open, close);
+        for at in open..self.merged {
+            if let Some(name) = self.name(at).filter(|name| announced(name).is_some()) {
+                found.insert(name);
+                if let Some(from) = self.given(at).filter(|from| *from >= read) {
+                    read = self.value_end(from);
+                    found.extend((from..read).filter_map(|at| self.name(at)));
+                }
+            } else if at >= inserted && self.word(at, &["INSERT"]) && self.symbol(at + 1, "(") {
+                // `INSERT (Id, Password) VALUES (s.Id, s.P)`.
+                let Some((columns, end)) = self.listed_at(at + 1) else {
+                    break;
+                };
+                inserted = end;
+                if !self.word(end + 1, &["VALUES"]) {
+                    continue;
+                }
+                let (values, _) = self.listed_at(end + 2).unwrap_or_default();
+                for (column, value) in columns.iter().zip(values) {
+                    let label = self.label(column);
+                    if label.is_some_and(|label| announced(&label).is_some()) {
+                        found.extend(value.filter_map(|at| self.name(at)));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Where the value that starts at `from`, in a `MERGE`, ends.
+    fn value_end(&self, from: usize) -> usize {
+        const AFTER: &[&str] = &["AND", "OR", "OUTPUT", "THEN", "WHEN"];
+        let mut depth = 0;
+        for at in from..self.merged {
+            let token = &self.tokens[at];
+            if token.symbol("(") || token.is("CASE") {
+                depth += 1;
+            } else if depth == 0 && (token.symbol(",") || token.symbol(")") || token.is_any(AFTER))
+            {
+                return at;
+            } else if token.symbol(")") || token.is("END") {
+                depth -= 1;
+            }
+        }
+        self.merged.max(from)
+    }
+
+    /// The columns of each row that a `VALUES`, or each `SELECT` of a union,
+    /// gives; `None` when they come from another one inside.
+    fn source_rows(&self, from: usize, to: usize) -> Option<Vec<Vec<Range<usize>>>> {
+        if self.word(from, &["VALUES"]) {
+            let rows = self.items(from + 1, to).into_iter();
+            return rows.map(|row| Some(self.listed_at(row.start)?.0)).collect();
+        }
+        const UNIONS: &[&str] = &["UNION", "EXCEPT", "INTERSECT"];
+        const AFTER: &[&str] = &["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "OPTION", "FOR"];
+        let mut rows = Vec::new();
+        let mut at = from;
+        loop {
+            if !self.word(at, &["SELECT"]) {
+                return None;
+            }
+            at += 1;
+            at += usize::from(self.word(at, &["ALL", "DISTINCT"]));
+            if self.word(at, &["TOP"]) {
+                at = match self.symbol(at + 1, "(") {
+                    true => closing(self.tokens, at + 1)? + 1,
+                    false => at + 2,
+                };
+                at += usize::from(self.word(at, &["PERCENT"]));
+                at += 2 * usize::from(self.word(at, &["WITH"]));
+            }
+            let start = at;
+            let (mut depth, mut end) = (0, None);
+            while at < to && !(depth == 0 && self.word(at, UNIONS)) {
+                if self.symbol(at, "(") {
+                    depth += 1;
+                } else if self.symbol(at, ")") {
+                    depth -= 1;
+                } else if depth == 0 && self.word(at, AFTER) {
+                    end = end.or(Some(at));
+                } else if end.is_some() && self.word(at, &["SELECT", "VALUES"]) {
+                    return None;
+                }
+                at += 1;
+            }
+            rows.push(self.items(start, end.unwrap_or(at)));
+            if at >= to {
+                return Some(rows);
+            }
+            at += 1 + usize::from(self.word(at + 1, &["ALL"]));
+        }
+    }
+
+    /// The items of the list in the parenthesis at `open`, and where it closes.
+    fn listed_at(&self, open: usize) -> Option<(Vec<Range<usize>>, usize)> {
+        if !self.symbol(open, "(") {
+            return None;
+        }
+        let close = closing(self.tokens, open)?;
+        Some((self.items(open + 1, close), close))
+    }
+
+    /// What the commas between `from` and `to` separate.
+    fn items(&self, from: usize, to: usize) -> Vec<Range<usize>> {
+        let mut items = Vec::new();
+        let (mut depth, mut start) = (0, from);
+        for at in from..to {
+            if self.symbol(at, "(") {
+                depth += 1;
+            } else if self.symbol(at, ")") {
+                depth -= 1;
+            } else if depth == 0 && self.symbol(at, ",") {
+                items.push(start..at);
+                start = at + 1;
+            }
+        }
+        items.push(start..to);
+        items
+    }
+
+    /// The name of a column in a list or a `SELECT`: `Id`, `s.Id`, `1 AS Id`,
+    /// `1 Id`, `Id = 1`, `1 AS 'Id'`.
+    fn label(&self, item: &Range<usize>) -> Option<String> {
+        if item.len() > 2 && self.symbol(item.start + 1, "=") {
+            return self.name(item.start);
+        }
+        let last = item.end.checked_sub(1).filter(|_| !item.is_empty())?;
+        if self.tokens[last].kind == Kind::Text && self.word(last - 1, &["AS"]) {
+            let text = self.tokens[last].text;
+            return Some(text[1..text.len() - 1].to_ascii_lowercase());
+        }
+        self.name(last)
+    }
+
+    /// The name at `at`, without its delimiters and in lower case.
+    fn name(&self, at: usize) -> Option<String> {
+        let token = self.tokens.get(at)?;
+        match token.kind {
+            Kind::Word => Some(token.text.to_ascii_lowercase()),
+            Kind::Quoted => Some(token.text[1..token.text.len() - 1].to_ascii_lowercase()),
+            _ => None,
+        }
     }
 
     /// Keep up with the statement that the token at `at` is in.
@@ -757,6 +976,11 @@ impl Secrets<'_> {
 
     /// Where the value given to, or compared with, the name at `at` starts.
     fn given(&self, name: usize) -> Option<usize> {
+        // `[Password].WRITE(N'…', 0, 5)`.
+        let written = self.symbol(name + 1, ".") && self.word(name + 2, &["WRITE"]);
+        if written && self.symbol(name + 3, "(") {
+            return Some(name + 4).filter(|at| *at < self.tokens.len());
+        }
         const COMPARES: &[&str] = &["LIKE", "IN", "NOT"];
         let mut at = name + 1;
         if self.tokens[name].text.starts_with('@') && !self.word(at, COMPARES) {
@@ -1240,8 +1464,94 @@ mod tests {
     }
 
     #[test]
+    fn a_password_written_in_place_or_by_a_merge_is_masked() {
+        for (script, expected) in [
+            (
+                "UPDATE t SET [Password].WRITE(N'x', 0, 5), a.WRITE(N'y', 0, 5) WHERE id = 7",
+                "UPDATE t SET [Password].WRITE(•, 0, 5), a.WRITE(N'y', 0, 5) WHERE id = 7",
+            ),
+            (
+                "DECLARE @a varchar(9) = 'x'; UPDATE t SET pwd . write (@a + 'y', NULL, 0)",
+                "DECLARE @a varchar(9) = •; UPDATE t SET pwd . write (@a + •, NULL, 0)",
+            ),
+            // By its place among the source's columns.
+            (
+                "MERGE t USING (VALUES (1, N'x', 'ana'), (2, 'y' + 'z', 'eva')) AS s (Id, [Password], Name) \
+                 ON t.Id = s.Id WHEN MATCHED THEN UPDATE SET Password = s.Password, Name = 'n';",
+                "MERGE t USING (VALUES (1, •, 'ana'), (2, • + •, 'eva')) AS s (Id, [Password], Name) \
+                 ON t.Id = s.Id WHEN MATCHED THEN UPDATE SET Password = s.Password, Name = 'n';",
+            ),
+            (
+                "MERGE INTO t WITH (HOLDLOCK) AS d USING (SELECT TOP (1) 1, CONCAT('x', 5), 'ana') s (Id, pwd, Name) \
+                 ON 1 = 0 WHEN NOT MATCHED THEN INSERT (Id, pwd) VALUES (s.Id, s.pwd);",
+                "MERGE INTO t WITH (HOLDLOCK) AS d USING (SELECT TOP (1) 1, CONCAT(•, •), 'ana') s (Id, pwd, Name) \
+                 ON 1 = 0 WHEN NOT MATCHED THEN INSERT (Id, pwd) VALUES (s.Id, s.pwd);",
+            ),
+            // By its alias, in every branch.
+            (
+                "MERGE t USING (SELECT 1 AS Id, 'x' AS Password, Name = 'ana' UNION ALL SELECT 2, 'y', 'eva') AS s \
+                 ON t.Id = s.Id WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+                "MERGE t USING (SELECT 1 AS Id, • AS Password, Name = 'ana' UNION ALL SELECT 2, •, 'eva') AS s \
+                 ON t.Id = s.Id WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+            ),
+            // The source's column has another name.
+            (
+                "MERGE t USING (VALUES (1, 'x', 'ana')) AS s (Id, P, Name) ON t.Id = s.Id \
+                 WHEN MATCHED THEN UPDATE SET t.Password = HASHBYTES('SHA2_256', s.P);",
+                "MERGE t USING (VALUES (1, •, 'ana')) AS s (Id, P, Name) ON t.Id = s.Id \
+                 WHEN MATCHED THEN UPDATE SET t.Password = HASHBYTES(•, s.P);",
+            ),
+            (
+                "MERGE t USING (SELECT 1 Id, 'x' P, 'ana' Name) s ON 1 = 0 \
+                 WHEN NOT MATCHED THEN INSERT (Name, Password) VALUES (s.Name, s.P);",
+                "MERGE t USING (SELECT 1 Id, • P, 'ana' Name) s ON 1 = 0 \
+                 WHEN NOT MATCHED THEN INSERT (Name, Password) VALUES (s.Name, s.P);",
+            ),
+            (
+                "DECLARE @p varchar(9) = 'x' MERGE t USING (SELECT 1 AS Id, @p AS Password) AS s ON 1 = 0 \
+                 WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+                "DECLARE @p varchar(9) = • MERGE t USING (SELECT 1 AS Id, @p AS Password) AS s ON 1 = 0 \
+                 WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+            ),
+            // Its place can't be told.
+            (
+                "MERGE t USING (SELECT * FROM (VALUES (1, 'x')) AS v (Id, Password)) AS s ON t.Id = s.Id \
+                 WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+                "MERGE t USING (SELECT * FROM (VALUES (•, •)) AS v (Id, Password)) AS s ON t.Id = s.Id \
+                 WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+            ),
+            (
+                "MERGE t USING (SELECT v.a AS Password FROM (SELECT 'x' AS a) AS v) AS s ON 1 = 0 \
+                 WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+                "MERGE t USING (SELECT v.a AS Password FROM (SELECT • AS a) AS v) AS s ON 1 = 0 \
+                 WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+            ),
+            (
+                "MERGE t USING (VALUES (1, 'x', 'y')) AS s (Id, Password) ON 1 = 0 WHEN MATCHED THEN DELETE;",
+                "MERGE t USING (VALUES (•, •, •)) AS s (Id, Password) ON 1 = 0 WHEN MATCHED THEN DELETE;",
+            ),
+        ] {
+            check(script, expected);
+        }
+        // None goes through its source.
+        for script in [
+            "MERGE t USING (VALUES (1, 'ana')) AS s (Id, Name) ON t.Id = s.Id \
+             WHEN MATCHED THEN UPDATE SET Name = s.Name WHEN NOT MATCHED THEN INSERT (Id, Name) VALUES (s.Id, 'x');",
+            "MERGE t USING (VALUES (1, 'ana')) AS s (Id, Name) ON t.Id = s.Id \
+             WHEN MATCHED THEN UPDATE SET Name = s.Name, PasswordChanged = GETDATE();",
+            "MERGE t USING (SELECT Id, Password FROM web WHERE Kind = 'a' AND n > 3) AS s ON t.Id = s.Id \
+             WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+            "MERGE t USING dbo.web AS s ON t.Id = s.Id AND s.Kind = 'a' \
+             WHEN MATCHED THEN UPDATE SET Password = s.Password;",
+            "SELECT 1 AS a, 'x' AS b FROM t INNER MERGE JOIN u ON t.Password = u.Password",
+        ] {
+            check(script, script);
+        }
+    }
+
+    #[test]
     fn a_long_script_takes_a_time_like_its_length() {
-        let scripts: [fn(usize) -> String; 9] = [
+        let scripts: [fn(usize) -> String; 14] = [
             |n| {
                 let chain = (0..n).map(|n| format!("DECLARE @v{n} int = @v{};\n", n + 1));
                 chain.collect::<String>() + "EXEC sp_addlogin @v0"
@@ -1260,6 +1570,30 @@ mod tests {
             |n| format!("SELECT {}1", "password = ".repeat(n)),
             |n| format!("INSERT a ({}b) VALUES (1)", "password, ".repeat(n)),
             |n| format!("EXEC {}", "sp_password ".repeat(n)),
+            |n| {
+                let rows = "(1, 'x'), ".repeat(n);
+                format!(
+                    "MERGE t USING (VALUES {rows}(1, 'x')) AS s (Id, Password) ON 1 = 0 \
+                     WHEN MATCHED THEN UPDATE SET Password = s.Password;"
+                )
+            },
+            |n| "MERGE t USING (SELECT Password ".repeat(n),
+            |n| "MERGE t USING (VALUES (1, 'x')) AS s (Id, Password) ".repeat(n),
+            |n| {
+                let set = "Password = s.a, ".repeat(n);
+                format!(
+                    "MERGE t USING (SELECT 'x' AS a) AS s ON 1 = 0 WHEN MATCHED THEN UPDATE SET {set}b = 1;"
+                )
+            },
+            |n| {
+                let names = (0..n).map(|n| format!("Password{n}, ")).collect::<String>();
+                let values = (0..n).map(|n| format!("s.c{n}, ")).collect::<String>();
+                let given = (0..n).map(|n| format!("'x' AS c{n}, ")).collect::<String>();
+                format!(
+                    "MERGE t USING (SELECT {given}1 AS d) AS s ON 1 = 0 \
+                     WHEN NOT MATCHED THEN INSERT ({names}e) VALUES ({values}1);"
+                )
+            },
         ];
         for (at, script) in scripts.iter().enumerate() {
             let time = |n| {

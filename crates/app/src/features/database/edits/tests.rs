@@ -314,6 +314,27 @@ fn what_is_not_compared_is_told_before_running(cx: &mut TestAppContext) {
     type_over(cx, "database-cell-0-2", "Eva");
     let _own = review(cx, &dialed);
     assert!(shown(cx, "database-form-unchecked"));
+    assert!(!shown(cx, "database-form-unseen"));
+}
+
+#[gpui_kit::test]
+fn the_columns_that_were_not_in_the_result_are_told_before_running(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    ran(&view, cx, &mut server, SELECT);
+    click(cx, "database-edit");
+    let (_, mut own) = opened(&dialed);
+    own.answer(cx, [on("ventas")]);
+    let table = described("clientes");
+    reply(&mut own, cx, "describe_first_result_set", Ok(table));
+    let mut key = keys(&[Some("id")]);
+    key.push(vec![Some("U ".into()), None, Some("notas".into())]);
+    reply(&mut own, cx, "is_primary_key", Ok(key));
+    click(cx, "database-row-1");
+    press(cx, "delete");
+    let _own = review(cx, &dialed);
+    assert!(shown(cx, "database-form-unseen"));
+    assert!(!shown(cx, "database-form-unchecked"));
 }
 
 #[gpui_kit::test]

@@ -73,6 +73,15 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The script in the editor isn't whole: it doesn't have all the real data of {tables}" => {
             "El script del editor no está completo: le faltan datos reales de {tables}"
         }
+        "The script in {path} isn't whole: it lacks all or part of {tables}" => {
+            "El script de {path} no está completo: le falta todo o parte de {tables}"
+        }
+        "The script in the clipboard isn't whole: it lacks all or part of {tables}" => {
+            "El script del portapapeles no está completo: le falta todo o parte de {tables}"
+        }
+        "The script in the editor isn't whole: it lacks all or part of {tables}" => {
+            "El script del editor no está completo: le falta todo o parte de {tables}"
+        }
         "Not dropped first, as the script couldn't give them back: {names}" => {
             "No se eliminan primero, porque el script no podría devolverlos: {names}"
         }
@@ -100,6 +109,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "{name}: encrypted, or this login may not see its definition" => {
             "{name}: está cifrado, o este inicio de sesión no puede ver su definición"
+        }
+        "{name}: its definition creates {other}, as after sp_rename" => {
+            "{name}: su definición crea {other}, como ocurre después de sp_rename"
         }
         "{name}, without {part}" => "{name}, sin {part}",
         "The data of {name}: this login can't see one of its columns" => {

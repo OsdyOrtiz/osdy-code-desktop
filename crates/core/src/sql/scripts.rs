@@ -589,7 +589,7 @@ fn reopen_script(database: &str) -> String {
 /// Whether a batch goes to another database, or tried to: also when it is badly
 /// written, as the server then ran nothing of it.
 pub fn changes_database(batch: &str) -> bool {
-    let pieces = pieces(batch);
+    let mut pieces = pieces(batch);
     // A missing quote turns what is text and what isn't inside out.
     let broken = pieces.iter().any(|piece| {
         let next = batch[piece.end()..].chars().next();
@@ -602,12 +602,20 @@ pub fn changes_database(batch: &str) -> bool {
         let mut words = batch.split(|c| !is_word(c));
         return words.any(|word| word.eq_ignore_ascii_case("USE"));
     }
+    pieces.retain(|piece| piece.kind != Kind::Comment);
     let is_symbol = |at: usize, symbol| pieces.get(at).is_some_and(|piece| piece.symbol(symbol));
     let is_word = |at: usize, word| pieces.get(at).is_some_and(|piece| piece.is(word));
+    // Whether each open parenthesis is an `OPTION`'s.
+    let mut open = Vec::new();
     (0..pieces.len()).any(|at| {
+        if is_symbol(at, "(") {
+            open.push(at > 0 && is_word(at - 1, "OPTION"));
+        } else if is_symbol(at, ")") {
+            open.pop();
+        }
         // `OPTION (USE HINT('a'), USE PLAN N'…')`, and a column of a table.
-        let hint = is_word(at + 1, "HINT") && is_symbol(at + 2, "(")
-            || is_word(at + 1, "PLAN") && at > 0 && !is_symbol(at - 1, ";");
+        let hint = open.last() == Some(&true)
+            && (is_word(at + 1, "HINT") && is_symbol(at + 2, "(") || is_word(at + 1, "PLAN"));
         let column = at > 0 && is_symbol(at - 1, ".");
         pieces[at].is("USE") && !hint && !column
     })
@@ -1931,6 +1939,13 @@ ORDER BY s.login_name, s.session_id;"
             "USE N'x'",
             "USE hint",
             "SELECT (1 USE a",
+            // A hint is only one inside its clause.
+            "USE HINT('a')",
+            "SELECT 1 USE HINT('a')",
+            "SELECT (1) USE PLAN N'<a/>'",
+            "SELECT 1 USE PLAN",
+            "SELECT 1 OPTION (RECOMPILE) USE HINT('a')",
+            "SELECT f(USE HINT('a'))",
             // The missing quote hides it.
             "PRINT 'a; USE b",
             "PRINT 'it's' + 'a'; USE b; PRINT 'c'",
@@ -1943,6 +1958,7 @@ ORDER BY s.login_name, s.session_id;"
             "SELECT 1",
             "SELECT 'USE a', [use], \"use\" -- USE b\n/* USE c */",
             "SELECT * FROM t OPTION (USE HINT('a'), USE PLAN N'<a/>')",
+            "SELECT 1 option /* a */ (MAXDOP 1, /* b */ USE /* c */ HINT ('a', 'b'), USE PLAN N'x')",
             "SELECT a.use FROM a",
             "SELECT @use, #use, used",
             "SELECT 'a",

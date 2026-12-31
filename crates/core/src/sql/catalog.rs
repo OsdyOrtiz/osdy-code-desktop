@@ -15,7 +15,7 @@ use super::scripts::{
     set_login_enabled,
 };
 use super::table_script::{self, cell, data_type, flag, one_line, owner, type_columns, type_joins};
-use super::tokens::tokens;
+use super::tokens::{Kind as TokenKind, tokens};
 use super::{ident, literal, qualified};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -961,6 +961,37 @@ fn module(alter: bool, rows: &ResultSet) -> Option<String> {
         on(1),
         on(2)
     ))
+}
+
+/// What a module's definition creates, as it names it, with its schema when it
+/// has one. After `sp_rename` it isn't the module's own name.
+pub(super) fn created(definition: &str) -> Option<(Option<String>, String)> {
+    let tokens = tokens(definition);
+    let mut at = 1 + tokens.iter().position(|token| token.is("CREATE"))?;
+    if tokens.get(at)?.is("OR") {
+        at += 2;
+    }
+    const MODULES: &[&str] = &["PROC", "PROCEDURE", "VIEW", "FUNCTION", "TRIGGER"];
+    tokens.get(at).filter(|token| token.is_any(MODULES))?;
+    let name = |at: usize| {
+        let token = tokens.get(at)?;
+        match token.kind {
+            TokenKind::Word => Some(token.text.to_owned()),
+            TokenKind::Quoted => {
+                let inside = token.text.get(1..token.text.len() - 1)?;
+                Some(match token.text.starts_with('[') {
+                    true => inside.replace("]]", "]"),
+                    false => inside.replace("\"\"", "\""),
+                })
+            }
+            _ => None,
+        }
+    };
+    let first = name(at + 1)?;
+    match tokens.get(at + 2).is_some_and(|token| token.symbol(".")) {
+        true => Some((Some(first), name(at + 3)?)),
+        false => Some((None, first)),
+    }
 }
 
 /// The columns' names with their types, from the rows of [`Folder::Columns`].

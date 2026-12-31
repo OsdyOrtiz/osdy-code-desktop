@@ -446,6 +446,7 @@ fn what_is_not_in_the_script_is_in_view(cx: &mut TestAppContext) {
         played.answer(cx, part, Ok(set(rows)));
     }
     assert!(drawn(cx, "database-dump-left-out"));
+    assert!(drawn(cx, "database-dump-lacking") && !drawn(cx, "database-dump-whole"));
     form.read_with(cx, |form, _| {
         let whole = form.ended.as_ref().unwrap().how.as_ref().unwrap();
         assert!(whole.left_out[0].why == LeftOutWhy::Hidden);
@@ -564,6 +565,10 @@ fn what_is_left_out_is_said_in_the_apps_language() {
         (
             LeftOutWhy::Hidden,
             "[t]: está cifrado, o este inicio de sesión no puede ver su definición",
+        ),
+        (
+            LeftOutWhy::OtherName("[old]".into()),
+            "[t]: su definición crea [old], como ocurre después de sp_rename",
         ),
         (
             LeftOutWhy::Part("[FK] (FOREIGN KEY)".into()),

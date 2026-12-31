@@ -17,7 +17,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
-use super::catalog::{Folder, Kind, Node, Script, ScriptAs, folder_of};
+use super::catalog::{Folder, Kind, Node, Script, ScriptAs, created, folder_of};
 use super::results::ResultSet;
 use super::table_script::{self, cell, flag, one_line, part, union};
 use super::{ident, literal, qualified};
@@ -453,6 +453,9 @@ pub enum LeftOutWhy {
     Kind(Kind),
     /// Encrypted, or the login may not see its definition.
     Hidden,
+    /// Its definition creates this name, not its own: the script would drop one
+    /// and create the other.
+    OtherName(String),
     /// The table is there without this part, in SQL's words:
     /// `[FK] (FOREIGN KEY)`.
     Part(String),
@@ -473,6 +476,12 @@ impl fmt::Display for LeftOut {
                 f,
                 "{name}: encrypted, or this login may not see its definition"
             ),
+            LeftOutWhy::OtherName(other) => {
+                write!(
+                    f,
+                    "{name}: its definition creates {other}, as after sp_rename"
+                )
+            }
             LeftOutWhy::Part(part) => write!(f, "{name}: {part}"),
             LeftOutWhy::NoData(why) => write!(f, "the data of {name}: {why}"),
             LeftOutWhy::Masked(columns) => {
@@ -631,14 +640,16 @@ impl Dump {
         self.jobs.push_back(Job::End);
     }
 
-    /// Whoever finds [`END`] there has all of the data that was asked for.
+    /// Whoever finds [`END`] there has all that was asked for.
     fn end(&self) -> String {
-        let end = match self.without_data.as_slice() {
-            [] => END.to_owned(),
-            tables => format!(
-                "-- NOT WHOLE: it doesn't have all the real data of {}",
-                tables.join(", ")
-            ),
+        let lacking = self.lacking();
+        let names = lacking.join(", ");
+        let end = if lacking.is_empty() {
+            END.to_owned()
+        } else if lacking.len() == self.without_data.len() {
+            format!("-- NOT WHOLE: it doesn't have all the real data of {names}")
+        } else {
+            format!("-- NOT WHOLE: it lacks all or part of {names}")
         };
         format!("SET NOEXEC OFF;\nGO\n{end}\n")
     }
@@ -725,8 +736,12 @@ impl Dump {
             text.push_str(
                 "-- Never here: users, permissions, extended properties, triggers that weren't \
                  chosen, and of a table\n-- its masks, filegroups, compression, temporal history, NOT \
-                 FOR REPLICATION and other storage options.\n-- A module renamed with sp_rename has its old name.\n",
+                 FOR REPLICATION and other storage options.\n",
             );
+            // With the drops it isn't here, and is named with its reason.
+            if !plan.options.drop_existing {
+                text.push_str("-- A module renamed with sp_rename has its old name.\n");
+            }
         }
         if plan.data {
             text.push_str(if self.snapshot {
@@ -912,6 +927,21 @@ impl Dump {
     /// The tables whose data was asked for and isn't in the script.
     pub fn without_data(&self) -> &[String] {
         &self.without_data
+    }
+
+    /// [`without_data`](Self::without_data), and then what else was asked for
+    /// and isn't in the script, or not whole. Without them it is a whole one.
+    pub fn lacking(&self) -> Vec<String> {
+        let mut lacking = self.without_data.clone();
+        let mut named: HashSet<_> = lacking.iter().cloned().collect();
+        // The others have no data.
+        let left = self.left_out.iter();
+        for left in left.filter(|left| left.why != LeftOutWhy::OnlyData) {
+            if named.insert(left.name.clone()) {
+                lacking.push(left.name.clone());
+            }
+        }
+        lacking
     }
 
     /// What the script would have dropped first and doesn't, as it couldn't
@@ -1219,6 +1249,12 @@ impl Dump {
             text.push_str(&batches([parts.table].into_iter().chain(parts.indexes)));
             return text;
         }
+        if self.plan.options.drop_existing
+            && let Some(other) = other_name(node, rows)
+        {
+            self.kept.insert(at);
+            return self.leave_out(&title, LeftOutWhy::OtherName(other));
+        }
         let text = node.finish_as(ScriptAs::Create, rows);
         let own = text.as_deref();
         let Some(own) = own.and_then(|text| text.strip_prefix(&node.in_database(""))) else {
@@ -1235,6 +1271,31 @@ impl Dump {
         }
         text
     }
+}
+
+/// The name that a module's definition creates, when it isn't the module's.
+fn other_name(node: &Node, rows: &ResultSet) -> Option<String> {
+    let trigger = match node.kind() {
+        Kind::Trigger | Kind::DatabaseTrigger => true,
+        Kind::View | Kind::Procedure | Kind::Function => false,
+        _ => return None,
+    };
+    let definition = cell(rows.rows.first()?, 0)?;
+    let Some((schema, name)) = created(definition) else {
+        return Some("another name".into());
+    };
+    // Whatever their case: an `ALTER` can write another one than the name has.
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    let own_schema = match &schema {
+        Some(schema) => same(schema, &node.schema),
+        // A trigger is in its table's; the others, in that of who runs it.
+        None => trigger || node.schema == "dbo",
+    };
+    let named = match schema {
+        Some(schema) => qualified(&schema, &name),
+        None => ident(&name),
+    };
+    (!own_schema || !same(&name, &node.name)).then_some(named)
 }
 
 /// The order they are created in. Triggers go after the rows, or they would

@@ -45,6 +45,9 @@ pub struct Editable {
     pub columns: Vec<Column>,
     /// The primary key's, by their place in `columns`.
     key: Vec<usize>,
+    /// The table's columns that aren't in the result, where someone else's
+    /// change goes unnoticed. None when its `rowversion` is: that one tells.
+    unseen: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,21 +398,25 @@ fn table(described: &ResultSet) -> Result<[&str; 3], NotEditable> {
     }
 }
 
-/// Asks for the primary key of the table [`describe_query`]'s answer is about.
-/// Apart because it is in that table's database, which only the answer names.
+/// Asks for the primary key of the table [`describe_query`]'s answer is about,
+/// and then for its other columns that someone can write: not the calculated
+/// ones nor `rowversion` (189). Apart because it is in that table's database,
+/// which only the answer names.
 pub fn key_query(described: &ResultSet) -> Result<String, NotEditable> {
     let [database, schema, table] = table(described)?;
     let sys = format!("{}.sys", ident(database));
     Ok(format!(
-        "SELECT o.type, c.name
+        "SELECT o.type, CASE WHEN x.key_ordinal > 0 THEN c.name END AS key_name,
+    CASE WHEN x.key_ordinal IS NULL AND c.is_computed = 0 AND c.system_type_id <> 189
+        THEN c.name END AS other_name
 FROM {sys}.objects AS o
 JOIN {sys}.schemas AS s ON s.schema_id = o.schema_id
+LEFT JOIN {sys}.columns AS c ON c.object_id = o.object_id
 LEFT JOIN {sys}.indexes AS i ON i.object_id = o.object_id AND i.is_primary_key = 1
-LEFT JOIN {sys}.index_columns AS x
-    ON x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0
-LEFT JOIN {sys}.columns AS c ON c.object_id = x.object_id AND c.column_id = x.column_id
+LEFT JOIN {sys}.index_columns AS x ON x.object_id = i.object_id
+    AND x.index_id = i.index_id AND x.column_id = c.column_id AND x.key_ordinal > 0
 WHERE s.name = {} AND o.name = {}
-ORDER BY x.key_ordinal;",
+ORDER BY CASE WHEN x.key_ordinal > 0 THEN 0 ELSE 1 END, x.key_ordinal, c.column_id;",
         literal(schema),
         literal(table)
     ))
@@ -472,12 +479,24 @@ impl Editable {
         if let Some(at) = places.iter().find(inexact) {
             return Err(NotEditable::KeyNotExact(columns[*at].name.clone()));
         }
+        let version = |column: &Column| {
+            column.source.is_some() && matches!(&*column.declared, "timestamp" | "rowversion")
+        };
+        let unseen = if columns.iter().any(version) {
+            Vec::new()
+        } else {
+            let seen: HashSet<_> = columns.iter().filter_map(|c| c.source.as_deref()).collect();
+            let others = key.rows.iter().filter_map(|row| cell(row, 2));
+            let unseen = others.filter(|name| !seen.contains(name));
+            unseen.map(str::to_owned).collect()
+        };
         Ok(Self {
             database: database.to_owned(),
             schema: schema.to_owned(),
             table: name.to_owned(),
             columns,
             key: places,
+            unseen,
         })
     }
 
@@ -595,7 +614,13 @@ pub struct Script {
     /// The columns, with their types, that nobody changed here and where
     /// someone else's change would go unnoticed.
     pub unchecked: Vec<String>,
+    /// The table's columns that weren't in the result, for the same reason:
+    /// the rows that this changes or deletes may have other values there.
+    pub unseen: Vec<String>,
 }
+
+/// How many of [`Script::unseen`] are named; the rest are counted.
+pub const NAMED: usize = 5;
 
 /// The whole script, to read and then run: all of the changes or none.
 ///
@@ -608,7 +633,8 @@ pub struct Script {
 ///   all of its columns that someone writes, changed here or not. A column that
 ///   is changed here is always compared, or there is no script. The others
 ///   whose text can't be compared (`xml`, `sql_variant`, CLR types, a text that
-///   didn't come whole) aren't, and [`Script::unchecked`] names them.
+///   didn't come whole) aren't, and [`Script::unchecked`] names them, as
+///   [`Script::unseen`] does with the ones that weren't in the result.
 /// - `@@ROWCOUNT` is the statement's own even if the table has triggers: what
 ///   they run counts in their scope. A trigger may still send row counts and
 ///   results of its own, or an error that stops nothing: only [`WRITTEN`]
@@ -669,6 +695,23 @@ pub fn script(
             unchecked.join(", ")
         ));
     }
+    let unseen: Vec<_> = match counts.changed + counts.deleted {
+        0 => Vec::new(),
+        _ => {
+            let names = editable.unseen.iter();
+            names.map(|name| one_line(&ident(name))).collect()
+        }
+    };
+    if !unseen.is_empty() {
+        let more = match unseen.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        script.push_str(&format!(
+            "-- Not in the result, so not checked for changes someone else made: {}{more}.\n",
+            unseen[..unseen.len().min(NAMED)].join(", ")
+        ));
+    }
     script.push_str(BEGIN);
     script.push_str(&writer.statements);
     script.push_str(&format!(
@@ -678,6 +721,7 @@ pub fn script(
     Ok(Script {
         sql: script,
         unchecked,
+        unseen,
     })
 }
 
@@ -1135,6 +1179,9 @@ impl Kind {
                 Ok(literal(&format!("{moment}{sign}{hours:02}:{minutes:02}")))
             }
             Self::Guid => {
+                // As other programs copy it.
+                let bare = value.strip_prefix('{').and_then(|v| v.strip_suffix('}'));
+                let value = bare.unwrap_or(value);
                 let fits = |(at, b): (usize, u8)| match at {
                     8 | 13 | 18 | 23 => b == b'-',
                     _ => b.is_ascii_hexdigit(),
@@ -1462,15 +1509,17 @@ ORDER BY d.column_ordinal;"
         let described = set(vec![column("Id", "int", &[]), column("n", "int", &[])]);
         assert_eq!(
             key_query(&described).unwrap(),
-            "SELECT o.type, c.name
+            "SELECT o.type, CASE WHEN x.key_ordinal > 0 THEN c.name END AS key_name,
+    CASE WHEN x.key_ordinal IS NULL AND c.is_computed = 0 AND c.system_type_id <> 189
+        THEN c.name END AS other_name
 FROM [Sa]]les].sys.objects AS o
 JOIN [Sa]]les].sys.schemas AS s ON s.schema_id = o.schema_id
+LEFT JOIN [Sa]]les].sys.columns AS c ON c.object_id = o.object_id
 LEFT JOIN [Sa]]les].sys.indexes AS i ON i.object_id = o.object_id AND i.is_primary_key = 1
-LEFT JOIN [Sa]]les].sys.index_columns AS x
-    ON x.object_id = i.object_id AND x.index_id = i.index_id AND x.key_ordinal > 0
-LEFT JOIN [Sa]]les].sys.columns AS c ON c.object_id = x.object_id AND c.column_id = x.column_id
+LEFT JOIN [Sa]]les].sys.index_columns AS x ON x.object_id = i.object_id
+    AND x.index_id = i.index_id AND x.column_id = c.column_id AND x.key_ordinal > 0
 WHERE s.name = N'dbo' AND o.name = N'It''s'
-ORDER BY x.key_ordinal;"
+ORDER BY CASE WHEN x.key_ordinal > 0 THEN 0 ELSE 1 END, x.key_ordinal, c.column_id;"
         );
     }
 
@@ -1979,6 +2028,71 @@ WHERE [Id] = 1
     }
 
     #[test]
+    fn the_tables_columns_that_were_not_in_the_result_are_told() {
+        let described = |extra: Option<Vec<Cell>>| {
+            let mut columns = vec![column("Id", "int", &[]), column("a", "int", &[NULLS])];
+            columns.extend(extra);
+            set(columns)
+        };
+        let all = |others: &[&str]| {
+            let mut key = key(&["Id"]);
+            for name in others {
+                key.push(vec![Some("U ".into()), None, Some(name.to_string())]);
+            }
+            key
+        };
+        let told =
+            |described: ResultSet, key: ResultSet, change: &dyn Fn(&mut Changes, &ResultSet)| {
+                let editable = Editable::parse(&described, &key).unwrap();
+                let names: Vec<_> = editable.columns.iter().map(|c| &*c.name).collect();
+                let values = [Some("1"), Some("2"), Some("0x01")];
+                let original = result(&names, &[&values[..names.len()]]);
+                let mut changes = Changes::default();
+                change(&mut changes, &original);
+                let sql = script(&editable, &original, &changes).unwrap();
+                let line = sql.lines().find(|line| line.contains("Not in the result"));
+                line.map(str::to_owned)
+            };
+        let delete = |changes: &mut Changes, _: &ResultSet| changes.delete(Row::Shown(0));
+        let update = |changes: &mut Changes, original: &ResultSet| {
+            changes.set(original, Row::Shown(0), 1, Some("3".into()));
+        };
+        let add = |changes: &mut Changes, original: &ResultSet| {
+            let row = changes.add();
+            changes.set(original, row, 0, Some("7".into()));
+        };
+        let few = Some(
+            "-- Not in the result, so not checked for changes someone else made: [b], [c d]."
+                .into(),
+        );
+        for change in [&delete as &dyn Fn(&mut Changes, &ResultSet), &update] {
+            assert_eq!(told(described(None), all(&["a", "b", "c d"]), change), few);
+        }
+        assert_eq!(
+            told(
+                described(None),
+                all(&["b", "c", "d", "e", "f", "g", "h"]),
+                &delete
+            )
+            .unwrap(),
+            "-- Not in the result, so not checked for changes someone else made: \
+             [b], [c], [d], [e], [f] and 2 more."
+        );
+        // Everything is there, or nothing was there before.
+        assert_eq!(told(described(None), all(&["a"]), &delete), None);
+        assert_eq!(told(described(None), all(&["b"]), &add), None);
+        // It changes with any of them.
+        for declared in ["timestamp", "rowversion"] {
+            let version = column("v", declared, &[(UPDATEABLE, Some("0"))]);
+            assert_eq!(told(described(Some(version)), all(&["b"]), &delete), None);
+        }
+        // One of another table's isn't this row's.
+        let other = &[(TABLE, Some("b")), (UPDATEABLE, Some("0"))];
+        let other = column("v", "timestamp", other);
+        assert!(told(described(Some(other)), all(&["b"]), &delete).is_some());
+    }
+
+    #[test]
     fn a_key_finds_its_row_by_its_type() {
         let described = set(vec![
             column(
@@ -2204,6 +2318,26 @@ WHERE [Id] = 1
             (
                 "uniqueidentifier",
                 "6f9619ff-8b86-d011-b42d-00c04fc964ff'",
+                Err(Format),
+            ),
+            (
+                "uniqueidentifier",
+                "{6f9619ff-8b86-d011-b42d-00c04fc964ff}",
+                Ok("N'6f9619ff-8b86-d011-b42d-00c04fc964ff'"),
+            ),
+            (
+                "uniqueidentifier",
+                "{6f9619ff-8b86-d011-b42d-00c04fc964ff",
+                Err(Format),
+            ),
+            (
+                "uniqueidentifier",
+                "6f9619ff-8b86-d011-b42d-00c04fc964ff}",
+                Err(Format),
+            ),
+            (
+                "uniqueidentifier",
+                "{{6f9619ff-8b86-d011-b42d-00c04fc964ff}}",
                 Err(Format),
             ),
         ] {

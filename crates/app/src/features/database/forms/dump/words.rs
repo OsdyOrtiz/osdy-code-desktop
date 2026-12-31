@@ -12,6 +12,10 @@ pub(super) fn left_out(left: &LeftOut) -> String {
         LeftOutWhy::Hidden => {
             t("{name}: encrypted, or this login may not see its definition").into()
         }
+        LeftOutWhy::OtherName(other) => {
+            t("{name}: its definition creates {other}, as after sp_rename")
+                .replace("{other}", other)
+        }
         LeftOutWhy::Part(part) => t("{name}, without {part}").replace("{part}", part),
         LeftOutWhy::NoData(why) => no_data(why),
         LeftOutWhy::Masked(columns) => format!("{{name}}: {}", columns.join(", ")),

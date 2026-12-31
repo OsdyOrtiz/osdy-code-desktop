@@ -312,7 +312,7 @@ fn a_whole_database_goes_in_an_order_that_runs() {
             "CREATE v1",
             "CREATE tr\nGO\nDISABLE TRIGGER [dbo].[tr] ON [dbo].[a];\nGO\n",
             "CREATE watch\nGO\n",
-            "-- End of the script.\n",
+            "-- NOT WHOLE: it lacks all or part of [dbo].[tt]\n",
         ],
     );
     assert!(!text.contains("DISABLE TRIGGER [watch]"));
@@ -342,7 +342,12 @@ fn what_exists_is_dropped_only_if_asked_and_backwards() {
         &["foreign", "dbo", "o", "dbo", "o", "Own", "0", "0"],
     ];
     let answers = |sql: &str| match tables_answer(sql) {
-        _ if sql.contains("sql_modules") => set(&[&["CREATE x", "1", "1"]]),
+        _ if sql.contains("sql_modules") => {
+            let own = ["v", "tr", "w"].into_iter();
+            let mut own = own.filter(|name| sql.contains(&format!("N'{name}'")));
+            let text = format!("CREATE {}", definition(own.next().unwrap()));
+            set(&[&[&text, "1", "1"]])
+        }
         answer => answer,
     };
     assert!(
@@ -424,7 +429,7 @@ fn what_cannot_be_written_whole_is_not_dropped() {
         if sql.contains("sql_modules") {
             return match sql.contains("N'encrypted'") {
                 true => ResultSet::default(),
-                false => set(&[&["CREATE v", "1", "1"]]),
+                false => set(&[&["CREATE VIEW v", "1", "1"]]),
             };
         }
         match (is("t"), is("o")) {
@@ -465,7 +470,7 @@ fn what_cannot_be_written_whole_is_not_dropped() {
             "CONSTRAINT [FK_ot]",
             "IF OBJECT_ID(N'[dbo].[t]', N'U') IS NOT NULL\n    \
              -- Its existing rows aren't checked, as on the original.\nALTER TABLE [dbo].[t] WITH NOCHECK ADD CONSTRAINT [FK_ta]",
-            "CREATE v",
+            "CREATE VIEW v",
         ],
     );
     assert_eq!(
@@ -549,7 +554,7 @@ fn mixed(faults: usize, data: bool) -> (String, Dump) {
             let hidden = name == "tr" && has(8) || name == "v" && has(9);
             return match hidden {
                 true => ResultSet::default(),
-                false => set(&[&[&format!("CREATE {name}"), "1", "1"]]),
+                false => set(&[&[&format!("CREATE {}", definition(name)), "1", "1"]]),
             };
         }
         if is("t") {
@@ -584,7 +589,7 @@ fn gives_back(text: &str, case: &str) {
             let bare = name.rsplit('.').next().unwrap().trim_matches(['[', ']']);
             let made = match kind {
                 "TABLE" => made(&format!("CREATE TABLE {name} (")),
-                _ => after.contains(&format!("CREATE {bare}").as_str()),
+                _ => after.contains(&format!("CREATE {kind} {bare}").as_str()),
             };
             assert!(made, "{case}: {line}\n{text}");
             if kind == "TABLE" && text.contains("INSERT") {
@@ -610,7 +615,7 @@ fn nothing_is_dropped_that_the_script_does_not_give_back() {
                 assert!(!text.contains(&format!("INSERT INTO {name}")), "{text}");
             }
             let whole = text.ends_with(&format!("{END}\n"));
-            assert_eq!(whole, dump.without_data().is_empty(), "{text}");
+            assert_eq!(whole, dump.left_out().is_empty(), "{text}");
         }
     }
     let kept = |faults: usize| mixed(faults, true).1.kept();
@@ -667,19 +672,124 @@ fn a_script_without_data_that_was_asked_for_does_not_end_as_a_whole_one() {
     for (structure, data, without) in [
         (true, true, &["[dbo].[t]", "[dbo].[u]"][..]),
         (false, true, &["[dbo].[t]"]),
-        // Nobody asked for it.
-        (true, false, &[]),
     ] {
         let (text, dump) = written(plan(&[&t, &u], structure, data), &[], answers, one);
         assert_eq!(dump.without_data(), without);
-        let end = match without {
-            [] => format!("{END}\n"),
-            _ => format!(
-                "-- NOT WHOLE: it doesn't have all the real data of {}\n",
-                without.join(", ")
-            ),
-        };
+        let end = format!(
+            "-- NOT WHOLE: it doesn't have all the real data of {}\n",
+            without.join(", ")
+        );
         assert!(text.ends_with(&format!("GO\n{end}")), "{text}");
+    }
+    // Nobody asked for the data, but the second table isn't there either.
+    let (text, dump) = written(plan(&[&t, &u], true, false), &[], answers, one);
+    assert!(dump.without_data().is_empty());
+    let end = "GO\n-- NOT WHOLE: it lacks all or part of [dbo].[u]\n";
+    assert!(text.ends_with(end), "{text}");
+    // A view has no data to lack.
+    let view = object(Folder::Views, "dbo", "v");
+    let other = |_: &str| set(&[ID_DATA]);
+    let (text, _) = written(plan(&[&u, &view], false, true), &[], other, one);
+    assert!(text.ends_with(&format!("GO\n{END}\n")), "{text}");
+}
+
+/// What makes each module of these tests, after `CREATE`.
+fn definition(name: &str) -> String {
+    let kind = match name {
+        "f" => "FUNCTION",
+        "tr" | "w" => "TRIGGER",
+        _ => "VIEW",
+    };
+    format!("{kind} {name}")
+}
+
+#[test]
+fn a_module_that_makes_another_name_is_not_dropped() {
+    let table = object(Folder::Tables, "dbo", "t");
+    let trigger = item(&table, Folder::Triggers, &["ventas", "tr", "0"]);
+    let watch = item(&database(), Folder::DatabaseTriggers, &["NULL", "w", "0"]);
+    let views = [("dbo", "v"), ("ventas", "v"), ("ventas", "a]b\"c")];
+    let [v, sales, odd] = views.map(|(schema, name)| object(Folder::Views, schema, name));
+    let procedure = object(Folder::Procedures, "dbo", "p");
+    let run = |node: &Node, definition: &str, drop: bool| {
+        let mut plan = plan(&[node], true, false);
+        plan.options.drop_existing = drop;
+        written(plan, &[], |_| set(&[&[definition, "1", "1"]]), one)
+    };
+    for (node, definition) in [
+        (&v, "CREATE VIEW v AS SELECT 1"),
+        (
+            &v,
+            "/* CREATE VIEW x */ create or alter view [DBO] . \"V\" AS SELECT 1",
+        ),
+        (&sales, "CREATE VIEW Ventas.v AS SELECT 1"),
+        (&odd, "CREATE VIEW ventas.[a]]b\"c] AS SELECT 1"),
+        (&odd, "CREATE VIEW ventas.\"a]b\"\"c\" AS SELECT 1"),
+        (&procedure, "CREATE PROC p;1 AS SELECT 1"),
+        // A trigger goes with its table.
+        (
+            &trigger,
+            "CREATE TRIGGER tr ON ventas.t FOR INSERT AS RETURN",
+        ),
+        (
+            &watch,
+            "CREATE TRIGGER w ON DATABASE FOR DROP_TABLE AS RETURN",
+        ),
+    ] {
+        let (text, dump) = run(node, definition, true);
+        assert!(
+            text.contains("    DROP ") && dump.kept().is_empty(),
+            "{text}"
+        );
+        assert!(
+            text.contains(definition) && text.ends_with(&format!("{END}\n")),
+            "{text}"
+        );
+    }
+    for (node, definition, makes) in [
+        (&v, "CREATE VIEW dbo.old AS SELECT 1", "[dbo].[old]"),
+        (
+            &v,
+            "CREATE OR ALTER VIEW [ventas].[v] AS SELECT 1",
+            "[ventas].[v]",
+        ),
+        // Whose schema it takes depends on who runs it.
+        (&sales, "CREATE VIEW v AS SELECT 1", "[v]"),
+        (&procedure, "CREATE PROCEDURE old AS SELECT 1", "[old]"),
+        (
+            &trigger,
+            "CREATE TRIGGER old ON ventas.t FOR INSERT AS RETURN",
+            "[old]",
+        ),
+        (
+            &watch,
+            "CREATE TRIGGER old ON DATABASE FOR DROP_TABLE AS RETURN",
+            "[old]",
+        ),
+    ] {
+        let name = node.sql_name();
+        let (text, dump) = run(node, definition, true);
+        assert!(
+            !text.contains("    DROP ") && !text.contains(definition),
+            "{text}"
+        );
+        assert_eq!(dump.kept(), [&*name]);
+        let why = format!("{name}: its definition creates {makes}, as after sp_rename");
+        assert_eq!(said(&dump), [&*why]);
+        assert!(
+            text.contains(&format!("-- Not scripted: {why}\n")),
+            "{text}"
+        );
+        let end = format!("-- NOT WHOLE: it lacks all or part of {name}\n");
+        assert!(text.ends_with(&end), "{text}");
+        // Nothing is lost without the drops: it has its old name, as before.
+        let (text, dump) = run(node, definition, false);
+        assert!(
+            text.contains(definition) && dump.left_out().is_empty(),
+            "{text}"
+        );
+        assert!(text.contains("-- A module renamed with sp_rename has its old name.\n"));
+        assert!(text.ends_with(&format!("{END}\n")), "{text}");
     }
 }
 

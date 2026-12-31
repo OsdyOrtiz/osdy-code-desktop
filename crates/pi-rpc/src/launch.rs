@@ -299,6 +299,37 @@ fn launcher_only(args: &[String]) -> bool {
     true
 }
 
+/// What an isolated session doesn't inherit: variables that make Node or Pi
+/// load code, whatever the options say. Its [`LaunchSpec::env`] has them empty,
+/// and [`start_command`] takes those out.
+const NOT_INHERITED: [&str; 5] = [
+    // `--require` and `--import`, among others, run a file before Pi.
+    "NODE_OPTIONS",
+    // More folders to find modules in.
+    "NODE_PATH",
+    // The `package.json` that Pi reads as its own: it renames the variable of
+    // the agent folder, and the folders where Pi looks for things.
+    "PI_PACKAGE_DIR",
+    // Pi reads its extensions with jiti, which takes other files for the ones
+    // they import from these two.
+    "JITI_ALIAS",
+    "JITI_TSCONFIG_PATHS",
+];
+
+/// The process of `spec`, without its pipes.
+pub(crate) fn start_command(spec: &LaunchSpec) -> std::process::Command {
+    let mut command = command(&spec.program);
+    command.args(&spec.args).current_dir(&spec.cwd);
+    for (key, value) in &spec.env {
+        if value.is_empty() && NOT_INHERITED.contains(&key.as_str()) {
+            command.env_remove(key);
+        } else {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
 /// See [`LaunchSpec::isolated`].
 fn isolated_spec(
     launcher: PathBuf,
@@ -353,6 +384,8 @@ fn isolated_spec(
     spec.env
         .retain(|(key, _)| key != "GENTLE_SHELL_INTERACTIVE_HOST" && key != AGENT);
     spec.env.push((AGENT.into(), agent.into()));
+    let out = NOT_INHERITED.map(|name| (name.to_string(), OsString::new()));
+    spec.env.extend(out);
     // Its `--version` is Pi's: it must not be remembered as Gentle Shell's.
     spec.bundled = None;
     Ok(spec)
@@ -1646,10 +1679,29 @@ mod tests {
             spec.env,
             [
                 ("PATH".to_string(), "/usr/bin".into()),
-                ("PI_CODING_AGENT_DIR".to_string(), agent.into_os_string())
+                ("PI_CODING_AGENT_DIR".to_string(), agent.into_os_string()),
+                ("NODE_OPTIONS".to_string(), "".into()),
+                ("NODE_PATH".to_string(), "".into()),
+                ("PI_PACKAGE_DIR".to_string(), "".into()),
+                ("JITI_ALIAS".to_string(), "".into()),
+                ("JITI_TSCONFIG_PATHS".to_string(), "".into()),
             ]
         );
         assert_eq!(spec.cwd, Path::new("/data/chat"));
+        let changed = |spec: &LaunchSpec| {
+            let command = start_command(spec);
+            let all = command.get_envs();
+            let all = all.map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)));
+            all.collect::<BTreeMap<_, _>>()
+        };
+        let own = changed(&spec);
+        for name in NOT_INHERITED {
+            assert_eq!(own.get(OsStr::new(name)), Some(&None), "{name}");
+        }
+        // An ordinary one keeps what it inherits.
+        let ordinary = launch_spec("/gs".into(), Path::new("/w"), "/usr/bin".into(), None, &[]);
+        let ordinary = changed(&ordinary);
+        assert!(ordinary.len() == 2 && ordinary.values().all(Option::is_some));
         // Its `--version` is Pi's: it must not pass for Gentle Shell's, which is
         // remembered by its package.
         assert!(spec.bundled.is_none());

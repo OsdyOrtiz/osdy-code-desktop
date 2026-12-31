@@ -1423,6 +1423,26 @@ mod tests {
             listed.contains("moved.txt") && !listed.contains("app/"),
             "{listed}"
         );
+        // What was there keeps the rule when its name leads somewhere else now.
+        #[cfg(unix)]
+        for name in ["app/kept.txt", "app/new.txt"] {
+            use std::os::unix::fs::symlink;
+            let _ = std::fs::remove_file(root.join(name));
+            symlink("../plain.txt", root.join(name)).unwrap();
+            for mode in modes {
+                assert_eq!(patch(name, mode), "", "{name} {mode:?}");
+            }
+            let first = git::git(&root, &["rev-parse", "HEAD~1"]).unwrap();
+            let old = diff(&root, name, DiffMode::Commit, Some(first.trim()));
+            assert!(old.is_err(), "{name}");
+            // The whole folder too.
+            std::fs::rename(root.join("app"), root.join("app-was")).unwrap();
+            symlink("app-was", root.join("app")).unwrap();
+            let old = diff(&root, name, DiffMode::Commit, Some(first.trim()));
+            assert!(old.is_err(), "{name}, by a link");
+            std::fs::remove_file(root.join("app")).unwrap();
+            std::fs::rename(root.join("app-was"), root.join("app")).unwrap();
+        }
         write("moved.txt", "ours\n");
         assert!(patch("moved.txt", DiffMode::Unstaged).contains("ours"));
         // Its history stays its own once the folder is gone.

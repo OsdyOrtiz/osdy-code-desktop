@@ -601,9 +601,19 @@ impl Dumper {
                     });
             }
         };
-        let lacks = !whole.without_data.is_empty();
+        let lacks = !whole.lacking.is_empty();
+        let only_data = whole.lacking.len() == whole.without_data.len();
         let done = match (&ended.path, ended.place, lacks) {
             (Some(_), _, false) => "The script is whole in {path}",
+            (Some(_), _, true) if !only_data => {
+                "The script in {path} isn't whole: it lacks all or part of {tables}"
+            }
+            (None, Place::Clipboard, true) if !only_data => {
+                "The script in the clipboard isn't whole: it lacks all or part of {tables}"
+            }
+            (None, _, true) if !only_data => {
+                "The script in the editor isn't whole: it lacks all or part of {tables}"
+            }
             (Some(_), _, true) => {
                 "The script in {path} isn't whole: it doesn't have all the real data of {tables}"
             }
@@ -618,7 +628,7 @@ impl Dumper {
         };
         let path = ended.path.as_ref().map(|path| path.display().to_string());
         let done = t(done)
-            .replace("{tables}", &whole.without_data.join(", "))
+            .replace("{tables}", &whole.lacking.join(", "))
             .replace("{path}", &path.unwrap_or_default());
         let (selector, icon, tone) = match lacks {
             true => (

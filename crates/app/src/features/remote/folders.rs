@@ -104,10 +104,31 @@ pub(super) fn own(dir: &Path) {
     OWN.lock().unwrap().push(dir.to_owned());
 }
 
-/// Whether `path`, without links, is in the app's own data folder; what is
-/// gone, the folder too, where it was.
+/// Whether `path` is in the app's own data folder: without links, or as it is
+/// written, since what was there before may have the name of a link now. What is
+/// gone, the folder too, is where it was.
 pub(super) fn is_own(path: &Path) -> bool {
-    resolved(path).is_some_and(|path| own_dirs().any(|dir| path.starts_with(dir)))
+    let own: Vec<_> = own_dirs().collect();
+    let hidden = |path: PathBuf| own.iter().any(|dir| path.starts_with(dir));
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    let mut written = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => _ = written.pop(),
+            part => written.push(part),
+        }
+    }
+    // Any of its folders can be the link.
+    resolved(&path).is_some_and(hidden)
+        || written.ancestors().any(|there| {
+            let rest = written.strip_prefix(there).unwrap_or(Path::new(""));
+            there
+                .canonicalize()
+                .is_ok_and(|there| hidden(there.join(rest)))
+        })
 }
 
 fn visible(root: &Path, path: &Path, hidden_dirs: &[PathBuf]) -> bool {
@@ -434,6 +455,21 @@ mod tests {
             ("gone", false),
         ] {
             assert_eq!(is_own(&root.join(path)), own, "{path}");
+        }
+        // As written, and where it leads.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("app-notes"), root.join("app/out")).unwrap();
+            for (path, own) in [
+                ("app/out", true),
+                ("app/out/a.md", true),
+                ("app-notes/../app/out/a.md", true),
+                ("app/../app-notes/a.md", false),
+                ("app-notes/a.md", false),
+                ("chats/gone", true),
+            ] {
+                assert_eq!(is_own(&root.join(path)), own, "{path}");
+            }
         }
     }
 

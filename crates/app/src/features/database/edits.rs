@@ -556,6 +556,7 @@ impl DatabaseView {
         let page = RowChanges {
             script,
             unchecked: written.unchecked,
+            unseen: written.unseen,
             table: format!("{}.{}", editable.schema, editable.table),
             database: editable.database.clone(),
             counts: edits.changes.counts(),

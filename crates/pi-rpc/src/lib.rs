@@ -80,10 +80,8 @@ impl PiProcess {
     /// Spawn the backend and start the reader threads. `incoming` receives
     /// every event, UI request, stderr line and finally `Exited`.
     pub fn spawn(spec: &LaunchSpec) -> Result<(Arc<Self>, async_channel::Receiver<Incoming>)> {
-        let mut command = crate::command(&spec.program);
+        let mut command = launch::start_command(spec);
         command
-            .args(&spec.args)
-            .current_dir(&spec.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -94,9 +92,6 @@ impl PiProcess {
         {
             use std::os::unix::process::CommandExt as _;
             command.process_group(0);
-        }
-        for (key, value) in &spec.env {
-            command.env(key, value);
         }
         let mut child = command
             .spawn()

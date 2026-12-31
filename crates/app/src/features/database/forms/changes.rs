@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use gentle_core::sql::results::ResultSet;
-use gentle_core::sql::rows::Counts;
+use gentle_core::sql::rows::{Counts, NAMED};
 use gentle_core::sql::scripts::Secret;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,6 +22,8 @@ pub(in super::super) struct RowChanges {
     pub(in super::super) script: String,
     /// The columns where someone else's change wouldn't be noticed.
     pub(in super::super) unchecked: Vec<String>,
+    /// The table's columns that weren't in the result: the same.
+    pub(in super::super) unseen: Vec<String>,
     pub(in super::super) table: String,
     pub(in super::super) database: String,
     pub(in super::super) counts: Counts,
@@ -115,6 +117,18 @@ impl Page for RowChanges {
                 let text = text.replace("{columns}", &form.unchecked.join(", "));
                 fields.child(
                     line(text, ui::warning()).debug_selector(|| "database-form-unchecked".into()),
+                )
+            })
+            .when(!form.unseen.is_empty(), |fields| {
+                let mut columns = form.unseen[..form.unseen.len().min(NAMED)].join(", ");
+                if let Some(more @ 1..) = form.unseen.len().checked_sub(NAMED) {
+                    let more = t("…and {count} more").replace("{count}", &more.to_string());
+                    columns.push_str(&format!(" {more}"));
+                }
+                let text = t("Columns of the table that aren't in the result, so a change someone else made there isn't noticed: {columns}.");
+                let text = text.replace("{columns}", &columns);
+                fields.child(
+                    line(text, ui::warning()).debug_selector(|| "database-form-unseen".into()),
                 )
             })
     }

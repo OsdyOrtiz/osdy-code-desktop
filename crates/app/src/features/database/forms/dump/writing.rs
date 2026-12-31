@@ -48,6 +48,8 @@ pub(super) struct Whole {
     pub(super) left_out: Vec<LeftOut>,
     /// The tables whose data was asked for and isn't there.
     pub(super) without_data: Vec<String>,
+    /// Those, and what else was asked for and isn't there whole.
+    pub(super) lacking: Vec<String>,
     /// What isn't dropped first, as it wouldn't come back.
     pub(super) kept: Vec<String>,
     /// Unless it went to a file.
@@ -135,6 +137,7 @@ impl Job {
             tables,
             left_out: dump.left_out().to_vec(),
             without_data: dump.without_data().to_vec(),
+            lacking: dump.lacking(),
             kept: dump.kept(),
             text: None,
         })

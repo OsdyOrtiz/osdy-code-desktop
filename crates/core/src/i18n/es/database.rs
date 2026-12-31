@@ -351,6 +351,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Not compared with what you read, so a change someone else made there isn't noticed: {columns}." => {
             "No se comparan con lo que leíste, así que no se nota si alguien los cambió: {columns}."
         }
+        "Columns of the table that aren't in the result, so a change someone else made there isn't noticed: {columns}." => {
+            "Columnas de la tabla que no están en el resultado, así que no se nota si alguien las cambió: {columns}."
+        }
         "it's longer than the {count} characters it holds" => {
             "supera los {count} caracteres que admite"
         }
