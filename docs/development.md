@@ -19,7 +19,7 @@ Linux packages (Debian/Ubuntu), copied from CI:
 ```bash
 sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
-  libwebkit2gtk-4.1-dev libgtk-3-dev
+  libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev
 ```
 
 ## Workspace
@@ -117,7 +117,7 @@ The included Osdy Pal companions are Pi (`pi`), Lilo (`duodong`), Osdy Bit (`osd
 | `GENTLE_SHELL_GPUI_WAYLAND` | `platform/display.rs` (`gentle_core::display_server`) | Linux: any value but empty or `0` keeps the window on Wayland under a Wayland session instead of XWayland; the in-app browser then can't embed (see [Linux](#linux)). |
 | `HOME` / `USERPROFILE` | `home.rs` (`home_dir`), `dirs` | Base of all homes and, on macOS/Linux, of the data dir. |
 
-The app always passes `GENTLE_SHELL_INTERACTIVE_HOST=1` and the combined `PATH` to the backend (`LaunchSpec.env`), `OSDY_CODE_DESKTOP_INSTANCE` to agents on this computer, plus, for gentle-ai's managed install, the environment its supervisor would set (`docs/integrations.md`). The rest of the environment (provider keys, `GENTLE_SHELL_NO_AUTO_SETUP`, …) is inherited.
+The app always passes `GENTLE_SHELL_INTERACTIVE_HOST=1` and the combined `PATH` to the backend (`LaunchSpec.env`), `OSDY_CODE_DESKTOP_INSTANCE` to agents on this computer (the Database assistant gets neither of these two variables), plus, for gentle-ai's managed install, the environment its supervisor would set (`docs/integrations.md`). The rest of the environment (provider keys, `GENTLE_SHELL_NO_AUTO_SETUP`, …) is inherited.
 
 ### Child process PATH
 
@@ -375,7 +375,7 @@ Therefore: renaming an asset, changing the `SHA256SUMS` format or the binary nam
 
 - GPUI only applies the window icon on X11: `platform/icons.rs` (`window_icon`) scales it down to 128 px because of `_NET_WM_ICON` limits. `app_id` is `io.github.osdyortiz.osdy-code-desktop`, the same as `StartupWMClass` in `packaging/linux/io.github.osdyortiz.osdy-code-desktop.desktop`.
 - The built-in browser uses WebKitGTK as a child of the X11 window (`wry` with `x11`, `gtk`); Wayland has no child windows. So under a Wayland session with XWayland (`WAYLAND_DISPLAY` and `DISPLAY` both set) `app::run` starts GPUI on X11 with `Application::with_windowing`, given the session's environment without `WAYLAND_DISPLAY` (`platform/display.rs`, decided by `gentle_core::display_server::linux_window`), and `browser/linux.rs` limits GTK to its X11 backend (`gdk::set_allowed_backends`). The process environment is left alone, so terminals and agents still see `WAYLAND_DISPLAY`; programs GPUI launches (`open_url`, `xdg-open`) get the X11 environment. `GENTLE_SHELL_GPUI_WAYLAND=1` keeps the window on Wayland, and agent tabs then let Gentle Shell open the design canvas in the browser (`design_launch_env`). Costs of XWayland: fractional scaling can look soft where the compositor scales X11 apps itself, IME goes through XIM, no compositor blur behind the window (GPUI's X11 backend never asks for it).
-- At runtime `libwebkit2gtk-4.1-0` is required.
+- At runtime `libwebkit2gtk-4.1-0` and OpenSSL 3 (`libssl3`; the Database screen's TLS) are required. Windows / Active Directory sign-ins to SQL Server also load `libgssapi_krb5.so.2` (`libgssapi-krb5-2`) when used.
 
 ### Icons
 

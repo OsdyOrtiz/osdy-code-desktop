@@ -27,9 +27,9 @@ pub(super) fn list(root: &Path, path: &str) -> InventoryReply {
     if names.iter().any(|name| git_component(name)) {
         return not_found();
     }
-    let git_dirs = git_dirs(&root);
+    let hidden_dirs = hidden_dirs(&root);
     let mut dir = root.clone();
-    if !visible(&root, &dir, &git_dirs) {
+    if !visible(&root, &dir, &hidden_dirs) {
         return not_found();
     }
     for name in names {
@@ -37,17 +37,19 @@ pub(super) fn list(root: &Path, path: &str) -> InventoryReply {
             return not_found();
         }
         dir.push(name);
-        if canonical_inside(&root, &dir, &git_dirs).is_none() {
+        if canonical_inside(&root, &dir, &hidden_dirs).is_none() {
             return not_found();
         }
     }
-    let Some(dir) = canonical_inside(&root, &dir, &git_dirs) else {
+    let Some(dir) = canonical_inside(&root, &dir, &hidden_dirs) else {
         return not_found();
     };
     InventoryReply::Folder(Folder::bounded(
         list_dir(&dir, false)
             .into_iter()
-            .filter(|entry| !git_component(&entry.name) && visible(&root, &entry.path, &git_dirs))
+            .filter(|entry| {
+                !git_component(&entry.name) && visible(&root, &entry.path, &hidden_dirs)
+            })
             .map(|entry| Entry {
                 name: entry.name,
                 kind: if entry.is_dir { Kind::Dir } else { Kind::File },
@@ -65,25 +67,81 @@ fn git_component(name: &str) -> bool {
     name.eq_ignore_ascii_case(".git")
 }
 
-fn git_dirs(cwd: &Path) -> Vec<PathBuf> {
+/// What is never listed or read: the repository's Git folders and the app's.
+fn hidden_dirs(cwd: &Path) -> Vec<PathBuf> {
     [git::absolute_git_dir(cwd), git::common_dir(cwd)]
         .into_iter()
         .flatten()
         .filter_map(|dir| dir.canonicalize().ok())
+        .chain(own_dirs())
         .collect()
 }
 
-fn visible(root: &Path, path: &Path, git_dirs: &[PathBuf]) -> bool {
+/// The app's own data folder, resolved: phones get nothing of it by a path. It
+/// holds the database assistant's conversations, with the rows it was shown.
+pub(super) fn own_dirs() -> impl Iterator<Item = PathBuf> {
+    let dirs = crate::shared::data_dir::app().into_iter();
+    #[cfg(test)]
+    let dirs = dirs.chain(OWN.lock().unwrap().clone());
+    dirs.filter_map(|dir| resolved(&dir))
+}
+
+/// `path` without links, as far as it exists.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    path.ancestors().find_map(|there| {
+        let gone = path.strip_prefix(there).ok()?;
+        Some(there.canonicalize().ok()?.join(gone))
+    })
+}
+
+/// Folders that tests take for the app's.
+#[cfg(test)]
+static OWN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn own(dir: &Path) {
+    OWN.lock().unwrap().push(dir.to_owned());
+}
+
+/// Whether `path` is in the app's own data folder: without links, or as it is
+/// written, since what was there before may have the name of a link now. What is
+/// gone, the folder too, is where it was.
+pub(super) fn is_own(path: &Path) -> bool {
+    let own: Vec<_> = own_dirs().collect();
+    let hidden = |path: PathBuf| own.iter().any(|dir| path.starts_with(dir));
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    let mut written = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => _ = written.pop(),
+            part => written.push(part),
+        }
+    }
+    // Any of its folders can be the link.
+    resolved(&path).is_some_and(hidden)
+        || written.ancestors().any(|there| {
+            let rest = written.strip_prefix(there).unwrap_or(Path::new(""));
+            there
+                .canonicalize()
+                .is_ok_and(|there| hidden(there.join(rest)))
+        })
+}
+
+fn visible(root: &Path, path: &Path, hidden_dirs: &[PathBuf]) -> bool {
     path.strip_prefix(root).is_ok_and(|relative| {
         !relative
             .components()
             .any(|part| part.as_os_str().to_str().is_some_and(git_component))
-    }) && !git_dirs.iter().any(|git_dir| path.starts_with(git_dir))
+    }) && !hidden_dirs.iter().any(|hidden| path.starts_with(hidden))
 }
 
-fn canonical_inside(root: &Path, path: &Path, git_dirs: &[PathBuf]) -> Option<PathBuf> {
+fn canonical_inside(root: &Path, path: &Path, hidden_dirs: &[PathBuf]) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
-    visible(root, &path, git_dirs).then_some(path)
+    visible(root, &path, hidden_dirs).then_some(path)
 }
 
 pub(super) fn open_without_following_leaf(path: &Path) -> io::Result<File> {
@@ -114,8 +172,8 @@ pub(super) fn read(root: &Path, path: &str) -> InventoryReply {
     if names.iter().any(|name| git_component(name)) {
         return not_found();
     }
-    let git_dirs = git_dirs(&root);
-    let target_now = || file_target(&cwd, &root, &names, &git_dirs);
+    let hidden_dirs = hidden_dirs(&root);
+    let target_now = || file_target(&cwd, &root, &names, &hidden_dirs);
     let Some(target) = target_now() else {
         return not_found();
     };
@@ -144,8 +202,13 @@ pub(super) fn read(root: &Path, path: &str) -> InventoryReply {
     }
 }
 
-fn file_target(cwd: &Path, root: &Path, names: &[&str], git_dirs: &[PathBuf]) -> Option<PathBuf> {
-    if !visible(root, root, git_dirs) {
+fn file_target(
+    cwd: &Path,
+    root: &Path,
+    names: &[&str],
+    hidden_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if !visible(root, root, hidden_dirs) {
         return None;
     }
     let mut lexical = root.to_path_buf();
@@ -164,13 +227,13 @@ fn file_target(cwd: &Path, root: &Path, names: &[&str], git_dirs: &[PathBuf]) ->
         }
         lexical.push(name);
         resolved = resolve_target(cwd, root, resolved, Path::new(name), is_dir, &mut links)?;
-        if !visible(root, &resolved, git_dirs) {
+        if !visible(root, &resolved, hidden_dirs) {
             return None;
         }
     }
     // The filesystem must agree with the walk's resolved target, including
     // path semantics such as a link target ending in a directory separator.
-    let actual = canonical_inside(root, &lexical, git_dirs)?;
+    let actual = canonical_inside(root, &lexical, hidden_dirs)?;
     (actual == resolved && fs::metadata(&lexical).ok()?.is_file()).then_some(actual)
 }
 
@@ -325,6 +388,89 @@ mod tests {
             assert_eq!(listed(&root, path), not_found, "{path}");
         }
         assert_eq!(listed(&root.join("gone"), ""), not_found);
+    }
+
+    /// The data folder inside a project, as with `GENTLE_SHELL_GPUI_DATA_DIR` or
+    /// an agent in the person's own folder.
+    #[test]
+    fn nothing_of_the_apps_own_folder_reaches_a_phone() {
+        let root = FixtureFolder::new("list-dir-own");
+        fs::create_dir_all(root.join("app/database-agent/sessions")).unwrap();
+        fs::create_dir_all(root.join("app-notes")).unwrap();
+        for file in [
+            "app/settings.json",
+            "app/database-agent/sessions/a.jsonl",
+            "app-notes/a.md",
+        ] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+        #[cfg(unix)]
+        for (target, link) in [
+            ("app/database-agent", "chats"),
+            ("app/settings.json", "set.json"),
+        ] {
+            std::os::unix::fs::symlink(root.join(target), root.join(link)).unwrap();
+        }
+        let read_it = |root: &Path, path: &str| match read(root, path) {
+            InventoryReply::FilePreview(_) => "read".to_owned(),
+            InventoryReply::Error(code, _) => serde_json::to_value(code).unwrap().to_string(),
+            _ => panic!("unexpected reply"),
+        };
+        assert_eq!(read_it(&root, "app/settings.json"), "read");
+
+        super::own(&root.join("app"));
+        super::own(&root.join("later"));
+        let not_found = json!({"error":"not_found"});
+        for folder in [
+            "app",
+            "app/database-agent/sessions",
+            "chats",
+            "chats/sessions",
+        ] {
+            assert_eq!(listed(&root, folder), not_found, "{folder}");
+        }
+        for file in [
+            "app/settings.json",
+            "app/database-agent/sessions/a.jsonl",
+            "chats/sessions/a.jsonl",
+            "set.json",
+        ] {
+            assert_eq!(read_it(&root, file), "\"not_found\"", "{file}");
+        }
+        // An agent that works in there.
+        let inside = root.join("app/database-agent");
+        assert_eq!(listed(&inside, ""), not_found);
+        assert_eq!(read_it(&inside, "sessions/a.jsonl"), "\"not_found\"");
+
+        let names = listed(&root, "").to_string();
+        assert!(!names.contains("\"app\""), "{names}");
+        assert!(names.contains("app-notes"), "{names}");
+        assert_eq!(read_it(&root, "app-notes/a.md"), "read");
+        for (path, own) in [
+            ("app", true),
+            ("app/gone/file", true),
+            ("later/a/b", true),
+            ("later-not", false),
+            ("app-notes", false),
+            ("gone", false),
+        ] {
+            assert_eq!(is_own(&root.join(path)), own, "{path}");
+        }
+        // As written, and where it leads.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("app-notes"), root.join("app/out")).unwrap();
+            for (path, own) in [
+                ("app/out", true),
+                ("app/out/a.md", true),
+                ("app-notes/../app/out/a.md", true),
+                ("app/../app-notes/a.md", false),
+                ("app-notes/a.md", false),
+                ("chats/gone", true),
+            ] {
+                assert_eq!(is_own(&root.join(path)), own, "{path}");
+            }
+        }
     }
 
     #[test]

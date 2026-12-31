@@ -12,6 +12,10 @@ use sidebar_motion::ROW_GAP;
 /// The title bar's height; overlay screens open below it.
 pub(super) const TITLE_BAR_HEIGHT: f32 = 36.;
 
+/// Under this window width, in px at 100 %, "Projects | Database" are only
+/// icons.
+const PLACE_LABELS: f32 = 900.;
+
 /// Paint and clip the content inside the width allocated by the row.
 fn sidebar_surface(side: Side, content: impl IntoElement) -> Div {
     div()
@@ -223,6 +227,9 @@ impl Render for Workspace {
             cx.emit(WorkspaceEvent::ActivePaneChanged);
         }
         self.acknowledge_completion(window);
+        // In the workspace's place: the rows under the title bar aren't drawn,
+        // and what floats or docks over them waits.
+        let database = self.database.screen().cloned();
         let has_files_sidebar = self.sidebar.is_some();
         let has_workspace = self.current_space().is_some();
         let vertical_tabs = self.tabs_sidebar_visible();
@@ -242,8 +249,8 @@ impl Render for Workspace {
         let files_sidebar = self.sidebar.clone().filter(|_| files_width > 0.);
         // The dock can disappear without changing the user's visibility preference.
         if self.sidebar_visible
-            && files_sidebar.is_none()
-            && layout.overlay != Some(DockOverlay::Files)
+            && (database.is_some()
+                || (files_sidebar.is_none() && layout.overlay != Some(DockOverlay::Files)))
             && let Some(tree) = self
                 .sidebar
                 .clone()
@@ -255,6 +262,7 @@ impl Render for Workspace {
         // them, and swallow the pointer while a pane is dragged over them;
         // device cards stop capturing while covered.
         let covered = self.overlay.is_some()
+            || database.is_some()
             || window.has_active_dialog(cx)
             || window.has_active_sheet(cx)
             || cx.has_active_drag()
@@ -292,7 +300,8 @@ impl Render for Workspace {
                     .child(self.devices.clone()),
             ),
             None => None,
-        };
+        }
+        .filter(|_| database.is_none());
         let browser_surfaces = self.sync_web_views(
             covered,
             automatic_overlay,
@@ -406,6 +415,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_whats_new))
             .on_action(cx.listener(Self::on_open_workspaces))
             .on_action(cx.listener(Self::on_open_explorer))
+            .on_action(cx.listener(Self::on_open_database))
             .on_action(cx.listener(Self::on_close_overlay))
             .key_context("GentleWorkspace")
             .relative()
@@ -456,7 +466,11 @@ impl Render for Workspace {
                                             .w_0()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .when(has_workspace, |row| {
+                                            .child(self.render_place_switch(
+                                                window_px_at_100 < PLACE_LABELS,
+                                                cx,
+                                            ))
+                                            .when(has_workspace && database.is_none(), |row| {
                                                 row.on_mouse_down(
                                             MouseButton::Right,
                                             cx.listener(
@@ -472,23 +486,28 @@ impl Render for Workspace {
                                         )
                                         .child(self.render_workspace_chip(cx))
                                             })
-                                            .when(vertical_tabs, |row| {
+                                            .when(vertical_tabs && database.is_none(), |row| {
                                                 row.child(self.new_tab_button(
                                                     "title-new-tab",
                                                     None,
                                                     cx,
                                                 ))
                                             })
-                                            .when(has_workspace && !vertical_tabs, |row| {
-                                                row.child(
-                                                    div()
-                                                        .flex_none()
-                                                        .w(px(1.))
-                                                        .h(rems(14. / 16.))
-                                                        .bg(ui::border()),
-                                                )
-                                                .child(self.render_tabs(cx))
-                                            }),
+                                            .when(
+                                                has_workspace
+                                                    && !vertical_tabs
+                                                    && database.is_none(),
+                                                |row| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .w(px(1.))
+                                                            .h(rems(14. / 16.))
+                                                            .bg(ui::border()),
+                                                    )
+                                                    .child(self.render_tabs(cx))
+                                                },
+                                            ),
                                     )
                                     .child(
                                         h_flex()
@@ -503,7 +522,7 @@ impl Render for Workspace {
                                             // Tern keeps pane layout in the title bar, so
                                             // panes carry no header: one menu acts on the
                                             // focused pane, each entry with its shortcut.
-                                            .when(self.tab().is_some(), |d| {
+                                            .when(self.tab().is_some() && database.is_none(), |d| {
                                                 d.child(self.render_layout_menu(cx)).child(
                                                     div()
                                                         .w(px(1.))
@@ -576,9 +595,10 @@ impl Render for Workspace {
                                                 cx,
                                             ))
                                             .children(self.render_devices_button(
-                                                devices_docked
-                                                    || devices_floating
-                                                    || devices_overlay,
+                                                database.is_none()
+                                                    && (devices_docked
+                                                        || devices_floating
+                                                        || devices_overlay),
                                                 cx,
                                             ))
                                             .children(self.render_tray(cx))
@@ -669,8 +689,17 @@ impl Render for Workspace {
                             ),
                     ),
             )
-            .child(
-                h_flex()
+            .child(match &database {
+                Some(screen) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .px(rems(layout.outer_gaps / 2. / 16.))
+                    .pb_1p5()
+                    .child(
+                        AnyView::from(screen.clone())
+                            .cached(StyleRefinement::default().size_full()),
+                    ),
+                None => h_flex()
                     .flex_1()
                     .min_h_0()
                     .px(rems(layout.outer_gaps / 2. / 16.))
@@ -746,11 +775,13 @@ impl Render for Workspace {
                                 ),
                         )
                     }),
-            )
-            .children(floating_stages)
+            })
+            .children(floating_stages.into_iter().filter(|_| database.is_none()))
             .children(self.render_badge_picker(window, cx))
             .children(self.render_context_menu(cx))
-            .when(devices_floating, |root| root.child(self.devices.clone()))
+            .when(devices_floating && database.is_none(), |root| {
+                root.child(self.devices.clone())
+            })
             .children(browser_dock_drag)
             // Keep the live companion behind its studio so it can't intercept
             // preview or inspector input.
@@ -886,7 +917,13 @@ impl Workspace {
                         .when(open, |b| b.text_color(ui::petal()))
                         .tooltip(crate::shared::i18n::t("Devices: simulators and emulators"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.devices.update(cx, |panel, cx| panel.toggle(cx))
+                            // Hidden with the workspace, it isn't to be closed.
+                            let hidden = this.database.shown;
+                            this.show_projects(cx);
+                            this.devices.update(cx, |panel, cx| match hidden {
+                                true => panel.show(cx),
+                                false => panel.toggle(cx),
+                            })
                         })),
                 )
                 .into_any_element(),

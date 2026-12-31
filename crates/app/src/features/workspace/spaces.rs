@@ -214,6 +214,13 @@ impl Workspace {
         {
             return;
         }
+        self.show_projects(cx);
+        self.select_workspace(index, window, cx);
+    }
+
+    /// [`Self::switch_workspace`] without leaving the Database screen: what a
+    /// workspace deleted meanwhile leaves selected.
+    fn select_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popups(window, cx);
         // Selection belongs to the shown workspace; it does not survive a switch.
         self.clear_tab_selection(cx);
@@ -231,7 +238,7 @@ impl Workspace {
         }
         if !self.space().tabs.is_empty() {
             let active = self.space().active;
-            self.activate(active, window, cx);
+            self.select_tab(active, window, cx);
         } else {
             // An empty workspace has no pane to own the keyboard: keep the
             // root handle focused so the window-level shortcuts stay
@@ -428,7 +435,7 @@ impl Workspace {
         self.finish_workspace_rename(false, window, cx);
         if index == self.current && !self.choosing_workspace {
             let next = self.previous_workspace(index).unwrap_or(0);
-            self.switch_workspace(next, window, cx);
+            self.select_workspace(next, window, cx);
         }
         let space = self.spaces.remove(index);
         self.forget_closed_in(index);

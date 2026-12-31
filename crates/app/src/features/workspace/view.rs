@@ -1273,6 +1273,7 @@ mod tests {
                         agent_worktrees: HashMap::new(),
                         next_id: 0,
                         overlay: None,
+                        database: Default::default(),
                         web_shown: Default::default(),
                         sidebar: None,
                         sidebar_visible: false,

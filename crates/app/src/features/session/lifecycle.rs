@@ -487,6 +487,8 @@ impl SessionView {
         let env = self.launch_env(genui_mode, cx);
         let paired_browser = self.browser_tab.is_some();
         let canvas = self.canvas.clone();
+        let isolated = self.isolated.clone();
+        let executor = cx.background_executor().clone();
         // The backend chosen when the tab first started: a restart resumes
         // its conversation there, wherever new tabs go now.
         let runs_on = self.runs_on.clone();
@@ -502,8 +504,12 @@ impl SessionView {
                         .map(|file| (crate::features::canvas::AGENT_ENV.to_string(), file))
                         .into_iter()
                         .collect();
-                    let mut spec =
-                        crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
+                    let mut spec = match &isolated {
+                        Some(isolated) => isolated.launch(&runs_on, &cwd)?,
+                        None => {
+                            crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?
+                        }
+                    };
                     let resolved = std::time::Instant::now();
                     if let Some(path) = &resume {
                         // A conversation listed from this computer's view of the
@@ -528,6 +534,10 @@ impl SessionView {
                     ));
                     let (process, rx) = PiProcess::spawn(&spec)?;
                     spec.env.pop();
+                    // Nothing can be sent to it before this.
+                    if let Some(isolated) = &isolated {
+                        isolated.confirm(&rx, &executor).await?;
+                    }
                     let steps = (resolved, std::time::Instant::now());
                     anyhow::Ok((process, rx, spec, runs_on, steps, grant))
                 })
@@ -772,7 +782,8 @@ impl SessionView {
         let Some(backend) = &self.runs_on else {
             return;
         };
-        if !self.models.available.is_empty() {
+        // The other tabs' models may come from extensions it doesn't load.
+        if self.isolated.is_some() || !self.models.available.is_empty() {
             return;
         }
         let known = super::known_models::known(backend, cx);

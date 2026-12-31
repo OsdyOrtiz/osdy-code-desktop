@@ -439,11 +439,24 @@ pub struct PanelView {
     pub(super) live_env: Option<SharedEnv>,
     /// The session's subagents, for kanban cards with an `agentId`.
     pub(super) agents: Vec<AgentStatus>,
-    /// Shown by the app, not the agent (the todo list): nothing to edit or send.
+    /// Shown by the app, not the agent (the todo list, a database's tables):
+    /// nothing to edit or send.
     pub(super) read_only: bool,
 }
 
 impl EventEmitter<DiagramEvent> for PanelView {}
+
+/// What a panel made with [`PanelView::read_only_erd`] tells its owner, with
+/// the table's id. A press on a column counts as one on its table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableEvent {
+    /// The person selected another table than the one that was.
+    Selected(String),
+    /// Double-click, or Enter on the selection.
+    Opened(String),
+}
+
+impl EventEmitter<TableEvent> for PanelView {}
 
 impl PanelView {
     pub fn new(snapshot: &Snapshot, cx: &mut Context<Self>) -> Self {
@@ -485,6 +498,27 @@ impl PanelView {
             closed: false,
         };
         Self {
+            read_only: true,
+            ..Self::new(&snapshot, cx)
+        }
+    }
+
+    /// Tables to look at outside any conversation: they are moved, selected,
+    /// panned and zoomed but never edited, nothing is asked of an agent, and
+    /// the canvas fills the space it gets. Emits [`TableEvent`].
+    pub fn read_only_erd(erd: erd::Erd, cx: &mut Context<Self>) -> Self {
+        let snapshot = Snapshot {
+            id: "app:erd".into(),
+            version: 0,
+            kind: "erd".into(),
+            title: String::new(),
+            spec: Value::Null,
+            closed: false,
+        };
+        Self {
+            body: Some(Body::Erd(ErdState::new(erd))),
+            error: None,
+            expanded: true,
             read_only: true,
             ..Self::new(&snapshot, cx)
         }
@@ -653,6 +687,11 @@ impl PanelView {
             || matches!(&self.body, Some(Body::Checklist(s)) if s.edits.base().live.is_some())
     }
 
+    /// Outside a conversation ([`Self::read_only_erd`]): only the canvas.
+    fn standalone(&self) -> bool {
+        self.read_only && matches!(self.body, Some(Body::Erd(_)))
+    }
+
     fn pending(&self) -> usize {
         self.body.as_ref().map_or(0, Body::pending)
     }
@@ -732,7 +771,7 @@ impl PanelView {
         }
         match keystroke.key.as_str() {
             "z" if keystroke.modifiers.secondary(cx) && !keystroke.modifiers.shift => self.undo(cx),
-            "escape" if self.expanded => cx.emit(DiagramEvent::Collapse),
+            "escape" if self.expanded && !self.standalone() => cx.emit(DiagramEvent::Collapse),
             _ => return,
         }
         cx.stop_propagation();
@@ -1137,10 +1176,14 @@ impl Render for PanelView {
         self.glides.tick(window, cx);
         self.live_drawn(window, cx);
         let body = self.render_body(window, cx);
-        v_flex()
+        let panel = v_flex()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
-            .size_full()
+            .size_full();
+        if self.standalone() {
+            return panel.child(body);
+        }
+        panel
             .rounded_xl()
             .bg(ui::surface())
             .border_1()

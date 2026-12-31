@@ -272,6 +272,8 @@ fn bind_keys(cx: &mut App) {
             Some(session::CONTEXT),
         ),
         KeyBinding::new(key!("n"), session::NewSession, Some(session::CONTEXT)),
+        // ⌘⇧D, or Ctrl+Shift+D, splits.
+        KeyBinding::new(key!("shift-l"), workspace::OpenDatabase, None),
         KeyBinding::new(key!("k"), workspace::OpenPalette, None),
         KeyBinding::new(key!("o"), workspace::OpenExplorer, None),
         KeyBinding::new(workspaces, workspace::OpenWorkspaces, None),
@@ -287,6 +289,7 @@ fn bind_keys(cx: &mut App) {
     ]);
     files::FileView::bind_keys(cx);
     crate::features::canvas::bind_keys(cx);
+    crate::features::database::bind_keys(cx);
 }
 
 pub(crate) fn set_menus(cx: &mut App) {
@@ -309,6 +312,7 @@ pub(crate) fn set_menus(cx: &mut App) {
                 MenuItem::action(t("Reopen Closed Pane"), ReopenClosed),
                 MenuItem::separator(),
                 MenuItem::action(t("Toggle Sidebar"), ToggleSidebar),
+                MenuItem::action(t("Database"), workspace::OpenDatabase),
                 MenuItem::action(t("Configuration…"), workspace::OpenSettings),
                 MenuItem::action(t("Osdy Pal"), workspace::OpenOsdyPal),
                 MenuItem::separator(),

@@ -58,6 +58,8 @@ pub enum PaletteAction {
     NewWorktree,
     NewTerminalTab,
     NewCanvasTab,
+    /// The window's Database screen.
+    Database,
     NewBrowserTab,
     Office,
     /// An empty browser card, shown at once.

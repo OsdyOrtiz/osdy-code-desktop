@@ -6,6 +6,30 @@ use super::*;
 use crate::features::remote::{root_workspace, workspace_windows};
 use gpui_kit::base::Root;
 
+/// What a palette command changes inside a workspace, where it must be seen:
+/// the rest opens a screen or asks something over either place, or goes to a
+/// tab by itself.
+fn acts_on_workspace(action: &PaletteAction) -> bool {
+    matches!(
+        action,
+        PaletteAction::Agents
+            | PaletteAction::SessionProfile
+            | PaletteAction::NewSession
+            | PaletteAction::Command(_)
+            | PaletteAction::Screen(Screen::Agents | Screen::Jobs)
+            | PaletteAction::Devices
+            | PaletteAction::NewTab
+            | PaletteAction::NewBrowserCard
+            | PaletteAction::BrowserCard { .. }
+            | PaletteAction::TilePane
+            | PaletteAction::SplitRight
+            | PaletteAction::SplitDown
+            | PaletteAction::ClosePane
+            | PaletteAction::ToggleSidebar
+            | PaletteAction::SetTabLayout(_)
+    )
+}
+
 impl Workspace {
     // ── Screens ─────────────────────────────────────────────────────────────
 
@@ -105,6 +129,9 @@ impl Workspace {
         if needs_agent {
             self.ensure_agent_built(window, cx);
         }
+        if acts_on_workspace(&action) {
+            self.show_projects(cx);
+        }
         let tab = self.active_session();
         match action {
             PaletteAction::Providers => self.open_providers(window, cx),
@@ -126,6 +153,7 @@ impl Workspace {
                     });
                 }
             }
+            PaletteAction::Database => self.show_database(window, cx),
             PaletteAction::Usage => self.open_usage(window, cx),
             PaletteAction::OsdyPal => self.open_osdy_pal(window, cx),
             PaletteAction::WhatsNew => self.open_whats_new(window, cx),

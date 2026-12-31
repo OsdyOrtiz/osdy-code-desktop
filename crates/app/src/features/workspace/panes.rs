@@ -1007,7 +1007,15 @@ impl Workspace {
         self.normalize_browser_tab(space_index, tab_index);
     }
 
+    /// Show tab `index` of the shown workspace.
     pub(super) fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_projects(cx);
+        self.select_tab(index, window, cx);
+    }
+
+    /// [`Self::activate`] without leaving the Database screen: what a tab that
+    /// closes by itself leaves selected.
+    pub(super) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let space_index = self.current;
         let Some(space) = self.current_space_mut() else {
             return;
@@ -1231,9 +1239,12 @@ impl Workspace {
 
     /// Focus the active tab's focused pane, or the workspace's own root
     /// handle when there is no pane (an empty workspace): the root handle is
-    /// what keeps the window-level shortcuts reachable there.
+    /// what keeps the window-level shortcuts reachable there. While the Database
+    /// screen shows, what it shows.
     pub(super) fn focus_active(&self, window: &mut Window, cx: &mut App) {
-        if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
+        if let Some(screen) = self.database.screen() {
+            screen.update(cx, |screen, cx| screen.focus_content(window, cx));
+        } else if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
             pane.item.focus.focus(window, cx);
         } else {
             self.focus.focus(window, cx);
@@ -1241,6 +1252,7 @@ impl Workspace {
     }
 
     pub(super) fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_projects(cx);
         if let Some(tab) = self.tab_mut()
             && tab.state.contains(&pane)
         {
@@ -1253,7 +1265,7 @@ impl Workspace {
 
     /// The selected pane is only being viewed in an active, uncovered workspace.
     fn viewed_pane(&self, window: &Window) -> Option<PaneId> {
-        if window.is_window_active() && self.overlay.is_none() {
+        if window.is_window_active() && self.overlay.is_none() && !self.database.shown {
             self.focused_pane()
         } else {
             None
@@ -1995,7 +2007,7 @@ impl Workspace {
             self.announce_close(window, cx);
         }
         if space == self.current && !self.space().tabs.is_empty() {
-            self.activate(self.space().active, window, cx);
+            self.select_tab(self.space().active, window, cx);
         } else {
             // Closing the last tab leaves an empty workspace with no pane to
             // own the keyboard: keep the root handle focused so the

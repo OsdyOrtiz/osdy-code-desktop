@@ -91,6 +91,44 @@ pub struct LaunchSpec {
 }
 
 impl LaunchSpec {
+    /// The RPC launch in `cwd` of a session that has only `tools`, from
+    /// `extension`: without the app's instructions and extensions, the user's
+    /// extensions, MCP servers, skills, templates or instruction files. Its
+    /// conversations stay in `sessions`, out of Gentle Shell's own list.
+    ///
+    /// It is Pi's own command, from the same install: Gentle Shell's launcher
+    /// adds extensions by itself (`-e`), which Pi loads even with
+    /// `--no-extensions`. The agent folder is the one the launcher would give
+    /// Pi, with its models and sign-ins. It fails rather than start one that
+    /// would load more, or when that install can't be told.
+    pub fn isolated(
+        cwd: &Path,
+        tools: &[&str],
+        extension: &Path,
+        sessions: &Path,
+    ) -> Result<LaunchSpec> {
+        if !launcher_only(&extra_args()) {
+            return Err(anyhow!(
+                "GENTLE_SHELL_ARGS has options this session can't follow: only --link, --isolated \
+                 and --home <dir> can be there."
+            ));
+        }
+        let launcher = resolve_launcher(cwd)?;
+        let agent = managed_install(&launcher)
+            .map_or_else(crate::home::own_homes, |managed| managed.homes())
+            .agent;
+        let path = search_path();
+        isolated_spec(launcher, cwd, path, &agent, tools, extension, sessions)
+    }
+
+    /// The Node this install runs on: its own, or else the PATH's.
+    pub(crate) fn node(&self) -> Result<PathBuf> {
+        match &self.bundled {
+            Some(bundled) => Ok(bundled.node.clone()),
+            None => resolve_node(&self.cwd),
+        }
+    }
+
     /// `gentle-shell <sub…>` as this install runs it: the same program and
     /// the arguments that precede Pi's (launcher options from
     /// `GENTLE_SHELL_ARGS`, or a managed install's entry script), in `cwd`
@@ -215,16 +253,7 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 /// the child gets the same PATH so the launcher's `#!/usr/bin/env node`
 /// resolves. gentle-ai's managed install starts its own Node instead.
 pub fn resolve_backend(cwd: &Path) -> Result<LaunchSpec> {
-    let launcher = match chosen_launcher() {
-        Some(launcher) => launcher,
-        None => find_on_path(|path| which::which_in("gentle-shell", Some(path), cwd).ok())
-            .ok_or_else(|| {
-                anyhow!(
-                    "gentle-shell was not found on your PATH.\n\
-                     Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
-                )
-            })?,
-    };
+    let launcher = resolve_launcher(cwd)?;
     let path = search_path();
     let prompt = SYSTEM_PROMPT
         .lock()
@@ -238,6 +267,128 @@ pub fn resolve_backend(cwd: &Path) -> Result<LaunchSpec> {
         prompt.as_deref(),
         &extensions,
     ))
+}
+
+fn resolve_launcher(cwd: &Path) -> Result<PathBuf> {
+    match chosen_launcher() {
+        Some(launcher) => Ok(launcher),
+        None => find_on_path(|path| which::which_in("gentle-shell", Some(path), cwd).ok())
+            .ok_or_else(|| {
+                anyhow!(
+                    "gentle-shell was not found on your PATH.\n\
+                     Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
+                )
+            }),
+    }
+}
+
+/// Whether `args` are only options of the launcher, not Pi's, in the forms
+/// that [`crate::home::own_homes`] reads.
+fn launcher_only(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let known = match arg.as_str() {
+            "--link" | "--isolated" => true,
+            "--home" => args.next().is_some(),
+            _ => false,
+        };
+        if !known {
+            return false;
+        }
+    }
+    true
+}
+
+/// What an isolated session doesn't inherit: variables that make Node or Pi
+/// load code, whatever the options say. Its [`LaunchSpec::env`] has them empty,
+/// and [`start_command`] takes those out.
+const NOT_INHERITED: [&str; 5] = [
+    // `--require` and `--import`, among others, run a file before Pi.
+    "NODE_OPTIONS",
+    // More folders to find modules in.
+    "NODE_PATH",
+    // The `package.json` that Pi reads as its own: it renames the variable of
+    // the agent folder, and the folders where Pi looks for things.
+    "PI_PACKAGE_DIR",
+    // Pi reads its extensions with jiti, which takes other files for the ones
+    // they import from these two.
+    "JITI_ALIAS",
+    "JITI_TSCONFIG_PATHS",
+];
+
+/// The process of `spec`, without its pipes.
+pub(crate) fn start_command(spec: &LaunchSpec) -> std::process::Command {
+    let mut command = command(&spec.program);
+    command.args(&spec.args).current_dir(&spec.cwd);
+    for (key, value) in &spec.env {
+        if value.is_empty() && NOT_INHERITED.contains(&key.as_str()) {
+            command.env_remove(key);
+        } else {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
+/// See [`LaunchSpec::isolated`].
+fn isolated_spec(
+    launcher: PathBuf,
+    cwd: &Path,
+    path: OsString,
+    agent: &Path,
+    tools: &[&str],
+    extension: &Path,
+    sessions: &Path,
+) -> Result<LaunchSpec> {
+    // Pi would make a missing one, without models or sign-ins; a relative one
+    // is relative to each tab's folder.
+    if !agent.is_absolute() || !agent.is_dir() {
+        return Err(anyhow!(
+            "Gentle Shell's agent folder ({}) isn't there. Open an agent once, so that Gentle Shell \
+             sets it up, and try again.",
+            agent.display()
+        ));
+    }
+    let mut spec = launch_spec(launcher, cwd, path, None, &[]);
+    spec.args = vec![crate::home::pi_cli(&spec)?.to_string_lossy().into_owned()];
+    spec.program = spec.node()?;
+    // Even with `--no-extensions` Pi installs the packages missing from the
+    // person's settings, running their scripts: `--offline` stops that, and
+    // its own catalog downloads, but not the provider. Without the two empty prompts it would read
+    // `SYSTEM.md` and `APPEND_SYSTEM.md`.
+    spec.args.extend(
+        [
+            "--mode",
+            "rpc",
+            "--offline",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--system-prompt",
+            "",
+            "--append-system-prompt",
+            "",
+            "--tools",
+        ]
+        .map(str::to_string),
+    );
+    spec.args.push(tools.join(","));
+    for (flag, path) in [("--extension", extension), ("--session-dir", sessions)] {
+        spec.args.push(flag.to_string());
+        spec.args.push(path.to_string_lossy().into_owned());
+    }
+    // The first turns on questions and helpers, which this session doesn't have.
+    const AGENT: &str = "PI_CODING_AGENT_DIR";
+    spec.env
+        .retain(|(key, _)| key != "GENTLE_SHELL_INTERACTIVE_HOST" && key != AGENT);
+    spec.env.push((AGENT.into(), agent.into()));
+    let out = NOT_INHERITED.map(|name| (name.to_string(), OsString::new()));
+    spec.env.extend(out);
+    // Its `--version` is Pi's: it must not be remembered as Gentle Shell's.
+    spec.bundled = None;
+    Ok(spec)
 }
 
 /// The RPC launch of `gentle-shell` in another environment (a WSL distro, a
@@ -1411,6 +1562,211 @@ mod tests {
         assert_eq!(split_args("--home='/a b'"), ["--home=/a b"]);
         assert_eq!(split_args(r#"--x """#), ["--x", ""]);
         assert!(split_args("   ").is_empty());
+    }
+
+    /// What an ordinary tab starts with, written out: isolated sessions share
+    /// its code and must not change it.
+    #[test]
+    fn an_ordinary_launch_stays_the_same() {
+        let launcher = PathBuf::from("/opt/gs/gentle-shell");
+        let ordinary = launch_spec(
+            launcher.clone(),
+            Path::new("/w"),
+            "/usr/bin".into(),
+            Some(Path::new("/app/prompt.md")),
+            &["/app/a.ts".into(), "/app/b.ts".into()],
+        );
+        assert_eq!(
+            ordinary.args,
+            [
+                "--mode",
+                "rpc",
+                "--append-system-prompt",
+                "/app/prompt.md",
+                "--extension",
+                "/app/a.ts",
+                "--extension",
+                "/app/b.ts"
+            ]
+        );
+        assert_eq!(
+            ordinary.env,
+            [
+                ("GENTLE_SHELL_INTERACTIVE_HOST".to_string(), "1".into()),
+                ("PATH".to_string(), "/usr/bin".into())
+            ]
+        );
+        assert_eq!(
+            (ordinary.program, ordinary.cwd),
+            (launcher.clone(), "/w".into())
+        );
+    }
+
+    /// A self-contained install, with its Pi and an agent folder.
+    fn install(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("pi-rpc-iso-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (file, text) in [
+            (
+                "bin/gentle-shell",
+                "#!/bin/sh\n# gentle-shell bundled launcher (generated; do not edit)\n\
+                 exec '/p/runtime/node-24.21.0/bin/node' '/p/current/node_modules/gentle-pi/bin/gentle-shell.mjs' \"$@\"\n",
+            ),
+            ("runtime/node-24.21.0/bin/node", ""),
+            ("current/node_modules/gentle-pi/package.json", "{}"),
+            (&format!("{PI}/dist/index.js"), ""),
+            (&format!("{PI}/dist/bundle/cli.js"), ""),
+            (
+                &format!("{PI}/package.json"),
+                r#"{"name":"@earendil-works/pi-coding-agent","version":"1.10.0","bin":{"pi":"dist/bundle/cli.js"}}"#,
+            ),
+            ("agent/settings.json", "{}"),
+        ] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        root
+    }
+
+    const PI: &str = "current/node_modules/@earendil-works/pi-coding-agent";
+
+    fn isolated_in(root: &Path, agent: &Path) -> Result<LaunchSpec> {
+        isolated_spec(
+            root.join("bin/gentle-shell"),
+            Path::new("/data/chat"),
+            "/usr/bin".into(),
+            agent,
+            &["one", "two"],
+            Path::new("/app/only.ts"),
+            Path::new("/data/chat/sessions"),
+        )
+    }
+
+    /// The launcher adds extensions of its own, whatever its options say.
+    #[test]
+    fn an_isolated_session_is_pi_itself_with_the_launchers_agent_folder() {
+        let root = install("pi");
+        let agent = root.join("agent");
+        let spec = isolated_in(&root, &agent).unwrap();
+        assert_eq!(spec.program, root.join("runtime/node-24.21.0/bin/node"));
+        let cli = root.join(PI).join("dist/bundle/cli.js");
+        assert_eq!(
+            spec.args,
+            [
+                &*cli.to_string_lossy(),
+                "--mode",
+                "rpc",
+                "--offline",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-context-files",
+                "--system-prompt",
+                "",
+                "--append-system-prompt",
+                "",
+                "--tools",
+                "one,two",
+                "--extension",
+                "/app/only.ts",
+                "--session-dir",
+                "/data/chat/sessions"
+            ]
+        );
+        assert_eq!(
+            spec.env,
+            [
+                ("PATH".to_string(), "/usr/bin".into()),
+                ("PI_CODING_AGENT_DIR".to_string(), agent.into_os_string()),
+                ("NODE_OPTIONS".to_string(), "".into()),
+                ("NODE_PATH".to_string(), "".into()),
+                ("PI_PACKAGE_DIR".to_string(), "".into()),
+                ("JITI_ALIAS".to_string(), "".into()),
+                ("JITI_TSCONFIG_PATHS".to_string(), "".into()),
+            ]
+        );
+        assert_eq!(spec.cwd, Path::new("/data/chat"));
+        let changed = |spec: &LaunchSpec| {
+            let command = start_command(spec);
+            let all = command.get_envs();
+            let all = all.map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)));
+            all.collect::<BTreeMap<_, _>>()
+        };
+        let own = changed(&spec);
+        for name in NOT_INHERITED {
+            assert_eq!(own.get(OsStr::new(name)), Some(&None), "{name}");
+        }
+        // An ordinary one keeps what it inherits.
+        let ordinary = launch_spec("/gs".into(), Path::new("/w"), "/usr/bin".into(), None, &[]);
+        let ordinary = changed(&ordinary);
+        assert!(ordinary.len() == 2 && ordinary.values().all(Option::is_some));
+        // Its `--version` is Pi's: it must not pass for Gentle Shell's, which is
+        // remembered by its package.
+        assert!(spec.bundled.is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_isolated_session_never_falls_back_to_the_launcher() {
+        let root = install("refused");
+        let agent = root.join("agent");
+        let why = |agent: &Path| isolated_in(&root, agent).unwrap_err().to_string();
+        assert!(why(&root.join("missing")).contains("agent folder"));
+        assert!(why(Path::new("agent")).contains("agent folder"));
+        // Another Pi than the one it was written for.
+        let manifest = root.join(PI).join("package.json");
+        for text in [
+            r#"{"name":"other","bin":{"pi":"dist/bundle/cli.js"}}"#,
+            r#"{"name":"@earendil-works/pi-coding-agent"}"#,
+            r#"{"name":"@earendil-works/pi-coding-agent","bin":{"pi":"gone.js"}}"#,
+            "",
+        ] {
+            std::fs::write(&manifest, text).unwrap();
+            assert!(why(&agent).contains("Pi's own command"), "{text}");
+        }
+        // One it wasn't checked with may not know an option, or not say so.
+        let version = |version: &str| {
+            let text = format!(
+                r#"{{"name":"@earendil-works/pi-coding-agent",{version}"bin":{{"pi":"dist/bundle/cli.js"}}}}"#
+            );
+            std::fs::write(&manifest, text).unwrap();
+            isolated_in(&root, &agent).map_err(|error| error.to_string())
+        };
+        for old in ["1.9.9", "0.99.0", "1.10", "next", "1.10.0-beta.1"] {
+            let why = version(&format!(r#""version":"{old}","#)).unwrap_err();
+            assert!(why.contains(old) && why.contains("1.10.0"), "{why}");
+        }
+        assert!(version("").is_err());
+        for new in ["1.10.0", "1.11.2", "2.0.0", "1.12.0-beta.1"] {
+            assert!(version(&format!(r#""version":"{new}","#)).is_ok(), "{new}");
+        }
+        std::fs::remove_dir_all(root.join(PI)).unwrap();
+        assert!(why(&agent).contains("could not locate the Pi package"));
+        // A launcher of the person's own could run anything.
+        std::fs::write(root.join("bin/gentle-shell"), "#!/bin/sh\nexec pi \"$@\"\n").unwrap();
+        assert!(why(&agent).contains("could not locate the Pi package"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `GENTLE_SHELL_ARGS` goes before our flags and could load anything.
+    #[test]
+    fn launcher_options_that_could_load_more_stop_an_isolated_launch() {
+        for extra in ["", "--link", "--isolated", "--home /h", "--home /h --link"] {
+            assert!(launcher_only(&split_args(extra)), "{extra}");
+        }
+        for extra in [
+            "-e /x.ts",
+            "--extension=/x.ts",
+            "--home",
+            // The app reads the home only from the form above.
+            "--home=/h",
+            "--tools bash",
+            "x",
+        ] {
+            assert!(!launcher_only(&split_args(extra)), "{extra}");
+        }
     }
 
     /// A backend's one-shot run keeps its PATH and the tab's variables but

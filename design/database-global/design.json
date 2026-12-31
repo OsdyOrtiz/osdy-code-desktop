@@ -1,0 +1,28 @@
+{
+  "title": "Base de datos · lugar global",
+  "brief": "Sacar SQL Server de las pestañas de un proyecto: un lugar global de la app, con un selector de la base de datos en la que corre cada consulta.",
+  "feature": "odd/tasks/sql-server-client.md",
+  "artboards": [
+    {
+      "file": "01-pantalla-global.html",
+      "title": "Pantalla global",
+      "tradeoff": "Todo el espacio para SQL y un interruptor en la barra para ir y volver; mientras está abierta tapa al agente",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-entrada-en-el-navegador.html",
+      "title": "Entrada fija en el navegador",
+      "tradeoff": "Los servidores siempre a la vista, sobre los proyectos; ocupa lugar en la barra y necesita otra solución con pestañas horizontales",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-cajon-inferior.html",
+      "title": "Cajón inferior",
+      "tradeoff": "SQL y agente a la vez, en cualquier proyecto; menos alto para el script y los resultados",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

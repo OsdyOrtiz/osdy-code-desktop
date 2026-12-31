@@ -34,7 +34,7 @@ flowchart TD
 
 `crates/pi-rpc` is a stable boundary: it knows nothing about GPUI, windows, tabs or visual components. `crates/app` depends on it, never the other way around.
 
-`crates/core` depends on nothing in the project (neither `app` nor `pi-rpc`) and not on GPUI; its only dependencies are `serde`, `serde_json` and `regex`. It compiles the same on macOS, Windows and Linux: it contains no platform-specific code except the syntax of the policy's `file:` paths, chosen with `cfg!(windows)` at compile time. When a module mixed pure logic and effects, the pure part lives in `core`, and the effectful part stays in `app` and calls it:
+`crates/core` depends on nothing in the project (neither `app` nor `pi-rpc`) and not on GPUI; its dependencies are only for pure work (parsing, text, images, spreadsheets). It compiles the same on macOS, Windows and Linux: it contains no platform-specific code except the syntax of the policy's `file:` paths, chosen with `cfg!(windows)` at compile time. When a module mixed pure logic and effects, the pure part lives in `core`, and the effectful part stays in `app` and calls it:
 
 | `core` | Stays in `app` |
 | --- | --- |
@@ -78,6 +78,7 @@ flowchart TD
 | `canvas`: canvas tabs' whiteboard model after Tern's canvas blocks (shapes, Tern's 16-color palette, fill, pen types and sizes, which of them show on each kind of shape (`Kind::controls`, `Style::adopt`), the file format), perfect-freehand ink outlines (`freehand`), geometry, hit testing, lasso and box selection, the camera, copy and paste, the undo history, and what its agent reads, edits and sees of it (`agent`: the flat shape form, ops applied all or nothing, the SVG of an area); exporting it (`export`: the selection, or every shape, framed with a margin as an SVG with images embedded, and the file name) | `canvas/`: the view (`CanvasView`: tools, gestures, keys, saving the file), painting (shapes tessellated once in page units, only moved onto the screen each frame), the tool bar, zoom pill (with the Export button: PNG or SVG, saved where the user picks; `export.rs`, the outcome a `CanvasEvent::Notice` the workspace shows), style panel (only the controls the current tool and the selection show) and minimap, and the agent floating over it (`agent.rs`: a `SessionView` in a card, started with the `gentle-canvas.ts` extension it installs; answering its requests, rasterizing shots). The workspace handles that agent's events as an agent pane's (`on_session_event`) and saves its conversation with the canvas pane. |
 | `office/`: `art` draws pixel sprites; `world` assigns rooms, people and desks and plans their routes. | `office/`: `OfficeView` reads open sessions through `feed`, paints the scene and routes panel actions to the owning session. Windows share `Assignments` and the character catalog, but keep separate cameras, selections and animation clocks. |
 | `pets`: Codex package validation, companion settings and animation frame timing; `pet_archive`: guarded ZIP import and export | `settings/pages/osdy_pal.rs` hosts the `pets/` studio in **Configuration → Osdy Pal**: its live pose and bubble previews, library, inspector, file pickers and Codex generation UI. The real companion animates from every agent independently. |
+| `sql`: SQL Server's side of the Database screen that needs no server: a script's `GO` batches (`batches`), the statements worth a question first (`guard`), commenting lines (`edit`), the T-SQL behind the forms (`scripts`), the object explorer's tree and queries (`catalog`) and a table's `CREATE` (`table_script`), saved connections without their passwords (`connection`), and results filtered and as CSV, tab-separated text (`results`) or an Excel workbook (`xlsx`). What a database holds (`schema`), for completing (`complete`), diagrams (`diagram`) and the assistant (`agent`: what it is told and may ask for); layout (`format`); history, favorites and masked passwords (`library`); starting scripts (`templates`) and searching code (`search`). Scripts that write data or a table: a grid's edits (`rows`), a table's design, its warnings and checks (`design`), a file into a table (`import`); and scripts of objects and their data (`dump`) | `database/`: a thread per connection with Microsoft's TDS driver (`driver.rs`), its values as text (`values.rs`), the saved list and the passwords in the system's credential store (`store.rs`), and the screen (`screen.rs`): a view per server (`view.rs`) with its object explorer and its queries (`query.rs`), each with a connection, a script and results of its own, and the forms that write a script, show it and run it (`forms/`). See [Database](#database) for its parts and how it writes. The window owns the screen, outside every workspace, and keeps it alive while hidden; `workspace/database.rs` has the title bar's switch and `workspace/database_window.rs` its own window. See [ADR-0011](adr/0011-native-sql-server-client.md) and, for its assistant, [ADR-0012](adr/0012-isolated-database-assistant.md). |
 | `commands`: `/gentle:changes` routes to the review screen (`Screen::Changes`) | `review/`: the review screen (`ReviewView`), a modal over the window (`Overlay::Review`, Esc closes it like the other screens): a `files::FileView` diff (Split · Unified) beside its own `files::ChangesView`, which polls while the review is open; the composer's `±` and `/gentle:changes` open it (`workspace/overlays.rs` `open_review`). |
 
 ## Layout
@@ -92,7 +93,7 @@ crates/
 │       ├── features/            # one folder per feature; its entry point is mod.rs
 │       │   ├── session/  workspace/  workspaces/  sessions/  palette/  profiles/  settings/  usage/  setup/
 │       │   ├── browser/  devices/  music/  files/  terminal/  git/  history/  providers/  memory/  onboarding/  notices/  alerts/  hydration/  pets/  docs/
-│       │   └── app_update/  updates/  welcome/  genui/  diagnostics/  canvas/  office/  review/
+│       │   └── app_update/  updates/  welcome/  genui/  diagnostics/  canvas/  office/  review/  database/
 │       ├── platform/            # OS integration: single instance, agent command shims, Dock and window icons, installed editors, power state, whether a terminal's shell is idle
 │       └── shared/              # pieces used by several features, with no logic of their own:
 │                                # ui, overlay (live indicators' layer), floating, themes, backdrop (theme scenes), assets, banner, surge, pane, gentle_state
@@ -272,6 +273,31 @@ workspaces/         # mod.rs: saved model; store.rs (workspaces.json), tests.rs
 Tabs are `Tab { id, pinned, state }`: `TabState::Unbuilt(SavedTab)` until first shown (`ensure_tab_built`, called by `activate`, the one path that makes a tab the shown one), then `TabState::Built { tree, focused }`. Opening a workspace builds only its active tab; every workspace's tabs exist as unbuilt tabs from launch, so the sidebar, counts, search and menus see one model, and `persistence.rs` `saved_tab` writes an unbuilt tab back unchanged.
 
 The right Files / Changes / Branches sidebar is mounted by `app/integration.rs`. It follows the focused agent pane’s Git worktree, falling back to the exact workspace folder when that is the agent’s cwd or there is no worktree to follow. Within a workspace, a focus change only replaces the sidebar view when the resolved root changes. Switching workspaces still remounts the sidebar; explicitly changing the workspace folder still shows that folder. The worktree list matches each workspace’s agent tabs to the deepest containing worktree using normalized paths. Clicking a row reuses an existing agent tab through the workspace’s focus APIs. The two tab layouts share the linked-worktree label, resolved off-thread and cached per agent cwd. `features/worktrees/` owns the create and remove screens; `workspace/worktrees.rs` opens them, routes Git work off-thread, and uses the existing tab close and startup-prompt paths.
+
+### Database
+
+```text
+database/
+├── driver.rs, values.rs, store.rs     # a connection's thread, its values as text, saved connections and passwords
+├── screen.rs, view.rs, servers.rs     # the screen, a view per server, switching between them
+├── explorer.rs, names.rs, search.rs   # the tree and its menus, what each database holds, searching the code
+├── query.rs, script.rs, tabs.rs       # a query, its editor and toolbar; editing.rs and completion.rs change the text
+├── results.rs, filter.rs, export.rs   # the grid; edits.rs keeps the changes to its rows
+├── diagram.rs, design.rs              # tabs beside the queries that aren't one
+├── library.rs                         # history and favorites
+├── agent/                             # the assistant: desk (answers), shares, mailbox, gentle-database.ts
+└── forms/                             # a dialog each; runner.rs is what those that run a script share
+```
+
+**Two ways of running.** A query's script is the person's: it runs on the query's connection and goes on after an error, as in Management Studio. A form's script is the app's: it runs on a connection of the form's own and stops at the first error.
+
+**Writing rows, a table's design or an import** asks for more, because an error doesn't prove that nothing was written (a trigger's `RAISERROR` stops nothing, and `COMMIT` follows):
+
+1. The connection has to open in the expected database, or nothing runs.
+2. All the changes go in one transaction, which refuses a session that already has one open.
+3. The script ends by printing `rows::WRITTEN`. Only that line counts as success. Without it, the screen says that nothing was written only when that is certain, and otherwise that it isn't known.
+
+An import is sent in batches, so its form shows a shortened script, and says so.
 
 ## Data flow
 

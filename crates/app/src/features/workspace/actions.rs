@@ -44,7 +44,11 @@ impl Workspace {
         cx.notify();
     }
 
+    /// ⌘T: a new agent tab, or a new query while the Database screen shows.
     pub(super) fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(screen) = self.database.screen().cloned() {
+            return screen.update(cx, |screen, cx| screen.new_query(window, cx));
+        }
         if let Some(cwd) = self.active_cwd(cx) {
             self.open_tab(PaneKind::Agent, cwd, None, None, window, cx);
         }
@@ -104,12 +108,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(screen) = self.database.screen().cloned() {
+            return screen.update(cx, |screen, cx| screen.close_query(window, cx));
+        }
         if let Some(space) = self.current_space() {
             self.close_tab(space.active, window, cx);
         }
     }
 
     pub(super) fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(screen) = self.database.screen().cloned() {
+            return screen.update(cx, |screen, cx| screen.cycle_query(true, window, cx));
+        }
         let Some(space) = self.current_space() else {
             return;
         };
@@ -118,6 +128,9 @@ impl Workspace {
     }
 
     pub(super) fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(screen) = self.database.screen().cloned() {
+            return screen.update(cx, |screen, cx| screen.cycle_query(false, window, cx));
+        }
         let Some(space) = self.current_space() else {
             return;
         };
@@ -179,6 +192,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(screen) = self.database.screen().cloned() {
+            return screen.update(cx, |screen, cx| screen.close_query(window, cx));
+        }
         if let Some(pane) = self.focused_pane() {
             self.close_pane(pane, window, cx);
         }
@@ -227,6 +243,9 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(screen) = self.database.screen().cloned() {
+            return screen.update(cx, |screen, cx| screen.toggle_column(cx));
+        }
         self.request_sidebar(cx);
     }
 

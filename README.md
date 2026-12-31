@@ -171,6 +171,27 @@ Click a commit for its details under the list: the whole message and the files i
 
 ---
 
+### Database (⌘⇧L) — SQL Server beside your projects
+
+The **Projects | Database** switch at the left of the title bar opens it: one place for the whole app, not a tab of a project. Go back and forth freely; connections, running scripts and results stay. Connect to a SQL Server on this computer or another one with a SQL login or Windows / Active Directory. Passwords are saved only in the system's credential store, and each is used only for the user and server it was saved for.
+
+- **Queries:** as many as you need, each with its own connection and database. Pick the database beside **Run**, with a search.
+- **Scripts:** an editor with `GO` batches that runs the selection or everything (⌘↩ or F5), and messages that jump to the error's line. Comment lines (⌘/), undo, find and replace from the toolbar or a right-click. It suggests tables, columns and SQL words as you type (or with ⌃Space), and **Format** (⇧⌥F) tidies the script, changing only its spacing and the case of SQL words. It opens and saves `.sql` files.
+- **Results:** filter the rows, then **Copy**, **CSV** or **Excel** takes what is left. Excel gets numbers as numbers, except those with more digits than it keeps, which stay whole as text.
+- **Editing rows:** **Edit** changes, adds and deletes rows of a result that comes from one table with a primary key. **Review changes** shows the script first; it writes everything or nothing, and stops if someone else changed the same values meanwhile (the script names the columns it can't compare).
+- **History and favorites:** the scripts you ran and the ones you name, to search and open again. They stay on this computer, with recognizable passwords masked.
+- **Object explorer:** databases, tables, views, procedures, functions and triggers. Right-click one to write its `SELECT`, `CREATE`, `ALTER`, `DROP` or `EXECUTE` script in the editor, or to start a new object from a template. **Search in the code** finds a text in names, procedures, views, functions and triggers.
+- **Diagrams and design:** see a database's tables and how they relate, and a table's columns, types, `NULL` and defaults. Change the design there: before anything runs, it tells you what each change can cause with the data the table has.
+- **Import and generate scripts:** bring an Excel or CSV file into a new or existing table, all or nothing, after seeing how each column is read. Or script tables and other objects with their structure, their data or both, to a file, the editor or the clipboard.
+- **Assistant:** ask about your database or for a query. It reads the structure and what is in your editor, and writes in the editor; you run it. It sees rows and messages only when you press **Share**. What it reads goes to your model's provider. It works with agents on this computer, not on WSL or behind a command.
+- **Databases and security:** forms to create, back up (compressed, where the server's edition can) and restore databases, take them offline and bring them back, and to manage logins, users, roles and permissions. Each shows the script before running it, with its passwords masked.
+- **Guards:** the editor asks before a script that drops or truncates something, restores a database or cuts people off from one, or deletes or updates without `WHERE` (temporary tables aside); on a connection marked as **Production**, before anything that isn't only reading. The answer is only for the server and database the question names. Restoring over a database asks for its name. Closing a query, disconnecting or quitting with a transaction open asks too, and **Commit changes** or **Undo changes** end it.
+- **Its own window:** the button at the right of the queries moves it out, for a second monitor. Closing that window brings it back with everything alive.
+
+Backup files are on the server's disk, not on your computer. Paired phones and your other agents can't reach your databases.
+
+---
+
 ### Command palette (⌘K) — Every command, one keystroke away
 
 Categories: All, Commands, Workspaces, Files, Branches. Includes every Gentle Shell slash command and skill. ↑↓ move, ↵ runs, Tab or ←→ (while the search is empty) switch category, Esc closes. Gentle Shell commands whose screen only exists in the terminal open the app's own: `/gentle:usage` and `/gentle:stats` open Usage (Subscription / Local stats), `/gentle:agents` the Agents window and `/gentle:jobs` its Jobs tab, `/gentle:profiles` (no arguments) Profiles, `/gentle:commands` ⌘K, `/gentle:changes` Review. Opened with the keyboard on a browser card (the card or its page), it lists that card's **Maximize**, **Restore**, **Hide** and **Close browser card** first, whichever apply.
@@ -732,7 +753,7 @@ On by default; Configuration → Water reminder turns it off, changes how often 
 - Gentle Shell: `npm install -g gentle-pi --allow-scripts=gentle-pi` (npm 11 blocks its postinstall otherwise), then `gentle-shell setup` once. Setup installs Engram through Homebrew; on macOS that may first need `brew trust gentleman-programming/tap`. On Windows, a Gentle Shell installed from the `gentle-ai` TUI (`%LOCALAPPDATA%\gentle-shell\install`) is found and used as it is, with its own Node, homes and config; gentle-ai keeps updating it.
 - Node.js on your PATH (not needed for gentle-ai's managed install on Windows). The app merges in your login shell's PATH, so nvm, fnm and mise work even when you launch the app from Finder; on Windows it reads the PATH saved in the registry, so tools installed after the app started are found too.
 - Rust 1.88 or newer.
-- Linux also needs the GPUI system libraries and WebKitGTK (the in-app browser), for example on Debian or Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libwebkit2gtk-4.1-dev libgtk-3-dev`.
+- Linux also needs the GPUI system libraries and WebKitGTK (the in-app browser), for example on Debian or Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev`.
 
 ### First run — Setup checks what's missing
 
@@ -744,7 +765,7 @@ Download the asset for your system from [Releases](https://github.com/OsdyOrtiz/
 
 - **macOS (Apple silicon):** open `Osdy-Code-<version>-macos-aarch64.dmg` and drag **Osdy Code** onto **Applications**. The app is ad-hoc signed, not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**, or allow it in System Settings → Privacy & Security → **Open Anyway**. From a terminal, `xattr -dr com.apple.quarantine /Applications/"Osdy Code.app"` does the same. Later versions install from inside the app ([Updating the app](#updating-the-app)).
 - **Windows:** run `Osdy-Code-<version>-windows-x86_64-setup.exe`. It installs for your user only (no admin rights) into `%LOCALAPPDATA%\Programs\Osdy Code Desktop`, adds Osdy Code Desktop to the Start menu (and the desktop if you tick it) and to Apps → Installed apps for uninstalling, and puts the `ocd` command on your user PATH; installing a newer setup over it upgrades in place. SmartScreen may warn about an unknown publisher: **More info** → **Run anyway**. The `gentle-shell-gpui-<version>-windows-x86_64.zip` holds the bare exe (the in-app updater uses it). Windows release builds link the MSVC C runtime statically, so the installer, portable executable and in-app updates do not need a separate Visual C++ Redistributable. The in-app browser uses the Microsoft Edge WebView2 Runtime, which Windows 11 and updated Windows 10 already have.
-- **Linux:** extract the tarball and run `osdy-code-desktop-<version>/gentle-shell-gpui`. Copy `io.github.osdyortiz.osdy-code-desktop.desktop` to `~/.local/share/applications/` and `osdy-code-desktop.png` to `~/.local/share/icons/`. Set the launcher's `Exec=` to the absolute path of this copy of `gentle-shell-gpui` (keep `%f`) so it won't launch another installation. The app links WebKitGTK 4.1 for its in-app browser: on Debian or Ubuntu (22.04 or newer) `sudo apt install libwebkit2gtk-4.1-0` if it isn't installed yet.
+- **Linux:** extract the tarball and run `osdy-code-desktop-<version>/gentle-shell-gpui`. Copy `io.github.osdyortiz.osdy-code-desktop.desktop` to `~/.local/share/applications/` and `osdy-code-desktop.png` to `~/.local/share/icons/`. Set the launcher's `Exec=` to the absolute path of this copy of `gentle-shell-gpui` (keep `%f`) so it won't launch another installation. The app links WebKitGTK 4.1 for its in-app browser and OpenSSL 3 for its SQL Server connections: on Debian or Ubuntu (22.04 or newer) `sudo apt install libwebkit2gtk-4.1-0 libssl3` if they aren't installed yet.
 
 ### From source (no release installed)
 

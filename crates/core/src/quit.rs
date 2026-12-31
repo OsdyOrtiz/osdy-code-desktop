@@ -19,8 +19,16 @@ pub struct Running {
     pub jobs: usize,
     /// Terminals with a command running at their prompt.
     pub terminals: usize,
-    /// Files with edits not saved.
+    /// Scripts running in the Database screen.
+    pub queries: usize,
+    /// Its queries whose session has a transaction open.
+    pub transactions: usize,
+    /// Files and scripts with edits not saved.
     pub unsaved: usize,
+    /// Results of the Database screen with changes to their rows not written.
+    pub changes: usize,
+    /// Its tables with changes to their design not made.
+    pub designs: usize,
 }
 
 impl Running {
@@ -40,6 +48,24 @@ impl Running {
                 tr(language, "Quitting stops {items}.").replace("{items}", &join(language, &stops)),
             );
         }
+        if self.queries > 0 {
+            sentences.push(
+                tr(
+                    language,
+                    "What a database script did outside a transaction stays, and a restore stopped halfway leaves its database unusable until it is restored again.",
+                )
+                .to_string(),
+            );
+        }
+        if self.transactions > 0 {
+            let template = if self.transactions == 1 {
+                "{count} open transaction in a database is undone."
+            } else {
+                "{count} open transactions in databases are undone."
+            };
+            sentences
+                .push(tr(language, template).replace("{count}", &self.transactions.to_string()));
+        }
         if self.unsaved > 0 {
             let template = if self.unsaved == 1 {
                 "Unsaved edits in {count} file are lost."
@@ -47,6 +73,22 @@ impl Running {
                 "Unsaved edits in {count} files are lost."
             };
             sentences.push(tr(language, template).replace("{count}", &self.unsaved.to_string()));
+        }
+        if self.changes > 0 {
+            let template = if self.changes == 1 {
+                "Changes to rows not written in {count} result are lost."
+            } else {
+                "Changes to rows not written in {count} results are lost."
+            };
+            sentences.push(tr(language, template).replace("{count}", &self.changes.to_string()));
+        }
+        if self.designs > 0 {
+            let template = if self.designs == 1 {
+                "Changes to the design of {count} table that aren't made are lost."
+            } else {
+                "Changes to the design of {count} tables that aren't made are lost."
+            };
+            sentences.push(tr(language, template).replace("{count}", &self.designs.to_string()));
         }
         if self.agents_working + self.agents_waiting + self.subagents + self.jobs > 0 {
             sentences.push(tr(language, "Conversations stay on disk.").to_string());
@@ -88,6 +130,11 @@ impl Running {
                 "{count} command running in a terminal",
                 "{count} commands running in terminals",
             ),
+            (
+                self.queries,
+                "{count} script running in a database",
+                "{count} scripts running in databases",
+            ),
         ]
         .into_iter()
         .filter(|(n, ..)| *n > 0)
@@ -126,7 +173,11 @@ mod tests {
             subagents: 3,
             jobs: 1,
             terminals: 1,
+            queries: 0,
+            transactions: 0,
             unsaved: 0,
+            changes: 0,
+            designs: 0,
         };
         assert_eq!(
             running.warning(Language::English).as_deref(),
@@ -145,7 +196,11 @@ mod tests {
             subagents: 1,
             jobs: 1,
             terminals: 1,
+            queries: 0,
+            transactions: 0,
             unsaved: 1,
+            changes: 0,
+            designs: 0,
         };
         assert_eq!(
             singular.warning(Language::Spanish).as_deref(),
@@ -161,7 +216,11 @@ mod tests {
             subagents: 2,
             jobs: 2,
             terminals: 2,
+            queries: 0,
+            transactions: 0,
             unsaved: 2,
+            changes: 0,
+            designs: 0,
         };
         assert_eq!(
             plural.warning(Language::Spanish).as_deref(),
@@ -171,6 +230,125 @@ mod tests {
                  Se perderán los cambios sin guardar en 2 archivos. Las conversaciones se conservan en el disco."
             )
         );
+    }
+
+    #[test]
+    fn scripts_running_in_a_database_stop_too() {
+        let warning = |queries, language| {
+            let running = Running {
+                queries,
+                ..Running::default()
+            };
+            running.warning(language).unwrap()
+        };
+        let stays = "What a database script did outside a transaction stays, and a restore \
+            stopped halfway leaves its database unusable until it is restored again.";
+        let queda = "Lo que un script de base de datos hizo fuera de una transacción se \
+            conserva, y una restauración interrumpida a medias deja su base de datos \
+            inutilizable hasta que se vuelva a restaurar.";
+        assert_eq!(
+            warning(1, Language::English),
+            format!("Quitting stops 1 script running in a database. {stays}")
+        );
+        assert_eq!(
+            warning(2, Language::English),
+            format!("Quitting stops 2 scripts running in databases. {stays}")
+        );
+        assert_eq!(
+            warning(1, Language::Spanish),
+            format!("Salir detiene 1 script en ejecución en una base de datos. {queda}")
+        );
+        assert_eq!(
+            warning(2, Language::Spanish),
+            format!("Salir detiene 2 scripts en ejecución en bases de datos. {queda}")
+        );
+    }
+
+    #[test]
+    fn an_open_transaction_is_undone_and_stops_nothing() {
+        let running = |transactions| Running {
+            transactions,
+            ..Running::default()
+        };
+        for (count, language, text) in [
+            (
+                1,
+                Language::English,
+                "1 open transaction in a database is undone.",
+            ),
+            (
+                2,
+                Language::English,
+                "2 open transactions in databases are undone.",
+            ),
+            (
+                1,
+                Language::Spanish,
+                "Se deshace 1 transacción abierta en una base de datos.",
+            ),
+            (
+                2,
+                Language::Spanish,
+                "Se deshacen 2 transacciones abiertas en bases de datos.",
+            ),
+        ] {
+            assert_eq!(running(count).warning(language).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn changes_to_rows_are_lost_and_stop_nothing() {
+        let running = |changes| Running {
+            changes,
+            ..Running::default()
+        };
+        for (count, language, text) in [
+            (
+                1,
+                Language::English,
+                "Changes to rows not written in {count} result are lost.",
+            ),
+            (
+                2,
+                Language::English,
+                "Changes to rows not written in {count} results are lost.",
+            ),
+            (
+                1,
+                Language::Spanish,
+                "Se pierden los cambios en filas sin escribir de {count} resultado.",
+            ),
+            (
+                2,
+                Language::Spanish,
+                "Se pierden los cambios en filas sin escribir de {count} resultados.",
+            ),
+        ] {
+            let text = text.replace("{count}", &count.to_string());
+            assert_eq!(running(count).warning(language), Some(text));
+        }
+    }
+
+    #[test]
+    fn changes_to_a_design_are_lost_and_stop_nothing() {
+        let running = |designs| Running {
+            designs,
+            ..Running::default()
+        };
+        for (count, language, text) in [
+            (
+                1,
+                Language::English,
+                "Changes to the design of 1 table that aren't made are lost.",
+            ),
+            (
+                2,
+                Language::Spanish,
+                "Se pierden los cambios sin hacer en el diseño de 2 tablas.",
+            ),
+        ] {
+            assert_eq!(running(count).warning(language).as_deref(), Some(text));
+        }
     }
 
     #[test]

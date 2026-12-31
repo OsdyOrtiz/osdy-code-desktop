@@ -30,9 +30,9 @@ pub(super) fn digest(data: &str) -> Option<ImageRef> {
 }
 
 /// A Markdown image's bytes and type: a base64 `data:` URI, or a regular
-/// file whose path, symlinks resolved, stays inside `root`; either a PNG,
-/// JPEG, GIF or WebP of at most [`MAX_MARKDOWN_BYTES`]. `None` for anything
-/// else.
+/// file whose path, symlinks resolved, stays inside `root` and out of the
+/// app's own folder; either a PNG, JPEG, GIF or WebP of at most
+/// [`MAX_MARKDOWN_BYTES`]. `None` for anything else.
 pub(super) fn markdown_image(root: &Path, src: &str) -> Option<(Vec<u8>, &'static str)> {
     let bytes = match parse_src(src)? {
         Src::Data(payload) => decode(payload)?,
@@ -40,7 +40,10 @@ pub(super) fn markdown_image(root: &Path, src: &str) -> Option<(Vec<u8>, &'stati
             let root = root.canonicalize().ok()?;
             // An absolute `path` replaces `root`.
             let file = root.join(path).canonicalize().ok()?;
-            if !file.starts_with(&root) || !file.metadata().ok()?.is_file() {
+            if !file.starts_with(&root)
+                || super::folders::is_own(&file)
+                || !file.metadata().ok()?.is_file()
+            {
                 return None;
             }
             let mut bytes = Vec::new();
@@ -124,6 +127,19 @@ mod tests {
             std::os::unix::fs::symlink(root.join("docs/shot.png"), root.join("alias.png")).unwrap();
             assert_eq!(served("alias.png"), png);
         }
+    }
+
+    #[test]
+    fn an_image_of_the_apps_own_folder_is_not_served() {
+        let root = FixtureFolder::new("markdown-own");
+        fs::create_dir_all(root.join("app")).unwrap();
+        for file in ["app/a.png", "b.png"] {
+            fs::write(root.join(file), PNG).unwrap();
+        }
+        assert!(markdown_image(&root, "app/a.png").is_some());
+        super::super::folders::own(&root.join("app"));
+        assert_eq!(markdown_image(&root, "app/a.png"), None);
+        assert!(markdown_image(&root, "b.png").is_some());
     }
 
     #[test]

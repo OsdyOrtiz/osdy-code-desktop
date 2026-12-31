@@ -1,0 +1,547 @@
+//! Spanish text of the Database screen.
+
+pub(super) fn lookup(en: &str) -> Option<&'static str> {
+    Some(match en {
+        // Its place in the window.
+        "Workspaces and their tabs ({shortcut})" => {
+            "Espacios de trabajo y sus pestañas ({shortcut})"
+        }
+        "SQL Server: queries and objects ({shortcut})" => {
+            "SQL Server: consultas y objetos ({shortcut})"
+        }
+        "SQL Server · a script is running or a transaction is open ({shortcut})" => {
+            "SQL Server · hay un script en ejecución o una transacción abierta ({shortcut})"
+        }
+        "The window couldn't be opened: {error}" => "No se pudo abrir la ventana: {error}",
+        "Bring back" => "Devolver",
+        "Show it in the main window again" => "Mostrarla otra vez en la ventana principal",
+        // Connections.
+        "New connection…" => "Nueva conexión…",
+        "Connecting…" => "Conectando…",
+        "SQL Server connections" => "Conexiones a SQL Server",
+        "New connection" => "Nueva conexión",
+        "Connections…" => "Conexiones…",
+        "Back to the script" => "Volver al script",
+        "No connections yet. Create one with New connection." => {
+            "Todavía no hay conexiones. Crea una con Nueva conexión."
+        }
+        "Connect" => "Conectar",
+        "Connecting to {server}…" => "Conectando con {server}…",
+        "Production" => "Producción",
+        "Delete the connection “{name}”?" => "¿Eliminar la conexión “{name}”?",
+        "Its saved password is deleted too. The server isn't touched." => {
+            "También se elimina la contraseña guardada. El servidor no cambia."
+        }
+        "The saved connections can't be read. Nothing is saved over them." => {
+            "No se pueden leer las conexiones guardadas. No se guardará nada encima."
+        }
+        "The connection wasn't saved: {error}" => "No se guardó la conexión: {error}",
+        "The connection wasn't deleted: {error}" => "No se eliminó la conexión: {error}",
+        "The credential store didn't take the change to the password: {error}" => {
+            "El almacén de credenciales no aceptó el cambio de contraseña: {error}"
+        }
+        "The saved password wasn't deleted: {error}" => {
+            "No se eliminó la contraseña guardada: {error}"
+        }
+        "The saved password can't be read: {error}. Type it to connect." => {
+            "No se puede leer la contraseña guardada: {error}. Escríbela para conectar."
+        }
+        // The connect form.
+        "Optional: the login's default" => "Opcional: la predeterminada del inicio de sesión",
+        "host, host,1433 or host\\instance" => "host, host,1433 o host\\instancia",
+        "SQL login" => "Usuario de SQL",
+        "Windows / Active Directory" => "Windows / Active Directory",
+        "User" => "Usuario",
+        "Password" => "Contraseña",
+        "Save the password in this computer's credential store" => {
+            "Guardar la contraseña en el almacén de credenciales de este equipo"
+        }
+        "Uses the Windows account you are signed in with." => {
+            "Usa la cuenta de Windows con la que iniciaste sesión."
+        }
+        "Uses this computer's current Kerberos ticket: get one with “kinit user@DOMAIN” in a terminal." => {
+            "Usa el ticket de Kerberos actual de este equipo: consíguelo con “kinit usuario@DOMINIO” en un terminal."
+        }
+        "Encryption" => "Cifrado",
+        "Mandatory" => "Obligatorio",
+        "Strict" => "Estricto",
+        "Trust the server certificate" => "Confiar en el certificado del servidor",
+        "Someone on the network could pose as the server and read the password and the data." => {
+            "Alguien en la red podría hacerse pasar por el servidor y leer la contraseña y los datos."
+        }
+        "Production: ask before changing anything" => "Producción: preguntar antes de cambiar algo",
+        "Type the server's name or address." => "Escribe el nombre o la dirección del servidor.",
+        "The port is a number from 1 to 65535." => "El puerto es un número del 1 al 65535.",
+        "Type the user." => "Escribe el usuario.",
+        "Type the password." => "Escribe la contraseña.",
+        // Why there is no connection.
+        "The server refused the sign-in. Check the user, the password and the database." => {
+            "El servidor rechazó el inicio de sesión. Revisa el usuario, la contraseña y la base de datos."
+        }
+        "This computer can't verify the server's certificate. If you know the server, edit the connection and turn on “Trust the server certificate”." => {
+            "Este equipo no puede verificar el certificado del servidor. Si conoces el servidor, edita la conexión y activa “Confiar en el certificado del servidor”."
+        }
+        "The server can't be reached. Check its name and port, that it accepts remote TCP/IP connections and that no firewall blocks them." => {
+            "No se puede llegar al servidor. Revisa el nombre y el puerto, que acepte conexiones remotas por TCP/IP y que ningún firewall las bloquee."
+        }
+        "Windows couldn't sign you in to this server. Check that your account can use it." => {
+            "Windows no pudo iniciar sesión en este servidor. Comprueba que tu cuenta tenga acceso."
+        }
+        "There is no valid Kerberos ticket for this server. Get one with “kinit user@DOMAIN” in a terminal and connect again." => {
+            "No hay un ticket de Kerberos válido para este servidor. Consíguelo con “kinit usuario@DOMINIO” en un terminal y vuelve a conectar."
+        }
+        "The server took too long to answer." => "El servidor tardó demasiado en responder.",
+        "The connection failed." => "Falló la conexión.",
+        "The connection closed: the driver stops a script after 10,000 statements in a row that answer nothing, like a loop of assignments. Changes made outside a transaction stay." => {
+            "La conexión se cerró: el controlador detiene un script tras 10.000 instrucciones seguidas que no responden nada, como un bucle de asignaciones. Los cambios hechos fuera de una transacción se conservan."
+        }
+        "The connection was lost. Changes made outside a transaction stay; an open transaction was undone." => {
+            "Se perdió la conexión. Los cambios hechos fuera de una transacción se conservan; una transacción abierta se deshizo."
+        }
+        "Reconnect" => "Reconectar",
+        "Disconnect from the server?" => "¿Desconectar del servidor?",
+        "Disconnect anyway" => "Desconectar igualmente",
+        "A script is running and will stop. What it already did outside a transaction stays." => {
+            "Hay un script en ejecución y se detendrá. Lo que ya hizo fuera de una transacción se conserva."
+        }
+        "The changes of an open transaction are undone. Run COMMIT first to keep them." => {
+            "Los cambios de una transacción abierta se deshacen. Ejecuta antes COMMIT para conservarlos."
+        }
+        "The script didn't run: its query changed database or lost its connection while the question was open. Run it again." => {
+            "El script no se ejecutó: su consulta cambió de base de datos o perdió la conexión mientras la pregunta estaba abierta. Vuelve a ejecutarlo."
+        }
+        "What it already did outside a transaction stays." => {
+            "Lo que ya hizo fuera de una transacción se conserva."
+        }
+        // The queries.
+        "Query {number}" => "Consulta {number}",
+        "New query ({shortcut})" => "Consulta nueva ({shortcut})",
+        "Close “{name}”?" => "¿Cerrar “{name}”?",
+        "Its script has changes that aren't saved." => "Su script tiene cambios sin guardar.",
+        "Its script is running and will stop." => "Su script se está ejecutando y se detendrá.",
+        "Its open transaction is undone. Run COMMIT first to keep the changes." => {
+            "Su transacción abierta se deshace. Ejecuta antes COMMIT para conservar los cambios."
+        }
+        // The database of a query.
+        "The database this query runs in" => "La base de datos en la que se ejecuta esta consulta",
+        "The login's own" => "La del inicio de sesión",
+        "Search databases" => "Buscar base de datos",
+        "No database matches." => "Ninguna base de datos coincide.",
+        "The databases couldn't be read." => "No se pudieron leer las bases de datos.",
+        "OFFLINE" => "Fuera de línea",
+        "RESTORING" => "Restaurando",
+        "RECOVERING" => "Recuperando",
+        "RECOVERY_PENDING" => "Recuperación pendiente",
+        "SUSPECT" => "Sospechosa",
+        "EMERGENCY" => "Emergencia",
+        // The script.
+        "Run the selection, or everything ({shortcut} or F5)" => {
+            "Ejecutar la selección, o todo ({shortcut} o F5)"
+        }
+        "Connect to a server to run the script." => {
+            "Conéctate a un servidor para ejecutar el script."
+        }
+        "Open a SQL script" => "Abrir un script SQL",
+        "Couldn't open {path}: {error}" => "No se pudo abrir {path}: {error}",
+        "it is too large for the editor" => "es demasiado grande para el editor",
+        "it isn't UTF-8 or UTF-16 text" => "no es texto UTF-8 ni UTF-16",
+        "Discard the unsaved script?" => "¿Descartar el script sin guardar?",
+        "Opening another file replaces it." => "Al abrir otro archivo se reemplaza.",
+        // Editing it.
+        "Edit the script" => "Editar el script",
+        "Comment / uncomment" => "Comentar / descomentar",
+        "Format" => "Dar formato",
+        "The script stays as it was: a quote, a comment or a parenthesis without its other end can't be formatted safely." => {
+            "El script queda como estaba: no se le puede dar formato con seguridad si a una comilla, un comentario o un paréntesis le falta su otro extremo."
+        }
+        "Find and replace" => "Buscar y reemplazar",
+        "Run the selection" => "Ejecutar la selección",
+        "Run everything" => "Ejecutar todo",
+        "Indent" => "Aumentar sangría",
+        "Outdent" => "Reducir sangría",
+        "Find…" => "Buscar…",
+        "Replace…" => "Reemplazar…",
+        // What the completions are.
+        "table" => "tabla",
+        "view" => "vista",
+        "schema" => "esquema",
+        "procedure" => "procedimiento",
+        "table function" => "función de tabla",
+        "scalar function" => "función escalar",
+        // The history and the favorites.
+        "History and favorites" => "Historial y favoritos",
+        "Favorites" => "Favoritos",
+        "Search scripts" => "Buscar scripts",
+        "No script matches." => "Ningún script coincide.",
+        "The scripts you run are kept here, on this computer only." => {
+            "Aquí se guardan los scripts que ejecutas, solo en este equipo."
+        }
+        "Save a script with the star over the editor to have it here." => {
+            "Guarda un script con la estrella que está sobre el editor para tenerlo aquí."
+        }
+        "Error {number}" => "Error {number}",
+        "Connection lost" => "Conexión perdida",
+        "Open in a new query" => "Abrir en una consulta nueva",
+        "Insert in this query" => "Insertar en esta consulta",
+        "Save as favorite" => "Guardar como favorito",
+        "Save as favorite…" => "Guardar como favorito…",
+        "Rename…" => "Cambiar nombre…",
+        "Rename the favorite" => "Cambiar el nombre del favorito",
+        "Replace with this script" => "Reemplazar por este script",
+        "Type a name for it." => "Escribe un nombre.",
+        "Open in {database}" => "Abrir en {database}",
+        "The passwords in this script aren't saved: asterisks go in their place." => {
+            "Las contraseñas de este script no se guardan: en su lugar quedan asteriscos."
+        }
+        "The passwords of this script weren't kept: write them in place of the asterisks before running it." => {
+            "Las contraseñas de este script no se guardaron: escríbelas en lugar de los asteriscos antes de ejecutarlo."
+        }
+        "Clear history" => "Borrar historial",
+        "Clear the history of scripts?" => "¿Borrar el historial de scripts?",
+        "The favorites stay. This can't be undone." => {
+            "Los favoritos se conservan. Esta acción no se puede deshacer."
+        }
+        "This list can't be read. Nothing is saved over it." => {
+            "No se puede leer esta lista. No se guardará nada encima."
+        }
+        "The scripts weren't saved: {error}" => "No se guardaron los scripts: {error}",
+        "The history of scripts isn't being kept: {error}" => {
+            "No se está guardando el historial de scripts: {error}"
+        }
+        // The question before running.
+        "Run this script?" => "¿Ejecutar este script?",
+        "Run anyway" => "Ejecutar igualmente",
+        "Server {server}, database {database}." => "Servidor {server}, base de datos {database}.",
+        "This connection is marked as production, and the script doesn't only read." => {
+            "Esta conexión está marcada como producción y el script no es solo de lectura."
+        }
+        "Line {line}: DROP {kind} deletes it for good" => {
+            "Línea {line}: DROP {kind} lo elimina para siempre"
+        }
+        "Line {line}: TRUNCATE TABLE deletes every row" => {
+            "Línea {line}: TRUNCATE TABLE elimina todas las filas"
+        }
+        "Line {line}: DELETE without WHERE deletes every row" => {
+            "Línea {line}: DELETE sin WHERE elimina todas las filas"
+        }
+        "Line {line}: UPDATE without WHERE changes every row" => {
+            "Línea {line}: UPDATE sin WHERE cambia todas las filas"
+        }
+        "Line {line}: RESTORE replaces what the database holds now" => {
+            "Línea {line}: RESTORE reemplaza el contenido actual de la base de datos"
+        }
+        "…and {count} more" => "…y {count} más",
+        // Results.
+        "Results" => "Resultados",
+        "Waiting for results…" => "Esperando resultados…",
+        "Run a script to see its results here." => {
+            "Ejecuta un script para ver aquí sus resultados."
+        }
+        "The script returned no rows." => "El script no devolvió filas.",
+        "No rows." => "Sin filas.",
+        "Result {at} of {count}" => "Resultado {at} de {count}",
+        "Showing the first {shown} of {total} rows" => {
+            "Se muestran las primeras {shown} de {total} filas"
+        }
+        "Copy value" => "Copiar valor",
+        "Copy row" => "Copiar fila",
+        "Copy all with headers" => "Copiar todo con encabezados",
+        "Export CSV…" => "Exportar CSV…",
+        "Export Excel…" => "Exportar Excel…",
+        "Copy every row with the headers" => "Copiar todas las filas con los encabezados",
+        "{shown} of {count} rows" => "{shown} de {count} filas",
+        "No rows contain “{text}”" => "Ninguna fila contiene “{text}”",
+        "The filter only saw the first {shown} of {total} rows." => {
+            "El filtro solo vio las primeras {shown} de {total} filas."
+        }
+        "Export to a CSV file" => "Exportar a un archivo CSV",
+        "Export to an Excel workbook" => "Exportar a un libro de Excel",
+        "Only the first {shown} of {total} rows were exported." => {
+            "Solo se exportaron las primeras {shown} de {total} filas."
+        }
+        "{count} text was longer than an Excel cell and was cut." => {
+            "{count} texto no cabía en una celda de Excel y se recortó."
+        }
+        "{count} texts were longer than an Excel cell and were cut." => {
+            "{count} textos no cabían en una celda de Excel y se recortaron."
+        }
+        "{count} row affected" => "{count} fila afectada",
+        "{count} rows affected" => "{count} filas afectadas",
+        "Msg {number}, Level {level}, State {state}" => {
+            "Mensaje {number}, nivel {level}, estado {state}"
+        }
+        ", Procedure {procedure}" => ", procedimiento {procedure}",
+        ", Line {line}" => ", línea {line}",
+        "Running…" => "Ejecutando…",
+        "Stopping…" => "Deteniendo…",
+        "Finished with errors" => "Finalizado con errores",
+        "Open transaction" => "Transacción abierta",
+        "COMMIT to keep the changes or ROLLBACK to undo them" => {
+            "COMMIT para conservar los cambios o ROLLBACK para deshacerlos"
+        }
+        // Editing the rows of a result.
+        "Edit the rows of this result" => "Editar las filas de este resultado",
+        "Editing {table}. Nothing is written until you run the script." => {
+            "Editando {table}. No se escribe nada hasta que ejecutes el script."
+        }
+        "Add row" => "Agregar fila",
+        "Discard all" => "Descartar todo",
+        "Review changes ({count})" => "Revisar cambios ({count})",
+        "default" => "predeterminado",
+        "by the server" => "del servidor",
+        "Edit the value…" => "Editar el valor…",
+        "Set NULL" => "Poner NULL",
+        "Set the value" => "Poner el valor",
+        "Undo this cell" => "Deshacer esta celda",
+        "Undo this row" => "Deshacer esta fila",
+        "Delete the row" => "Eliminar la fila",
+        "{column} isn't a column of {table}: the query calculates it." => {
+            "{column} no es una columna de {table}: la calcula la consulta."
+        }
+        "{column} can't be changed here: the server gives its values, it's twice in the result, or its type ({type}) can't be typed." => {
+            "{column} no se puede cambiar aquí: sus valores los da el servidor, está dos veces en el resultado o su tipo ({type}) no se puede escribir."
+        }
+        "Its columns come from several tables. Select from only one to edit it." => {
+            "Sus columnas vienen de varias tablas. Consulta solo una para editarla."
+        }
+        "It doesn't come straight from a table: a view, a synonym or a function can't be edited here." => {
+            "No viene directamente de una tabla: aquí no se puede editar una vista, un sinónimo ni una función."
+        }
+        "Its table is on another server. Connect to it to edit it." => {
+            "Su tabla está en otro servidor. Conéctate a él para editarla."
+        }
+        "Its columns are calculated. Select the table's own columns to edit them." => {
+            "Sus columnas son calculadas. Selecciona las columnas propias de la tabla para editarlas."
+        }
+        "Its table has no primary key, so a row can't be told from another." => {
+            "Su tabla no tiene clave primaria, así que no se puede distinguir una fila de otra."
+        }
+        "Add the primary key's column {columns} to the SELECT to edit it." => {
+            "Agrega al SELECT la columna {columns} de la clave primaria para editarlo."
+        }
+        "Add the primary key's columns {columns} to the SELECT to edit it." => {
+            "Agrega al SELECT las columnas {columns} de la clave primaria para editarlo."
+        }
+        "The type of the primary key's column {column} can't find its row again." => {
+            "El tipo de la columna {column} de la clave primaria no permite volver a encontrar la fila."
+        }
+        "The server doesn't say where its columns come from." => {
+            "El servidor no dice de dónde vienen sus columnas."
+        }
+        "Only the result of one plain SELECT can be edited. Select only that one and run it." => {
+            "Solo se puede editar el resultado de un SELECT simple. Selecciona solo ese y ejecútalo."
+        }
+        "Connect to its server to edit it." => "Conéctate a su servidor para editarlo.",
+        "Its table has changed since. Run the query again to edit it." => {
+            "Su tabla cambió desde entonces. Vuelve a ejecutar la consulta para editarla."
+        }
+        "The connection opened in {now} and not in {database}, so nothing was done." => {
+            "La conexión se abrió en {now} y no en {database}, así que no se hizo nada."
+        }
+        "The connection was lost." => "Se perdió la conexión.",
+        "it can't be NULL" => "no puede ser NULL",
+        "it isn't written as a {type}" => "no está escrito como un {type}",
+        "it's out of the range of a {type}, or doesn't exist" => {
+            "está fuera del rango de un {type} o no existe"
+        }
+        "a {type} doesn't keep that many decimals" => "un {type} no guarda tantos decimales",
+        "the third decimal of a {type} can only be 0, 3 or 7" => {
+            "el tercer decimal de un {type} solo puede ser 0, 3 o 7"
+        }
+        "Not compared with what you read, so a change someone else made there isn't noticed: {columns}." => {
+            "No se comparan con lo que leíste, así que no se nota si alguien los cambió: {columns}."
+        }
+        "Columns of the table that aren't in the result, so a change someone else made there isn't noticed: {columns}." => {
+            "Columnas de la tabla que no están en el resultado, así que no se nota si alguien las cambió: {columns}."
+        }
+        "it's longer than the {count} characters it holds" => {
+            "supera los {count} caracteres que admite"
+        }
+        "it has a character that a script can't carry" => {
+            "tiene un carácter que un script no puede llevar"
+        }
+        "There is nothing to write." => "No hay nada que escribir.",
+        "The changes aren't of this result. Run the query again." => {
+            "Los cambios no son de este resultado. Vuelve a ejecutar la consulta."
+        }
+        "{column}: the server gives its values." => "{column}: sus valores los da el servidor.",
+        "{column}: what the server sent isn't all text, so this row can't be found again safely." => {
+            "{column}: lo que envió el servidor no es todo texto, así que no se puede volver a encontrar esta fila con seguridad."
+        }
+        "This row isn't in the table: an outer join added it." => {
+            "Esta fila no está en la tabla: la agregó un JOIN externo."
+        }
+        "This is the same row of the table as another changed one." => {
+            "Es la misma fila de la tabla que otra ya cambiada."
+        }
+        "The changes to the rows that aren't written are lost." => {
+            "Se pierden los cambios en las filas que no se escribieron."
+        }
+        "Lose the changes" => "Perder los cambios",
+        "Stop editing?" => "¿Dejar de editar?",
+        "Discard every change?" => "¿Descartar todos los cambios?",
+        "Refresh the rows?" => "¿Actualizar las filas?",
+        "Written. The query ran again, so these are the server's rows." => {
+            "Escrito. La consulta se volvió a ejecutar: estas son las filas del servidor."
+        }
+        "These are the server's rows now." => "Estas son ahora las filas del servidor.",
+        "Written, but the grid still has the rows from before." => {
+            "Escrito, pero la cuadrícula todavía tiene las filas de antes."
+        }
+        "Nothing was written. The changes are still here." => {
+            "No se escribió nada. Los cambios siguen aquí."
+        }
+        "It isn't known whether the changes were written. Refresh to see what the server has." => {
+            "No se sabe si los cambios se escribieron. Actualiza para ver lo que tiene el servidor."
+        }
+        "The query gives other columns now: run it again." => {
+            "La consulta ahora da otras columnas: vuelve a ejecutarla."
+        }
+        "The rows couldn't be read again: {error}" => {
+            "No se pudieron volver a leer las filas: {error}"
+        }
+        // The object explorer.
+        "Databases" => "Bases de datos",
+        "System Databases" => "Bases de datos del sistema",
+        "Security" => "Seguridad",
+        "Logins" => "Inicios de sesión",
+        "Server Roles" => "Roles de servidor",
+        "Tables" => "Tablas",
+        "Views" => "Vistas",
+        "Synonyms" => "Sinónimos",
+        "Programmability" => "Programación",
+        "Stored Procedures" => "Procedimientos almacenados",
+        "Functions" => "Funciones",
+        "Database Triggers" => "Desencadenadores de base de datos",
+        "Types" => "Tipos",
+        "Sequences" => "Secuencias",
+        "Users" => "Usuarios",
+        "Roles" => "Roles",
+        "Schemas" => "Esquemas",
+        "Columns" => "Columnas",
+        "Keys" => "Claves",
+        "Constraints" => "Restricciones",
+        "Triggers" => "Desencadenadores",
+        "Indexes" => "Índices",
+        "Parameters" => "Parámetros",
+        "no access" => "sin acceso",
+        "Filter objects" => "Filtrar objetos",
+        "disabled" => "deshabilitado",
+        "Nothing here" => "No hay nada aquí",
+        "Nothing open here matches the filter." => {
+            "Nada de lo abierto aquí coincide con el filtro."
+        }
+        "Click to retry" => "Haz clic para reintentar",
+        "Hide the object explorer" => "Ocultar el explorador de objetos",
+        "Show the object explorer" => "Mostrar el explorador de objetos",
+        "The explorer has no connection to the server. The script keeps its own." => {
+            "El explorador no tiene conexión con el servidor. El script conserva la suya."
+        }
+        "Script as" => "Generar script",
+        "DROP and CREATE" => "DROP y CREATE",
+        "Edit top 200 rows" => "Editar las primeras 200 filas",
+        "New table…" => "Nueva tabla…",
+        "New view…" => "Nueva vista…",
+        "New stored procedure…" => "Nuevo procedimiento almacenado…",
+        "New scalar function…" => "Nueva función escalar…",
+        "New table function…" => "Nueva función de tabla…",
+        "New trigger…" => "Nuevo desencadenador…",
+        "New index…" => "Nuevo índice…",
+        "New schema…" => "Nuevo esquema…",
+        "New synonym…" => "Nuevo sinónimo…",
+        "New sequence…" => "Nueva secuencia…",
+        "Select top 1000 rows" => "Seleccionar las primeras 1000 filas",
+        "“{name}” can't be scripted: its definition is encrypted or not visible to this login." => {
+            "No se puede generar el script de “{name}”: su definición está cifrada o este inicio de sesión no puede verla."
+        }
+        "Copy name" => "Copiar nombre",
+        "Use this database" => "Usar esta base de datos",
+        "New database…" => "Nueva base de datos…",
+        "Restore…" => "Restaurar…",
+        "Back up…" => "Hacer copia de seguridad…",
+        "New login…" => "Nuevo inicio de sesión…",
+        "New user…" => "Nuevo usuario…",
+        "Properties…" => "Propiedades…",
+        "Permissions…" => "Permisos…",
+        // The diagram.
+        "Diagram…" => "Diagrama…",
+        "Diagram of its relations" => "Diagrama de sus relaciones",
+        "Diagram · {database}" => "Diagrama · {database}",
+        "Tables…" => "Tablas…",
+        "Search a table and choose which are drawn" => {
+            "Buscar una tabla y elegir cuáles se dibujan"
+        }
+        "Search tables" => "Buscar tablas",
+        "No table matches." => "Ninguna tabla coincide.",
+        "{count} column" => "{count} columna",
+        "Every table" => "Todas las tablas",
+        "Related" => "Relacionadas",
+        "Only the selected table and the ones related to it" => {
+            "Solo la tabla seleccionada y las relacionadas con ella"
+        }
+        "Copy as Mermaid" => "Copiar como Mermaid",
+        "Showing {shown} of {count} tables." => "Se muestran {shown} de {count} tablas.",
+        "A diagram takes {count} at most." => "Un diagrama admite {count} como máximo.",
+        "{count} relations don't fit." => "{count} relaciones no caben.",
+        "The database has more than what could be read." => {
+            "La base de datos tiene más de lo que se pudo leer."
+        }
+        "This database has no tables." => "Esta base de datos no tiene tablas.",
+        "No tables" => "Sin tablas",
+        "Reading the tables…" => "Leyendo las tablas…",
+        "The tables couldn't be read." => "No se pudieron leer las tablas.",
+        "The database couldn't be read again: this may not be how it is now." => {
+            "No se pudo volver a leer la base de datos: puede que ya no sea así."
+        }
+        "The rest of the script didn't run: the batch with its USE failed, and what follows could be for another database than “{database}”, the one in use now." => {
+            "El resto del script no se ejecutó: falló el lote que tiene su USE, y lo que sigue podría ser para otra base de datos que “{database}”, la que está en uso ahora."
+        }
+        // Closing and quitting.
+        "{count} script running in a database" => {
+            "{count} script en ejecución en una base de datos"
+        }
+        "{count} scripts running in databases" => "{count} scripts en ejecución en bases de datos",
+        "What a database script did outside a transaction stays, and a restore stopped halfway leaves its database unusable until it is restored again." => {
+            "Lo que un script de base de datos hizo fuera de una transacción se conserva, y una restauración interrumpida a medias deja su base de datos inutilizable hasta que se vuelva a restaurar."
+        }
+        "{count} open transaction in a database is undone." => {
+            "Se deshace {count} transacción abierta en una base de datos."
+        }
+        "{count} open transactions in databases are undone." => {
+            "Se deshacen {count} transacciones abiertas en bases de datos."
+        }
+        "Changes to rows not written in {count} result are lost." => {
+            "Se pierden los cambios en filas sin escribir de {count} resultado."
+        }
+        "Changes to rows not written in {count} results are lost." => {
+            "Se pierden los cambios en filas sin escribir de {count} resultados."
+        }
+        "Close anyway" => "Cerrar igualmente",
+        // Ending a transaction, and taking a database offline.
+        "Line {line}: the database stops being available to others, or cuts them off" => {
+            "Línea {line}: la base de datos deja de estar disponible para los demás, o los desconecta"
+        }
+        "Commit changes" => "Confirmar",
+        "Undo changes" => "Deshacer",
+        "Keep the changes of the transaction (COMMIT)" => {
+            "Conservar los cambios de la transacción (COMMIT)"
+        }
+        "Undo everything the transaction did (ROLLBACK)" => {
+            "Deshacer todo lo que hizo la transacción (ROLLBACK)"
+        }
+        "Commit the transaction?" => "¿Confirmar la transacción?",
+        "This connection is marked as production, and its changes stay for good." => {
+            "Esta conexión está marcada como producción y sus cambios quedan de forma definitiva."
+        }
+        "Undo the transaction?" => "¿Deshacer la transacción?",
+        "Everything done in it is lost." => "Se pierde todo lo que se hizo en ella.",
+        "Nothing was done: that transaction isn't open any more, or its query is running." => {
+            "No se hizo nada: esa transacción ya no está abierta, o su consulta se está ejecutando."
+        }
+        "{query} (open transaction)" => "{query} (transacción abierta)",
+        "the object explorer" => "el explorador de objetos",
+        "Take offline…" => "Poner fuera de línea…",
+        "Bring online…" => "Poner en línea…",
+        _ => return None,
+    })
+}

@@ -22,7 +22,9 @@ pub use mermaid::{
     renderer as diagram_renderer,
 };
 pub use tree::{FileTreeEvent, FileTreeView, REVEAL};
-pub(crate) use viewer::{CheckedPreview, PatchComparison, file_patch, untracked_patch};
+pub(crate) use viewer::{
+    CheckedPreview, PatchComparison, atomic_write, file_patch, untracked_patch,
+};
 pub use viewer::{EmbeddedImages, FileView, offline_image};
 
 use std::path::{Path, PathBuf};

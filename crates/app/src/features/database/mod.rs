@@ -1,0 +1,48 @@
+//! The Database screen: SQL Server through Microsoft's TDS driver, one for the
+//! window and outside every workspace. One thread per connection (`driver`),
+//! its values as text (`values`) and the saved connections (`store`), whose
+//! passwords only live in the system's credential store.
+//!
+//! `screen` holds a `view` per server, switched in `servers`. A server has its
+//! saved list and form (`connections`), its objects (`explorer`), its `forms`
+//! and its queries (`query`): each with a connection of its own, its `script`
+//! with what edits it (`editing`) and completes it (`completion`, from the
+//! `names` its database holds), its `results`, the `filter` over them, what
+//! shares them (`export`), the changes to its rows (`edits`) and its current
+//! database (`databases`). `tabs` draws the queries' tabs and toolbar, `diagram`
+//! a database's tables and `design` one table's columns, each in one of those
+//! tabs, and `library` keeps the scripts
+//! that ran and the favorites. `search`
+//! looks in a database's names and code. Over all of it goes `agent`, the assistant.
+
+mod agent;
+mod completion;
+mod connections;
+mod databases;
+mod design;
+mod diagram;
+mod driver;
+mod editing;
+mod edits;
+mod explorer;
+mod export;
+mod filter;
+mod forms;
+mod library;
+mod names;
+mod query;
+mod results;
+mod screen;
+mod script;
+mod search;
+mod servers;
+mod store;
+mod tabs;
+#[cfg(test)]
+pub(crate) mod tests;
+mod values;
+mod view;
+
+pub use agent::AgentEvent;
+pub use screen::{DatabaseEvent, DatabaseScreen};
+pub use view::{Work, bind_keys};

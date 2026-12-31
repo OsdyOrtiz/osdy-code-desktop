@@ -297,6 +297,7 @@ impl Workspace {
         stage.set_shown(shown, cx);
         self.stages.push(stage);
         if shown {
+            self.show_projects(cx);
             self.tile_stages(window, cx);
         }
         cx.notify();
@@ -323,6 +324,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if shown {
+            self.show_projects(cx);
+        }
         let Some(stage) = self.stages.iter_mut().find(|stage| stage.id == id) else {
             return;
         };
@@ -1812,6 +1816,7 @@ pub(super) mod tests {
                     agent_worktrees: HashMap::new(),
                     next_id: 1,
                     overlay: None,
+                    database: Default::default(),
                     web_shown: Default::default(),
                     sidebar: None,
                     sidebar_visible: false,

@@ -23,12 +23,14 @@ use gpui_kit::*;
 use super::canvas::{self, Canvas, Drawn, Head, Shape, moved};
 use super::diagram::{DiagramEvent, snap};
 use super::look;
-use super::panel::{Body, PanelView};
+use super::panel::{Body, PanelView, TableEvent};
 use super::share::RefState;
 use crate::shared::ui;
 
 /// How close (px) a press must be to a relation to pick it.
 const PICK: f32 = 6.;
+/// Below this scale (px per diagram unit) the small texts can't be read.
+const LEGIBLE: f32 = 0.35;
 
 pub(super) enum ErdDrag {
     /// A table moving: where it was, where the press was (diagram units).
@@ -122,6 +124,15 @@ fn end_of(key: &str) -> Option<End> {
     Some(End::new(table, column))
 }
 
+/// The table a selection is, or is in.
+fn table_of(key: &str) -> Option<&str> {
+    match key.split_once(':')? {
+        ("t", id) => Some(id),
+        ("c", end) => Some(end.split_once('\n')?.0),
+        _ => None,
+    }
+}
+
 fn column_key(prefix: &str, end: &End) -> String {
     format!("{prefix}:{}\n{}", end.table, end.column)
 }
@@ -193,6 +204,70 @@ fn short(c: Cardinality) -> String {
 }
 
 impl PanelView {
+    /// Draw `erd` instead. The tables that stay keep where the person moved
+    /// them, and the selection if it is still there; the view stays put unless
+    /// every table is another.
+    pub fn set_erd(&mut self, erd: Erd, cx: &mut Context<Self>) {
+        let Some(s) = state(self) else { return };
+        if erd == *s.edits.base() {
+            return;
+        }
+        let stays = erd
+            .tables
+            .iter()
+            .any(|t| s.edits.base().table(&t.id).is_some());
+        s.rebase(erd);
+        if !stays {
+            s.canvas.refit();
+        }
+        cx.notify();
+    }
+
+    /// Select a table and bring it to the middle, large enough to read;
+    /// `false` when it isn't drawn. Emits nothing: the owner asked for it.
+    /// Before the panel's first frame there is no middle: it only selects.
+    pub fn show_table(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(s) = state(self) else { return false };
+        let Some(ix) = s.edits.working().table_index(id) else {
+            return false;
+        };
+        let rect = s.layout_of(None).tables[ix];
+        s.selected = Some(format!("t:{id}"));
+        s.drag = None;
+        s.canvas.centre(rect, window.rem_size(), cx);
+        cx.notify();
+        true
+    }
+
+    /// The person picked `key`: the owner of a read-only panel hears of it
+    /// when that is another table.
+    fn erd_choose(&mut self, key: String, cx: &mut Context<Self>) {
+        let was = self.erd().and_then(|s| s.selected.as_deref());
+        if self.read_only
+            && let Some(table) = table_of(&key)
+            && was.and_then(table_of) != Some(table)
+        {
+            cx.emit(TableEvent::Selected(table.to_string()));
+        }
+        self.canvas_select(Some(key), cx);
+    }
+
+    /// A double-click's (or a longer one's) press on `key`: rename it, or
+    /// open its table when nothing can be renamed.
+    fn erd_activate(
+        &mut self,
+        key: &str,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.read_only {
+            self.erd_rename(key, window, cx);
+        } else if let Some(table) = table_of(key).filter(|_| clicks == 2) {
+            cx.emit(TableEvent::Opened(table.to_string()));
+        }
+    }
+
     fn erd(&self) -> Option<&ErdState> {
         match &self.body {
             Some(Body::Erd(s)) => Some(s),
@@ -201,6 +276,14 @@ impl PanelView {
     }
 
     fn erd_edit(&mut self, change: Change, cx: &mut Context<Self>) -> bool {
+        // Where a table is drawn is the person's even when the rest is locked.
+        if self.read_only
+            && matches!(change, Change::Move { .. })
+            && let Some(s) = state(self)
+        {
+            cx.notify();
+            return s.edits.edit(&change).is_ok();
+        }
         self.edit_with(cx, |body| match body {
             Body::Erd(s) => Some(s.edits.edit(&change)),
             _ => None,
@@ -288,7 +371,7 @@ impl PanelView {
 
         // Relation pills: the cardinality (and label) halfway, on the cross run.
         for (ix, (r, g)) in shown.relations.iter().zip(&l.relations).enumerate() {
-            if scale < 0.35 {
+            if scale < LEGIBLE {
                 break;
             }
             let p = g.path.point_at(0.5);
@@ -329,12 +412,7 @@ impl PanelView {
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
-                                    this.erd_pick(
-                                        format!("r:{id}"),
-                                        event.click_count >= 2,
-                                        window,
-                                        cx,
-                                    )
+                                    this.erd_pick(format!("r:{id}"), event.click_count, window, cx)
                                 }),
                             ),
                     )
@@ -368,7 +446,11 @@ impl PanelView {
             empty: shown
                 .tables
                 .is_empty()
-                .then_some(crate::shared::i18n::t("No tables yet. Add one with +.")),
+                .then_some(crate::shared::i18n::t(if self.read_only {
+                    "No tables"
+                } else {
+                    "No tables yet. Add one with +."
+                })),
         }
     }
 
@@ -437,7 +519,13 @@ impl PanelView {
                 t.code_ref.clone().filter(|_| scale >= 0.5),
                 |d, code_ref| d.child(self.erd_ref_button(ti, &t.id, code_ref, scale, cx)),
             );
-        let rows = t.columns.iter().map(|col| {
+        // Every column of a whole database is most of what a frame costs.
+        let columns = if self.read_only && scale < LEGIBLE {
+            &[][..]
+        } else {
+            &t.columns
+        };
+        let rows = columns.iter().map(|col| {
             let end = End::new(&t.id, &col.name);
             let key = column_key("c", &end);
             let row_picked = selected == Some(key.as_str());
@@ -505,7 +593,7 @@ impl PanelView {
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        this.erd_pick(target.clone(), event.click_count >= 2, window, cx)
+                        this.erd_pick(target.clone(), event.click_count, window, cx)
                     }),
                 )
                 .child(
@@ -543,8 +631,9 @@ impl PanelView {
                             if col.unique && !col.pk { " uq" } else { "" }
                         )),
                 )
-                .child(handle(true))
-                .child(handle(false))
+                .when(!self.read_only, |d| {
+                    d.child(handle(true)).child(handle(false))
+                })
         });
         look::card(tone, scale)
             .flex()
@@ -658,7 +747,7 @@ impl PanelView {
                         cx,
                     )
                 }));
-                rows.push(canvas::actions(vec![
+                let actions = canvas::actions(vec![
                     rename("genui-erd-rename", "Rename", key.to_string(), cx),
                     canvas::action("genui-erd-add-column", IconName::Plus, "Column").on_click(
                         cx.listener(move |this, _, window, cx| this.add_column(&add, window, cx)),
@@ -675,7 +764,8 @@ impl PanelView {
                             )
                         }),
                     ),
-                ]));
+                ]);
+                rows.extend((!self.read_only).then_some(actions));
                 Some(canvas::details(
                     t.icon.and_then(look::icon).unwrap_or(IconName::Database),
                     tone_of(t),
@@ -689,6 +779,10 @@ impl PanelView {
                 let t = shown.table(&end.table)?;
                 let col = t.column(&end.column)?;
                 let flag = |name: &'static str, on: bool, cx: &mut Context<Self>| {
+                    if self.read_only {
+                        let chip = ui::chip(crate::shared::i18n::t(name), ui::accent());
+                        return div().when(on, |d| d.child(chip)).into_any_element();
+                    }
                     let end = end.clone();
                     canvas::pills(
                         "genui-erd-flag",
@@ -739,7 +833,7 @@ impl PanelView {
                         .child(format!("→ {}.{}", fk.table, fk.column))
                         .into_any_element()
                 }));
-                rows.push(canvas::actions(vec![
+                let actions = canvas::actions(vec![
                     rename("genui-erd-rename", "Rename", key.to_string(), cx),
                     rename("genui-erd-type", "Type", column_key("y", &end), cx),
                     canvas::action("genui-erd-ask", IconName::MessageSquare, "Ask about this")
@@ -755,7 +849,8 @@ impl PanelView {
                             )
                         }),
                     ),
-                ]));
+                ]);
+                rows.extend((!self.read_only).then_some(actions));
                 Some(canvas::details(
                     if col.pk {
                         IconName::KeyRound
@@ -775,6 +870,14 @@ impl PanelView {
                     r.from.table, r.from.column, r.to.table, r.to.column
                 );
                 let subject = format!("the relation {title}");
+                if self.read_only {
+                    let facts = h_flex()
+                        .gap_1p5()
+                        .child(ui::chip(short(r.cardinality), ui::info()))
+                        .children(r.label.clone());
+                    let rows = vec![facts.into_any_element()];
+                    return Some(canvas::details(IconName::Link, ui::info(), title, rows, cx));
+                }
                 let (id, gone) = (r.id.clone(), r.id.clone());
                 Some(canvas::details(
                     IconName::Link,
@@ -823,14 +926,20 @@ impl PanelView {
         }
     }
 
-    /// Select `key` (a column or a relation); a double-click renames it.
-    fn erd_pick(&mut self, key: String, rename: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Select `key` (a column or a relation); a double-click activates it.
+    fn erd_pick(
+        &mut self,
+        key: String,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus, cx);
         self.finish_canvas_edit(true, cx);
-        if rename {
-            self.erd_rename(&key, window, cx);
+        if clicks >= 2 {
+            self.erd_activate(&key, clicks, window, cx);
         } else {
-            self.canvas_select(Some(key), cx);
+            self.erd_choose(key, cx);
         }
     }
 
@@ -846,7 +955,7 @@ impl PanelView {
         self.finish_canvas_edit(true, cx);
         let key = format!("t:{id}");
         if event.click_count >= 2 {
-            self.erd_rename(&key, window, cx);
+            self.erd_activate(&key, event.click_count, window, cx);
             return;
         }
         let rem = window.rem_size();
@@ -856,8 +965,8 @@ impl PanelView {
         else {
             return;
         };
+        self.erd_choose(key, cx);
         if let Some(s) = state(self) {
-            s.selected = Some(key);
             let grab = s.canvas.to_world(event.position, rem);
             s.drag = Some(ErdDrag::Table {
                 id: id.to_string(),
@@ -934,7 +1043,7 @@ impl PanelView {
             .min_by(|a, b| a.1.total_cmp(&b.1));
         match hit {
             Some((id, _)) => {
-                self.erd_pick(format!("r:{id}"), event.click_count >= 2, window, cx);
+                self.erd_pick(format!("r:{id}"), event.click_count, window, cx);
                 true
             }
             None => false,
@@ -1215,6 +1324,7 @@ impl PanelView {
             return false;
         };
         match keystroke.key.as_str() {
+            "backspace" | "delete" if self.read_only => return false,
             "backspace" | "delete" => {
                 let change = match what {
                     "t" => Change::RemoveTable {
@@ -1235,7 +1345,7 @@ impl PanelView {
                 };
                 self.erd_remove(change, cx);
             }
-            "enter" => self.erd_rename(&key, window, cx),
+            "enter" => self.erd_activate(&key, 2, window, cx),
             "escape" => self.canvas_select(None, cx),
             _ => return false,
         }

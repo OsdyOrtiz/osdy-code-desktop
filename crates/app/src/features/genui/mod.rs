@@ -61,6 +61,7 @@ pub use html::HtmlView;
 use live::SharedEnv;
 pub use live::todo_records;
 pub use panel::PanelView;
+pub use panel::TableEvent;
 pub use templates::{TemplatesEvent, TemplatesView};
 
 const NOTE_PLACEHOLDER: &str = "Add a note for the agent (optional)";
