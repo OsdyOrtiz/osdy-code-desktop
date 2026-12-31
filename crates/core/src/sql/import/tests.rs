@@ -1154,6 +1154,24 @@ fn a_value_goes_in_whole_or_does_not_go_in() {
     }
 }
 
+/// The server takes a column's type from all of an `INSERT`'s values, and
+/// Microsoft doesn't say which it is when they are all NULL.
+#[test]
+fn a_null_of_the_first_row_says_the_type_the_others_may_not() {
+    let table = csv("d,g,n\n,,1\n,,2\n");
+    let to = existing(vec![
+        target("d", ("datetime2", 8, 23, 3), NULLABLE),
+        target("g", ("uniqueidentifier", 16, 0, 0), NULLABLE),
+        target("n", ("int", 4, 10, 0), NULLABLE),
+    ]);
+    let import = Import::existing("d", "s", "t", to, &table, &propose(&table));
+    let sql: String = (batches(&table, &import).unwrap()).map(|b| b.sql).collect();
+    let values = "VALUES
+    (CAST(NULL AS datetime2(3)), CAST(NULL AS uniqueidentifier), 1),
+    (NULL, NULL, 2);";
+    assert!(sql.contains(values), "{sql}");
+}
+
 #[test]
 fn an_empty_cell_is_null_unless_a_text_is_asked_for() {
     let table = csv("a,b,x\n,,1\n \t,\"\",1\n");

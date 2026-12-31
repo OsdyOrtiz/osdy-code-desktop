@@ -868,3 +868,16 @@ fn the_queries_read_their_own_database() {
     assert_eq!((sizes[0].rows, sizes[0].bytes), (12, 8_192));
     assert_eq!((sizes[1].rows, sizes[1].bytes), (0, 0));
 }
+
+/// The server takes a column's type from all of an `INSERT`'s values, and
+/// Microsoft doesn't say which it is when they are all NULL.
+#[test]
+fn a_null_of_the_first_row_says_the_type_the_others_may_not() {
+    let rows = set(&[&["d", "date"], &["x", "xml"], &["n", "int"]]);
+    let mut data = TableData::new("d", "s", "t", &rows, true).unwrap();
+    let none = vec![None, None, None];
+    let mut text = data.rows(&[none.clone(), none]).unwrap();
+    text.push_str(&data.footer());
+    let values = "VALUES\n(CAST(NULL AS date), CAST(NULL AS xml), NULL),\n(NULL, NULL, NULL);";
+    assert!(text.contains(values), "{text}");
+}

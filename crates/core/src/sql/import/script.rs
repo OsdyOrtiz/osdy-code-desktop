@@ -242,7 +242,15 @@ IF @@TRANCOUNT <> 1 OR NOT EXISTS (SELECT 1 FROM #osdy_import WHERE {condition})
                 // `check` wrote every one of them before.
                 let written = target.write(row.cell(fill.column), *fill);
                 let written = written.expect("an import with values that don't fit");
-                values.push_str(written.as_deref().unwrap_or("NULL"));
+                match written {
+                    Some(written) => values.push_str(&written),
+                    // The column's type comes from all of its values here, and
+                    // a number, as NULL alone may be, isn't made one of these.
+                    None if taken == 0 && !becomes_a(target.kind) => {
+                        values.push_str(&format!("CAST(NULL AS {})", target.declared));
+                    }
+                    None => values.push_str("NULL"),
+                }
             }
             values.push(')');
             if taken > 0 && values.len() > bytes {
@@ -324,4 +332,12 @@ impl Target<'_> {
             literal(&message.replace('%', "%%"))
         )
     }
+}
+
+/// Whether the server turns a number into this kind by itself.
+fn becomes_a(kind: Kind) -> bool {
+    !matches!(
+        kind,
+        Kind::Date | Kind::Time(_) | Kind::DateTime2(_) | Kind::DateTimeOffset(_) | Kind::Guid
+    )
 }

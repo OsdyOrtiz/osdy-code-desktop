@@ -230,6 +230,10 @@ pub struct TableData {
 struct Column {
     name: String,
     form: Form,
+    /// The `NULL` of an `INSERT`'s first row. The column's type comes from all
+    /// of its values there, and a number, as `NULL` alone may be, isn't made a
+    /// date, a GUID or one of the others in quotes or bytes.
+    null: String,
     /// Of a `varchar` that hasn't had any but ASCII: the server turns what
     /// another code page lacks into `?` without a word.
     code_page: Option<String>,
@@ -278,6 +282,10 @@ impl TableData {
                 .then(|| cell(row, 7).unwrap_or("0").to_owned());
             columns.push(Column {
                 name,
+                null: match form {
+                    Form::Quoted | Form::Xml | Form::Clr(_) => format!("CAST(NULL AS {kind})"),
+                    _ => "NULL".to_owned(),
+                },
                 form,
                 code_page,
             });
@@ -351,7 +359,8 @@ impl TableData {
             let mut values = Vec::with_capacity(row.len());
             for (place, (column, value)) in self.columns.iter_mut().zip(row).enumerate() {
                 let Some(value) = value else {
-                    values.push("NULL".to_owned());
+                    let first = self.filled == 0;
+                    values.push(if first { &*column.null } else { "NULL" }.to_owned());
                     continue;
                 };
                 let written = column.form.write(value);
