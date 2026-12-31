@@ -153,7 +153,7 @@ fn a_table_with_its_rows() {
 -- It is whole only if its last line is \"-- End of the script.\"
 -- What couldn't be written is under \"Not scripted\" or \"Not here\".
 -- Never here: users, permissions, extended properties, triggers that weren't chosen, and of a table
--- its masks, filegroups, compression, temporal history and other storage options.
+-- its masks, filegroups, compression, temporal history, NOT FOR REPLICATION and other storage options.
 -- A module renamed with sp_rename has its old name.
 -- The tables were read one after the other, without stopping who writes: rows changed meanwhile
 -- can be missing, repeated, or not match another table's.
