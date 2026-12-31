@@ -137,12 +137,12 @@ impl Diagram {
 impl DatabaseView {
     /// The one shown instead of a query.
     pub(super) fn diagram(&self) -> Option<&Diagram> {
-        let id = self.shown_diagram?;
+        let id = self.shown_page?;
         self.diagrams.iter().find(|diagram| diagram.id == id)
     }
 
     fn diagram_mut(&mut self) -> Option<&mut Diagram> {
-        let id = self.shown_diagram?;
+        let id = self.shown_page?;
         self.diagrams.iter_mut().find(|diagram| diagram.id == id)
     }
 
@@ -157,8 +157,8 @@ impl DatabaseView {
     ) {
         let open = self.diagrams.iter().position(|d| d.database == database);
         let at = open.unwrap_or_else(|| {
-            let id = self.next_diagram;
-            self.next_diagram += 1;
+            let id = self.next_page;
+            self.next_page += 1;
             let search = cx.new(|cx| InputState::new(window, cx).placeholder(t(bar::SEARCH)));
             let typed = cx.subscribe(&search, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change)
@@ -184,7 +184,7 @@ impl DatabaseView {
             });
             self.diagrams.len() - 1
         });
-        self.show_diagram(self.diagrams[at].id, window, cx);
+        self.show_page(self.diagrams[at].id, window, cx);
         if let Some(table) = table {
             self.diagrams[at].wanted = Some(table.clone());
             self.choose_tables(Chosen::Around(table), window, cx);
@@ -193,33 +193,51 @@ impl DatabaseView {
         self.draw_diagrams(window, cx);
     }
 
-    pub(super) fn show_diagram(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show a diagram or a design.
+    pub(super) fn show_page(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.close_databases(window, cx);
         self.library.close();
-        self.shown_diagram = Some(id);
+        self.shown_page = Some(id);
         self.focus_content(window, cx);
         cx.emit(ViewEvent::Changed);
         cx.notify();
     }
 
-    pub(super) fn focus_diagram(&self, window: &mut Window, cx: &mut App) {
-        if let Some(diagram) = self.diagram() {
-            window.focus(&diagram.focus, cx);
+    /// Show the query again, with the keyboard where it is.
+    pub(super) fn uncover_query(&mut self, cx: &mut Context<Self>) {
+        if self.shown_page.take().is_some() {
+            cx.notify();
         }
     }
 
-    pub(super) fn close_diagram(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// The shown diagram or design.
+    pub(super) fn focus_page(&self, window: &mut Window, cx: &mut App) {
+        let diagram = self.diagram().map(|diagram| &diagram.focus);
+        if let Some(focus) = diagram.or(self.design().map(|design| &design.focus)) {
+            window.focus(focus, cx);
+        }
+    }
+
+    fn close_diagram(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.diagrams.retain(|diagram| diagram.id != id);
-        if self.shown_diagram == Some(id) {
+        if self.shown_page == Some(id) {
             self.show_query(self.active, window, cx);
         }
         cx.notify();
     }
 
-    /// Close the shown query or diagram.
+    pub(super) fn close_page(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.designs.iter().any(|design| design.id == id) {
+            self.close_design(id, window, cx);
+        } else {
+            self.close_diagram(id, window, cx);
+        }
+    }
+
+    /// Close the shown query, diagram or design.
     pub(super) fn close_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.shown_diagram {
-            Some(id) => self.close_diagram(id, window, cx),
+        match self.shown_page {
+            Some(id) => self.close_page(id, window, cx),
             None => self.close_query(self.query().id, window, cx),
         }
     }
@@ -345,7 +363,7 @@ impl DatabaseView {
 
     /// Draw others, in the shown diagram.
     fn choose_tables(&mut self, chosen: Chosen, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.shown_diagram else {
+        let Some(id) = self.shown_page else {
             return;
         };
         let Some(at) = self.diagrams.iter().position(|d| d.id == id) else {
@@ -396,7 +414,7 @@ impl DatabaseView {
             diagram.selected = Some(table);
             self.show_wanted(id, window, cx);
         }
-        self.focus_diagram(window, cx);
+        self.focus_page(window, cx);
         cx.notify();
     }
 

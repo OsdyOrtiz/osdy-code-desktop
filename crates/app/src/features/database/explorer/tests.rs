@@ -126,6 +126,22 @@ fn pick(cx: &mut VisualTestContext, node: &'static str, nth: usize) {
     cx.run_until_parked();
 }
 
+/// The `nth` of the "Script as" menu, which is the `at` item of the node's.
+fn script_as(cx: &mut VisualTestContext, node: &'static str, at: usize, nth: usize) {
+    let bounds = cx.debug_bounds(node).unwrap().center();
+    cx.simulate_mouse_down(bounds, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(bounds, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&"down ".repeat(at));
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    if nth > 1 {
+        cx.simulate_keystrokes(&"down ".repeat(nth - 1));
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
 fn double_click(cx: &mut VisualTestContext, node: &'static str) {
     use gpui_kit::{MouseDownEvent, MouseUpEvent};
     let position = cx.debug_bounds(node).unwrap().center();
@@ -306,7 +322,7 @@ fn a_refresh_reads_the_open_folders_and_keeps_them_open(cx: &mut TestAppContext)
     assert!(shown(cx, "database-node-dbo.otra") && !shown(cx, "database-node-dbo.vista"));
 
     // A folder's own Refresh leaves the rest alone.
-    pick(cx, "database-node-Tables", 1);
+    pick(cx, "database-node-Tables", 2);
     dialed.answer(cx, "sys.tables", TABLES);
     assert!(dialed.asked().is_none());
     assert!(shown(cx, "database-node-dbo.Facturas"));
@@ -349,7 +365,7 @@ fn a_menu_only_writes_in_the_editor(cx: &mut TestAppContext) {
     write(&view, cx, "");
 
     // DELETE needs the columns first.
-    pick(cx, "database-node-dbo.clientes", 6);
+    script_as(cx, "database-node-dbo.clientes", 4, 8);
     assert_eq!(text(&view, cx), "");
     let column: &[&str] = &[
         "dbo", "id", "sys", "int", "0", "4", "10", "0", "0", "1", "NULL", "NULL", "1", "0",
@@ -362,20 +378,106 @@ fn a_menu_only_writes_in_the_editor(cx: &mut TestAppContext) {
     // An encrypted module: a notice and no text.
     click(cx, "database-node-Views");
     dialed.answer(cx, "sys.views", &[&["dbo", "v]"]]);
-    pick(cx, "database-node-dbo.v]", 2);
+    script_as(cx, "database-node-dbo.v]", 2, 1);
     dialed.answer(cx, "sys.sql_modules", &[&["NULL", "1", "1"]]);
     assert_eq!((text(&view, cx).as_str(), notices(cx)), ("", 1));
     // So is the server's error.
-    pick(cx, "database-node-dbo.v]", 2);
+    script_as(cx, "database-node-dbo.v]", 2, 1);
     let (_, reply) = dialed.asked().unwrap();
     reply.try_send(Err(error(0))).unwrap();
     cx.run_until_parked();
     assert_eq!((text(&view, cx).as_str(), notices(cx)), ("", 2));
 
-    pick(cx, "database-node-dbo.v]", 5);
+    pick(cx, "database-node-dbo.v]", 3);
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("[dbo].[v]]]"));
     assert!(server.sent.next().is_none(), "something ran");
+    assert!(!view.read_with(cx, |view, _| view.is_running()));
+}
+
+#[gpui_kit::test]
+fn a_table_opens_its_design(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = connect(cx, &temp);
+    with_tables(cx, &dialed);
+    pick(cx, "database-node-dbo.clientes", 3);
+    let design = view.read_with(cx, |view, _| {
+        let design = view.design().unwrap();
+        (design.database.clone(), design.table.clone())
+    });
+    assert_eq!(design, ("ventas".into(), "clientes".into()));
+    assert!(server.sent.next().is_none(), "something ran");
+}
+
+#[gpui_kit::test]
+fn a_folder_offers_a_script_for_what_goes_in_it(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = connect(cx, &temp);
+    dialed.answer(cx, "sys.databases", DATABASES);
+    click(cx, "database-node-ventas");
+    pick(cx, "database-node-Tables", 1);
+    let written = text(&view, cx);
+    assert!(written.starts_with("USE [ventas]\nGO\nCREATE TABLE dbo.<name>"));
+    assert!(server.sent.next().is_none(), "something ran");
+}
+
+#[gpui_kit::test]
+fn the_top_rows_are_edited_in_a_query_of_their_own(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = connect(cx, &temp);
+    with_tables(cx, &dialed);
+    write(&view, cx, "SELECT 'mine'");
+    pick(cx, "database-node-dbo.clientes", 2);
+    let top = "USE [ventas]\nGO\nSELECT TOP (200) *\nFROM [dbo].[clientes]\n";
+    assert_eq!(text(&view, cx), top);
+    // It waits for its database, and then runs only that.
+    let mut own = dialed.0.borrow_mut().pop().unwrap();
+    assert!(own.sent.next().is_none());
+    own.answer(cx, [Event::Connected(session())]);
+    assert_eq!(own.ran().unwrap(), ["USE [ventas]\n"]);
+    own.answer(cx, [finished(false)]);
+    assert_eq!(
+        own.ran().unwrap(),
+        [
+            "USE [ventas]\n",
+            "SELECT TOP (200) *\nFROM [dbo].[clientes]\n"
+        ]
+    );
+    let asks = dialed.count();
+    let batch = Event::Batch {
+        at: 1,
+        database: "ventas".into(),
+    };
+    own.answer(cx, [batch, Event::Result(set(&[&["1"]])), finished(false)]);
+    // Editing asks the server what the rows are, on a connection of its own.
+    assert_eq!(dialed.count(), asks + 1);
+    assert!(server.sent.next().is_none());
+    view.read_with(cx, |view, cx| {
+        let first = view.queries[0].script.editor.read(cx).text().to_string();
+        assert_eq!(first, "SELECT 'mine'");
+    });
+    // Only that once.
+    run(&view, cx);
+    own.ran().unwrap();
+    let batch = Event::Batch {
+        at: 1,
+        database: "ventas".into(),
+    };
+    own.answer(cx, [batch, Event::Result(set(&[&["1"]])), finished(false)]);
+    assert_eq!(dialed.count(), asks + 1);
+}
+
+#[gpui_kit::test]
+fn the_top_rows_do_not_run_if_their_database_does_not_open(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = connect(cx, &temp);
+    with_tables(cx, &dialed);
+    pick(cx, "database-node-dbo.clientes", 2);
+    let mut own = dialed.0.borrow_mut().pop().unwrap();
+    own.answer(cx, [Event::Connected(session())]);
+    own.ran().unwrap();
+    own.answer(cx, [Event::Message(error(0)), finished(true)]);
+    assert!(own.sent.next().is_none());
     assert!(!view.read_with(cx, |view, _| view.is_running()));
 }
 
@@ -387,8 +489,8 @@ fn using_a_database_is_a_run_of_the_editors_connection(cx: &mut TestAppContext) 
     pick(cx, "database-node-ventas", 1);
     assert_eq!(server.ran().unwrap(), ["USE [ventas]\n"]);
     assert_eq!(text(&view, cx), "");
-    // Disabled while something runs: the first one is Copy name.
-    pick(cx, "database-node-ventas", 1);
+    // Disabled while something runs: the first one is Script as.
+    pick(cx, "database-node-ventas", 2);
     assert!(server.ran().is_none());
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("[ventas]"));
@@ -507,6 +609,21 @@ fn a_menu_opens_a_form_but_not_over_a_system_database(cx: &mut TestAppContext) {
     assert!(!asks(cx));
     pick(cx, "database-node-Databases", 1);
     assert!(asks(cx));
+    // One that is offline can only come back.
+    cx.update(|window, cx| window.close_all_dialogs(cx));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let labels = |name: &str, state: &str, open: &str, system: bool| {
+        let rows = set(&[&["NULL", name, state, open]]);
+        let node = catalog::root()[0].parse(&rows).pop().unwrap();
+        let forms = forms(&node, system).into_iter();
+        forms.map(|(label, _)| label).collect::<Vec<_>>()
+    };
+    assert_eq!(labels("vieja", "OFFLINE", "0", false), ["Bring online…"]);
+    assert!(labels("ventas", "ONLINE", "1", false).contains(&"Take offline…"));
+    assert!(labels("master", "ONLINE", "1", true).is_empty());
+    assert!(labels("vieja", "RESTORING", "0", false).is_empty());
 }
 
 #[gpui_kit::test]
@@ -564,6 +681,10 @@ fn each_node_opens_its_own_forms() {
     };
     let of = |on, principal| ("Permissions…", Form::Permissions { on, principal });
     let own = || Securable::Database(database());
+    let state = |database: &str, offline| Form::SetState {
+        database: database.into(),
+        offline,
+    };
     let cases = [
         (
             databases.clone(),
@@ -594,9 +715,13 @@ fn each_node_opens_its_own_forms() {
                     },
                 ),
                 of(own(), None),
+                ("Take offline…", state("ventas", true)),
             ],
         ),
-        (offline.clone(), vec![]),
+        (
+            offline.clone(),
+            vec![("Bring online…", state("vieja", false))],
+        ),
         (logins.clone(), vec![("New login…", Form::CreateLogin)]),
         (
             person(&logins),

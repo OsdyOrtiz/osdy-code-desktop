@@ -13,7 +13,7 @@ use crate::shared::i18n::t;
 use crate::shared::ui;
 
 impl Note {
-    fn render(&self) -> Div {
+    pub(in super::super) fn render(&self) -> Div {
         let (icon, tone) = match self.tone {
             Tone::Quiet => (IconName::Info, ui::muted()),
             Tone::Good => (IconName::CircleCheck, ui::success()),
@@ -25,7 +25,7 @@ impl Note {
 }
 
 /// It wraps rather than hide its end.
-fn line(icon: IconName, tone: Hsla, text: String) -> Div {
+pub(in super::super) fn line(icon: IconName, tone: Hsla, text: String) -> Div {
     h_flex()
         .flex_1()
         .min_w(rems(160. / 16.))
@@ -49,7 +49,7 @@ impl DatabaseView {
             .disabled(mode.is_none())
             .loading(matches!(mode, Some(Mode::Asking { .. })))
             .selected(matches!(mode, Some(Mode::On { .. } | Mode::Refused(_))))
-            .map(|button| match self.is_tight() {
+            .map(|button| match self.is_results_tight() {
                 true => button,
                 false => button.label(t("Edit")),
             })

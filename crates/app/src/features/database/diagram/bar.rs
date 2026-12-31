@@ -78,7 +78,7 @@ impl DatabaseView {
                 search.focus(window, cx);
             });
         } else {
-            self.focus_diagram(window, cx);
+            self.focus_page(window, cx);
         }
         cx.notify();
     }

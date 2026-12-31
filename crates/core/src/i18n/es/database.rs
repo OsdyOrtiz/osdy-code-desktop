@@ -425,14 +425,20 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The explorer has no connection to the server. The script keeps its own." => {
             "El explorador no tiene conexión con el servidor. El script conserva la suya."
         }
+        "Script as" => "Generar script",
+        "DROP and CREATE" => "DROP y CREATE",
+        "Edit top 200 rows" => "Editar las primeras 200 filas",
+        "New table…" => "Nueva tabla…",
+        "New view…" => "Nueva vista…",
+        "New stored procedure…" => "Nuevo procedimiento almacenado…",
+        "New scalar function…" => "Nueva función escalar…",
+        "New table function…" => "Nueva función de tabla…",
+        "New trigger…" => "Nuevo desencadenador…",
+        "New index…" => "Nuevo índice…",
+        "New schema…" => "Nuevo esquema…",
+        "New synonym…" => "Nuevo sinónimo…",
+        "New sequence…" => "Nueva secuencia…",
         "Select top 1000 rows" => "Seleccionar las primeras 1000 filas",
-        "Script as CREATE" => "Script como CREATE",
-        "Script as ALTER" => "Script como ALTER",
-        "Script as DROP" => "Script como DROP",
-        "Script as INSERT" => "Script como INSERT",
-        "Script as UPDATE" => "Script como UPDATE",
-        "Script as DELETE" => "Script como DELETE",
-        "Script as EXECUTE" => "Script como EXECUTE",
         "“{name}” can't be scripted: its definition is encrypted or not visible to this login." => {
             "No se puede generar el script de “{name}”: su definición está cifrada o este inicio de sesión no puede verla."
         }
@@ -493,6 +499,31 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
             "Se pierden los cambios en filas sin escribir de {count} resultados."
         }
         "Close anyway" => "Cerrar igualmente",
+        // Ending a transaction, and taking a database offline.
+        "Line {line}: the database stops being available to others, or cuts them off" => {
+            "Línea {line}: la base de datos deja de estar disponible para los demás, o los desconecta"
+        }
+        "Commit changes" => "Confirmar",
+        "Undo changes" => "Deshacer",
+        "Keep the changes of the transaction (COMMIT)" => {
+            "Conservar los cambios de la transacción (COMMIT)"
+        }
+        "Undo everything the transaction did (ROLLBACK)" => {
+            "Deshacer todo lo que hizo la transacción (ROLLBACK)"
+        }
+        "Commit the transaction?" => "¿Confirmar la transacción?",
+        "This connection is marked as production, and its changes stay for good." => {
+            "Esta conexión está marcada como producción y sus cambios quedan de forma definitiva."
+        }
+        "Undo the transaction?" => "¿Deshacer la transacción?",
+        "Everything done in it is lost." => "Se pierde todo lo que se hizo en ella.",
+        "Nothing was done: that transaction isn't open any more, or its query is running." => {
+            "No se hizo nada: esa transacción ya no está abierta, o su consulta se está ejecutando."
+        }
+        "{query} (open transaction)" => "{query} (transacción abierta)",
+        "the object explorer" => "el explorador de objetos",
+        "Take offline…" => "Poner fuera de línea…",
+        "Bring online…" => "Poner en línea…",
         _ => return None,
     })
 }

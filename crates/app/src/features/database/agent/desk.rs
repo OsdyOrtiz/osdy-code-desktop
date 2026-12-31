@@ -218,6 +218,8 @@ fn put(
     window: &mut Window,
     cx: &mut App,
 ) {
+    // A diagram may cover it.
+    view.update(cx, |view, cx| view.uncover_query(cx));
     let editor = view.read(cx).query().script.editor.clone();
     editor.update(cx, |editor, cx| {
         editor.set_selected_range(edit.range, cx);

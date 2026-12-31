@@ -9,10 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gentle_core::sql::agent::PROMPT;
 use gpui_kit::component::WindowExt as _;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    TestAppContext, VisualTestContext, Window, div, px, size,
-};
+use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
 use serde_json::{Value, json};
 
 use super::{DatabaseAgent, MAILBOX_ENV, POLL, extension, install, is_own, sessions};
@@ -21,29 +18,14 @@ use crate::features::database::names::tests::tell_names;
 use crate::features::database::query::tests::{Dialed, ended};
 use crate::features::database::screen::DatabaseScreen;
 use crate::features::database::tests::{
-    Server, Temp, click, disconnect, error, run, screen, set, text, write,
+    Server, Temp, click, connection as saved, disconnect, error, run, screen, set, text, write,
 };
 use crate::features::database::view::DatabaseView;
 use crate::features::session::SessionEvent;
 use crate::features::workspaces::SavedDatabase;
 
-/// The window: the screen with the assistant over it, as its owner has them.
-struct Host {
-    screen: Entity<DatabaseScreen>,
-    agent: Entity<DatabaseAgent>,
-}
-
-impl Render for Host {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .relative()
-            .size_full()
-            .child(self.screen.clone())
-            .child(self.agent.clone())
-    }
-}
-
 struct Desk {
+    screen: Entity<DatabaseScreen>,
     agent: Entity<DatabaseAgent>,
     view: Entity<DatabaseView>,
     server: Server,
@@ -63,14 +45,12 @@ impl Desk {
         let mut made = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let screen = screen(&data, &SavedDatabase::default(), window, cx);
-            let agent = cx.new(|_| DatabaseAgent::new(screen.downgrade(), window));
-            made = Some((screen.clone(), agent.clone()));
-            let host = cx.new(|_| Host { screen, agent });
-            gpui_kit::base::Root::new(host, window, cx)
+            made = Some(screen.clone());
+            gpui_kit::base::Root::new(screen, window, cx)
         });
-        cx.simulate_resize(size(px(1200.), px(800.)));
-        let (screen, agent) = made.unwrap();
-        let view = cx.read(|cx| screen.read(cx).view());
+        cx.simulate_resize(size(px(1500.), px(800.)));
+        let screen: Entity<DatabaseScreen> = made.unwrap();
+        let (view, agent) = cx.read(|cx| (screen.read(cx).view(), screen.read(cx).agent()));
         let dialed = Dialed::default();
         let dials = dialed.0.clone();
         view.update(cx, |view, _| {
@@ -84,9 +64,9 @@ impl Desk {
             });
         });
         let server = Server::connect(&view, cx, true);
-        agent.update_in(cx, |agent, window, cx| agent.start(&data, window, cx));
-        cx.run_until_parked();
+        click(cx, "database-assistant");
         let desk = Self {
+            screen,
             agent,
             view,
             server,
@@ -150,6 +130,15 @@ impl Desk {
             let editor = view.query().script.editor.clone();
             editor.update(cx, |editor, cx| editor.set_selected_range(range, cx));
         });
+    }
+}
+
+/// Another server's, with a Windows sign-in, which reads no password.
+fn connection(id: &str) -> gentle_core::sql::connection::Connection {
+    gentle_core::sql::connection::Connection {
+        id: id.into(),
+        auth: gentle_core::sql::connection::Auth::Windows,
+        ..saved(false)
     }
 }
 
@@ -434,6 +423,84 @@ fn its_owner_hears_only_what_concerns_it(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(*heard.borrow(), ["providers", "changed"]);
+}
+
+#[gpui_kit::test]
+fn what_it_reads_is_of_the_server_and_the_query_shown(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 'first server'");
+    assert!(desk.screen(cx).contains("first server"));
+    run(&desk.view, cx);
+    desk.server.answer(
+        cx,
+        [Event::Result(set(&["SENTINEL"])), ended("ventas", false)],
+    );
+    click(cx, "database-share");
+    assert!(desk.screen(cx).contains("SENTINEL"));
+
+    // Another server, with a script of its own.
+    let other = connection("2");
+    desk.screen
+        .update_in(cx, |screen, window, cx| screen.open(other, window, cx));
+    cx.run_until_parked();
+    let second = cx.read(|cx| desk.screen.read(cx).view());
+    assert_ne!(second, desk.view);
+    second.update(cx, |view, cx| {
+        view.picking = false;
+        cx.notify();
+    });
+    write(&second, cx, "SELECT 'second server'");
+    let told = desk.screen(cx);
+    assert!(told.contains("second server"));
+    assert!(!told.contains("first server") && !told.contains("SENTINEL"));
+    // What it writes now is for this one.
+    desk.write(cx, "replace_all", "SELECT 2").unwrap();
+    assert_eq!(text(&second, cx), "SELECT 2");
+    assert_eq!(text(&desk.view, cx), "SELECT 'first server'");
+}
+
+#[gpui_kit::test]
+fn sharing_from_the_results_is_only_offered_while_it_is_open(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    let shares = |cx: &mut VisualTestContext| cx.debug_bounds("database-share").is_some();
+    assert!(!shares(cx), "nothing to share");
+    write(&desk.view, cx, "SELECT 1");
+    run(&desk.view, cx);
+    let answers = [
+        Event::Result(set(&["SENTINEL"])),
+        Event::Message(error(0)),
+        ended("ventas", false),
+    ];
+    desk.server.answer(cx, answers);
+    assert!(shares(cx));
+    click(cx, "database-share");
+    let told = desk.screen(cx);
+    assert!(told.contains("SENTINEL") && !told.contains("Invalid object"));
+    // The same button takes it back.
+    click(cx, "database-share");
+    assert!(!desk.screen(cx).contains("SENTINEL"));
+    // Hidden, or ended, the button goes too.
+    click(cx, "database-assistant");
+    assert!(cx.debug_bounds("database-agent-card").is_none() && !shares(cx));
+    click(cx, "database-assistant");
+    assert!(cx.debug_bounds("database-agent-card").is_some() && shares(cx));
+}
+
+#[gpui_kit::test]
+fn writing_shows_the_query_that_a_diagram_covers(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    desk.view.update_in(cx, |view, window, cx| {
+        view.open_diagram("ventas".into(), None, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("database-assistant").is_some());
+    desk.screen(cx);
+    desk.write(cx, "insert", "SELECT 1").unwrap();
+    assert!(desk.view.read_with(cx, |view, _| view.diagram().is_none()));
+    assert!(text(&desk.view, cx).contains("SELECT 1"));
 }
 
 #[test]

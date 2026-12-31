@@ -416,7 +416,7 @@ impl DatabaseView {
     }
 
     /// A script of the library in a query of its own, which never runs it.
-    fn open_in_new_query(
+    pub(super) fn open_in_new_query(
         &mut self,
         sql: String,
         database: Option<String>,

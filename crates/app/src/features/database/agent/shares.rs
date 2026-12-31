@@ -97,6 +97,22 @@ impl Shares {
         true
     }
 
+    /// Only the result that `query` shows.
+    pub(super) fn stop_result(&mut self, place: Place, query: &Query) {
+        let results = &query.results;
+        if let Some(set) = results.sets.get(results.shown) {
+            self.0.retain(|share| {
+                share.query != place
+                    || !matches!(&share.of, Of::Rows(of) if of.as_ptr() == Arc::as_ptr(set))
+            });
+        }
+    }
+
+    pub(super) fn stop_messages(&mut self, place: Place) {
+        self.0
+            .retain(|share| share.query != place || matches!(share.of, Of::Rows(_)));
+    }
+
     /// Of the query. What the assistant already read stays in its conversation.
     pub(super) fn stop(&mut self, place: Place) {
         self.0.retain(|share| share.query != place);

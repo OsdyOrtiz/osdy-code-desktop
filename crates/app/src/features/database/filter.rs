@@ -141,7 +141,7 @@ impl DatabaseView {
 
     pub(super) fn render_filter(&self, cx: &mut Context<Self>) -> Option<Div> {
         let field = self.query().results.filter_field()?;
-        let width = if self.is_tight() { 120. } else { 180. };
+        let width = if self.is_results_tight() { 120. } else { 180. };
         Some(
             ui::field()
                 .debug_selector(|| "database-filter".into())

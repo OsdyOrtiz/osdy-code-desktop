@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use async_channel::Receiver;
 use gentle_core::i18n::Language;
-use gentle_core::sql::catalog::{self, Action, Children, Folder, Kind, Node, Script};
+use gentle_core::sql::catalog::{self, Children, Folder, Kind, Node, Script, ScriptAs};
 use gentle_core::sql::results::ResultSet;
 use gentle_core::sql::scripts::Securable;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -19,6 +19,7 @@ use super::view::{DatabaseView, warn};
 use crate::shared::i18n::{Message, language, sync_placeholder, t};
 
 mod render;
+pub(super) use render::icon;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,9 @@ const MIN_WIDTH: f32 = 180.;
 const MAX_SHARE: f32 = 0.6;
 /// Under this width, in px at 100 %, the screen starts without the column.
 const NARROW: f32 = 640.;
+/// The rows of "Select top" and of "Edit top".
+const TOP: u32 = 1000;
+const EDITED: u32 = 200;
 const FILTER: &str = "Filter objects";
 
 pub(super) fn bind_keys(cx: &mut App) {
@@ -74,7 +78,7 @@ impl Entry {
 
     /// Double-click and Enter write its rows' query instead of opening it.
     fn has_rows(&self) -> bool {
-        self.node.actions().contains(&Action::SelectTop)
+        self.node.select_top(1).is_some()
     }
 }
 
@@ -115,9 +119,94 @@ impl Row {
     }
 }
 
+/// Something to select in the tree, whose folders may be closed or not read.
+#[derive(Clone)]
+pub(super) struct Reveal {
+    database: String,
+    object: Object,
+}
+
+#[derive(Clone)]
+struct Object {
+    kind: Kind,
+    schema: String,
+    name: String,
+    /// What it is a part of, and its folder there.
+    parent: Option<(Box<Object>, Folder)>,
+}
+
+impl Object {
+    fn of(node: &Node) -> Option<Self> {
+        let parent = match &node.parent {
+            Some(parent) => Some((Box::new(Self::of(parent)?), part_folder(node.kind())?)),
+            None => None,
+        };
+        Some(Self {
+            kind: node.kind(),
+            schema: node.schema.clone(),
+            name: node.name.clone(),
+            parent,
+        })
+    }
+
+    fn is(&self, node: &Node) -> bool {
+        (node.kind(), &node.schema, &node.name) == (self.kind, &self.schema, &self.name)
+            && match (&self.parent, &node.parent) {
+                (None, None) => true,
+                (Some((parent, _)), Some(of)) => parent.is(of),
+                _ => false,
+            }
+    }
+
+    /// Where its database has it, from the nearest.
+    fn folders(&self) -> &'static [Folder] {
+        match self.kind {
+            Kind::Table => &[Folder::Tables],
+            Kind::View => &[Folder::Views],
+            Kind::Procedure => &[Folder::Procedures, Folder::Programmability],
+            Kind::Function => &[Folder::Functions, Folder::Programmability],
+            Kind::DatabaseTrigger => &[Folder::DatabaseTriggers, Folder::Programmability],
+            _ => &[],
+        }
+    }
+}
+
+/// The folder of a table, a view or a routine that lists such a part.
+fn part_folder(kind: Kind) -> Option<Folder> {
+    match kind {
+        Kind::Column => Some(Folder::Columns),
+        Kind::Trigger => Some(Folder::Triggers),
+        Kind::Parameter => Some(Folder::Parameters),
+        _ => None,
+    }
+}
+
+impl Reveal {
+    pub(super) fn of(node: &Node) -> Option<Self> {
+        Some(Self {
+            database: node.database.clone()?,
+            object: Object::of(node)?,
+        })
+    }
+
+    /// A column or a parameter of `node`.
+    pub(super) fn part(node: &Node, kind: Kind, name: &str) -> Option<Self> {
+        let Self { database, object } = Self::of(node)?;
+        let object = Object {
+            kind,
+            schema: node.schema.clone(),
+            name: name.to_owned(),
+            parent: Some((Box::new(object), part_folder(kind)?)),
+        };
+        Some(Self { database, object })
+    }
+}
+
 pub(super) struct Explorer {
     /// Its connection to the server, with the task that follows it.
     link: Option<(Driver, Task<()>)>,
+    /// Its `@@SPID`, once connected.
+    server_id: Option<i32>,
     /// Why its connection ended, or didn't open.
     trouble: Option<Problem>,
     /// By the key of their folder.
@@ -133,8 +222,8 @@ pub(super) struct Explorer {
     width: Pixels,
     /// The person's choice; until then, as the screen's width allows.
     shown: Option<bool>,
-    /// The table on the way to be selected: its database, schema and name.
-    reveal: Option<[String; 3]>,
+    /// On the way to be selected.
+    reveal: Option<Reveal>,
     _filtered: Subscription,
 }
 
@@ -143,6 +232,7 @@ impl Explorer {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t(FILTER)));
         Self {
             link: None,
+            server_id: None,
             trouble: None,
             branches: HashMap::new(),
             expanded: HashSet::new(),
@@ -161,6 +251,10 @@ impl Explorer {
             }),
             filter,
         }
+    }
+
+    pub(super) fn server_id(&self) -> Option<i32> {
+        self.server_id.filter(|_| self.link.is_some())
     }
 
     pub(super) fn width(&self) -> Pixels {
@@ -226,19 +320,17 @@ impl Explorer {
         }
     }
 
-    /// Take the next step to the table that is looked for: whether it opened
+    /// Take the next step to the object that is looked for: whether it opened
     /// something, and there are other rows now. Without one to take, it waits
     /// for what is being read or gives up.
     fn go_on(&mut self, rows: &[Row]) -> bool {
-        let Some([database, schema, name]) = &self.reveal else {
+        let Some(wanted) = &self.reveal else {
             return false;
         };
-        let is_in = |entry: &&Rc<Entry>| entry.node.database.as_ref() == Some(database);
+        let is_in = |entry: &&Rc<Entry>| entry.node.database.as_ref() == Some(&wanted.database);
         let entries = || rows.iter().filter_map(Row::entry);
-        let table = entries().filter(is_in).find(|entry| {
-            let node = &entry.node;
-            node.kind() == Kind::Table && (&node.schema, &node.name) == (schema, name)
-        });
+        let own = || entries().filter(is_in);
+        let table = own().find(|entry| wanted.object.is(&entry.node));
         if let Some(table) = table {
             self.selected = Some(table.key.clone());
             self.reveal = None;
@@ -246,14 +338,21 @@ impl Explorer {
         }
         let folder = |of: Folder| entries().filter(move |e| e.node.kind() == Kind::Folder(of));
         let closed = |entry: &&Rc<Entry>| !self.expanded.contains(&entry.key);
-        let own = entries().filter(is_in);
-        let steps = folder(Folder::Tables)
-            .filter(is_in)
-            .chain(own.filter(|entry| entry.node.kind() == Kind::Database))
-            .chain(folder(Folder::Databases));
         // The nearest first; a system database is a folder further.
-        let mut steps: Vec<_> = steps.collect();
-        if !entries().any(|entry| entry.node.kind() == Kind::Database && is_in(&entry)) {
+        let mut steps: Vec<_> = Vec::new();
+        let mut top = &wanted.object;
+        while let Some((parent, within)) = &top.parent {
+            let of = |entry: &&Rc<Entry>| entry.node.parent.as_ref().is_some_and(|p| parent.is(p));
+            steps.extend(folder(*within).filter(is_in).filter(of));
+            steps.extend(own().filter(|entry| parent.is(&entry.node)));
+            top = parent;
+        }
+        for within in top.folders() {
+            steps.extend(folder(*within).filter(is_in));
+        }
+        steps.extend(own().filter(|entry| entry.node.kind() == Kind::Database));
+        steps.extend(folder(Folder::Databases));
+        if !own().any(|entry| entry.node.kind() == Kind::Database) {
             steps.extend(folder(Folder::SystemDatabases));
         }
         if let Some(step) = steps.into_iter().find(closed).map(|step| step.key.clone()) {
@@ -261,10 +360,17 @@ impl Explorer {
             return true;
         }
         let loading = rows.iter().any(|row| matches!(row.item, Item::Loading));
-        if !loading {
-            self.reveal = None;
+        if loading {
+            return false;
         }
-        false
+        // What it is a part of, if there is no such part.
+        let database = wanted.database.clone();
+        let parent = wanted.object.parent.clone();
+        self.reveal = parent.map(|(parent, _)| Reveal {
+            database,
+            object: *parent,
+        });
+        self.reveal.is_some() && self.go_on(rows)
     }
 
     fn index(&self, key: &str) -> Option<usize> {
@@ -316,7 +422,14 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
     const PROPERTIES: &str = "Properties…";
     let permissions = |on, principal| ("Permissions…", Form::Permissions { on, principal });
     let name = || node.name.clone();
+    let state = |database: &str, offline| Form::SetState {
+        database: database.to_owned(),
+        offline,
+    };
     match (node.kind(), node.database.clone()) {
+        (Kind::Database, Some(database)) if !system && node.detail == "OFFLINE" => {
+            vec![("Bring online…", state(&database, false))]
+        }
         (Kind::Folder(Folder::Databases), _) => vec![
             ("New database…", Form::CreateDatabase),
             ("Restore…", Form::Restore { database: None }),
@@ -338,6 +451,7 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
                 ),
                 ("New user…", Form::CreateUser { database: of() }),
                 permissions(Securable::Database(of()), None),
+                ("Take offline…", state(&database, true)),
             ]
         }
         (Kind::Folder(Folder::Users), Some(database)) => {
@@ -404,6 +518,10 @@ impl DatabaseView {
         };
         let work = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
+                if let Event::Connected(session) = &event {
+                    let id = session.id;
+                    let _ = this.update(cx, |this, _| this.explorer.server_id = Some(id));
+                }
                 if let Event::Refused(problem) | Event::Lost(problem) = event {
                     let _ = this.update(cx, |this, cx| this.explorer_lost(problem, cx));
                     return;
@@ -412,6 +530,7 @@ impl DatabaseView {
         });
         // What is asked before it connects waits in the driver.
         self.explorer.link = Some((driver, work));
+        self.explorer.server_id = None;
         self.explorer.trouble = None;
         self.refresh_explorer(None, cx);
     }
@@ -499,6 +618,7 @@ impl DatabaseView {
 
     /// Draw the tree as it is now, reading the open folders that nobody has.
     fn update_tree(&mut self, cx: &mut Context<Self>) {
+        let looking = self.explorer.reveal.is_some();
         let rows = loop {
             let (rows, unread) = self.explorer.flatten();
             for folder in unread {
@@ -510,6 +630,14 @@ impl DatabaseView {
         };
         let typed = self.explorer.filter.read(cx).value();
         self.explorer.rows = Rc::new(filtered(rows, &typed));
+        // Found, maybe after reading some folders.
+        if looking
+            && self.explorer.reveal.is_none()
+            && let Some(at) = self.explorer.selected_row()
+        {
+            let nearest = ScrollStrategy::Nearest;
+            self.explorer.scroll.scroll_to_item(at, nearest);
+        }
         cx.notify();
     }
 
@@ -522,13 +650,21 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let object = Object {
+            kind: Kind::Table,
+            schema,
+            name,
+            parent: None,
+        };
+        self.reveal(Reveal { database, object }, window, cx);
+    }
+
+    /// The same, to anything.
+    pub(super) fn reveal(&mut self, to: Reveal, window: &mut Window, cx: &mut Context<Self>) {
         self.explorer.shown = Some(true);
-        self.explorer.reveal = Some([database, schema, name]);
+        self.explorer.reveal = Some(to);
         self.filter_explorer("", window, cx);
         self.update_tree(cx);
-        if let Some(at) = self.explorer.selected_row() {
-            self.select_row(at, cx);
-        }
     }
 
     pub(super) fn filter_explorer(
@@ -639,7 +775,7 @@ impl DatabaseView {
             return;
         };
         if entry.has_rows() {
-            self.script_node(&entry.node, Action::SelectTop, window, cx);
+            self.select_top(&entry.node, window, cx);
         } else {
             self.toggle(entry, cx);
         }
@@ -656,22 +792,28 @@ impl DatabaseView {
         match clicks {
             1 if !entry.has_rows() => self.toggle(entry, cx),
             2 if entry.has_rows() => {
-                self.script_node(&entry.node, Action::SelectTop, window, cx);
+                self.select_top(&entry.node, window, cx);
             }
             _ => {}
         }
         cx.notify();
     }
 
+    fn select_top(&mut self, node: &Node, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sql) = node.select_top(TOP) {
+            self.insert_script(sql, window, cx);
+        }
+    }
+
     /// Write a node's script in the editor, never run it.
     fn script_node(
         &mut self,
         node: &Node,
-        action: Action,
+        what: ScriptAs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sql = match node.script(action) {
+        let sql = match node.script_for(what) {
             Script::Ready(text) => return self.insert_script(text, window, cx),
             Script::Definition(sql) | Script::Columns(sql) => sql,
         };
@@ -685,7 +827,7 @@ impl DatabaseView {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 let text = match answer {
-                    Ok(rows) => node.finish(action, &rows).ok_or_else(|| {
+                    Ok(rows) => node.finish_as(what, &rows).ok_or_else(|| {
                         let why = "“{name}” can't be scripted: its definition is encrypted or not visible to this login.";
                         Message::with(why, [("{name}", node.label())]).render()
                     }),
@@ -725,7 +867,7 @@ impl DatabaseView {
     /// In the query that is shown.
     fn use_database(&mut self, node: &Node, cx: &mut Context<Self>) {
         if let Some(sql) = node.use_script() {
-            self.change_database(self.query().id, &sql, cx);
+            self.run_quietly(self.query().id, &sql, cx);
         }
     }
 }

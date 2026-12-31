@@ -1,5 +1,5 @@
-//! The queries of a server: their tabs, the shown one's toolbar, its editor
-//! and its results.
+//! The queries of a server: their tabs and those of the pages beside them, the
+//! shown one's toolbar, its editor and its results.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::InputEditorStyle;
@@ -12,29 +12,29 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::diagram::Diagram;
 use super::editing;
 use super::query::Query;
 use super::view::{DatabaseView, Divider, RunScript, SaveScript, ViewEvent, panel, trouble_card};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
-/// Under this width, in px at 100 %, the results' buttons are only icons.
+/// Under this width, in px at 100 %, the tabs don't name their database.
 const TIGHT: f32 = 620.;
-/// The same for the toolbar, which has more of them.
+/// Under these, the buttons of the toolbar and of the results are only icons.
 const TIGHT_TOOLBAR: f32 = 700.;
+const TIGHT_RESULTS: f32 = 780.;
 
 /// The kit draws the line numbers on a band of its own color. Placed after
 /// `editor`, this gives the band the surface's color before it is painted: a
 /// solid one, as the text goes under it when it scrolls sideways.
-fn level_gutter(editor: Entity<EditorState>) -> impl IntoElement {
+pub(super) fn level_gutter(editor: Entity<EditorState>, background: Hsla) -> impl IntoElement {
     canvas(
         move |_, _, cx| {
             let theme = cx.theme();
             let style = InputEditorStyle {
                 foreground: theme.foreground,
                 muted_foreground: theme.muted_foreground,
-                background: ui::popover_bg(),
+                background,
                 border: theme.border,
                 selection: theme.selection,
                 caret: theme.caret,
@@ -92,10 +92,38 @@ fn tab_close(id: ElementId, active: bool) -> Stateful<Div> {
         .child(Icon::new(IconName::X).xsmall())
 }
 
+fn unsaved_dot() -> Div {
+    div()
+        .flex_none()
+        .size(rems(7. / 16.))
+        .rounded_full()
+        .bg(ui::accent())
+}
+
+struct PageTab {
+    /// Names it in the tests.
+    kind: &'static str,
+    at: usize,
+    id: usize,
+    name: String,
+    icon: IconName,
+    changed: bool,
+}
+
 impl DatabaseView {
     /// Whether the query's side has no room for its buttons' labels.
-    pub(super) fn is_tight(&self) -> bool {
+    fn is_tight(&self) -> bool {
         self.width - self.column_width() < TIGHT
+    }
+
+    pub(super) fn is_results_tight(&self) -> bool {
+        // An open transaction has its notice and its buttons there too.
+        let more = if self.query().open_transaction {
+            280.
+        } else {
+            0.
+        };
+        self.width - self.column_width() < TIGHT_RESULTS + more
     }
 
     pub(super) fn is_toolbar_tight(&self) -> bool {
@@ -113,7 +141,13 @@ impl DatabaseView {
             let page = panel().flex_1().flex().flex_col();
             return page
                 .child(self.render_tabs(cx))
-                .child(self.render_diagram(diagram, cx));
+                .child(self.under_search(self.render_diagram(diagram, cx), cx));
+        }
+        if let Some(design) = self.design() {
+            let page = panel().flex_1().flex().flex_col();
+            return page
+                .child(self.render_tabs(cx))
+                .child(self.under_search(self.render_design(design, cx), cx));
         }
         let query = self.query();
         let view = cx.entity_id();
@@ -151,7 +185,7 @@ impl DatabaseView {
                     })
                     .size_full(),
             )
-            .child(level_gutter(query.script.editor.clone()));
+            .child(level_gutter(query.script.editor.clone(), ui::popover_bg()));
         let body = v_flex()
             .relative()
             .flex_1()
@@ -174,7 +208,8 @@ impl DatabaseView {
                 1. - self.share,
                 self.render_results(cx).into_any_element(),
             ))
-            .children(self.render_library(cx));
+            .children(self.render_library(cx))
+            .children(self.render_search_panel(cx));
         panel()
             .flex_1()
             .flex()
@@ -203,6 +238,11 @@ impl DatabaseView {
             .child(body)
     }
 
+    fn under_search(&self, page: Div, cx: &mut Context<Self>) -> Div {
+        let body = v_flex().relative().flex_1().min_w_0().min_h_0();
+        body.child(page).children(self.render_search_panel(cx))
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
         let own_window = (!self.detached).then(|| {
             Button::new("database-own-window")
@@ -219,7 +259,37 @@ impl DatabaseView {
             .pt_2()
             .gap_1()
             .child(self.render_query_tabs(cx))
+            .children(self.render_assistant_button(cx))
             .children(own_window)
+    }
+
+    /// Its light is on while the assistant works, seen or hidden.
+    fn render_assistant_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let agent = self.agent.as_ref()?.read(cx);
+        let working = agent.is_running(cx);
+        let tip = t(if working {
+            "The assistant is working"
+        } else {
+            "Ask the assistant"
+        });
+        let button = Button::new("database-assistant")
+            .debug_selector(|| "database-assistant".into())
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Bot))
+            .selected(agent.is_shown())
+            .tooltip(tip)
+            .when(working, |button| {
+                button.child(
+                    div()
+                        .debug_selector(|| "database-assistant-working".into())
+                        .size(rems(6. / 16.))
+                        .rounded_full()
+                        .bg(ui::accent()),
+                )
+            })
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(ViewEvent::Agent)));
+        Some(button)
     }
 
     fn render_query_tabs(&self, cx: &mut Context<Self>) -> Div {
@@ -231,10 +301,28 @@ impl DatabaseView {
             .children(
                 (self.queries.iter().enumerate()).map(|(at, query)| self.render_tab(at, query, cx)),
             )
-            .children(
-                (self.diagrams.iter().enumerate())
-                    .map(|(at, diagram)| self.render_diagram_tab(at, diagram, cx)),
-            )
+            .children(self.diagrams.iter().enumerate().map(|(at, diagram)| {
+                let page = PageTab {
+                    kind: "database-diagram",
+                    at,
+                    id: diagram.id,
+                    name: t("Diagram · {database}").replace("{database}", &diagram.database),
+                    icon: IconName::Workflow,
+                    changed: false,
+                };
+                self.render_page_tab(page, cx)
+            }))
+            .children(self.designs.iter().enumerate().map(|(at, design)| {
+                let page = PageTab {
+                    kind: "database-design",
+                    at,
+                    id: design.id,
+                    name: t("Design · {table}").replace("{table}", &design.table),
+                    icon: IconName::Table,
+                    changed: design.is_changed(),
+                };
+                self.render_page_tab(page, cx)
+            }))
             .child(
                 Button::new("database-new-query")
                     .debug_selector(|| "database-new-query".into())
@@ -247,7 +335,7 @@ impl DatabaseView {
     }
 
     fn render_tab(&self, at: usize, query: &Query, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = at == self.active && self.shown_diagram.is_none();
+        let active = at == self.active && self.shown_page.is_none();
         let (id, name) = (query.id, query.name());
         let database = query.database.clone();
         let tip = match &database {
@@ -266,7 +354,7 @@ impl DatabaseView {
             .debug_selector(move || format!("database-query-{at}"))
             .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
-                if this.active != at || this.shown_diagram.is_some() {
+                if this.active != at || this.shown_page.is_some() {
                     this.show_query(at, window, cx);
                 }
             }))
@@ -290,14 +378,8 @@ impl DatabaseView {
                 )
             })
             .when(query.script.unsaved, |tab| {
-                tab.child(
-                    div()
-                        .debug_selector(move || format!("database-unsaved-{at}"))
-                        .flex_none()
-                        .size(rems(7. / 16.))
-                        .rounded_full()
-                        .bg(ui::accent()),
-                )
+                let selector = move || format!("database-unsaved-{at}");
+                tab.child(unsaved_dot().debug_selector(selector))
             })
             .child(
                 tab_close(("database-query-close", id).into(), active)
@@ -309,26 +391,29 @@ impl DatabaseView {
             )
     }
 
-    fn render_diagram_tab(
-        &self,
-        at: usize,
-        diagram: &Diagram,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let (id, active) = (diagram.id, self.shown_diagram == Some(diagram.id));
-        let name = t("Diagram · {database}").replace("{database}", &diagram.database);
+    /// The tab of a diagram or of a design, which is `at` among its own.
+    fn render_page_tab(&self, page: PageTab, cx: &mut Context<Self>) -> Stateful<Div> {
+        let PageTab {
+            kind,
+            at,
+            id,
+            name,
+            icon,
+            changed,
+        } = page;
+        let active = self.shown_page == Some(id);
         let tip = name.clone();
-        tab_frame(("database-diagram", id).into(), active)
-            .debug_selector(move || format!("database-diagram-{at}"))
+        tab_frame((kind, id).into(), active)
+            .debug_selector(move || format!("{kind}-{at}"))
             .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.show_diagram(id, window, cx);
+                this.show_page(id, window, cx);
             }))
-            .child(
-                Icon::new(IconName::Workflow)
-                    .xsmall()
-                    .text_color(if active { ui::petal() } else { ui::faint() }),
-            )
+            .child(Icon::new(icon).xsmall().text_color(if active {
+                ui::petal()
+            } else {
+                ui::faint()
+            }))
             .child(
                 div()
                     .min_w_0()
@@ -336,13 +421,17 @@ impl DatabaseView {
                     .truncate()
                     .child(name),
             )
+            .when(changed, |tab| tab.child(unsaved_dot()))
             .child(
-                tab_close(("database-diagram-close", id).into(), active)
-                    .debug_selector(move || format!("database-diagram-close-{at}"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_diagram(id, window, cx);
-                    })),
+                tab_close(
+                    SharedString::from(format!("{kind}-close-{id}")).into(),
+                    active,
+                )
+                .debug_selector(move || format!("{kind}-close-{at}"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_page(id, window, cx);
+                })),
             )
     }
 

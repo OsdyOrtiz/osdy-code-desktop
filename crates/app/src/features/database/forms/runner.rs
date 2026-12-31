@@ -13,7 +13,7 @@ use gentle_core::sql::rows::WRITTEN;
 use gentle_core::sql::scripts::{Missing, Secret, parse_progress, progress_query};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, RopeExt as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
@@ -27,6 +27,7 @@ use super::super::driver::{
 use super::super::edits::check_database;
 use super::super::library::{done, outcome};
 use super::super::results::{Entry, affected, heading};
+use super::super::tabs::level_gutter;
 use super::super::view::{DatabaseView, Origin, connecting_line, production_chip, warn};
 use super::fields::line;
 use crate::shared::i18n::t;
@@ -34,6 +35,9 @@ use crate::shared::ui;
 
 /// How tall what the server says can be before it scrolls.
 const ANSWERS: Rems = rems(120. / 16.);
+/// The least height of the script, and that of its lines in px at 100 %.
+const SCRIPT: Rems = rems(150. / 16.);
+const LINE: f32 = 18.;
 /// About what `render_closed` takes.
 const CLOSED: Rems = rems(130. / 16.);
 
@@ -41,10 +45,13 @@ const CLOSED: Rems = rems(130. / 16.);
 pub(super) trait Page: Sized + 'static {
     /// Whether the server says how far its script is.
     const MEASURED: bool = false;
-    /// It writes a table's rows and nothing the explorer shows. Its script ends
-    /// with `rows::WRITTEN`, the only proof that it did, and always is run with
-    /// care.
-    const WRITES_ROWS: bool = false;
+    /// It changes a table, its rows or its design, and who opened it reads
+    /// again what it changed. Its script ends with `rows::WRITTEN`, the only
+    /// proof that it did, and always is run with care.
+    const SAYS_WRITTEN: bool = false;
+    /// The most of the dialog's room that its script takes: the fields are
+    /// before it.
+    const SCRIPT_SHARE: f32 = 0.5;
 
     fn title(&self) -> String;
 
@@ -61,6 +68,11 @@ pub(super) trait Page: Sized + 'static {
 
     /// The script, or what it still needs, in words.
     fn script(&self, secret: Secret, cx: &App) -> Result<String, String>;
+
+    /// The script to show while `script` still needs something.
+    fn draft(&self) -> String {
+        String::new()
+    }
 
     /// What to run after stopping the script.
     fn after_cancel(&self, _: &App) -> Option<String> {
@@ -238,24 +250,30 @@ pub(super) fn open_on<F: Page>(
                 closing.update(cx, |this, cx| this.may_close(window, cx))
             })
     });
-    if F::WRITES_ROWS {
+    if F::SAYS_WRITTEN {
         window.focus(&close, cx);
     }
     weak
 }
 
+/// Whether nothing went wrong and yet the script didn't say that it wrote.
+fn is_wordless<F: Page>(written: bool, finished: &Finished) -> bool {
+    F::SAYS_WRITTEN && !written && !finished.failed && !finished.cancelled
+}
+
 /// How a run ended, `finished` or with its connection lost. Once written, no
 /// error undoes it.
-fn how(written: bool, finished: Option<&Finished>, said: &[Entry]) -> Outcome {
+fn how<F: Page>(written: bool, finished: Option<&Finished>, said: &[Entry]) -> Outcome {
     match finished {
         _ if written => done(said, None),
+        Some(finished) if is_wordless::<F>(written, finished) => Outcome::Lost,
         Some(finished) => outcome(finished, said, None),
         None => Outcome::Lost,
     }
 }
 
 fn is_proof<F: Page>(message: &DriverMessage) -> bool {
-    F::WRITES_ROWS && !message.error && message.text == WRITTEN
+    F::SAYS_WRITTEN && !message.error && message.text == WRITTEN
 }
 
 fn follow<F: Page>(
@@ -308,6 +326,34 @@ impl<F: Page> Runner<F> {
         &self.origin
     }
 
+    /// Close the form and go on in the view that opened it.
+    pub(super) fn leave_for(
+        &self,
+        go: impl FnOnce(&mut DatabaseView, &mut Window, &mut Context<DatabaseView>) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let view = self.view.clone();
+        // Not while the dialog is being updated.
+        window.defer(cx, move |window, cx| {
+            window.close_dialog(cx);
+            let _ = view.update(cx, |view, cx| go(view, window, cx));
+        });
+    }
+
+    /// The server's version and edition, once connected.
+    pub(super) fn version(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .map(|session| session.version.as_str())
+    }
+
+    /// The app's own connections, but this one.
+    pub(super) fn own_sessions(&self, cx: &App) -> Vec<(i32, String)> {
+        let view = self.view.upgrade();
+        view.map_or_else(Vec::new, |view| view.read(cx).own_sessions())
+    }
+
     /// Whether the server had nothing to say but counts.
     pub(super) fn said_nothing(&self) -> bool {
         !self.said.iter().any(|said| matches!(said, Entry::Said(_)))
@@ -329,10 +375,10 @@ impl<F: Page> Runner<F> {
         self.form.settle(window, cx);
         let (text, missing) = match self.form.script(Secret::Masked, cx) {
             Ok(script) => (script, None),
-            Err(missing) => (String::new(), Some(missing)),
+            Err(missing) => (self.form.draft(), Some(missing)),
         };
         self.missing = missing;
-        self.danger = F::WRITES_ROWS || !guard::findings(&text).is_empty();
+        self.danger = F::SAYS_WRITTEN || !guard::findings(&text).is_empty();
         self.preview.update(cx, |preview, cx| {
             if preview.value() != text {
                 preview.replace_all(text, window, cx);
@@ -388,13 +434,13 @@ impl<F: Page> Runner<F> {
                 let ran = self.run.is_some();
                 if let Some(run) = self.run.take() {
                     if let Some(ended) = &run.ended {
-                        let how = how(self.written, None, &self.said);
+                        let how = how::<F>(self.written, None, &self.said);
                         ended(how, run.started.elapsed(), window, cx);
                     }
                     self.left = Some(run.if_stopped);
                     self.reopen(None, run.after_cancel, run.at_work, window, cx);
                 }
-                let text = if F::WRITES_ROWS && ran {
+                let text = if F::SAYS_WRITTEN && ran {
                     "The connection was lost before the server said whether it was written."
                 } else {
                     "The connection was lost. Changes made outside a transaction stay; an open transaction was undone."
@@ -445,7 +491,7 @@ impl<F: Page> Runner<F> {
             }
             // Until here, so that quitting still asks.
             drop(at_work);
-            if !F::WRITES_ROWS {
+            if !F::SAYS_WRITTEN {
                 let _ = view.update(cx, |view, cx| view.explorer_changed(cx));
             }
         })
@@ -461,9 +507,10 @@ impl<F: Page> Runner<F> {
         let Some(run) = self.run.take() else {
             return;
         };
-        let done = self.written || !finished.cancelled && !finished.failed;
+        let clean = !finished.cancelled && !finished.failed;
+        let done = self.written || clean && !is_wordless::<F>(self.written, &finished);
         if let Some(ended) = &run.ended {
-            let how = how(self.written, Some(&finished), &self.said);
+            let how = how::<F>(self.written, Some(&finished), &self.said);
             ended(how, finished.elapsed, window, cx);
         }
         if finished.cancelled {
@@ -482,7 +529,7 @@ impl<F: Page> Runner<F> {
             self.left = Some(run.if_stopped);
         }
         // Failed or stopped, it may have done a part.
-        if !F::WRITES_ROWS {
+        if !F::SAYS_WRITTEN {
             let _ = (self.view).update(cx, |view, cx| view.explorer_changed(cx));
         }
         self.changed(window, cx);
@@ -631,7 +678,7 @@ impl<F: Page> Runner<F> {
                 }
             }
             if let Some(ended) = ended {
-                let how = how(written, end.as_ref(), &said);
+                let how = how::<F>(written, end.as_ref(), &said);
                 let _ = cx.update(|window, cx| ended(how, started.elapsed(), window, cx));
             }
             if let Some(sql) = left
@@ -641,7 +688,7 @@ impl<F: Page> Runner<F> {
             }
             // Until here, so that quitting still asks.
             drop(at_work);
-            if !F::WRITES_ROWS {
+            if !F::SAYS_WRITTEN {
                 let _ = view.update(cx, |view, cx| view.explorer_changed(cx));
             }
         })
@@ -837,7 +884,14 @@ impl<F: Page> Render for Runner<F> {
         let room = match closed {
             Some(_) => room - CLOSED.to_pixels(rem),
             None => room,
-        };
+        }
+        .max(px(160.));
+        // Whole, if its part of the room is enough.
+        let lines = self.preview.read(cx).text().lines_len() as f32;
+        let whole = ui::code_rems(LINE).to_pixels(rem) * lines + rems(1.).to_pixels(rem);
+        let most = room * F::SCRIPT_SHARE;
+        let least = SCRIPT.to_pixels(rem).min(most);
+        let script = whole.clamp(least, most);
         let connecting = self.session.is_none() && self.gone.is_none();
         let gone = self.gone.as_ref().map(|(text, detail)| {
             v_flex()
@@ -870,7 +924,7 @@ impl<F: Page> Render for Runner<F> {
             .child(
                 v_flex()
                     .id("database-form")
-                    .max_h(room.max(px(160.)))
+                    .max_h(room)
                     .overflow_y_scroll()
                     .gap_3()
                     .children(connecting.then(|| connecting_line(&self.origin.connection.server)))
@@ -883,14 +937,23 @@ impl<F: Page> Render for Runner<F> {
                             .gap_1()
                             .child(line(t("The script that will run"), ui::muted()))
                             .child(
-                                ui::well_box().h(rems(150. / 16.)).child(
-                                    Editor::new(&self.preview)
-                                        .readonly(true)
-                                        .appearance(false)
-                                        .font_family(ui::mono())
-                                        .text_size(ui::code_rems(12.))
-                                        .size_full(),
-                                ),
+                                ui::well_box()
+                                    .debug_selector(|| "database-form-script".into())
+                                    .relative()
+                                    .h(script)
+                                    .overflow_hidden()
+                                    .child(
+                                        Editor::new(&self.preview)
+                                            .readonly(true)
+                                            .appearance(false)
+                                            .font_family(ui::mono())
+                                            .text_size(ui::code_rems(12.))
+                                            .size_full(),
+                                    )
+                                    .child(level_gutter(
+                                        self.preview.clone(),
+                                        ui::popover_bg().blend(ui::well()),
+                                    )),
                             ),
                     ),
             )
@@ -941,6 +1004,8 @@ pub(in super::super) fn confirm(
         let (then, by_key, focused) = (then.clone(), then.clone(), accept.clone());
         alert
             .title(title)
+            // Solid: the script behind it would show through the text.
+            .bg(ui::popover_bg())
             .child(
                 v_flex()
                     .gap_1()

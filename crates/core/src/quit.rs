@@ -27,6 +27,8 @@ pub struct Running {
     pub unsaved: usize,
     /// Results of the Database screen with changes to their rows not written.
     pub changes: usize,
+    /// Its tables with changes to their design not made.
+    pub designs: usize,
 }
 
 impl Running {
@@ -79,6 +81,14 @@ impl Running {
                 "Changes to rows not written in {count} results are lost."
             };
             sentences.push(tr(language, template).replace("{count}", &self.changes.to_string()));
+        }
+        if self.designs > 0 {
+            let template = if self.designs == 1 {
+                "Changes to the design of {count} table that aren't made are lost."
+            } else {
+                "Changes to the design of {count} tables that aren't made are lost."
+            };
+            sentences.push(tr(language, template).replace("{count}", &self.designs.to_string()));
         }
         if self.agents_working + self.agents_waiting + self.subagents + self.jobs > 0 {
             sentences.push(tr(language, "Conversations stay on disk.").to_string());
@@ -167,6 +177,7 @@ mod tests {
             transactions: 0,
             unsaved: 0,
             changes: 0,
+            designs: 0,
         };
         assert_eq!(
             running.warning(Language::English).as_deref(),
@@ -189,6 +200,7 @@ mod tests {
             transactions: 0,
             unsaved: 1,
             changes: 0,
+            designs: 0,
         };
         assert_eq!(
             singular.warning(Language::Spanish).as_deref(),
@@ -208,6 +220,7 @@ mod tests {
             transactions: 0,
             unsaved: 2,
             changes: 0,
+            designs: 0,
         };
         assert_eq!(
             plural.warning(Language::Spanish).as_deref(),
@@ -313,6 +326,28 @@ mod tests {
         ] {
             let text = text.replace("{count}", &count.to_string());
             assert_eq!(running(count).warning(language), Some(text));
+        }
+    }
+
+    #[test]
+    fn changes_to_a_design_are_lost_and_stop_nothing() {
+        let running = |designs| Running {
+            designs,
+            ..Running::default()
+        };
+        for (count, language, text) in [
+            (
+                1,
+                Language::English,
+                "Changes to the design of 1 table that aren't made are lost.",
+            ),
+            (
+                2,
+                Language::Spanish,
+                "Se pierden los cambios sin hacer en el diseño de 2 tablas.",
+            ),
+        ] {
+            assert_eq!(running(count).warning(language).as_deref(), Some(text));
         }
     }
 

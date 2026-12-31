@@ -98,6 +98,13 @@ impl Databases {
         }
     }
 
+    /// Of the ones that can be opened, as last read.
+    pub(super) fn names(&self) -> Vec<String> {
+        let all = self.found.user.iter().chain(&self.found.system);
+        let open = all.filter(|node| node.use_script().is_some());
+        open.map(|node| node.name.clone()).collect()
+    }
+
     /// The ones that can be chosen, in the order they are listed.
     fn choices(&self, cx: &App) -> Vec<Node> {
         let Found { user, system } = self.matching(cx);
@@ -141,7 +148,7 @@ impl DatabaseView {
 
     /// The explorer's two folders of databases, one after the other: the first
     /// answer has the second folder.
-    fn read_databases(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn read_databases(&mut self, cx: &mut Context<Self>) {
         self.databases.error = None;
         self.databases.reading = Some(cx.spawn(async move |this, cx| {
             let [folder, ..] = &catalog::root()[..] else {
@@ -215,7 +222,7 @@ impl DatabaseView {
         let (id, current) = (self.query().id, self.query().database.clone());
         self.close_databases(window, cx);
         if current.as_ref() != Some(&node.name) {
-            self.change_database(id, &sql, cx);
+            self.run_quietly(id, &sql, cx);
         }
     }
 

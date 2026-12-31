@@ -14,14 +14,17 @@ use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::agent::{DatabaseAgent, Shared};
 use super::connections::{Connections, Secret};
 use super::databases::{self, Databases};
+use super::design::{self, LOST_DESIGN, TableDesign};
 use super::diagram::{self, Diagram};
 use super::driver::{Driver, Event, Problem, ProblemKind, Session};
 use super::explorer::{self, Explorer};
 use super::library::{self, Library};
 use super::names::AllNames;
 use super::query::{LOST_CHANGES, Query};
+use super::search::{self, CodeSearch};
 use super::servers::ServerPicker;
 use super::{completion, editing, edits, filter};
 use crate::features::workspaces::{SavedQuery, SavedServer};
@@ -67,7 +70,9 @@ pub fn bind_keys(cx: &mut App) {
     completion::bind_keys(cx);
     edits::bind_keys(cx);
     diagram::bind_keys(cx);
+    design::bind_keys(cx);
     library::bind_keys(cx);
+    search::bind_keys(cx);
 }
 
 /// What a server's view asks of the screen.
@@ -78,6 +83,10 @@ pub(super) enum ViewEvent {
     Open(Connection),
     /// The form on a connection, or on a new one.
     Edit(Option<Connection>),
+    /// Open the assistant, or hide it.
+    Agent,
+    /// Let the assistant read what is shown, or no longer.
+    Share(Shared),
     /// Move the screen to a window of its own.
     OwnWindow,
 }
@@ -93,6 +102,8 @@ pub struct Work {
     pub unsaved: usize,
     /// Results with changes to their rows not written.
     pub changes: usize,
+    /// Tables with changes to their design not made.
+    pub designs: usize,
 }
 
 /// The view's server. Each query has a connection of its own to it.
@@ -217,9 +228,11 @@ pub struct DatabaseView {
     pub(super) next_query: usize,
     /// Tabs after the queries', one for each database.
     pub(super) diagrams: Vec<Diagram>,
-    /// Over the active query.
-    pub(super) shown_diagram: Option<usize>,
-    pub(super) next_diagram: usize,
+    /// Tabs after those, one for each table.
+    pub(super) designs: Vec<TableDesign>,
+    /// The diagram or the design over the active query.
+    pub(super) shown_page: Option<usize>,
+    pub(super) next_page: usize,
     pub(super) dial: Dial,
     /// Each form's running script holds a copy.
     pub(super) forms_at_work: Rc<()>,
@@ -229,11 +242,14 @@ pub struct DatabaseView {
     pub(super) databases: Databases,
     pub(super) names: AllNames,
     pub(super) library: Library,
+    pub(super) search: CodeSearch,
     /// The Copy button says so for a moment, until the task ends.
     pub(super) just_copied: bool,
     pub(super) copied: Option<Task<()>>,
     /// Over the explorer; `None` in the tests of a view alone.
     pub(super) picker: Option<Entity<ServerPicker>>,
+    /// The screen's. To be read only while drawing: it writes here.
+    pub(super) agent: Option<Entity<DatabaseAgent>>,
     /// As last drawn, in px at 100 %.
     pub(super) width: f32,
     /// The screen is in a window of its own.
@@ -266,8 +282,9 @@ impl DatabaseView {
             active: 0,
             next_query: 1,
             diagrams: Vec::new(),
-            shown_diagram: None,
-            next_diagram: 0,
+            designs: Vec::new(),
+            shown_page: None,
+            next_page: 0,
             dial: Rc::new(Driver::connect),
             forms_at_work: Rc::default(),
             share: 0.5,
@@ -275,9 +292,11 @@ impl DatabaseView {
             databases: Databases::new(window, cx),
             names: AllNames::default(),
             library,
+            search: CodeSearch::new(window, cx),
             just_copied: false,
             copied: None,
             picker: None,
+            agent: None,
             width: f32::MAX,
             detached: false,
             _focused: Self::follow_focus(&focus, window, cx),
@@ -315,8 +334,8 @@ impl DatabaseView {
             if !self.focus.contains_focused(window, cx) {
                 self.focus.focus(window, cx);
             }
-        } else if self.shown_diagram.is_some() {
-            self.focus_diagram(window, cx);
+        } else if self.shown_page.is_some() {
+            self.focus_page(window, cx);
         } else {
             let editor = self.query().script.editor.clone();
             editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -336,7 +355,32 @@ impl DatabaseView {
             transactions: count(|query| query.open_transaction),
             unsaved: count(|query| query.script.unsaved),
             changes: self.changes(cx),
+            designs: self.designs.iter().filter(|d| d.is_changed()).count(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn link_connection_for_test(&mut self) -> &mut Connection {
+        match &mut self.link {
+            Link::On { connection, .. } => connection,
+            _ => panic!("not connected"),
+        }
+    }
+
+    /// The app's own connections to the server, by the id the server gives them,
+    /// and what each is, in words.
+    pub(super) fn own_sessions(&self) -> Vec<(i32, String)> {
+        let queries = self.queries.iter().filter_map(|query| {
+            let id = query.link.as_ref()?.server_id?;
+            let name = match query.open_transaction {
+                true => t("{query} (open transaction)").replace("{query}", &query.name()),
+                false => query.name(),
+            };
+            Some((id, name))
+        });
+        let explorer = self.explorer.server_id();
+        let explorer = explorer.map(|id| (id, t("the object explorer").to_owned()));
+        queries.chain(explorer).collect()
     }
 
     /// The results with changes to their rows not written.
@@ -497,7 +541,7 @@ impl DatabaseView {
             return;
         };
         let focused = self.focus.contains_focused(window, cx);
-        let database = session.database.clone();
+        let own = session.clone();
         self.link = Link::On {
             connection: connection.clone(),
             session,
@@ -513,7 +557,7 @@ impl DatabaseView {
         }
         let active = self.query().id;
         self.attach(active, opened, window, cx);
-        self.arrived(active, database, cx);
+        self.arrived(active, &own, cx);
         if focused {
             self.focus_content(window, cx);
         }
@@ -550,6 +594,9 @@ impl DatabaseView {
         if self.changes(cx) > 0 {
             lines.push(t(LOST_CHANGES));
         }
+        if self.designs.iter().any(TableDesign::is_changed) {
+            lines.push(t(LOST_DESIGN));
+        }
         lines
     }
 
@@ -580,8 +627,10 @@ impl DatabaseView {
         self.link = Link::Off;
         self.close_explorer();
         self.keep_stopped(None, window, cx);
+        self.search.clear();
         self.diagrams.clear();
-        self.shown_diagram = None;
+        self.designs.clear();
+        self.shown_page = None;
         for query in &mut self.queries {
             query.disconnect();
             query.results.stop_editing(cx);
@@ -724,6 +773,7 @@ impl Render for DatabaseView {
         self.explorer.sync_language(window, cx);
         self.databases.sync_language(window, cx);
         self.library.sync_language(window, cx);
+        self.search.sync_language(window, cx);
         self.draw_diagrams(window, cx);
         if let Some(filter) = self.query_mut().results.filter() {
             filter.sync_language(window, cx);

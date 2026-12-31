@@ -153,7 +153,7 @@ fn a_change_of_database_is_not_kept_but_a_lost_run_is(cx: &mut TestAppContext) {
     let (view, cx, mut server, dialed) = start(cx, &temp);
     view.update(cx, |view, cx| {
         let id = view.query().id;
-        view.change_database(id, "USE [ventas]", cx);
+        view.run_quietly(id, "USE [ventas]", cx);
     });
     server.ran().unwrap();
     server.answer(cx, [ended("ventas", false)]);

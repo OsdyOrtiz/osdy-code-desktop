@@ -68,6 +68,7 @@ impl DatabaseView {
         if self.library.open {
             return self.close_library(window, cx);
         }
+        self.search.hide();
         let library = &mut self.library;
         library.open = true;
         library.cursor = 0;

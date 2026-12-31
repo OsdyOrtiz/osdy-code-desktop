@@ -132,7 +132,8 @@ fn each_server_keeps_its_queries_while_another_shows(cx: &mut TestAppContext) {
             running: 1,
             transactions: 1,
             unsaved: 2,
-            changes: 0
+            changes: 0,
+            designs: 0
         }
     );
 
@@ -218,6 +219,7 @@ fn what_is_saved_comes_back_without_connecting(cx: &mut TestAppContext) {
             },
         ],
         active: 1,
+        agent: None,
     };
     let (screen, cx, dialed) = open(cx, &temp, saved.clone());
     assert_eq!(

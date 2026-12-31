@@ -13,7 +13,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::*;
 
-use super::driver::{Driver, Event, OnError};
+use super::driver::{Driver, Event, OnError, Session};
 use super::library::{self, Sent};
 use super::results::{Entry, Results, Tab};
 use super::script::{Encoding, Script};
@@ -22,6 +22,14 @@ use crate::shared::i18n::t;
 
 /// What leaving a grid with changes loses.
 pub(super) const LOST_CHANGES: &str = "The changes to the rows that aren't written are lost.";
+
+/// What a query opened to edit some rows still has to do by itself.
+pub(super) enum Errand {
+    /// Run this, once it is on its database, unless the script is another.
+    Run(String),
+    /// Edit what that answers.
+    Edit,
+}
 
 /// The script that is running.
 pub(super) struct Run {
@@ -46,6 +54,8 @@ pub(super) struct QueryLink {
     pub(super) connected: bool,
     /// Tells it from the connections before and after it.
     pub(super) session: Rc<()>,
+    /// Its `@@SPID`, once connected.
+    pub(super) server_id: Option<i32>,
     pub(super) _work: Task<()>,
 }
 
@@ -62,6 +72,7 @@ pub(super) struct Query {
     pub(super) database: Option<String>,
     /// Its last run left a transaction open.
     pub(super) open_transaction: bool,
+    pub(super) errand: Option<Errand>,
     /// Why its connection ended, or didn't open.
     pub(super) trouble: Option<Trouble>,
 }
@@ -83,6 +94,7 @@ impl Query {
             link: None,
             database,
             open_transaction: false,
+            errand: None,
             trouble: None,
         }
     }
@@ -119,6 +131,7 @@ impl Query {
     pub(super) fn disconnect(&mut self) {
         self.link = None;
         self.run = None;
+        self.errand = None;
         self.open_transaction = false;
         self.trouble = None;
     }
@@ -135,6 +148,39 @@ impl DatabaseView {
 
     pub(super) fn query_by_id(&mut self, id: usize) -> Option<&mut Query> {
         self.queries.iter_mut().find(|query| query.id == id)
+    }
+
+    /// Run `sql`, a plain `SELECT`, in a new query and edit its rows.
+    pub(super) fn edit_rows(
+        &mut self,
+        sql: String,
+        database: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.close();
+        let id = self.push_query(Some(database), window, cx);
+        let script = Script::new(id, sql.clone(), None, Encoding::default(), window, cx);
+        self.query_mut().script = script;
+        self.show_query(self.active, window, cx);
+        // Connecting forgets the one before.
+        self.query_mut().errand = Some(Errand::Run(sql));
+    }
+
+    /// The query is on its database.
+    fn run_errand(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(query) = self.query_by_id(id) else {
+            return;
+        };
+        let Some(Errand::Run(sql)) = &query.errand else {
+            return;
+        };
+        let sql = sql.clone();
+        let same = *query.script.editor.read(cx).text() == *sql;
+        query.errand = same.then_some(Errand::Edit);
+        if same {
+            self.send(id, sql, 0, cx);
+        }
     }
 
     /// Add a query and show it; its id.
@@ -160,9 +206,10 @@ impl DatabaseView {
         if self.picking {
             return;
         }
-        let database = match self.diagram() {
-            Some(diagram) => Some(diagram.database.clone()),
-            None => self.query().database.clone(),
+        let database = match (self.diagram(), self.design()) {
+            (Some(diagram), _) => Some(diagram.database.clone()),
+            (_, Some(design)) => Some(design.database.clone()),
+            _ => self.query().database.clone(),
         };
         self.push_query(database, window, cx);
         self.show_query(self.active, window, cx);
@@ -172,7 +219,7 @@ impl DatabaseView {
     /// restored one waits until then. One whose connection ended waits for its
     /// button.
     pub(super) fn show_query(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.shown_diagram = None;
+        self.shown_page = None;
         self.active = at.min(self.queries.len() - 1);
         let query = self.query();
         if query.link.is_none() && query.trouble.is_none() {
@@ -184,7 +231,8 @@ impl DatabaseView {
         cx.notify();
     }
 
-    /// The tab before or after the shown one, coming round, the diagrams' too.
+    /// The tab before or after the shown one, coming round, the diagrams' and
+    /// the designs' too.
     pub(super) fn cycle_query(
         &mut self,
         forward: bool,
@@ -193,16 +241,19 @@ impl DatabaseView {
     ) {
         if !self.picking {
             let queries = self.queries.len();
-            let count = queries + self.diagrams.len();
-            let diagram = |id| self.diagrams.iter().position(|d| d.id == id);
-            let now = match self.shown_diagram.and_then(diagram) {
+            let diagrams = self.diagrams.iter().map(|diagram| diagram.id);
+            let designs = self.designs.iter().map(|design| design.id);
+            let pages: Vec<_> = diagrams.chain(designs).collect();
+            let count = queries + pages.len();
+            let page = |id| pages.iter().position(|page| *page == id);
+            let now = match self.shown_page.and_then(page) {
                 Some(at) => queries + at,
                 None => self.active,
             };
             let step = if forward { 1 } else { count - 1 };
             let to = (now + step) % count;
             match to.checked_sub(queries) {
-                Some(at) => self.show_diagram(self.diagrams[at].id, window, cx),
+                Some(at) => self.show_page(pages[at], window, cx),
                 None => self.show_query(to, window, cx),
             }
         }
@@ -261,10 +312,10 @@ impl DatabaseView {
             self.push_query(closed.database, window, cx);
         }
         let active = self.active - usize::from(at < self.active);
-        let shown = self.shown_diagram;
+        let shown = self.shown_page;
         self.show_query(active, window, cx);
-        if let Some(diagram) = shown {
-            self.show_diagram(diagram, window, cx);
+        if let Some(page) = shown {
+            self.show_page(page, window, cx);
         }
     }
 
@@ -308,6 +359,7 @@ impl DatabaseView {
             driver,
             connected: false,
             session: Rc::default(),
+            server_id: None,
             _work: work,
         });
         cx.notify();
@@ -315,25 +367,31 @@ impl DatabaseView {
 
     /// The query's connection opened in `database`: go on to the one it was
     /// on.
-    pub(super) fn arrived(&mut self, id: usize, database: String, cx: &mut Context<Self>) {
+    pub(super) fn arrived(&mut self, id: usize, session: &Session, cx: &mut Context<Self>) {
+        let database = session.database.clone();
         let Some(query) = self.query_by_id(id) else {
             return;
         };
         if let Some(link) = &mut query.link {
             link.connected = true;
+            link.server_id = Some(session.id);
         }
         match query.database.clone().filter(|kept| *kept != database) {
             Some(kept) => {
-                self.change_database(id, &catalog::use_database(&kept), cx);
+                self.run_quietly(id, &catalog::use_database(&kept), cx);
             }
-            None => query.database = Some(database),
+            None => {
+                query.database = Some(database);
+                self.run_errand(id, cx);
+            }
         }
         self.read_names(cx);
     }
 
-    /// Run `USE` on the query's own connection. Its results and messages stay,
-    /// and so does the name until the server says another.
-    pub(super) fn change_database(&mut self, id: usize, sql: &str, cx: &mut Context<Self>) {
+    /// Run what a button of the app says, `USE` or the end of a transaction, on
+    /// the query's own connection. Its results and messages stay, and what it is
+    /// on is what the server says after.
+    pub(super) fn run_quietly(&mut self, id: usize, sql: &str, cx: &mut Context<Self>) {
         let Some(query) = self.query_by_id(id) else {
             return;
         };
@@ -358,7 +416,7 @@ impl DatabaseView {
         cx: &mut Context<Self>,
     ) {
         if let Event::Connected(session) = event {
-            return self.arrived(id, session.database, cx);
+            return self.arrived(id, &session, cx);
         }
         let Some(query) = self.query_by_id(id) else {
             return;
@@ -386,8 +444,11 @@ impl DatabaseView {
                 if run.as_ref().is_some_and(Run::is_switching) {
                     if finished.failed {
                         query.results.tab = Tab::Messages;
+                        query.errand = None;
                     }
+                    self.run_errand(id, cx);
                 } else {
+                    let edits = matches!(query.errand.take(), Some(Errand::Edit));
                     let results = &query.results;
                     let rows = (!results.sets.is_empty()).then(|| results.rows());
                     let outcome = library::outcome(&finished, &results.messages, rows);
@@ -398,6 +459,10 @@ impl DatabaseView {
                             self.refresh_names(cx);
                         }
                         self.keep_run(sent, elapsed, outcome, window, cx);
+                    }
+                    // Of what is seen: the person may be somewhere else.
+                    if edits && self.query().id == id && self.shown_page.is_none() {
+                        self.toggle_edit(window, cx);
                     }
                 }
                 self.read_names(cx);

@@ -10,13 +10,16 @@
 //! `names` its database holds), its `results`, the `filter` over them, what
 //! shares them (`export`), the changes to its rows (`edits`) and its current
 //! database (`databases`). `tabs` draws the queries' tabs and toolbar, `diagram`
-//! a database's tables in one of those tabs, and `library` keeps the scripts
-//! that ran and the favorites.
+//! a database's tables and `design` one table's columns, each in one of those
+//! tabs, and `library` keeps the scripts
+//! that ran and the favorites. `search`
+//! looks in a database's names and code. Over all of it goes `agent`, the assistant.
 
 mod agent;
 mod completion;
 mod connections;
 mod databases;
+mod design;
 mod diagram;
 mod driver;
 mod editing;
@@ -31,6 +34,7 @@ mod query;
 mod results;
 mod screen;
 mod script;
+mod search;
 mod servers;
 mod store;
 mod tabs;
@@ -39,5 +43,6 @@ pub(crate) mod tests;
 mod values;
 mod view;
 
+pub use agent::AgentEvent;
 pub use screen::{DatabaseEvent, DatabaseScreen};
 pub use view::{Work, bind_keys};

@@ -48,7 +48,7 @@ fn names_are_of_the_querys_own_database(cx: &mut TestAppContext) {
     // As the picker does.
     view.update(cx, |view, cx| {
         let id = view.query().id;
-        view.change_database(id, "USE [ventas]", cx);
+        view.run_quietly(id, "USE [ventas]", cx);
     });
     server.ran().unwrap();
     server.answer(cx, [ended("ventas", false)]);

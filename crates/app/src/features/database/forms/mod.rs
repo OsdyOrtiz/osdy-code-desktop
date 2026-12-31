@@ -6,6 +6,7 @@
 mod backup;
 mod changes;
 mod create_database;
+mod design;
 mod dump;
 mod fields;
 mod import;
@@ -13,6 +14,7 @@ mod login;
 mod permissions;
 mod restore;
 mod runner;
+mod state;
 #[cfg(test)]
 mod tests;
 mod user;
@@ -24,13 +26,16 @@ use gpui_kit::{Context, Window};
 use self::backup::Backup;
 pub(super) use self::changes::{RowChanges, open_changes};
 use self::create_database::CreateDatabase;
+pub(super) use self::design::open_design_changes;
 use self::login::{CreateLogin, Login};
 use self::permissions::Permissions;
 use self::restore::Restore;
 pub(super) use self::runner::confirm;
-use self::runner::open;
+use self::runner::{open, open_on};
+use self::state::SetState;
 use self::user::{CreateUser, User};
-use super::view::DatabaseView;
+use super::view::{DatabaseView, warn};
+use crate::shared::i18n::t;
 
 /// What a form is about, chosen in the object explorer.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +47,11 @@ pub(super) enum Form {
     /// `None`: into a database that doesn't exist yet.
     Restore {
         database: Option<String>,
+    },
+    /// Take a database offline, or bring it back.
+    SetState {
+        database: String,
+        offline: bool,
     },
     CreateLogin,
     /// Password, enabled or not, and server roles.
@@ -87,6 +97,18 @@ impl DatabaseView {
             Form::Restore { database } => {
                 open(self, |w, cx| Restore::new(database, w, cx), window, cx);
             }
+            Form::SetState { database, offline } => match self.origin() {
+                // The login's own database may be this one.
+                Some(origin) => {
+                    let form = SetState::new(database, offline);
+                    open_on(origin.at("master"), |_, _| form, window, cx);
+                }
+                None => warn(
+                    t("Connect to a server to run the script.").into(),
+                    window,
+                    cx,
+                ),
+            },
             Form::CreateLogin => {
                 open(self, CreateLogin::new, window, cx);
             }

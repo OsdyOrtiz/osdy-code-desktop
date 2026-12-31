@@ -17,6 +17,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 use gentle_core::notifications::Alert;
+use gentle_core::quit::Running;
 use gentle_core::sql::agent::{PROMPT, TOOLS};
 use gentle_core::transcript::NoticeLevel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -27,6 +28,7 @@ use gpui_kit::*;
 use self::desk::Seen;
 use self::mailbox::Mailbox;
 use self::shares::Shares;
+use super::query::Query;
 use super::screen::DatabaseScreen;
 use super::view::warn;
 use crate::features::session::agent_window::AgentWindowEvent;
@@ -42,7 +44,7 @@ const POLL: Duration = Duration::from_millis(200);
 
 const SUBTITLE: &str = "helps with your queries; you run them";
 const HINT: &str = "It sees the structure and your script. Rows only if you share them.";
-const GREETING: &str = "Ask about this database, or for a query. It writes in the editor and never runs anything: you do.";
+const GREETING: &str = "Ask about this database, or for a query. It writes in the editor and never runs anything: you do. What it reads is sent to your model's provider.";
 const EXAMPLES: &[&str] = &[
     "Which tables are related to the one in my script?",
     "Write a query with the ten customers who bought the most this year",
@@ -51,8 +53,7 @@ const EXAMPLES: &[&str] = &[
 ];
 
 /// What the assistant asks of the screen's owner.
-// Nobody listens until the screen has it.
-#[allow(dead_code)]
+#[derive(Clone)]
 pub enum AgentEvent {
     /// Its conversation's file, or whether it works, may have changed.
     Changed,
@@ -64,10 +65,23 @@ pub enum AgentEvent {
     Alert(Alert),
 }
 
+/// What can be shared of a query.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shared {
+    Result,
+    Messages,
+}
+
+/// What its card takes of the screen's right side, with its margins.
+pub(super) const ROOM: Pixels = px(AGENT_W + 18.);
+
 pub struct DatabaseAgent {
     screen: WeakEntity<DatabaseScreen>,
     /// The one the screen is in: what it writes goes there.
     window: AnyWindowHandle,
+    /// The app's data folder.
+    data: Option<PathBuf>,
+    focus: FocusHandle,
     chat: Option<Chat>,
     /// The conversation to go on with when it opens.
     resume: Option<PathBuf>,
@@ -129,13 +143,18 @@ fn is_own(file: &Path, home: &Path) -> bool {
     file.is_file() && folder.is_some() && folder == dunce::canonicalize(sessions(home)).ok()
 }
 
-// Until the screen has it: its button, its place and what is saved.
-#[allow(dead_code)]
 impl DatabaseAgent {
-    pub fn new(screen: WeakEntity<DatabaseScreen>, window: &Window) -> Self {
+    pub fn new(
+        screen: WeakEntity<DatabaseScreen>,
+        data: Option<PathBuf>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             screen,
             window: window.window_handle(),
+            data,
+            focus: cx.focus_handle(),
             chat: None,
             resume: None,
             shares: Shares::default(),
@@ -155,10 +174,43 @@ impl DatabaseAgent {
         self.resume = Some(file);
     }
 
-    /// Whether a turn runs: quitting would stop it.
+    /// What quitting would stop.
+    pub fn running_work(&self, cx: &App) -> Running {
+        self.chat.as_ref().map_or_else(Running::default, |chat| {
+            chat.floating.session.read(cx).running_work()
+        })
+    }
+
     pub fn is_running(&self, cx: &App) -> bool {
-        let chat = self.chat.as_ref();
-        chat.is_some_and(|chat| chat.floating.session.read(cx).is_running())
+        !self.running_work(cx).is_empty()
+    }
+
+    /// The keyboard is in its card.
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(chat) = &self.chat {
+            chat.floating.focus(window, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_for_test(&self) -> Option<Entity<SessionView>> {
+        Some(self.chat.as_ref()?.floating.session.clone())
+    }
+
+    /// Leave a turn running.
+    #[cfg(test)]
+    pub(crate) fn run_for_test(&self, window: &mut Window, cx: &mut App) {
+        let start = serde_json::json!({"type": "agent_start"});
+        let batch = vec![pi_rpc::Incoming::Event(start)];
+        let session = self.session_for_test().unwrap();
+        session.update(cx, |session, cx| {
+            session.receive_for_test(batch, window, cx)
+        });
     }
 
     /// Ask its process to end, as every tab's when the app quits; whether one
@@ -173,6 +225,11 @@ impl DatabaseAgent {
         chat.is_some_and(|chat| chat.floating.shown || chat.floating.popped())
     }
 
+    /// Its card is on the screen, not in a window of its own.
+    pub fn is_card_shown(&self) -> bool {
+        self.chat.as_ref().is_some_and(|chat| chat.floating.shown)
+    }
+
     /// Show it, starting it the first time, or hide it: hidden, it goes on.
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &mut self.chat {
@@ -185,7 +242,7 @@ impl DatabaseAgent {
                 chat.floating.shown = true;
                 chat.floating.focus(window, cx);
             }
-            None => match crate::shared::data_dir::app() {
+            None => match self.data.clone() {
                 Some(data) => self.start(&data, window, cx),
                 None => warn(t("no data folder").into(), window, cx),
             },
@@ -372,6 +429,39 @@ impl DatabaseAgent {
         });
     }
 
+    /// Whether it can read the result and the messages that a query shows;
+    /// `None` when there is none.
+    pub(super) fn can_read(&self, place: shares::Place, query: &Query) -> [Option<bool>; 2] {
+        let results = &query.results;
+        let set = results.sets.get(results.shown);
+        let messages = results.finished.is_some() && !results.messages.is_empty();
+        [
+            set.map(|set| self.shares.rows(place, set).is_some()),
+            messages.then(|| self.shares.messages(place, results).is_some()),
+        ]
+    }
+
+    /// Share one of the two, or take only that one back.
+    pub(super) fn turn_share(&mut self, what: Shared, cx: &mut Context<Self>) {
+        let Some(screen) = self.screen.upgrade() else {
+            return;
+        };
+        let view = screen.read(cx).view();
+        let Some(place) = desk::shown(&view, cx) else {
+            return;
+        };
+        let [rows, said] = self.can_read(place, view.read(cx).query());
+        match (what, rows, said) {
+            (Shared::Result, Some(true), _) => {
+                self.shares.stop_result(place, view.read(cx).query())
+            }
+            (Shared::Messages, _, Some(true)) => self.shares.stop_messages(place),
+            (Shared::Result, ..) => self.share_result(cx),
+            (Shared::Messages, ..) => self.share_messages(cx),
+        }
+        cx.notify();
+    }
+
     /// Let it read the shown result, as its filter leaves it, until another run
     /// replaces it.
     pub fn share_result(&mut self, cx: &mut Context<Self>) {
@@ -412,15 +502,7 @@ impl DatabaseAgent {
         let place = desk::shown(&view, cx);
         let query = view.read(cx).query();
         let results = &query.results;
-        let set = place.and_then(|_| results.sets.get(results.shown));
-        let result = set.map(|set| {
-            place
-                .and_then(|place| self.shares.rows(place, set))
-                .is_some()
-        });
-        let messages = place
-            .filter(|_| results.finished.is_some() && !results.messages.is_empty())
-            .map(|place| self.shares.messages(place, results).is_some());
+        let [result, messages] = place.map_or([None, None], |place| self.can_read(place, query));
         let number = (results.shown + 1).to_string();
         let rows_shared = result == Some(true);
         let said_shared = messages == Some(true);
@@ -500,6 +582,7 @@ impl Render for DatabaseAgent {
                 cx,
             )
             .debug_selector(|| "database-agent-card".into())
+            .track_focus(&self.focus)
             .children(self.render_sharing(lacks_model, cx))
             .absolute()
             .top_3()

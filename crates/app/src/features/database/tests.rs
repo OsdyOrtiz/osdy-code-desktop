@@ -220,6 +220,7 @@ pub(crate) fn put_to_work(
             driver: Driver::recorded().0,
             connected: true,
             session: Default::default(),
+            server_id: None,
             _work: Task::ready(()),
         });
         (query.run, query.open_transaction) = (run, transaction);
@@ -611,6 +612,68 @@ fn a_transaction_left_open_is_shown_and_asks_before_disconnecting(cx: &mut TestA
     Server::connect(&view, cx, false);
     disconnect(&view, cx);
     assert!(!asks(cx));
+}
+
+#[gpui_kit::test]
+fn a_transaction_ends_with_its_buttons_and_the_server_says_when(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    let mut server = Server::connect(&view, cx, false);
+    write(&view, cx, "BEGIN TRAN; BEGIN TRAN");
+    run(&view, cx);
+    server.ran().unwrap();
+    server.answer(cx, [Event::Result(set(&["Ana"])), left_open()]);
+    // One inside the other: the first Commit leaves the outer open.
+    click(cx, "database-commit");
+    assert!(!asks(cx));
+    assert_eq!(server.ran().unwrap(), ["COMMIT TRANSACTION;"]);
+    click(cx, "database-commit");
+    click(cx, "database-rollback");
+    assert!(!asks(cx) && server.ran().is_none(), "while it runs");
+    server.answer(cx, [left_open()]);
+    assert!(cx.debug_bounds("database-open-transaction").is_some());
+    let kept =
+        |cx: &VisualTestContext| view.read_with(cx, |view, _| view.query().results.sets.len());
+    assert_eq!(kept(cx), 1, "the result went away");
+
+    click(cx, "database-rollback");
+    assert!(asks(cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!asks(cx) && server.ran().is_none());
+    click(cx, "database-rollback");
+    click(cx, "database-form-yes");
+    assert_eq!(server.ran().unwrap(), ["ROLLBACK TRANSACTION;"]);
+    server.answer(cx, [finished(false)]);
+    assert!(cx.debug_bounds("database-open-transaction").is_none());
+    assert!(cx.debug_bounds("database-commit").is_none());
+    assert_eq!(kept(cx), 1);
+    // The app's own aren't in the history.
+    let history = temp.connections().with_file_name("database-history.json");
+    let history = std::fs::read_to_string(history).unwrap();
+    assert!(!history.contains("COMMIT") && !history.contains("ROLLBACK"));
+}
+
+#[gpui_kit::test]
+fn committing_on_production_asks_and_a_yes_is_for_that_transaction(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx) = open(cx, &temp);
+    let mut server = Server::connect(&view, cx, true);
+    write(&view, cx, "SELECT 1");
+    run(&view, cx);
+    server.ran().unwrap();
+    server.answer(cx, [left_open()]);
+    click(cx, "database-commit");
+    assert!(asks(cx) && server.ran().is_none());
+    // Its connection goes with the question open.
+    let gone = Problem {
+        kind: ProblemKind::Unreachable,
+        detail: "reset by peer".into(),
+    };
+    server.answer(cx, [Event::Lost(gone)]);
+    click(cx, "database-form-yes");
+    assert!(server.ran().is_none());
+    assert_eq!(cx.update(|window, cx| window.notifications(cx).len()), 1);
 }
 
 #[gpui_kit::test]
