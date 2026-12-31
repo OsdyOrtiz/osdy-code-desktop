@@ -227,6 +227,11 @@ fn folders(database: Option<&str>, parent: Option<&Node>, folders: &[Folder]) ->
     folders.iter().map(node).collect()
 }
 
+/// One of a database's folders, or of a table's or view's.
+pub(super) fn folder_of(database: &str, parent: Option<&Node>, folder: Folder) -> Node {
+    folders(Some(database), parent, &[folder]).remove(0)
+}
+
 impl Node {
     pub fn kind(&self) -> Kind {
         self.kind

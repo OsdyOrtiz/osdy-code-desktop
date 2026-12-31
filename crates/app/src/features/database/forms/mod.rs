@@ -6,7 +6,9 @@
 mod backup;
 mod changes;
 mod create_database;
+mod dump;
 mod fields;
+mod import;
 mod login;
 mod permissions;
 mod restore;
@@ -15,6 +17,7 @@ mod runner;
 mod tests;
 mod user;
 
+use gentle_core::sql::catalog::Node;
 use gentle_core::sql::scripts::Securable;
 use gpui_kit::{Context, Window};
 
@@ -58,6 +61,18 @@ pub(super) enum Form {
         on: Securable,
         principal: Option<String>,
     },
+    /// Scripts of a database's objects and data, with these ones chosen.
+    #[allow(dead_code, reason = "the menus that open it come with the explorer's")]
+    Dump {
+        database: String,
+        objects: Vec<Node>,
+    },
+    /// A file into a new table, or into this one.
+    #[allow(dead_code, reason = "the menus that open it come with the explorer's")]
+    Import {
+        database: String,
+        table: Option<Node>,
+    },
 }
 
 impl DatabaseView {
@@ -86,6 +101,12 @@ impl DatabaseView {
             }
             Form::Permissions { on, principal } => {
                 open(self, |_, _| Permissions::new(on, principal), window, cx);
+            }
+            Form::Dump { database, objects } => {
+                dump::open(self, database, objects, window, cx);
+            }
+            Form::Import { database, table } => {
+                import::open(self, database, table, window, cx);
             }
         }
     }

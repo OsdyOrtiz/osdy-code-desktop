@@ -1507,3 +1507,149 @@ fn speed() {
         );
     }
 }
+
+// What a person says of the file.
+
+#[test]
+fn a_column_gets_its_type_once_someone_says_how_it_reads() {
+    use Reason::*;
+    let numbers = |format| Reading {
+        numbers: Some(format),
+        dates: None,
+    };
+    let dates = |order| Reading {
+        numbers: None,
+        dates: Some(order),
+    };
+    let (point, comma) = (numbers(NumberFormat::Point), numbers(NumberFormat::Comma));
+    let (day, month) = (dates(DateOrder::DayMonth), dates(DateOrder::MonthDay));
+    let as_said = |values: &[&str], reading| {
+        let table = column(values);
+        let found = propose_as(&table, 0, reading);
+        assert_eq!(found.reading, reading, "{values:?}");
+        let mut import = Import::new_table("d", "s", "t", &table, &propose(&table));
+        import.fills[0].as_mut().unwrap().reading = found.reading;
+        if let Destination::New(new) = &mut import.to {
+            new.columns[0].kind = found.kind;
+        }
+        (found.kind, found.reason, check(&table, &import).counts)
+    };
+    let range = vec![(Why::Misfit(Misfit::Range), 1)];
+    let format = vec![(Why::Misfit(Misfit::Format), 1)];
+    for (values, reading, kind, reason, misfits) in [
+        (
+            &["1.234", "20"][..],
+            point,
+            Type::Decimal(5, 3),
+            Decimals,
+            vec![],
+        ),
+        (&["1.234", "20"], comma, Type::Int, Integers, vec![]),
+        (&["03/04/2024"], day, Type::Date, Dates, vec![]),
+        (
+            &["03/04/2024 10:30"],
+            month,
+            Type::DateTime2(0),
+            DateTimes,
+            vec![],
+        ),
+        // What doesn't fit it is told, and the rest keeps its type.
+        (
+            &["1.234", "1,5"],
+            point,
+            Type::Decimal(4, 3),
+            Decimals,
+            format.clone(),
+        ),
+        (
+            &["1.234,5", "1,234.5"],
+            comma,
+            Type::Decimal(5, 1),
+            Decimals,
+            format,
+        ),
+        (
+            &["03/04/2024", "31/12/2024"],
+            month,
+            Type::Date,
+            Dates,
+            range,
+        ),
+        // As careful as before with what isn't an amount.
+        (
+            &["1.234", "00123"],
+            point,
+            Type::Text(Some(50)),
+            Codes,
+            vec![],
+        ),
+        (&["1.234", "x"], comma, Type::Text(Some(50)), Mixed, vec![]),
+        (
+            &["03/04/2024", "x"],
+            day,
+            Type::Text(Some(50)),
+            Mixed,
+            vec![],
+        ),
+    ] {
+        assert_eq!(
+            as_said(values, reading),
+            (kind, reason, misfits),
+            "{values:?}"
+        );
+    }
+    // Without a word, it is what was proposed.
+    let table = csv("a,b\n1.234,x\n");
+    assert_eq!(
+        propose_as(&table, 0, Reading::default()),
+        propose(&table)[0]
+    );
+}
+
+#[test]
+fn a_file_is_read_in_the_encoding_that_is_said() {
+    let headers = |bytes: &[u8], encoding| {
+        let mut source = Source::open_as("a.csv", bytes.to_vec(), encoding).unwrap();
+        assert_eq!(source.delimited().unwrap().encoding, encoding);
+        let table = source.read(0, None).unwrap();
+        (table.headers.clone(), kinds(&table))
+    };
+    let damaged = |count| vec![(Oddity::DamagedText, count, vec![])];
+    let utf8 = "año;x\n1;2\n".as_bytes();
+    let names = |first: &str| vec![first.to_owned(), "x".to_owned()];
+    assert_eq!(headers(utf8, Encoding::Utf8), (names("año"), vec![]));
+    assert_eq!(
+        headers(utf8, Encoding::Windows1252),
+        (names("aÃ±o"), vec![])
+    );
+    let old = b"a\xf1o;x\n1;2\n";
+    assert_eq!(headers(old, Encoding::Windows1252), (names("año"), vec![]));
+    assert_eq!(
+        headers(old, Encoding::Utf8),
+        (names("a\u{fffd}o"), damaged(1))
+    );
+    for units in ["año;x\n1;2\n", "\u{feff}año;x\n1;2\n"] {
+        let wide: Vec<u8> = units.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(headers(&wide, Encoding::Utf16), (names("año"), vec![]));
+        let read = Source::open_as("a.csv", wide, Encoding::Utf8).err();
+        assert_eq!(read, Some(Refused::Unknown));
+    }
+    let nothing = Source::open_as("a.csv", b" \n".to_vec(), Encoding::Utf8).err();
+    assert_eq!(nothing, Some(Refused::Empty));
+    // A spreadsheet says its own.
+    let book = xlsx(&[], false, &[("Hoja", "visible", "<sheetData/>")]);
+    let book = Source::open_as("a.xlsx", book, Encoding::Windows1252).unwrap();
+    assert_eq!(book.delimited(), None);
+}
+
+#[test]
+fn the_batches_say_how_many_rows_they_have_given() {
+    let table = csv(&("h\n".to_owned() + &"x\n".repeat(1500)));
+    let import = Import::new_table("d", "s", "t", &table, &propose(&table));
+    let mut batches = batches(&table, &import).unwrap();
+    let mut given = vec![batches.given()];
+    while batches.next().is_some() {
+        given.push(batches.given());
+    }
+    assert_eq!(given, [0, 0, 1000, 1500, 1500]);
+}

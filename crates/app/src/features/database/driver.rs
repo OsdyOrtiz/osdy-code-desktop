@@ -115,6 +115,28 @@ pub enum ProblemKind {
     Other,
 }
 
+/// What [`Driver::stream`] gives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Streamed {
+    /// The next rows, in their order.
+    Rows(Vec<Vec<Option<String>>>),
+    /// The last thing it gives. A channel that closes without it lost the
+    /// connection.
+    End(StreamEnd),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEnd {
+    /// All of them were given, and how many they were.
+    Whole(u64),
+    /// `cancel`, or nobody took them any more.
+    Cancelled,
+    /// The server's error. The rows given before it aren't all.
+    Failed(Message),
+    /// The connection died: `Lost` comes among the events.
+    Lost(Problem),
+}
+
 /// Whether the batches after one with an error still run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnError {
@@ -143,7 +165,18 @@ enum Command {
         cancel: Arc<Cancel>,
         reply: Sender<Result<ResultSet, Message>>,
     },
+    Stream {
+        sql: String,
+        cancel: Arc<Cancel>,
+        to: Sender<Streamed>,
+    },
 }
+
+/// The chunks a stream reads ahead of who takes them, and the most each has:
+/// so many rows, or the one that passes this many bytes.
+const CHUNKS: usize = 4;
+const CHUNK_ROWS: usize = 1_000;
+const CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Shared by everything sent between two `cancel` calls. The driver's handle
 /// stops the request on the wire; it can't be asked, so the flag stops the
@@ -198,6 +231,17 @@ impl Driver {
         let cancel = self.cancel_handle();
         let _ = self.commands.send(Command::Query { sql, cancel, reply });
         answer
+    }
+
+    /// Every row of `sql`, a single query, however many they are: none is kept,
+    /// and the server waits for whoever takes them. To leave it halfway,
+    /// `cancel` and drop the channel: dropping it alone also stops what is sent
+    /// before the next `cancel`.
+    pub fn stream(&self, sql: String) -> Receiver<Streamed> {
+        let (to, rows) = async_channel::bounded(CHUNKS);
+        let cancel = self.cancel_handle();
+        let _ = self.commands.send(Command::Stream { sql, cancel, to });
+        rows
     }
 
     /// Stop everything sent so far that hasn't finished; what is sent later
@@ -257,6 +301,8 @@ impl Driver {
 pub(super) struct Sent {
     commands: UnboundedReceiver<Command>,
     last: Option<Arc<Cancel>>,
+    /// The next one, when it isn't what was asked for.
+    waiting: Option<Command>,
 }
 
 #[cfg(test)]
@@ -272,6 +318,7 @@ impl Driver {
         let sent = Sent {
             commands: queue,
             last: None,
+            waiting: None,
         };
         (driver, sent)
     }
@@ -288,7 +335,8 @@ pub(super) enum Asked {
 impl Sent {
     /// The next thing sent, if any.
     pub(super) fn next(&mut self) -> Option<Asked> {
-        Some(match self.commands.try_recv().ok()? {
+        let next = self.waiting.take();
+        Some(match next.or_else(|| self.commands.try_recv().ok())? {
             Command::Run {
                 batches,
                 on_error,
@@ -298,7 +346,23 @@ impl Sent {
                 Asked::Run(batches, on_error)
             }
             Command::Query { sql, reply, .. } => Asked::Query(sql, reply),
+            Command::Stream { sql, .. } => panic!("a stream, taken by its own name: {sql}"),
         })
+    }
+
+    /// The next thing sent, if it is a stream: answered through the sender.
+    pub(super) fn stream(&mut self) -> Option<(String, Sender<Streamed>)> {
+        let next = self.waiting.take();
+        match next.or_else(|| self.commands.try_recv().ok())? {
+            Command::Stream { sql, cancel, to } => {
+                self.last = Some(cancel);
+                Some((sql, to))
+            }
+            other => {
+                self.waiting = Some(other);
+                None
+            }
+        }
     }
 
     /// The next script sent, if any.
@@ -309,7 +373,7 @@ impl Sent {
         }
     }
 
-    /// Whether the last script was asked to stop.
+    /// Whether the last script, or stream, was asked to stop.
     pub(super) fn cancelled(&self) -> bool {
         self.last.as_ref().is_some_and(|cancel| cancel.requested())
     }
@@ -412,6 +476,7 @@ async fn serve(
                     Err(problem) => Some(problem),
                 }
             }
+            Command::Stream { sql, cancel, to } => stream(&mut client, sql, &cancel, &to).await,
         };
         if let Some(problem) = lost {
             emit(events, Event::Lost(problem));
@@ -441,7 +506,7 @@ async fn run(
         } else {
             let database = client.database().to_owned();
             emit(events, Event::Batch { at, database });
-            execute(client, &batch.sql, batch.line, cancel, &mut |event| {
+            execute(client, &batch.sql, batch.line, cancel, None, &mut |event| {
                 failed |= matches!(&event, Event::Message(message) if message.error);
                 emit(events, event);
             })
@@ -482,7 +547,7 @@ async fn first_result(
     cancel: &Cancel,
 ) -> Result<Result<ResultSet, Message>, Problem> {
     let (mut first, mut error) = (None, None);
-    let end = execute(client, &sql, 0, cancel, &mut |event| match event {
+    let end = execute(client, &sql, 0, cancel, None, &mut |event| match event {
         Event::Result(set) if first.is_none() => first = Some(set),
         Event::Message(message) if message.error && error.is_none() => error = Some(message),
         _ => {}
@@ -495,18 +560,102 @@ async fn first_result(
     })
 }
 
+/// What killed the connection, if something did.
+async fn stream(
+    client: &mut TdsClient,
+    sql: String,
+    cancel: &Cancel,
+    to: &Sender<Streamed>,
+) -> Option<Problem> {
+    let mut pass = Pass {
+        to,
+        cancel,
+        total: 0,
+    };
+    let mut error = None;
+    let end = execute(client, &sql, 0, cancel, Some(&mut pass), &mut |event| {
+        if let Event::Message(message) = event
+            && message.error
+            && error.is_none()
+        {
+            error = Some(message);
+        }
+    })
+    .await;
+    let mut lost = None;
+    let end = match (end, error) {
+        (End::Lost(problem), _) => {
+            lost = Some(problem.clone());
+            StreamEnd::Lost(problem)
+        }
+        (End::Cancelled, _) => StreamEnd::Cancelled,
+        (End::Done, _) if cancel.requested() => StreamEnd::Cancelled,
+        (End::Done, Some(error)) => StreamEnd::Failed(error),
+        (End::Done, None) => StreamEnd::Whole(pass.total),
+    };
+    // Fails only when nobody takes it.
+    let _ = to.send(Streamed::End(end)).await;
+    lost
+}
+
+/// Where a stream's rows go.
+struct Pass<'a> {
+    to: &'a Sender<Streamed>,
+    cancel: &'a Cancel,
+    /// The rows given.
+    total: u64,
+}
+
+impl Pass<'_> {
+    async fn give(&mut self, rows: &mut Vec<Vec<Option<String>>>) {
+        let count = rows.len() as u64;
+        if count == 0 || self.cancel.requested() {
+            rows.clear();
+        } else if (self.to.send(Streamed::Rows(std::mem::take(rows))).await).is_ok() {
+            self.total += count;
+        } else {
+            self.cancel.cancel();
+        }
+    }
+
+    /// The current result's rows, as they come; the error that cut it.
+    async fn rows(&mut self, client: &mut TdsClient) -> Option<Error> {
+        let (mut chunk, mut bytes) = (Vec::new(), 0);
+        loop {
+            let row = match client.next_row().await {
+                // The rest is read up to where the server stops.
+                Ok(Some(_)) if self.cancel.requested() => continue,
+                Ok(Some(row)) => row,
+                end => {
+                    self.give(&mut chunk).await;
+                    return end.err();
+                }
+            };
+            let row: Vec<_> = row.into_iter().map(values::text).collect();
+            bytes += row.iter().flatten().map(String::len).sum::<usize>();
+            chunk.push(row);
+            if chunk.len() == CHUNK_ROWS || bytes > CHUNK_BYTES {
+                self.give(&mut chunk).await;
+                bytes = 0;
+            }
+        }
+    }
+}
+
 enum End {
     Done,
     Cancelled,
     Lost(Problem),
 }
 
-/// Send one batch and hand over everything it answers.
+/// Send one batch and hand over everything it answers; its rows, through
+/// `pass` if there is one.
 async fn execute(
     client: &mut TdsClient,
     sql: &str,
     line: usize,
     cancel: &Cancel,
+    mut pass: Option<&mut Pass<'_>>,
     out: &mut impl FnMut(Event),
 ) -> End {
     let options = ExecuteOptions::new()
@@ -515,10 +664,13 @@ async fn execute(
     let mut step = client.execute(sql.to_owned(), options).await;
     loop {
         let (event, error) = match step {
-            Ok(StatementResult::Rows) => {
-                let (set, cut) = rows(client).await;
-                (Some(Event::Result(set)), cut)
-            }
+            Ok(StatementResult::Rows) => match &mut pass {
+                Some(pass) => (None, pass.rows(client).await),
+                None => {
+                    let (set, cut) = rows(client).await;
+                    (Some(Event::Result(set)), cut)
+                }
+            },
             Ok(StatementResult::NoRows { rows_affected }) => {
                 (rows_affected.map(Event::Affected), None)
             }
@@ -993,6 +1145,100 @@ mod tests {
             panic!("the statement after the result was lost");
         };
         assert_eq!((set.rows.len(), set.total), (rows, rows + 2));
+    }
+
+    /// The rows of a stream and how it ended.
+    fn streamed(rows: &Receiver<Streamed>) -> (Vec<String>, Option<StreamEnd>) {
+        let mut seen = Vec::new();
+        loop {
+            match rows.recv_blocking() {
+                Ok(Streamed::Rows(rows)) => {
+                    assert!(!rows.is_empty() && rows.len() <= CHUNK_ROWS);
+                    seen.extend(rows.into_iter().map(|mut row| row.remove(0).unwrap()));
+                }
+                Ok(Streamed::End(end)) => return (seen, Some(end)),
+                Err(_) => return (seen, None),
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_gives_every_row_past_what_a_result_keeps() {
+        let many = gentle_core::sql::results::MAX_ROWS + 2;
+        let rows = (0..many as i32).map(|row| vec![row]).collect();
+        let (driver, events) = server(
+            vec![
+                col_metadata(int_columns(1)),
+                done_select_no_more(),
+                col_metadata(int_columns(1)),
+                done_select_no_more(),
+            ],
+            vec![rows, vec![vec![7]]],
+        );
+        let rows = driver.stream("...".into());
+        // It waits for whoever takes them, and doesn't read on.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(rows.len() <= CHUNKS);
+        let (seen, end) = streamed(&rows);
+        assert_eq!(end, Some(StreamEnd::Whole(many as u64)));
+        assert!(
+            (seen.iter().enumerate()).all(|(at, row)| *row == at.to_string()) && seen.len() == many
+        );
+        // The connection goes on.
+        let next = driver.query("...".into()).recv_blocking().unwrap();
+        assert_eq!(next, Ok(set(&[7])));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn a_stream_cut_by_an_error_or_a_loss_says_that_it_is_not_whole() {
+        let (driver, events) = server(
+            vec![
+                col_metadata(int_columns(1)),
+                sql_error(3961, 16, "Snapshot isolation transaction failed."),
+                done_no_more(),
+                sql_error(208, 16, "Invalid object name 'a'."),
+                done_no_more(),
+                col_metadata(int_columns(1)),
+            ],
+            vec![vec![vec![1]], vec![vec![2]]],
+        );
+        let (seen, end) = streamed(&driver.stream("...".into()));
+        assert_eq!(seen, ["1"]);
+        assert!(matches!(end, Some(StreamEnd::Failed(message)) if message.number == 3961));
+        let (seen, end) = streamed(&driver.stream("...".into()));
+        assert!(seen.is_empty());
+        assert!(matches!(end, Some(StreamEnd::Failed(message)) if message.number == 208));
+        let (seen, end) = streamed(&driver.stream("...".into()));
+        assert_eq!(seen, ["2"]);
+        assert!(matches!(end, Some(StreamEnd::Lost(_))), "{end:?}");
+        assert!(matches!(events.recv_blocking(), Ok(Event::Lost(_))));
+    }
+
+    #[test]
+    fn a_stream_stops_when_cancelled_or_when_nobody_takes_it() {
+        let many = CHUNK_ROWS * (CHUNKS + 20);
+        for dropped in [false, true] {
+            let (driver, events) = server(
+                vec![col_metadata(int_columns(1)), done_select_no_more()],
+                vec![vec![vec![0]; many]],
+            );
+            let rows = driver.stream("...".into());
+            let Ok(Streamed::Rows(_)) = rows.recv_blocking() else {
+                panic!("no rows");
+            };
+            if dropped {
+                drop(rows);
+            } else {
+                driver.cancel();
+                let (seen, end) = streamed(&rows);
+                assert!(seen.len() < many - CHUNK_ROWS);
+                assert_eq!(end, Some(StreamEnd::Cancelled));
+            }
+            // The thread isn't left waiting: it ends with its driver.
+            drop(driver);
+            while events.recv_blocking().is_ok() {}
+        }
     }
 
     #[test]

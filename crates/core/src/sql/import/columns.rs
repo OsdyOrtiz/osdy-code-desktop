@@ -581,7 +581,8 @@ impl Tally {
         Class::Number
     }
 
-    fn finish(self) -> Proposal {
+    /// `said`: how someone wants its texts read, if they said so.
+    fn finish(self, said: Reading) -> Proposal {
         let text = match self.longest {
             0 => 50,
             longest => {
@@ -590,7 +591,7 @@ impl Tally {
             }
         };
         let text = Type::Text((text > 0).then_some(text as u16));
-        let mut reading = Reading::default();
+        let mut reading = said;
         let (kind, reason) = match self.classes.as_slice() {
             [] => (text, Reason::Empty),
             [(Class::Boolean, _)] => (Type::Bit, Reason::Booleans),
@@ -599,15 +600,17 @@ impl Tally {
             [(Class::Other, _)] => (text, Reason::Text),
             [(Class::Code, _)] => (text, Reason::Codes),
             [(Class::Day, _)] => match self.wrong_dates {
-                [true, true] => (text, Reason::Mixed),
-                [false, false] if self.which_dates => (text, Reason::WhichDates),
+                [true, true] if said.dates.is_none() => (text, Reason::Mixed),
+                [false, false] if self.which_dates && said.dates.is_none() => {
+                    (text, Reason::WhichDates)
+                }
                 [wrong, _] => {
                     let order = if wrong {
                         DateOrder::MonthDay
                     } else {
                         DateOrder::DayMonth
                     };
-                    reading.dates = self.split_dates.then_some(order);
+                    reading.dates = said.dates.or(self.split_dates.then_some(order));
                     if self.with_time {
                         (Type::DateTime2(self.scale), Reason::DateTimes)
                     } else {
@@ -615,18 +618,22 @@ impl Tally {
                     }
                 }
             },
-            [(Class::Number, _)] => match &self.numbers {
-                [point, comma] if point.wrong && comma.wrong => (text, Reason::Mixed),
-                [point, comma] if self.which_numbers && !point.wrong && !comma.wrong => {
+            [(Class::Number, _)] => match (&self.numbers, said.numbers) {
+                ([point, comma], None) if point.wrong && comma.wrong => (text, Reason::Mixed),
+                ([point, comma], None) if self.which_numbers && !point.wrong && !comma.wrong => {
                     (text, Reason::WhichNumbers)
                 }
-                [point, comma] => {
-                    let (format, digits) = if point.wrong {
-                        (NumberFormat::Comma, comma)
+                ([point, comma], said) => {
+                    let format = said.unwrap_or(if point.wrong {
+                        NumberFormat::Comma
                     } else {
-                        (NumberFormat::Point, point)
+                        NumberFormat::Point
+                    });
+                    let digits = match format {
+                        NumberFormat::Point => point,
+                        NumberFormat::Comma => comma,
                     };
-                    reading.numbers = self.which_numbers.then_some(format);
+                    reading.numbers = said.or(self.which_numbers.then_some(format));
                     let precision = (digits.whole + digits.decimals).max(1);
                     if self.float || (precision > 38 && !self.which_numbers) {
                         (Type::Float, Reason::LongDecimals)
@@ -678,7 +685,18 @@ pub fn propose(table: &Table) -> Vec<Proposal> {
             tally.add(row.cell(at));
         }
     }
-    tallies.into_iter().map(Tally::finish).collect()
+    let proposals = tallies.into_iter();
+    proposals.map(|t| t.finish(Reading::default())).collect()
+}
+
+/// One column's type, once someone says how its texts read. What can't be read
+/// like that doesn't change it: [`check`] tells it.
+pub fn propose_as(table: &Table, column: usize, reading: Reading) -> Proposal {
+    let mut tally = Tally::default();
+    for row in &table.rows {
+        tally.add(row.cell(column));
+    }
+    tally.finish(reading)
 }
 
 /// Everything an import needs to know besides the rows.

@@ -881,3 +881,71 @@ fn a_null_of_the_first_row_says_the_type_the_others_may_not() {
     let values = "VALUES\n(CAST(NULL AS date), CAST(NULL AS xml), NULL),\n(NULL, NULL, NULL);";
     assert!(text.contains(values), "{text}");
 }
+
+#[test]
+fn everything_a_script_can_have_comes_in_one_query() {
+    let sql = objects_query("d]b");
+    assert_eq!(
+        sql.matches("sys.").count(),
+        sql.matches("[d]]b].sys.").count()
+    );
+    for view in ["tables", "views", "procedures", "sequences", "synonyms"] {
+        assert!(
+            sql.contains(&format!("FROM [d]]b].sys.{view} AS o")),
+            "{view}"
+        );
+    }
+    // Every view of objects says what came with the server.
+    let views = sql.matches("\nFROM [d]]b].sys.").count();
+    let own = sql.matches("is_ms_shipped = 0").count() + sql.matches("is_user_defined = 1").count();
+    assert_eq!((views, own), (9, 9));
+
+    let found = parse_objects(
+        "d]b",
+        &set(&[
+            &["Triggers", "dbo", "tr", "1", "Tables", "t"],
+            &["Triggers", "dbo", "tv", "0", "Views", "v"],
+            &["DatabaseTriggers", "NULL", "ddl", "1"],
+            &["Functions", "dbo", "f"],
+            &["Procedures", "dbo", "p"],
+            &["Sequences", "dbo", "q"],
+            &["Synonyms", "dbo", "y", "[other].[x]"],
+            &["Tables", "s'x", "t"],
+            &[
+                "Types", "dbo", "ids", "NULL", "NULL", "0", "-1", "0", "0", "1",
+            ],
+            &[
+                "Types", "dbo", "Code", "NULL", "varchar", "0", "20", "0", "0", "0",
+            ],
+            &["Views", "dbo", "v"],
+            &["Something", "dbo", "else"],
+            &["Tables", "dbo", "NULL"],
+        ]),
+    );
+    // The same nodes the explorer has.
+    let base = database();
+    let table = object(Folder::Tables, "dbo", "t");
+    let view = object(Folder::Views, "dbo", "v");
+    let expected = [
+        item(&table, Folder::Triggers, &["dbo", "tr", "1"]),
+        item(&view, Folder::Triggers, &["dbo", "tv", "0"]),
+        item(&base, Folder::DatabaseTriggers, &["NULL", "ddl", "1"]),
+        object(Folder::Functions, "dbo", "f"),
+        object(Folder::Procedures, "dbo", "p"),
+        object(Folder::Sequences, "dbo", "q"),
+        item(&base, Folder::Synonyms, &["dbo", "y", "[other].[x]"]),
+        object(Folder::Tables, "s'x", "t"),
+        item(
+            &base,
+            Folder::Types,
+            &["dbo", "ids", "NULL", "NULL", "0", "-1", "0", "0", "1"],
+        ),
+        item(
+            &base,
+            Folder::Types,
+            &["dbo", "Code", "NULL", "varchar", "0", "20", "0", "0", "0"],
+        ),
+        view,
+    ];
+    assert_eq!(found, expected);
+}

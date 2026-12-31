@@ -19,7 +19,7 @@ mod tests;
 pub use columns::{
     Blank, Blocker, Check, DateOrder, Destination, Existing, Fill, Import, Issue, LISTED,
     NewColumn, NewTable, NumberFormat, PrimaryKey, Proposal, Reading, Reason, TableColumn, Type,
-    Why, check, columns_query, propose,
+    Why, check, columns_query, propose, propose_as,
 };
 pub use delimited::{Delimiter, Encoding};
 pub use script::{Batches, MAX_BATCH, MAX_ROWS, UNDO, batches, preview};
@@ -169,6 +169,16 @@ impl Source {
     /// `name` is the file's: it names the only table of a delimited one, and
     /// tells a spreadsheet's name on something that isn't one.
     pub fn open(name: &str, bytes: Vec<u8>) -> Result<Self, Refused> {
+        Self::open_in(name, bytes, None)
+    }
+
+    /// The same, with a delimited file's encoding instead of the one found. A
+    /// spreadsheet says its own.
+    pub fn open_as(name: &str, bytes: Vec<u8>, encoding: Encoding) -> Result<Self, Refused> {
+        Self::open_in(name, bytes, Some(encoding))
+    }
+
+    fn open_in(name: &str, bytes: Vec<u8>, encoding: Option<Encoding>) -> Result<Self, Refused> {
         if bytes.is_empty() {
             return Err(Refused::Empty);
         }
@@ -190,7 +200,7 @@ impl Source {
             return Err(Refused::Unknown);
         }
         Ok(Self {
-            kind: Kind::Text(delimited::Text::open(bytes)?),
+            kind: Kind::Text(delimited::Text::open(bytes, encoding)?),
             sheets: vec![Sheet {
                 name: stem.to_owned(),
                 hidden: false,

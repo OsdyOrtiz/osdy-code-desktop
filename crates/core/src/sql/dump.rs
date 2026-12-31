@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use super::catalog::{Kind, Node, Script, ScriptAs};
+use super::catalog::{Folder, Kind, Node, Script, ScriptAs, folder_of};
 use super::results::ResultSet;
 use super::table_script::{self, cell, flag, one_line, part, union};
 use super::{ident, literal, qualified};
@@ -190,6 +190,121 @@ pub fn parse_sizes(rows: &ResultSet) -> Vec<Size> {
         })
     });
     rows.collect()
+}
+
+/// What a script can have of a database, for [`parse_objects`]: all of it in one
+/// query, as asking for each table's triggers would take one for each.
+pub fn objects_query(database: &str) -> String {
+    let db = &ident(database);
+    // The folder, and then the columns of its own query.
+    let listed = |folder: Folder, values: &[&str], from: String| {
+        let schema = if folder == Folder::DatabaseTriggers {
+            "NULL"
+        } else {
+            "s.name"
+        };
+        let values: Vec<_> = [schema, "o.name"].iter().chain(values).copied().collect();
+        let position = match schema {
+            "NULL" => "ROW_NUMBER() OVER (ORDER BY o.name)",
+            _ => "ROW_NUMBER() OVER (ORDER BY s.name, o.name)",
+        };
+        part(&format!("N'{folder:?}'"), "0", position, &values, from)
+    };
+    let objects = |folder, view: &str, values: &[&str], filter: &str| {
+        let from = format!(
+            "FROM {db}.sys.{view} AS o\n\
+             JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id\n\
+             WHERE o.is_ms_shipped = 0{filter}"
+        );
+        listed(folder, values, from)
+    };
+    union(&[
+        objects(Folder::Tables, "tables", &[], ""),
+        objects(Folder::Views, "views", &[], ""),
+        objects(Folder::Procedures, "procedures", &[], ""),
+        objects(
+            Folder::Functions,
+            "objects",
+            &[],
+            " AND o.type IN ('FN', 'IF', 'TF', 'FS', 'FT')",
+        ),
+        objects(Folder::Sequences, "sequences", &[], ""),
+        objects(Folder::Synonyms, "synonyms", &["o.base_object_name"], ""),
+        listed(
+            Folder::Triggers,
+            &[
+                "CONVERT(int, o.is_disabled)",
+                "CASE p.type WHEN 'V' THEN N'Views' ELSE N'Tables' END",
+                "p.name",
+            ],
+            format!(
+                "FROM {db}.sys.triggers AS o\n\
+                 JOIN {db}.sys.objects AS p ON p.object_id = o.parent_id\n\
+                 JOIN {db}.sys.schemas AS s ON s.schema_id = p.schema_id\n\
+                 WHERE o.parent_class = 1 AND o.is_ms_shipped = 0"
+            ),
+        ),
+        listed(
+            Folder::DatabaseTriggers,
+            &["CONVERT(int, o.is_disabled)"],
+            format!(
+                "FROM {db}.sys.triggers AS o\nWHERE o.parent_class = 0 AND o.is_ms_shipped = 0"
+            ),
+        ),
+        listed(
+            Folder::Types,
+            &[
+                "NULL",
+                "b.name",
+                "0",
+                "o.max_length",
+                "o.precision",
+                "o.scale",
+                "CONVERT(int, o.is_table_type)",
+            ],
+            format!(
+                "FROM {db}.sys.types AS o\n\
+                 JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id\n\
+                 LEFT JOIN {db}.sys.types AS b ON b.user_type_id = o.system_type_id\n\
+                 WHERE o.is_user_defined = 1"
+            ),
+        ),
+    ])
+}
+
+/// The same nodes the explorer has, from the rows of [`objects_query`].
+pub fn parse_objects(database: &str, rows: &ResultSet) -> Vec<Node> {
+    const FOLDERS: [Folder; 9] = [
+        Folder::Tables,
+        Folder::Views,
+        Folder::Procedures,
+        Folder::Functions,
+        Folder::Sequences,
+        Folder::Synonyms,
+        Folder::Triggers,
+        Folder::DatabaseTriggers,
+        Folder::Types,
+    ];
+    let folder = |row: &[Option<String>], at| {
+        let name = cell(row, at)?;
+        FOLDERS.into_iter().find(|kind| format!("{kind:?}") == name)
+    };
+    let one = |folder: Folder, parent: Option<&Node>, row: &[Option<String>]| {
+        let mut only = ResultSet::default();
+        only.push(row.to_vec());
+        folder_of(database, parent, folder).parse(&only).pop()
+    };
+    let nodes = rows.rows.iter().filter_map(|row| {
+        let kind = folder(row, 0)?;
+        let parent = if kind == Folder::Triggers {
+            let named = [row.get(1)?.clone(), row.get(5)?.clone()];
+            Some(one(folder(row, 4)?, None, &named)?)
+        } else {
+            None
+        };
+        one(kind, parent.as_ref(), row.get(1..)?)
+    });
+    nodes.collect()
 }
 
 fn is_table(node: &Node) -> bool {
