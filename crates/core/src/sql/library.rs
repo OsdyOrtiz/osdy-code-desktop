@@ -518,8 +518,8 @@ impl Secrets<'_> {
     fn value_end(&self, from: usize) -> usize {
         const AFTER: &[&str] = &["AND", "OR", "OUTPUT", "THEN", "WHEN"];
         let mut depth = 0;
-        for at in from..self.merged {
-            let token = &self.tokens[at];
+        let tokens = self.tokens.iter().enumerate();
+        for (at, token) in tokens.take(self.merged).skip(from) {
             if token.symbol("(") || token.is("CASE") {
                 depth += 1;
             } else if depth == 0 && (token.symbol(",") || token.symbol(")") || token.is_any(AFTER))
