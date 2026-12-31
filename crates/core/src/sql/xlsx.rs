@@ -87,8 +87,8 @@ pub fn workbook(set: &ResultSet) -> ZipResult<Workbook> {
 fn is_exact(value: &str) -> bool {
     // A float's own way to write very large and very small ones.
     if let Some((digits, exponent)) = value.split_once('E') {
-        // Excel's own limits are a little wider.
-        let held = |n: f64| (1e-307..1e307).contains(&n.abs());
+        // Excel's documented limits: past them it has no number, or a zero.
+        let held = |n: f64| (2.2251e-308..=9.99999999999999e307).contains(&n.abs());
         return is_exact(digits)
             && exponent.parse::<i32>().is_ok()
             && value.parse().is_ok_and(held);
@@ -107,10 +107,11 @@ fn is_exact(value: &str) -> bool {
     value.parse::<f64>().is_ok_and(|n| n.to_string() == short)
 }
 
-/// Whether a spreadsheet would read `text`'s start, `_x0041_`, as a character.
+/// Whether `text` starts like the escape of a character, `_x0041_`. Its last
+/// `_` isn't asked for: an escape written after it would bring one.
 fn is_escape(text: &str) -> bool {
-    matches!(text.as_bytes(), [b'_', b'x', code @ .., ] if code.len() > 4
-        && code[..4].iter().all(u8::is_ascii_hexdigit) && code[4] == b'_')
+    matches!(text.as_bytes(), [b'_', b'x', code @ ..]
+        if code.len() >= 4 && code[..4].iter().all(u8::is_ascii_hexdigit))
 }
 
 fn text(line: &mut String, value: &str, style: &str, cut: &mut usize) {
@@ -222,7 +223,10 @@ mod tests {
             ("1.5E-9", true),
             ("-1E+300", true),
             // Past what Excel holds, or so small that it makes it zero.
-            ("1.7E+308", false),
+            ("9.99E+307", true),
+            ("-5E-308", true),
+            ("1E+308", false),
+            ("2E-308", false),
             ("4.9E-324", false),
             ("1.5E", false),
             ("E5", false),
@@ -279,6 +283,8 @@ mod tests {
         let mut set = ResultSet::new(vec!["_x0041_".into()]);
         let texts = [
             "a_x000D_b",
+            "_x0041\u{1}",
+            "_x0041b",
             "_x005F_x0041_",
             "_x_x0041_",
             "_x00ñ1_ _x12",
