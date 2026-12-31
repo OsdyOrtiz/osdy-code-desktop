@@ -40,9 +40,13 @@ pub(super) fn shown(view: &Entity<DatabaseView>, cx: &App) -> Option<Place> {
 fn last_run(place: Place, query: &Query, shares: &Shares) -> Option<Run> {
     let results = &query.results;
     let running = query.run.as_ref().filter(|run| !run.is_switching());
+    let outcome = |finished| {
+        let rows = (!results.sets.is_empty()).then(|| results.rows());
+        library::outcome(finished, &results.messages, rows)
+    };
     let (outcome, elapsed) = match (running, &results.finished) {
         (Some(run), _) => (None, run.started.elapsed()),
-        (None, Some(finished)) => (Some(library::outcome(finished, results)), finished.elapsed),
+        (None, Some(finished)) => (Some(outcome(finished)), finished.elapsed),
         (None, None) => return None,
     };
     let answered = results.sets.iter().map(|set| Answered {
@@ -214,6 +218,8 @@ fn put(
     window: &mut Window,
     cx: &mut App,
 ) {
+    // A diagram may cover it.
+    view.update(cx, |view, cx| view.uncover_query(cx));
     let editor = view.read(cx).query().script.editor.clone();
     editor.update(cx, |editor, cx| {
         editor.set_selected_range(edit.range, cx);

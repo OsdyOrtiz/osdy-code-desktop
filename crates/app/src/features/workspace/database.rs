@@ -6,7 +6,7 @@ use gpui_kit::component::Selectable as _;
 
 use super::database_window::DatabaseWindow;
 use super::*;
-use crate::features::database::{DatabaseEvent, DatabaseScreen, Work};
+use crate::features::database::{AgentEvent, DatabaseEvent, DatabaseScreen, Work};
 use crate::features::workspaces::SavedDatabase;
 
 /// The Database screen, outside every workspace.
@@ -43,6 +43,12 @@ impl Database {
 
     pub(super) fn work(&self, cx: &App) -> Work {
         (self.screen.as_ref()).map_or_else(Work::default, |screen| screen.read(cx).work(cx))
+    }
+
+    /// What its assistant has running, for quitting.
+    pub(super) fn assistant_work(&self, cx: &App) -> gentle_core::quit::Running {
+        let agent = self.screen.as_ref().map(|screen| screen.read(cx).agent());
+        agent.map_or_else(Default::default, |agent| agent.read(cx).running_work(cx))
     }
 
     /// Bring `working` up to date; whether it changed.
@@ -98,6 +104,7 @@ impl Workspace {
             window,
             |this, _, event: &DatabaseEvent, window, cx| match event {
                 DatabaseEvent::OwnWindow => this.open_database_window(window, cx),
+                DatabaseEvent::Agent(event) => this.on_assistant(event, window, cx),
                 DatabaseEvent::Changed => {
                     if this.database.sync(cx) {
                         cx.notify();
@@ -107,6 +114,44 @@ impl Workspace {
             },
         ));
         self.database.screen = Some(screen);
+    }
+
+    /// What the screen's assistant asks, as an agent's tab does. No phone and
+    /// no pane has it.
+    fn on_assistant(&mut self, event: &AgentEvent, window: &mut Window, cx: &mut Context<Self>) {
+        use gentle_core::notifications::Alert;
+        use gentle_core::transcript::NoticeLevel;
+
+        let now = std::time::Instant::now();
+        let source = SharedString::from(t("Database assistant"));
+        match event {
+            AgentEvent::Changed => {}
+            AgentEvent::OpenProviders => {
+                // The screen may be in its own window; the providers are here.
+                window.activate_window();
+                self.open_providers(window, cx);
+            }
+            AgentEvent::Notice { level, message } => {
+                let (level, message) = (*level, message.clone());
+                self.notices.update(cx, |store, cx| {
+                    store.push(level, message, source, None, now);
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            AgentEvent::Alert(alert) => {
+                let level = match alert {
+                    Alert::ContextHigh => NoticeLevel::Warning,
+                    _ => NoticeLevel::Info,
+                };
+                let message = t(alert.label()).to_owned();
+                self.notices.update(cx, |store, cx| {
+                    store.alert(level, message, source, None, now);
+                    cx.notify();
+                });
+                cx.notify();
+            }
+        }
     }
 
     /// Move the live screen to a window of its own.
@@ -450,6 +495,128 @@ mod tests {
         assert!(ws.read_with(cx, |ws, _| ws.database.shown));
     }
 
+    fn has_card(cx: &mut VisualTestContext) -> bool {
+        drawn(cx, "database-agent-card")
+    }
+
+    /// Out of the connections' page, with a second query and the assistant.
+    fn with_assistant(
+        ws: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<DatabaseScreen> {
+        click(cx, "place-database");
+        let screen = the_screen(ws, cx);
+        cx.update(|_, cx| put_to_work(&screen, false, false, cx));
+        act(cx, NewTab);
+        cx.update(|window, cx| type_in(&screen, "SELECT 2", window, cx));
+        cx.run_until_parked();
+        click(cx, "database-assistant");
+        assert!(has_card(cx));
+        screen
+    }
+
+    #[gpui::test]
+    fn the_shortcuts_inside_the_assistant_leave_the_queries_alone(cx: &mut TestAppContext) {
+        let temp = Temp::new();
+        let (ws, mut cx) = open(cx, &temp, SavedDatabase::default());
+        let cx = &mut cx;
+        let screen = with_assistant(&ws, cx);
+        let state = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| (scripts(&screen, cx), screen.read(cx).snapshot(cx)))
+        };
+        let before = state(cx);
+        act(cx, NewTab);
+        act(cx, NextTab);
+        act(cx, PrevTab);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(state(cx) == before && has_card(cx) && !asks(cx));
+        // Closing is of the card, which only hides.
+        for close in [true, false] {
+            match close {
+                true => act(cx, ClosePane),
+                false => act(cx, CloseTab),
+            }
+            assert!(state(cx) == before && !has_card(cx) && !asks(cx));
+            click(cx, "database-assistant");
+            assert!(has_card(cx));
+        }
+        assert_eq!(tabs(&ws, cx), [1, 0]);
+        // With the keyboard in the editor they are the queries' again.
+        act(cx, ClosePane);
+        act(cx, NewTab);
+        assert_eq!(cx.update(|_, cx| scripts(&screen, cx).len()), 3);
+    }
+
+    #[gpui::test]
+    fn the_assistant_goes_with_the_screen_to_its_window_and_back(cx: &mut TestAppContext) {
+        let temp = Temp::new();
+        let (ws, mut cx) = open(cx, &temp, SavedDatabase::default());
+        let cx = &mut cx;
+        let screen = with_assistant(&ws, cx);
+        let session = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| screen.read(cx).agent().read(cx).session_for_test())
+        };
+        let before = session(cx);
+        let mut popup = detach(&ws, cx);
+        assert!(has_card(&mut popup) && !has_card(cx));
+        assert!(session(cx) == before);
+        // Its shortcuts there too.
+        popup.update(|window, cx| {
+            let agent = screen.read(cx).agent();
+            agent.update(cx, |agent, cx| agent.focus(window, cx));
+        });
+        act(&mut popup, ClosePane);
+        assert!(!has_card(&mut popup) && !asks(&mut popup));
+        click(&mut popup, "database-assistant");
+        click(&mut popup, "database-window-dock");
+        cx.run_until_parked();
+        assert!(has_card(cx) && session(cx) == before);
+    }
+
+    #[gpui::test]
+    fn quitting_counts_the_assistant_and_what_it_said_comes_back(cx: &mut TestAppContext) {
+        let temp = Temp::new();
+        let (ws, mut cx) = open(cx, &temp, SavedDatabase::default());
+        let cx = &mut cx;
+        let screen = with_assistant(&ws, cx);
+        cx.update(|window, cx| {
+            type_in(&screen, "", window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(ws.update(cx, |ws, cx| ws.may_close(window, cx)));
+            let agent = screen.read(cx).agent();
+            agent.update(cx, |agent, cx| agent.run_for_test(window, cx));
+        });
+        cx.run_until_parked();
+        assert!(!ws.update_in(cx, |ws, window, cx| ws.may_close(window, cx)));
+        assert!(asks(cx));
+
+        // Its conversation is saved, and waits for the person to open it.
+        let file = temp.0.join("database-agent/sessions/a.jsonl");
+        let saved = SavedDatabase {
+            agent: Some(file.clone()),
+            ..SavedDatabase::default()
+        };
+        let (again, started) = cx.update(|window, cx| {
+            let again = super::super::super::database::tests::screen(&temp.0, &saved, window, cx);
+            let agent = again.read(cx).agent();
+            let started = agent.read(cx).session_for_test().is_some();
+            (again, started)
+        });
+        assert!(!started, "it started by itself");
+        assert_eq!(cx.update(|_, cx| again.read(cx).snapshot(cx)), saved);
+        // Phones are told nothing of it.
+        ws.update_in(cx, |ws, _, cx| {
+            let phone = format!("{:?}", ws.remote_workspaces(1, cx));
+            assert!(
+                !phone.contains("database-agent") && !phone.contains("Agent"),
+                "{phone}"
+            );
+        });
+    }
+
     #[gpui::test]
     fn opening_or_focusing_a_tab_goes_to_projects(cx: &mut TestAppContext) {
         let temp = Temp::new();
@@ -620,6 +787,7 @@ mod tests {
                 active: 0,
             }],
             active: 0,
+            agent: None,
         };
         let (ws, mut cx) = open(cx, &temp, saved.clone());
         let cx = &mut cx;

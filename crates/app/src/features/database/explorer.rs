@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use async_channel::Receiver;
 use gentle_core::i18n::Language;
-use gentle_core::sql::catalog::{self, Action, Children, Folder, Kind, Node, Script};
+use gentle_core::sql::catalog::{self, Children, Folder, Kind, Node, Script, ScriptAs};
 use gentle_core::sql::results::ResultSet;
 use gentle_core::sql::scripts::Securable;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -33,6 +33,9 @@ const MIN_WIDTH: f32 = 180.;
 const MAX_SHARE: f32 = 0.6;
 /// Under this width, in px at 100 %, the screen starts without the column.
 const NARROW: f32 = 640.;
+/// The rows of "Select top" and of "Edit top".
+const TOP: u32 = 1000;
+const EDITED: u32 = 200;
 const FILTER: &str = "Filter objects";
 
 pub(super) fn bind_keys(cx: &mut App) {
@@ -74,7 +77,7 @@ impl Entry {
 
     /// Double-click and Enter write its rows' query instead of opening it.
     fn has_rows(&self) -> bool {
-        self.node.actions().contains(&Action::SelectTop)
+        self.node.select_top(1).is_some()
     }
 }
 
@@ -118,6 +121,8 @@ impl Row {
 pub(super) struct Explorer {
     /// Its connection to the server, with the task that follows it.
     link: Option<(Driver, Task<()>)>,
+    /// Its `@@SPID`, once connected.
+    server_id: Option<i32>,
     /// Why its connection ended, or didn't open.
     trouble: Option<Problem>,
     /// By the key of their folder.
@@ -143,6 +148,7 @@ impl Explorer {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t(FILTER)));
         Self {
             link: None,
+            server_id: None,
             trouble: None,
             branches: HashMap::new(),
             expanded: HashSet::new(),
@@ -161,6 +167,10 @@ impl Explorer {
             }),
             filter,
         }
+    }
+
+    pub(super) fn server_id(&self) -> Option<i32> {
+        self.server_id.filter(|_| self.link.is_some())
     }
 
     pub(super) fn width(&self) -> Pixels {
@@ -316,7 +326,14 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
     const PROPERTIES: &str = "Properties…";
     let permissions = |on, principal| ("Permissions…", Form::Permissions { on, principal });
     let name = || node.name.clone();
+    let state = |database: &str, offline| Form::SetState {
+        database: database.to_owned(),
+        offline,
+    };
     match (node.kind(), node.database.clone()) {
+        (Kind::Database, Some(database)) if !system && node.detail == "OFFLINE" => {
+            vec![("Bring online…", state(&database, false))]
+        }
         (Kind::Folder(Folder::Databases), _) => vec![
             ("New database…", Form::CreateDatabase),
             ("Restore…", Form::Restore { database: None }),
@@ -338,6 +355,7 @@ fn forms(node: &Node, system: bool) -> Vec<(&'static str, Form)> {
                 ),
                 ("New user…", Form::CreateUser { database: of() }),
                 permissions(Securable::Database(of()), None),
+                ("Take offline…", state(&database, true)),
             ]
         }
         (Kind::Folder(Folder::Users), Some(database)) => {
@@ -404,6 +422,10 @@ impl DatabaseView {
         };
         let work = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
+                if let Event::Connected(session) = &event {
+                    let id = session.id;
+                    let _ = this.update(cx, |this, _| this.explorer.server_id = Some(id));
+                }
                 if let Event::Refused(problem) | Event::Lost(problem) = event {
                     let _ = this.update(cx, |this, cx| this.explorer_lost(problem, cx));
                     return;
@@ -412,6 +434,7 @@ impl DatabaseView {
         });
         // What is asked before it connects waits in the driver.
         self.explorer.link = Some((driver, work));
+        self.explorer.server_id = None;
         self.explorer.trouble = None;
         self.refresh_explorer(None, cx);
     }
@@ -639,7 +662,7 @@ impl DatabaseView {
             return;
         };
         if entry.has_rows() {
-            self.script_node(&entry.node, Action::SelectTop, window, cx);
+            self.select_top(&entry.node, window, cx);
         } else {
             self.toggle(entry, cx);
         }
@@ -656,22 +679,28 @@ impl DatabaseView {
         match clicks {
             1 if !entry.has_rows() => self.toggle(entry, cx),
             2 if entry.has_rows() => {
-                self.script_node(&entry.node, Action::SelectTop, window, cx);
+                self.select_top(&entry.node, window, cx);
             }
             _ => {}
         }
         cx.notify();
     }
 
+    fn select_top(&mut self, node: &Node, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sql) = node.select_top(TOP) {
+            self.insert_script(sql, window, cx);
+        }
+    }
+
     /// Write a node's script in the editor, never run it.
     fn script_node(
         &mut self,
         node: &Node,
-        action: Action,
+        what: ScriptAs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sql = match node.script(action) {
+        let sql = match node.script_for(what) {
             Script::Ready(text) => return self.insert_script(text, window, cx),
             Script::Definition(sql) | Script::Columns(sql) => sql,
         };
@@ -685,7 +714,7 @@ impl DatabaseView {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 let text = match answer {
-                    Ok(rows) => node.finish(action, &rows).ok_or_else(|| {
+                    Ok(rows) => node.finish_as(what, &rows).ok_or_else(|| {
                         let why = "“{name}” can't be scripted: its definition is encrypted or not visible to this login.";
                         Message::with(why, [("{name}", node.label())]).render()
                     }),
@@ -725,7 +754,7 @@ impl DatabaseView {
     /// In the query that is shown.
     fn use_database(&mut self, node: &Node, cx: &mut Context<Self>) {
         if let Some(sql) = node.use_script() {
-            self.change_database(self.query().id, &sql, cx);
+            self.run_quietly(self.query().id, &sql, cx);
         }
     }
 }

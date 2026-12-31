@@ -218,6 +218,7 @@ fn what_is_saved_comes_back_without_connecting(cx: &mut TestAppContext) {
             },
         ],
         active: 1,
+        agent: None,
     };
     let (screen, cx, dialed) = open(cx, &temp, saved.clone());
     assert_eq!(

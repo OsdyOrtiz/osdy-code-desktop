@@ -16,6 +16,9 @@ pub enum Danger {
     DeleteAll,
     UpdateAll,
     Restore,
+    /// `ALTER DATABASE … SET` that cuts people off: offline, for one or a few
+    /// users, or closing what is open.
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +185,10 @@ fn danger(tokens: &[Token], at: usize) -> Option<Danger> {
         next.filter(|next| next.is("TABLE"))?;
         return (!temporary(tokens, at + 2)).then_some(Danger::Truncate);
     }
+    if token.is("ALTER") {
+        next.filter(|next| next.is("DATABASE"))?;
+        return cuts_off(&tokens[at + 2..]).then_some(Danger::Unavailable);
+    }
     if token.is("RESTORE") {
         return next
             .is_some_and(|next| next.is_any(&["DATABASE", "LOG"]))
@@ -226,6 +233,27 @@ fn danger(tokens: &[Token], at: usize) -> Option<Danger> {
         }
     }
     (!target.is_some_and(|at| temporary(tokens, at))).then_some(whole)
+}
+
+/// Whether what follows `ALTER DATABASE` leaves people without it.
+fn cuts_off(rest: &[Token]) -> bool {
+    const STATES: &[&str] = &["OFFLINE", "EMERGENCY", "SINGLE_USER", "RESTRICTED_USER"];
+    // Its name comes first, and can be any word.
+    let Some(set) = rest.get(1).filter(|word| word.is("SET")) else {
+        return false;
+    };
+    let mut before = set;
+    for token in &rest[2..] {
+        // `ROLLBACK` would start another statement.
+        if token.is_any(STATES) || token.is("ROLLBACK") && before.is("WITH") {
+            return true;
+        }
+        if token.symbol(";") || token.is_any(STARTS) {
+            return false;
+        }
+        before = token;
+    }
+    false
 }
 
 fn number(token: &Token) -> bool {
@@ -293,6 +321,32 @@ mod tests {
             ("UPDATE a SET [where] = 'WHERE'", Danger::UpdateAll),
         ] {
             assert_eq!(dangers(script), [danger], "{script}");
+        }
+    }
+
+    #[test]
+    fn a_database_that_stops_being_available_is_found_once() {
+        for script in [
+            "ALTER DATABASE a SET OFFLINE",
+            "alter database [a] set offline with rollback immediate",
+            "ALTER DATABASE CURRENT SET EMERGENCY;",
+            "ALTER DATABASE a SET SINGLE_USER WITH NO_WAIT",
+            "ALTER DATABASE a SET RESTRICTED_USER",
+            "ALTER DATABASE a SET READ_ONLY WITH ROLLBACK AFTER 5 SECONDS",
+        ] {
+            assert_eq!(dangers(script), [Danger::Unavailable], "{script}");
+        }
+        for script in [
+            "ALTER DATABASE a SET ONLINE",
+            "ALTER DATABASE a SET MULTI_USER",
+            "ALTER DATABASE a SET RECOVERY SIMPLE; SELECT 1 AS offline",
+            "ALTER DATABASE a SET READ_ONLY WITH NO_WAIT",
+            "ALTER DATABASE a SET RECOVERY FULL ROLLBACK",
+            "ALTER DATABASE [offline] MODIFY NAME = b",
+            "ALTER DATABASE [a] SET RECOVERY FULL -- OFFLINE",
+            "ALTER TABLE a SET (LOCK_ESCALATION = AUTO)",
+        ] {
+            assert_eq!(dangers(script), [], "{script}");
         }
     }
 

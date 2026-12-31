@@ -196,7 +196,7 @@ impl DatabaseView {
     /// The buttons at the end of the results' header.
     pub(super) fn render_share(&self, cx: &mut Context<Self>) -> Div {
         let shares = self.query().results.part(cx).is_some();
-        let tight = self.is_tight();
+        let tight = self.is_results_tight();
         let button = |id: &'static str, icon, label: &'static str, tip: &'static str| {
             Button::new(id)
                 .debug_selector(move || id.into())

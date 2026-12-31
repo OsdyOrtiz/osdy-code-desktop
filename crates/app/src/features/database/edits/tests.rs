@@ -246,7 +246,7 @@ fn only_what_changed_is_written_on_a_connection_of_its_own(cx: &mut TestAppConte
     // The query moves meanwhile: the script doesn't.
     view.update(cx, |view, cx| {
         let id = view.query().id;
-        view.change_database(id, "USE [master]", cx);
+        view.run_quietly(id, "USE [master]", cx);
     });
     server.ran().unwrap();
     server.answer(cx, [ended("master", false)]);
@@ -290,6 +290,27 @@ fn only_what_changed_is_written_on_a_connection_of_its_own(cx: &mut TestAppConte
     let kept = &history(&temp)[0];
     assert_eq!((&kept.sql, &*kept.database), (&script, "ventas"));
     assert_eq!(kept.outcome, Outcome::Done { rows: Some(1) });
+}
+
+#[gpui_kit::test]
+fn the_script_to_review_has_the_room_there_is(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    ran(&view, cx, &mut server, SELECT);
+    editing(&view, cx, &dialed);
+    type_over(cx, "database-cell-0-2", "Eva");
+    let _own = review(cx, &dialed);
+    let tall = cx.debug_bounds("database-form-script").unwrap().size.height;
+    assert!(tall > gpui_kit::px(330.), "{tall}");
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(700.), gpui_kit::px(420.)));
+    cx.run_until_parked();
+    let low = cx.debug_bounds("database-form-script").unwrap().size.height;
+    assert!(low >= gpui_kit::px(110.) && low < tall, "{low}");
+    let run = cx.debug_bounds("database-form-run").unwrap();
+    assert!(
+        run.bottom() <= gpui_kit::px(420.),
+        "Run is out of the window"
+    );
 }
 
 #[gpui_kit::test]
@@ -486,6 +507,48 @@ fn cells_are_edited_as_in_a_spreadsheet(cx: &mut TestAppContext) {
     click(cx, "database-form-yes");
     assert_eq!(grid(&view, cx)[0], ["1", "Ana", "0", "10"]);
     assert_eq!(pending(&view, cx), 0);
+}
+
+#[gpui_kit::test]
+fn an_accent_being_composed_opens_the_cell_with_it(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    ran(&view, cx, &mut server, SELECT);
+    let accepts = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| view.accepts_text_input(window, cx))
+    };
+    click(cx, "database-cell-0-2");
+    assert!(!accepts(cx), "nothing is edited");
+    editing(&view, cx, &dialed);
+    click(cx, "database-cell-0-2");
+    assert!(accepts(cx));
+    // As the system tells it: the accent alone, and then the letter with it.
+    view.update_in(cx, |view, window, cx| {
+        view.replace_and_mark_text_in_range(None, "´", Some(1..1), window, cx);
+        assert!(view.marked_text_range(window, cx).is_some());
+        view.replace_text_in_range(None, "á", window, cx);
+    });
+    cx.run_until_parked();
+    assert!(shown(cx, "database-cell-input"));
+    cx.simulate_input("rbol");
+    press(cx, "enter");
+    assert_eq!(grid(&view, cx)[0][1], "árbol");
+
+    // Given up, it changes nothing.
+    click(cx, "database-cell-1-2");
+    view.update_in(cx, |view, window, cx| {
+        view.replace_and_mark_text_in_range(None, "´", Some(1..1), window, cx);
+        view.replace_and_mark_text_in_range(None, "", None, window, cx);
+    });
+    press(cx, "escape");
+    assert_eq!(grid(&view, cx)[1][1], "NULL");
+    // A bit and the server's column take no text.
+    for cell in ["database-cell-0-1", "database-cell-0-3"] {
+        click(cx, cell);
+        assert!(!accepts(cx), "{cell}");
+    }
 }
 
 #[gpui_kit::test]

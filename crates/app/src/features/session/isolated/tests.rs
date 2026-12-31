@@ -104,6 +104,8 @@ fn a_command_is_told_from_a_comment() {
 
 #[gpui_kit::test]
 fn commands_and_the_shell_are_refused_and_what_was_typed_stays(cx: &mut TestAppContext) {
+    // A real process: its end wakes the session from its own thread.
+    cx.executor().allow_parking();
     let temp = Temp::new();
     let (view, cx) = open(&temp, cx);
     // It writes down everything it is sent.
@@ -144,8 +146,7 @@ fn commands_and_the_shell_are_refused_and_what_was_typed_stays(cx: &mut TestAppC
     assert_eq!(send(cx, asked), "");
     // Its title would be asked in an ordinary session.
     assert!(view.read_with(cx, |view, _| view.titled.is_none()));
-    view.update(cx, |view, _| view.shutdown_backend());
-    drop(process);
+    // Stopped earlier it could end before writing it down.
     let log = temp.0.join("log");
     let mut sent = String::new();
     for _ in 0..500 {
@@ -155,6 +156,8 @@ fn commands_and_the_shell_are_refused_and_what_was_typed_stays(cx: &mut TestAppC
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    view.update(cx, |view, _| view.shutdown_backend());
+    drop(process);
     assert!(sent.contains(asked), "{sent}");
     for never in ["\"bash\"", "gentle:mode", "gentle-ui"] {
         assert!(!sent.contains(never), "{never} was sent: {sent}");

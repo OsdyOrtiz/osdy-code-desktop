@@ -45,6 +45,8 @@ pub(in super::super) fn open_changes(
 
 impl Page for RowChanges {
     const WRITES_ROWS: bool = true;
+    /// Its fields are two lines.
+    const SCRIPT_SHARE: f32 = 0.8;
 
     fn title(&self) -> String {
         t("Write the changes to {table}").replace("{table}", &self.table)

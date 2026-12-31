@@ -29,6 +29,7 @@ use crate::shared::i18n::t;
 
 mod bar;
 mod cell;
+mod compose;
 #[cfg(test)]
 mod tests;
 

@@ -752,6 +752,9 @@ impl Workspace {
                 for session in this.sessions() {
                     signalled |= session.read(cx).shutdown_backend();
                 }
+                if let Some(screen) = &this.database.screen {
+                    signalled |= screen.read(cx).agent().read(cx).shutdown(cx);
+                }
                 let settle =
                     signalled.then(|| cx.background_executor().timer(Duration::from_millis(100)));
                 async move {

@@ -150,6 +150,40 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The connection was lost before the server said whether it was written." => {
             "Se perdió la conexión antes de que el servidor dijera si se escribió."
         }
+        // Taking a database offline.
+        "Take “{name}” offline" => "Poner “{name}” fuera de línea",
+        "Bring “{name}” online" => "Poner “{name}” en línea",
+        "Nobody else is using it." => "Nadie más la está usando.",
+        "No other connection is in sight." => "No se ve ninguna otra conexión.",
+        "{count} other connection is using it:" => "{count} conexión más la está usando:",
+        "{count} other connections are using it:" => "{count} conexiones más la están usando:",
+        "At least {count} other connection is using it:" => {
+            "Al menos {count} conexión más la está usando:"
+        }
+        "At least {count} other connections are using it:" => {
+            "Al menos {count} conexiones más la están usando:"
+        }
+        "This login can't see everyone's connections, so there may be more." => {
+            "Este inicio de sesión no puede ver las conexiones de todos, así que puede haber más."
+        }
+        "Of this window, also: {names}." => "De esta ventana, también: {names}.",
+        "It opens again to everyone who can use it." => {
+            "Vuelve a abrirse para todos los que pueden usarla."
+        }
+        "Finding out who is using it…" => "Averiguando quién la está usando…",
+        "All of them are cut off, this window's too, and what they haven't committed is undone." => {
+            "Se desconecta a todos, también a esta ventana, y se deshace lo que no hayan confirmado."
+        }
+        "While someone is using it the script fails at once and changes nothing." => {
+            "Mientras alguien la use, el script falla de inmediato y no cambia nada."
+        }
+        "Nobody can use it until it is brought online again. Its files stay as they are." => {
+            "Nadie podrá usarla hasta ponerla otra vez en línea. Sus archivos quedan como están."
+        }
+        "Close its connections" => "Cerrar sus conexiones",
+        "This server's edition of SQL Server can't make compressed backups. It can restore them." => {
+            "La edición de SQL Server de este servidor no puede hacer copias comprimidas. Sí puede restaurarlas."
+        }
         _ => return None,
     })
 }

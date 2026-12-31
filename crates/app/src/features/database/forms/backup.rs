@@ -1,8 +1,9 @@
 use gentle_core::sql::scripts::{
-    self, BackupKind, DefaultPaths, Secret, backup_path, default_paths_query, parse_default_paths,
+    self, BackupKind, DefaultPaths, Secret, backup_path, can_compress, default_paths_query,
+    parse_default_paths,
 };
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{Disableable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -22,6 +23,8 @@ pub(super) struct Backup {
     folders: Option<DefaultPaths>,
     copy_only: bool,
     compression: bool,
+    /// The edition of the server can.
+    can_compress: bool,
 }
 
 impl Backup {
@@ -38,6 +41,7 @@ impl Backup {
             folders: None,
             copy_only: false,
             compression: false,
+            can_compress: true,
         }
     }
 }
@@ -54,6 +58,7 @@ impl Page for Backup {
     }
 
     fn load(runner: &mut Runner<Self>, window: &mut Window, cx: &mut Context<Runner<Self>>) {
+        runner.form.can_compress = runner.version().is_none_or(can_compress);
         runner.ask(default_paths_query(), window, cx, |this, set, _, _| {
             this.form.folders = Some(parse_default_paths(&set));
         });
@@ -71,7 +76,7 @@ impl Page for Backup {
             database: self.database.clone(),
             path: typed(&self.path, cx),
             copy_only: self.copy_only,
-            compression: self.compression,
+            compression: self.compression && self.can_compress,
             kind: self.kind,
         }
         .script()
@@ -106,12 +111,31 @@ impl Page for Backup {
                     |form: &mut Self, on| form.copy_only = on,
                 ))
             })
-            .child(check(
-                "database-form-compression",
-                t("Compress it"),
-                form.compression,
-                cx,
-                |form: &mut Self, on| form.compression = on,
-            ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .debug_selector(|| "database-form-compress".into())
+                            .self_start()
+                            .child(
+                                check(
+                                    "database-form-compression",
+                                    t("Compress it"),
+                                    form.compression && form.can_compress,
+                                    cx,
+                                    |form: &mut Self, on| form.compression = on,
+                                )
+                                .disabled(!form.can_compress),
+                            ),
+                    )
+                    .when(!form.can_compress, |option| {
+                        let text = "This server's edition of SQL Server can't make compressed backups. It can restore them.";
+                        option.child(
+                            line(t(text), ui::muted())
+                                .debug_selector(|| "database-form-cannot-compress".into()),
+                        )
+                    }),
+            )
     }
 }

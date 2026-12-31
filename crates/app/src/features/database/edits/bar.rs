@@ -49,7 +49,7 @@ impl DatabaseView {
             .disabled(mode.is_none())
             .loading(matches!(mode, Some(Mode::Asking { .. })))
             .selected(matches!(mode, Some(Mode::On { .. } | Mode::Refused(_))))
-            .map(|button| match self.is_tight() {
+            .map(|button| match self.is_results_tight() {
                 true => button,
                 false => button.label(t("Edit")),
             })

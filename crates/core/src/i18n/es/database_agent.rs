@@ -7,8 +7,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "It sees the structure and your script. Rows only if you share them." => {
             "Ve la estructura y tu script. Las filas, solo si las compartes."
         }
-        "Ask about this database, or for a query. It writes in the editor and never runs anything: you do." => {
-            "Pregunta sobre esta base de datos o pide una consulta. Escribe en el editor y nunca ejecuta nada: eso lo haces tú."
+        "Ask about this database, or for a query. It writes in the editor and never runs anything: you do. What it reads is sent to your model's provider." => {
+            "Pregunta sobre esta base de datos o pide una consulta. Escribe en el editor y nunca ejecuta nada: eso lo haces tú. Lo que lee se envía al proveedor de tu modelo."
         }
         "Which tables are related to the one in my script?" => {
             "¿Qué tablas se relacionan con la de mi script?"
@@ -62,6 +62,19 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The assistant didn't start: its session doesn't have exactly its own tools ({tools})." => {
             "El asistente no se inició: su sesión no tiene exactamente sus propias herramientas ({tools})."
         }
+        "Ask the assistant" => "Preguntar al asistente",
+        "The assistant is working" => "El asistente está trabajando",
+        "Database assistant" => "Asistente de base de datos",
+        "The assistant can read this. Click to stop sharing it." => {
+            "El asistente puede leer esto. Haz clic para dejar de compartirlo."
+        }
+        "Let the assistant read these rows, which go to your model's provider" => {
+            "Dejar que el asistente lea estas filas, que van al proveedor de tu modelo"
+        }
+        "Let the assistant read these messages, which go to your model's provider" => {
+            "Dejar que el asistente lea estos mensajes, que van al proveedor de tu modelo"
+        }
+        "Share it" => "Compartir",
         _ => return None,
     })
 }

@@ -83,7 +83,7 @@ fn is_text(column: &Column) -> bool {
 
 impl DatabaseView {
     /// The row and the result's column the grid has selected.
-    fn selected_cell(&self, cx: &App) -> Option<(Row, Option<usize>)> {
+    pub(super) fn selected_cell(&self, cx: &App) -> Option<(Row, Option<usize>)> {
         let grid = self.query().results.grid()?.read(cx);
         let (row, column) = grid.selected_cell()?;
         Some((grid.delegate().row(row)?, column.checked_sub(1)))
@@ -194,7 +194,8 @@ impl DatabaseView {
             row,
             column,
             over: typed.is_some(),
-            touched: typed.is_some(),
+            // Composing starts with nothing.
+            touched: typed.is_some_and(|text| !text.is_empty()),
             _events: events,
         });
         drawn.grid.clone().update(cx, |grid, cx| {

@@ -13,7 +13,7 @@ use gentle_core::sql::rows::WRITTEN;
 use gentle_core::sql::scripts::{Missing, Secret, parse_progress, progress_query};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, RopeExt as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
@@ -27,6 +27,7 @@ use super::super::driver::{
 use super::super::edits::check_database;
 use super::super::library::{done, outcome};
 use super::super::results::{Entry, affected, heading};
+use super::super::tabs::level_gutter;
 use super::super::view::{DatabaseView, Origin, connecting_line, production_chip, warn};
 use super::fields::line;
 use crate::shared::i18n::t;
@@ -34,6 +35,9 @@ use crate::shared::ui;
 
 /// How tall what the server says can be before it scrolls.
 const ANSWERS: Rems = rems(120. / 16.);
+/// The least height of the script, and that of its lines in px at 100 %.
+const SCRIPT: Rems = rems(150. / 16.);
+const LINE: f32 = 18.;
 /// About what `render_closed` takes.
 const CLOSED: Rems = rems(130. / 16.);
 
@@ -45,6 +49,9 @@ pub(super) trait Page: Sized + 'static {
     /// with `rows::WRITTEN`, the only proof that it did, and always is run with
     /// care.
     const WRITES_ROWS: bool = false;
+    /// The most of the dialog's room that its script takes: the fields are
+    /// before it.
+    const SCRIPT_SHARE: f32 = 0.5;
 
     fn title(&self) -> String;
 
@@ -306,6 +313,19 @@ fn warn_closed(view: &WeakEntity<DatabaseView>, sql: &str, cx: &mut AsyncWindowC
 impl<F: Page> Runner<F> {
     pub(super) fn origin(&self) -> &Origin {
         &self.origin
+    }
+
+    /// The server's version and edition, once connected.
+    pub(super) fn version(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .map(|session| session.version.as_str())
+    }
+
+    /// The app's own connections, but this one.
+    pub(super) fn own_sessions(&self, cx: &App) -> Vec<(i32, String)> {
+        let view = self.view.upgrade();
+        view.map_or_else(Vec::new, |view| view.read(cx).own_sessions())
     }
 
     /// Whether the server had nothing to say but counts.
@@ -837,7 +857,14 @@ impl<F: Page> Render for Runner<F> {
         let room = match closed {
             Some(_) => room - CLOSED.to_pixels(rem),
             None => room,
-        };
+        }
+        .max(px(160.));
+        // Whole, if its part of the room is enough.
+        let lines = self.preview.read(cx).text().lines_len() as f32;
+        let whole = ui::code_rems(LINE).to_pixels(rem) * lines + rems(1.).to_pixels(rem);
+        let most = room * F::SCRIPT_SHARE;
+        let least = SCRIPT.to_pixels(rem).min(most);
+        let script = whole.clamp(least, most);
         let connecting = self.session.is_none() && self.gone.is_none();
         let gone = self.gone.as_ref().map(|(text, detail)| {
             v_flex()
@@ -870,7 +897,7 @@ impl<F: Page> Render for Runner<F> {
             .child(
                 v_flex()
                     .id("database-form")
-                    .max_h(room.max(px(160.)))
+                    .max_h(room)
                     .overflow_y_scroll()
                     .gap_3()
                     .children(connecting.then(|| connecting_line(&self.origin.connection.server)))
@@ -883,14 +910,23 @@ impl<F: Page> Render for Runner<F> {
                             .gap_1()
                             .child(line(t("The script that will run"), ui::muted()))
                             .child(
-                                ui::well_box().h(rems(150. / 16.)).child(
-                                    Editor::new(&self.preview)
-                                        .readonly(true)
-                                        .appearance(false)
-                                        .font_family(ui::mono())
-                                        .text_size(ui::code_rems(12.))
-                                        .size_full(),
-                                ),
+                                ui::well_box()
+                                    .debug_selector(|| "database-form-script".into())
+                                    .relative()
+                                    .h(script)
+                                    .overflow_hidden()
+                                    .child(
+                                        Editor::new(&self.preview)
+                                            .readonly(true)
+                                            .appearance(false)
+                                            .font_family(ui::mono())
+                                            .text_size(ui::code_rems(12.))
+                                            .size_full(),
+                                    )
+                                    .child(level_gutter(
+                                        self.preview.clone(),
+                                        ui::popover_bg().blend(ui::well()),
+                                    )),
                             ),
                     ),
             )
@@ -941,6 +977,8 @@ pub(in super::super) fn confirm(
         let (then, by_key, focused) = (then.clone(), then.clone(), accept.clone());
         alert
             .title(title)
+            // Solid: the script behind it would show through the text.
+            .bg(ui::popover_bg())
             .child(
                 v_flex()
                     .gap_1()

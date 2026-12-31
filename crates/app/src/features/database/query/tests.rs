@@ -795,7 +795,7 @@ fn a_yes_is_only_for_the_database_the_question_named(cx: &mut TestAppContext) {
     let change = |cx: &mut VisualTestContext, to: &str| {
         view.update(cx, |view, cx| {
             let id = view.query().id;
-            view.change_database(id, &gentle_core::sql::catalog::use_database(to), cx);
+            view.run_quietly(id, &gentle_core::sql::catalog::use_database(to), cx);
         });
     };
     write(&view, cx, "DELETE FROM t");
@@ -866,6 +866,29 @@ fn a_result_behind_the_messages_is_not_shared(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(shared(cx), [false; 3]);
+}
+
+/// `ALTER DATABASE` can't be in a transaction, nor in a session that uses the
+/// database.
+#[gpui_kit::test]
+fn a_database_changes_state_on_a_connection_of_its_own_to_master(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, mut server, dialed) = start(cx, &temp);
+    view.update_in(cx, |view, window, cx| {
+        let connection = view.link_connection_for_test();
+        connection.database = "ventas".into();
+        let form = crate::features::database::forms::Form::SetState {
+            database: "ventas".into(),
+            offline: false,
+        };
+        view.open_form(form, window, cx);
+    });
+    cx.run_until_parked();
+    let (to, own) = dialed.0.borrow_mut().pop().unwrap();
+    assert_eq!(to.database, "master");
+    own.answer(cx, [Event::Connected(session())]);
+    click(cx, "database-form-run");
+    assert!(server.sent.next().is_none());
 }
 
 #[gpui_kit::test]

@@ -48,6 +48,9 @@ pub struct SavedDatabase {
     pub servers: Vec<SavedServer>,
     /// Index of the server shown.
     pub active: usize,
+    /// Its assistant's conversation, gone on with when the person opens it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

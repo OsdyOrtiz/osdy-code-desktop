@@ -8,6 +8,7 @@ use std::time::Instant;
 use gentle_core::preview;
 use gentle_core::sql::batches::split;
 use gentle_core::sql::guard::{self, Danger, Finding};
+use gentle_core::sql::scripts::{COMMIT, ROLLBACK};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{EditorState, InputEvent, Position, Rope, RopeExt as _};
 use gpui_kit::component::notification::Notification;
@@ -16,6 +17,7 @@ use gpui_kit::*;
 
 use super::completion;
 use super::driver::OnError;
+use super::forms::confirm;
 use super::library::Sent;
 use super::query::{LOST_CHANGES, Run};
 use super::results::Ran;
@@ -177,6 +179,9 @@ pub(super) fn describe(finding: &Finding, first: usize) -> String {
         Danger::Truncate => t("Line {line}: TRUNCATE TABLE deletes every row").into(),
         Danger::DeleteAll => t("Line {line}: DELETE without WHERE deletes every row").into(),
         Danger::UpdateAll => t("Line {line}: UPDATE without WHERE changes every row").into(),
+        Danger::Unavailable => {
+            t("Line {line}: the database stops being available to others, or cuts them off").into()
+        }
         Danger::Restore => t("Line {line}: RESTORE replaces what the database holds now").into(),
     };
     text.replace("{line}", &line)
@@ -226,7 +231,7 @@ impl DatabaseView {
         }
     }
 
-    fn send(&mut self, id: usize, sql: String, first: usize, cx: &mut Context<Self>) {
+    pub(super) fn send(&mut self, id: usize, sql: String, first: usize, cx: &mut Context<Self>) {
         let Link::On { connection, .. } = &self.link else {
             return;
         };
@@ -263,6 +268,57 @@ impl DatabaseView {
             .replace("{server}", &connection.server)
             .replace("{database}", database);
         Some((place, query.link.as_ref()?.session.clone()))
+    }
+
+    /// Commit or undo the shown query's open transaction, on its connection. The
+    /// server says whether one is still open after: a transaction can be inside
+    /// another.
+    pub(super) fn end_transaction(
+        &mut self,
+        commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.query().id;
+        let Some((place, session)) = self.place(id) else {
+            return;
+        };
+        let production = matches!(&self.link, Link::On { connection, .. } if connection.production);
+        let (title, why, yes) = match (commit, production) {
+            (true, false) => return self.run_quietly(id, COMMIT, cx),
+            (true, true) => (
+                "Commit the transaction?",
+                "This connection is marked as production, and its changes stay for good.",
+                "Commit changes",
+            ),
+            (false, _) => (
+                "Undo the transaction?",
+                "Everything done in it is lost.",
+                "Undo changes",
+            ),
+        };
+        let this = cx.weak_entity();
+        confirm(
+            t(title),
+            vec![place, t(why).into()],
+            t(yes),
+            move |window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    // The yes was for the transaction of that connection.
+                    let now = this.place(id);
+                    let same = now.is_some_and(|(_, on)| Rc::ptr_eq(&on, &session));
+                    let open = this.query_by_id(id).is_some_and(|query| query.open_transaction);
+                    if same && open {
+                        this.run_quietly(id, if commit { COMMIT } else { ROLLBACK }, cx);
+                    } else {
+                        let text = "Nothing was done: that transaction isn't open any more, or its query is running.";
+                        warn(t(text).into(), window, cx);
+                    }
+                });
+            },
+            window,
+            cx,
+        );
     }
 
     /// Enter and Esc cancel: only the danger button runs it.

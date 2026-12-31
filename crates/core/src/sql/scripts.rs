@@ -316,6 +316,18 @@ pub fn parse_sessions(set: &ResultSet) -> Sessions {
     }
 }
 
+/// Whether the server can make compressed backups, from its version and
+/// edition. One that isn't known answers by itself.
+pub fn can_compress(version: &str) -> bool {
+    let edition = version.to_lowercase();
+    !edition.contains("express") && !edition.contains("web edition")
+}
+
+/// Keeps an open transaction's changes, and undoes them. Inside another one
+/// the first only closes the inner; the second undoes all of them.
+pub const COMMIT: &str = "COMMIT TRANSACTION;";
+pub const ROLLBACK: &str = "ROLLBACK TRANSACTION;";
+
 impl Backup {
     /// Neither `INIT` nor `FORMAT`: a file that exists gets one more backup,
     /// it never loses the ones it has.
@@ -1000,6 +1012,27 @@ mod tests {
             set.push(row.iter().map(|value| value.map(str::to_owned)).collect());
         }
         set
+    }
+
+    #[test]
+    fn only_editions_known_not_to_compress_are_told() {
+        for version in [
+            "16.0.1000.6 Express Edition (64-bit)",
+            "15.0.2000.5 Express Edition with Advanced Services (64-bit)",
+            "13.0.1601.5 Web Edition (64-bit)",
+        ] {
+            assert!(!can_compress(version), "{version}");
+        }
+        for version in [
+            "16.0.1000.6 Standard Edition (64-bit)",
+            "16.0.1000.6 Enterprise Edition: Core-based Licensing (64-bit)",
+            "16.0.1000.6 Developer Edition (64-bit)",
+            "16.0.1000.6 Enterprise Evaluation Edition (64-bit)",
+            "12.0.2000.8 SQL Azure",
+            "",
+        ] {
+            assert!(can_compress(version), "{version}");
+        }
     }
 
     #[test]

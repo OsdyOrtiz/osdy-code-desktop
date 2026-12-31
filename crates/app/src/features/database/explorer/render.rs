@@ -1,6 +1,7 @@
 //! The explorer's column: its filter, its rows and their menu.
 
 use gentle_core::i18n::tr;
+use gentle_core::sql::templates::{Template, for_folder};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -50,16 +51,32 @@ fn detail(node: &Node) -> &str {
     }
 }
 
-fn label(action: Action) -> &'static str {
-    match action {
-        Action::SelectTop => "Select top 1000 rows",
-        Action::ScriptCreate => "Script as CREATE",
-        Action::ScriptAlter => "Script as ALTER",
-        Action::ScriptDrop => "Script as DROP",
-        Action::ScriptInsert => "Script as INSERT",
-        Action::ScriptUpdate => "Script as UPDATE",
-        Action::ScriptDelete => "Script as DELETE",
-        Action::Execute => "Script as EXECUTE",
+fn label(what: ScriptAs) -> &'static str {
+    match what {
+        ScriptAs::Create => "CREATE",
+        ScriptAs::Alter => "ALTER",
+        ScriptAs::Drop => "DROP",
+        ScriptAs::DropAndCreate => "DROP and CREATE",
+        ScriptAs::Select => "SELECT",
+        ScriptAs::Insert => "INSERT",
+        ScriptAs::Update => "UPDATE",
+        ScriptAs::Delete => "DELETE",
+        ScriptAs::Execute => "EXECUTE",
+    }
+}
+
+fn new(template: Template) -> &'static str {
+    match template {
+        Template::Table => "New table…",
+        Template::View => "New view…",
+        Template::Procedure => "New stored procedure…",
+        Template::ScalarFunction => "New scalar function…",
+        Template::TableFunction => "New table function…",
+        Template::Trigger => "New trigger…",
+        Template::Index => "New index…",
+        Template::Schema => "New schema…",
+        Template::Synonym => "New synonym…",
+        Template::Sequence => "New sequence…",
     }
 }
 
@@ -342,7 +359,16 @@ impl DatabaseView {
             .child(body)
             .vertical_scrollbar(&explorer.scroll)
             .context_menu(move |menu, window, cx| match view.upgrade() {
-                Some(pane) => pane.read(cx).node_menu(menu, &view, window.rem_size()),
+                Some(pane) => {
+                    let Some((entry, system)) = pane.read(cx).pointed_node() else {
+                        return menu;
+                    };
+                    let can = Can {
+                        read: pane.read(cx).has_explorer(),
+                        switch: pane.read(cx).query().is_ready(),
+                    };
+                    node_menu(menu, &view, &entry, system, can, window, cx)
+                }
                 None => menu,
             })
             .into_any_element()
@@ -463,74 +489,118 @@ impl DatabaseView {
             .into_any_element()
     }
 
-    /// What can be done with the selected node.
-    fn node_menu(&self, menu: PopupMenu, view: &WeakEntity<Self>, rem: Pixels) -> PopupMenu {
-        let Some(row) = (self.explorer.selected_row()).map(|at| &self.explorer.rows[at]) else {
-            return menu;
-        };
-        let Some(entry) = row.entry() else {
-            return menu;
-        };
-        let node = &entry.node;
-        let unread = self.explorer.link.is_none();
-        let item = |label: &'static str, act: Act| {
+    /// The one selected, and whether it is a system database.
+    fn pointed_node(&self) -> Option<(Rc<Entry>, bool)> {
+        let row = &self.explorer.rows[self.explorer.selected_row()?];
+        Some((row.entry()?.clone(), row.is_system()))
+    }
+}
+
+/// What the explorer and the shown query can do now.
+#[derive(Clone, Copy)]
+struct Can {
+    /// Ask the server.
+    read: bool,
+    /// Go to another database.
+    switch: bool,
+}
+
+/// What can be done with a node.
+fn node_menu(
+    menu: PopupMenu,
+    view: &WeakEntity<DatabaseView>,
+    entry: &Rc<Entry>,
+    system: bool,
+    can: Can,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let node = &entry.node;
+    let unread = !can.read;
+    let item = {
+        let view = view.clone();
+        move |label: &'static str, act: Act| {
             let view = view.clone();
             PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
                 let _ = view.update(cx, |view, cx| act(view, window, cx));
             })
-        };
-        let mut menu = menu
-            .action_context(self.explorer.focus.clone())
-            .min_w(rems(220. / 16.).to_pixels(rem));
-        if node.use_script().is_some() {
-            let node = node.clone();
-            let act: Act = Box::new(move |this, _, cx| this.use_database(&node, cx));
-            menu = menu.item(item("Use this database", act).disabled(!self.query().is_ready()));
         }
-        for action in node.actions() {
-            let ready = matches!(node.script(*action), Script::Ready(_));
-            let (node, action) = (node.clone(), *action);
-            let act: Act =
-                Box::new(move |this, window, cx| this.script_node(&node, action, window, cx));
-            menu = menu.item(item(label(action), act).disabled(!ready && unread));
-        }
-        let name = node.sql_name();
-        if !name.is_empty() {
-            let act: Act = Box::new(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
-            });
-            menu = menu.separator().item(item("Copy name", act));
-        }
-        if let (Kind::Database, true, Some(database)) =
-            (node.kind(), node.use_script().is_some(), &node.database)
-        {
-            let database = database.clone();
-            let act: Act = Box::new(move |this, window, cx| {
-                this.open_diagram(database.clone(), None, window, cx);
-            });
-            menu = menu.item(item("Diagram…", act).disabled(unread));
-        }
-        if let (Kind::Table, Some(database)) = (node.kind(), &node.database) {
-            let (database, table) = (database.clone(), (node.schema.clone(), node.name.clone()));
-            let act: Act = Box::new(move |this, window, cx| {
-                this.open_diagram(database.clone(), Some(table.clone()), window, cx);
-            });
-            menu = menu.item(item("Diagram of its relations", act).disabled(unread));
-        }
-        for (at, (label, form)) in forms(node, row.is_system()).into_iter().enumerate() {
-            if at == 0 {
-                menu = menu.separator();
-            }
-            let act: Act =
-                Box::new(move |this, window, cx| this.open_form(form.clone(), window, cx));
-            menu = menu.item(item(label, act));
-        }
-        if matches!(node.kind(), Kind::Folder(_)) {
-            let folder = entry.clone();
-            let act: Act =
-                Box::new(move |this, _, cx| this.refresh_explorer(Some(&folder.key), cx));
-            menu = menu.separator().item(item("Refresh", act).disabled(unread));
-        }
-        menu
+    };
+    let mut menu = menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()));
+    if let Some(view) = view.upgrade() {
+        menu = menu.action_context(view.read(cx).explorer.focus.clone());
     }
+    if node.use_script().is_some() {
+        let node = node.clone();
+        let act: Act = Box::new(move |this, _, cx| this.use_database(&node, cx));
+        menu = menu.item(item("Use this database", act).disabled(!can.switch));
+    }
+    for template in for_folder(node) {
+        let sql = template.text(node);
+        let act: Act =
+            Box::new(move |this, window, cx| this.insert_script(sql.clone(), window, cx));
+        menu = menu.item(item(new(*template), act));
+    }
+    if entry.has_rows() {
+        let top = node.clone();
+        let act: Act = Box::new(move |this, window, cx| this.select_top(&top, window, cx));
+        menu = menu.item(item("Select top 1000 rows", act));
+    }
+    if let (Kind::Table, Some(sql), Some(database)) =
+        (node.kind(), node.select_top(EDITED), node.database.clone())
+    {
+        let act: Act = Box::new(move |this, window, cx| {
+            this.edit_rows(sql.clone(), database.clone(), window, cx);
+        });
+        menu = menu.item(item("Edit top 200 rows", act).disabled(unread));
+    }
+    if !node.script_as().is_empty() {
+        let (node, item) = (node.clone(), item.clone());
+        menu = menu.submenu(t("Script as"), window, cx, move |menu, _, _| {
+            node.script_as().iter().fold(menu, |menu, what| {
+                let ready = matches!(node.script_for(*what), Script::Ready(_));
+                let (of, what) = (node.clone(), *what);
+                let act: Act = Box::new(move |this, window, cx| {
+                    this.script_node(&of, what, window, cx);
+                });
+                menu.item(item(label(what), act).disabled(!ready && unread))
+            })
+        });
+    }
+    let name = node.sql_name();
+    if !name.is_empty() {
+        let act: Act = Box::new(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+        });
+        menu = menu.separator().item(item("Copy name", act));
+    }
+    if let (Kind::Database, true, Some(database)) =
+        (node.kind(), node.use_script().is_some(), &node.database)
+    {
+        let database = database.clone();
+        let act: Act = Box::new(move |this, window, cx| {
+            this.open_diagram(database.clone(), None, window, cx);
+        });
+        menu = menu.item(item("Diagram…", act).disabled(unread));
+    }
+    if let (Kind::Table, Some(database)) = (node.kind(), &node.database) {
+        let (database, table) = (database.clone(), (node.schema.clone(), node.name.clone()));
+        let act: Act = Box::new(move |this, window, cx| {
+            this.open_diagram(database.clone(), Some(table.clone()), window, cx);
+        });
+        menu = menu.item(item("Diagram of its relations", act).disabled(unread));
+    }
+    for (at, (label, form)) in forms(node, system).into_iter().enumerate() {
+        if at == 0 {
+            menu = menu.separator();
+        }
+        let act: Act = Box::new(move |this, window, cx| this.open_form(form.clone(), window, cx));
+        menu = menu.item(item(label, act));
+    }
+    if matches!(node.kind(), Kind::Folder(_)) {
+        let folder = entry.clone();
+        let act: Act = Box::new(move |this, _, cx| this.refresh_explorer(Some(&folder.key), cx));
+        menu = menu.separator().item(item("Refresh", act).disabled(unread));
+    }
+    menu
 }

@@ -6,19 +6,27 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gentle_core::sql::connection::Connection;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::agent::{self, AgentEvent, DatabaseAgent};
 use super::driver::Driver;
 use super::servers::{Row, ServerPicker, State};
 use super::store;
 use super::view::{DatabaseView, Dial, Link, ViewEvent, Work};
 use crate::features::workspaces::SavedDatabase;
 
+/// From this width of the window, in px at 100 %, the assistant has a place of
+/// its own; under it, it is over the queries.
+const BESIDE: f32 = 1100.;
+
 pub enum DatabaseEvent {
     /// What is saved, or what works in it, changed.
     Changed,
     /// To be moved to a window of its own.
     OwnWindow,
+    /// What its assistant asks of the window.
+    Agent(AgentEvent),
 }
 
 pub struct DatabaseScreen {
@@ -35,6 +43,8 @@ pub struct DatabaseScreen {
     active: usize,
     /// It is in a window of its own.
     detached: bool,
+    agent: Entity<DatabaseAgent>,
+    _agent: [Subscription; 2],
 }
 
 impl EventEmitter<DatabaseEvent> for DatabaseScreen {}
@@ -60,6 +70,25 @@ impl DatabaseScreen {
         cx: &mut Context<Self>,
     ) -> Self {
         let screen = cx.weak_entity();
+        let data = file.as_ref().ok().and_then(|file| file.parent());
+        let data = data.map(Into::into);
+        let agent = cx.new(|cx| {
+            let mut agent = DatabaseAgent::new(screen.clone(), data, window, cx);
+            if let Some(file) = saved.agent.clone() {
+                agent.resume(file);
+            }
+            agent
+        });
+        let heard = [
+            // The view's buttons show how it is.
+            cx.observe(&agent, |_, _, cx| cx.notify()),
+            cx.subscribe(&agent, |_, _, event: &AgentEvent, cx| {
+                cx.emit(match event {
+                    AgentEvent::Changed => DatabaseEvent::Changed,
+                    event => DatabaseEvent::Agent(event.clone()),
+                });
+            }),
+        ];
         let mut this = Self {
             focus: cx.focus_handle(),
             cwd,
@@ -69,6 +98,8 @@ impl DatabaseScreen {
             servers: Vec::new(),
             active: 0,
             detached: false,
+            agent,
+            _agent: heard,
         };
         for server in &saved.servers {
             let at = this.add(window, cx);
@@ -85,7 +116,10 @@ impl DatabaseScreen {
 
     /// Without `shown`, which is the window's.
     pub fn snapshot(&self, cx: &App) -> SavedDatabase {
-        let mut saved = SavedDatabase::default();
+        let mut saved = SavedDatabase {
+            agent: self.agent.read(cx).conversation(cx),
+            ..SavedDatabase::default()
+        };
         for (at, (view, _)) in self.servers.iter().enumerate() {
             if let Some(server) = view.read(cx).snapshot() {
                 if at == self.active {
@@ -120,6 +154,8 @@ impl DatabaseScreen {
     /// one it was in has closed.
     pub fn move_to_window(&mut self, detached: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.detached = detached;
+        let agent = self.agent.clone();
+        agent.update(cx, |agent, cx| agent.move_to_window(window, cx));
         for (view, _) in &self.servers {
             view.update(cx, |view, cx| view.move_to_window(detached, window, cx));
         }
@@ -128,13 +164,27 @@ impl DatabaseScreen {
         cx.notify();
     }
 
+    /// The keyboard is in the assistant's card: the queries behind it are left
+    /// alone.
+    fn is_asking(&self, window: &Window, cx: &App) -> bool {
+        self.agent.read(cx).has_focus(window, cx)
+    }
+
     pub fn new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_asking(window, cx) {
+            return;
+        }
         self.view()
             .update(cx, |view, cx| view.new_query(window, cx));
     }
 
-    /// Close the shown query, asking when that loses something.
+    /// Close the shown query, asking when that loses something. From the
+    /// assistant's card, hide it.
     pub fn close_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_asking(window, cx) {
+            let agent = self.agent.clone();
+            return agent.update(cx, |agent, cx| agent.toggle(window, cx));
+        }
         self.view().update(cx, |view, cx| {
             // The connections cover it.
             if !view.picking {
@@ -144,6 +194,9 @@ impl DatabaseScreen {
     }
 
     pub fn cycle_query(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_asking(window, cx) {
+            return;
+        }
         self.view()
             .update(cx, |view, cx| view.cycle_query(forward, window, cx));
     }
@@ -155,6 +208,10 @@ impl DatabaseScreen {
 
     pub(super) fn view(&self) -> Entity<DatabaseView> {
         self.servers[self.active].0.clone()
+    }
+
+    pub fn agent(&self) -> Entity<DatabaseAgent> {
+        self.agent.clone()
     }
 
     pub(super) fn count(&self) -> usize {
@@ -222,6 +279,7 @@ impl DatabaseScreen {
             view.dial = self.dial.clone();
             view.picker = Some(self.picker.clone());
             view.detached = self.detached;
+            view.agent = Some(self.agent.clone());
             view
         });
         let events =
@@ -232,6 +290,17 @@ impl DatabaseScreen {
                     ViewEvent::Changed => {
                         cx.emit(DatabaseEvent::Changed);
                         cx.notify();
+                    }
+                    ViewEvent::Agent => {
+                        let agent = this.agent.clone();
+                        agent.update(cx, |agent, cx| agent.toggle(window, cx));
+                    }
+                    ViewEvent::Share(what) => {
+                        let (agent, what) = (this.agent.clone(), *what);
+                        // It reads the screen, which is being updated.
+                        cx.defer(move |cx| {
+                            agent.update(cx, |agent, cx| agent.turn_share(what, cx))
+                        });
                     }
                     ViewEvent::OwnWindow => cx.emit(DatabaseEvent::OwnWindow),
                     ViewEvent::Open(connection) => this.open(connection.clone(), window, cx),
@@ -307,12 +376,18 @@ impl Focusable for DatabaseScreen {
 }
 
 impl Render for DatabaseScreen {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // In a wide window the card covers nothing.
+        let wide = window.viewport_size().width >= rems(BESIDE / 16.).to_pixels(window.rem_size());
+        let beside = wide && self.agent.read(cx).is_card_shown();
         div()
             .debug_selector(|| "database-screen".into())
             .track_focus(&self.focus)
+            .relative()
             .size_full()
+            .when(beside, |screen| screen.pr(agent::ROOM))
             .child(self.view())
+            .child(self.agent.clone())
     }
 }
 

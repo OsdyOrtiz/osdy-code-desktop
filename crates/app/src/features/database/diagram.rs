@@ -202,6 +202,13 @@ impl DatabaseView {
         cx.notify();
     }
 
+    /// Show the query again, with the keyboard where it is.
+    pub(super) fn uncover_query(&mut self, cx: &mut Context<Self>) {
+        if self.shown_diagram.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(super) fn focus_diagram(&self, window: &mut Window, cx: &mut App) {
         if let Some(diagram) = self.diagram() {
             window.focus(&diagram.focus, cx);

@@ -19,22 +19,23 @@ use super::view::{DatabaseView, Divider, RunScript, SaveScript, ViewEvent, panel
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
-/// Under this width, in px at 100 %, the results' buttons are only icons.
+/// Under this width, in px at 100 %, the tabs don't name their database.
 const TIGHT: f32 = 620.;
-/// The same for the toolbar, which has more of them.
+/// Under these, the buttons of the toolbar and of the results are only icons.
 const TIGHT_TOOLBAR: f32 = 700.;
+const TIGHT_RESULTS: f32 = 780.;
 
 /// The kit draws the line numbers on a band of its own color. Placed after
 /// `editor`, this gives the band the surface's color before it is painted: a
 /// solid one, as the text goes under it when it scrolls sideways.
-fn level_gutter(editor: Entity<EditorState>) -> impl IntoElement {
+pub(super) fn level_gutter(editor: Entity<EditorState>, background: Hsla) -> impl IntoElement {
     canvas(
         move |_, _, cx| {
             let theme = cx.theme();
             let style = InputEditorStyle {
                 foreground: theme.foreground,
                 muted_foreground: theme.muted_foreground,
-                background: ui::popover_bg(),
+                background,
                 border: theme.border,
                 selection: theme.selection,
                 caret: theme.caret,
@@ -94,8 +95,18 @@ fn tab_close(id: ElementId, active: bool) -> Stateful<Div> {
 
 impl DatabaseView {
     /// Whether the query's side has no room for its buttons' labels.
-    pub(super) fn is_tight(&self) -> bool {
+    fn is_tight(&self) -> bool {
         self.width - self.column_width() < TIGHT
+    }
+
+    pub(super) fn is_results_tight(&self) -> bool {
+        // An open transaction has its notice and its buttons there too.
+        let more = if self.query().open_transaction {
+            280.
+        } else {
+            0.
+        };
+        self.width - self.column_width() < TIGHT_RESULTS + more
     }
 
     pub(super) fn is_toolbar_tight(&self) -> bool {
@@ -151,7 +162,7 @@ impl DatabaseView {
                     })
                     .size_full(),
             )
-            .child(level_gutter(query.script.editor.clone()));
+            .child(level_gutter(query.script.editor.clone(), ui::popover_bg()));
         let body = v_flex()
             .relative()
             .flex_1()
@@ -219,7 +230,37 @@ impl DatabaseView {
             .pt_2()
             .gap_1()
             .child(self.render_query_tabs(cx))
+            .children(self.render_assistant_button(cx))
             .children(own_window)
+    }
+
+    /// Its light is on while the assistant works, seen or hidden.
+    fn render_assistant_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let agent = self.agent.as_ref()?.read(cx);
+        let working = agent.is_running(cx);
+        let tip = t(if working {
+            "The assistant is working"
+        } else {
+            "Ask the assistant"
+        });
+        let button = Button::new("database-assistant")
+            .debug_selector(|| "database-assistant".into())
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Bot))
+            .selected(agent.is_shown())
+            .tooltip(tip)
+            .when(working, |button| {
+                button.child(
+                    div()
+                        .debug_selector(|| "database-assistant-working".into())
+                        .size(rems(6. / 16.))
+                        .rounded_full()
+                        .bg(ui::accent()),
+                )
+            })
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(ViewEvent::Agent)));
+        Some(button)
     }
 
     fn render_query_tabs(&self, cx: &mut Context<Self>) -> Div {

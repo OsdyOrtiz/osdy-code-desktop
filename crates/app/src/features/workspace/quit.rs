@@ -22,12 +22,13 @@ impl Workspace {
     /// Database screen.
     fn running_work(&self, cx: &App) -> Running {
         let database = self.database.work(cx);
+        let assistant = self.database.assistant_work(cx);
         let mut running = Running {
             queries: database.running,
             transactions: database.transactions,
             unsaved: database.unsaved,
             changes: database.changes,
-            ..Running::default()
+            ..assistant
         };
         let mut seen_agents = HashSet::new();
         for (&id, pane) in &self.panes {

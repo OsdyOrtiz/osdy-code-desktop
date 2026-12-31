@@ -215,7 +215,7 @@ impl DatabaseView {
         let (id, current) = (self.query().id, self.query().database.clone());
         self.close_databases(window, cx);
         if current.as_ref() != Some(&node.name) {
-            self.change_database(id, &sql, cx);
+            self.run_quietly(id, &sql, cx);
         }
     }
 

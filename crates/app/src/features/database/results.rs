@@ -15,10 +15,11 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::agent::Shared;
 use super::driver::{self, Finished};
 use super::edits::{
     Edits, KeepAndDown, KeepAndLeft, KeepAndNext, KeepAndPrevious, KeepAndRight, KeepAndUp, Mode,
@@ -26,7 +27,7 @@ use super::edits::{
 };
 use super::export::{Format, Part};
 use super::filter::{ClearFilter, Filter, Left};
-use super::view::{CopyCell, DatabaseView, GRID};
+use super::view::{CopyCell, DatabaseView, GRID, ViewEvent};
 use crate::shared::i18n::t;
 use crate::shared::ui;
 
@@ -937,7 +938,9 @@ impl DatabaseView {
                         this.keep_or_stay(1, window, cx);
                     }))
                     .on_key_down(cx.listener(Self::type_over))
+                    .relative()
                     .child(DataTable::new(grid).xsmall().bordered(false))
+                    .children(self.take_composed_text(cx))
                     .into_any_element(),
                 None if query.is_running() => hint(t("Waiting for results…")).into_any_element(),
                 None if results.finished.is_some() => {
@@ -961,7 +964,7 @@ impl DatabaseView {
                     .px_3()
                     .py_1()
                     .gap_2()
-                    .map(|bar| match self.is_tight() {
+                    .map(|bar| match self.is_results_tight() {
                         // In two lines: the buttons never fall out of it.
                         true => bar.flex_wrap(),
                         false => bar.overflow_hidden(),
@@ -975,6 +978,7 @@ impl DatabaseView {
                         d.children(self.render_filter(cx))
                     })
                     .child(self.render_status(cx))
+                    .children(self.render_share_with_assistant(cx))
                     .when(results.tab == Tab::Results, |d| {
                         d.child(self.render_edit_toggle(cx))
                             .child(self.render_share(cx))
@@ -1083,8 +1087,45 @@ impl DatabaseView {
         }
     }
 
+    /// While the assistant is open: what is shown, the result or the messages,
+    /// is only read by it once shared.
+    fn render_share_with_assistant(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let agent = self.agent.as_ref()?.read(cx);
+        if !agent.is_shown() {
+            return None;
+        }
+        let query = self.query();
+        let [rows, said] = agent.can_read((cx.entity_id(), query.id), query);
+        let (what, shared) = match query.results.tab {
+            Tab::Results => (Shared::Result, rows?),
+            Tab::Messages => (Shared::Messages, said?),
+        };
+        let tip = t(match (what, shared) {
+            (_, true) => "The assistant can read this. Click to stop sharing it.",
+            (Shared::Result, _) => {
+                "Let the assistant read these rows, which go to your model's provider"
+            }
+            (Shared::Messages, _) => {
+                "Let the assistant read these messages, which go to your model's provider"
+            }
+        });
+        let button = Button::new("database-share")
+            .debug_selector(|| "database-share".into())
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Bot))
+            .selected(shared)
+            .tooltip(tip)
+            .map(|button| match self.is_results_tight() {
+                true => button,
+                false => button.label(t(if shared { "Shared" } else { "Share it" })),
+            })
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(ViewEvent::Share(what))));
+        Some(button)
+    }
+
     /// How the last run went, or goes.
-    fn render_status(&self, cx: &App) -> Div {
+    fn render_status(&self, cx: &mut Context<Self>) -> Div {
         let query = self.query();
         let results = &query.results;
         let bar = h_flex()
@@ -1127,6 +1168,44 @@ impl DatabaseView {
                     .flex_none()
                     .tooltip(move |window, cx| ui::tooltip(what).build(window, cx)),
             )
+            .children(self.render_transaction_ends(cx))
+        })
+    }
+
+    /// Keep what the open transaction did, or undo it.
+    fn render_transaction_ends(&self, cx: &mut Context<Self>) -> [Button; 2] {
+        let ready = self.query().is_ready();
+        [
+            (
+                true,
+                "database-commit",
+                IconName::Check,
+                "Commit changes",
+                "Keep the changes of the transaction (COMMIT)",
+            ),
+            (
+                false,
+                "database-rollback",
+                IconName::Undo2,
+                "Undo changes",
+                "Undo everything the transaction did (ROLLBACK)",
+            ),
+        ]
+        .map(|(commit, id, icon, label, tip)| {
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .outline()
+                .xsmall()
+                .icon(Icon::new(icon))
+                .tooltip(t(tip))
+                .disabled(!ready)
+                .map(|button| match self.is_results_tight() {
+                    true => button,
+                    false => button.label(t(label)),
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.end_transaction(commit, window, cx);
+                }))
         })
     }
 }

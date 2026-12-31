@@ -11,7 +11,7 @@
 //! shares them (`export`), the changes to its rows (`edits`) and its current
 //! database (`databases`). `tabs` draws the queries' tabs and toolbar, `diagram`
 //! a database's tables in one of those tabs, and `library` keeps the scripts
-//! that ran and the favorites.
+//! that ran and the favorites. Over all of it goes `agent`, the assistant.
 
 mod agent;
 mod completion;
@@ -39,5 +39,6 @@ pub(crate) mod tests;
 mod values;
 mod view;
 
+pub use agent::AgentEvent;
 pub use screen::{DatabaseEvent, DatabaseScreen};
 pub use view::{Work, bind_keys};

@@ -418,6 +418,107 @@ ALTER ROLE [db_datareader] DROP MEMBER [ana];";
     assert!(script(&runner, cx).ends_with("[db_datawriter] DROP MEMBER [ana];"));
 }
 
+const USING: &[&str] = &[
+    "complete",
+    "session_id",
+    "login_name",
+    "host_name",
+    "program_name",
+];
+
+#[gpui_kit::test]
+fn going_offline_says_who_is_cut_off_and_what_of_this_window(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, (_server, explorer), opened, cx) = pane(cx, &temp, false);
+    explorer.say(
+        cx,
+        Event::Connected(super::super::driver::Session {
+            id: 52,
+            ..session()
+        }),
+    );
+    view.update_in(cx, |view, window, cx| {
+        let form = Form::SetState {
+            database: "Ventas".into(),
+            offline: true,
+        };
+        view.open_form(form, window, cx);
+    });
+    cx.run_until_parked();
+    let mut form = opened.borrow_mut().pop().unwrap();
+    form.say(
+        cx,
+        Event::Connected(super::super::driver::Session {
+            id: 60,
+            ..session()
+        }),
+    );
+    // The query's is the 51.
+    let rows: &[&[&str]] = &[
+        &["0", "51", "sa", "MAC", "Osdy Code"],
+        &["0", "77", "ana", "PC-01", "Reports"],
+    ];
+    form.answer(cx, &[("dm_exec_sessions", USING, rows)]);
+    assert!(cx.debug_bounds("database-form-own").is_some());
+    let own = view.read_with(cx, |view, _| view.own_sessions());
+    let expected = [(51, "Query 1"), (52, "the object explorer")];
+    assert_eq!(own, expected.map(|(id, name)| (id, name.to_owned())));
+    click(cx, "database-form-run");
+    let script = form.ran().unwrap();
+    assert!(
+        script.ends_with("ALTER DATABASE [Ventas] SET OFFLINE WITH NO_WAIT;"),
+        "{script}"
+    );
+    assert!(script.starts_with("USE [master]"));
+    form.say(cx, finished(true));
+    click(cx, "database-form-close-box");
+    click(cx, "database-form-run");
+    assert!(
+        form.ran()
+            .unwrap()
+            .ends_with("SET OFFLINE WITH ROLLBACK IMMEDIATE;")
+    );
+}
+
+#[gpui_kit::test]
+fn an_edition_that_cannot_compress_says_so(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, _open, opened, cx) = pane(cx, &temp, false);
+    for (version, can) in [
+        ("16.0 Express Edition (64-bit)", false),
+        ("16.0 Standard Edition", true),
+    ] {
+        view.update_in(cx, |view, window, cx| {
+            let form = Form::Backup {
+                database: "Ventas".into(),
+            };
+            view.open_form(form, window, cx);
+        });
+        cx.run_until_parked();
+        let mut form = opened.borrow_mut().pop().unwrap();
+        // Asked for before the server says what it is.
+        click(cx, "database-form-compress");
+        let version = version.to_owned();
+        form.say(
+            cx,
+            Event::Connected(super::super::driver::Session {
+                version,
+                ..session()
+            }),
+        );
+        form.answer(cx, &[FOLDERS]);
+        assert_eq!(
+            cx.debug_bounds("database-form-cannot-compress").is_none(),
+            can
+        );
+        click(cx, "database-form-run");
+        assert_eq!(form.ran().unwrap().contains("COMPRESSION"), can);
+        form.say(cx, finished(false));
+        click(cx, "database-form-close");
+        cx.run_until_parked();
+    }
+}
+
 #[gpui_kit::test]
 fn denying_what_can_be_passed_on_revokes_it_first(cx: &mut TestAppContext) {
     let temp = Temp::new();
