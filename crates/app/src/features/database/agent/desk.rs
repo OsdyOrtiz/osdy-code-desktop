@@ -108,6 +108,7 @@ pub(super) fn answer(
                 Some(Names::Ready { schema, truncated }) => Known::Ready {
                     schema,
                     truncated: *truncated,
+                    old: view.names_are_old(database),
                 },
             };
             agent::schema(database, known, &lookup)

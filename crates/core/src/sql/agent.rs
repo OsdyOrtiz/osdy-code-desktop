@@ -553,12 +553,14 @@ pub enum Known<'a> {
     Ready {
         schema: &'a Schema,
         truncated: bool,
+        /// Reading them again failed.
+        old: bool,
     },
 }
 
 /// What `db_schema` answers of `database`.
 pub fn schema(database: &str, known: Known, lookup: &Lookup) -> Result<String, String> {
-    let (schema, truncated) = match known {
+    let (schema, truncated, old) = match known {
         Known::Unasked => {
             return Err("The query isn't connected, so its database's objects aren't known. Ask the person to connect.".into());
         }
@@ -570,7 +572,11 @@ pub fn schema(database: &str, known: Known, lookup: &Lookup) -> Result<String, S
         Known::Failed => {
             return Err("The database's objects couldn't be read. Ask the person to press Refresh in the explorer, or go on without them and say so.".into());
         }
-        Known::Ready { schema, truncated } => (schema, truncated),
+        Known::Ready {
+            schema,
+            truncated,
+            old,
+        } => (schema, truncated, old),
     };
     let names: Vec<_> = lookup.names.iter().map(String::as_str).collect();
     let search = lookup.search.as_deref().unwrap_or_default();
@@ -592,6 +598,9 @@ pub fn schema(database: &str, known: Known, lookup: &Lookup) -> Result<String, S
         text.push_str(
             "The database has more objects than the app reads: one missing here may exist.\n",
         );
+    }
+    if old {
+        text.push_str("Reading them again failed, so this is from before: it may have changed.\n");
     }
     Ok(text)
 }
@@ -925,6 +934,7 @@ mod tests {
         let known = |truncated| Known::Ready {
             schema: &held,
             truncated,
+            old: false,
         };
         let all = of(known(false)).unwrap();
         assert!(all.starts_with("Database tienda\n"));
@@ -934,6 +944,13 @@ mod tests {
                 .unwrap()
                 .contains("one missing here may exist")
         );
+        assert!(!all.contains("may have changed"));
+        let old = Known::Ready {
+            schema: &held,
+            truncated: false,
+            old: true,
+        };
+        assert!(of(old).unwrap().contains("may have changed"));
 
         let ask = |params| match Request::parse("db_schema", params) {
             Ok(Request::Schema(lookup)) => schema("tienda", known(false), &lookup).unwrap(),
