@@ -18,6 +18,7 @@ pub mod rows;
 pub mod schema;
 pub mod scripts;
 pub mod table_script;
+pub mod templates;
 mod tokens;
 pub mod xlsx;
 
