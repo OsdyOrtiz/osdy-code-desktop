@@ -724,8 +724,8 @@ impl Dump {
         if plan.structure {
             text.push_str(
                 "-- Never here: users, permissions, extended properties, triggers that weren't \
-                 chosen, and of a table\n-- its masks, filegroups, compression, temporal history and \
-                 other storage options.\n-- A module renamed with sp_rename has its old name.\n",
+                 chosen, and of a table\n-- its masks, filegroups, compression, temporal history, NOT \
+                 FOR REPLICATION and other storage options.\n-- A module renamed with sp_rename has its old name.\n",
             );
         }
         if plan.data {
