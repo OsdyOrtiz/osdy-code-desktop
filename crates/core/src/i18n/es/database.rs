@@ -490,8 +490,8 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The database couldn't be read again: this may not be how it is now." => {
             "No se pudo volver a leer la base de datos: puede que ya no sea así."
         }
-        "The rest of the script didn't run: it is for “{database}”, which couldn't be opened, and it would have run in “{now}”." => {
-            "El resto del script no se ejecutó: es para “{database}”, que no se pudo abrir, y se habría ejecutado en “{now}”."
+        "The rest of the script didn't run: the batch with its USE failed, and what follows could be for another database than “{database}”, the one in use now." => {
+            "El resto del script no se ejecutó: falló el lote que tiene su USE, y lo que sigue podría ser para otra base de datos que “{database}”, la que está en uso ahora."
         }
         // Closing and quitting.
         "{count} script running in a database" => {

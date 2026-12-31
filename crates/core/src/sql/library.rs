@@ -230,6 +230,12 @@ fn mask(script: &str) -> String {
         masked: HashSet::new(),
         asked: HashSet::new(),
         variables: Vec::new(),
+        known: HashSet::new(),
+        expressed: 0..0,
+        given_to: 0..0,
+        listed: 0..0,
+        assignment: None,
+        calls: Vec::new(),
     };
     masks.extend(secrets.find().into_iter().map(|range| (range, MASK.into())));
     masks.sort_by_key(|(range, _)| range.start);
@@ -315,6 +321,17 @@ struct Secrets<'a> {
     /// The ones that are, or are in, a password: their values go too. In lower
     /// case, each once.
     variables: Vec<String>,
+    known: HashSet<String>,
+    /// What the last ones went over: what is inside was already masked, and a
+    /// long script would be read again and again.
+    expressed: Range<usize>,
+    given_to: Range<usize>,
+    listed: Range<usize>,
+    /// The last `variable =` of the statement being read, where its value
+    /// starts and, once known, ends.
+    assignment: Option<(usize, usize, Option<usize>)>,
+    /// For each parenthesis open in it, the innermost call's.
+    calls: Vec<Option<usize>>,
 }
 
 /// An `EXEC`, from its word or its procedure's name.
@@ -331,6 +348,7 @@ impl Secrets<'_> {
         let mut call = Some(Call { at: 0, bare: true });
         let mut dynamic = Vec::new();
         for (at, token) in self.tokens.iter().enumerate() {
+            self.read_on(at);
             if token.is_any(STARTS) {
                 call = if token.is("GO") {
                     Some(Call {
@@ -367,9 +385,9 @@ impl Secrets<'_> {
                 dynamic.push(call.at);
             }
             if PROCEDURES.contains(&&*name) {
-                self.arguments(at + 1, runs, runs);
+                self.call(at + 1, runs);
             } else if FUNCTIONS.contains(&&*name) && called {
-                self.expression(at + 1);
+                self.value(at + 1);
             } else if called && matches!(&*name, "openrowset" | "opendatasource") {
                 self.sign_in(at + 1);
             } else if name.starts_with("0x") && self.word(at + 1, &["HASHED"]) {
@@ -380,12 +398,12 @@ impl Secrets<'_> {
                     if named && self.is_bare(value) {
                         self.add(value);
                     }
-                    self.expression(value);
+                    self.value(value);
                 } else if let Some(values) = self.inserted(at + 1) {
                     self.list(values);
                 } else if runs && !name.starts_with('@') && !self.symbol(at + 1, ".") {
                     // `EXEC SetPassword 'a', 'b'`.
-                    self.arguments(at + 1, runs, runs);
+                    self.call(at + 1, runs);
                 }
             }
         }
@@ -393,86 +411,105 @@ impl Secrets<'_> {
         self.found
     }
 
+    /// Keep up with the statement that the token at `at` is in.
+    fn read_on(&mut self, at: usize) {
+        let token = &self.tokens[at];
+        if token.symbol(";") || token.is_any(STARTS) && !token.is("END") {
+            self.assignment = None;
+            // A query inside a call isn't its text.
+            self.calls.iter_mut().for_each(|call| *call = None);
+        } else if token.symbol("(") {
+            let word = at.checked_sub(1).map(|at| self.tokens[at]);
+            let calls = word.is_some_and(|word| {
+                let sources = word.is_any(&["OPENROWSET", "OPENDATASOURCE"]);
+                word.kind == Kind::Word && !sources && !reserved(word.text)
+            });
+            let outer = self.calls.last().copied().flatten();
+            self.calls.push(if calls { Some(at) } else { outer });
+        } else if token.symbol(")") {
+            self.calls.pop();
+        } else if token.symbol("=")
+            && let Some(name) = self.assigned(at)
+        {
+            self.assignment = Some((name, at + 1, None));
+        }
+    }
+
     /// Mask what the variables that carry a password are given, wherever it is,
     /// and what goes with one in a text that runs, at `dynamic`.
-    fn follow(&mut self, mut dynamic: Vec<usize>) {
+    fn follow(&mut self, dynamic: Vec<usize>) {
         let mut places: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut runs: HashMap<String, Vec<usize>> = HashMap::new();
         for at in (0..self.tokens.len()).filter(|at| self.is_variable(*at)) {
             let name = self.tokens[at].text.to_ascii_lowercase();
             places.entry(name).or_default().push(at);
         }
+        let mut last = None;
+        for at in dynamic {
+            // Named twice in the same one.
+            if last.replace(at) == Some(at) {
+                continue;
+            }
+            let own = self.tokens[at + 1..].iter();
+            let own = own.take_while(|token| !token.symbol(";") && !token.is_any(STARTS));
+            for token in own.filter(|token| token.text.starts_with('@')) {
+                let name = token.text.to_ascii_lowercase();
+                runs.entry(name).or_default().push(at);
+            }
+        }
         let mut done = 0;
-        while done < self.variables.len() {
-            while let Some(name) = self.variables.get(done) {
-                done += 1;
-                for at in places.get(name).cloned().unwrap_or_default() {
-                    if let Some(value) = self.given(at) {
-                        self.expression(value);
-                    }
+        while let Some(name) = self.variables.get(done).cloned() {
+            done += 1;
+            for at in places.remove(&name).unwrap_or_default() {
+                if let Some(value) = self.given(at) {
+                    self.value(value);
                 }
             }
-            let known: HashSet<_> = self.variables.iter().cloned().collect();
-            let tokens = self.tokens;
-            let has_one = |at: &usize| {
-                let rest = tokens[*at + 1..].iter();
-                let mut own = rest.take_while(|token| !token.symbol(";") && !token.is_any(STARTS));
-                own.any(|token| {
-                    token.text.starts_with('@') && known.contains(&token.text.to_ascii_lowercase())
-                })
-            };
-            let with_one: Vec<_>;
-            (with_one, dynamic) = dynamic.into_iter().partition(has_one);
-            for at in with_one {
+            for at in runs.remove(&name).unwrap_or_default() {
                 self.arguments(at, true, false);
             }
+        }
+    }
+
+    /// [`expression`](Self::expression), once.
+    fn value(&mut self, at: usize) {
+        if !self.expressed.contains(&at) {
+            self.expression(at);
+        }
+    }
+
+    /// What the procedure named before `from` is given, once.
+    fn call(&mut self, from: usize, runs: bool) {
+        if !self.given_to.contains(&from) {
+            let end = self.arguments(from, runs, runs);
+            self.given_to = from..end;
         }
     }
 
     /// Mask the text at `at` and what it makes one with: what is joined to it,
     /// all that a variable is given with it, or all of the call it is in.
     fn around(&mut self, at: usize) {
-        /// How far back a variable that is given it is looked for: a statement
-        /// can have thousands of texts, and each one looks.
-        const FAR: usize = 1_000;
         if self.masked.contains(&at) {
             return;
         }
-        let mut depth = 0;
-        let mut from = at;
-        // Where the innermost call it is in opens, and the first of what is
-        // joined to it.
-        let (mut inside, mut joined) = (None, at);
-        for before in (at.saturating_sub(FAR)..at).rev() {
-            let token = &self.tokens[before];
-            if token.symbol(")") {
-                depth += 1;
-            } else if token.symbol("(") && depth > 0 {
-                depth -= 1;
-            } else if token.symbol("(") {
-                let word = before.checked_sub(1).map(|at| self.tokens[at]);
-                let calls = word.is_some_and(|word| {
-                    let sources = word.is_any(&["OPENROWSET", "OPENDATASOURCE"]);
-                    word.kind == Kind::Word && !sources && !reserved(word.text)
-                });
-                inside = inside.or(calls.then_some(before));
-            } else if token.symbol(";") || token.is_any(STARTS) && !token.is("END") {
-                break;
-            } else if token.symbol("=")
-                && let Some(name) = self.assigned(before)
-            {
-                if self.expression(from) > at {
-                    // By pieces, the rest of the text may come apart.
-                    self.remember(name);
-                    return;
-                }
-                break;
+        if let Some((name, from, end)) = self.assignment {
+            let end = end.unwrap_or_else(|| self.expression(from));
+            self.assignment = Some((name, from, Some(end)));
+            if end > at {
+                // By pieces, the rest of the text may come apart.
+                self.remember(name);
+                return;
             }
-            from = before;
         }
-        while let Some(plus) = self.plus_before(joined) {
-            joined = self.operand(plus);
-        }
-        self.expression(inside.unwrap_or(joined));
+        let call = self.calls.last().copied().flatten();
+        let first = call.unwrap_or_else(|| {
+            let mut joined = at;
+            while let Some(plus) = self.plus_before(joined) {
+                joined = self.operand(plus);
+            }
+            joined
+        });
+        self.expression(first);
     }
 
     /// The `+` before the operand at `at`.
@@ -531,7 +568,7 @@ impl Secrets<'_> {
     /// What the variable at `at` is given goes too.
     fn remember(&mut self, at: usize) {
         let name = self.tokens[at].text.to_ascii_lowercase();
-        if !self.variables.contains(&name) {
+        if self.known.insert(name.clone()) {
             self.variables.push(name);
         }
     }
@@ -592,10 +629,42 @@ impl Secrets<'_> {
         self.found.push(start..token.end());
     }
 
-    /// Mask the literals of the expression at `at`; returns where it ends.
-    fn expression(&mut self, at: usize) -> usize {
+    /// A literal that isn't a text: `12`, `0xFF`, `$5`.
+    fn is_number(&self, at: usize) -> bool {
+        self.tokens.get(at).is_some_and(|token| {
+            let digits = token.text.strip_prefix('$').unwrap_or(token.text);
+            token.kind == Kind::Word && digits.starts_with(|c: char| c.is_ascii_digit())
+        })
+    }
+
+    /// The `50` of `varchar(50)`, or one of `decimal(9, 2)`.
+    fn is_length(&self, at: usize) -> bool {
+        const SIZED: &[&str] = &[
+            "binary",
+            "char",
+            "datetime2",
+            "datetimeoffset",
+            "decimal",
+            "float",
+            "nchar",
+            "numeric",
+            "nvarchar",
+            "time",
+            "varbinary",
+            "varchar",
+        ];
+        let open = match at {
+            3.. if self.symbol(at - 1, ",") => at - 3,
+            1.. => at - 1,
+            _ => return false,
+        };
+        open > 0 && self.symbol(open, "(") && self.word(open - 1, SIZED)
+    }
+
+    /// Mask the literals of the expression at `start`; returns where it ends.
+    fn expression(&mut self, start: usize) -> usize {
         let mut depth = 0;
-        let mut at = at;
+        let mut at = start;
         while let Some(token) = self.tokens.get(at) {
             let word = token.kind == Kind::Word;
             if token.symbol("(") || token.is("CASE") {
@@ -607,21 +676,20 @@ impl Secrets<'_> {
                 depth -= 1;
             } else if depth == 0 && (token.symbol(",") || token.symbol(";")) {
                 break;
-            } else if self.is_text(at) {
-                self.add(at);
-            } else if self.is_variable(at) {
-                self.remember(at);
-            } else if word && token.text.starts_with(|c: char| c.is_ascii_digit()) {
-                // Inside a call it can be a type's length.
-                if depth == 0 || token.text[1..].starts_with(['x', 'X']) {
+            } else if self.is_text(at) || self.is_number(at) {
+                if !self.is_length(at) {
                     self.add(at);
                 }
+            } else if self.is_variable(at) {
+                self.remember(at);
+            } else if depth == 0 && token.is("COLLATE") {
+                // With its name.
+                at += 1;
             } else if depth == 0 && word {
-                // `@@SERVERNAME`.
+                // `@@SERVERNAME`, or the column of `@a = b = 'c'`.
                 let goes_on = token.text.starts_with('@')
                     || self.is_prefix(at)
-                    || self.symbol(at + 1, "(")
-                    || self.symbol(at + 1, ".")
+                    || ["(", ".", "="].iter().any(|next| self.symbol(at + 1, next))
                     || self.symbol(at.saturating_sub(1), ".");
                 if !goes_on {
                     break;
@@ -629,7 +697,11 @@ impl Secrets<'_> {
             }
             at += 1;
         }
-        at
+        let end = at.min(self.tokens.len());
+        if !(self.expressed.contains(&start) && end <= self.expressed.end) {
+            self.expressed = start..end;
+        }
+        end
     }
 
     /// Mask the literals of expressions with commas between them.
@@ -645,24 +717,25 @@ impl Secrets<'_> {
 
     /// Mask everything a procedure is given, up to the next statement. `first`:
     /// what is at `from` is its first argument.
-    fn arguments(&mut self, from: usize, runs: bool, first: bool) {
+    fn arguments(&mut self, from: usize, runs: bool, first: bool) -> usize {
         if !self.asked.insert(from) {
-            return;
+            return from;
         }
         for at in from..self.tokens.len() {
             let token = &self.tokens[at];
             if token.symbol(";") || (token.is_any(STARTS) && at > from) {
-                return;
+                return at;
             }
             let given = (first && at == from)
                 || at > from && (self.symbol(at - 1, ",") || self.symbol(at - 1, "="));
             // The name of an argument isn't its value.
-            if self.is_text(at) || (runs && given && self.is_bare(at)) {
+            if self.is_text(at) || runs && (self.is_number(at) || given && self.is_bare(at)) {
                 self.add(at);
             } else if self.is_variable(at) && !self.symbol(at + 1, "=") {
                 self.remember(at);
             }
         }
+        self.tokens.len()
     }
 
     /// Mask the user and password of `'server';'user';'password'`.
@@ -702,7 +775,9 @@ impl Secrets<'_> {
                 end += 1;
             }
             if end > at && self.symbol(end, "(") {
-                while end < self.tokens.len() && !self.symbol(end, ")") {
+                // `(max)`, `(9, 2)`.
+                let most = (end + 5).min(self.tokens.len());
+                while end < most && !self.symbol(end, ")") {
                     end += 1;
                 }
                 end += 1;
@@ -725,14 +800,19 @@ impl Secrets<'_> {
 
     /// Where the values start when what is at `at` ends, or goes on with, the
     /// columns of an `INSERT`. All are masked, not only the password's.
-    fn inserted(&self, at: usize) -> Option<usize> {
+    fn inserted(&mut self, at: usize) -> Option<usize> {
+        if self.listed.contains(&at) {
+            return None;
+        }
         let rest = self.tokens.get(at..)?;
         let name =
             |token: &Token| matches!(token.kind, Kind::Word | Kind::Quoted) || token.symbol(",");
         if !(self.symbol(at, ",") || self.symbol(at, ")")) {
             return None;
         }
-        let close = at + rest.iter().position(|token| !name(token))?;
+        let close = rest.iter().position(|token| !name(token));
+        self.listed = at..at + close.map_or(rest.len(), |close| close + 1);
+        let close = at + close?;
         let values = self.symbol(close, ")") && self.word(close + 1, &["VALUES", "SELECT"]);
         values.then_some(close + 2)
     }
@@ -1032,7 +1112,7 @@ mod tests {
             ),
             (
                 "UPDATE u SET Password = CASE WHEN a = 1 THEN 'x' END, Name = 'y'",
-                "UPDATE u SET Password = CASE WHEN a = 1 THEN • END, Name = 'y'",
+                "UPDATE u SET Password = CASE WHEN a = • THEN • END, Name = 'y'",
             ),
             (
                 "UPDATE u SET PasswordHash = HASHBYTES('SHA2_256', N'x') WHERE Id = 7",
@@ -1109,6 +1189,91 @@ mod tests {
             ),
         ] {
             check(script, expected);
+        }
+    }
+
+    #[test]
+    fn a_password_that_is_no_text_is_masked_however_deep_it_is() {
+        for (script, expected) in [
+            (
+                "DECLARE @p sysname = CONVERT(sysname, 831426); EXEC dbo.SetThing @password=@p;",
+                "DECLARE @p sysname = CONVERT(sysname, •); EXEC dbo.SetThing @password=@p;",
+            ),
+            (
+                "SET @password = CONVERT(varchar(20), CAST(0x3132 AS varbinary(8)), 2) + 'a'",
+                "SET @password = CONVERT(varchar(20), CAST(• AS varbinary(8)), •) + •",
+            ),
+            (
+                "SET @pwd = LTRIM(STR(CONVERT(decimal(9, 2), 12.5))) + STR(-7) + STR($8)",
+                "SET @pwd = LTRIM(STR(CONVERT(decimal(9, 2), •.•))) + STR(-•) + STR(•)",
+            ),
+            (
+                "INSERT INTO u (Id, [Password]) VALUES (1, 831426), (2, (3))",
+                "INSERT INTO u (Id, [Password]) VALUES (•, •), (•, (•))",
+            ),
+            (
+                "SELECT * FROM u WHERE pwd IN (1, 2) AND a IN (3) AND PWDCOMPARE(N'x', 0x04) = 1",
+                "SELECT * FROM u WHERE pwd IN (•, •) AND a IN (3) AND PWDCOMPARE(•, •) = •",
+            ),
+            ("EXEC sp_addlogin 'a', -831426", "EXEC sp_addlogin •, -•"),
+            (
+                "EXEC p @password = -$5, @n = 6",
+                "EXEC p @password = -•, @n = 6",
+            ),
+            (
+                "SET @p = 'a' COLLATE Latin1_General_BIN + 'b'; EXEC SetPassword @p",
+                "SET @p = • COLLATE Latin1_General_BIN + •; EXEC SetPassword @p",
+            ),
+            (
+                "UPDATE t SET @p = c = 'x', d = 'y' WHERE e = 1; EXEC SetPassword @p",
+                "UPDATE t SET @p = c = •, d = 'y' WHERE e = 1; EXEC SetPassword @p",
+            ),
+            (
+                "SET @p = (SELECT CASE WHEN @n = 1 THEN 11 ELSE IIF(1 = 1, 22, 33) END); \
+                 EXEC SetPassword @p",
+                "SET @p = (SELECT CASE WHEN @n = • THEN • ELSE IIF(• = •, •, •) END); \
+                 EXEC SetPassword @p",
+            ),
+        ] {
+            check(script, expected);
+        }
+    }
+
+    #[test]
+    fn a_long_script_takes_a_time_like_its_length() {
+        let scripts: [fn(usize) -> String; 9] = [
+            |n| {
+                let chain = (0..n).map(|n| format!("DECLARE @v{n} int = @v{};\n", n + 1));
+                chain.collect::<String>() + "EXEC sp_addlogin @v0"
+            },
+            |n| {
+                let chain = (0..n).map(|n| format!("EXEC sp_executesql @v{n}, @v{};", n + 1));
+                chain.collect::<String>() + "EXEC sp_addlogin @v0"
+            },
+            |n| format!("INSERT a VALUES {}", "('password: x', 'b', 3),".repeat(n)),
+            |n| format!("SELECT {}", "'password: x', ".repeat(n)),
+            |n| {
+                let sum = "1 + ".repeat(n);
+                format!("SELECT @a = ({sum}1), {}", "'password: x', ".repeat(n))
+            },
+            |n| format!("SELECT {}", "PWDENCRYPT(".repeat(n)),
+            |n| format!("SELECT {}1", "password = ".repeat(n)),
+            |n| format!("INSERT a ({}b) VALUES (1)", "password, ".repeat(n)),
+            |n| format!("EXEC {}", "sp_password ".repeat(n)),
+        ];
+        for (at, script) in scripts.iter().enumerate() {
+            let time = |n| {
+                let script = script(n);
+                let once = || {
+                    let started = std::time::Instant::now();
+                    masked(&script);
+                    started.elapsed()
+                };
+                (0..3).map(|_| once()).min().unwrap()
+            };
+            // Six times the script: 36 times the time if each looked at all.
+            let (short, long) = (time(700), time(4_200));
+            assert!(long < short * 14, "{at}: {short:?} {long:?}");
         }
     }
 

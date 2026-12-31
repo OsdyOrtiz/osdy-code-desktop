@@ -1197,6 +1197,7 @@ fn each_conversion_says_only_what_can_happen() {
     let guid = typed("uniqueidentifier", "16", "0", "0");
     let ntext = typed("ntext", "16", "0", "0");
     let binary = typed("varbinary", "50", "0", "0");
+    let fixed = typed("binary", "50", "0", "0");
     // `c`: may change values; `f`: may not fit; `d`: reads dates.
     for (design, to, says, work) in [
         (&varchar50, "varchar(60)", "", Work::Metadata),
@@ -1242,6 +1243,7 @@ fn each_conversion_says_only_what_can_happen() {
         (&binary, "varbinary(10)", "f", Work::ReadsRows),
         // Filled with zeros up to its length.
         (&binary, "binary(50)", "c", Work::RewritesRows),
+        (&fixed, "binary(60)", "c", Work::MayRewriteRows),
     ] {
         let from = &design.columns[0].declared.text;
         let found = warnings(design, &retype(design, 0, to));
@@ -1353,11 +1355,18 @@ WHERE CONVERT(varbinary(max), CONVERT(nvarchar(max), CONVERT(varchar(max), [c]))
             (
                 Meaning::Changes,
                 count(
-                    "REPLACE(REPLACE([c], '{', ''), '}', '') COLLATE Latin1_General_100_CI_AS
-    <> CONVERT(nvarchar(36), TRY_CONVERT(uniqueidentifier, [c]))"
+                    "TRY_CONVERT(uniqueidentifier, [c]) IS NOT NULL
+    AND DATALENGTH(CONVERT(nvarchar(max), [c])) > CASE LEFT([c], 1) WHEN '{' THEN 76 ELSE 72 END"
                 )
             ),
         ]
+    );
+    // The spaces that fill a `char` aren't its text.
+    let full = asked(&typed("char", "50", "0", "0"), "uniqueidentifier");
+    assert!(
+        full[1]
+            .1
+            .contains("DATALENGTH(CONVERT(nvarchar(max), RTRIM([c])))")
     );
     let binary = typed("varbinary", "50", "0", "0");
     assert_eq!(
@@ -1413,6 +1422,28 @@ WHERE CONVERT(varbinary(max), CONVERT(nvarchar(max), CONVERT(varchar(max), [c]))
     };
     assert_eq!(null(false)[0].sql, count("[c] IS NULL"));
     assert_eq!(null(true), []);
+}
+
+#[test]
+fn a_text_that_is_filled_with_spaces_is_told() {
+    let varchar = typed("varchar", "50", "0", "0");
+    let char = typed("char", "10", "0", "0");
+    let int = typed("int", "4", "10", "0");
+    for (design, to, fills) in [
+        (&varchar, "char(50)", true),
+        (&varchar, "nchar(60)", true),
+        (&char, "char(20)", true),
+        (&int, "char(20)", true),
+        (&char, "char(5)", false),
+        (&char, "nchar(10)", false),
+        (&varchar, "varchar(60)", false),
+        // It can't be done.
+        (&varchar, "text", false),
+    ] {
+        let found = filled(design, &retype(design, 0, to));
+        let expected = fills.then(|| ("c".to_owned(), to.to_owned()));
+        assert_eq!(found, Vec::from_iter(expected), "{to}");
+    }
 }
 
 #[test]

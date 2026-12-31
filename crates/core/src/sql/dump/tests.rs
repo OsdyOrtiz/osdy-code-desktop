@@ -91,8 +91,13 @@ fn written(
     }
 }
 
+/// No security policy, for sure.
+const UNFILTERED: &[&str] = &["1", "NULL", "NULL"];
+
 fn tables_answer(sql: &str) -> ResultSet {
-    if sql.contains("generated_always_type") {
+    if sql.contains("security_predicates") {
+        set(&[UNFILTERED])
+    } else if sql.contains("generated_always_type") {
         set(&[ID_DATA])
     } else {
         set(&[ID])
@@ -148,7 +153,7 @@ fn a_table_with_its_rows() {
 -- It is whole only if its last line is \"-- End of the script.\"
 -- What couldn't be written is under \"Not scripted\" or \"Not here\".
 -- Never here: users, permissions, extended properties, triggers that weren't chosen, and of a table
--- its filegroups, compression, temporal history and other storage options.
+-- its masks, filegroups, compression, temporal history and other storage options.
 -- A module renamed with sp_rename has its old name.
 -- The tables were read one after the other, without stopping who writes: rows changed meanwhile
 -- can be missing, repeated, or not match another table's.
@@ -407,6 +412,9 @@ fn what_cannot_be_written_whole_is_not_dropped() {
     };
     let answers = |sql: &str| {
         let is = |name: &str| sql.contains(&format!("o.name = N'{name}'"));
+        if sql.contains("security_predicates") {
+            return set(&[UNFILTERED]);
+        }
         if sql.contains("generated_always_type") {
             return match is("t") {
                 true => set(&[ID_DATA, &["v", "sql_variant"]]),
@@ -468,6 +476,182 @@ fn what_cannot_be_written_whole_is_not_dropped() {
     assert_eq!(text.matches("already exists here").count(), 2);
 }
 
+/// Ways in which something of a plan of everything can't be given back.
+const FAULTS: usize = 11;
+
+/// The script of two tables with foreign keys both ways, a third, and code over
+/// them, with some of the [`FAULTS`].
+fn mixed(faults: usize, data: bool) -> (String, Dump) {
+    let has = |fault: usize| faults & (1 << fault) != 0;
+    let [t, u, w] = ["t", "u", "w"].map(|name| object(Folder::Tables, "dbo", name));
+    let view = object(Folder::Views, "dbo", "v");
+    let function = object(Folder::Functions, "dbo", "f");
+    let trigger = item(&t, Folder::Triggers, &["dbo", "tr", "0"]);
+    let mut plan = plan(&[&t, &u, &w, &view, &function, &trigger], true, data);
+    plan.options.drop_existing = true;
+    let mut links: Vec<&[&str]> = vec![
+        &["foreign", "dbo", "t", "dbo", "u", "FK_tu", "0", "0"],
+        &["foreign", "dbo", "u", "dbo", "t", "FK_ut", "0", "0"],
+        &["foreign", "dbo", "w", "dbo", "w", "FK_ww", "0", "0"],
+        &["uses", "dbo", "v", "dbo", "u", "1"],
+        &["uses", "dbo", "w", "dbo", "f", "1"],
+        &["with", "dbo", "t", "tr", "TRIGGER"],
+    ];
+    let more: [&[&str]; 4] = [
+        &["with", "dbo", "w", "other", "TRIGGER"],
+        &["foreign", "dbo", "x", "dbo", "t", "FK_xt", "0", "0"],
+        &["with", "dbo", "v", "IX", "INDEX"],
+        &["with", "dbo", "u", "NULL", "SYSTEM_VERSIONING"],
+    ];
+    links.extend(
+        more.into_iter()
+            .enumerate()
+            .filter(|(at, _)| has(*at))
+            .map(|(_, row)| row),
+    );
+    let key = |name: &'static str, to: &'static str, hidden: bool| {
+        let to = if hidden { "NULL" } else { to };
+        vec![
+            "foreign",
+            name,
+            "id",
+            "dbo",
+            to,
+            "id",
+            "NO_ACTION",
+            "NO_ACTION",
+            "0",
+            "0",
+        ]
+    };
+    let answers = |sql: &str| {
+        let is = |name: &str| sql.contains(&format!("o.name = N'{name}'"));
+        if sql.contains("security_predicates") {
+            return match (has(4), has(5)) {
+                (true, _) => set(&[&["0", "NULL", "NULL"]]),
+                (_, true) => set(&[&["1", "dbo", "w"]]),
+                _ => set(&[&["1", "NULL", "NULL"]]),
+            };
+        }
+        if sql.contains("generated_always_type") {
+            let masked = &["m", "int", "0", "0", "0", "0", "1", "NULL", "NULL"];
+            return match (is("t") && has(6), is("u") && has(7)) {
+                (true, _) => set(&[ID_DATA, masked]),
+                (_, true) => set(&[ID_DATA, &["v", "sql_variant"]]),
+                _ => set(&[ID_DATA]),
+            };
+        }
+        if sql.contains("sql_modules") {
+            let name = ["v", "f", "tr"]
+                .into_iter()
+                .find(|name| sql.contains(&format!("N'{name}'")));
+            let name = name.unwrap();
+            let hidden = name == "tr" && has(8) || name == "v" && has(9);
+            return match hidden {
+                true => ResultSet::default(),
+                false => set(&[&[&format!("CREATE {name}"), "1", "1"]]),
+            };
+        }
+        if is("t") {
+            set(&[
+                ID,
+                &key("FK_tu", "u", has(10)),
+                &["check", "CK", "([id]>(0))", "0", "0"],
+            ])
+        } else if is("u") {
+            set(&[ID, &key("FK_ut", "t", false)])
+        } else {
+            set(&[ID, &key("FK_ww", "w", false)])
+        }
+    };
+    written(plan, &links, answers, one)
+}
+
+/// Everything that is dropped is made after it, whole.
+fn gives_back(text: &str, case: &str) {
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    for (at, line) in lines.iter().enumerate() {
+        let after = &lines[at..];
+        let made = |start: &str| after.iter().any(|line| line.starts_with(start));
+        if let Some((table, key)) = line
+            .strip_prefix("ALTER TABLE ")
+            .and_then(|line| line.split_once(" DROP CONSTRAINT "))
+        {
+            let made = made(&format!("ALTER TABLE {table} ADD CONSTRAINT {key} "));
+            assert!(made, "{case}: {line}\n{text}");
+        } else if let Some(what) = line.strip_prefix("DROP ") {
+            let (kind, name) = what.split_once(' ').unwrap();
+            let bare = name.rsplit('.').next().unwrap().trim_matches(['[', ']']);
+            let made = match kind {
+                "TABLE" => made(&format!("CREATE TABLE {name} (")),
+                _ => after.contains(&format!("CREATE {bare}").as_str()),
+            };
+            assert!(made, "{case}: {line}\n{text}");
+            if kind == "TABLE" && text.contains("INSERT") {
+                assert!(
+                    made && text.contains(&format!("INSERT INTO {name} ")),
+                    "{case}\n{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nothing_is_dropped_that_the_script_does_not_give_back() {
+    for faults in 0..1 << FAULTS {
+        for data in [true, false] {
+            let (text, dump) = mixed(faults, data);
+            gives_back(&text, &format!("{faults:b} {data}"));
+            // One that stays never has its rows here, nor is it made.
+            for name in dump.kept() {
+                assert!(!text.contains(&format!("DROP TABLE {name}")), "{text}");
+                assert!(!text.contains(&format!("CREATE TABLE {name}")), "{text}");
+                assert!(!text.contains(&format!("INSERT INTO {name}")), "{text}");
+            }
+            let whole = text.ends_with(&format!("{END}\n"));
+            assert_eq!(whole, dump.without_data().is_empty(), "{text}");
+        }
+    }
+    let kept = |faults: usize| mixed(faults, true).1.kept();
+    assert_eq!(kept(0), [""; 0]);
+    for (fault, stays) in [
+        // What holds a function goes with its table.
+        (0, vec!["[dbo].[w]", "[dbo].[f]"]),
+        (1, vec!["[dbo].[t]"]),
+        (2, vec!["[dbo].[u]", "[dbo].[v]"]),
+        (3, vec!["[dbo].[u]"]),
+        (4, vec!["[dbo].[t]", "[dbo].[u]", "[dbo].[w]", "[dbo].[f]"]),
+        (5, vec!["[dbo].[w]", "[dbo].[f]"]),
+        (6, vec!["[dbo].[t]"]),
+        (7, vec!["[dbo].[u]"]),
+        (8, vec!["[dbo].[t]", "[tr]"]),
+        (9, vec!["[dbo].[u]", "[dbo].[v]"]),
+        // Its key can't be written: neither end goes.
+        (10, vec!["[dbo].[t]", "[dbo].[u]"]),
+    ] {
+        assert_eq!(kept(1 << fault), stays, "{fault}");
+    }
+}
+
+#[test]
+fn the_server_is_asked_whether_the_values_and_the_rows_are_the_real_ones() {
+    let sql = columns_query("d]b", "s'x", "t]y");
+    assert!(sql.contains(
+        "AND COALESCE(HAS_PERMS_BY_NAME(N'[s''x].[t]]y]', N'OBJECT', N'UNMASK', c.name, N'COLUMN'), \
+         HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'UNMASK'), 0) = 0 THEN 1"
+    ), "{sql}");
+    // A name that the server would cut isn't asked about.
+    let sql = columns_query("d", "s", &"x".repeat(128));
+    assert!(
+        sql.contains("AND COALESCE(0, HAS_PERMS_BY_NAME(NULL"),
+        "{sql}"
+    );
+    let sql = filters_query("d]b");
+    assert!(sql.starts_with("IF EXISTS (SELECT 1 FROM [d]]b].sys.all_objects WHERE name = N'security_predicates')\n    EXEC (N'"));
+    assert!(sql.contains("WHERE p.predicate_type = 0") && sql.contains("y.is_enabled = 1"));
+}
+
 #[test]
 fn a_script_without_data_that_was_asked_for_does_not_end_as_a_whole_one() {
     let [t, u] = ["t", "u"].map(|name| object(Folder::Tables, "dbo", name));
@@ -491,7 +675,7 @@ fn a_script_without_data_that_was_asked_for_does_not_end_as_a_whole_one() {
         let end = match without {
             [] => format!("{END}\n"),
             _ => format!(
-                "-- NOT WHOLE: it doesn't have the data of {}\n",
+                "-- NOT WHOLE: it doesn't have all the real data of {}\n",
                 without.join(", ")
             ),
         };

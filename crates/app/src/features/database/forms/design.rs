@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gentle_core::sql::design::{
     Changes, Check, Design, Finding, Meaning, Problem, SCANNED, Severity, Warning, Work, checks,
-    script, unanswered, warnings,
+    filled, script, unanswered, warnings,
 };
 use gentle_core::sql::library::Outcome;
 use gentle_core::sql::scripts::Secret;
@@ -251,6 +251,16 @@ impl DesignChanges {
                     Warning::RenamesTable { .. } => Some(self.design.table.clone()),
                     _ => None,
                 },
+            });
+        }
+        for (column, to) in filled(&self.design, &self.changes) {
+            let text = "{column}: every value is filled with spaces up to the length of {to}.";
+            items.push(Item {
+                group: Group::Info,
+                column: Some(column),
+                text: t(text).replace("{to}", &to),
+                look: None,
+                renamed: None,
             });
         }
         items.sort_by_key(|item| (item.group, self.place(item.column.as_deref())));

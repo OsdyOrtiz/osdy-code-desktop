@@ -736,8 +736,10 @@ impl<'a> Writer<'a> {
         for (column, value) in target.values.iter().enumerate() {
             let shown = &self.editable.columns[column];
             let changed = cells.is_some_and(|cells| cells.contains_key(&column));
-            // The key already is there, and a calculated one can change alone.
-            let known = shown.computed || self.editable.key.contains(&column);
+            // A calculated one can change alone. The key already is there, but
+            // for what its index doesn't tell apart: a case, an offset.
+            let alike = matches!(shown.kind, Kind::Text { .. } | Kind::DateTimeOffset(_));
+            let known = shown.computed || self.editable.key.contains(&column) && !alike;
             if !changed && (shown.source.is_none() || known) {
                 continue;
             }
@@ -2011,7 +2013,10 @@ WHERE [Id] = 1
     AND [a] = CONVERT(varchar(5), N'ñ' COLLATE Modern_Spanish_CI_AS)
     AND [c] = 0x00FF
     AND [d] = N'2024-01-31T10:20:30+00:00'
-    AND CONVERT(varbinary(max), CONVERT(nvarchar(max), [a])) = CONVERT(varbinary(max), N'ñ');"
+    AND CONVERT(varbinary(max), CONVERT(nvarchar(max), [a])) = CONVERT(varbinary(max), N'ñ')
+    AND CONVERT(varbinary(max), CONVERT(nvarchar(max), [b])) = CONVERT(varbinary(max), N'x'' ')
+    AND [d] = N'2024-01-31T10:20:30+00:00'
+    AND DATEPART(TZOFFSET, [d]) = 0;"
             ),
             "{script}"
         );

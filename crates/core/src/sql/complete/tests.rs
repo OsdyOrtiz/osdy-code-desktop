@@ -95,6 +95,8 @@ fn of_two_names_that_differ_in_case_the_one_written_is_meant() {
             object(Kind::Table, "dbo", "clientes", "lower"),
             object(Kind::Table, "Ventas", "x", "Upper"),
             object(Kind::Table, "ventas", "x", "lower"),
+            object(Kind::Table, "Sales", "orders", "Upper"),
+            object(Kind::Table, "sales", "Orders", "lower"),
         ],
         links: Vec::new(),
     };
@@ -113,6 +115,9 @@ fn of_two_names_that_differ_in_case_the_one_written_is_meant() {
         ("SELECT c.| FROM dbo.[clientes] c", "lower"),
         ("SELECT c.| FROM ventas.x c", "lower"),
         ("SELECT c.| FROM Ventas.X c", "Upper"),
+        // The schema first, and then the table.
+        ("SELECT c.| FROM Sales.Orders c", "Upper"),
+        ("SELECT c.| FROM sales.orders c", "lower"),
         ("SELECT a.| FROM Clientes A, clientes a", "lower"),
         ("SELECT A.| FROM Clientes A, clientes a", "Upper"),
         // Without an exact one, any case.

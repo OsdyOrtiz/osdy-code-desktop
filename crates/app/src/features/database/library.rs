@@ -250,6 +250,7 @@ impl Library {
     /// The panel goes with what it was over.
     pub(super) fn close(&mut self) {
         self.open = false;
+        self.looking = None;
     }
 }
 
@@ -382,6 +383,8 @@ impl DatabaseView {
     fn look_for_scripts(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         let library = &mut self.library;
+        // What it was looking for, or was going to open, isn't wanted any more.
+        library.looking = None;
         if !library.open {
             return;
         }

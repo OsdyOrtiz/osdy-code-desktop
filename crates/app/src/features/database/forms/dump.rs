@@ -605,15 +605,15 @@ impl Dumper {
         let done = match (&ended.path, ended.place, lacks) {
             (Some(_), _, false) => "The script is whole in {path}",
             (Some(_), _, true) => {
-                "The script in {path} isn't whole: it doesn't have the data of {tables}"
+                "The script in {path} isn't whole: it doesn't have all the real data of {tables}"
             }
             (None, Place::Clipboard, false) => "The whole script is in the clipboard.",
             (None, Place::Clipboard, true) => {
-                "The script in the clipboard isn't whole: it doesn't have the data of {tables}"
+                "The script in the clipboard isn't whole: it doesn't have all the real data of {tables}"
             }
             (None, _, false) => "The whole script is in the editor.",
             (None, _, true) => {
-                "The script in the editor isn't whole: it doesn't have the data of {tables}"
+                "The script in the editor isn't whole: it doesn't have all the real data of {tables}"
             }
         };
         let path = ended.path.as_ref().map(|path| path.display().to_string());
@@ -678,7 +678,7 @@ impl Dumper {
                 )
             })
             .when(!masked.is_empty(), |page| {
-                let text = t("These columns have a mask: unless this login has the UNMASK permission, the script has the mask and not the real value:");
+                let text = t("This login can't read under the mask of these columns, so the script has the mask and not the real value:");
                 page.child(
                     v_flex()
                         .gap_1()

@@ -14,7 +14,7 @@
 //! The file has to be UTF-8 with its mark (BOM), which Management Studio and
 //! sqlcmd need to read it right.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use super::catalog::{Folder, Kind, Node, Script, ScriptAs, folder_of};
@@ -116,7 +116,13 @@ impl Plan {
                 "N'uses'",
                 "d.referencing_id",
                 "d.referenced_id",
-                &["s.name", "o.name", "ts.name", "t.name"],
+                &[
+                    "s.name",
+                    "o.name",
+                    "ts.name",
+                    "t.name",
+                    "CONVERT(int, d.is_schema_bound_reference)",
+                ],
                 format!(
                     "FROM {db}.sys.sql_expression_dependencies AS d\n\
                      JOIN {db}.sys.objects AS r ON r.object_id = d.referencing_id\n\
@@ -148,6 +154,33 @@ impl Plan {
                      JOIN {db}.sys.schemas AS ts ON ts.schema_id = t.schema_id"
                 ),
             ),
+            // What goes with a table or a view and `CREATE` doesn't bring back.
+            part(
+                "N'with'",
+                "g.object_id",
+                "0",
+                &["s.name", "p.name", "g.name", "N'TRIGGER'"],
+                format!(
+                    "FROM {db}.sys.triggers AS g\n\
+                     JOIN {db}.sys.objects AS p ON p.object_id = g.parent_id\n\
+                     JOIN {db}.sys.schemas AS s ON s.schema_id = p.schema_id\n\
+                     WHERE g.parent_class = 1 AND g.is_ms_shipped = 0"
+                ),
+            ),
+            part(
+                "N'with'",
+                "i.object_id",
+                "i.index_id",
+                &["s.name", "v.name", "i.name", "N'INDEX'"],
+                format!(
+                    "FROM {db}.sys.indexes AS i\n\
+                     JOIN {db}.sys.views AS v ON v.object_id = i.object_id\n\
+                     JOIN {db}.sys.schemas AS s ON s.schema_id = v.schema_id\n\
+                     WHERE i.type > 0 AND i.is_hypothetical = 0"
+                ),
+            ),
+            special_tables(db),
+            special_columns(db),
         ])
     }
 
@@ -178,6 +211,97 @@ impl Plan {
             )
         })
     }
+}
+
+/// The tables that aren't plain ones: this script would make them so. The
+/// server refuses to drop some of them. Each name came with a version of the
+/// server, and an older one takes the 0 outside.
+fn special_tables(db: &str) -> String {
+    let kinds = [
+        ("temporal_type", "SYSTEM_VERSIONING"),
+        ("is_memory_optimized", "MEMORY_OPTIMIZED"),
+        ("is_external", "EXTERNAL"),
+        ("ledger_type", "LEDGER"),
+        ("is_node", "NODE"),
+        ("is_edge", "EDGE"),
+        ("is_filetable", "FILETABLE"),
+    ];
+    let cases = kinds.map(|(name, kind)| {
+        format!(
+            "WHEN (SELECT CONVERT(int, {name}) FROM {db}.sys.tables AS x \
+             WHERE x.object_id = t.object_id) > 0 THEN N'{kind}'"
+        )
+    });
+    let older = kinds.map(|(name, _)| format!("0 AS {name}"));
+    part(
+        "N'with'",
+        "k.object_id",
+        "0",
+        &["k.schema_name", "k.name", "NULL", "k.kind"],
+        format!(
+            "FROM (SELECT t.object_id, s.name AS schema_name, t.name, CASE {} END AS kind\n\
+             FROM (SELECT {}) AS older\nCROSS JOIN {db}.sys.tables AS t\n\
+             JOIN {db}.sys.schemas AS s ON s.schema_id = t.schema_id) AS k\n\
+             WHERE k.kind IS NOT NULL",
+            cases.join("\n"),
+            older.join(", ")
+        ),
+    )
+}
+
+/// The columns with something that this script doesn't write.
+fn special_columns(db: &str) -> String {
+    let newer = |name: &str| {
+        format!(
+            "(SELECT CONVERT(int, {name}) FROM {db}.sys.columns AS x \
+             WHERE x.object_id = c.object_id AND x.column_id = c.column_id)"
+        )
+    };
+    part(
+        "N'with'",
+        "k.object_id",
+        "k.column_id",
+        &["k.schema_name", "k.table_name", "k.name", "k.kind"],
+        format!(
+            "FROM (SELECT c.object_id, c.column_id, s.name AS schema_name, t.name AS table_name, \
+             c.name,\nCASE WHEN {} > 0 THEN N'MASKED' WHEN {} > 0 THEN N'ENCRYPTED'\n\
+             WHEN c.xml_collection_id <> 0 THEN N'XML SCHEMA COLLECTION'\n\
+             WHEN c.rule_object_id <> 0 THEN N'RULE' END AS kind\n\
+             FROM (SELECT 0 AS is_masked, 0 AS encryption_type) AS older\n\
+             CROSS JOIN {db}.sys.columns AS c\n\
+             JOIN {db}.sys.tables AS t ON t.object_id = c.object_id\n\
+             JOIN {db}.sys.schemas AS s ON s.schema_id = t.schema_id) AS k\n\
+             WHERE k.kind IS NOT NULL",
+            newer("is_masked"),
+            newer("encryption_type")
+        ),
+    )
+}
+
+/// The tables with rows that a security policy may hide from whoever reads
+/// them, even their owner. Security policies came with SQL Server 2016: as a
+/// text, an older one doesn't look at what it lacks. It has to run in
+/// `database`.
+fn filters_query(database: &str) -> String {
+    let db = &ident(database);
+    let found = format!(
+        "SELECT v.sure, f.schema_name, f.name
+FROM (SELECT CASE WHEN 1 IN (HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'VIEW DEFINITION'),
+    HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'ALTER ANY SECURITY POLICY')) THEN 1 ELSE 0 END AS sure) AS v
+LEFT JOIN (SELECT s.name AS schema_name, o.name
+    FROM {db}.sys.security_predicates AS p
+    JOIN {db}.sys.security_policies AS y ON y.object_id = p.object_id AND y.is_enabled = 1
+    JOIN {db}.sys.objects AS o ON o.object_id = p.target_object_id
+    JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id
+    WHERE p.predicate_type = 0) AS f ON 1 = 1;"
+    );
+    format!(
+        "IF EXISTS (SELECT 1 FROM {db}.sys.all_objects WHERE name = N'security_predicates')
+    EXEC ({});
+ELSE
+    SELECT 1 AS sure, NULL AS schema_name, NULL AS name;",
+        literal(&found)
+    )
 }
 
 pub fn parse_sizes(rows: &ResultSet) -> Vec<Size> {
@@ -368,13 +492,19 @@ pub struct Dump {
     /// Foreign keys and checks, for after the rows.
     constraints: Vec<String>,
     left_out: Vec<LeftOut>,
-    foreign: Vec<Foreign>,
     /// What can't be written as it was asked for: a table that isn't made, or,
     /// when the script drops what there is, anything it wouldn't give back.
     kept: BTreeSet<usize>,
     /// Read before the drops, which only take what is here.
     made: HashMap<usize, String>,
     read: HashMap<usize, Box<TableData>>,
+    /// The constraints of each table.
+    own: HashMap<usize, Vec<String>>,
+    /// The foreign keys that can be written again, by table and name.
+    keys: HashMap<(usize, String), Vec<String>>,
+    links: Links,
+    /// The tables whose rows may be hidden; `None` when nobody knows.
+    filtered: Option<HashSet<(String, String)>>,
     without_data: Vec<String>,
     snapshot: bool,
 }
@@ -383,6 +513,7 @@ pub struct Dump {
 enum Job {
     Write(String),
     /// Asks for what [`Job::Create`] and [`Job::Data`] write, for later.
+    AskFilters,
     AskCreate(usize),
     AskData(usize),
     /// What goes, last first, with the check that no table is left.
@@ -393,6 +524,21 @@ enum Job {
     Rows(Box<TableData>),
     Constraints,
     End,
+}
+
+/// What ties the objects, by their place, to each other and to what isn't in
+/// the script.
+#[derive(Debug, Default)]
+struct Links {
+    uses: Vec<Vec<usize>>,
+    foreign: Vec<Foreign>,
+    /// Who keeps the other from being dropped, with `SCHEMABINDING`.
+    bound: Vec<(usize, usize)>,
+    /// A trigger and what it goes with.
+    triggers: Vec<(usize, usize)>,
+    /// What each would lose if it was dropped, or doesn't let it be: in SQL's
+    /// words.
+    lost: Vec<(usize, String)>,
 }
 
 /// A foreign key between two of the objects.
@@ -419,10 +565,13 @@ impl Dump {
             jobs: VecDeque::new(),
             constraints: Vec::new(),
             left_out: Vec::new(),
-            foreign: Vec::new(),
+            links: Links::default(),
+            filtered: None,
             kept: BTreeSet::new(),
             made: HashMap::new(),
             read: HashMap::new(),
+            own: HashMap::new(),
+            keys: HashMap::new(),
             without_data: Vec::new(),
         };
         dump.arrange(answer, origin);
@@ -430,13 +579,13 @@ impl Dump {
     }
 
     fn arrange(&mut self, answer: &ResultSet, origin: &Origin) {
-        let (uses, foreign) = self.links(answer);
+        self.links = self.links(answer);
         let all = 0..self.objects.len();
         let mut points_to = vec![Vec::new(); all.len()];
-        for key in &foreign {
+        for key in &self.links.foreign {
             points_to[key.from].push(key.to);
         }
-        self.foreign = foreign;
+        let uses = std::mem::take(&mut self.links.uses);
         let tables = all.clone().filter(|at| is_table(&self.objects[*at]));
         let tables = in_order(tables.collect(), &points_to);
 
@@ -448,6 +597,7 @@ impl Dump {
             let mut order = in_order(with_tables.iter().copied().chain(all).collect(), &uses);
             if self.plan.options.drop_existing {
                 if self.plan.data {
+                    self.jobs.push_back(Job::AskFilters);
                     let tables = tables.iter().copied();
                     self.jobs.extend(tables.map(Job::AskData));
                 }
@@ -486,15 +636,14 @@ impl Dump {
         let end = match self.without_data.as_slice() {
             [] => END.to_owned(),
             tables => format!(
-                "-- NOT WHOLE: it doesn't have the data of {}",
+                "-- NOT WHOLE: it doesn't have all the real data of {}",
                 tables.join(", ")
             ),
         };
         format!("SET NOEXEC OFF;\nGO\n{end}\n")
     }
 
-    /// What each object uses of the others, and the foreign keys among them.
-    fn links(&self, answer: &ResultSet) -> (Vec<Vec<usize>>, Vec<Foreign>) {
+    fn links(&self, answer: &ResultSet) -> Links {
         // A type can have the name of a table.
         let own = self.objects.iter().enumerate();
         let own = own.filter(|(_, node)| node.kind() != Kind::Type);
@@ -505,24 +654,56 @@ impl Dump {
             let named = (cell(row, schema)?, cell(row, name)?);
             known.get(&named).copied()
         };
-        let (mut uses, mut foreign) = (vec![Vec::new(); self.objects.len()], Vec::new());
+        let mut links = Links {
+            uses: vec![Vec::new(); self.objects.len()],
+            ..Links::default()
+        };
         for row in &answer.rows {
-            let (Some(from), Some(to)) = (end(row, FROM), end(row, TO)) else {
+            let from = end(row, FROM);
+            let text = |at| cell(row, at).unwrap_or_default();
+            let named = || qualified(text(FROM[0]), text(FROM[1]));
+            if cell(row, 0) == Some("with") {
+                let Some(at) = from else { continue };
+                let what = cell(row, 3);
+                let trigger = known.get(&(text(FROM[0]), what.unwrap_or_default()));
+                match trigger.filter(|_| text(4) == "TRIGGER") {
+                    Some(trigger) => links.triggers.push((*trigger, at)),
+                    None => {
+                        let what = what.map(|name| format!("{} ", ident(name)));
+                        let what = format!("{}({})", what.unwrap_or_default(), text(4));
+                        links.lost.push((at, what));
+                    }
+                }
                 continue;
-            };
-            match (cell(row, 0), cell(row, 5)) {
-                (Some("uses"), _) => uses[from].push(to),
-                (Some("foreign"), Some(name)) => foreign.push(Foreign {
+            }
+            let Some(to) = end(row, TO) else { continue };
+            match (cell(row, 0), from, cell(row, 5)) {
+                (Some("uses"), Some(from), _) => {
+                    links.uses[from].push(to);
+                    if flag(row, 5) && from != to {
+                        links.bound.push((from, to));
+                    }
+                }
+                (Some("uses"), None, Some("1")) => {
+                    links
+                        .lost
+                        .push((to, format!("{} (SCHEMABINDING)", named())));
+                }
+                (Some("foreign"), Some(from), Some(name)) => links.foreign.push(Foreign {
                     from,
                     to,
                     name: name.to_owned(),
                     disabled: flag(row, 6),
                     untrusted: flag(row, 7),
                 }),
+                (Some("foreign"), None, Some(name)) => {
+                    let what = format!("{}.{} (FOREIGN KEY)", named(), ident(name));
+                    links.lost.push((to, what));
+                }
                 _ => {}
             }
         }
-        (uses, foreign)
+        links
     }
 
     fn header(&self, origin: &Origin) -> String {
@@ -543,7 +724,7 @@ impl Dump {
         if plan.structure {
             text.push_str(
                 "-- Never here: users, permissions, extended properties, triggers that weren't \
-                 chosen, and of a table\n-- its filegroups, compression, temporal history and \
+                 chosen, and of a table\n-- its masks, filegroups, compression, temporal history and \
                  other storage options.\n-- A module renamed with sp_rename has its old name.\n",
             );
         }
@@ -593,7 +774,7 @@ impl Dump {
             ));
         }
         let goes = |at: &usize| !self.kept.contains(at);
-        let keys = self.foreign.iter();
+        let keys = self.links.foreign.iter();
         for key in keys.filter(|key| key.from != key.to && goes(&key.to)) {
             let table = &self.objects[key.from];
             text.push_str(&format!(
@@ -659,7 +840,7 @@ impl Dump {
     fn switches(&self, order: &[usize]) -> (String, String) {
         let place = |table| order.iter().position(|at| *at == table);
         let (mut off, mut on) = (String::new(), String::new());
-        for key in self.foreign.iter().filter(|key| !key.disabled) {
+        for key in self.links.foreign.iter().filter(|key| !key.disabled) {
             if place(key.to) < place(key.from) {
                 continue;
             }
@@ -762,7 +943,12 @@ impl Dump {
                     }
                 }
                 Job::End => return Step::Write(self.end()),
+                Job::AskFilters => {
+                    self.jobs.push_front(job);
+                    return Step::Query(filters_query(&self.plan.database));
+                }
                 Job::Drops(order) => {
+                    self.settle(&order);
                     let mut text = self.drops(&order);
                     if self.plan.data {
                         let tables = order.into_iter().filter(|at| is_table(&self.objects[*at]));
@@ -781,8 +967,7 @@ impl Dump {
                         _ => {
                             let (name, kind) = (node.sql_name(), node.kind());
                             let comment = self.leave_out(&name, LeftOutWhy::Kind(kind));
-                            self.kept.insert(at);
-                            self.made.insert(at, comment);
+                            self.keep(at, comment);
                         }
                     }
                 }
@@ -822,27 +1007,46 @@ impl Dump {
     pub fn answer(&mut self, rows: &ResultSet) {
         let ahead = matches!(self.jobs.front(), Some(Job::AskCreate(_) | Job::AskData(_)));
         let next = match self.jobs.front() {
-            Some(Job::Create(at) | Job::AskCreate(at)) => {
+            Some(Job::AskFilters) => {
+                let sure = rows.rows.first().is_some_and(|row| flag(row, 0));
+                let tables = rows.rows.iter();
+                let tables =
+                    tables.filter_map(|row| Some((row.get(1)?.clone()?, row.get(2)?.clone()?)));
+                self.filtered = sure.then(|| tables.collect());
+                self.jobs.pop_front();
+                return;
+            }
+            Some(Job::AskCreate(at)) => {
                 let at = *at;
-                if self.kept.contains(&at) {
-                    self.keys_back(at, rows);
-                    self.jobs.pop_front();
-                    return;
+                self.jobs.pop_front();
+                self.read_keys(at, rows);
+                if !self.kept.contains(&at) {
+                    let text = self.create(at, rows);
+                    match self.kept.contains(&at) {
+                        true => self.keep(at, text),
+                        false => _ = self.made.insert(at, text),
+                    }
                 }
-                let text = self.create(at, rows);
-                if ahead {
-                    self.made.insert(at, text);
-                    self.jobs.pop_front();
-                    return;
-                }
-                Job::Write(text)
+                return;
+            }
+            Some(Job::Create(at)) => {
+                let at = *at;
+                Job::Write(self.create(at, rows))
             }
             Some(Job::Data(at) | Job::AskData(at)) => {
                 let at = *at;
                 let node = &self.objects[at];
                 let (schema, name) = (&node.schema, &node.name);
                 let created = self.plan.structure;
-                match TableData::new(&self.plan.database, schema, name, rows, created) {
+                let data = TableData::new(&self.plan.database, schema, name, rows, created);
+                let data = match data {
+                    Ok(data) if ahead => match self.whole(node, &data) {
+                        Some(why) => Err(why),
+                        None => Ok(data),
+                    },
+                    data => data,
+                };
+                match data {
                     Ok(data) => {
                         // Its header has the comment.
                         if !data.masked().is_empty() {
@@ -850,6 +1054,7 @@ impl Dump {
                                 name: one_line(&node.sql_name()),
                                 why: LeftOutWhy::Masked(data.masked().to_vec()),
                             });
+                            self.without_data.push(one_line(&node.sql_name()));
                         }
                         if ahead {
                             self.read.insert(at, Box::new(data));
@@ -862,9 +1067,7 @@ impl Dump {
                         let name = node.sql_name();
                         let comment = self.leave_out(&name, LeftOutWhy::NoData(why));
                         if ahead {
-                            let kept = "-- So the table isn't here, nor is the one that has its name dropped.\n";
-                            self.kept.insert(at);
-                            self.made.insert(at, format!("{comment}{kept}"));
+                            self.keep(at, comment);
                             self.jobs.pop_front();
                             return;
                         }
@@ -879,27 +1082,117 @@ impl Dump {
         self.jobs.push_front(next);
     }
 
-    /// A table that stays loses its foreign keys to the ones that are dropped:
-    /// they are made again with the others.
-    fn keys_back(&mut self, at: usize, rows: &ResultSet) {
+    /// Why a table's rows, as they can be read, wouldn't give back all of it.
+    fn whole(&self, table: &Node, data: &TableData) -> Option<NoData> {
+        if !data.masked().is_empty() {
+            return Some(NoData::Masked(data.masked().to_vec()));
+        }
+        match &self.filtered {
+            None => Some(NoData::MaybeFiltered),
+            Some(tables) => tables
+                .contains(&(table.schema.clone(), table.name.clone()))
+                .then_some(NoData::Filtered),
+        }
+    }
+
+    /// Neither dropped nor made: `comments` say why.
+    fn keep(&mut self, at: usize, comments: String) {
+        const KEPT: &str = "-- So it isn't here, nor is what has its name dropped.\n";
+        self.kept.insert(at);
+        self.read.remove(&at);
+        self.own.remove(&at);
+        let before = self.made.remove(&at).unwrap_or_default();
+        // What made it, if it could be, goes.
+        let before = before.strip_suffix(KEPT).unwrap_or_default();
+        self.made.insert(at, format!("{before}{comments}{KEPT}"));
+    }
+
+    fn keep_for(&mut self, at: usize, what: &str) {
+        let name = self.objects[at].sql_name();
+        let comment = self.leave_out(&name, LeftOutWhy::Part(one_line(what)));
+        self.keep(at, comment);
+    }
+
+    /// The foreign keys of a table that are dropped with the others, as they
+    /// are made again.
+    fn read_keys(&mut self, at: usize, rows: &ResultSet) {
         let node = &self.objects[at];
-        let table = qualified(&node.schema, &node.name);
-        let Some(parts) = table_script::parts(&node.schema, &node.name, rows) else {
+        if !is_table(node) {
             return;
-        };
-        let to_others = self.foreign.iter().filter(|key| key.from == at);
-        let keys: Vec<_> = to_others
-            .filter(|key| !self.kept.contains(&key.to))
-            .map(|key| format!("CONSTRAINT {}", ident(&key.name)))
-            .collect();
-        let its = parts.constraints.into_iter();
-        let its = its.filter(|text| keys.iter().any(|key| text.contains(key)));
-        self.constraints.extend(its.map(|text| {
-            format!(
-                "IF OBJECT_ID({}, N'U') IS NOT NULL\n    {text}",
-                literal(&table)
-            )
-        }));
+        }
+        let table = qualified(&node.schema, &node.name);
+        let rows = rows.rows.iter().map(Vec::as_slice);
+        let foreign = rows.filter(|row| cell(row, 0) == Some("foreign"));
+        for (name, rows) in table_script::by_name(foreign) {
+            if let Some(statements) = table_script::foreign_key(&table, name, &rows) {
+                self.keys.insert((at, name.to_owned()), statements);
+            }
+        }
+    }
+
+    /// Decide what isn't dropped, now that everything was read: what the
+    /// script can't give back whole, and what the server wouldn't let go
+    /// because of it. Then, the constraints of the rest.
+    fn settle(&mut self, order: &[usize]) {
+        let Links {
+            foreign,
+            bound,
+            triggers,
+            lost,
+            ..
+        } = std::mem::take(&mut self.links);
+        for (at, what) in &lost {
+            self.keep_for(*at, what);
+        }
+        loop {
+            let named = |at: usize| self.objects[at].sql_name();
+            let held =
+                |from: usize, to: usize| self.kept.contains(&from) && !self.kept.contains(&to);
+            let trigger = triggers.iter().find(|(trigger, on)| held(*trigger, *on));
+            let trigger =
+                trigger.map(|(trigger, on)| (*on, format!("{} (TRIGGER)", named(*trigger))));
+            let bound = || {
+                let found = bound.iter().find(|(from, to)| held(*from, *to));
+                found.map(|(from, to)| (*to, format!("{} (SCHEMABINDING)", named(*from))))
+            };
+            let key = || {
+                let found = foreign.iter().find(|key| {
+                    let known = self.keys.contains_key(&(key.from, key.name.clone()));
+                    held(key.from, key.to) && !known
+                });
+                found.map(|key| {
+                    let name = format!("{}.{} (FOREIGN KEY)", named(key.from), ident(&key.name));
+                    (key.to, name)
+                })
+            };
+            let Some((at, what)) = trigger.or_else(bound).or_else(key) else {
+                break;
+            };
+            self.keep_for(at, &what);
+        }
+        for at in order {
+            if let Some(own) = self.own.remove(at) {
+                self.constraints.extend(own);
+            }
+            // One that stays loses its keys to the ones that are dropped.
+            let table = &self.objects[*at];
+            for key in foreign.iter().filter(|key| key.from == *at) {
+                if !self.kept.contains(at) || self.kept.contains(&key.to) {
+                    continue;
+                }
+                let statements = self
+                    .keys
+                    .get(&(*at, key.name.clone()))
+                    .into_iter()
+                    .flatten();
+                let there = literal(&table.qualified());
+                self.constraints
+                    .extend(statements.map(|text| {
+                        format!("IF OBJECT_ID({there}, N'U') IS NOT NULL\n    {text}")
+                    }));
+            }
+        }
+        self.links.foreign = foreign;
     }
 
     fn create(&mut self, at: usize, rows: &ResultSet) -> String {
@@ -914,7 +1207,15 @@ impl Dump {
             for what in parts.skipped {
                 text.push_str(&self.leave_out(&title, LeftOutWhy::Part(one_line(&what))));
             }
-            self.constraints.extend(parts.constraints);
+            if self.plan.options.drop_existing {
+                if !text.is_empty() {
+                    self.kept.insert(at);
+                    return text;
+                }
+                self.own.insert(at, parts.constraints);
+            } else {
+                self.constraints.extend(parts.constraints);
+            }
             text.push_str(&batches([parts.table].into_iter().chain(parts.indexes)));
             return text;
         }

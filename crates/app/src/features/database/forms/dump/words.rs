@@ -29,6 +29,16 @@ fn no_data(why: &NoData) -> String {
             t("The data of {name}: this login can't see it, or none of its columns takes a value")
                 .into()
         }
+        NoData::Masked(columns) => t(
+            "The data of {name}: this login only reads the mask of {columns}, not the real values",
+        )
+        .replace("{columns}", &columns.join(", ")),
+        NoData::Filtered => {
+            t("The data of {name}: a security policy may hide some of its rows").into()
+        }
+        NoData::MaybeFiltered => {
+            t("The data of {name}: without VIEW DEFINITION in the database, it isn't known whether a security policy hides rows").into()
+        }
         NoData::Type {
             column,
             kind: Some(kind),

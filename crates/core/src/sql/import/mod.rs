@@ -152,6 +152,9 @@ pub enum Oddity {
     LongNumber,
     /// 1900-02-29, which Excel believes in: read as that text.
     FalseLeapDay,
+    /// In a workbook that counts from 1904, a date's cell under a day whose
+    /// format isn't known: it is a time, or its first day. Read as a number.
+    DayOrTime,
     /// Merged cells: only the first of them has the value.
     Merged,
     /// A row between others without any value: left out.

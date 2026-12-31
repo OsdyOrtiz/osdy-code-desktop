@@ -64,14 +64,14 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The script is whole in {path}" => "El script está completo en {path}",
         "The whole script is in the clipboard." => "El script completo está en el portapapeles.",
         "The whole script is in the editor." => "El script completo está en el editor.",
-        "The script in {path} isn't whole: it doesn't have the data of {tables}" => {
-            "El script de {path} no está completo: le faltan los datos de {tables}"
+        "The script in {path} isn't whole: it doesn't have all the real data of {tables}" => {
+            "El script de {path} no está completo: le faltan datos reales de {tables}"
         }
-        "The script in the clipboard isn't whole: it doesn't have the data of {tables}" => {
-            "El script del portapapeles no está completo: le faltan los datos de {tables}"
+        "The script in the clipboard isn't whole: it doesn't have all the real data of {tables}" => {
+            "El script del portapapeles no está completo: le faltan datos reales de {tables}"
         }
-        "The script in the editor isn't whole: it doesn't have the data of {tables}" => {
-            "El script del editor no está completo: le faltan los datos de {tables}"
+        "The script in the editor isn't whole: it doesn't have all the real data of {tables}" => {
+            "El script del editor no está completo: le faltan datos reales de {tables}"
         }
         "Not dropped first, as the script couldn't give them back: {names}" => {
             "No se eliminan primero, porque el script no podría devolverlos: {names}"
@@ -82,8 +82,17 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "Rows written, all that the server sent: {rows}" => {
             "Filas escritas, todas las que envió el servidor: {rows}"
         }
-        "These columns have a mask: unless this login has the UNMASK permission, the script has the mask and not the real value:" => {
-            "Estas columnas tienen máscara: si este inicio de sesión no tiene el permiso UNMASK, el script lleva la máscara y no el valor real:"
+        "This login can't read under the mask of these columns, so the script has the mask and not the real value:" => {
+            "Este inicio de sesión no puede leer bajo la máscara de estas columnas, así que el script tiene la máscara y no el valor real:"
+        }
+        "The data of {name}: this login only reads the mask of {columns}, not the real values" => {
+            "Los datos de {name}: este inicio de sesión solo lee la máscara de {columns}, no los valores reales"
+        }
+        "The data of {name}: a security policy may hide some of its rows" => {
+            "Los datos de {name}: una directiva de seguridad puede ocultar algunas de sus filas"
+        }
+        "The data of {name}: without VIEW DEFINITION in the database, it isn't known whether a security policy hides rows" => {
+            "Los datos de {name}: sin VIEW DEFINITION en la base de datos, no se sabe si una directiva de seguridad oculta filas"
         }
         "{name}: only the data was asked for" => "{name}: solo se pidieron los datos",
         "{name}: this kind of object isn't scripted" => {
@@ -186,6 +195,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         }
         "Dates of 29 February 1900, a day that didn't exist, read as text: {count}" => {
             "Fechas del 29 de febrero de 1900, un día que no existió, leídas como texto: {count}"
+        }
+        "Times, or dates of 1 January 1904, that the file doesn't tell apart, read as numbers: {count}" => {
+            "Horas, o fechas del 1 de enero de 1904, que el archivo no distingue, leídas como números: {count}"
         }
         "Merged cells, of which only the first has the value: {count}" => {
             "Celdas combinadas, de las que solo la primera tiene el valor: {count}"

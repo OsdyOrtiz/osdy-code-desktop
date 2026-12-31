@@ -104,6 +104,7 @@ pub(super) fn odd(warning: &Warning, table: &Table) -> String {
             "Whole numbers of 16 digits or more, whose last digits the spreadsheet already lost: {count}"
         }
         Oddity::FalseLeapDay => "Dates of 29 February 1900, a day that didn't exist, read as text: {count}",
+        Oddity::DayOrTime => "Times, or dates of 1 January 1904, that the file doesn't tell apart, read as numbers: {count}",
         Oddity::Merged => "Merged cells, of which only the first has the value: {count}",
         Oddity::BlankRow => "Blank rows between others, left out: {count}",
         Oddity::UnevenRow => "Rows with more or fewer values than the first: {count}",

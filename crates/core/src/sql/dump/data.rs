@@ -8,7 +8,9 @@ use super::super::table_script::{cell, flag, one_line, owner};
 use super::super::{ident, literal, qualified};
 use super::stop_if;
 
-/// The columns of a table for [`TableData::new`].
+/// The columns of a table for [`TableData::new`], in a session whose current
+/// database is that one. A column counts as masked unless the login is sure to
+/// read what is under the mask.
 pub fn columns_query(database: &str, schema: &str, table: &str) -> String {
     let db = &ident(database);
     // These came with SQL Server 2016. A name without its table is looked for
@@ -19,6 +21,19 @@ pub fn columns_query(database: &str, schema: &str, table: &str) -> String {
              WHERE n.object_id = c.object_id AND n.column_id = c.column_id) AS {name}"
         )
     };
+    // From 2022 it can be given for a column alone; before, that question has no
+    // answer, and only the database's counts. A longer name would be cut.
+    let own = literal(&qualified(schema, table));
+    let of_column = match own.encode_utf16().count() > 128 {
+        true => "0".to_owned(),
+        false => format!("HAS_PERMS_BY_NAME({own}, N'OBJECT', N'UNMASK', c.name, N'COLUMN')"),
+    };
+    let masked = format!(
+        "CASE WHEN (SELECT CONVERT(int, is_masked) FROM {db}.sys.columns AS n \
+         WHERE n.object_id = c.object_id AND n.column_id = c.column_id) = 1\n\
+         AND COALESCE({of_column}, HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'UNMASK'), 0) = 0 \
+         THEN 1 ELSE 0 END AS is_masked"
+    );
     format!(
         "SELECT c.name, COALESCE(b.name, CASE t.is_user_defined WHEN 0 THEN t.name END) AS type,\n\
          CONVERT(int, c.is_identity) AS is_identity, CONVERT(int, c.is_computed) AS is_computed,\n\
@@ -35,7 +50,7 @@ pub fn columns_query(database: &str, schema: &str, table: &str) -> String {
          LEFT JOIN {db}.sys.types AS b ON b.user_type_id = c.system_type_id\n{}\n\
          ORDER BY c.column_id;",
         newer("generated_always_type"),
-        newer("is_masked"),
+        masked,
         owner(db, "c.object_id", schema, table)
     )
 }
@@ -259,6 +274,12 @@ pub enum NoData {
     },
     /// The login doesn't see it, or every column is the server's to fill.
     Nothing,
+    /// It would have the masks of these columns instead of their values.
+    Masked(Vec<String>),
+    /// A security policy hides rows.
+    Filtered,
+    /// Without `VIEW DEFINITION` in the database, nobody knows whether one does.
+    MaybeFiltered,
 }
 
 impl fmt::Display for NoData {
@@ -270,6 +291,16 @@ impl fmt::Display for NoData {
                 write!(f, "{column} is {kind}, which can't be written whole")
             }
             Self::Nothing => f.write_str("it isn't visible, or none of its columns takes a value"),
+            Self::Masked(columns) => write!(
+                f,
+                "this login only reads the mask of {}",
+                columns.join(", ")
+            ),
+            Self::Filtered => f.write_str("a security policy may hide some of its rows"),
+            Self::MaybeFiltered => f.write_str(
+                "without VIEW DEFINITION in the database, it isn't known whether a security \
+                 policy hides rows",
+            ),
         }
     }
 }
@@ -376,8 +407,8 @@ impl TableData {
         &self.select
     }
 
-    /// The columns with a mask. What is read of them is the mask, unless the
-    /// login has the `UNMASK` permission.
+    /// The columns that are read as their mask: the login doesn't have the
+    /// `UNMASK` permission, or it isn't known.
     pub fn masked(&self) -> &[String] {
         &self.masked
     }

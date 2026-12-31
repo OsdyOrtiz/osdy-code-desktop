@@ -193,6 +193,26 @@ fn the_data_is_looked_at_and_what_was_found_is_said(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_text_that_gets_filled_with_spaces_says_so(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (view, cx, _server, dialed) = start(cx, &temp);
+    let review = review(&view, cx, &dialed, |design, changes| {
+        changes.set_type(design, NOMBRE, valid_type("nchar(50)", &[]).unwrap());
+    });
+    let said = review
+        .runner
+        .update(cx, |runner, _| {
+            let items = runner.form.items().into_iter();
+            let of = items.filter(|item| item.text.contains("spaces"));
+            of.map(|item| (item.group == super::Group::Info, item.text))
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    let text = "{column}: every value is filled with spaces up to the length of nchar(50).";
+    assert_eq!(said, [(true, text.to_owned())]);
+}
+
+#[gpui_kit::test]
 fn nothing_found_is_only_said_of_what_was_all_looked_at(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let (view, cx, _server, dialed) = start(cx, &temp);

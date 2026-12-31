@@ -58,8 +58,6 @@ pub struct Code {
     pub count: usize,
     /// Too long to bring whole: there can be more after what was read.
     pub cut: bool,
-    /// Its lines, all of them.
-    length: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,23 +308,29 @@ impl Code {
             lines,
             count,
             cut: definition.encode_utf16().count() >= LONGEST,
-            length: definition.trim_end().split('\n').count(),
         }
     }
 
     /// The line, from 1, of `script` that has the `line`th of these: `script` is
-    /// its CREATE or ALTER, as the explorer writes it, with lines of its own
-    /// before. The code may have changed since: it is the same line wherever it
-    /// is now or, without it, the nearest with the searched `text`. `None` when
-    /// none has it.
-    pub fn line_in(&self, script: &str, line: usize, text: &str) -> Option<usize> {
+    /// its ALTER, as the explorer writes it from the definition in `rows`, with
+    /// lines of its own before. The code may have changed since: it is the same
+    /// line wherever it is now or, without it, the nearest with the searched
+    /// `text`. `None` when the definition has it no more.
+    pub fn line_in(
+        &self,
+        rows: &ResultSet,
+        script: &str,
+        line: usize,
+        text: &str,
+    ) -> Option<usize> {
         let was = self.lines.get(line)?;
         let text: Vec<char> = text.chars().collect();
-        let before = script.trim_end().split('\n').count();
-        let expected = before.saturating_sub(self.length) + was.number;
-        let now = lines_with(script, &text).into_iter();
-        let nearest = now.min_by_key(|now| (now.text != was.text, now.number.abs_diff(expected)));
-        nearest.map(|now| now.number)
+        let definition = cell(rows.rows.first()?, 0)?;
+        let now = lines_with(definition, &text).into_iter();
+        let nearest = now.min_by_key(|now| (now.text != was.text, now.number.abs_diff(was.number)));
+        let count = |text: &str| text.trim_end().split('\n').count();
+        let before = count(script).checked_sub(count(definition))?;
+        nearest.map(|now| before + now.number)
     }
 }
 
@@ -577,9 +581,9 @@ mod tests {
         let mut answer = ResultSet::default();
         answer.push([definition, "1", "1"].map(|text| Some(text.into())).into());
         let script = one.node.finish_as(ScriptAs::Alter, &answer).unwrap();
-        let line = code(one).line_in(&script, 0, "x").unwrap();
+        let line = code(one).line_in(&answer, &script, 0, "x").unwrap();
         assert_eq!(script.lines().nth(line - 1), Some("SELECT x"));
-        assert_eq!(code(one).line_in(&script, 9, "x"), None);
+        assert_eq!(code(one).line_in(&answer, &script, 9, "x"), None);
     }
 
     #[test]
@@ -587,29 +591,65 @@ mod tests {
         let definition = "CREATE PROC p AS\nSELECT x\nSELECT 1\nDELETE x";
         let row = ["code", "P ", "dbo", "p", "NULL", "NULL", "NULL", definition];
         let found = parse("db", "x", &set("0", &[&row]));
-        let code = code(&found.matches[0]);
-        for (script, line, now) in [
-            ("ALTER PROC p AS\nSELECT x\nSELECT 1\nDELETE x", 1, Some(4)),
+        for (now, line, expected) in [
+            (
+                "CREATE PROC p AS\nSELECT x\nSELECT 1\nDELETE x",
+                1,
+                Some("DELETE x"),
+            ),
             // Two lines more, before it.
             (
-                "ALTER PROC p AS\n\n-- x\nSELECT x\nSELECT 1\nDELETE x",
+                "CREATE PROC p AS\n\n-- x\nSELECT x\nSELECT 1\nDELETE x",
                 0,
-                Some(4),
+                Some("SELECT x"),
             ),
             (
-                "ALTER PROC p AS\n\n-- x\nSELECT x\nSELECT 1\nDELETE x",
+                "CREATE PROC p AS\n\n-- x\nSELECT x\nSELECT 1\nDELETE x",
                 1,
-                Some(6),
+                Some("DELETE x"),
             ),
             // It isn't that one any more: the nearest with the text.
             (
-                "ALTER PROC p AS\nSELECT 1\nSELECT X + 1\nSELECT 2",
+                "CREATE PROC p AS\nSELECT 1\nSELECT X + 1\nSELECT 2",
                 0,
-                Some(3),
+                Some("SELECT X + 1"),
             ),
-            ("ALTER PROC p AS\nSELECT 1", 0, None),
+            // Only the lines before it, which are the script's, have it.
+            ("CREATE PROC p AS\nSELECT 1", 0, None),
         ] {
-            assert_eq!(code.line_in(script, line, "x"), now, "{script} {line}");
+            let (script, line) = opened(&found.matches[0], now, line, "x");
+            let found = line.and_then(|line| script.lines().nth(line - 1));
+            assert_eq!(found, expected, "{script}");
+        }
+    }
+
+    /// The script that a match opens when its code is `now`, and the line.
+    fn opened(one: &Match, now: &str, line: usize, text: &str) -> (String, Option<usize>) {
+        let mut answer = ResultSet::default();
+        answer.push([now, "1", "1"].map(|text| Some(text.into())).into());
+        let script = one.node.finish_as(ScriptAs::Alter, &answer).unwrap();
+        let line = code(one).line_in(&answer, &script, line, text);
+        (script, line)
+    }
+
+    #[test]
+    fn a_match_is_never_in_the_lines_that_go_before_the_code() {
+        // `USE [xdb]`, `SET ANSI_NULLS ON`, `SET QUOTED_IDENTIFIER ON`.
+        let definition = "CREATE PROC p AS\nSET NOCOUNT ON\nSELECT 'xdb'";
+        for (text, now, expected) in [
+            ("set", definition, Some("SET NOCOUNT ON")),
+            ("xdb", definition, Some("SELECT 'xdb'")),
+            // The word it opens without.
+            ("create", definition, Some("ALTER PROC p AS")),
+            ("set", "CREATE PROC p AS\nSELECT 1", None),
+            ("xdb", "CREATE PROC p AS\nSELECT 1", None),
+        ] {
+            let row = ["code", "P ", "dbo", "p", "NULL", "NULL", "NULL", definition];
+            let found = parse("xdb", text, &set("0", &[&row]));
+            let (script, line) = opened(&found.matches[0], now, 0, text);
+            assert!(script.starts_with("USE [xdb]"));
+            let found = line.and_then(|line| script.lines().nth(line - 1));
+            assert_eq!(found, expected, "{text}\n{script}");
         }
     }
 
@@ -627,5 +667,55 @@ mod tests {
         let found = parse("db", "x", &set("0", &[&row]));
         let code = code(&found.matches[0]);
         assert!(code.cut);
+    }
+
+    /// Whatever is half written, or badly: none of them may panic.
+    #[test]
+    fn no_scanner_breaks_on_a_text_cut_anywhere() {
+        use super::super::{batches, complete, edit, format, guard, library, rows, scripts};
+        let schema = super::super::schema::Schema::default();
+        let odd = [
+            "USE [é]]ñ] 😀 /* ñ /* é */ */ GO\r\nGO 2\n",
+            "EXEC sp_addlogin N'é''😀', \"ñ\"\"é\", 0xF, @é = [x]; -- pwd = é\nGO",
+            "CREATE OR ALTER PROC [é].\"p\" @ñ AS decimal(5, 2) = 1.5E-3 OUTPUT AS SELECT 'x'",
+            "SELECT t.[é, a. FROM [ñ].t AS [ü] JOIN #é ON 1.=.5E+ WHERE x LIKE N'%é'",
+            "SET @s = N'PASSWORD = ' + REPLACE('é', \"ñ\", ) + ( [😀 ; ALTER DATABASE [é SET",
+            "INSERT [é] (Password, [ñ) VALUES ('é', 1.5e, N'😀'), (CASE WHEN END ; OPTION (USE",
+            "DELETE FROM #é; UPDATE [#ñ SET a = 'é\\\n' + $1 OPENROWSET('a';'é';'ñ', 😀",
+        ];
+        for text in odd {
+            let ends = (0..=text.len()).filter(|at| text.is_char_boundary(*at));
+            for end in ends {
+                for cut in [&text[..end], &text[end..]] {
+                    batches::split(cut);
+                    guard::findings(cut);
+                    guard::writes(cut);
+                    guard::defines(cut);
+                    library::masked(cut);
+                    library::headline(cut);
+                    format::format(cut);
+                    edit::format(cut, 0..0);
+                    edit::toggle_comment(cut, 0..cut.len());
+                    rows::describe_query(cut);
+                    scripts::changes_database(cut);
+                    for at in (0..=cut.len()).step_by(3) {
+                        complete::complete(cut, at, &schema, 10);
+                    }
+                    parse(
+                        "db",
+                        "é",
+                        &set("0", &[&["code", "P ", "dbo", "p", "", "", "", cut]]),
+                    );
+                    let rows = set("0", &[&["code", "P ", "dbo", "p", "", "", "", "é"]]);
+                    let node = &parse("db", "é", &rows).matches[0].node;
+                    let mut answer = ResultSet::default();
+                    answer.push(vec![Some(cut.into()); 14]);
+                    for what in node.script_as() {
+                        node.finish_as(*what, &answer);
+                    }
+                    let _ = super::super::design::valid_type(cut, &[]);
+                }
+            }
+        }
     }
 }

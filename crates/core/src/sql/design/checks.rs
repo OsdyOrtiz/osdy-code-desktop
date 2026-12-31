@@ -220,6 +220,23 @@ pub fn checks(design: &Design, changes: &Changes) -> Vec<Check> {
     found
 }
 
+/// The columns whose values are filled with spaces, and the type that does it:
+/// a text of a fixed length, longer than what it had.
+pub fn filled(design: &Design, changes: &Changes) -> Vec<(String, String)> {
+    let fixed = |base: Base| matches!(base.name, "char" | "nchar");
+    let altered = altered(design, changes).into_iter();
+    let filled = altered.filter(|altered| {
+        let bases = altered.column.declared.base.zip(altered.to.base);
+        altered.retyped
+            && altered.conversion.is_some()
+            && bases
+                .is_some_and(|(from, to)| fixed(to) && !(fixed(from) && limit(from) >= limit(to)))
+    });
+    filled
+        .map(|altered| (altered.column.name.clone(), altered.to.text.clone()))
+        .collect()
+}
+
 /// What a text or binary type keeps at most, `None` for `max`.
 fn limit(to: Base) -> Option<u32> {
     match to.size {
@@ -271,11 +288,19 @@ fn differs(column: &str, new: &str, from: Base, to: Base) -> Option<String> {
             all(&format!("CONVERT(varchar(max), {column})")),
             all(column)
         )),
-        // As the server would write it. Without its braces, which it takes.
-        (Family::Text, Family::Guid) => Some(format!(
-            "REPLACE(REPLACE({column}, '{{', ''), '}}', '') COLLATE Latin1_General_100_CI_AS\n    \
-             <> CONVERT(nvarchar(36), {new})"
-        )),
+        // It reads 36 characters, or 38 when the first is a brace, and cuts
+        // what follows, spaces too. In bytes: a comparison ignores those.
+        (Family::Text, Family::Guid) => {
+            let value = match from.name {
+                "char" | "nchar" => format!("RTRIM({column})"),
+                _ => column.to_owned(),
+            };
+            Some(format!(
+                "{new} IS NOT NULL\n    \
+                 AND DATALENGTH(CONVERT(nvarchar(max), {value})) \
+                 > CASE LEFT({column}, 1) WHEN '{{' THEN 76 ELSE 72 END"
+            ))
+        }
         (Family::Text, Family::Whole) => {
             let words = match to.name {
                 "bit" => format!("\n    AND LOWER({column}) NOT IN ('true', 'false')"),

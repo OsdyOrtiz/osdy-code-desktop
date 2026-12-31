@@ -408,18 +408,19 @@ impl DatabaseView {
                     State::Failed(why) => why,
                     _ => t("The code took too long to read: someone may be changing it. Try again.").into(),
                 })?;
-                node.finish_as(ScriptAs::Alter, &rows).ok_or_else(|| {
+                let text = node.finish_as(ScriptAs::Alter, &rows).ok_or_else(|| {
                     let why = "“{name}” can't be scripted: its definition is encrypted or not visible to this login.";
                     Message::with(why, [("{name}", node.label())]).render()
-                })
+                })?;
+                let place = line.and_then(|line| code.line_in(&rows, &text, line, &searched));
+                Ok((text, place))
             };
             let read = read.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let text = match read {
-                    Ok(text) => text,
+                let (text, place) = match read {
+                    Ok(read) => read,
                     Err(why) => return warn(why, window, cx),
                 };
-                let place = line.and_then(|line| code.line_in(&text, line, &searched));
                 if line.is_some() && place.is_none() {
                     let text = "The code changed since the search, and what you looked for isn't in it any more: it is open at its start.";
                     warn(t(text).into(), window, cx);

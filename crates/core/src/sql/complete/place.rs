@@ -313,8 +313,8 @@ impl<'a> Place<'a> {
         found.min_by_key(|object| {
             let schema_is_exact = schema.is_none_or(|schema| *schema == object.schema);
             (
-                object.name != *name,
                 !schema_is_exact,
+                object.name != *name,
                 !same(&object.schema, "dbo"),
             )
         })

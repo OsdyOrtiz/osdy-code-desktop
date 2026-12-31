@@ -746,7 +746,7 @@ fn convert(from: Base, to: Base) -> Option<Conversion> {
         (Family::Binary, Family::Binary) => Conversion {
             cuts: length(to) < length(from),
             // Filled with zeros, which are part of the value.
-            changes: from.name == "varbinary" && to.name == "binary",
+            changes: to.name == "binary" && (from.name == "varbinary" || length(to) > length(from)),
             work: if from.name == to.name {
                 same_type
             } else {

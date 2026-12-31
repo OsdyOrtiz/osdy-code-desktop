@@ -22,8 +22,9 @@ fn zipped(parts: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// Its cells' styles: 1 a date, 2 a date and time, 3 a time, 4 `[h]:mm:ss`,
-/// 5 a percentage, 6 a custom date.
-const STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd\-mm\-yyyy"/></numFmts><cellXfs count="7"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="21"/><xf numFmtId="46"/><xf numFmtId="10"/><xf numFmtId="164"/></cellXfs></styleSheet>"#;
+/// 5 a percentage, 6 a custom date, and from 7 on, several sections: one for
+/// what is over 0, another for what is under and another for 0.
+const STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="7"><numFmt numFmtId="164" formatCode="dd\-mm\-yyyy"/><numFmt numFmtId="165" formatCode="h:mm;h:mm;yyyy\-mm\-dd"/><numFmt numFmtId="166" formatCode="yyyy;yyyy;h:mm"/><numFmt numFmtId="167" formatCode="h:mm;h:mm;&quot;day -&quot;"/><numFmt numFmtId="168" formatCode="[&lt;0.5]h:mm;yyyy"/><numFmt numFmtId="169" formatCode="h:mm;h:mm;General;@"/><numFmt numFmtId="170" formatCode="[h]:mm;[h]:mm;yyyy"/></numFmts><cellXfs count="13"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="21"/><xf numFmtId="46"/><xf numFmtId="10"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="167"/><xf numFmtId="168"/><xf numFmtId="169"/><xf numFmtId="170"/></cellXfs></styleSheet>"#;
 
 /// A workbook with sheets by name, state and what is inside `<worksheet>`.
 fn xlsx(strings: &[&str], is_1904: bool, sheets: &[(&str, &str, &str)]) -> Vec<u8> {
@@ -500,6 +501,53 @@ fn a_number_is_a_date_or_a_time_by_its_format() {
         (false, 4, "1.0625", text("25:30:00")),
     ] {
         assert_eq!(styled(is_1904, style, value).0, cell, "{value} {style}");
+    }
+}
+
+#[test]
+fn a_zero_has_a_section_of_the_format_for_itself() {
+    let first = days(1904, 1, 1);
+    for (style, value, cell) in [
+        (7, "0", Cell::Date(first)),
+        (7, "0.75", Cell::Time(18 * 3600 * SECOND)),
+        (8, "0", Cell::Time(0)),
+        (8, "0.5", Cell::DateTime(first, 12 * 3600 * SECOND)),
+        // Nothing of a date in it: as the ones over it.
+        (9, "0", Cell::Time(0)),
+        (11, "0", Cell::Time(0)),
+        (12, "0", Cell::Date(first)),
+        (12, "0.75", Cell::Time(18 * 3600 * SECOND)),
+    ] {
+        let (found, table) = styled(true, style, value);
+        assert_eq!(found, cell, "{value} {style}");
+        assert_eq!(kinds(&table), [], "{value} {style}");
+    }
+    // By a condition: which one it is isn't known, so it stays a number.
+    for value in ["0", "0.75"] {
+        let (found, table) = styled(true, 10, value);
+        assert_eq!(found, Cell::Number(value.parse().unwrap()));
+        assert_eq!(kinds(&table), [(Oddity::DayOrTime, 1, vec![(1, Some(0))])]);
+    }
+    // One that counts from 1900 has no day there.
+    assert_eq!(styled(false, 10, "0.75").0, Cell::Time(18 * 3600 * SECOND));
+}
+
+#[test]
+fn texts_cut_anywhere_are_read_without_a_panic() {
+    for text in [
+        "a;b\n\"é\"\"ñ\";1.234,56\r\n10:30 PM;03/04/2024 23:59:59.1234567\n😀;-1,5E3",
+        "h\n6F9619FF-8B86-D011-B42D-00C04FC964FF\n+1.\n1:0é PM\nverdadero\n2024-01-31T10:20Zé",
+    ] {
+        for end in (1..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+            for part in [&text[..end], &text[end..]] {
+                if let Ok(mut source) = Source::open("é.csv", part.as_bytes().to_vec()) {
+                    let table = source.read(0, None).unwrap();
+                    let proposals = propose(&table);
+                    let import = Import::new_table("d", "s", "t", &table, &proposals);
+                    check(&table, &import);
+                }
+            }
+        }
     }
 }
 

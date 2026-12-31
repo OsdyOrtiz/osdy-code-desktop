@@ -335,6 +335,34 @@ fn enter_waits_for_what_was_just_typed(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_enter_that_waits_goes_with_the_list_it_was_for(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    keep(&temp, &[entry("a", "SELECT 7", "x", 1)]);
+    // The other list can't be read, so nothing new is looked for in it.
+    let file = temp.connections().with_file_name("database-favorites.json");
+    std::fs::write(file, "[{").unwrap();
+    let (view, cx, _server, _dialed) = start(cx, &temp);
+    click(cx, "database-library");
+    for key in ["7", "enter"] {
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+        });
+    }
+    // The task is waiting; its tab changes.
+    view.update(cx, |view, cx| {
+        assert!(view.library.looking.is_some());
+        view.library.tab = super::Tab::Favorites;
+        view.library.stale = true;
+        view.look_for_scripts(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        is_open(cx) && queries(&view, cx) == 1,
+        "it opened one of the other list"
+    );
+}
+
+#[gpui_kit::test]
 fn a_script_that_lost_its_password_says_so_when_it_comes_back(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let login = "ALTER LOGIN a WITH PASSWORD = 's3cret-word'";

@@ -395,6 +395,9 @@ pub(super) fn lookup(en: &str) -> Option<&'static str> {
         "The code changed since the search, and what you looked for isn't in it any more: it is open at its start." => {
             "El código cambió desde la búsqueda y lo que buscaste ya no está: se abrió por el principio."
         }
+        "{column}: every value is filled with spaces up to the length of {to}." => {
+            "{column}: cada valor se rellena con espacios hasta la longitud de {to}."
+        }
         "The search failed. Press Enter to search again." => {
             "La búsqueda falló. Pulsa Enter para volver a buscar."
         }

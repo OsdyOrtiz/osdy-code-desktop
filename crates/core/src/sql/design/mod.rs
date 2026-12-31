@@ -14,7 +14,7 @@ mod tests;
 mod warnings;
 
 pub use changes::{Added, BadType, Changes, Counts, Declared, Edit, types, valid_type};
-pub use checks::{Check, Finding, Meaning, SCANNED, checks, unanswered};
+pub use checks::{Check, Finding, Meaning, SCANNED, checks, filled, unanswered};
 pub use script::{BadDefault, BadName, Problem, Target, script};
 pub use warnings::{Fixed, Severity, Warning, Work, warnings};
 

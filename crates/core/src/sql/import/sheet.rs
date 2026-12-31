@@ -230,36 +230,38 @@ pub(super) fn read(book: &mut Book, name: &str, rows: &mut Rows) -> Result<(), R
             let mut first_days = HashMap::new();
             while let Some(cell) = cells.next_cell_with_formula_metadata().map_err(xlsx)? {
                 let value = Data::from(cell.value);
-                if let Data::DateTime(moment) = &value
-                    && is_1904
-                    && !moment.is_duration()
-                    && (0. ..1.).contains(&moment.as_f64())
-                {
-                    first_days.insert(cell.pos, moment.as_f64());
-                }
+                let first_day = in_first_day(&value).filter(|_| is_1904);
                 if put(rows, cell.pos, value, cell.formula.is_some(), is_1904)? {
                     break;
+                }
+                if let Some(first_day) = first_day {
+                    first_days.insert(cell.pos, first_day);
                 }
             }
             drop(cells);
             if !first_days.is_empty() {
                 let mut cells = book.worksheet_cells_reader(name).map_err(xlsx)?;
                 while let Some((row, column, style)) = cells.next_style_id().map_err(xlsx)? {
-                    let Some(days) = first_days.remove(&(row, column)) else {
+                    let Some((days, duration)) = first_days.remove(&(row, column)) else {
                         continue;
                     };
                     let format = (cells.styles().get(style))
                         .and_then(|style| style.number_format.as_ref())
-                        .map(|format| format.format_code.as_str());
+                        .map(|format| shown_by(&format.format_code, days));
                     let shows = match format {
-                        Some(format) if has_only_time(format) => Shows::Time,
-                        Some(_) => Shows::Date,
+                        Some(shows) => shows,
+                        None if duration => Shows::Time,
                         None => Shows::Either,
                     };
                     let line = row as usize + 1;
-                    let own = rows.rows.iter_mut().find(|row| row.line == line);
+                    // In the sheet's order, which is by line.
+                    let own = rows.rows.binary_search_by_key(&line, |row| row.line);
+                    let own = own.ok().and_then(|at| rows.rows.get_mut(at));
                     if let Some(cell) = own.and_then(|row| row.cells.get_mut(column as usize)) {
                         *cell = serial(days, shows, true);
+                    }
+                    if shows == Shows::Either {
+                        rows.warn(Oddity::DayOrTime, line, Some(column as usize));
                     }
                     if first_days.is_empty() {
                         break;
@@ -279,13 +281,7 @@ pub(super) fn read(book: &mut Book, name: &str, rows: &mut Rows) -> Result<(), R
             let mut cells = book.worksheet_cells_reader(name).map_err(xlsb)?;
             while let Some(cell) = cells.next_cell().map_err(xlsb)? {
                 let value: &DataRef = cell.get_value();
-                if put(
-                    rows,
-                    cell.get_position(),
-                    value.clone().into(),
-                    false,
-                    is_1904,
-                )? {
+                if put_without_format(rows, cell.get_position(), value.clone().into(), is_1904)? {
                     return Ok(());
                 }
             }
@@ -303,7 +299,7 @@ pub(super) fn read(book: &mut Book, name: &str, rows: &mut Rows) -> Result<(), R
             let start = range.start().unwrap_or_default();
             for (row, column, value) in range.used_cells() {
                 let at = (start.0 + row as u32, start.1 + column as u32);
-                if put(rows, at, value.clone(), false, is_1904)? {
+                if put_without_format(rows, at, value.clone(), is_1904)? {
                     return Ok(());
                 }
             }
@@ -325,6 +321,32 @@ pub(super) fn read(book: &mut Book, name: &str, rows: &mut Rows) -> Result<(), R
             Ok(())
         }
     })
+}
+
+/// The day or part of one, and whether it is a duration, of a date's cell that
+/// in a workbook that counts from 1904 is of its first day, or only a time.
+fn in_first_day(value: &Data) -> Option<(f64, bool)> {
+    match value {
+        Data::DateTime(moment) if (0. ..1.).contains(&moment.as_f64()) => {
+            Some((moment.as_f64(), moment.is_duration()))
+        }
+        _ => None,
+    }
+}
+
+/// As [`put`], for a file whose reader doesn't give the formats.
+fn put_without_format(
+    rows: &mut Rows,
+    (row, column): (u32, u32),
+    value: Data,
+    is_1904: bool,
+) -> Result<bool, Refused> {
+    let unknown = is_1904 && matches!(in_first_day(&value), Some((_, false)));
+    let enough = put(rows, (row, column), value, false, is_1904)?;
+    if unknown && !enough {
+        rows.warn(Oddity::DayOrTime, row as usize + 1, Some(column as usize));
+    }
+    Ok(enough)
 }
 
 /// Whether there are already rows enough.
@@ -419,36 +441,68 @@ enum Shows {
     Time,
     /// With its time or without it.
     Date,
-    /// The file's reader says that it has a date's format, not which.
+    /// A date's format, but not which.
     Either,
 }
 
-/// Whether a date's format shows an hour, or a part of one, and no day.
-fn has_only_time(format: &str) -> bool {
-    let (mut clock, mut day) = (false, false);
-    let mut quoted = false;
+/// What a format shows of `days`, less than one: it can have a section for what
+/// is over zero, another for what is under and another for zero. One without
+/// anything of a date, as a `"-"`, says nothing: it is as the ones over zero.
+fn shown_by(format: &str, days: f64) -> Shows {
+    let mut sections = vec![String::new()];
     let mut all = format.chars();
     while let Some(c) = all.next() {
-        match c.to_ascii_lowercase() {
-            '"' => quoted = !quoted,
-            _ if quoted => {}
-            '\\' | '_' | '*' => _ = all.next(),
-            // `[Red]`, `[$-409]`; `[h]` is a duration, which was told before.
-            '[' => _ = all.find(|c| *c == ']'),
-            // The rest is for numbers below zero.
-            ';' => break,
-            'h' | 's' => clock = true,
-            'd' | 'y' | 'b' | 'e' | 'g' => day = true,
-            _ => {}
+        let own = match c.to_ascii_lowercase() {
+            '"' => {
+                _ = all.find(|c| *c == '"');
+                continue;
+            }
+            '\\' | '_' | '*' => {
+                _ = all.next();
+                continue;
+            }
+            '[' => {
+                let inside: String = all.by_ref().take_while(|c| *c != ']').collect();
+                // `[<0.5]`: the sections are for what it says.
+                if inside.starts_with(['<', '>', '=']) {
+                    return Shows::Either;
+                }
+                // A duration's `[h]`; not `[Red]` or `[$-409]`.
+                let duration = !inside.is_empty() && inside.chars().all(|c| "hHmMsS".contains(c));
+                match duration {
+                    true => 'h',
+                    false => continue,
+                }
+            }
+            ';' => {
+                sections.push(String::new());
+                continue;
+            }
+            c => c,
+        };
+        if let Some(section) = sections.last_mut() {
+            section.push(own);
         }
     }
-    clock && !day
+    let shows = |section: &str| {
+        let section = section.replace("general", "").replace("am/pm", "");
+        if section.contains(['d', 'y', 'b', 'e', 'g']) || section.contains("aaa") {
+            Some(Shows::Date)
+        } else if section.contains(['h', 's']) {
+            Some(Shows::Time)
+        } else {
+            section.contains('m').then_some(Shows::Date)
+        }
+    };
+    let zero = sections.get(2).filter(|_| days == 0.);
+    let own = zero.and_then(|section| shows(section));
+    own.or_else(|| shows(&sections[0])).unwrap_or(Shows::Either)
 }
 
 /// A date and time as a spreadsheet counts it, in days, to the millisecond:
 /// its own precision. Less than a day is a time unless its format shows the
-/// day, which in a workbook that counts from 1904 is its first one; there, a
-/// whole 0 whose format isn't known is that day too.
+/// day, which in a workbook that counts from 1904 is its first one; there, when
+/// the format isn't known, it stays as the number it is.
 fn serial(days: f64, shows: Shows, is_1904: bool) -> Cell {
     // Up to 9999-12-31.
     let most = if is_1904 { 2_957_003. } else { 2_958_465. };
@@ -458,8 +512,10 @@ fn serial(days: f64, shows: Shows, is_1904: bool) -> Cell {
     }
     let milliseconds = milliseconds as i64;
     let (day, rest) = (milliseconds / DAY, milliseconds % DAY);
-    let first = is_1904 && (shows == Shows::Date || shows == Shows::Either && rest == 0);
-    if shows == Shows::Time || day == 0 && !first {
+    if day == 0 && is_1904 && shows == Shows::Either {
+        return Cell::Number(days);
+    }
+    if shows == Shows::Time || day == 0 && !is_1904 {
         return time(milliseconds);
     }
     let first = match (is_1904, day) {

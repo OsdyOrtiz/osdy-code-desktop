@@ -4,7 +4,7 @@
 //! are here too.
 
 use super::results::ResultSet;
-use super::tokens::{Kind, statement_starts, tokens};
+use super::tokens::{Kind, pieces};
 use super::{ident, literal, qualified};
 
 /// The field a script can't be written without: empty, or not valid.
@@ -586,18 +586,30 @@ fn reopen_script(database: &str) -> String {
     )
 }
 
-/// The database a batch has to leave in use: its last `USE`'s.
-pub fn database_used(batch: &str) -> Option<String> {
-    let tokens = tokens(batch);
-    let starts = statement_starts(&tokens);
-    let mut uses = starts.iter().rev().filter(|at| tokens[**at].is("USE"));
-    let name = tokens.get(uses.next()? + 1)?;
-    let inside = || &name.text[1..name.text.len() - 1];
-    Some(match (name.kind, name.text.as_bytes()[0]) {
-        (Kind::Quoted, b'[') => inside().replace("]]", "]"),
-        (Kind::Quoted, _) => inside().replace("\"\"", "\""),
-        (Kind::Word, _) => name.text.to_owned(),
-        _ => return None,
+/// Whether a batch goes to another database, or tried to: also when it is badly
+/// written, as the server then ran nothing of it.
+pub fn changes_database(batch: &str) -> bool {
+    let pieces = pieces(batch);
+    // A missing quote turns what is text and what isn't inside out.
+    let broken = pieces.iter().any(|piece| {
+        let next = batch[piece.end()..].chars().next();
+        let glued = next.is_some_and(char::is_alphanumeric);
+        let open = !piece.closed() && !piece.text.starts_with("--");
+        open || piece.kind == Kind::Text && glued
+    });
+    if broken {
+        let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
+        let mut words = batch.split(|c| !is_word(c));
+        return words.any(|word| word.eq_ignore_ascii_case("USE"));
+    }
+    let is_symbol = |at: usize, symbol| pieces.get(at).is_some_and(|piece| piece.symbol(symbol));
+    let is_word = |at: usize, word| pieces.get(at).is_some_and(|piece| piece.is(word));
+    (0..pieces.len()).any(|at| {
+        // `OPTION (USE HINT('a'), USE PLAN N'…')`, and a column of a table.
+        let hint = is_word(at + 1, "HINT") && is_symbol(at + 2, "(")
+            || is_word(at + 1, "PLAN") && at > 0 && !is_symbol(at - 1, ";");
+        let column = at > 0 && is_symbol(at - 1, ".");
+        pieces[at].is("USE") && !hint && !column
     })
 }
 
@@ -1905,18 +1917,37 @@ ORDER BY s.login_name, s.session_id;"
     }
 
     #[test]
-    fn a_batch_says_the_database_it_leaves_in_use() {
-        for (batch, database) in [
-            ("USE [a]]b]", Some("a]b")),
-            ("use Ventas;", Some("Ventas")),
-            ("-- x\nUSE \"a b\" SELECT 1", Some("a b")),
-            ("USE a\nUSE b", Some("b")),
-            ("SELECT 1", None),
-            ("SELECT 'USE a' -- USE b", None),
-            ("SELECT * FROM t OPTION (USE HINT('a'))", None),
-            ("USE", None),
+    fn a_batch_that_goes_to_a_database_is_known_however_it_is_written() {
+        for batch in [
+            "USE [a]]b]",
+            "use Ventas;",
+            "-- x\nUSE \"a b\" SELECT 1",
+            "SELECT 1 USE b",
+            "IF 1 = 1 USE a",
+            "USE",
+            "USE 'x'",
+            "USE [",
+            "USE [é",
+            "USE N'x'",
+            "USE hint",
+            "SELECT (1 USE a",
+            // The missing quote hides it.
+            "PRINT 'a; USE b",
+            "PRINT 'it's' + 'a'; USE b; PRINT 'c'",
+            "/* a\nUSE b",
         ] {
-            assert_eq!(database_used(batch).as_deref(), database, "{batch}");
+            assert!(changes_database(batch), "{batch}");
+        }
+        for batch in [
+            "",
+            "SELECT 1",
+            "SELECT 'USE a', [use], \"use\" -- USE b\n/* USE c */",
+            "SELECT * FROM t OPTION (USE HINT('a'), USE PLAN N'<a/>')",
+            "SELECT a.use FROM a",
+            "SELECT @use, #use, used",
+            "SELECT 'a",
+        ] {
+            assert!(!changes_database(batch), "{batch}");
         }
     }
 }

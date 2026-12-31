@@ -463,6 +463,8 @@ fn a_script_without_data_that_was_asked_for_is_not_called_whole(cx: &mut TestApp
     click(cx, "database-dump-row-1");
     generate(cx, &folder(&temp).join("copia.sql"));
     played.answer(cx, "sql_expression_dependencies", Ok(set(&[])));
+    let sure: &[&str] = &["1", "NULL", "NULL"];
+    played.answer(cx, "security_predicates", Ok(set(&[sure])));
     let variant: &[&str] = &["v", "sql_variant", "0", "0", "0", "0", "0", "NULL", "NULL"];
     played.answer(cx, "is_masked", Ok(set(&[ID, variant])));
     played.answer(cx, "sys.default_constraints", Ok(set(&[])));
@@ -538,6 +540,10 @@ fn masked_values_are_in_view_apart(cx: &mut TestAppContext) {
     give(cx, &to, rows(0, 1));
     whole(cx, &to, 1);
     assert!(drawn(cx, "database-dump-masked") && drawn(cx, "database-dump-tables"));
+    assert!(
+        drawn(cx, "database-dump-lacking"),
+        "the mask isn't the data"
+    );
     // Nothing is missing: they are there, with a mask.
     assert!(!drawn(cx, "database-dump-left-out"));
 }
@@ -578,6 +584,18 @@ fn what_is_left_out_is_said_in_the_apps_language() {
         (
             LeftOutWhy::NoData(kind(None)),
             "Los datos de [t]: [c] es de un tipo propio, que no se puede escribir completo",
+        ),
+        (
+            LeftOutWhy::NoData(NoData::Masked(vec!["[a]".into(), "[b]".into()])),
+            "Los datos de [t]: este inicio de sesión solo lee la máscara de [a], [b], no los valores reales",
+        ),
+        (
+            LeftOutWhy::NoData(NoData::Filtered),
+            "Los datos de [t]: una directiva de seguridad puede ocultar algunas de sus filas",
+        ),
+        (
+            LeftOutWhy::NoData(NoData::MaybeFiltered),
+            "Los datos de [t]: sin VIEW DEFINITION en la base de datos, no se sabe si una directiva de seguridad oculta filas",
         ),
         (
             LeftOutWhy::Masked(vec!["[a]".into(), "[b]".into()]),
