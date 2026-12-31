@@ -40,6 +40,10 @@ impl SessionView {
         if text.is_empty() && !images && !files {
             return;
         }
+        if let Some(refusal) = self.refusal(&text, shell) {
+            self.warn(refusal.into(), window, cx);
+            return;
+        }
         if shell && (!self.attachments.is_empty() || !self.files.is_empty()) {
             // A shell command carries no attachments; nothing would show them.
             self.warn(t(SHELL_ATTACHMENTS).into(), window, cx);
@@ -199,6 +203,9 @@ impl SessionView {
     /// Pi's TUI convention: `!cmd` runs and shares output, `!!cmd` keeps it
     /// out of context. `command` is what follows the first `!`.
     fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
+        if let Some(refusal) = self.refusal(command, true) {
+            return self.note(refusal.into(), cx);
+        }
         let (command, exclude) = match command.strip_prefix('!') {
             Some(rest) => (rest.trim().to_string(), true),
             None => (command.trim().to_string(), false),
@@ -231,6 +238,9 @@ impl SessionView {
     /// Run a slash command the way typing it would: built-ins and natively
     /// shown commands run here, the rest goes to Pi.
     pub fn run_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(refusal) = self.refusal(&text, false) {
+            return self.note(refusal.into(), cx);
+        }
         if !self.intercept(&text, cx) {
             self.send_prompt(text, cx);
         }
@@ -502,6 +512,10 @@ impl SessionView {
     ) {
         if images.is_empty() && paths.is_empty() {
             return;
+        }
+        if self.isolated.is_some() {
+            let text = "This assistant can't open files or images: paste the text.";
+            return self.warn(t(text).into(), window, cx);
         }
         let state = self.composer.read(cx);
         let original = state.value();

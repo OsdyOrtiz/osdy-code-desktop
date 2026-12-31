@@ -832,6 +832,7 @@ impl SessionView {
         // When the legacy limit chips are on the activity line, the plan
         // chip has nothing to add: one number, never the same percent twice.
         let legacy_chips_shown = !collapse && !self.extension.rate_limits.is_empty();
+        let isolated = self.isolated.is_some();
         let attach = Button::new("attach")
             .ghost()
             .xsmall()
@@ -840,17 +841,20 @@ impl SessionView {
             .tooltip(t("Attach files or images (or paste / drop them)"))
             .disabled(!ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
+        let attach = (!isolated).then_some(attach);
         // The profile, model, effort and plan chips every style keeps together.
         let controls = h_flex()
             .min_w_0()
             .flex_shrink(1.)
             .gap_1p5()
             .items_center()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .child(self.render_profile_picker(narrow, cx)),
-            )
+            .when(!isolated, |this| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .child(self.render_profile_picker(narrow, cx)),
+                )
+            })
             .child(
                 div()
                     .min_w_0()
@@ -944,7 +948,7 @@ impl SessionView {
                             .child(text)
                             .child(
                                 row()
-                                    .child(attach)
+                                    .children(attach)
                                     .child(controls)
                                     .child(spacer())
                                     .children(ring)
@@ -975,7 +979,7 @@ impl SessionView {
                                 .mx_1()
                                 .bg(ui::border()),
                         )
-                        .child(attach)
+                        .children(attach)
                         .child(spacer())
                         .children(ring)
                         .children(usage)
@@ -1016,7 +1020,7 @@ impl SessionView {
                                 .child(paw_morph::still(ui::code_rems(12.), ActionKind::Other)),
                         )
                         .child(segment(div()).min_w_0().flex_shrink(1.).child(controls))
-                        .child(segment(div()).px_1().child(attach))
+                        .child(segment(div()).px_1().children(attach))
                         .child(spacer())
                         .children(ring)
                         .children(usage.map(|usage| {
@@ -1079,7 +1083,7 @@ impl SessionView {
                         // Attach and send sit centered on the last line of
                         // text: each in a box as tall as one line with the
                         // text area's padding.
-                        .child(on_text_line(attach))
+                        .children(attach.map(on_text_line))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -1119,7 +1123,7 @@ impl SessionView {
                     .child(
                         row()
                             .px_0p5()
-                            .child(attach)
+                            .children(attach)
                             .child(spacer())
                             .children(ring)
                             .children(usage)

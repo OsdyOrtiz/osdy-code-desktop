@@ -1,0 +1,228 @@
+//! Answering the assistant's calls on the server's view shown: reading it, and
+//! writing in its editor. Nothing here can run a script.
+
+use std::ops::Range;
+
+use gentle_core::sql::agent::{self, Answered, Known, Mode, Request, Run, Screen, Write};
+use gentle_core::sql::edit::Edit;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::*;
+
+use super::shares::{Place, Shares};
+use crate::features::database::library;
+use crate::features::database::names::Names;
+use crate::features::database::query::Query;
+use crate::features::database::view::{DatabaseView, Link};
+use crate::shared::i18n::t;
+use crate::shared::ui;
+
+/// The query the assistant last read, as it was: what it writes is for that.
+pub(super) struct Seen {
+    query: Place,
+    script: String,
+    selection: Range<usize>,
+}
+
+const NO_QUERY: &str = "The person is on the page of connections, so there is no editor to write in. Nothing was written.";
+const UNREAD: &str =
+    "Call db_screen first: you haven't read the query that is shown. Nothing was written.";
+const MOVED: &str = "The person moved to another query since you read the screen. Nothing was written. Call db_screen again.";
+const EDITED: &str = "The person changed the script or its selection since you read it. Nothing was written. Call db_screen again.";
+
+/// The shown query, unless the connections cover it.
+pub(super) fn shown(view: &Entity<DatabaseView>, cx: &App) -> Option<Place> {
+    let of = view.read(cx);
+    (!of.picking).then(|| (view.entity_id(), of.query().id))
+}
+
+/// `None` before its first run.
+fn last_run(place: Place, query: &Query, shares: &Shares) -> Option<Run> {
+    let results = &query.results;
+    let running = query.run.as_ref().filter(|run| !run.is_switching());
+    let (outcome, elapsed) = match (running, &results.finished) {
+        (Some(run), _) => (None, run.started.elapsed()),
+        (None, Some(finished)) => (Some(library::outcome(finished, results)), finished.elapsed),
+        (None, None) => return None,
+    };
+    let answered = results.sets.iter().map(|set| Answered {
+        columns: set.columns.clone(),
+        total: set.total,
+        kept: set.rows.len(),
+        shared: shares.rows(place, set),
+    });
+    Some(Run {
+        outcome,
+        elapsed,
+        results: answered.collect(),
+        messages: results.messages.len(),
+        shared_messages: shares.messages(place, results),
+    })
+}
+
+pub(super) fn answer(
+    view: &Entity<DatabaseView>,
+    request: Request,
+    shares: &Shares,
+    seen: &mut Option<Seen>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<String, String> {
+    match request {
+        Request::Screen => Ok(read(view, shares, seen, cx).text()),
+        Request::Schema(lookup) => {
+            let view = view.read(cx);
+            let database = view.query().database.as_deref().unwrap_or_default();
+            let known = match view.names(database) {
+                None => Known::Unasked,
+                Some(Names::Loading) => Known::Loading,
+                Some(Names::Failed) => Known::Failed,
+                Some(Names::Ready { schema, truncated }) => Known::Ready {
+                    schema,
+                    truncated: *truncated,
+                },
+            };
+            agent::schema(database, known, &lookup)
+        }
+        Request::Write(write) => {
+            let Some(place) = shown(view, cx) else {
+                return Err(NO_QUERY.into());
+            };
+            match write.mode {
+                Mode::NewQuery => Ok(open(view, &write, seen, window, cx)),
+                _ => change(view, place, &write, seen, window, cx),
+            }
+        }
+    }
+}
+
+fn read(view: &Entity<DatabaseView>, shares: &Shares, seen: &mut Option<Seen>, cx: &App) -> Screen {
+    let place = shown(view, cx);
+    let view = view.read(cx);
+    let (connection, version) = match &view.link {
+        Link::On {
+            connection,
+            session,
+            ..
+        } => (Some(connection), Some(session.version.clone())),
+        _ => (view.connection.as_ref(), None),
+    };
+    let mut screen = Screen {
+        server: connection.map_or(String::new(), |c| c.title().to_owned()),
+        production: connection.is_some_and(|c| c.production),
+        version,
+        ..Screen::default()
+    };
+    *seen = None;
+    let Some(place) = place else {
+        return screen;
+    };
+    let query = view.query();
+    let editor = query.script.editor.read(cx);
+    let now = Seen {
+        query: place,
+        script: editor.text().to_string(),
+        selection: editor.selected_range(),
+    };
+    screen.database = query.database.clone();
+    screen.run = last_run(place, query, shares);
+    screen.others = (view.queries.iter())
+        .filter(|other| other.id != query.id)
+        .map(Query::name)
+        .collect();
+    screen.query = Some(agent::Query {
+        name: query.name(),
+        script: now.script.clone(),
+        selection: now.selection.clone(),
+    });
+    *seen = Some(now);
+    screen
+}
+
+/// Another query on the shown one's database, as the person's own New query.
+fn open(
+    view: &Entity<DatabaseView>,
+    write: &Write,
+    seen: &mut Option<Seen>,
+    window: &mut Window,
+    cx: &mut App,
+) -> String {
+    let sql = write.text();
+    // The person may be writing to the assistant.
+    let focused = window.focused(cx);
+    view.update(cx, |view, cx| view.new_query(window, cx));
+    if let Some(focused) = focused {
+        window.focus(&focused, cx);
+    }
+    let edit = Edit {
+        range: 0..0,
+        selection: 0..0,
+        text: sql,
+    };
+    let place = (view.entity_id(), view.read(cx).query().id);
+    put(view, place, edit, seen, window, cx);
+    let name = view.read(cx).query().name();
+    format!("Written in a new query, “{name}”, now shown. It hasn't run: the person decides.")
+}
+
+fn change(
+    view: &Entity<DatabaseView>,
+    place: Place,
+    write: &Write,
+    seen: &mut Option<Seen>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<String, String> {
+    let read = seen.as_ref().ok_or(UNREAD)?;
+    if read.query != place {
+        return Err(MOVED.into());
+    }
+    let editor = view.read(cx).query().script.editor.read(cx);
+    let (script, selection) = (editor.text().to_string(), editor.selected_range());
+    // What is there is replaced only if it is what the assistant read.
+    let same = script == read.script
+        && (write.mode != Mode::ReplaceSelection || selection == read.selection);
+    if write.mode.replaces() && !same {
+        return Err(EDITED.into());
+    }
+    let edit = write.edit(&script, selection)?;
+    let written = edit.selection.clone();
+    put(view, place, edit, seen, window, cx);
+
+    let query = view.read(cx).query();
+    let name = query.name();
+    let lines = agent::lines(&query.script.editor.read(cx).text().to_string(), &written);
+    if write.mode.replaces() {
+        let undo = ui::platform_shortcut("⌘Z", "Ctrl+Z");
+        let text =
+            t("The assistant changed the script of “{name}”. {undo} in the editor undoes it.")
+                .replace("{name}", &name)
+                .replace("{undo}", undo);
+        window.push_notification(Notification::info(text), cx);
+    }
+    Ok(format!(
+        "Written in “{name}”, {lines}, and left selected. It hasn't run: the person decides."
+    ))
+}
+
+/// One step of undo, left selected and in sight, in the query shown.
+fn put(
+    view: &Entity<DatabaseView>,
+    place: Place,
+    edit: Edit,
+    seen: &mut Option<Seen>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let editor = view.read(cx).query().script.editor.clone();
+    editor.update(cx, |editor, cx| {
+        editor.set_selected_range(edit.range, cx);
+        editor.replace(edit.text, window, cx);
+        editor.set_selected_range(edit.selection, cx);
+        *seen = Some(Seen {
+            query: place,
+            script: editor.text().to_string(),
+            selection: editor.selected_range(),
+        });
+    });
+}

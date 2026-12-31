@@ -279,7 +279,11 @@ impl SessionView {
                 gentle_core::remote::push::Kind::NeedsYou,
                 cx,
             );
-            let dialog = Dialog::new(request, &agent_id, expiry);
+            let mut dialog = Dialog::new(request, &agent_id, expiry);
+            if self.isolated.is_some() {
+                // Phones don't know this session.
+                dialog.wire = None;
+            }
             let wire = dialog.wire.clone();
             self.extension.dialogs.push_back(dialog);
             if let Some(dialog) = wire {
@@ -803,6 +807,10 @@ impl SessionView {
     }
 
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        // An isolated session's folder is the app's, not a project.
+        if self.isolated.is_some() {
+            return;
+        }
         self.git.seq += 1;
         self.git.at = Some(Instant::now());
         let seq = self.git.seq;

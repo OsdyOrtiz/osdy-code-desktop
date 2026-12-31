@@ -91,6 +91,8 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let waiting = self.live.pending.as_ref().filter(|p| !p.started);
+        // With only the app's tools there is nothing to allow or review.
+        let isolated = self.isolated.is_some();
         let since = self.turn_since();
         // A stop was asked for this very turn: say so until it ends.
         let stopping = since.is_some() && self.live.stopping == since;
@@ -282,8 +284,10 @@ impl SessionView {
             )
             // The review switch sits with the permission chip: both are this
             // workspace's rules for the agent (Gentle Shell `main`).
-            .when(!collapse, |this| this.children(self.render_review_chip(cx)))
-            .child(self.render_mode_picker(cx));
+            .when(!collapse && !isolated, |this| {
+                this.children(self.render_review_chip(cx))
+            })
+            .when(!isolated, |this| this.child(self.render_mode_picker(cx)));
 
         h_flex()
             .w_full()

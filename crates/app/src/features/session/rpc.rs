@@ -989,7 +989,10 @@ impl SessionView {
                         .flatten()
                         .filter_map(ModelInfo::parse)
                         .collect();
-                    if let Some(backend) = &this.runs_on {
+                    // An isolated session's list lacks the extensions' models.
+                    if let Some(backend) = &this.runs_on
+                        && this.isolated.is_none()
+                    {
                         super::known_models::remember(backend, &this.models.available, cx);
                     }
                 }
@@ -1764,6 +1767,10 @@ impl SessionView {
         cx: &mut Context<Self>,
         done: impl FnOnce(Result<(), String>, &mut App) + 'static,
     ) {
+        if self.isolated.is_some() {
+            // Its extension isn't there: the text would reach the model.
+            return done(Err("This session has no commands.".into()), cx);
+        }
         if self.process().is_none() {
             done(
                 // Invariant: the error also reaches an agent-authored page's
@@ -1933,7 +1940,7 @@ impl SessionView {
     /// yet starts in it.
     pub(super) fn sync_genui_mode(&mut self, cx: &mut Context<Self>) {
         let mode = crate::features::genui::mode::mode(cx);
-        if mode == self.genui_mode || self.process().is_none() {
+        if mode == self.genui_mode || self.process().is_none() || self.isolated.is_some() {
             return;
         }
         self.genui_mode = mode;

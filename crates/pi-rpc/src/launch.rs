@@ -91,6 +91,29 @@ pub struct LaunchSpec {
 }
 
 impl LaunchSpec {
+    /// The RPC launch in `cwd` of a session that has only `tools`, from
+    /// `extension`: without the app's instructions and extensions, the user's
+    /// extensions, MCP servers or skills. Its conversations stay in
+    /// `sessions`, out of Gentle Shell's own list. It fails rather than start
+    /// one that would load more.
+    pub fn isolated(
+        cwd: &Path,
+        tools: &[&str],
+        extension: &Path,
+        sessions: &Path,
+    ) -> Result<LaunchSpec> {
+        if !launcher_only(&extra_args()) {
+            return Err(anyhow!(
+                "GENTLE_SHELL_ARGS has options that could load more than this session's own tools."
+            ));
+        }
+        let launcher = resolve_launcher(cwd)?;
+        let path = search_path();
+        Ok(isolated_spec(
+            launcher, cwd, path, tools, extension, sessions,
+        ))
+    }
+
     /// `gentle-shell <sub…>` as this install runs it: the same program and
     /// the arguments that precede Pi's (launcher options from
     /// `GENTLE_SHELL_ARGS`, or a managed install's entry script), in `cwd`
@@ -215,16 +238,7 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 /// the child gets the same PATH so the launcher's `#!/usr/bin/env node`
 /// resolves. gentle-ai's managed install starts its own Node instead.
 pub fn resolve_backend(cwd: &Path) -> Result<LaunchSpec> {
-    let launcher = match chosen_launcher() {
-        Some(launcher) => launcher,
-        None => find_on_path(|path| which::which_in("gentle-shell", Some(path), cwd).ok())
-            .ok_or_else(|| {
-                anyhow!(
-                    "gentle-shell was not found on your PATH.\n\
-                     Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
-                )
-            })?,
-    };
+    let launcher = resolve_launcher(cwd)?;
     let path = search_path();
     let prompt = SYSTEM_PROMPT
         .lock()
@@ -238,6 +252,61 @@ pub fn resolve_backend(cwd: &Path) -> Result<LaunchSpec> {
         prompt.as_deref(),
         &extensions,
     ))
+}
+
+fn resolve_launcher(cwd: &Path) -> Result<PathBuf> {
+    match chosen_launcher() {
+        Some(launcher) => Ok(launcher),
+        None => find_on_path(|path| which::which_in("gentle-shell", Some(path), cwd).ok())
+            .ok_or_else(|| {
+                anyhow!(
+                    "gentle-shell was not found on your PATH.\n\
+                     Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
+                )
+            }),
+    }
+}
+
+/// Whether `args` are only options of the launcher, not Pi's.
+fn launcher_only(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let known = match arg.as_str() {
+            "--link" | "--isolated" => true,
+            "--home" => args.next().is_some(),
+            other => other.starts_with("--home="),
+        };
+        if !known {
+            return false;
+        }
+    }
+    true
+}
+
+/// See [`LaunchSpec::isolated`].
+fn isolated_spec(
+    launcher: PathBuf,
+    cwd: &Path,
+    path: OsString,
+    tools: &[&str],
+    extension: &Path,
+    sessions: &Path,
+) -> LaunchSpec {
+    let mut spec = launch_spec(launcher, cwd, path, None, &[]);
+    spec.args.extend(
+        ["--no-extensions", "--no-mcp", "--no-skills", "--tools"]
+            .into_iter()
+            .map(str::to_string),
+    );
+    spec.args.push(tools.join(","));
+    for (flag, path) in [("--extension", extension), ("--session-dir", sessions)] {
+        spec.args.push(flag.to_string());
+        spec.args.push(path.to_string_lossy().into_owned());
+    }
+    // It turns on questions and helpers, which this session doesn't have.
+    spec.env
+        .retain(|(key, _)| key != "GENTLE_SHELL_INTERACTIVE_HOST");
+    spec
 }
 
 /// The RPC launch of `gentle-shell` in another environment (a WSL distro, a
@@ -1411,6 +1480,91 @@ mod tests {
         assert_eq!(split_args("--home='/a b'"), ["--home=/a b"]);
         assert_eq!(split_args(r#"--x """#), ["--x", ""]);
         assert!(split_args("   ").is_empty());
+    }
+
+    /// What an ordinary tab starts with, written out: isolated sessions share
+    /// its code and must not change it.
+    #[test]
+    fn an_isolated_launch_has_its_tools_only_and_an_ordinary_one_stays_the_same() {
+        let launcher = PathBuf::from("/opt/gs/gentle-shell");
+        let ordinary = launch_spec(
+            launcher.clone(),
+            Path::new("/w"),
+            "/usr/bin".into(),
+            Some(Path::new("/app/prompt.md")),
+            &["/app/a.ts".into(), "/app/b.ts".into()],
+        );
+        assert_eq!(
+            ordinary.args,
+            [
+                "--mode",
+                "rpc",
+                "--append-system-prompt",
+                "/app/prompt.md",
+                "--extension",
+                "/app/a.ts",
+                "--extension",
+                "/app/b.ts"
+            ]
+        );
+        assert_eq!(
+            ordinary.env,
+            [
+                ("GENTLE_SHELL_INTERACTIVE_HOST".to_string(), "1".into()),
+                ("PATH".to_string(), "/usr/bin".into())
+            ]
+        );
+        assert_eq!(
+            (ordinary.program, ordinary.cwd),
+            (launcher.clone(), "/w".into())
+        );
+
+        let isolated = isolated_spec(
+            launcher.clone(),
+            Path::new("/data/chat"),
+            "/usr/bin".into(),
+            &["one", "two"],
+            Path::new("/app/only.ts"),
+            Path::new("/data/chat/sessions"),
+        );
+        assert_eq!(
+            isolated.args,
+            [
+                "--mode",
+                "rpc",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+                "--tools",
+                "one,two",
+                "--extension",
+                "/app/only.ts",
+                "--session-dir",
+                "/data/chat/sessions"
+            ]
+        );
+        assert_eq!(isolated.env, [("PATH".to_string(), "/usr/bin".into())]);
+        assert_eq!(
+            (isolated.program, isolated.cwd),
+            (launcher, "/data/chat".into())
+        );
+    }
+
+    /// `GENTLE_SHELL_ARGS` goes before our flags and could load anything.
+    #[test]
+    fn launcher_options_that_could_load_more_stop_an_isolated_launch() {
+        for extra in ["", "--link", "--isolated", "--home /h", "--home=/h --link"] {
+            assert!(launcher_only(&split_args(extra)), "{extra}");
+        }
+        for extra in [
+            "-e /x.ts",
+            "--extension=/x.ts",
+            "--home",
+            "--tools bash",
+            "x",
+        ] {
+            assert!(!launcher_only(&split_args(extra)), "{extra}");
+        }
     }
 
     /// A backend's one-shot run keeps its PATH and the tab's variables but

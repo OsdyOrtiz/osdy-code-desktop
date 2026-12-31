@@ -1,0 +1,472 @@
+//! The assistant over a screen whose server the test plays: its tools' calls
+//! are left in the mailbox as its extension leaves them, and its session never
+//! starts.
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gentle_core::sql::agent::PROMPT;
+use gpui_kit::component::WindowExt as _;
+// Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
+use gpui_kit::{
+    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+    TestAppContext, VisualTestContext, Window, div, px, size,
+};
+use serde_json::{Value, json};
+
+use super::{DatabaseAgent, MAILBOX_ENV, POLL, extension, install, is_own, sessions};
+use crate::features::database::driver::{Driver, Event};
+use crate::features::database::names::tests::tell_names;
+use crate::features::database::query::tests::{Dialed, ended};
+use crate::features::database::screen::DatabaseScreen;
+use crate::features::database::tests::{
+    Server, Temp, click, disconnect, error, run, screen, set, text, write,
+};
+use crate::features::database::view::DatabaseView;
+use crate::features::session::SessionEvent;
+use crate::features::workspaces::SavedDatabase;
+
+/// The window: the screen with the assistant over it, as its owner has them.
+struct Host {
+    screen: Entity<DatabaseScreen>,
+    agent: Entity<DatabaseAgent>,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .size_full()
+            .child(self.screen.clone())
+            .child(self.agent.clone())
+    }
+}
+
+struct Desk {
+    agent: Entity<DatabaseAgent>,
+    view: Entity<DatabaseView>,
+    server: Server,
+    dialed: Dialed,
+    calls: std::cell::Cell<u32>,
+}
+
+impl Desk {
+    /// Signed in, with the assistant open.
+    fn open<'a>(cx: &'a mut TestAppContext, temp: &Temp) -> (Self, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::features::database::bind_keys(cx);
+            cx.set_reduce_motion(true);
+        });
+        let data = folder(temp);
+        let mut made = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let screen = screen(&data, &SavedDatabase::default(), window, cx);
+            let agent = cx.new(|_| DatabaseAgent::new(screen.downgrade(), window));
+            made = Some((screen.clone(), agent.clone()));
+            let host = cx.new(|_| Host { screen, agent });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let (screen, agent) = made.unwrap();
+        let view = cx.read(|cx| screen.read(cx).view());
+        let dialed = Dialed::default();
+        let dials = dialed.0.clone();
+        view.update(cx, |view, _| {
+            view.dial = Rc::new(move |connection, _| {
+                let (driver, sent) = Driver::recorded();
+                let (events, received) = async_channel::unbounded();
+                dials
+                    .borrow_mut()
+                    .push((connection, Server { sent, events }));
+                (driver, received)
+            });
+        });
+        let server = Server::connect(&view, cx, true);
+        agent.update_in(cx, |agent, window, cx| agent.start(&data, window, cx));
+        cx.run_until_parked();
+        let desk = Self {
+            agent,
+            view,
+            server,
+            dialed,
+            calls: Default::default(),
+        };
+        (desk, cx)
+    }
+
+    fn mailbox(&self, cx: &VisualTestContext) -> PathBuf {
+        self.agent.read_with(cx, |agent, _| {
+            agent.chat.as_ref().unwrap()._mailbox.dir().to_owned()
+        })
+    }
+
+    /// Leave a call without waiting; its name.
+    fn leave(&self, cx: &VisualTestContext, late: u64, tool: &str, params: Value) -> String {
+        self.calls.set(self.calls.get() + 1);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let at = now.as_millis() as u64 - late;
+        let id = format!("{at}-{:08x}", self.calls.get());
+        let call = json!({"tool": tool, "at": at, "params": params});
+        std::fs::write(
+            self.mailbox(cx).join(format!("{id}.req.json")),
+            call.to_string(),
+        )
+        .unwrap();
+        id
+    }
+
+    /// Everything the mailbox has for the call: what leaves the app.
+    fn read(&self, cx: &mut VisualTestContext, id: &str) -> Option<String> {
+        cx.executor().advance_clock(POLL);
+        cx.run_until_parked();
+        let file = self.mailbox(cx).join(format!("{id}.res.json"));
+        std::fs::read_to_string(file).ok()
+    }
+
+    fn ask(&self, cx: &mut VisualTestContext, tool: &str, params: Value) -> Result<String, String> {
+        let id = self.leave(cx, 0, tool, params);
+        let answer = self.read(cx, &id).expect("nobody answered");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let text = answer["text"].as_str().unwrap().to_owned();
+        if answer["ok"] == true {
+            Ok(text)
+        } else {
+            Err(text)
+        }
+    }
+
+    fn screen(&self, cx: &mut VisualTestContext) -> String {
+        self.ask(cx, "db_screen", json!({})).unwrap()
+    }
+
+    fn write(&self, cx: &mut VisualTestContext, mode: &str, sql: &str) -> Result<String, String> {
+        self.ask(cx, "db_write", json!({"mode": mode, "sql": sql}))
+    }
+
+    fn select(&self, cx: &mut VisualTestContext, range: std::ops::Range<usize>) {
+        self.view.update(cx, |view, cx| {
+            let editor = view.query().script.editor.clone();
+            editor.update(cx, |editor, cx| editor.set_selected_range(range, cx));
+        });
+    }
+}
+
+fn folder(temp: &Temp) -> PathBuf {
+    temp.connections().parent().unwrap().to_owned()
+}
+
+fn scripts(desk: &Desk, cx: &VisualTestContext) -> Vec<String> {
+    desk.view.read_with(cx, |view, cx| {
+        let queries = view.queries.iter();
+        queries
+            .map(|query| query.script.editor.read(cx).text().to_string())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn rows_and_messages_leave_only_when_shared_and_until_another_run(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    let runs = |cx: &mut VisualTestContext, value: &str| {
+        run(&desk.view, cx);
+        let mut said = error(0);
+        said.text = format!("Duplicate key (MSG{value})");
+        let events = [
+            Event::Result(set(&[value])),
+            Event::Message(said),
+            ended("ventas", true),
+        ];
+        desk.server.answer(cx, events);
+    };
+    write(&desk.view, cx, "SELECT name FROM clientes");
+    runs(cx, "SENTINEL");
+
+    let id = desk.leave(cx, 0, "db_screen", json!({}));
+    let raw = desk.read(cx, &id).unwrap();
+    assert!(!raw.contains("SENTINEL"), "{raw}");
+    let told = desk.screen(cx);
+    assert!(told.contains("Server: Ventas (PRODUCTION)"), "{told}");
+    assert!(told.contains("1| SELECT name FROM clientes"), "{told}");
+    assert!(told.contains("failed in 0.02 s with error 208"), "{told}");
+    assert!(told.contains("Result 1: 1 rows; columns: name"), "{told}");
+    // Nor in an error, whatever is asked.
+    let refused = desk.ask(cx, "db_screen", json!({"rows": true}));
+    assert!(!refused.unwrap_err().contains("SENTINEL"));
+
+    click(cx, "database-agent-share-result");
+    let told = desk.screen(cx);
+    assert!(told.contains("[\"SENTINEL\"]") && !told.contains("MSGSENTINEL"));
+    click(cx, "database-agent-share-messages");
+    let told = desk.screen(cx);
+    assert!(told.contains("Error 208, line 1: Duplicate key (MSGSENTINEL)"));
+    click(cx, "database-agent-stop-sharing");
+    assert!(!desk.screen(cx).contains("SENTINEL"));
+
+    // Another run is another result, even with the same rows and messages.
+    click(cx, "database-agent-share-result");
+    click(cx, "database-agent-share-messages");
+    assert!(desk.screen(cx).contains("MSGSENTINEL"));
+    runs(cx, "SENTINEL2");
+    assert!(!desk.screen(cx).contains("SENTINEL"));
+
+    // What another query shared isn't this one's.
+    click(cx, "database-agent-share-result");
+    assert!(desk.screen(cx).contains("SENTINEL2"));
+    click(cx, "database-new-query");
+    assert!(!desk.screen(cx).contains("SENTINEL"));
+}
+
+#[gpui_kit::test]
+fn it_writes_in_the_editor_one_step_at_a_time_and_runs_nothing(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (mut desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 1");
+    desk.screen(cx);
+    let told = desk.write(cx, "insert", "DELETE FROM a").unwrap();
+    assert!(told.contains("“Query 1”, line 2") && told.contains("hasn't run"));
+    assert_eq!(text(&desk.view, cx), "SELECT 1\nDELETE FROM a");
+
+    // What it wrote it knows: no need to read it again. The person is told.
+    let notes = |cx: &mut VisualTestContext| cx.update(|window, cx| window.notifications(cx).len());
+    assert_eq!(notes(cx), 0);
+    desk.write(cx, "replace_selection", "SELECT * FROM a")
+        .unwrap();
+    assert_eq!(text(&desk.view, cx), "SELECT 1\nSELECT * FROM a");
+    desk.write(cx, "replace_all", "SELECT 2").unwrap();
+    assert_eq!(text(&desk.view, cx), "SELECT 2");
+    assert_eq!(notes(cx), 2);
+    click(cx, "database-undo");
+    assert_eq!(text(&desk.view, cx), "SELECT 1\nSELECT * FROM a");
+    click(cx, "database-undo");
+    assert_eq!(text(&desk.view, cx), "SELECT 1\nDELETE FROM a");
+
+    // Another query, while the person goes on writing to the assistant.
+    let focused = |cx: &mut VisualTestContext| {
+        desk.agent.update_in(cx, |agent, window, cx| {
+            let composer = agent.chat.as_ref().unwrap().floating.session.read(cx);
+            gpui_kit::Focusable::focus_handle(composer.composer().read(cx), cx).is_focused(window)
+        })
+    };
+    desk.agent.update_in(cx, |agent, window, cx| {
+        agent.chat.as_ref().unwrap().floating.focus(window, cx);
+    });
+    let params = json!({"mode": "new_query", "sql": "SELECT 3", "title": "Three"});
+    let told = desk.ask(cx, "db_write", params).unwrap();
+    assert!(told.contains("“Query 2”"), "{told}");
+    assert_eq!(
+        scripts(&desk, cx),
+        ["SELECT 1\nDELETE FROM a", "-- Three\nSELECT 3"]
+    );
+    assert!(focused(cx));
+
+    assert_eq!(desk.server.ran(), None);
+    // The first is the explorer's.
+    for (_, server) in desk.dialed.0.borrow_mut().iter_mut().skip(1) {
+        assert_eq!(server.ran(), None);
+    }
+}
+
+#[gpui_kit::test]
+fn it_writes_only_in_the_query_it_read_and_over_what_it_read(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    write(&desk.view, cx, "SELECT 1");
+    let refused = |desk: &Desk, cx: &mut VisualTestContext, mode: &str, why: &str| {
+        let before = scripts(desk, cx);
+        let error = desk.write(cx, mode, "SELECT 2").unwrap_err();
+        assert!(error.contains(why), "{mode}: {error}");
+        assert_eq!(scripts(desk, cx), before);
+    };
+    refused(&desk, cx, "insert", "haven't read");
+
+    desk.screen(cx);
+    write(&desk.view, cx, "SELECT 1, 2");
+    refused(&desk, cx, "replace_all", "changed the script");
+    desk.select(cx, 0..6);
+    desk.screen(cx);
+    desk.select(cx, 7..8);
+    refused(
+        &desk,
+        cx,
+        "replace_selection",
+        "changed the script or its selection",
+    );
+
+    desk.screen(cx);
+    click(cx, "database-new-query");
+    for mode in ["insert", "replace_all"] {
+        refused(&desk, cx, mode, "moved to another query");
+    }
+    // Closed before the answer: the one shown instead isn't it.
+    desk.screen(cx);
+    desk.view.update_in(cx, |view, window, cx| {
+        view.close_query(view.query().id, window, cx);
+    });
+    refused(&desk, cx, "insert", "moved to another query");
+
+    desk.view.update(cx, |view, _| view.picking = true);
+    refused(&desk, cx, "new_query", "page of connections");
+    assert!(desk.screen(cx).contains("page of connections"));
+}
+
+#[gpui_kit::test]
+fn a_password_stays_in_the_editor(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    let script = "CREATE LOGIN a WITH PASSWORD = 'hunter2';";
+    write(&desk.view, cx, script);
+    let id = desk.leave(cx, 0, "db_screen", json!({}));
+    assert!(!desk.read(cx, &id).unwrap().contains("hunter2"));
+    let masked = "CREATE LOGIN a WITH PASSWORD = N'********';";
+    for (sql, why) in [(masked, "asterisks"), ("SELECT 1", "holds a password")] {
+        let error = desk.write(cx, "replace_all", sql).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(text(&desk.view, cx), script);
+    }
+}
+
+#[gpui_kit::test]
+fn calls_at_once_late_or_broken_are_each_answered_as_they_are(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    let first = desk.leave(cx, 1, "db_screen", json!({}));
+    let insert = json!({"mode": "insert", "sql": "SELECT 1"});
+    let second = desk.leave(cx, 0, "db_write", insert.clone());
+    let late = desk.leave(cx, 60_000, "db_write", insert);
+    let mailbox = desk.mailbox(cx);
+    let broken = "1700000000000-0000beef";
+    std::fs::write(mailbox.join(format!("{broken}.req.json")), "{\"tool\"").unwrap();
+    // A name of its own could name a file elsewhere.
+    std::fs::write(mailbox.join("x.req.json"), "{}").unwrap();
+
+    let answered = |answer: Option<String>, ok: bool| {
+        let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
+        assert_eq!(answer["ok"], ok, "{answer}");
+    };
+    answered(desk.read(cx, &first), true);
+    answered(desk.read(cx, &second), true);
+    answered(desk.read(cx, broken), false);
+    assert_eq!(desk.read(cx, &late), None, "the model was told it failed");
+    assert_eq!(text(&desk.view, cx), "SELECT 1", "written once");
+    assert!(mailbox.join("x.req.json").exists());
+    assert!(!mailbox.join("x.res.json").exists());
+
+    let run = desk.ask(cx, "bash", json!({"command": "ls"}));
+    assert!(run.unwrap_err().contains("There is no tool bash"));
+}
+
+#[gpui_kit::test]
+fn the_schema_is_the_shown_databases_and_says_when_it_is_not_there(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    let schema = |cx: &mut VisualTestContext| desk.ask(cx, "db_schema", json!({}));
+    assert!(schema(cx).unwrap_err().contains("still being read"));
+    tell_names(&desk.dialed, cx, "master", &[("clientes", &["id"])]);
+    let told = schema(cx).unwrap();
+    assert!(told.starts_with("Database master\n") && told.contains("clientes"));
+    disconnect(&desk.view, cx);
+    assert!(schema(cx).unwrap_err().contains("isn't connected"));
+}
+
+#[gpui_kit::test]
+fn the_card_hides_goes_to_a_window_and_ends_with_its_mailbox(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    let shown = |cx: &VisualTestContext| desk.agent.read_with(cx, |agent, _| agent.is_shown());
+    let session = desk.agent.read_with(cx, |agent, _| {
+        agent.chat.as_ref().unwrap().floating.session.clone()
+    });
+    assert!(shown(cx) && cx.debug_bounds("isolated-example-0").is_some());
+    click(cx, "database-agent-hide");
+    assert!(!shown(cx) && cx.debug_bounds("database-agent-card").is_none());
+    // Hidden, it goes on working.
+    desk.screen(cx);
+
+    desk.agent.update_in(cx, DatabaseAgent::toggle);
+    desk.agent.update_in(cx, DatabaseAgent::pop_out);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), 2);
+    assert!(cx.debug_bounds("database-agent-card").is_none() && shown(cx));
+    desk.screen(cx);
+    desk.agent.update_in(cx, DatabaseAgent::move_to_window);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
+    assert!(cx.debug_bounds("database-agent-card").is_some());
+    desk.agent.read_with(cx, |agent, _| {
+        assert!(agent.chat.as_ref().unwrap().floating.session == session);
+    });
+
+    let mailbox = desk.mailbox(cx);
+    assert!(mailbox.is_dir());
+    click(cx, "database-agent-close");
+    assert!(!shown(cx) && !mailbox.exists());
+    desk.agent
+        .read_with(cx, |agent, cx| assert_eq!(agent.conversation(cx), None));
+}
+
+#[gpui_kit::test]
+fn its_owner_hears_only_what_concerns_it(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (desk, cx) = Desk::open(cx, &temp);
+    let heard = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let tell = heard.clone();
+    let _listening = cx.update(|_, cx| {
+        cx.subscribe(&desk.agent, move |_, event, _| {
+            tell.borrow_mut().push(match event {
+                super::AgentEvent::Changed => "changed",
+                super::AgentEvent::OpenProviders => "providers",
+                super::AgentEvent::Notice { .. } => "notice",
+                super::AgentEvent::Alert(_) => "alert",
+            });
+        })
+    });
+    desk.agent.update(cx, |agent, cx| {
+        let session = agent.chat.as_ref().unwrap().floating.session.clone();
+        session.update(cx, |_, cx| {
+            cx.emit(SessionEvent::OpenProviders);
+            cx.emit(SessionEvent::OpenWeb("http://localhost".into()));
+            cx.emit(SessionEvent::NewInWorkspace);
+            cx.emit(SessionEvent::ChromeChanged);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(*heard.borrow(), ["providers", "changed"]);
+}
+
+#[test]
+fn its_files_are_its_own() {
+    let temp = Temp::new();
+    let data = folder(&temp);
+    let (home, isolated, mailbox) = install(&data).unwrap();
+    assert_eq!(isolated.tools, ["db_screen", "db_schema", "db_write"]);
+    assert_eq!(isolated.mailbox_env, MAILBOX_ENV);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(mailbox.dir()).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700);
+    }
+    let written = std::fs::read_to_string(&isolated.extension).unwrap();
+    assert_eq!(written, extension());
+    let line = written.lines().find(|l| l.starts_with("const PROMPT = "));
+    let prompt = line.unwrap().trim_start_matches("const PROMPT = ");
+    let prompt: String = serde_json::from_str(prompt.trim_end_matches(';')).unwrap();
+    assert_eq!(prompt, PROMPT);
+
+    let ours = sessions(&home).join("a.jsonl");
+    let other = data.join("b.jsonl");
+    for file in [&ours, &other] {
+        std::fs::write(file, "").unwrap();
+    }
+    assert!(is_own(&ours, &home));
+    for not in [other.as_path(), Path::new("/no/such.jsonl"), &home] {
+        assert!(!is_own(not, &home), "{}", not.display());
+    }
+
+    let left = mailbox.dir().to_owned();
+    drop(mailbox);
+    assert!(!left.exists());
+}
