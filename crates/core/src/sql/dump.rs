@@ -1,1 +1,677 @@
-//! Placeholder.
+//! A script of a database's objects, of its tables' rows, or of both, as
+//! Management Studio's "Generate Scripts".
+//!
+//! [`Dump`] says what to run and what to write, a piece at a time, and never
+//! has a table's rows whole. The rows are read by [`TableData`]'s own query,
+//! where the server gives every value in a form that loses nothing: texts and
+//! `float` as their bytes, dates in the ISO order.
+//!
+//! No value has a line break, a control character or a `$(` in the script:
+//! sqlcmd changes line breaks and replaces `$(names)` even inside quotes, a
+//! `GO` alone on a line ends a batch, and the server drops a `\` before a line
+//! break. What isn't a value (a name, a module's code) goes as it is.
+//!
+//! The file has to be UTF-8 with its mark (BOM), which Management Studio and
+//! sqlcmd need to read it right.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use super::catalog::{Kind, Node, Script, ScriptAs};
+use super::results::ResultSet;
+use super::table_script::{self, cell, flag, one_line, part, union};
+use super::{ident, literal, qualified};
+
+mod data;
+
+pub use data::{TableData, Unreadable, columns_query};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub database: String,
+    /// As the explorer has them; the ones chosen twice go once.
+    pub objects: Vec<Node>,
+    pub structure: bool,
+    /// Of the tables.
+    pub data: bool,
+    pub options: Options,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Drops what has the same names where the script runs, with its rows.
+    /// Only with the structure.
+    pub drop_existing: bool,
+    /// `USE [database]`; without it, the script runs wherever it is opened.
+    pub use_database: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            drop_existing: false,
+            use_database: true,
+        }
+    }
+}
+
+/// What the script says of where it comes from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Origin {
+    pub server: String,
+    /// With its time.
+    pub date: String,
+}
+
+/// A table's rows and size, to warn before a big one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Size {
+    pub schema: String,
+    pub name: String,
+    /// Near the real number: the server doesn't count them for this.
+    pub rows: u64,
+    /// Reserved, with its indexes.
+    pub bytes: u64,
+}
+
+/// What to do next to write the script.
+#[derive(Debug)]
+pub enum Step {
+    Write(String),
+    /// Run it and give its rows to [`Dump::answer`].
+    Query(String),
+    /// Run its [`select`](TableData::select), and write its header, its rows
+    /// as they come and its footer.
+    Rows(Box<TableData>),
+    End,
+}
+
+/// The last line of a whole script.
+const END: &str = "-- End of the script.";
+
+/// In the rows of [`Plan::query`], schema and name of what depends on another
+/// and of that other.
+const FROM: [usize; 2] = [1, 2];
+const TO: [usize; 2] = [3, 4];
+
+impl Plan {
+    /// What [`Dump::new`] has to know of the database.
+    pub fn query(&self) -> String {
+        let db = &ident(&self.database);
+        // A check or a default is part of its table.
+        let owner = "COALESCE(NULLIF(CASE WHEN r.type IN ('C', 'D') \
+                     THEN r.parent_object_id END, 0), r.object_id)";
+        union(&[
+            part(
+                "N'snapshot'",
+                "0",
+                "0",
+                &["CASE WHEN d.snapshot_isolation_state = 1 THEN 1 ELSE 0 END"],
+                format!(
+                    "FROM sys.databases AS d\nWHERE d.name = {}",
+                    literal(&self.database)
+                ),
+            ),
+            part(
+                "N'uses'",
+                "d.referencing_id",
+                "d.referenced_id",
+                &["s.name", "o.name", "ts.name", "t.name"],
+                format!(
+                    "FROM {db}.sys.sql_expression_dependencies AS d\n\
+                     JOIN {db}.sys.objects AS r ON r.object_id = d.referencing_id\n\
+                     JOIN {db}.sys.objects AS o ON o.object_id = {owner}\n\
+                     JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id\n\
+                     JOIN {db}.sys.objects AS t ON t.object_id = d.referenced_id\n\
+                     JOIN {db}.sys.schemas AS ts ON ts.schema_id = t.schema_id\n\
+                     WHERE d.referencing_class = 1 AND d.referenced_class = 1"
+                ),
+            ),
+            part(
+                "N'foreign'",
+                "f.object_id",
+                "0",
+                &[
+                    "s.name",
+                    "o.name",
+                    "ts.name",
+                    "t.name",
+                    "f.name",
+                    "f.is_disabled",
+                    "f.is_not_trusted",
+                ],
+                format!(
+                    "FROM {db}.sys.foreign_keys AS f\n\
+                     JOIN {db}.sys.objects AS o ON o.object_id = f.parent_object_id\n\
+                     JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id\n\
+                     JOIN {db}.sys.objects AS t ON t.object_id = f.referenced_object_id\n\
+                     JOIN {db}.sys.schemas AS ts ON ts.schema_id = t.schema_id"
+                ),
+            ),
+        ])
+    }
+
+    /// The chosen tables' rows and sizes, for [`parse_sizes`]; `None` without
+    /// tables.
+    pub fn sizes_query(&self) -> Option<String> {
+        let db = &ident(&self.database);
+        let tables = self.objects.iter().filter(|node| is_table(node));
+        let tables: Vec<_> = tables
+            .map(|node| format!("({}, {})", literal(&node.schema), literal(&node.name)))
+            .collect();
+        (!tables.is_empty()).then(|| {
+            format!(
+                "SELECT s.name AS schema_name, o.name AS name,\n\
+                 (SELECT SUM(p.rows) FROM {db}.sys.partitions AS p\n\
+                 WHERE p.object_id = o.object_id AND p.index_id IN (0, 1)) AS row_count,\n\
+                 (SELECT SUM(a.total_pages) * 8192 FROM {db}.sys.partitions AS p\n\
+                 JOIN {db}.sys.allocation_units AS a ON a.container_id = \
+                 CASE a.type WHEN 2 THEN p.partition_id ELSE p.hobt_id END\n\
+                 WHERE p.object_id = o.object_id) AS bytes\n\
+                 FROM {db}.sys.objects AS o\n\
+                 JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id\n\
+                 JOIN (VALUES {}) AS w (schema_name, name)\n\
+                 ON w.schema_name = s.name COLLATE Latin1_General_BIN2 \
+                 AND w.name = o.name COLLATE Latin1_General_BIN2\n\
+                 WHERE o.type = 'U'\nORDER BY s.name, o.name;",
+                tables.join(", ")
+            )
+        })
+    }
+}
+
+pub fn parse_sizes(rows: &ResultSet) -> Vec<Size> {
+    let rows = rows.rows.iter().filter_map(|row| {
+        let number = |at| cell(row, at)?.parse().ok();
+        Some(Size {
+            schema: cell(row, 0)?.into(),
+            name: cell(row, 1)?.into(),
+            rows: number(2).unwrap_or_default(),
+            bytes: number(3).unwrap_or_default(),
+        })
+    });
+    rows.collect()
+}
+
+fn is_table(node: &Node) -> bool {
+    node.kind() == Kind::Table
+}
+
+/// The script being written.
+#[derive(Debug)]
+pub struct Dump {
+    plan: Plan,
+    /// The objects, each once.
+    objects: Vec<Node>,
+    jobs: VecDeque<Job>,
+    /// Foreign keys and checks, for after the rows.
+    constraints: Vec<String>,
+    left_out: Vec<String>,
+    /// Tables whose `CREATE` couldn't be written.
+    missing: BTreeSet<usize>,
+    snapshot: bool,
+}
+
+#[derive(Debug)]
+enum Job {
+    Write(String),
+    Create(usize),
+    /// Asks for the table's columns, and then its rows are read.
+    Data(usize),
+    Rows(Box<TableData>),
+    Constraints,
+}
+
+/// A foreign key between two of the objects.
+struct Foreign<'a> {
+    from: usize,
+    to: usize,
+    name: &'a str,
+    disabled: bool,
+    untrusted: bool,
+}
+
+impl Dump {
+    /// `answer`: the rows of the plan's [`query`](Plan::query).
+    pub fn new(plan: Plan, answer: &ResultSet, origin: &Origin) -> Self {
+        let mut objects = plan.objects.clone();
+        objects.sort_by_cached_key(|node| (rank(node.kind()), node.key()));
+        objects.dedup_by_key(|node| node.key());
+        let allowed = |row: &Vec<_>| cell(row, 0) == Some("snapshot") && flag(row, 1);
+        let mut dump = Self {
+            snapshot: plan.data && answer.rows.iter().any(allowed),
+            plan,
+            objects,
+            jobs: VecDeque::new(),
+            constraints: Vec::new(),
+            left_out: Vec::new(),
+            missing: BTreeSet::new(),
+        };
+        dump.arrange(answer, origin);
+        dump
+    }
+
+    fn arrange(&mut self, answer: &ResultSet, origin: &Origin) {
+        let (uses, foreign) = self.links(answer);
+        let all = 0..self.objects.len();
+        let mut points_to = vec![Vec::new(); all.len()];
+        for key in &foreign {
+            points_to[key.from].push(key.to);
+        }
+        let tables = all.clone().filter(|at| is_table(&self.objects[*at]));
+        let tables = in_order(tables.collect(), &points_to);
+
+        self.write(self.header(origin));
+        if self.plan.structure {
+            // What the tables use goes with them.
+            let first = |at: &usize| rank(self.objects[*at].kind()) <= rank(Kind::Table);
+            let with_tables = in_order(all.clone().filter(first).collect(), &uses);
+            let mut order = in_order(with_tables.iter().copied().chain(all).collect(), &uses);
+            if self.plan.options.drop_existing {
+                self.write(self.drops(&order, &foreign));
+            }
+            if self.plan.data {
+                self.write(self.not_there(&tables));
+            }
+            self.write(self.schemas());
+            let rest = order.split_off(with_tables.len());
+            self.jobs.extend(order.into_iter().map(Job::Create));
+            if self.plan.data {
+                self.jobs.extend(tables.into_iter().map(Job::Data));
+            }
+            self.jobs.push_back(Job::Constraints);
+            self.jobs.extend(rest.into_iter().map(Job::Create));
+        } else {
+            let others = self.objects.iter().filter(|node| !is_table(node));
+            let others: Vec<_> = others.map(Node::sql_name).collect();
+            for name in others {
+                let comment = self.leave_out(&format!("{name} (only the data was asked for)"));
+                self.write(comment);
+            }
+            if self.plan.data {
+                let (off, on) = self.switches(&tables, &foreign);
+                self.write(off);
+                self.jobs.extend(tables.into_iter().map(Job::Data));
+                self.write(on);
+            }
+        }
+        self.write(format!("SET NOEXEC OFF;\nGO\n{END}\n"));
+    }
+
+    /// What each object uses of the others, and the foreign keys among them.
+    fn links<'a>(&self, answer: &'a ResultSet) -> (Vec<Vec<usize>>, Vec<Foreign<'a>>) {
+        // A type can have the name of a table.
+        let own = self.objects.iter().enumerate();
+        let own = own.filter(|(_, node)| node.kind() != Kind::Type);
+        let known: HashMap<_, _> = own
+            .map(|(at, node)| ((node.schema.as_str(), node.name.as_str()), at))
+            .collect();
+        let end = |row: &[Option<String>], [schema, name]: [usize; 2]| {
+            let named = (cell(row, schema)?, cell(row, name)?);
+            known.get(&named).copied()
+        };
+        let (mut uses, mut foreign) = (vec![Vec::new(); self.objects.len()], Vec::new());
+        for row in &answer.rows {
+            let (Some(from), Some(to)) = (end(row, FROM), end(row, TO)) else {
+                continue;
+            };
+            match (cell(row, 0), cell(row, 5)) {
+                (Some("uses"), _) => uses[from].push(to),
+                (Some("foreign"), Some(name)) => foreign.push(Foreign {
+                    from,
+                    to,
+                    name,
+                    disabled: flag(row, 6),
+                    untrusted: flag(row, 7),
+                }),
+                _ => {}
+            }
+        }
+        (uses, foreign)
+    }
+
+    fn header(&self, origin: &Origin) -> String {
+        let plan = &self.plan;
+        let what = match (plan.structure, plan.data) {
+            (true, true) => "Structure and data",
+            (true, false) => "Structure",
+            _ => "Data",
+        };
+        let mut text = format!(
+            "-- {what} of {} on {}, {}.\n\
+             -- It is whole only if its last line is \"{END}\"\n\
+             -- What couldn't be written is under \"Not scripted\" or \"Not here\".\n",
+            one_line(&ident(&plan.database)),
+            one_line(&origin.server),
+            one_line(&origin.date),
+        );
+        if plan.structure {
+            text.push_str(
+                "-- Never here: users, permissions, extended properties, triggers that weren't \
+                 chosen, and of a table\n-- its filegroups, compression, temporal history and \
+                 other storage options.\n-- A module renamed with sp_rename has its old name.\n",
+            );
+        }
+        if plan.data {
+            text.push_str(if self.snapshot {
+                "-- All the rows are of the same moment (SNAPSHOT isolation).\n"
+            } else {
+                "-- The tables were read one after the other, without stopping who writes: rows \
+                 changed meanwhile\n-- can be missing, repeated, or not match another table's.\n"
+            });
+            text.push_str(
+                "-- Rows and values are the ones the login could see: row-level security and \
+                 masks apply.\n",
+            );
+        }
+        if plan.data && !plan.structure {
+            text.push_str(
+                "-- It adds to what the tables have, and their triggers run. The rows these point \
+                 to in other tables must be there.\n",
+            );
+        }
+        text.push_str("-- With sqlcmd: -x, so that $(names) stay as they are.\n");
+        if plan.options.use_database {
+            text.push_str(&format!("USE {}\nGO\n", ident(&plan.database)));
+            text.push_str(&stop_if(
+                &format!("DB_NAME() <> {}", literal(&plan.database)),
+                "the database %s is not open here",
+                &plan.database,
+            ));
+        }
+        text.push_str(
+            "SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, \
+             QUOTED_IDENTIFIER ON;\nSET NUMERIC_ROUNDABORT OFF;\n\
+             SET NOCOUNT ON;\nSET XACT_ABORT ON;\nGO\n",
+        );
+        text
+    }
+
+    /// The last ones first, so that nothing is dropped while it is used.
+    fn drops(&self, order: &[usize], foreign: &[Foreign]) -> String {
+        let mut text = "-- What has these names here is dropped, with its rows.\n".to_owned();
+        for key in foreign.iter().filter(|key| key.from != key.to) {
+            let table = &self.objects[key.from];
+            text.push_str(&format!(
+                "IF OBJECT_ID({}, N'F') IS NOT NULL\n    ALTER TABLE {} DROP CONSTRAINT {}\nGO\n",
+                literal(&qualified(&table.schema, key.name)),
+                table.qualified(),
+                ident(key.name)
+            ));
+        }
+        for node in order.iter().rev().map(|at| &self.objects[*at]) {
+            let Script::Ready(drop) = node.script_for(ScriptAs::Drop) else {
+                continue;
+            };
+            let Some(drop) = drop.strip_prefix(&node.in_database("")) else {
+                continue;
+            };
+            let name = literal(&node.qualified());
+            let there = match node.kind() {
+                Kind::Type => format!("TYPE_ID({name}) IS NOT NULL"),
+                Kind::DatabaseTrigger => format!(
+                    "EXISTS (SELECT 1 FROM sys.triggers WHERE parent_class = 0 AND name = {})",
+                    literal(&node.name)
+                ),
+                _ => format!("OBJECT_ID({name}) IS NOT NULL"),
+            };
+            text.push_str(&format!("IF {there}\n    {drop}GO\n"));
+        }
+        text
+    }
+
+    /// Without it, the rows would be added to a table that already existed.
+    fn not_there(&self, tables: &[usize]) -> String {
+        let guards = tables.iter().map(|at| {
+            let name = self.objects[*at].qualified();
+            stop_if(
+                &format!("OBJECT_ID({}) IS NOT NULL", literal(&name)),
+                "%s already exists here",
+                &name,
+            )
+        });
+        guards.collect()
+    }
+
+    fn schemas(&self) -> String {
+        let names: BTreeSet<_> = self.objects.iter().map(|node| &*node.schema).collect();
+        let names = names
+            .into_iter()
+            .filter(|name| !matches!(*name, "" | "dbo"));
+        names
+            .map(|name| {
+                format!(
+                    "IF SCHEMA_ID({}) IS NULL\n    EXEC({});\nGO\n",
+                    literal(name),
+                    literal(&format!("CREATE SCHEMA {}", ident(name)))
+                )
+            })
+            .collect()
+    }
+
+    /// For tables that exist: what turns off and on again the foreign keys
+    /// that no order of the tables satisfies, as a table's to itself.
+    fn switches(&self, order: &[usize], foreign: &[Foreign]) -> (String, String) {
+        let place = |table| order.iter().position(|at| *at == table);
+        let (mut off, mut on) = (String::new(), String::new());
+        for key in foreign.iter().filter(|key| !key.disabled) {
+            if place(key.to) < place(key.from) {
+                continue;
+            }
+            let (table, name) = (self.objects[key.from].qualified(), ident(key.name));
+            off.push_str(&format!(
+                "ALTER TABLE {table} NOCHECK CONSTRAINT {name};\nGO\n"
+            ));
+            let check = if key.untrusted { "NOCHECK" } else { "CHECK" };
+            on.push_str(&format!(
+                "ALTER TABLE {table} WITH {check} CHECK CONSTRAINT {name};\nGO\n"
+            ));
+        }
+        if !off.is_empty() {
+            off.insert_str(
+                0,
+                "-- Off while the rows load, as some point to later ones, and on again at the \
+                 end.\n",
+            );
+        }
+        (off, on)
+    }
+
+    fn write(&mut self, text: String) {
+        if !text.is_empty() {
+            self.jobs.push_back(Job::Write(text));
+        }
+    }
+
+    /// Its comment.
+    fn leave_out(&mut self, what: &str) -> String {
+        let what = one_line(what);
+        let comment = format!("-- Not scripted: {what}\n");
+        self.left_out.push(what);
+        comment
+    }
+
+    /// To run before the first [`Step::Rows`], in the session that reads them:
+    /// all the tables are then read as they are at the first one. It keeps
+    /// nobody from writing, though the server has to keep the old versions of
+    /// what changes meanwhile. Empty when the database doesn't allow it: the
+    /// other ways to the same moment make everyone wait, so none is used.
+    pub fn before(&self) -> &'static str {
+        if self.snapshot {
+            "SET TRANSACTION ISOLATION LEVEL SNAPSHOT;\nBEGIN TRANSACTION;"
+        } else {
+            ""
+        }
+    }
+
+    /// To run when it ends or stops.
+    pub fn after(&self) -> &'static str {
+        if self.snapshot {
+            "IF @@TRANCOUNT > 0 COMMIT TRANSACTION;\n\
+             SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"
+        } else {
+            ""
+        }
+    }
+
+    /// What isn't in the script so far, as its comments say.
+    pub fn left_out(&self) -> &[String] {
+        &self.left_out
+    }
+
+    /// The end of a script that is left halfway, after any of the texts it was
+    /// given: when it runs, it fails.
+    pub fn incomplete() -> &'static str {
+        "SET NOEXEC OFF;\nGO\n-- INCOMPLETE: writing this script stopped here.\n\
+         RAISERROR(N'This script is incomplete: it does not have everything that was asked for.', \
+         16, 1);\nGO\n"
+    }
+
+    /// What to do now. After a [`Step::Query`], the same until it is answered.
+    pub fn step(&mut self) -> Step {
+        while let Some(job) = self.jobs.pop_front() {
+            match job {
+                Job::Write(text) => return Step::Write(text),
+                Job::Rows(data) => return Step::Rows(data),
+                Job::Constraints => {
+                    let constraints = std::mem::take(&mut self.constraints);
+                    if !constraints.is_empty() {
+                        return Step::Write(batches(constraints));
+                    }
+                }
+                Job::Create(at) => {
+                    let node = &self.objects[at];
+                    if let Script::Definition(query) = node.script_for(ScriptAs::Create) {
+                        self.jobs.push_front(job);
+                        return Step::Query(query);
+                    }
+                    let what = format!("{} ({:?})", node.sql_name(), node.kind());
+                    return Step::Write(self.leave_out(&what));
+                }
+                Job::Data(at) if self.missing.contains(&at) => {}
+                Job::Data(at) => {
+                    let node = &self.objects[at];
+                    let query = columns_query(&self.plan.database, &node.schema, &node.name);
+                    self.jobs.push_front(job);
+                    return Step::Query(query);
+                }
+            }
+        }
+        Step::End
+    }
+
+    /// The rows of the last [`Step::Query`].
+    pub fn answer(&mut self, rows: &ResultSet) {
+        let next = match self.jobs.front() {
+            Some(Job::Create(at)) => {
+                let at = *at;
+                Job::Write(self.create(at, rows))
+            }
+            Some(Job::Data(at)) => {
+                let node = &self.objects[*at];
+                let (schema, name) = (&node.schema, &node.name);
+                let created = self.plan.structure;
+                match TableData::new(&self.plan.database, schema, name, rows, created) {
+                    Ok(data) => Job::Rows(Box::new(data)),
+                    Err(why) => {
+                        let what = format!("the data of {}: {why}", node.sql_name());
+                        Job::Write(self.leave_out(&what))
+                    }
+                }
+            }
+            _ => return,
+        };
+        self.jobs.pop_front();
+        self.jobs.push_front(next);
+    }
+
+    fn create(&mut self, at: usize, rows: &ResultSet) -> String {
+        const HIDDEN: &str = "encrypted, or this login may not see its definition";
+        let node = &self.objects[at];
+        let title = node.sql_name();
+        if is_table(node) {
+            let Some(parts) = table_script::parts(&node.schema, &node.name, rows) else {
+                self.missing.insert(at);
+                return self.leave_out(&format!("{title}: {HIDDEN}"));
+            };
+            let mut text = String::new();
+            for what in parts.skipped {
+                text.push_str(&self.leave_out(&format!("{title}: {what}")));
+            }
+            self.constraints.extend(parts.constraints);
+            text.push_str(&batches([parts.table].into_iter().chain(parts.indexes)));
+            return text;
+        }
+        let text = node.finish_as(ScriptAs::Create, rows);
+        let own = text.as_deref();
+        let Some(own) = own.and_then(|text| text.strip_prefix(&node.in_database(""))) else {
+            return self.leave_out(&format!("{title}: {HIDDEN}"));
+        };
+        let mut text = format!("{own}GO\n");
+        if node.detail == "disabled" {
+            let (name, on) = match node.parent.as_deref() {
+                Some(table) => (node.qualified(), table.qualified()),
+                None => (title, "DATABASE".into()),
+            };
+            text.push_str(&format!("DISABLE TRIGGER {name} ON {on};\nGO\n"));
+        }
+        text
+    }
+}
+
+/// The order they are created in. Triggers go after the rows, or they would
+/// run with them; the database's own after everything they watch.
+fn rank(kind: Kind) -> u8 {
+    match kind {
+        Kind::Type => 0,
+        Kind::Sequence => 1,
+        Kind::Synonym => 2,
+        Kind::Table => 3,
+        Kind::Trigger => 5,
+        Kind::DatabaseTrigger => 6,
+        _ => 4,
+    }
+}
+
+/// `wanted` and what they need, each once and after what it needs. In a cycle
+/// one goes before.
+fn in_order(wanted: Vec<usize>, needs: &[Vec<usize>]) -> Vec<usize> {
+    let mut seen = vec![false; needs.len()];
+    let mut order = Vec::new();
+    for first in wanted {
+        // Not by recursion: a chain can be as long as the database.
+        let mut open = Vec::new();
+        if !std::mem::replace(&mut seen[first], true) {
+            open.push((first, needs[first].iter()));
+        }
+        while let Some((at, rest)) = open.last_mut() {
+            match rest.next() {
+                Some(need) if std::mem::replace(&mut seen[*need], true) => {}
+                Some(need) => open.push((*need, needs[*need].iter())),
+                None => {
+                    order.push(*at);
+                    open.pop();
+                }
+            }
+        }
+    }
+    order
+}
+
+fn batches(statements: impl IntoIterator<Item = String>) -> String {
+    let statements = statements.into_iter();
+    statements.map(|text| format!("{text}\nGO\n")).collect()
+}
+
+/// Keeps the rest of the script from running, in whatever batch: from there on
+/// the server only compiles. `%s` in `why` is `name`.
+fn stop_if(condition: &str, why: &str, name: &str) -> String {
+    format!(
+        "IF {condition}\nBEGIN\n    \
+         RAISERROR(N'Stopped: {why}. The rest of this script does not run.', 16, 1, {});\n    \
+         SET NOEXEC ON;\nEND;\nGO\n",
+        literal(name)
+    )
+}
+
+#[cfg(test)]
+mod tests;

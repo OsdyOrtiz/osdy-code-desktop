@@ -2800,7 +2800,8 @@ CREATE SEQUENCE [s'x].[o]]y]
             (
                 Folder::Keys,
                 "FK",
-                "ALTER TABLE [s'x].[o]]y] ADD CONSTRAINT [FK] FOREIGN KEY ([id]) \
+                "-- Its existing rows aren't checked, as on the original.\n\
+                 ALTER TABLE [s'x].[o]]y] WITH NOCHECK ADD CONSTRAINT [FK] FOREIGN KEY ([id]) \
                  REFERENCES [s].[r] ([x]) ON DELETE CASCADE\nGO\n\
                  ALTER TABLE [s'x].[o]]y] NOCHECK CONSTRAINT [FK]\nGO\n"
                     .into(),

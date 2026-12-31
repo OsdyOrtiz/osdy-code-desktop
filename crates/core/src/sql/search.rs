@@ -1,1 +1,580 @@
-//! Placeholder.
+//! Search in a database: the names of its objects, columns and parameters,
+//! and the code of its views, routines and triggers, with its tables' checks,
+//! defaults and computed columns.
+//!
+//! The text is taken as it is, without wildcards. Upper and lower case are the
+//! same and accents count (`año` isn't `ano`), whatever the database's
+//! collation. What this login has no permission to see at all, the server
+//! doesn't list: it can't even be counted.
+
+use super::catalog::{Children, Folder, Kind, Node, root};
+use super::results::ResultSet;
+use super::table_script::cell;
+use super::{ident, literal};
+
+/// The most matches given.
+pub const MOST: usize = 500;
+/// The most lines given of one definition.
+pub const MOST_LINES: usize = 100;
+/// The most characters brought of one definition.
+const LONGEST: usize = 500_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The names first, then the code.
+    pub matches: Vec<Match>,
+    /// There are others that aren't here.
+    pub more: bool,
+    /// Definitions that weren't searched: encrypted, or that this login may
+    /// not read.
+    pub hidden: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    /// The object, as the explorer has it: its scripts come from it. A
+    /// column's or a constraint's is its table.
+    pub node: Node,
+    pub what: What,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    Name,
+    Column(String),
+    /// With its `@`.
+    Parameter(String),
+    Code(Code),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Code {
+    /// The constraint or the computed column of the table whose code this is.
+    pub member: Option<String>,
+    /// At most [`MOST_LINES`]. Empty when the server found the text by rules
+    /// this computer doesn't have: `ß` is `ss` for it.
+    pub lines: Vec<Line>,
+    /// All of its lines with the text.
+    pub count: usize,
+    /// Too long to bring whole: there can be more after what was read.
+    pub cut: bool,
+    /// Its lines, all of them.
+    length: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// In the definition, from 1.
+    pub number: usize,
+    /// The line, without its indentation; if it is long, what is around the
+    /// text.
+    pub text: String,
+}
+
+/// `None` for a blank text.
+pub fn query(database: &str, text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let db = &ident(database);
+    let text = literal(text);
+    let holds =
+        |value: &str| format!("CHARINDEX({text}, {value} COLLATE Latin1_General_100_CI_AS) > 0");
+    // Names have the collation of their database and the server's words
+    // another: the union needs a single one.
+    let row = |values: [&str; 8], from: String| {
+        let names = [
+            "type",
+            "schema_name",
+            "name",
+            "parent_schema",
+            "parent",
+            "parent_type",
+            "text",
+            "member",
+        ];
+        let values = values.iter().zip(names).map(|(value, name)| {
+            format!("CONVERT(nvarchar(max), {value}) COLLATE DATABASE_DEFAULT AS {name}")
+        });
+        format!("SELECT {}\n{from}", values.collect::<Vec<_>>().join(",\n"))
+    };
+    let own = |types: &str, text: &str, member: &str, join: &str| {
+        let values = [
+            "o.type", "s.name", "o.name", "ps.name", "p.name", "p.type", text, member,
+        ];
+        row(
+            values,
+            format!(
+                "FROM {db}.sys.objects AS o\n\
+                 JOIN {db}.sys.schemas AS s ON s.schema_id = o.schema_id\n\
+                 LEFT JOIN {db}.sys.objects AS p ON p.object_id = o.parent_object_id\n\
+                 LEFT JOIN {db}.sys.schemas AS ps ON ps.schema_id = p.schema_id\n\
+                 {join}WHERE o.is_ms_shipped = 0 AND o.type IN ({types})"
+            ),
+        )
+    };
+    // A database trigger has no schema and isn't in `sys.objects`.
+    let database_triggers = |text, join: String| {
+        row(
+            [
+                "t.type", "NULL", "t.name", "NULL", "NULL", "NULL", text, "NULL",
+            ],
+            format!(
+                "FROM {db}.sys.triggers AS t\n{join}\
+                 WHERE t.parent_class = 0 AND t.is_ms_shipped = 0"
+            ),
+        )
+    };
+    let modules = |id: &str| format!("LEFT JOIN {db}.sys.sql_modules AS m ON m.object_id = {id}\n");
+    let of_table = |view: &str, owner: &str| {
+        let join = format!("JOIN {db}.sys.{view} AS k ON k.{owner} = o.object_id\n");
+        own("'U'", "k.definition", "k.name", &join)
+    };
+    let code = [
+        own(
+            "'V', 'P', 'FN', 'IF', 'TF', 'TR'",
+            "m.definition",
+            "NULL",
+            &modules("o.object_id"),
+        ),
+        // A CLR trigger has no code here.
+        format!(
+            "{} AND t.type = 'TR'",
+            database_triggers("m.definition", modules("t.object_id"))
+        ),
+        of_table("check_constraints", "parent_object_id"),
+        of_table("default_constraints", "parent_object_id"),
+        of_table("computed_columns", "object_id"),
+    ]
+    .join("\nUNION ALL\n");
+    let member = |view: &str, types: &str, more: &str| {
+        let join = format!("JOIN {db}.sys.{view} AS c ON c.object_id = o.object_id{more}\n");
+        own(types, "c.name", "NULL", &join)
+    };
+    let places = [
+        (
+            "name",
+            own(
+                "'U', 'V', 'P', 'PC', 'X', 'FN', 'IF', 'TF', 'FS', 'FT', 'TR', 'TA'",
+                "NULL",
+                "NULL",
+                "",
+            ),
+            "f.name",
+        ),
+        ("name", database_triggers("NULL", String::new()), "f.name"),
+        (
+            "column",
+            member("columns", "'U', 'V', 'IF', 'TF', 'FT'", ""),
+            "f.text",
+        ),
+        // Parameter 0 is what a function returns.
+        (
+            "parameter",
+            member(
+                "parameters",
+                "'P', 'PC', 'X', 'FN', 'IF', 'TF', 'FS', 'FT'",
+                " AND c.parameter_id > 0",
+            ),
+            "f.text",
+        ),
+        ("code", "SELECT * FROM code".into(), "f.text"),
+    ];
+    let places = places.iter().map(|(what, from, value)| {
+        let order = match *what {
+            "name" => 0,
+            "column" => 1,
+            "parameter" => 2,
+            _ => 3,
+        };
+        format!(
+            "SELECT {order} AS place, N'{what}' AS what, f.type, f.schema_name, f.name,\n\
+             f.parent_schema, f.parent, f.parent_type, LEFT(f.text, {LONGEST}) AS text, f.member\n\
+             FROM (\n{from}\n) AS f\nWHERE {}",
+            holds(value)
+        )
+    });
+    // Without a match there is still a row, with the count.
+    Some(format!(
+        "WITH code AS (\n{code}\n)\n\
+         SELECT h.hidden, f.what, f.type, f.schema_name, f.name, f.parent_schema, f.parent, \
+         f.parent_type, f.text, f.member\n\
+         FROM (SELECT COUNT(*) AS hidden FROM code WHERE text IS NULL) AS h\n\
+         LEFT JOIN (\nSELECT TOP ({}) u.*\nFROM (\n{}\n) AS u\n\
+         ORDER BY u.place, u.schema_name, u.name, u.member\n) AS f ON 1 = 1\n\
+         ORDER BY f.place, f.schema_name, f.name, f.member;",
+        MOST + 1,
+        places.collect::<Vec<_>>().join("\nUNION ALL\n")
+    ))
+}
+
+/// From the rows of [`query`] for the same database and text.
+pub fn parse(database: &str, text: &str, rows: &ResultSet) -> Found {
+    let Some(database) = database_node(database) else {
+        return Found::default();
+    };
+    let text: Vec<char> = text.chars().collect();
+    let hidden = rows.rows.first().and_then(|row| cell(row, 0));
+    let matches = rows.rows.iter().take(MOST).filter_map(|row| {
+        let node = object(&database, row)?;
+        let value = || cell(row, 8).map(str::to_owned);
+        let what = match cell(row, 1)? {
+            "name" => What::Name,
+            "column" => What::Column(value()?),
+            "parameter" => What::Parameter(value()?),
+            "code" => {
+                let member = cell(row, 9).map(str::to_owned);
+                What::Code(Code::new(member, cell(row, 8)?, &text))
+            }
+            _ => return None,
+        };
+        Some(Match { node, what })
+    });
+    Found {
+        matches: matches.collect(),
+        more: rows.rows.len() > MOST || rows.truncated(),
+        hidden: hidden.and_then(|n| n.parse().ok()).unwrap_or_default(),
+    }
+}
+
+/// The explorer's node for `database`.
+fn database_node(database: &str) -> Option<Node> {
+    let row = [None, Some(database), Some("ONLINE"), Some("1")];
+    child(root().first()?, &row)
+}
+
+/// The explorer's node for the object in a row.
+fn object(database: &Node, row: &[Option<String>]) -> Option<Node> {
+    let at = |at| cell(row, at);
+    let folder = |kind: &str| {
+        Some(match kind.trim_end() {
+            "U" => Folder::Tables,
+            "V" => Folder::Views,
+            "P" | "PC" | "X" => Folder::Procedures,
+            "FN" | "IF" | "TF" | "FS" | "FT" => Folder::Functions,
+            _ => return None,
+        })
+    };
+    let own = [at(3), at(4)];
+    match at(2)?.trim_end() {
+        "TR" | "TA" => match at(7) {
+            Some(kind) => {
+                let parent = child(&find(database, folder(kind)?)?, &[at(5), at(6)])?;
+                child(&find(&parent, Folder::Triggers)?, &own)
+            }
+            None => child(&find(database, Folder::DatabaseTriggers)?, &own),
+        },
+        kind => child(&find(database, folder(kind)?)?, &own),
+    }
+}
+
+/// The folder of this kind under `node`, however deep among its folders.
+fn find(node: &Node, folder: Folder) -> Option<Node> {
+    let Children::Nodes(children) = node.children() else {
+        return None;
+    };
+    children.into_iter().find_map(|child| {
+        if child.kind() == Kind::Folder(folder) {
+            Some(child)
+        } else {
+            find(&child, folder)
+        }
+    })
+}
+
+/// What `folder` lists for this row of its query.
+fn child(folder: &Node, row: &[Option<&str>]) -> Option<Node> {
+    let mut rows = ResultSet::default();
+    rows.push(row.iter().map(|value| value.map(str::to_owned)).collect());
+    folder.parse(&rows).pop()
+}
+
+impl Code {
+    fn new(member: Option<String>, definition: &str, text: &[char]) -> Self {
+        let all: Vec<char> = definition.chars().collect();
+        let mut code = Self {
+            member,
+            lines: Vec::new(),
+            count: 0,
+            cut: definition.encode_utf16().count() >= LONGEST,
+            length: definition.trim_end().split('\n').count(),
+        };
+        let (mut start, mut number) = (0, 1);
+        while start < all.len() {
+            let end = all[start..].iter().position(|c| *c == '\n');
+            let end = end.map_or(all.len(), |at| start + at);
+            // The text may go on in the next line.
+            if let Some(at) = (start..end).find(|at| starts_with(&all[*at..], text)) {
+                code.count += 1;
+                if code.lines.len() < MOST_LINES {
+                    let text = around(&all[start..end], at - start);
+                    code.lines.push(Line { number, text });
+                }
+            }
+            (start, number) = (end + 1, number + 1);
+        }
+        code
+    }
+
+    /// The line, from 1, of `script` that has the definition's `number`:
+    /// `script` is its CREATE or ALTER, as the explorer writes it, with lines
+    /// of its own before. `None` when it can't be told, as for a member of a
+    /// table: its script has the definition among other things.
+    pub fn line_in(&self, script: &str, number: usize) -> Option<usize> {
+        let whole = self.member.is_none() && !self.cut && (1..=self.length).contains(&number);
+        let before = script
+            .trim_end()
+            .split('\n')
+            .count()
+            .checked_sub(self.length)?;
+        whole.then_some(before + number)
+    }
+}
+
+fn starts_with(all: &[char], text: &[char]) -> bool {
+    let same = |(a, b): (&char, &char)| a == b || a.to_lowercase().eq(b.to_lowercase());
+    all.len() >= text.len() && all.iter().zip(text).all(same)
+}
+
+/// What a line has around the character `at`.
+fn around(line: &[char], at: usize) -> String {
+    const BEFORE: usize = 60;
+    const AFTER: usize = 146;
+    let from = at.saturating_sub(BEFORE);
+    let to = line.len().min(at + AFTER);
+    let text: String = line[from..to].iter().collect();
+    format!(
+        "{}{}{}",
+        if from > 0 { "…" } else { "" },
+        text.trim(),
+        if to < line.len() { "…" } else { "" }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::catalog::{Kind, ScriptAs};
+    use super::super::tokens::{Kind as TokenKind, tokens};
+    use super::*;
+
+    /// Rows as `query` returns them, `NULL` for `None`: without the count of
+    /// hidden definitions, which is `hidden` in all of them.
+    fn set(hidden: &str, rows: &[&[&str]]) -> ResultSet {
+        let mut set = ResultSet::default();
+        for row in rows {
+            let cells = std::iter::once(&hidden).chain(row.iter());
+            let cells = cells.map(|value| (*value != "NULL").then(|| value.to_string()));
+            set.push(cells.collect());
+        }
+        set
+    }
+
+    fn code(found: &Match) -> &Code {
+        match &found.what {
+            What::Code(code) => code,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn lines(text: &str, definition: &str) -> Vec<(usize, String)> {
+        let row = ["code", "P ", "dbo", "p", "NULL", "NULL", "NULL", definition];
+        let found = parse("db", text, &set("0", &[&row]));
+        let lines = code(&found.matches[0]).lines.iter();
+        lines.map(|line| (line.number, line.text.clone())).collect()
+    }
+
+    #[test]
+    fn the_text_is_looked_for_as_it_is_and_only_in_its_database() {
+        assert_eq!(query("db", " \n"), None);
+        let sql = query("d]b", "it's 100%_[a]\\").unwrap();
+        // `CHARINDEX` has no wildcards.
+        assert!(!sql.contains("LIKE"));
+        let texts: Vec<_> = tokens(&sql)
+            .into_iter()
+            .filter(|token| token.kind == TokenKind::Text && token.text.contains("it"))
+            .map(|token| token.text)
+            .collect();
+        assert!(texts.len() >= 4, "{sql}");
+        assert!(texts.iter().all(|text| *text == "'it''s 100%_[a]\\'"));
+        assert_eq!(
+            sql.matches("sys.").count(),
+            sql.matches("[d]]b].sys.").count()
+        );
+        // Whatever the database's: case doesn't count, accents do.
+        let found = sql.matches("CHARINDEX(").count();
+        assert_eq!(
+            sql.matches(" COLLATE Latin1_General_100_CI_AS) > 0")
+                .count(),
+            found
+        );
+        assert!(sql.contains("SELECT TOP (501)"));
+    }
+
+    #[test]
+    fn each_place_is_searched_and_every_union_has_the_same_width() {
+        let sql = query("db", "x").unwrap();
+        for view in [
+            "objects",
+            "columns",
+            "parameters",
+            "sql_modules",
+            "triggers",
+            "check_constraints",
+            "default_constraints",
+            "computed_columns",
+        ] {
+            assert!(sql.contains(&format!("[db].sys.{view} AS ")), "{view}");
+        }
+    }
+
+    #[test]
+    fn a_match_says_what_it_is_and_opens_its_script() {
+        let rows = set(
+            "2",
+            &[
+                &["name", "U ", "s'x", "o]y", "NULL", "NULL", "NULL", "NULL"],
+                &["name", "V ", "dbo", "v", "NULL", "NULL", "NULL", "NULL"],
+                &["name", "TR", "dbo", "t", "s'x", "o]y", "U ", "NULL"],
+                &["name", "TR", "NULL", "ddl", "NULL", "NULL", "NULL", "NULL"],
+                &["column", "U ", "dbo", "a", "NULL", "NULL", "NULL", "xa"],
+                &["parameter", "FN", "dbo", "f", "NULL", "NULL", "NULL", "@xa"],
+                &[
+                    "code",
+                    "U ",
+                    "dbo",
+                    "a",
+                    "NULL",
+                    "NULL",
+                    "NULL",
+                    "([xa]>(0))",
+                    "CK_a",
+                ],
+                &["name", "??", "dbo", "a", "NULL", "NULL", "NULL", "NULL"],
+            ],
+        );
+        let found = parse("d]b", "xa", &rows);
+        assert_eq!((found.hidden, found.more), (2, false));
+        let kinds: Vec<_> = found.matches.iter().map(|one| one.node.kind()).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Table,
+                Kind::View,
+                Kind::Trigger,
+                Kind::DatabaseTrigger,
+                Kind::Table,
+                Kind::Function,
+                Kind::Table,
+            ]
+        );
+        assert_eq!(found.matches[0].node.sql_name(), "[s'x].[o]]y]");
+        let trigger = &found.matches[2].node;
+        assert_eq!((&*trigger.schema, &*trigger.name), ("dbo", "t"));
+        assert_eq!(trigger.parent.as_ref().unwrap().sql_name(), "[s'x].[o]]y]");
+        assert!(trigger.script_as().contains(&ScriptAs::Alter));
+        assert_eq!(found.matches[3].node.schema, "");
+        for one in &found.matches {
+            assert_eq!(one.node.database.as_deref(), Some("d]b"));
+        }
+        assert_eq!(found.matches[0].what, What::Name);
+        assert_eq!(found.matches[4].what, What::Column("xa".into()));
+        assert_eq!(found.matches[5].what, What::Parameter("@xa".into()));
+        let check = code(&found.matches[6]);
+        assert_eq!(check.member.as_deref(), Some("CK_a"));
+        assert_eq!(check.lines[0].text, "([xa]>(0))");
+        // The table's script has it anywhere.
+        assert_eq!(check.line_in("CREATE TABLE a (\n)", 1), None);
+    }
+
+    #[test]
+    fn with_no_match_the_hidden_definitions_are_still_counted() {
+        let none = ["NULL"; 8];
+        let found = parse("db", "x", &set("7", &[&none]));
+        assert_eq!((found.matches.len(), found.hidden), (0, 7));
+        assert_eq!(parse("db", "x", &ResultSet::default()), Found::default());
+    }
+
+    #[test]
+    fn past_the_most_it_shows_it_says_that_there_are_more() {
+        let row: &[&str] = &["name", "U ", "dbo", "a", "NULL", "NULL", "NULL", "NULL"];
+        let found = parse("db", "a", &set("0", &vec![row; MOST]));
+        assert_eq!((found.matches.len(), found.more), (MOST, false));
+        let found = parse("db", "a", &set("0", &vec![row; MOST + 1]));
+        assert_eq!((found.matches.len(), found.more), (MOST, true));
+        // Neither the ones that this computer had no room for.
+        let mut cut = set("0", &[row]);
+        cut.skip();
+        assert!(parse("db", "a", &cut).more);
+    }
+
+    #[test]
+    fn the_lines_with_the_text_are_numbered_from_one() {
+        let definition = "CREATE PROC p AS\r\nSELECT Año, AÑO\r\n\r\n  FROM t -- año\r\nano";
+        assert_eq!(
+            lines("aÑo", definition),
+            [(2, "SELECT Año, AÑO".into()), (4, "FROM t -- año".into())]
+        );
+        // Over a line break, the line it starts in.
+        assert_eq!(
+            lines("AS\r\nselect", definition),
+            [(1, "CREATE PROC p AS".into())]
+        );
+        // The server found it by rules this computer doesn't have.
+        assert_eq!(lines("strasse", "Straße"), []);
+    }
+
+    #[test]
+    fn a_long_line_is_shown_around_the_text() {
+        let line = format!("{}needle{}", "ñ".repeat(500), "z".repeat(500));
+        let shown = &lines("NEEDLE", &format!("a\n{line}"))[0];
+        assert_eq!(
+            *shown,
+            (2, format!("…{}needle{}…", "ñ".repeat(60), "z".repeat(140)))
+        );
+    }
+
+    #[test]
+    fn many_lines_are_counted_and_not_all_given() {
+        let row = [
+            "code",
+            "P ",
+            "dbo",
+            "p",
+            "NULL",
+            "NULL",
+            "NULL",
+            &"x\n".repeat(150),
+        ];
+        let found = parse("db", "x", &set("0", &[&row]));
+        let code = code(&found.matches[0]);
+        assert_eq!(
+            (code.lines.len(), code.count, code.cut),
+            (MOST_LINES, 150, false)
+        );
+    }
+
+    #[test]
+    fn a_line_of_the_code_is_found_in_its_alter_script() {
+        let definition = "-- first\nCREATE PROC p AS\nSELECT 1\nSELECT x\n\n";
+        let row = ["code", "P ", "dbo", "p", "NULL", "NULL", "NULL", definition];
+        let found = parse("db", "x", &set("0", &[&row]));
+        let one = &found.matches[0];
+        let mut answer = ResultSet::default();
+        answer.push([definition, "1", "1"].map(|text| Some(text.into())).into());
+        let script = one.node.finish_as(ScriptAs::Alter, &answer).unwrap();
+        let line = code(one).line_in(&script, 4).unwrap();
+        assert_eq!(script.lines().nth(line - 1), Some("SELECT x"));
+        assert_eq!(code(one).line_in(&script, 9), None);
+        assert_eq!(code(one).line_in("short", 4), None);
+    }
+
+    #[test]
+    fn a_definition_too_long_to_bring_whole_says_so() {
+        let long = "x".repeat(LONGEST);
+        let row = ["code", "P ", "dbo", "p", "NULL", "NULL", "NULL", &long];
+        let found = parse("db", "x", &set("0", &[&row]));
+        let code = code(&found.matches[0]);
+        assert!(code.cut);
+        assert_eq!(code.line_in("any", 1), None);
+    }
+}

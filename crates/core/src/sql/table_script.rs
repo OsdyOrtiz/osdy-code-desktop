@@ -12,7 +12,7 @@
 use super::results::ResultSet;
 use super::{ident, literal, qualified};
 
-type Row = [Option<String>];
+pub(super) type Row = [Option<String>];
 
 pub(super) fn cell(row: &Row, at: usize) -> Option<&str> {
     row.get(at)?.as_deref()
@@ -82,25 +82,44 @@ pub(super) fn data_type(row: &Row, at: usize) -> Option<String> {
 }
 
 /// Values after `kind` in each row.
-const WIDTH: usize = 18;
+pub(super) const WIDTH: usize = 18;
 
 /// Everything [`create`] needs, as rows of text: what the row is about and
 /// then its values, `NULL` for the ones its kind doesn't have.
 pub fn query(database: &str, schema: &str, table: &str) -> String {
-    let db = &ident(database);
-    let owner = |id: &str| owner(db, id, schema, table);
+    union(&selects(database, schema, table))
+}
+
+/// One of the selects of a [`union`]: rows of `kind`, sorted by `id` and
+/// `position`, with at most [`WIDTH`] values.
+pub(super) fn part(kind: &str, id: &str, position: &str, values: &[&str], from: String) -> String {
+    debug_assert!(values.len() <= WIDTH);
     // The names have the collation of their database and the server's words
     // another: the union needs a single one.
-    let part = |kind: &str, id: &str, position: &str, values: &[&str], from: String| {
-        let mut sql = format!("SELECT {kind} AS kind, {id} AS id, {position} AS position");
-        for at in 0..WIDTH {
-            let value = values.get(at).map_or("NULL".into(), |value| {
-                format!("CONVERT(nvarchar(max), {value}) COLLATE DATABASE_DEFAULT")
-            });
-            sql.push_str(&format!(",\n{value} AS c{}", at + 1));
-        }
-        format!("{sql}\n{from}")
-    };
+    let mut sql = format!("SELECT {kind} AS kind, {id} AS id, {position} AS position");
+    for at in 0..WIDTH {
+        let value = values.get(at).map_or("NULL".into(), |value| {
+            format!("CONVERT(nvarchar(max), {value}) COLLATE DATABASE_DEFAULT")
+        });
+        sql.push_str(&format!(",\n{value} AS c{}", at + 1));
+    }
+    format!("{sql}\n{from}")
+}
+
+/// The rows of all of `parts`: the kind and then its values.
+pub(super) fn union(parts: &[String]) -> String {
+    let names: Vec<_> = (1..=WIDTH).map(|at| format!("u.c{at}")).collect();
+    format!(
+        "SELECT u.kind, {}\nFROM (\n{}\n) AS u\nORDER BY u.kind, u.id, u.position",
+        names.join(", "),
+        parts.join("\nUNION ALL\n")
+    )
+}
+
+/// What [`query`] puts together.
+pub(super) fn selects(database: &str, schema: &str, table: &str) -> Vec<String> {
+    let db = &ident(database);
+    let owner = |id: &str| owner(db, id, schema, table);
 
     let collation = format!(
         "CASE WHEN c.collation_name = CONVERT(nvarchar(128), \
@@ -183,6 +202,7 @@ pub fn query(database: &str, schema: &str, table: &str) -> String {
             "f.delete_referential_action_desc",
             "f.update_referential_action_desc",
             "f.is_disabled",
+            "f.is_not_trusted",
         ],
         format!(
             "FROM {db}.sys.foreign_keys AS f\n\
@@ -200,7 +220,12 @@ pub fn query(database: &str, schema: &str, table: &str) -> String {
         "N'check'",
         "k.object_id",
         "0",
-        &["k.name", "k.definition", "k.is_disabled"],
+        &[
+            "k.name",
+            "k.definition",
+            "k.is_disabled",
+            "k.is_not_trusted",
+        ],
         format!(
             "FROM {db}.sys.check_constraints AS k\n{}",
             owner("k.parent_object_id")
@@ -227,18 +252,40 @@ pub fn query(database: &str, schema: &str, table: &str) -> String {
             owner("i.object_id")
         ),
     );
-    let names: Vec<_> = (1..=WIDTH).map(|at| format!("u.c{at}")).collect();
-    format!(
-        "SELECT u.kind, {}\nFROM (\n{}\n) AS u\nORDER BY u.kind, u.id, u.position",
-        names.join(", "),
-        [columns, indexes, foreign, checks, skipped, full_text].join("\nUNION ALL\n")
-    )
+    vec![columns, indexes, foreign, checks, skipped, full_text]
+}
+
+/// A table's script, in the pieces that can go apart. Each statement is a
+/// batch of its own.
+pub(super) struct Parts {
+    /// What isn't in the others, in words that can have line breaks.
+    pub skipped: Vec<String>,
+    /// With its primary key and its `UNIQUE`.
+    pub table: String,
+    pub indexes: Vec<String>,
+    /// Foreign keys, and then checks.
+    pub constraints: Vec<String>,
 }
 
 /// The table's script from the rows of [`query`]. `None` when the server
 /// didn't show the table or one of its columns whole.
 pub fn create(database: &str, schema: &str, table: &str, rows: &ResultSet) -> Option<String> {
-    let table = qualified(schema, table);
+    let parts = parts(schema, table, rows)?;
+    let mut script = format!("USE {}\nGO\n", ident(database));
+    for what in &parts.skipped {
+        script.push_str(&format!("-- Not scripted: {}\n", one_line(what)));
+    }
+    let statements = [parts.table].into_iter().chain(parts.indexes);
+    for statement in statements.chain(parts.constraints) {
+        script.push_str(&statement);
+        script.push_str("\nGO\n");
+    }
+    Some(script)
+}
+
+/// As [`create`].
+pub(super) fn parts(schema: &str, table: &str, rows: &ResultSet) -> Option<Parts> {
+    let table = &qualified(schema, table);
     let of = |kind| {
         let rows = rows.rows.iter().map(Vec::as_slice);
         rows.filter(move |row| cell(row, 0) == Some(kind))
@@ -256,63 +303,22 @@ pub fn create(database: &str, schema: &str, table: &str, rows: &ResultSet) -> Op
     }
     for (kind, words) in [("primary", "PRIMARY KEY"), ("unique", "UNIQUE")] {
         for (name, rows) in by_name(of(kind)) {
-            lines.push(format!(
-                "CONSTRAINT {} {words} {} ({})",
-                ident(name),
-                clustered(rows[0]),
-                keys(&rows)
-            ));
+            lines.push(key_constraint(words, name, &rows));
         }
     }
+    let indexes = by_name(of("index")).into_iter();
+    let indexes = indexes.map(|(name, rows)| index(table, name, &rows));
 
-    let mut after = Vec::new();
-    for (name, rows) in by_name(of("index")) {
-        let unique = if flag(rows[0], 6) { "UNIQUE " } else { "" };
-        let mut index = format!(
-            "CREATE {unique}{} INDEX {} ON {table} ({})",
-            clustered(rows[0]),
-            ident(name),
-            keys(&rows)
-        );
-        let included: Vec<_> = rows.iter().filter(|row| flag(row, 4)).copied().collect();
-        if !included.is_empty() {
-            index.push_str(&format!(" INCLUDE ({})", names(&included, 2)));
-        }
-        if let Some(filter) = cell(rows[0], 7) {
-            index.push_str(&format!(" WHERE {filter}"));
-        }
-        after.push(index);
-    }
-    let mut constraint = |name: &str, definition: String, disabled: bool| {
-        let name = ident(name);
-        after.push(format!(
-            "ALTER TABLE {table} ADD CONSTRAINT {name} {definition}"
-        ));
-        if disabled {
-            after.push(format!("ALTER TABLE {table} NOCHECK CONSTRAINT {name}"));
-        }
-    };
+    let mut constraints = Vec::new();
     for (name, rows) in by_name(of("foreign")) {
-        let (Some(schema), Some(other)) = (cell(rows[0], 3), cell(rows[0], 4)) else {
-            skipped.push(format!("{} (FOREIGN KEY)", ident(name)));
-            continue;
-        };
-        let mut definition = format!(
-            "FOREIGN KEY ({}) REFERENCES {} ({})",
-            names(&rows, 2),
-            qualified(schema, other),
-            names(&rows, 5)
-        );
-        for (at, event) in [(6, "DELETE"), (7, "UPDATE")] {
-            if let Some(action) = cell(rows[0], at).filter(|action| *action != "NO_ACTION") {
-                definition.push_str(&format!(" ON {event} {}", action.replace('_', " ")));
-            }
+        match foreign_key(table, name, &rows) {
+            Some(statements) => constraints.extend(statements),
+            None => skipped.push(format!("{} (FOREIGN KEY)", ident(name))),
         }
-        constraint(name, definition, flag(rows[0], 8));
     }
     for (name, rows) in by_name(of("check")) {
-        match cell(rows[0], 2) {
-            Some(check) => constraint(name, format!("CHECK {check}"), flag(rows[0], 3)),
+        match check(table, name, rows[0]) {
+            Some(statements) => constraints.extend(statements),
             None => skipped.push(format!("{} (CHECK)", ident(name))),
         }
     }
@@ -323,20 +329,88 @@ pub fn create(database: &str, schema: &str, table: &str, rows: &ResultSet) -> Op
             None => format!("{kind} index"),
         });
     }
+    Some(Parts {
+        skipped,
+        table: format!("CREATE TABLE {table} (\n    {}\n)", lines.join(",\n    ")),
+        indexes: indexes.collect(),
+        constraints,
+    })
+}
 
-    let mut script = format!("USE {}\nGO\n", ident(database));
-    for what in &skipped {
-        script.push_str(&format!("-- Not scripted: {}\n", one_line(what)));
+/// A `primary` or `unique` one, from its rows; `words` is `PRIMARY KEY` or
+/// `UNIQUE`.
+pub(super) fn key_constraint(words: &str, name: &str, rows: &[&Row]) -> String {
+    format!(
+        "CONSTRAINT {} {words} {} ({})",
+        ident(name),
+        clustered(rows[0]),
+        keys(rows)
+    )
+}
+
+/// `CREATE INDEX` on `table`, already quoted, from its rows.
+pub(super) fn index(table: &str, name: &str, rows: &[&Row]) -> String {
+    let unique = if flag(rows[0], 6) { "UNIQUE " } else { "" };
+    let mut index = format!(
+        "CREATE {unique}{} INDEX {} ON {table} ({})",
+        clustered(rows[0]),
+        ident(name),
+        keys(rows)
+    );
+    let included: Vec<_> = rows.iter().filter(|row| flag(row, 4)).copied().collect();
+    if !included.is_empty() {
+        index.push_str(&format!(" INCLUDE ({})", names(&included, 2)));
     }
-    script.push_str(&format!(
-        "CREATE TABLE {table} (\n    {}\n)\nGO\n",
-        lines.join(",\n    ")
-    ));
-    for statement in after {
-        script.push_str(&statement);
-        script.push_str("\nGO\n");
+    if let Some(filter) = cell(rows[0], 7) {
+        index.push_str(&format!(" WHERE {filter}"));
     }
-    Some(script)
+    index
+}
+
+/// The statements that add a foreign key to `table`, already quoted, from its
+/// rows. `None` when the server doesn't show the other table.
+pub(super) fn foreign_key(table: &str, name: &str, rows: &[&Row]) -> Option<Vec<String>> {
+    let first = rows[0];
+    let mut definition = format!(
+        "FOREIGN KEY ({}) REFERENCES {} ({})",
+        names(rows, 2),
+        qualified(cell(first, 3)?, cell(first, 4)?),
+        names(rows, 5)
+    );
+    for (at, event) in [(6, "DELETE"), (7, "UPDATE")] {
+        if let Some(action) = cell(first, at).filter(|action| *action != "NO_ACTION") {
+            definition.push_str(&format!(" ON {event} {}", action.replace('_', " ")));
+        }
+    }
+    Some(constraint(table, name, &definition, first, 8))
+}
+
+/// As [`foreign_key`], for a check and its row.
+pub(super) fn check(table: &str, name: &str, row: &Row) -> Option<Vec<String>> {
+    let definition = format!("CHECK {}", cell(row, 2)?);
+    Some(constraint(table, name, &definition, row, 3))
+}
+
+/// `state`: where the row says whether it is disabled, and next whether some
+/// row may break it because they weren't checked.
+fn constraint(table: &str, name: &str, definition: &str, row: &Row, state: usize) -> Vec<String> {
+    let name = ident(name);
+    let disabled = flag(row, state);
+    let (comment, unchecked) = if disabled || flag(row, state + 1) {
+        (
+            "-- Its existing rows aren't checked, as on the original.\n",
+            " WITH NOCHECK",
+        )
+    } else {
+        ("", "")
+    };
+    let mut statements = vec![format!(
+        "{comment}ALTER TABLE {table}{unchecked} ADD CONSTRAINT {name} {definition}"
+    )];
+    if disabled {
+        statements.push(format!("ALTER TABLE {table} NOCHECK CONSTRAINT {name}"));
+    }
+    statements
 }
 
 fn column(row: &Row) -> Option<String> {
@@ -371,7 +445,7 @@ fn column(row: &Row) -> Option<String> {
 }
 
 /// The rows of each index or constraint, in the order they came.
-fn by_name<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<(&'a str, Vec<&'a Row>)> {
+pub(super) fn by_name<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<(&'a str, Vec<&'a Row>)> {
     let mut found: Vec<(&str, Vec<&Row>)> = Vec::new();
     for row in rows {
         let Some(name) = cell(row, 1) else { continue };
@@ -672,7 +746,8 @@ INCLUDE ([guid], [na]]me]) WHERE ([phone]>'a')
 GO
 CREATE CLUSTERED INDEX [IX_b] ON [dbo].[t's] ([phone])
 GO
-ALTER TABLE [dbo].[t's] ADD CONSTRAINT [FK_a] FOREIGN KEY ([id], [guid]) \
+-- Its existing rows aren't checked, as on the original.
+ALTER TABLE [dbo].[t's] WITH NOCHECK ADD CONSTRAINT [FK_a] FOREIGN KEY ([id], [guid]) \
 REFERENCES [s].[o'ther] ([a], [b]) ON DELETE SET NULL ON UPDATE CASCADE
 GO
 ALTER TABLE [dbo].[t's] NOCHECK CONSTRAINT [FK_a]
@@ -681,12 +756,57 @@ ALTER TABLE [dbo].[t's] ADD CONSTRAINT [FK_b] FOREIGN KEY ([id]) REFERENCES [dbo
 GO
 ALTER TABLE [dbo].[t's] ADD CONSTRAINT [CK_a] CHECK ([id]>(0))
 GO
-ALTER TABLE [dbo].[t's] ADD CONSTRAINT [CK_b] CHECK ([id]<(9))
+-- Its existing rows aren't checked, as on the original.
+ALTER TABLE [dbo].[t's] WITH NOCHECK ADD CONSTRAINT [CK_b] CHECK ([id]<(9))
 GO
 ALTER TABLE [dbo].[t's] NOCHECK CONSTRAINT [CK_b]
 GO
 "
         );
+    }
+
+    #[test]
+    fn a_constraint_the_server_does_not_trust_is_added_without_checking_the_rows() {
+        let foreign = |disabled, untrusted| {
+            created(&[
+                ID,
+                &[
+                    "foreign",
+                    "FK",
+                    "id",
+                    "s",
+                    "o",
+                    "a",
+                    "NO_ACTION",
+                    "NO_ACTION",
+                    disabled,
+                    untrusted,
+                ],
+                &["check", "CK", "(1=1)", disabled, untrusted],
+            ])
+        };
+        let start = "USE [db]\nGO\nCREATE TABLE [dbo].[t] (\n    [id] int NOT NULL\n)\nGO\n";
+        assert_eq!(
+            foreign("0", "0"),
+            format!(
+                "{start}ALTER TABLE [dbo].[t] ADD CONSTRAINT [FK] FOREIGN KEY ([id]) \
+                 REFERENCES [s].[o] ([a])\nGO\n\
+                 ALTER TABLE [dbo].[t] ADD CONSTRAINT [CK] CHECK (1=1)\nGO\n"
+            )
+        );
+        let untrusted = foreign("0", "1");
+        assert_eq!(
+            untrusted,
+            format!(
+                "{start}-- Its existing rows aren't checked, as on the original.\n\
+                 ALTER TABLE [dbo].[t] WITH NOCHECK ADD CONSTRAINT [FK] FOREIGN KEY ([id]) \
+                 REFERENCES [s].[o] ([a])\nGO\n\
+                 -- Its existing rows aren't checked, as on the original.\n\
+                 ALTER TABLE [dbo].[t] WITH NOCHECK ADD CONSTRAINT [CK] CHECK (1=1)\nGO\n"
+            )
+        );
+        let sql = query("db", "dbo", "t");
+        assert!(sql.contains("f.is_not_trusted") && sql.contains("k.is_not_trusted"));
     }
 
     #[test]
