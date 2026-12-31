@@ -10,6 +10,10 @@
 //! old name.
 
 use super::results::ResultSet;
+use super::scripts::{
+    CreateDatabase, CreateLogin, CreateUser, LoginKind, Recovery, Secret, is_system,
+    set_login_enabled,
+};
 use super::table_script::{self, cell, data_type, flag, one_line, owner, type_columns, type_joins};
 use super::tokens::tokens;
 use super::{ident, literal, qualified};
@@ -103,12 +107,43 @@ pub enum Action {
     Execute,
 }
 
-/// Text for the editor, or the query whose rows [`Node::finish`] needs.
+/// What "Script as" offers, in Management Studio's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScriptAs {
+    Create,
+    /// A table's is a template with every statement commented out.
+    Alter,
+    Drop,
+    DropAndCreate,
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Execute,
+}
+
+/// Text for the editor, or the query whose rows [`Node::finish`] or
+/// [`Node::finish_as`] needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Script {
     Ready(String),
     Definition(String),
     Columns(String),
+}
+
+impl Action {
+    /// The same script under its new name.
+    fn script_as(self) -> Option<ScriptAs> {
+        Some(match self {
+            Self::ScriptCreate => ScriptAs::Create,
+            Self::ScriptAlter => ScriptAs::Alter,
+            Self::ScriptDrop => ScriptAs::Drop,
+            Self::ScriptInsert => ScriptAs::Insert,
+            Self::ScriptUpdate => ScriptAs::Update,
+            Self::ScriptDelete => ScriptAs::Delete,
+            Self::SelectTop | Self::Execute => return None,
+        })
+    }
 }
 
 impl Folder {
@@ -468,30 +503,10 @@ impl Node {
         if !self.actions().contains(&action) {
             return Script::Ready(String::new());
         }
-        let database = self.database.as_deref().unwrap_or_default();
-        match action {
-            Action::SelectTop => Script::Ready(
-                self.in_database(&format!("SELECT TOP (1000) *\nFROM {}\n", self.qualified())),
-            ),
-            Action::ScriptDrop => Script::Ready(self.in_database(&self.drop_statement())),
-            Action::ScriptCreate if self.kind == Kind::Table => {
-                Script::Definition(table_script::query(database, &self.schema, &self.name))
-            }
-            Action::ScriptCreate | Action::ScriptAlter => Script::Definition(self.module_query()),
-            Action::ScriptInsert
-            | Action::ScriptUpdate
-            | Action::ScriptDelete
-            | Action::Execute => {
-                let folder = match action {
-                    Action::Execute => Folder::Parameters,
-                    _ => Folder::Columns,
-                };
-                let folder = &folders(Some(database), Some(self), &[folder])[0];
-                match folder.children() {
-                    Children::Query(sql) => Script::Columns(sql),
-                    _ => Script::Ready(String::new()),
-                }
-            }
+        match action.script_as() {
+            Some(what) => self.script_for(what),
+            None if action == Action::Execute => self.query_of(Folder::Parameters),
+            None => Script::Ready(self.select_top(1000).unwrap_or_default()),
         }
     }
 
@@ -502,34 +517,294 @@ impl Node {
         if !self.actions().contains(&action) {
             return None;
         }
-        let text = match action {
-            Action::SelectTop | Action::ScriptDrop => return None,
-            Action::ScriptCreate if self.kind == Kind::Table => {
-                let database = self.database.as_deref()?;
-                return table_script::create(database, &self.schema, &self.name, rows);
+        match action.script_as() {
+            Some(what) => self.finish_as(what, rows),
+            None if action == Action::Execute => {
+                Some(self.in_database(&execute(&self.qualified(), rows)))
             }
-            Action::ScriptCreate | Action::ScriptAlter => module(action, rows)?,
-            Action::ScriptInsert => insert(&self.qualified(), rows)?,
-            Action::ScriptUpdate => update(&self.qualified(), rows)?,
-            Action::ScriptDelete => {
-                let condition = condition(rows)?;
-                format!("DELETE FROM {}\n{condition}", self.qualified())
+            None => None,
+        }
+    }
+
+    /// The first rows of a table or a view.
+    pub fn select_top(&self, rows: u32) -> Option<String> {
+        let from = self.qualified();
+        matches!(self.kind, Kind::Table | Kind::View)
+            .then(|| self.in_database(&format!("SELECT TOP ({rows}) *\nFROM {from}\n")))
+    }
+
+    /// What "Script as" offers. Not here: table and CLR types, and creating an
+    /// index that isn't a rowstore one, which would take more than what
+    /// `table_script` reads.
+    pub fn script_as(&self) -> &'static [ScriptAs] {
+        use ScriptAs::*;
+        match self.kind {
+            Kind::Table => &[
+                Create,
+                Alter,
+                Drop,
+                DropAndCreate,
+                Select,
+                Insert,
+                Update,
+                Delete,
+            ],
+            Kind::View | Kind::Function => &[Create, Alter, Drop, DropAndCreate, Select],
+            Kind::Procedure => &[Create, Alter, Drop, DropAndCreate, Execute],
+            Kind::Trigger | Kind::DatabaseTrigger => &[Create, Alter, Drop, DropAndCreate],
+            // Only an alias has a base type in its detail.
+            Kind::Type if matches!(self.detail.as_str(), "" | "table") => &[Drop],
+            Kind::Synonym | Kind::Sequence | Kind::Type => &[Create, Drop, DropAndCreate],
+            Kind::Index if !self.is_rowstore() => &[Drop],
+            Kind::Index | Kind::Key | Kind::Constraint => &[Create, Drop],
+            Kind::Database if !self.open || is_system(&self.name) => &[],
+            Kind::User | Kind::Role | Kind::ServerRole if self.is_built_in() => &[],
+            Kind::Database | Kind::Login | Kind::ServerRole | Kind::User | Kind::Role => {
+                &[Create, Drop]
             }
-            Action::Execute => execute(&self.qualified(), rows),
+            _ => &[],
+        }
+    }
+
+    /// One of [`script_as`](Self::script_as); any other gives an empty text.
+    pub fn script_for(&self, what: ScriptAs) -> Script {
+        use ScriptAs::*;
+        if !self.script_as().contains(&what) {
+            return Script::Ready(String::new());
+        }
+        let table = |of: &Node| {
+            let database = of.database.as_deref().unwrap_or_default();
+            Script::Definition(table_script::query(database, &of.schema, &of.name))
+        };
+        match (what, self.kind, self.parent.as_deref()) {
+            // Whether it is a key's, which goes with its key, is in the rows.
+            (Drop, Kind::Index, Some(parent)) => table(parent),
+            (Drop, ..) => Script::Ready(self.in_database(&self.drop_statement())),
+            (Create, Kind::Index | Kind::Key | Kind::Constraint, Some(parent)) => table(parent),
+            (Create | Alter | DropAndCreate, Kind::Table, _) => table(self),
+            (Create | Alter | DropAndCreate, ..) => Script::Definition(self.definition_query()),
+            (Execute, ..) | (Select, Kind::Function, _) => Script::Columns(self.call_query()),
+            (Select | Insert | Update | Delete, ..) => self.query_of(Folder::Columns),
+        }
+    }
+
+    /// As [`finish`](Self::finish), for [`script_for`](Self::script_for).
+    pub fn finish_as(&self, what: ScriptAs, rows: &ResultSet) -> Option<String> {
+        use ScriptAs::*;
+        if !self.script_as().contains(&what) {
+            return None;
+        }
+        let name = &self.qualified();
+        let text = match what {
+            Create => self.create(rows)?,
+            Alter if self.kind == Kind::Table => alter_table(name, rows)?,
+            Alter => module(true, rows)?,
+            Drop if self.kind == Kind::Index => self.drop_index(rows)?,
+            Drop => return None,
+            DropAndCreate => {
+                let lost = match self.kind {
+                    Kind::Table => {
+                        "Its rows, triggers and permissions are lost: CREATE doesn't bring them back."
+                    }
+                    Kind::View => {
+                        "Its indexes, triggers and permissions are lost: \
+                         CREATE doesn't bring them back."
+                    }
+                    Kind::Trigger | Kind::DatabaseTrigger => {
+                        "If it was disabled, it comes back enabled."
+                    }
+                    _ => "The permissions given on it are lost: CREATE doesn't bring them back.",
+                };
+                let (drop, create) = (self.drop_statement(), self.create(rows)?);
+                format!("-- {lost}\n{drop}GO\n{create}")
+            }
+            Select if self.kind == Kind::Function => call(name, rows)?,
+            Select => select(name, rows)?,
+            Insert => insert(name, rows)?,
+            Update => update(name, rows)?,
+            Delete => format!("DELETE FROM {name}\n{}", condition(rows)?),
+            Execute => execute_declared(name, rows)?,
         };
         Some(self.in_database(&text))
     }
 
-    fn qualified(&self) -> String {
+    /// The `CREATE` in the rows [`script_for`](Self::script_for) asked for.
+    fn create(&self, rows: &ResultSet) -> Option<String> {
+        let name = &self.qualified();
+        match self.kind {
+            Kind::Table => {
+                let database = self.database.as_deref()?;
+                let whole = table_script::create(database, &self.schema, &self.name, rows)?;
+                let text = whole.strip_prefix(&self.in_database(""))?;
+                Some(text.to_string())
+            }
+            Kind::Index | Kind::Key | Kind::Constraint => self.create_part(rows),
+            Kind::Synonym => {
+                let base = cell(rows.rows.first()?, 0)?;
+                Some(format!("CREATE SYNONYM {name} FOR {base}\n"))
+            }
+            Kind::Sequence => create_sequence(name, rows.rows.first()?),
+            Kind::Type => {
+                let row = rows.rows.first()?;
+                let null = if flag(row, 6) { "NULL" } else { "NOT NULL" };
+                let base = data_type(row, 0)?;
+                Some(format!("CREATE TYPE {name} FROM {base} {null}\n"))
+            }
+            Kind::Database => create_database(&self.name, rows),
+            Kind::Login => create_login(&self.name, rows.rows.first()?),
+            Kind::User => {
+                let database = self.database.as_deref()?;
+                create_user(database, &self.name, rows.rows.first()?)
+            }
+            Kind::Role | Kind::ServerRole => {
+                let owner = cell(rows.rows.first()?, 0);
+                let owner = owner.map(|owner| format!(" AUTHORIZATION {}", ident(owner)));
+                Some(format!(
+                    "CREATE {} {}{}\n",
+                    self.role_words(),
+                    ident(&self.name),
+                    owner.unwrap_or_default()
+                ))
+            }
+            _ => module(false, rows),
+        }
+    }
+
+    /// An index or a constraint of a table, as `table_script` writes it: what
+    /// it adds to the script of a table with a single column.
+    fn create_part(&self, rows: &ResultSet) -> Option<String> {
+        let parent = self.parent.as_deref()?;
+        let table = parent.qualified();
+        let kinds: &[&str] = match self.kind {
+            Kind::Index => &["primary", "unique", "index"],
+            Kind::Key => &["primary", "unique", "foreign"],
+            _ => &["check"],
+        };
+        if self.kind == Kind::Constraint {
+            // A default comes with its column.
+            let mut columns = rows
+                .rows
+                .iter()
+                .filter(|row| cell(row, 0) == Some("column"));
+            if let Some(row) = columns.find(|row| cell(row, 15) == Some(&self.name)) {
+                let (column, default) = (ident(cell(row, 1)?), cell(row, 16)?);
+                let name = ident(&self.name);
+                return Some(format!(
+                    "ALTER TABLE {table} ADD CONSTRAINT {name} DEFAULT {default} FOR {column}\nGO\n"
+                ));
+            }
+        }
+        let mut small = ResultSet::default();
+        let column = ["column", "c", "sys", "int", "0", "4", "10", "0", "0"];
+        small.push(column.map(|value| Some(value.to_string())).into());
+        let script = |rows: &ResultSet| {
+            let database = parent.database.as_deref()?;
+            table_script::create(database, &parent.schema, &parent.name, rows)
+        };
+        let bare = script(&small)?;
+        for row in self.rows_in(kinds, rows) {
+            small.push(row.clone());
+        }
+        let whole = script(&small)?;
+        let end = "\n)\nGO\n";
+        // Not so when it says that it left the part out.
+        let added = whole.strip_prefix(bare.strip_suffix(end)?)?;
+        // Inside the CREATE TABLE, or after it.
+        let text = match added.strip_prefix(",\n    ") {
+            Some(key) => format!("ALTER TABLE {table} ADD {}\nGO\n", key.strip_suffix(end)?),
+            None => added.strip_prefix(end)?.to_string(),
+        };
+        if text.is_empty() {
+            return None;
+        }
+        let foreign_or_check = |row: &Vec<_>| matches!(cell(row, 0), Some("foreign" | "check"));
+        Some(if !self.rows_in(kinds, rows).any(foreign_or_check) {
+            format!("-- Without its filegroup, compression or other options.\n{text}")
+        } else {
+            text
+        })
+    }
+
+    /// Its own rows of `table_script::query`.
+    fn rows_in<'a>(
+        &'a self,
+        kinds: &'a [&str],
+        rows: &'a ResultSet,
+    ) -> impl Iterator<Item = &'a Vec<Option<String>>> {
+        rows.rows.iter().filter(move |row| {
+            cell(row, 0).is_some_and(|kind| kinds.contains(&kind))
+                && cell(row, 1) == Some(&self.name)
+        })
+    }
+
+    fn drop_index(&self, rows: &ResultSet) -> Option<String> {
+        let (name, table) = (ident(&self.name), self.parent.as_deref()?.qualified());
+        let kinds = &["primary", "unique", "index", "skipped"];
+        let row = self.rows_in(kinds, rows).next()?;
+        Some(match cell(row, 0) {
+            Some("primary" | "unique") => format!("ALTER TABLE {table} DROP CONSTRAINT {name}\n"),
+            _ => format!("DROP INDEX {name} ON {table}\n"),
+        })
+    }
+
+    fn is_rowstore(&self) -> bool {
+        let kind = self.detail.rsplit(", ").next();
+        matches!(kind, Some("clustered" | "nonclustered"))
+    }
+
+    /// The server makes them, and doesn't let them be dropped.
+    fn is_built_in(&self) -> bool {
+        let names: &[&str] = match self.kind {
+            Kind::User => &["dbo", "guest", "sys", "INFORMATION_SCHEMA"],
+            Kind::Role => &[
+                "public",
+                "db_accessadmin",
+                "db_backupoperator",
+                "db_datareader",
+                "db_datawriter",
+                "db_ddladmin",
+                "db_denydatareader",
+                "db_denydatawriter",
+                "db_owner",
+                "db_securityadmin",
+            ],
+            _ => &[
+                "public",
+                "bulkadmin",
+                "dbcreator",
+                "diskadmin",
+                "processadmin",
+                "securityadmin",
+                "serveradmin",
+                "setupadmin",
+                "sysadmin",
+            ],
+        };
+        names.contains(&self.name.as_str()) || self.name.starts_with("##MS_")
+    }
+
+    fn role_words(&self) -> &'static str {
+        match self.kind {
+            Kind::ServerRole => "SERVER ROLE",
+            _ => "ROLE",
+        }
+    }
+
+    pub(super) fn qualified(&self) -> String {
         qualified(&self.schema, &self.name)
     }
 
-    fn in_database(&self, text: &str) -> String {
-        let database = self.database.as_deref().unwrap_or_default();
+    /// What belongs to the server, and a database itself, from `master`.
+    pub(super) fn in_database(&self, text: &str) -> String {
+        let database = match self.kind {
+            Kind::Database | Kind::Login | Kind::ServerRole => "master",
+            _ => self.database.as_deref().unwrap_or_default(),
+        };
         format!("USE {}\nGO\n{text}", ident(database))
     }
 
     fn drop_statement(&self) -> String {
+        let name = ident(&self.name);
         let what = match self.kind {
             Kind::View => "VIEW",
             Kind::Synonym => "SYNONYM",
@@ -539,11 +814,142 @@ impl Node {
             Kind::Sequence => "SEQUENCE",
             Kind::Trigger => "TRIGGER",
             Kind::DatabaseTrigger => {
-                return format!("DROP TRIGGER {} ON DATABASE\n", ident(&self.name));
+                return format!("DROP TRIGGER {name} ON DATABASE\n");
+            }
+            Kind::Key | Kind::Constraint => {
+                let parent = self.parent.as_deref();
+                let table = parent.map(Node::qualified).unwrap_or_default();
+                return format!("ALTER TABLE {table} DROP CONSTRAINT {name}\n");
+            }
+            Kind::Database => {
+                return format!("-- Its files are deleted too.\nDROP DATABASE {name}\n");
+            }
+            Kind::Login => {
+                return format!(
+                    "-- Its users stay in each database, without a login.\nDROP LOGIN {name}\n"
+                );
+            }
+            Kind::User => return format!("DROP USER {name}\n"),
+            Kind::Role | Kind::ServerRole => {
+                let role = self.role_words();
+                return format!("-- Fails while it has members.\nDROP {role} {name}\n");
             }
             _ => "TABLE",
         };
         format!("DROP {what} {}\n", self.qualified())
+    }
+
+    /// The query of a folder inside this one.
+    fn query_of(&self, folder: Folder) -> Script {
+        let folder = &folders(self.database.as_deref(), Some(self), &[folder])[0];
+        match folder.children() {
+            Children::Query(sql) => Script::Columns(sql),
+            _ => Script::Ready(String::new()),
+        }
+    }
+
+    /// The parameters of a procedure or function, with the kind and the
+    /// definition of their owner: one row for one without any.
+    fn call_query(&self) -> String {
+        let db = &ident(self.database.as_deref().unwrap_or_default());
+        format!(
+            "SELECT s.name AS schema_name, p.name AS name, {},\n\
+             CONVERT(int, p.is_output) AS is_output, r.type AS kind, m.definition\n\
+             FROM {db}.sys.objects AS r\n\
+             LEFT JOIN {db}.sys.parameters AS p \
+             ON p.object_id = r.object_id AND p.parameter_id > 0\n{}\n\
+             LEFT JOIN {db}.sys.sql_modules AS m ON m.object_id = r.object_id\n{}\n\
+             ORDER BY p.parameter_id",
+            type_columns("p").join(", "),
+            type_joins(db, "p"),
+            owner(db, "r.object_id", &self.schema, &self.name)
+        )
+    }
+
+    /// What [`create`](Self::create) reads, for all but a table and its parts.
+    fn definition_query(&self) -> String {
+        let db = &ident(self.database.as_deref().unwrap_or_default());
+        let name = literal(&self.name);
+        // A principal made from a certificate or a key has its `sid`.
+        let mapped = |db: &str| {
+            format!(
+                "LEFT JOIN {db}.sys.certificates AS c ON c.sid = p.sid\n\
+                 LEFT JOIN {db}.sys.asymmetric_keys AS k ON k.sid = p.sid"
+            )
+        };
+        match self.kind {
+            Kind::Synonym => format!(
+                "SELECT b.base_object_name\nFROM {db}.sys.synonyms AS b\n{}",
+                owner(db, "b.object_id", &self.schema, &self.name)
+            ),
+            // `sql_variant` numbers.
+            Kind::Sequence => format!(
+                "SELECT ts.name AS type_schema, ty.name AS type, \
+                 CONVERT(int, ty.is_user_defined) AS user_defined, ty.max_length, \
+                 q.precision, q.scale,\n\
+                 CONVERT(nvarchar(40), q.start_value) AS start_value, \
+                 CONVERT(nvarchar(40), q.increment) AS increment, \
+                 CONVERT(nvarchar(40), q.minimum_value) AS minimum_value, \
+                 CONVERT(nvarchar(40), q.maximum_value) AS maximum_value,\n\
+                 CONVERT(int, q.is_cycling) AS is_cycling, \
+                 CONVERT(int, q.is_cached) AS is_cached, q.cache_size, \
+                 CONVERT(nvarchar(40), q.current_value) AS current_value\n\
+                 FROM {db}.sys.sequences AS q\n{}\n{}",
+                type_joins(db, "q"),
+                owner(db, "q.object_id", &self.schema, &self.name)
+            ),
+            Kind::Type => format!(
+                "SELECT NULL AS base_schema, b.name AS base, 0 AS base_user_defined, \
+                 t.max_length, t.precision, t.scale, CONVERT(int, t.is_nullable) AS is_nullable\n\
+                 FROM {db}.sys.types AS t\n\
+                 JOIN {db}.sys.schemas AS s ON s.schema_id = t.schema_id\n\
+                 JOIN {db}.sys.types AS b ON b.user_type_id = t.system_type_id\n\
+                 WHERE s.name = {} AND t.name = {name}",
+                literal(&self.schema)
+            ),
+            // A snapshot is created another way.
+            Kind::Database => format!(
+                "SELECT d.collation_name, d.recovery_model_desc, f.name, f.physical_name, \
+                 f.type, f.type_desc, f.size, f.max_size, f.growth, \
+                 CONVERT(int, f.is_percent_growth) AS is_percent_growth, g.name AS filegroup\n\
+                 FROM sys.databases AS d\n\
+                 LEFT JOIN {db}.sys.database_files AS f ON 1 = 1\n\
+                 LEFT JOIN {db}.sys.filegroups AS g ON g.data_space_id = f.data_space_id\n\
+                 WHERE d.name = {name} AND d.source_database_id IS NULL\n\
+                 ORDER BY f.type, f.data_space_id, f.file_id"
+            ),
+            Kind::Login => format!(
+                "SELECT p.type, p.default_database_name, \
+                 CONVERT(int, p.is_disabled) AS is_disabled, \
+                 CONVERT(int, l.is_policy_checked) AS is_policy_checked, \
+                 CONVERT(int, l.is_expiration_checked) AS is_expiration_checked, \
+                 COALESCE(c.name, k.name) AS mapped\n\
+                 FROM sys.server_principals AS p\n\
+                 LEFT JOIN sys.sql_logins AS l ON l.principal_id = p.principal_id\n{}\n\
+                 WHERE p.name = {name} AND p.type <> 'R'",
+                mapped("[master]")
+            ),
+            Kind::User => format!(
+                "SELECT p.type, p.default_schema_name, p.authentication_type, l.name AS login, \
+                 COALESCE(c.name, k.name) AS mapped\n\
+                 FROM {db}.sys.database_principals AS p\n\
+                 LEFT JOIN sys.server_principals AS l ON l.sid = p.sid\n{}\n\
+                 WHERE p.name = {name} AND p.type <> 'R'",
+                mapped(db)
+            ),
+            Kind::Role | Kind::ServerRole => {
+                let view = match self.kind {
+                    Kind::Role => format!("{db}.sys.database_principals"),
+                    _ => "sys.server_principals".into(),
+                };
+                format!(
+                    "SELECT o.name AS owner\nFROM {view} AS p\n\
+                     LEFT JOIN {view} AS o ON o.principal_id = p.owning_principal_id\n\
+                     WHERE p.name = {name} AND p.type = 'R'"
+                )
+            }
+            _ => self.module_query(),
+        }
     }
 
     fn module_query(&self) -> String {
@@ -604,10 +1010,10 @@ fn detail(folder: Folder, row: &[Option<String>]) -> String {
     parts.collect::<Vec<_>>().join(", ")
 }
 
-fn module(action: Action, rows: &ResultSet) -> Option<String> {
+fn module(alter: bool, rows: &ResultSet) -> Option<String> {
     let row = rows.rows.first()?;
     let mut definition = cell(row, 0)?.trim_end().to_string();
-    if action == Action::ScriptAlter {
+    if alter {
         let tokens = tokens(&definition);
         let at = tokens.iter().position(|token| token.is("CREATE"))?;
         let mut last = tokens[at];
@@ -644,6 +1050,275 @@ fn columns(
 /// Not an identity, computed or `rowversion` column.
 fn takes_a_value(row: &[Option<String>], kind: &str) -> bool {
     !flag(row, 12) && !flag(row, 13) && kind != "timestamp"
+}
+
+fn select(from: &str, rows: &ResultSet) -> Option<String> {
+    rows.rows.first()?;
+    let columns = columns(rows, |_, _| true);
+    let names: Vec<_> = columns.iter().map(|(name, _)| name.as_str()).collect();
+    Some(format!(
+        "SELECT\n    {}\nFROM {from}\n",
+        names.join(",\n    ")
+    ))
+}
+
+/// From the rows of `table_script::query`, which has the collation: a column
+/// altered without its own takes the database's.
+fn alter_table(table: &str, rows: &ResultSet) -> Option<String> {
+    let (mut alter, mut drop) = (String::new(), String::new());
+    for row in &rows.rows {
+        if cell(row, 0) != Some("column") {
+            continue;
+        }
+        let name = ident(cell(row, 1)?);
+        let kind = data_type(row, 2)?;
+        // The server alters neither a computed column nor a `rowversion`.
+        if !flag(row, 11) && kind != "timestamp" {
+            // An alias type doesn't take one.
+            let collation = cell(row, 17).filter(|_| !flag(row, 4));
+            let collation = collation.map(|name| format!(" COLLATE {name}"));
+            alter.push_str(&format!(
+                "ALTER TABLE {table} ALTER COLUMN {name} {kind}{} {};\n",
+                collation.unwrap_or_default(),
+                if flag(row, 8) { "NULL" } else { "NOT NULL" }
+            ));
+        }
+        drop.push_str(&format!("ALTER TABLE {table} DROP COLUMN {name};\n"));
+    }
+    if drop.is_empty() {
+        return None;
+    }
+    let add = format!("ALTER TABLE {table} ADD <column> <type> NULL;\n");
+    let constraint = format!("ALTER TABLE {table} ADD CONSTRAINT <name>");
+    let constraints = format!(
+        "{constraint} CHECK (<condition>);\n\
+         {constraint} DEFAULT <value> FOR <column>;\n\
+         {constraint} FOREIGN KEY (<column>) REFERENCES <schema>.<table> (<column>);\n"
+    );
+    let mut text = "-- Nothing here runs as it is: uncomment what you need.\n".to_string();
+    for statements in [add, alter, drop, constraints] {
+        if let Some(statements) = statements.strip_suffix('\n') {
+            text.push_str(&format!("\n{}\n", commented(statements)));
+        }
+    }
+    Some(text)
+}
+
+/// `text` with each of its lines as a comment: a name can have a line break,
+/// and uncommenting has to give it back.
+fn commented(text: &str) -> String {
+    let mut out = "-- ".to_string();
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        out.push(c);
+        if c == '\n' || (c == '\r' && rest.peek() != Some(&'\n')) {
+            out.push_str("-- ");
+        }
+    }
+    out
+}
+
+fn create_sequence(name: &str, row: &[Option<String>]) -> Option<String> {
+    let kind = data_type(row, 0)?;
+    let numbers: Option<Vec<_>> = (6..10).map(|at| cell(row, at)).collect();
+    let [start, increment, minimum, maximum] = numbers?[..] else {
+        return None;
+    };
+    let cycle = if flag(row, 10) { "CYCLE" } else { "NO CYCLE" };
+    let cache = match cell(row, 12) {
+        _ if !flag(row, 11) => "NO CACHE".into(),
+        Some(size) => format!("CACHE {size}"),
+        None => "CACHE".to_string(),
+    };
+    let mut text = String::new();
+    if let Some(current) = cell(row, 13) {
+        text = format!("-- The one it comes from is at {current}: this one starts again.\n");
+    }
+    text.push_str(&format!(
+        "CREATE SEQUENCE {name}\n    AS {kind}\n    START WITH {start}\n    \
+         INCREMENT BY {increment}\n    MINVALUE {minimum}\n    MAXVALUE {maximum}\n    \
+         {cycle}\n    {cache}\n"
+    ));
+    Some(text)
+}
+
+fn create_database(name: &str, rows: &ResultSet) -> Option<String> {
+    let first = rows.rows.first()?;
+    let mut skipped = String::new();
+    // The files under what goes before them, in the order they came.
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for row in &rows.rows {
+        let (Some(file), Some(path)) = (cell(row, 2), cell(row, 3)) else {
+            continue;
+        };
+        let group = match (cell(row, 4), cell(row, 10)) {
+            (Some("0"), Some(group)) if group != "PRIMARY" => {
+                format!(",\nFILEGROUP {}", ident(group))
+            }
+            (Some("0"), _) => "\nON PRIMARY".into(),
+            (Some("1"), _) => "\nLOG ON".into(),
+            _ => {
+                let kind = cell(row, 5).unwrap_or_default();
+                let what = one_line(&format!("{} ({kind})", ident(file)));
+                skipped.push_str(&format!("-- Not scripted: {what}\n"));
+                continue;
+            }
+        };
+        let text = database_file(file, path, row)?;
+        match groups.last_mut() {
+            Some((last, files)) if *last == group => files.push(text),
+            _ => groups.push((group, vec![text])),
+        }
+    }
+    let files: String = groups
+        .iter()
+        .map(|(group, files)| format!("{group}\n    {}", files.join(",\n    ")))
+        .collect();
+    let paths = if files.is_empty() {
+        "Its files aren't visible to this login: these go where the server puts new ones."
+    } else {
+        "With the paths of the one it comes from: for another on the same server, change them."
+    };
+    let new = CreateDatabase {
+        name: name.into(),
+        collation: cell(first, 0).unwrap_or_default().into(),
+        recovery: match cell(first, 1) {
+            Some("FULL") => Some(Recovery::Full),
+            Some("SIMPLE") => Some(Recovery::Simple),
+            Some("BULK_LOGGED") => Some(Recovery::BulkLogged),
+            _ => None,
+        },
+    };
+    let script = new.script_with(&files).ok()?;
+    Some(format!("-- {paths}\n{skipped}{script}\n"))
+}
+
+fn database_file(name: &str, path: &str, row: &[Option<String>]) -> Option<String> {
+    let number = |at| cell(row, at)?.parse::<i64>().ok();
+    // The catalog counts pages of 8 KB; past an `int` the server wants a
+    // bigger unit.
+    let size = |pages: i64| match pages * 8 {
+        kb if kb > i64::from(i32::MAX) => format!("{}MB", (kb + 1023) / 1024),
+        kb => format!("{kb}KB"),
+    };
+    let max = match number(7)? {
+        -1 => "MAXSIZE = UNLIMITED, ".into(),
+        // It doesn't grow.
+        0 => String::new(),
+        pages => format!("MAXSIZE = {}, ", size(pages)),
+    };
+    let growth = match number(8)? {
+        percent if flag(row, 9) => format!("{percent}%"),
+        pages => size(pages),
+    };
+    Some(format!(
+        "(NAME = {}, FILENAME = {}, SIZE = {}, {max}FILEGROWTH = {growth})",
+        literal(name),
+        literal(path),
+        size(number(6)?)
+    ))
+}
+
+/// Goes with `Secret::ToType`.
+const TYPE_THE_PASSWORD: &str =
+    "-- Its password can't be read: type one in its place, between quotes.\n";
+
+/// What a principal of this type is made from, other than a password or a
+/// login; `mapped` is its certificate or key. `None` when that isn't visible.
+fn source(kind: &str, mapped: Option<&str>) -> Option<String> {
+    Some(match kind {
+        "C" => format!("CERTIFICATE {}", ident(mapped?)),
+        "K" => format!("ASYMMETRIC KEY {}", ident(mapped?)),
+        _ => "EXTERNAL PROVIDER".into(),
+    })
+}
+
+fn create_login(name: &str, row: &[Option<String>]) -> Option<String> {
+    let kind = match cell(row, 0)?.trim_end() {
+        "S" => LoginKind::Sql {
+            password: "*".into(),
+            // The server's default when it isn't visible.
+            enforce_policy: cell(row, 3) != Some("0"),
+            must_change: false,
+        },
+        "U" | "G" => LoginKind::Windows,
+        other => {
+            let from = source(other, cell(row, 5))?;
+            return Some(format!("CREATE LOGIN {}\nFROM {from};\n", ident(name)));
+        }
+    };
+    let comment = match kind {
+        LoginKind::Sql { .. } => TYPE_THE_PASSWORD,
+        LoginKind::Windows => "",
+    };
+    let login = CreateLogin {
+        name: name.into(),
+        kind,
+        default_database: cell(row, 1).unwrap_or_default().into(),
+    };
+    let mut text = format!("{comment}{}\n", login.script(Secret::ToType).ok()?);
+    let mut after = Vec::new();
+    if flag(row, 4) {
+        after.push(format!(
+            "ALTER LOGIN {} WITH CHECK_EXPIRATION = ON;",
+            ident(name)
+        ));
+    }
+    if flag(row, 2) {
+        after.push(set_login_enabled(name, false));
+    }
+    if !after.is_empty() {
+        text.push_str(&format!(
+            "-- Not to a login that already had this name.\nIF @@ERROR = 0\nBEGIN\n    {}\nEND;\n",
+            after.join("\n    ")
+        ));
+    }
+    Some(text)
+}
+
+fn create_user(database: &str, name: &str, row: &[Option<String>]) -> Option<String> {
+    let user = ident(name);
+    let schema = cell(row, 1).map(|schema| format!("DEFAULT_SCHEMA = {}", ident(schema)));
+    let with = schema.as_ref().map(|schema| format!(" WITH {schema}"));
+    let with = with.unwrap_or_default();
+    let kind = cell(row, 0)?.trim_end();
+    if matches!(kind, "C" | "K") {
+        let from = source(kind, cell(row, 4))?;
+        return Some(format!("CREATE USER {user} FOR {from};\n"));
+    }
+    if let Some(login) = cell(row, 3) {
+        let new = CreateUser {
+            database: database.into(),
+            name: name.into(),
+            login: login.into(),
+            default_schema: cell(row, 1).unwrap_or_default().into(),
+            roles: Vec::new(),
+        };
+        let script = new.script().ok()?;
+        let text = script.strip_prefix(&format!("USE {}\nGO\n", ident(database)))?;
+        return Some(format!("{text}\n"));
+    }
+    // `authentication_type`: 0 is none, 2 its own password in the database.
+    Some(match (kind, cell(row, 2)) {
+        ("E" | "X", _) => {
+            let from = source(kind, None)?;
+            format!("CREATE USER {user} FROM {from}{with};\n")
+        }
+        // Its name is the Windows account's.
+        ("U" | "G", _) => format!("CREATE USER {user}{with};\n"),
+        (_, Some("0")) => format!("CREATE USER {user} WITHOUT LOGIN{with};\n"),
+        (_, Some("2")) => {
+            let schema = schema.map(|schema| format!(", {schema}"));
+            format!(
+                "{TYPE_THE_PASSWORD}CREATE USER {user} WITH PASSWORD = <password>{};\n",
+                schema.unwrap_or_default()
+            )
+        }
+        _ => format!(
+            "-- Its login isn't there, or isn't visible to this one.\n\
+             CREATE USER {user} FOR LOGIN <login>{with};\n"
+        ),
+    })
 }
 
 fn insert(table: &str, rows: &ResultSet) -> Option<String> {
@@ -707,6 +1382,115 @@ fn execute(procedure: &str, rows: &ResultSet) -> String {
         text.push_str(&format!("    {name} = {value}{comma} -- {kind}\n"));
     }
     text
+}
+
+/// A row of [`Node::call_query`].
+struct Parameter<'a> {
+    name: &'a str,
+    kind: String,
+    output: bool,
+    default: Option<String>,
+}
+
+fn parameters(rows: &ResultSet) -> Vec<Parameter<'_>> {
+    let parameter = |row| {
+        let name = cell(row, 1)?;
+        Some(Parameter {
+            name,
+            kind: data_type(row, 2).unwrap_or("type".into()),
+            output: flag(row, 8),
+            default: cell(row, 10).and_then(|definition| default(definition, name)),
+        })
+    };
+    rows.rows.iter().filter_map(|row| parameter(row)).collect()
+}
+
+/// The default that a module's own text gives a parameter: the catalog only
+/// keeps those of CLR modules.
+fn default(definition: &str, parameter: &str) -> Option<String> {
+    let tokens = tokens(definition);
+    let at = tokens.iter().position(|token| token.text == parameter)?;
+    let mut depth = 0;
+    let mut value: Option<String> = None;
+    for (after, token) in tokens[at + 1..].iter().enumerate() {
+        if token.symbol("(") {
+            depth += 1;
+        } else if token.symbol(")") {
+            depth -= 1;
+        }
+        // `@a AS int` declares its type.
+        let ends = token.symbol(",") && depth == 0
+            || token.is_any(&["OUT", "OUTPUT", "READONLY", "WITH", "FOR", "RETURNS"])
+            || token.is("AS") && after > 0;
+        if ends || depth < 0 {
+            break;
+        }
+        match &mut value {
+            Some(value) => value.push_str(token.text),
+            None if token.symbol("=") => value = Some(String::new()),
+            None => {}
+        }
+    }
+    value.filter(|value| !value.is_empty())
+}
+
+/// A function in a `SELECT`: as a value, or in the `FROM` if it gives a table.
+fn call(function: &str, rows: &ResultSet) -> Option<String> {
+    let kind = cell(rows.rows.first()?, 9)?.trim_end();
+    let values: Vec<_> = parameters(rows)
+        .iter()
+        .map(|parameter| {
+            // A function's argument can't be left out.
+            let default = parameter.default.as_ref();
+            let default = default.map(|value| format!(", or DEFAULT: {value}"));
+            let default = default.unwrap_or_default();
+            format!("<{} {}{default}>", parameter.name, parameter.kind)
+        })
+        .collect();
+    let from = match kind {
+        "IF" | "TF" | "FT" => " *\nFROM",
+        _ => "",
+    };
+    Some(format!("SELECT{from} {function}({})\n", values.join(", ")))
+}
+
+/// A call that shows what the procedure gives back.
+fn execute_declared(procedure: &str, rows: &ResultSet) -> Option<String> {
+    rows.rows.first()?;
+    let parameters = parameters(rows);
+    let mut result = "@return_value".to_string();
+    while parameters
+        .iter()
+        .any(|parameter| parameter.name.eq_ignore_ascii_case(&result))
+    {
+        result.push('_');
+    }
+    let mut declared = vec![format!("{result} int")];
+    let mut shown = vec![format!("{result} AS [return value]")];
+    for parameter in parameters.iter().filter(|parameter| parameter.output) {
+        let name = parameter.name;
+        declared.push(format!("{name} {}", parameter.kind));
+        shown.push(format!("{name} AS {}", ident(name)));
+    }
+    let mut text = format!(
+        "DECLARE {}\n\nEXEC {result} = {procedure}\n",
+        declared.join(",\n    ")
+    );
+    for (at, parameter) in parameters.iter().enumerate() {
+        let name = parameter.name;
+        let value = if parameter.output {
+            format!("{name} OUTPUT")
+        } else {
+            format!("<{}>", parameter.kind)
+        };
+        let comma = if at + 1 < parameters.len() { "," } else { "" };
+        let default = parameter.default.as_deref().map(one_line);
+        let default = default.map(|value| format!(" -- default: {value}"));
+        let default = default.unwrap_or_default();
+        text.push_str(&format!("    {name} = {value}{comma}{default}\n"));
+    }
+    text.push_str(&format!("\nSELECT {}\n", shown.join(",\n    ")));
+    Some(text)
 }
 
 #[cfg(test)]
@@ -1346,5 +2130,997 @@ EXEC [s'x].[o]]y]
             procedure.finish(Action::Execute, &set(&[])).unwrap(),
             "USE [d]]b]\nGO\nEXEC [s'x].[o]]y]\n"
         );
+    }
+
+    fn inside(parent: &Node, kind: Folder, row: &[&str]) -> Node {
+        folder(parent, kind).parse(&set(&[row]))[0].clone()
+    }
+
+    fn principal(kind: Folder, name: &str) -> Node {
+        let parent = match kind {
+            Folder::Logins | Folder::ServerRoles => root()[1].clone(),
+            _ => database(),
+        };
+        inside(&parent, kind, &["NULL", name])
+    }
+
+    /// Its script, from the rows of the query it asks for.
+    fn made(node: &Node, what: ScriptAs, rows: &[&[&str]]) -> String {
+        assert!(!matches!(node.script_for(what), Script::Ready(_)));
+        node.finish_as(what, &set(rows)).unwrap()
+    }
+
+    fn dropped(node: &Node) -> String {
+        match node.script_for(ScriptAs::Drop) {
+            Script::Ready(text) => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn asked(node: &Node, what: ScriptAs) -> String {
+        match node.script_for(what) {
+            Script::Definition(sql) | Script::Columns(sql) => sql,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_kind_can_be_scripted_as_in_management_studio() {
+        use ScriptAs::*;
+        let table = object(Folder::Tables);
+        let index = |kind| inside(&table, Folder::Indexes, &["s", "i", "0", "1", kind]);
+        let kind = |row| inside(&database(), Folder::Types, row);
+        let module: &[ScriptAs] = &[Create, Alter, Drop, DropAndCreate];
+        let selected: &[ScriptAs] = &[Create, Alter, Drop, DropAndCreate, Select];
+        let simple: &[ScriptAs] = &[Create, Drop, DropAndCreate];
+        let both: &[ScriptAs] = &[Create, Drop];
+        let system = &root()[0].parse(&set(&[]))[0];
+        let cases: &[(Node, &[ScriptAs])] = &[
+            (
+                table.clone(),
+                &[
+                    Create,
+                    Alter,
+                    Drop,
+                    DropAndCreate,
+                    Select,
+                    Insert,
+                    Update,
+                    Delete,
+                ],
+            ),
+            (object(Folder::Views), selected),
+            (object(Folder::Functions), selected),
+            (
+                object(Folder::Procedures),
+                &[Create, Alter, Drop, DropAndCreate, Execute],
+            ),
+            (object(Folder::DatabaseTriggers), module),
+            (inside(&table, Folder::Triggers, &["s", "t", "0"]), module),
+            (object(Folder::Synonyms), simple),
+            (object(Folder::Sequences), simple),
+            (
+                kind(&["s", "t", "NULL", "varchar", "0", "20", "0", "0", "0"]),
+                simple,
+            ),
+            // A table type, and a CLR one.
+            (
+                kind(&["s", "t", "NULL", "NULL", "0", "-1", "0", "0", "1"]),
+                &[Drop],
+            ),
+            (kind(&["s", "t", "NULL", "NULL", "0"]), &[Drop]),
+            (index("NONCLUSTERED"), both),
+            (index("NONCLUSTERED COLUMNSTORE"), &[Drop]),
+            (inside(&table, Folder::Keys, &["s", "k", "PK"]), both),
+            (
+                inside(&table, Folder::Constraints, &["s", "k", "CHECK"]),
+                both,
+            ),
+            (database(), both),
+            (
+                root()[0].parse(&set(&[&["NULL", "a", "OFFLINE", "0"]]))[1].clone(),
+                &[],
+            ),
+            (
+                system.parse(&set(&[&["NULL", "msdb", "ONLINE", "1"]]))[0].clone(),
+                &[],
+            ),
+            (principal(Folder::Logins, "ana"), both),
+            (principal(Folder::ServerRoles, "mine"), both),
+            (principal(Folder::ServerRoles, "sysadmin"), &[]),
+            (principal(Folder::ServerRoles, "##MS_LoginManager##"), &[]),
+            (principal(Folder::Users, "ana"), both),
+            (principal(Folder::Users, "dbo"), &[]),
+            (principal(Folder::Roles, "mine"), both),
+            (principal(Folder::Roles, "db_owner"), &[]),
+            (principal(Folder::Schemas, "s"), &[]),
+            (inside(&table, Folder::Columns, &["s", "c"]), &[]),
+            (folder(&database(), Folder::Tables), &[]),
+        ];
+        let every = [
+            Create,
+            Alter,
+            Drop,
+            DropAndCreate,
+            Select,
+            Insert,
+            Update,
+            Delete,
+            Execute,
+        ];
+        for (node, expected) in cases {
+            assert_eq!(node.script_as(), *expected, "{node:?}");
+            for what in every {
+                let offered = expected.contains(&what);
+                let nothing = node.script_for(what) == Script::Ready(String::new());
+                assert_eq!(nothing, !offered, "{node:?} {what:?}");
+                // Without the rows it needs there is no script, nor a panic.
+                for rows in [
+                    set(&[]),
+                    set(&[&[], &["NULL"], &["column"], &["column", "a"]]),
+                ] {
+                    let made = node.finish_as(what, &rows);
+                    assert!(offered || made.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_query_for_a_script_reads_the_objects_own_database() {
+        let table = object(Folder::Tables);
+        for node in [
+            table.clone(),
+            object(Folder::Views),
+            object(Folder::Procedures),
+            object(Folder::Functions),
+            object(Folder::Synonyms),
+            object(Folder::Sequences),
+            inside(&table, Folder::Triggers, &["s'x", "o]y"]),
+            inside(
+                &table,
+                Folder::Indexes,
+                &["s'x", "i", "0", "0", "CLUSTERED"],
+            ),
+            inside(&table, Folder::Keys, &["s'x", "k", "PK"]),
+            inside(&table, Folder::Constraints, &["s'x", "k", "CHECK"]),
+        ] {
+            let offered = node.script_as();
+            let is_query = |what: &&ScriptAs| !matches!(node.script_for(**what), Script::Ready(_));
+            assert!(offered.iter().any(|what| is_query(&what)));
+            for what in offered {
+                let (Script::Definition(sql) | Script::Columns(sql)) = node.script_for(*what)
+                else {
+                    continue;
+                };
+                let own = sql.matches("[d]]b].sys.").count();
+                assert_eq!(sql.matches("sys.").count(), own, "{sql}");
+                assert!(
+                    sql.contains("s.name = N's''x' AND o.name = N'o]y'"),
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_rows_of_a_table_or_a_view() {
+        for kind in [Folder::Tables, Folder::Views] {
+            assert_eq!(
+                object(kind).select_top(200).unwrap(),
+                "USE [d]]b]\nGO\nSELECT TOP (200) *\nFROM [s'x].[o]]y]\n"
+            );
+        }
+        assert_eq!(object(Folder::Functions).select_top(200), None);
+        assert_eq!(database().select_top(200), None);
+    }
+
+    #[test]
+    fn a_select_names_every_column() {
+        for kind in [Folder::Tables, Folder::Views] {
+            assert_eq!(
+                made(&object(kind), ScriptAs::Select, &[ID, NAME, TOTAL, VERSION]),
+                "\
+USE [d]]b]
+GO
+SELECT
+    [id],
+    [na]]me],
+    [total],
+    [v]
+FROM [s'x].[o]]y]
+"
+            );
+        }
+        assert_eq!(
+            object(Folder::Tables).finish_as(ScriptAs::Select, &set(&[])),
+            None
+        );
+    }
+
+    /// Rows of `table_script::query`.
+    const KEY: &[&str] = &[
+        "column", "id", "sys", "int", "0", "4", "10", "0", "0", "1", "1", "0", "NULL", "NULL", "0",
+        "NULL", "NULL", "NULL", "0",
+    ];
+    const TEXT: &[&str] = &[
+        "column",
+        "a\nb]",
+        "sys",
+        "nvarchar",
+        "0",
+        "100",
+        "0",
+        "0",
+        "1",
+        "NULL",
+        "NULL",
+        "0",
+        "NULL",
+        "NULL",
+        "1",
+        "DF'1",
+        "(N'x')",
+        "Latin1_General_BIN2",
+        "0",
+    ];
+    const COMPUTED: &[&str] = &[
+        "column",
+        "c",
+        "sys",
+        "int",
+        "0",
+        "4",
+        "10",
+        "0",
+        "1",
+        "NULL",
+        "NULL",
+        "1",
+        "([id]*(2))",
+        "0",
+        "0",
+        "NULL",
+        "NULL",
+        "NULL",
+        "0",
+    ];
+    const ROWVERSION: &[&str] = &[
+        "column",
+        "v",
+        "sys",
+        "timestamp",
+        "0",
+        "8",
+        "0",
+        "0",
+        "0",
+        "NULL",
+        "NULL",
+        "0",
+        "NULL",
+        "NULL",
+        "0",
+        "NULL",
+        "NULL",
+        "NULL",
+        "0",
+    ];
+
+    #[test]
+    fn altering_a_table_is_a_template_that_does_nothing_until_uncommented() {
+        let table = object(Folder::Tables);
+        let rows = &[KEY, TEXT, COMPUTED, ROWVERSION];
+        let script = made(&table, ScriptAs::Alter, rows);
+        assert_eq!(
+            script,
+            "\
+USE [d]]b]
+GO
+-- Nothing here runs as it is: uncomment what you need.
+
+-- ALTER TABLE [s'x].[o]]y] ADD <column> <type> NULL;
+
+-- ALTER TABLE [s'x].[o]]y] ALTER COLUMN [id] int NOT NULL;
+-- ALTER TABLE [s'x].[o]]y] ALTER COLUMN [a
+-- b]]] nvarchar(50) COLLATE Latin1_General_BIN2 NULL;
+
+-- ALTER TABLE [s'x].[o]]y] DROP COLUMN [id];
+-- ALTER TABLE [s'x].[o]]y] DROP COLUMN [a
+-- b]]];
+-- ALTER TABLE [s'x].[o]]y] DROP COLUMN [c];
+-- ALTER TABLE [s'x].[o]]y] DROP COLUMN [v];
+
+-- ALTER TABLE [s'x].[o]]y] ADD CONSTRAINT <name> CHECK (<condition>);
+-- ALTER TABLE [s'x].[o]]y] ADD CONSTRAINT <name> DEFAULT <value> FOR <column>;
+-- ALTER TABLE [s'x].[o]]y] ADD CONSTRAINT <name> FOREIGN KEY (<column>) \
+REFERENCES <schema>.<table> (<column>);
+"
+        );
+        // A line break in a name doesn't end its comment.
+        let words = tokens(&script);
+        assert_eq!(words.len(), 3, "{words:?}");
+        for text in ["a\rDROP TABLE x", "a\r\nDROP TABLE x"] {
+            let commented = commented(text);
+            assert!(commented.ends_with("-- DROP TABLE x"), "{commented:?}");
+            assert_eq!(commented.replace("-- ", ""), text);
+        }
+        assert_eq!(table.finish_as(ScriptAs::Alter, &set(&[])), None);
+    }
+
+    #[test]
+    fn drop_and_create_says_what_does_not_come_back() {
+        assert_eq!(
+            made(&object(Folder::Tables), ScriptAs::DropAndCreate, &[KEY]),
+            "\
+USE [d]]b]
+GO
+-- Its rows, triggers and permissions are lost: CREATE doesn't bring them back.
+DROP TABLE [s'x].[o]]y]
+GO
+CREATE TABLE [s'x].[o]]y] (
+    [id] int IDENTITY(1,1) NOT NULL
+)
+GO
+"
+        );
+        let module: &[&[&str]] = &[&["CREATE x", "1", "0"]];
+        let settings = "GO\nSET ANSI_NULLS ON\nGO\nSET QUOTED_IDENTIFIER OFF\nGO\nCREATE x\n";
+        for (node, comment, statement) in [
+            (
+                object(Folder::Views),
+                "Its indexes, triggers and permissions are lost: CREATE doesn't bring them back.",
+                "DROP VIEW [s'x].[o]]y]",
+            ),
+            (
+                object(Folder::Procedures),
+                "The permissions given on it are lost: CREATE doesn't bring them back.",
+                "DROP PROCEDURE [s'x].[o]]y]",
+            ),
+            (
+                object(Folder::DatabaseTriggers),
+                "If it was disabled, it comes back enabled.",
+                "DROP TRIGGER [o]]y] ON DATABASE",
+            ),
+        ] {
+            assert_eq!(
+                made(&node, ScriptAs::DropAndCreate, module),
+                format!("USE [d]]b]\nGO\n-- {comment}\n{statement}\n{settings}")
+            );
+            // Encrypted: dropping it would lose it.
+            let encrypted = set(&[&["NULL", "1", "1"]]);
+            for what in [ScriptAs::Create, ScriptAs::Alter, ScriptAs::DropAndCreate] {
+                assert_eq!(node.finish_as(what, &encrypted), None);
+            }
+        }
+    }
+
+    #[test]
+    fn executing_a_procedure_shows_what_it_gives_back() {
+        let procedure = object(Folder::Procedures);
+        let definition = "\
+-- @id int = 9
+CREATE PROC p(@id AS int, @name nvarchar(50) = N'a,
+b' , @low decimal(5,2) = -1.5, @list Li READONLY, @total decimal(18,2) = NULL OUTPUT)
+WITH RECOMPILE AS SELECT @x = 1";
+        let rows: &[&[&str]] = &[
+            &[
+                "s", "@id", "sys", "int", "0", "4", "10", "0", "0", "P ", definition,
+            ],
+            &[
+                "s", "@name", "sys", "nvarchar", "0", "100", "0", "0", "0", "P ", definition,
+            ],
+            &[
+                "s", "@low", "sys", "decimal", "0", "5", "5", "2", "0", "P ", definition,
+            ],
+            &[
+                "s", "@list", "dbo", "Li\nst", "1", "-1", "0", "0", "0", "P ", definition,
+            ],
+            &[
+                "s", "@total", "sys", "decimal", "0", "9", "18", "2", "1", "P ", definition,
+            ],
+        ];
+        assert_eq!(
+            made(&procedure, ScriptAs::Execute, rows),
+            "\
+USE [d]]b]
+GO
+DECLARE @return_value int,
+    @total decimal(18,2)
+
+EXEC @return_value = [s'x].[o]]y]
+    @id = <int>,
+    @name = <nvarchar(50)>, -- default: N'a, b'
+    @low = <decimal(5,2)>, -- default: -1.5
+    @list = <[dbo].[Li
+st]>,
+    @total = @total OUTPUT -- default: NULL
+
+SELECT @return_value AS [return value],
+    @total AS [@total]
+"
+        );
+        // Without parameters, and with its definition hidden.
+        assert_eq!(
+            made(
+                &procedure,
+                ScriptAs::Execute,
+                &[&[
+                    "s", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "P "
+                ]]
+            ),
+            "\
+USE [d]]b]
+GO
+DECLARE @return_value int
+
+EXEC @return_value = [s'x].[o]]y]
+
+SELECT @return_value AS [return value]
+"
+        );
+        // Its own parameter with the name of our variable.
+        let own: &[&[&str]] = &[&[
+            "s",
+            "@Return_Value",
+            "sys",
+            "int",
+            "0",
+            "4",
+            "10",
+            "0",
+            "1",
+            "P ",
+        ]];
+        let script = made(&procedure, ScriptAs::Execute, own);
+        assert!(
+            script.contains("DECLARE @return_value_ int,\n    @Return_Value int\n"),
+            "{script}"
+        );
+        assert!(script.contains("EXEC @return_value_ = "), "{script}");
+        assert_eq!(procedure.finish_as(ScriptAs::Execute, &set(&[])), None);
+    }
+
+    #[test]
+    fn a_function_is_selected_as_a_value_or_as_a_table() {
+        let function = object(Folder::Functions);
+        let sql = asked(&function, ScriptAs::Select);
+        assert!(
+            sql.contains("LEFT JOIN [d]]b].sys.parameters AS p"),
+            "{sql}"
+        );
+        let definition = "CREATE FUNCTION f(@a int, @b nvarchar(5) = 'x') RETURNS int AS";
+        let rows = |kind: &'static str| {
+            [
+                vec![
+                    "s", "@a", "sys", "int", "0", "4", "10", "0", "0", kind, definition,
+                ],
+                vec![
+                    "s", "@b", "sys", "nvarchar", "0", "10", "0", "0", "0", kind, definition,
+                ],
+            ]
+        };
+        for (kinds, expected) in [
+            (
+                ["FN", "FS"].as_slice(),
+                "SELECT [s'x].[o]]y](<@a int>, <@b nvarchar(5), or DEFAULT: 'x'>)\n",
+            ),
+            (
+                &["IF", "TF", "FT"],
+                "SELECT *\nFROM [s'x].[o]]y](<@a int>, <@b nvarchar(5), or DEFAULT: 'x'>)\n",
+            ),
+        ] {
+            for kind in kinds {
+                let rows = rows(kind);
+                let rows: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+                assert_eq!(
+                    made(&function, ScriptAs::Select, &rows),
+                    format!("USE [d]]b]\nGO\n{expected}")
+                );
+            }
+        }
+        let bare: &[&str] = &[
+            "s", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "IF",
+        ];
+        assert_eq!(
+            made(&function, ScriptAs::Select, &[bare]),
+            "USE [d]]b]\nGO\nSELECT *\nFROM [s'x].[o]]y]()\n"
+        );
+        assert_eq!(function.finish_as(ScriptAs::Select, &set(&[])), None);
+    }
+
+    #[test]
+    fn synonyms_sequences_and_types_come_from_their_views() {
+        let synonym = object(Folder::Synonyms);
+        let base: &[&[&str]] = &[&["[srv].[x]]y].[dbo].[t]"]];
+        assert_eq!(
+            made(&synonym, ScriptAs::Create, base),
+            "USE [d]]b]\nGO\nCREATE SYNONYM [s'x].[o]]y] FOR [srv].[x]]y].[dbo].[t]\n"
+        );
+        assert_eq!(
+            made(&synonym, ScriptAs::DropAndCreate, base),
+            "\
+USE [d]]b]
+GO
+-- The permissions given on it are lost: CREATE doesn't bring them back.
+DROP SYNONYM [s'x].[o]]y]
+GO
+CREATE SYNONYM [s'x].[o]]y] FOR [srv].[x]]y].[dbo].[t]
+"
+        );
+        let sequence = object(Folder::Sequences);
+        let row = |cycle, cached, size| {
+            [
+                "sys", "decimal", "0", "9", "18", "0", "1", "-5", "-99", "100", cycle, cached,
+                size, "57",
+            ]
+        };
+        let script = made(&sequence, ScriptAs::Create, &[&row("0", "1", "50")]);
+        assert_eq!(
+            script,
+            "\
+USE [d]]b]
+GO
+-- The one it comes from is at 57: this one starts again.
+CREATE SEQUENCE [s'x].[o]]y]
+    AS decimal(18,0)
+    START WITH 1
+    INCREMENT BY -5
+    MINVALUE -99
+    MAXVALUE 100
+    NO CYCLE
+    CACHE 50
+"
+        );
+        for (row, end) in [
+            (row("1", "1", "NULL"), "    CYCLE\n    CACHE\n"),
+            (row("0", "0", "NULL"), "    NO CYCLE\n    NO CACHE\n"),
+        ] {
+            let script = made(&sequence, ScriptAs::Create, &[&row]);
+            assert!(script.ends_with(end), "{script}");
+        }
+        let kind = inside(
+            &database(),
+            Folder::Types,
+            &["s", "Ph]", "NULL", "varchar", "0", "20", "0", "0", "0"],
+        );
+        let sql = asked(&kind, ScriptAs::Create);
+        assert!(sql.contains("s.name = N's' AND t.name = N'Ph]'"), "{sql}");
+        for (null, words) in [("0", "NOT NULL"), ("1", "NULL")] {
+            assert_eq!(
+                made(
+                    &kind,
+                    ScriptAs::Create,
+                    &[&["NULL", "varchar", "0", "20", "0", "0", null]]
+                ),
+                format!("USE [d]]b]\nGO\nCREATE TYPE [s].[Ph]]] FROM varchar(20) {words}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn indexes_and_constraints_are_scripted_on_their_table() {
+        let table = object(Folder::Tables);
+        let rows: &[&[&str]] = &[
+            KEY,
+            TEXT,
+            &["primary", "PK]", "id", "1", "0", "CLUSTERED", "1", "NULL"],
+            &[
+                "unique",
+                "UQ",
+                "a\nb]",
+                "0",
+                "0",
+                "NONCLUSTERED",
+                "1",
+                "NULL",
+            ],
+            &[
+                "index",
+                "IX",
+                "id",
+                "0",
+                "0",
+                "NONCLUSTERED",
+                "1",
+                "([id]>(1))",
+            ],
+            &[
+                "index",
+                "IX",
+                "a\nb]",
+                "0",
+                "1",
+                "NONCLUSTERED",
+                "1",
+                "([id]>(1))",
+            ],
+            &[
+                "index",
+                "other",
+                "id",
+                "0",
+                "0",
+                "NONCLUSTERED",
+                "0",
+                "NULL",
+            ],
+            &[
+                "foreign",
+                "FK",
+                "id",
+                "s",
+                "r",
+                "x",
+                "CASCADE",
+                "NO_ACTION",
+                "1",
+            ],
+            &[
+                "foreign",
+                "FKhidden",
+                "id",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NO_ACTION",
+                "NO_ACTION",
+                "0",
+            ],
+            &["check", "CK", "([id]>(0))", "0"],
+            &["check", "CKhidden", "NULL", "0"],
+            &["skipped", "CS", "NONCLUSTERED COLUMNSTORE"],
+        ];
+        let node = |kind, name| match kind {
+            Folder::Indexes => inside(&table, kind, &["s", name, "0", "1", "NONCLUSTERED"]),
+            _ => inside(&table, kind, &["s", name, "x"]),
+        };
+        let options = "-- Without its filegroup, compression or other options.\n";
+        let key = "ALTER TABLE [s'x].[o]]y] ADD CONSTRAINT [PK]]] PRIMARY KEY CLUSTERED \
+                   ([id] DESC)\nGO\n";
+        for (kind, name, expected) in [
+            (Folder::Keys, "PK]", format!("{options}{key}")),
+            (Folder::Indexes, "PK]", format!("{options}{key}")),
+            (
+                Folder::Keys,
+                "UQ",
+                format!(
+                    "{options}ALTER TABLE [s'x].[o]]y] ADD CONSTRAINT [UQ] UNIQUE NONCLUSTERED \
+                     ([a\nb]]])\nGO\n"
+                ),
+            ),
+            (
+                Folder::Indexes,
+                "IX",
+                format!(
+                    "{options}CREATE UNIQUE NONCLUSTERED INDEX [IX] ON [s'x].[o]]y] ([id]) \
+                     INCLUDE ([a\nb]]]) WHERE ([id]>(1))\nGO\n"
+                ),
+            ),
+            (
+                Folder::Keys,
+                "FK",
+                "ALTER TABLE [s'x].[o]]y] ADD CONSTRAINT [FK] FOREIGN KEY ([id]) \
+                 REFERENCES [s].[r] ([x]) ON DELETE CASCADE\nGO\n\
+                 ALTER TABLE [s'x].[o]]y] NOCHECK CONSTRAINT [FK]\nGO\n"
+                    .into(),
+            ),
+            (
+                Folder::Constraints,
+                "CK",
+                "ALTER TABLE [s'x].[o]]y] ADD CONSTRAINT [CK] CHECK ([id]>(0))\nGO\n".into(),
+            ),
+            (
+                Folder::Constraints,
+                "DF'1",
+                "ALTER TABLE [s'x].[o]]y] ADD CONSTRAINT [DF'1] DEFAULT (N'x') FOR [a\nb]]]\nGO\n"
+                    .into(),
+            ),
+        ] {
+            assert_eq!(
+                made(&node(kind, name), ScriptAs::Create, rows),
+                format!("USE [d]]b]\nGO\n{expected}"),
+            );
+        }
+        for (kind, name) in [
+            (Folder::Keys, "FKhidden"),
+            (Folder::Constraints, "CKhidden"),
+            (Folder::Keys, "gone"),
+            (Folder::Indexes, "CK"),
+        ] {
+            let node = node(kind, name);
+            assert_eq!(node.finish_as(ScriptAs::Create, &set(rows)), None, "{name}");
+        }
+
+        for (kind, name) in [(Folder::Keys, "FK]"), (Folder::Constraints, "FK]")] {
+            assert_eq!(
+                dropped(&node(kind, name)),
+                "USE [d]]b]\nGO\nALTER TABLE [s'x].[o]]y] DROP CONSTRAINT [FK]]]\n"
+            );
+        }
+        // The index of a key only goes with its key.
+        for (name, statement) in [
+            ("PK]", "ALTER TABLE [s'x].[o]]y] DROP CONSTRAINT [PK]]]"),
+            ("UQ", "ALTER TABLE [s'x].[o]]y] DROP CONSTRAINT [UQ]"),
+            ("IX", "DROP INDEX [IX] ON [s'x].[o]]y]"),
+            ("CS", "DROP INDEX [CS] ON [s'x].[o]]y]"),
+        ] {
+            assert_eq!(
+                made(&node(Folder::Indexes, name), ScriptAs::Drop, rows),
+                format!("USE [d]]b]\nGO\n{statement}\n")
+            );
+        }
+        let gone = node(Folder::Indexes, "gone");
+        assert_eq!(gone.finish_as(ScriptAs::Drop, &set(rows)), None);
+    }
+
+    #[test]
+    fn a_database_is_scripted_from_master_with_its_files() {
+        let database = database();
+        assert_eq!(
+            dropped(&database),
+            "USE [master]\nGO\n-- Its files are deleted too.\nDROP DATABASE [d]]b]\n"
+        );
+        let sql = asked(&database, ScriptAs::Create);
+        assert!(sql.contains("WHERE d.name = N'd]b'"), "{sql}");
+        assert!(sql.contains("[d]]b].sys.database_files"), "{sql}");
+        let collation = "Latin1_General_CI_AS";
+        let rows: &[&[&str]] = &[
+            &[
+                collation,
+                "BULK_LOGGED",
+                "d",
+                "C:\\it's.mdf",
+                "0",
+                "ROWS",
+                "1024",
+                "-1",
+                "8192",
+                "0",
+                "PRIMARY",
+            ],
+            &[
+                collation,
+                "BULK_LOGGED",
+                "d2",
+                "C:\\2.ndf",
+                "0",
+                "ROWS",
+                "300000000",
+                "0",
+                "0",
+                "0",
+                "PRIMARY",
+            ],
+            &[
+                collation,
+                "BULK_LOGGED",
+                "d3",
+                "C:\\3.ndf",
+                "0",
+                "ROWS",
+                "1024",
+                "2048",
+                "10",
+                "1",
+                "f]g",
+            ],
+            &[
+                collation,
+                "BULK_LOGGED",
+                "l",
+                "C:\\l.ldf",
+                "1",
+                "LOG",
+                "128",
+                "268435456",
+                "8192",
+                "0",
+                "NULL",
+            ],
+            &[
+                collation,
+                "BULK_LOGGED",
+                "f\ns",
+                "C:\\fs",
+                "2",
+                "FILESTREAM",
+                "0",
+                "-1",
+                "0",
+                "0",
+                "fs",
+            ],
+        ];
+        assert_eq!(
+            made(&database, ScriptAs::Create, rows),
+            "\
+USE [master]
+GO
+-- With the paths of the one it comes from: for another on the same server, change them.
+-- Not scripted: [f s] (FILESTREAM)
+CREATE DATABASE [d]]b]
+ON PRIMARY
+    (NAME = N'd', FILENAME = N'C:\\it''s.mdf', SIZE = 8192KB, MAXSIZE = UNLIMITED, \
+FILEGROWTH = 65536KB),
+    (NAME = N'd2', FILENAME = N'C:\\2.ndf', SIZE = 2343750MB, FILEGROWTH = 0KB),
+FILEGROUP [f]]g]
+    (NAME = N'd3', FILENAME = N'C:\\3.ndf', SIZE = 8192KB, MAXSIZE = 16384KB, FILEGROWTH = 10%)
+LOG ON
+    (NAME = N'l', FILENAME = N'C:\\l.ldf', SIZE = 1024KB, MAXSIZE = 2097152MB, \
+FILEGROWTH = 65536KB)
+COLLATE Latin1_General_CI_AS;
+-- Not on a database that already had this name.
+IF @@ERROR = 0
+    ALTER DATABASE [d]]b] SET RECOVERY BULK_LOGGED;
+"
+        );
+        assert_eq!(
+            made(&database, ScriptAs::Create, &[&[collation, "SIMPLE"]]),
+            "\
+USE [master]
+GO
+-- Its files aren't visible to this login: these go where the server puts new ones.
+CREATE DATABASE [d]]b]
+COLLATE Latin1_General_CI_AS;
+-- Not on a database that already had this name.
+IF @@ERROR = 0
+    ALTER DATABASE [d]]b] SET RECOVERY SIMPLE;
+"
+        );
+    }
+
+    #[test]
+    fn a_login_is_scripted_without_its_password() {
+        let login = principal(Folder::Logins, "a]");
+        assert_eq!(
+            dropped(&login),
+            "USE [master]\nGO\n-- Its users stay in each database, without a login.\n\
+             DROP LOGIN [a]]]\n"
+        );
+        let sql = asked(&login, ScriptAs::Create);
+        assert!(sql.contains("p.name = N'a]'"), "{sql}");
+        assert!(!sql.contains("password") && !sql.contains('*'), "{sql}");
+        let password = "\
+-- Its password can't be read: type one in its place, between quotes.
+CREATE LOGIN [a]]]
+WITH PASSWORD = <password>,
+    DEFAULT_DATABASE = [d]]b],
+";
+        let cases: &[(&[&str], String)] = &[
+            (
+                &["S", "d]b", "0", "0", "0", "NULL"],
+                format!("{password}    CHECK_POLICY = OFF;\n"),
+            ),
+            (
+                &["S", "d]b", "1", "1", "1", "NULL"],
+                format!(
+                    "{password}    CHECK_POLICY = ON;
+-- Not to a login that already had this name.
+IF @@ERROR = 0
+BEGIN
+    ALTER LOGIN [a]]] WITH CHECK_EXPIRATION = ON;
+    ALTER LOGIN [a]]] DISABLE;
+END;
+"
+                ),
+            ),
+            // The server's default when the login can't see it.
+            (
+                &["S", "d]b", "0", "NULL", "NULL", "NULL"],
+                format!("{password}    CHECK_POLICY = ON;\n"),
+            ),
+            (
+                &["U", "d]b", "0", "NULL", "NULL", "NULL"],
+                "CREATE LOGIN [a]]]\nFROM WINDOWS\nWITH DEFAULT_DATABASE = [d]]b];\n".into(),
+            ),
+            (
+                &["G", "NULL", "0", "NULL", "NULL", "NULL"],
+                "CREATE LOGIN [a]]]\nFROM WINDOWS;\n".into(),
+            ),
+            (
+                &["E", "d]b", "0", "NULL", "NULL", "NULL"],
+                "CREATE LOGIN [a]]]\nFROM EXTERNAL PROVIDER;\n".into(),
+            ),
+            (
+                &["C", "d]b", "0", "NULL", "NULL", "ce]rt"],
+                "CREATE LOGIN [a]]]\nFROM CERTIFICATE [ce]]rt];\n".into(),
+            ),
+            (
+                &["K", "d]b", "0", "NULL", "NULL", "key"],
+                "CREATE LOGIN [a]]]\nFROM ASYMMETRIC KEY [key];\n".into(),
+            ),
+        ];
+        for (row, expected) in cases {
+            assert_eq!(
+                made(&login, ScriptAs::Create, &[row]),
+                format!("USE [master]\nGO\n{expected}")
+            );
+        }
+        // Whose certificate isn't visible.
+        let hidden = set(&[&["C", "d", "0", "NULL", "NULL", "NULL"]]);
+        assert_eq!(login.finish_as(ScriptAs::Create, &hidden), None);
+    }
+
+    #[test]
+    fn a_user_is_scripted_by_how_it_signs_in() {
+        let user = principal(Folder::Users, "a]");
+        assert_eq!(dropped(&user), "USE [d]]b]\nGO\nDROP USER [a]]]\n");
+        let sql = asked(&user, ScriptAs::Create);
+        assert!(
+            sql.contains("FROM [d]]b].sys.database_principals AS p"),
+            "{sql}"
+        );
+        for (row, expected) in [
+            (
+                ["S", "d'o", "1", "lo]g", "NULL"],
+                "CREATE USER [a]]] FOR LOGIN [lo]]g] WITH DEFAULT_SCHEMA = [d'o];",
+            ),
+            (
+                ["S", "dbo", "1", "NULL", "NULL"],
+                "-- Its login isn't there, or isn't visible to this one.\n\
+                 CREATE USER [a]]] FOR LOGIN <login> WITH DEFAULT_SCHEMA = [dbo];",
+            ),
+            (
+                ["S", "dbo", "0", "NULL", "NULL"],
+                "CREATE USER [a]]] WITHOUT LOGIN WITH DEFAULT_SCHEMA = [dbo];",
+            ),
+            (
+                ["S", "dbo", "2", "NULL", "NULL"],
+                "-- Its password can't be read: type one in its place, between quotes.\n\
+                 CREATE USER [a]]] WITH PASSWORD = <password>, DEFAULT_SCHEMA = [dbo];",
+            ),
+            (["G", "NULL", "3", "NULL", "NULL"], "CREATE USER [a]]];"),
+            (
+                ["X", "dbo", "4", "NULL", "NULL"],
+                "CREATE USER [a]]] FROM EXTERNAL PROVIDER WITH DEFAULT_SCHEMA = [dbo];",
+            ),
+            (
+                ["C", "NULL", "0", "x", "ce]rt"],
+                "CREATE USER [a]]] FOR CERTIFICATE [ce]]rt];",
+            ),
+            (
+                ["K", "NULL", "0", "NULL", "key"],
+                "CREATE USER [a]]] FOR ASYMMETRIC KEY [key];",
+            ),
+        ] {
+            assert_eq!(
+                made(&user, ScriptAs::Create, &[&row]),
+                format!("USE [d]]b]\nGO\n{expected}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn a_role_keeps_its_owner() {
+        for (kind, home, words, view) in [
+            (
+                Folder::Roles,
+                "[d]]b]",
+                "ROLE",
+                "[d]]b].sys.database_principals",
+            ),
+            (
+                Folder::ServerRoles,
+                "[master]",
+                "SERVER ROLE",
+                "sys.server_principals",
+            ),
+        ] {
+            let role = principal(kind, "r]");
+            assert_eq!(
+                dropped(&role),
+                format!("USE {home}\nGO\n-- Fails while it has members.\nDROP {words} [r]]]\n")
+            );
+            assert!(asked(&role, ScriptAs::Create).contains(&format!("FROM {view} AS p")));
+            assert_eq!(
+                made(&role, ScriptAs::Create, &[&["o]"]]),
+                format!("USE {home}\nGO\nCREATE {words} [r]]] AUTHORIZATION [o]]]\n")
+            );
+            assert_eq!(
+                made(&role, ScriptAs::Create, &[&["NULL"]]),
+                format!("USE {home}\nGO\nCREATE {words} [r]]]\n")
+            );
+        }
     }
 }

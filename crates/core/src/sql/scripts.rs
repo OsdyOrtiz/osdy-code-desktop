@@ -105,6 +105,9 @@ pub struct Restore {
 pub enum Secret {
     Shown,
     Masked,
+    /// `<password>`, for a script whose password nobody knows. It isn't valid
+    /// SQL: run as it is, it can't make a login anybody could guess.
+    ToType,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -160,6 +163,34 @@ pub enum Securable {
     },
 }
 
+/// Takes a database offline, or brings it back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetState {
+    pub database: String,
+    pub offline: bool,
+    /// Only to take it offline. Everyone in it is cut off and what they hadn't
+    /// committed is undone; without it the script fails if someone is.
+    pub close_connections: bool,
+}
+
+/// Someone else's connection to a database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub id: i32,
+    pub login: String,
+    /// Empty for what the client didn't say.
+    pub host: String,
+    pub program: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sessions {
+    pub found: Vec<Session>,
+    /// Whether this login may see other people's sessions. Without it, none
+    /// found doesn't mean that nobody is there.
+    pub complete: bool,
+}
+
 fn required(value: &str, missing: Missing) -> Result<&str, Missing> {
     if value.trim().is_empty() {
         Err(missing)
@@ -175,8 +206,13 @@ fn with(options: &[String]) -> String {
 
 impl CreateDatabase {
     pub fn script(&self) -> Result<String, Missing> {
+        self.script_with("")
+    }
+
+    /// `files`: the `ON` clause, on its own lines.
+    pub(super) fn script_with(&self, files: &str) -> Result<String, Missing> {
         let name = ident(required(&self.name, Missing::Name)?);
-        let mut script = format!("CREATE DATABASE {name}");
+        let mut script = format!("CREATE DATABASE {name}{files}");
         if !self.collation.is_empty() {
             // A bare word: there is no way to quote it.
             let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -198,6 +234,85 @@ impl CreateDatabase {
             ));
         }
         Ok(script)
+    }
+}
+
+impl SetState {
+    /// From `master`: a session in the database would be using it itself. A
+    /// system database is refused as if none had been chosen.
+    pub fn script(&self) -> Result<String, Missing> {
+        let database = required(&self.database, Missing::Database)?;
+        if is_system(database) {
+            return Err(Missing::Database);
+        }
+        let database = ident(database);
+        let (comment, state) = match (self.offline, self.close_connections) {
+            (false, _) => ("", "ONLINE"),
+            (true, true) => (
+                "-- Cuts off everyone who is using it and undoes what they had not committed.\n",
+                "OFFLINE WITH ROLLBACK IMMEDIATE",
+            ),
+            // Without either the script waits for them, however long.
+            (true, false) => (
+                "-- Fails at once, changing nothing, if someone is using it.\n",
+                "OFFLINE WITH NO_WAIT",
+            ),
+        };
+        Ok(in_database(
+            "master",
+            &format!("{comment}ALTER DATABASE {database} SET {state};"),
+        ))
+    }
+}
+
+/// Whether `database` is one of the server's own, by any of the names the
+/// server would take for it: it ignores trailing spaces, and most ignore case.
+pub(super) fn is_system(database: &str) -> bool {
+    let name = database.trim_end();
+    let mut own = ["master", "model", "msdb", "tempdb"].iter();
+    own.any(|own| own.eq_ignore_ascii_case(name))
+}
+
+/// Who else is in a database, for [`parse_sessions`]. The app's other
+/// connections are among them. A session that uses it from another database
+/// isn't: only the locks tell, and reading them fails without permission.
+pub fn sessions_query(database: &str) -> String {
+    // Without permission the server shows a login only its own sessions.
+    // SQL Server 2022 has a narrower one; older ones answer NULL for it.
+    format!(
+        "SELECT v.complete, s.session_id, s.login_name, s.host_name, s.program_name
+FROM (SELECT CASE WHEN 1 IN (HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'),
+        HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'))
+    THEN 1 ELSE 0 END AS complete) AS v
+LEFT JOIN sys.dm_exec_sessions AS s ON s.database_id = DB_ID({})
+    AND s.is_user_process = 1 AND s.session_id <> @@SPID
+ORDER BY s.login_name, s.session_id;",
+        literal(database)
+    )
+}
+
+pub fn parse_sessions(set: &ResultSet) -> Sessions {
+    let names = [
+        "complete",
+        "session_id",
+        "login_name",
+        "host_name",
+        "program_name",
+    ];
+    let rows = columns(set, names);
+    Sessions {
+        complete: rows.first().is_some_and(|[complete, ..]| complete == "1"),
+        found: rows
+            .into_iter()
+            .filter_map(|[_, id, login, host, program]| {
+                Some(Session {
+                    id: id.parse().ok()?,
+                    login,
+                    host,
+                    program,
+                })
+            })
+            .collect(),
     }
 }
 
@@ -461,10 +576,11 @@ fn password_literal(password: &str, secret: Secret) -> Result<String, Missing> {
     if password.is_empty() {
         return Err(Missing::Password);
     }
-    Ok(literal(match secret {
-        Secret::Shown => password,
-        Secret::Masked => "********",
-    }))
+    Ok(match secret {
+        Secret::Shown => literal(password),
+        Secret::Masked => literal("********"),
+        Secret::ToType => "<password>".into(),
+    })
 }
 
 impl CreateLogin {
@@ -1605,5 +1721,95 @@ ORDER BY r.name;",
             "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'a]b' AND state_desc = N'ONLINE')
     ALTER DATABASE [a]]b] SET MULTI_USER;"
         );
+    }
+
+    #[test]
+    fn a_database_goes_offline_from_master_and_comes_back() {
+        let state = |database: &str, offline, close_connections| {
+            SetState {
+                database: database.into(),
+                offline,
+                close_connections,
+            }
+            .script()
+        };
+        assert_eq!(
+            state("It's]\nGO", true, true).unwrap(),
+            "USE [master]
+GO
+-- Cuts off everyone who is using it and undoes what they had not committed.
+ALTER DATABASE [It's]]\nGO] SET OFFLINE WITH ROLLBACK IMMEDIATE;"
+        );
+        assert_eq!(split(&state("It's]\nGO", true, true).unwrap()).len(), 2);
+        assert_eq!(
+            state("a", true, false).unwrap(),
+            "USE [master]
+GO
+-- Fails at once, changing nothing, if someone is using it.
+ALTER DATABASE [a] SET OFFLINE WITH NO_WAIT;"
+        );
+        for close_connections in [true, false] {
+            assert_eq!(
+                state("a", false, close_connections).unwrap(),
+                "USE [master]\nGO\nALTER DATABASE [a] SET ONLINE;"
+            );
+        }
+        // The server compares names without their trailing spaces.
+        for refused in ["", " ", "master", "MODEL", "msdb ", "tempdb"] {
+            for offline in [true, false] {
+                assert_eq!(state(refused, offline, true), Err(Missing::Database));
+            }
+        }
+        assert!(state("master2", true, true).is_ok());
+    }
+
+    #[test]
+    fn who_uses_a_database_is_told_with_whether_everyone_is_seen() {
+        assert_eq!(
+            sessions_query("it's]"),
+            "SELECT v.complete, s.session_id, s.login_name, s.host_name, s.program_name
+FROM (SELECT CASE WHEN 1 IN (HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'),
+        HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER PERFORMANCE STATE'))
+    THEN 1 ELSE 0 END AS complete) AS v
+LEFT JOIN sys.dm_exec_sessions AS s ON s.database_id = DB_ID(N'it''s]')
+    AND s.is_user_process = 1 AND s.session_id <> @@SPID
+ORDER BY s.login_name, s.session_id;"
+        );
+        let columns = &[
+            "complete",
+            "session_id",
+            "login_name",
+            "host_name",
+            "program_name",
+        ];
+        let answer = result(
+            columns,
+            &[
+                &[Some("1"), Some("53"), Some("ana"), Some("PC"), Some("app")],
+                &[Some("1"), Some("60"), Some("bob"), None, None],
+            ],
+        );
+        let session = |id, login: &str, host: &str, program: &str| Session {
+            id,
+            login: login.into(),
+            host: host.into(),
+            program: program.into(),
+        };
+        assert_eq!(
+            parse_sessions(&answer),
+            Sessions {
+                found: vec![session(53, "ana", "PC", "app"), session(60, "bob", "", "")],
+                complete: true,
+            }
+        );
+        let none = |complete| result(columns, &[&[Some(complete), None, None, None, None]]);
+        for (answer, complete) in [
+            (none("1"), true),
+            (none("0"), false),
+            (ResultSet::default(), false),
+        ] {
+            let found = Vec::new();
+            assert_eq!(parse_sessions(&answer), Sessions { found, complete });
+        }
     }
 }
